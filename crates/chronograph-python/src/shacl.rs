@@ -7,6 +7,7 @@ use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
+use crate::cancel::Compute;
 use crate::ontology::PyReasoner;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, buffer_bytes, parse_policy, to_py_err};
@@ -68,7 +69,7 @@ fn _shacl_shapes(
     if let Ok(s) = source.cast::<PySnapshot>() {
         let s = s.get().inner.clone();
         let inner = py
-            .detach(move || Shapes::from_snapshot_graphs(&s, &graphs))
+            .compute(move || Shapes::from_snapshot_graphs(&s, &graphs))
             .py()?;
         return Ok(PyShapes { inner });
     }
@@ -86,10 +87,10 @@ fn _shacl_shapes(
             .map_err(|e| shacl_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))?
     };
     let inner = py
-        .detach(move || {
+        .compute(move || {
             let dataset = rdf::parse_dataset(&text, format, base.as_deref())?;
             Shapes::from_dataset_graphs(&dataset, &graphs)
-        })
+        })?
         .map_err(shacl_err)?;
     Ok(PyShapes { inner })
 }
@@ -214,9 +215,9 @@ impl PyValidator {
     }
 
     /// Every result as a tuple, sorted.
-    fn results(&self, py: Python<'_>) -> Vec<ResultTuple> {
+    fn results(&self, py: Python<'_>) -> PyResult<Vec<ResultTuple>> {
         let me = self.inner.clone();
-        py.detach(move || me.results().iter().map(result_tuple).collect())
+        py.compute(move || me.results().iter().map(result_tuple).collect())
     }
 
     /// The results of one focus node, sorted.
@@ -232,27 +233,27 @@ impl PyValidator {
     fn report(&self, py: Python<'_>) -> PyResult<PySnapshot> {
         let me = self.inner.clone();
         let inner = py
-            .detach(move || me.report().to_snapshot("SHACL validation report"))
+            .compute(move || me.report().to_snapshot("SHACL validation report"))
             .py()?;
         Ok(PySnapshot { inner })
     }
 
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyValidator> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyValidator { inner })
     }
 
     fn at_reasoner(&self, py: Python<'_>, target: PyRef<'_, PyReasoner>) -> PyResult<PyValidator> {
         let (me, reasoner) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at_reasoner(&reasoner)).py()?;
+        let inner = py.compute(move || me.at_reasoner(&reasoner)).py()?;
         Ok(PyValidator { inner })
     }
 
     /// ``(version_id, added, removed)`` from this version to ``other``.
     fn changes(&self, py: Python<'_>, other: PyRef<'_, PyValidator>) -> PyResult<Changes> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        py.detach(move || {
+        py.compute(move || {
             let c = a.changes(&b)?;
             let tuples = |results: &[ValidationResult]| results.iter().map(result_tuple).collect();
             Ok((
@@ -284,7 +285,7 @@ fn _shacl_validator(
     let graphs = graphs_arg(&graphs)?;
     let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
     let inner = py
-        .detach(move || Validator::build_on(&s, &graphs, &shapes, policy))
+        .compute(move || Validator::build_on(&s, &graphs, &shapes, policy))
         .py()?;
     Ok(PyValidator { inner })
 }
@@ -300,7 +301,7 @@ fn _shacl_validator_of_reasoner(
     let policy = parse_policy(policy)?;
     let (r, shapes) = (reasoner.inner.clone(), shapes.inner.clone());
     let inner = py
-        .detach(move || Validator::from_reasoner(&r, &shapes, policy))
+        .compute(move || Validator::from_reasoner(&r, &shapes, policy))
         .py()?;
     Ok(PyValidator { inner })
 }

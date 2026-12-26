@@ -14,6 +14,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
+use crate::cancel::Compute;
 use crate::{PyGraph, PySnapshot, Weight, exc, quoted, to_py_err};
 
 fn malformed(what: &str) -> PyErr {
@@ -1195,7 +1196,7 @@ fn _arrow_tables(
     let s = snapshot.inner.clone();
     let limit = limit.min(i32::MAX as usize);
     let (edges, nodes) = py
-        .detach(move || tables(&s, &names, limit))
+        .compute(move || tables(&s, &names, limit))?
         .map_err(to_py_err)?;
     let table = |columns: Vec<Chunks>| -> PyResult<Vec<PyChunks>> {
         columns.into_iter().map(|c| c.into_py(py)).collect()

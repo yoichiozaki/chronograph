@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use super::{Out, ToPy, snapshot_result};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg};
 
 macro_rules! sized {
@@ -20,7 +21,7 @@ macro_rules! sized {
             #[pyo3(from_py_with = arg::n)] n: usize,
             directed: bool,
         ) -> PyResult<PySnapshot> {
-            Ok(snapshot_result(py.detach(move || make::$name(n, directed)).py()?))
+            Ok(snapshot_result(py.compute(move || make::$name(n, directed)).py()?))
         }
     };
 }
@@ -33,7 +34,7 @@ macro_rules! fixed {
             py: Python<'_>,
             $(#[pyo3(from_py_with = arg::$arg)] $arg: $t),*
         ) -> PyResult<PySnapshot> {
-            Ok(snapshot_result(py.detach(move || make::$name($($arg),*)).py()?))
+            Ok(snapshot_result(py.compute(move || make::$name($($arg),*)).py()?))
         }
     };
 }
@@ -133,7 +134,7 @@ fixed!(
 fn complete_multipartite_graph(py: Python<'_>, sizes: &Bound<'_, PyTuple>) -> PyResult<PySnapshot> {
     let sizes: Vec<usize> = arg::sizes(sizes)?;
     Ok(snapshot_result(
-        py.detach(move || make::complete_multipartite_graph(&sizes))
+        py.compute(move || make::complete_multipartite_graph(&sizes))
             .py()?,
     ))
 }
@@ -156,7 +157,8 @@ fn circulant_graph(
 ) -> PyResult<PySnapshot> {
     let offsets: Vec<usize> = collect(offsets, |x| arg::read(x, &"an item of offsets"))?;
     Ok(snapshot_result(
-        py.detach(move || make::circulant_graph(n, &offsets)).py()?,
+        py.compute(move || make::circulant_graph(n, &offsets))
+            .py()?,
     ))
 }
 
@@ -165,7 +167,7 @@ fn circulant_graph(
 #[pyo3(signature = (*, weighted = false))]
 fn karate_club_graph(py: Python<'_>, weighted: bool) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::karate_club_graph(weighted)).py()?,
+        py.compute(move || make::karate_club_graph(weighted)).py()?,
     ))
 }
 
@@ -186,7 +188,7 @@ fn gnp_random_graph(
     directed: bool,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::gnp_random_graph(n, p, seed, directed))
+        py.compute(move || make::gnp_random_graph(n, p, seed, directed))
             .py()?,
     ))
 }
@@ -202,7 +204,7 @@ fn gnm_random_graph(
     directed: bool,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::gnm_random_graph(n, m, seed, directed))
+        py.compute(move || make::gnm_random_graph(n, m, seed, directed))
             .py()?,
     ))
 }
@@ -217,7 +219,7 @@ fn barabasi_albert_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::barabasi_albert_graph(n, m, seed))
+        py.compute(move || make::barabasi_albert_graph(n, m, seed))
             .py()?,
     ))
 }
@@ -234,7 +236,7 @@ fn powerlaw_cluster_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::powerlaw_cluster_graph(n, m, p, seed))
+        py.compute(move || make::powerlaw_cluster_graph(n, m, p, seed))
             .py()?,
     ))
 }
@@ -250,7 +252,7 @@ fn watts_strogatz_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::watts_strogatz_graph(n, k, p, seed))
+        py.compute(move || make::watts_strogatz_graph(n, k, p, seed))
             .py()?,
     ))
 }
@@ -266,7 +268,7 @@ fn newman_watts_strogatz_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::newman_watts_strogatz_graph(n, k, p, seed))
+        py.compute(move || make::newman_watts_strogatz_graph(n, k, p, seed))
             .py()?,
     ))
 }
@@ -281,7 +283,7 @@ fn random_regular_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::random_regular_graph(d, n, seed))
+        py.compute(move || make::random_regular_graph(d, n, seed))
             .py()?,
     ))
 }
@@ -301,7 +303,7 @@ fn stochastic_block_model(
         collect(row, |x| arg::read(x, &"a probability in p"))
     })?;
     Ok(snapshot_result(
-        py.detach(move || make::stochastic_block_model(&sizes, &p, seed, directed))
+        py.compute(move || make::stochastic_block_model(&sizes, &p, seed, directed))
             .py()?,
     ))
 }
@@ -318,7 +320,7 @@ fn planted_partition_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::planted_partition_graph(l, k, p_in, p_out, seed))
+        py.compute(move || make::planted_partition_graph(l, k, p_in, p_out, seed))
             .py()?,
     ))
 }
@@ -333,7 +335,7 @@ fn random_geometric_graph(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::random_geometric_graph(n, radius, seed))
+        py.compute(move || make::random_geometric_graph(n, radius, seed))
             .py()?,
     ))
 }
@@ -347,7 +349,7 @@ fn random_tournament(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::random_tournament(n, seed)).py()?,
+        py.compute(move || make::random_tournament(n, seed)).py()?,
     ))
 }
 
@@ -360,7 +362,8 @@ fn random_labeled_tree(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
-        py.detach(move || make::random_labeled_tree(n, seed)).py()?,
+        py.compute(move || make::random_labeled_tree(n, seed))
+            .py()?,
     ))
 }
 
@@ -382,7 +385,8 @@ fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyR
         .ok_or_else(|| core::Error::InvalidArgument("the degree sequence is not graphical".into()));
     let degrees = degrees.py()?;
     Ok(snapshot_result(
-        py.detach(move || make::havel_hakimi_graph(&degrees)).py()?,
+        py.compute(move || make::havel_hakimi_graph(&degrees))
+            .py()?,
     ))
 }
 
@@ -390,7 +394,7 @@ fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyR
 #[pyfunction]
 fn is_graphical(py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(match degrees(py, sequence)? {
-        Some(d) => py.detach(move || make::is_graphical(&d)),
+        Some(d) => py.compute(move || make::is_graphical(&d))?,
         None => false,
     })
 }

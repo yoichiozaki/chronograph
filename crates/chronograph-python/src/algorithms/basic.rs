@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, opt_id, refs};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, type_name};
 
 // ---------------------------------------------------------------------------------------------
@@ -27,7 +28,7 @@ fn bfs_edges<'py>(
     #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
-    py.detach(move || alg::bfs_edges(&g, &s, reverse, depth_limit))
+    py.compute(move || alg::bfs_edges(&g, &s, reverse, depth_limit))
         .py()?
         .to_py(py)
 }
@@ -41,7 +42,7 @@ fn bfs_layers<'py>(
     sources: &Bound<'_, PyAny>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), one_or_many(sources, "sources")?);
-    py.detach(move || alg::bfs_layers(&g, &refs(&s)))
+    py.compute(move || alg::bfs_layers(&g, &refs(&s)))
         .py()?
         .to_py(py)
 }
@@ -56,7 +57,7 @@ fn bfs_predecessors<'py>(
     #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
-    py.detach(move || alg::bfs_predecessors(&g, &s, depth_limit))
+    py.compute(move || alg::bfs_predecessors(&g, &s, depth_limit))
         .py()?
         .to_py(py)
 }
@@ -72,7 +73,7 @@ fn bfs_successors<'py>(
     #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
-    py.detach(move || alg::bfs_successors(&g, &s, depth_limit))
+    py.compute(move || alg::bfs_successors(&g, &s, depth_limit))
         .py()?
         .to_py(py)
 }
@@ -89,7 +90,7 @@ macro_rules! dfs_binding {
             #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
         ) -> Out<'py> {
             let (g, s) = (snapshot.inner.clone(), opt_id(source, "source")?);
-            py.detach(move || alg::$name(&g, s.as_deref(), depth_limit))
+            py.compute(move || alg::$name(&g, s.as_deref(), depth_limit))
                 .py()?
                 .to_py(py)
         }
@@ -129,7 +130,7 @@ macro_rules! node_binding {
             node: &Bound<'_, PyAny>,
         ) -> Out<'py> {
             let (g, v) = (snapshot.inner.clone(), check_id(node, $arg)?);
-            py.detach(move || alg::$name(&g, &v)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &v)).py()?.to_py(py)
         }
     };
 }
@@ -165,7 +166,7 @@ fn has_path(
 ) -> PyResult<bool> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
-    py.detach(move || alg::has_path(&g, &s, &t)).py()
+    py.compute(move || alg::has_path(&g, &s, &t)).py()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -185,7 +186,7 @@ macro_rules! pair_binding {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
-            py.detach(move || alg::$name(&g, &s, &t, weighted))
+            py.compute(move || alg::$name(&g, &s, &t, weighted))
                 .py()?
                 .to_py(py)
         }
@@ -218,7 +219,7 @@ macro_rules! from_one_binding {
             #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
         ) -> Out<'py> {
             let (g, v) = (snapshot.inner.clone(), check_id(node, $arg)?);
-            py.detach(move || alg::$name(&g, &v, weighted, cutoff))
+            py.compute(move || alg::$name(&g, &v, weighted, cutoff))
                 .py()?
                 .to_py(py)
         }
@@ -254,7 +255,7 @@ fn multi_source_shortest_path_length<'py>(
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), ids(sources, "sources")?);
-    py.detach(move || alg::multi_source_shortest_path_length(&g, &refs(&s), weighted, cutoff))
+    py.compute(move || alg::multi_source_shortest_path_length(&g, &refs(&s), weighted, cutoff))
         .py()?
         .to_py(py)
 }
@@ -269,7 +270,7 @@ fn voronoi_cells<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let (g, c) = (snapshot.inner.clone(), ids(centers, "centers")?);
-    py.detach(move || alg::voronoi_cells(&g, &refs(&c), weighted))
+    py.compute(move || alg::voronoi_cells(&g, &refs(&c), weighted))
         .py()?
         .to_py(py)
 }
@@ -308,7 +309,7 @@ fn astar(
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
     let Some(h) = heuristic.filter(|h| !h.is_none()) else {
         return py
-            .detach(move || alg::astar_path(&g, &s, &t, weighted, &mut |_| Ok(0)))
+            .compute(move || alg::astar_path(&g, &s, &t, weighted, &mut |_| Ok(0)))
             .py();
     };
     if !h.is_callable() {
@@ -381,7 +382,7 @@ fn all_pairs_shortest_path_length<'py>(
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::all_pairs_shortest_path_length(&g, weighted, cutoff))
+    py.compute(move || alg::all_pairs_shortest_path_length(&g, weighted, cutoff))
         .py()?
         .to_py(py)
 }
@@ -396,7 +397,7 @@ fn all_pairs_shortest_path<'py>(
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::all_pairs_shortest_path(&g, weighted, cutoff))
+    py.compute(move || alg::all_pairs_shortest_path(&g, weighted, cutoff))
         .py()?
         .to_py(py)
 }
@@ -410,7 +411,7 @@ fn floyd_warshall<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::floyd_warshall(&g, weighted))
+    py.compute(move || alg::floyd_warshall(&g, weighted))
         .py()?
         .to_py(py)
 }
@@ -429,7 +430,7 @@ fn k_shortest_paths<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
-    py.detach(move || alg::k_shortest_paths(&g, &s, &t, k, weighted))
+    py.compute(move || alg::k_shortest_paths(&g, &s, &t, k, weighted))
         .py()?
         .to_py(py)
 }
@@ -451,11 +452,11 @@ fn eccentricity<'py>(
     let g = snapshot.inner.clone();
     match opt_id(v, "v")? {
         None => py
-            .detach(move || alg::eccentricity(&g, weighted))
+            .compute(move || alg::eccentricity(&g, weighted))
             .py()?
             .to_py(py),
         Some(id) => py
-            .detach(move || alg::node_eccentricity(&g, &id, weighted))
+            .compute(move || alg::node_eccentricity(&g, &id, weighted))
             .py()?
             .to_py(py),
     }
@@ -472,7 +473,7 @@ macro_rules! weighted_binding {
             weighted: bool,
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g, weighted)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
         }
     };
 }
@@ -517,7 +518,7 @@ fn efficiency(
 ) -> PyResult<f64> {
     let g = snapshot.inner.clone();
     let (a, b) = (check_id(u, "u")?, check_id(v, "v")?);
-    py.detach(move || alg::efficiency(&g, &a, &b)).py()
+    py.compute(move || alg::efficiency(&g, &a, &b)).py()
 }
 
 macro_rules! plain_binding {
@@ -526,7 +527,7 @@ macro_rules! plain_binding {
         #[pyfunction]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g)).py()?.to_py(py)
         }
     };
 }
@@ -537,7 +538,7 @@ macro_rules! infallible_binding {
         #[pyfunction]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g)).to_py(py)
+            py.compute(move || alg::$name(&g))?.to_py(py)
         }
     };
 }
@@ -655,7 +656,7 @@ fn closeness_centrality<'py>(
     wf_improved: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::closeness_centrality(&g, weighted, wf_improved))
+    py.compute(move || alg::closeness_centrality(&g, weighted, wf_improved))?
         .to_py(py)
 }
 
@@ -668,7 +669,7 @@ fn harmonic_centrality<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::harmonic_centrality(&g, weighted))
+    py.compute(move || alg::harmonic_centrality(&g, weighted))?
         .to_py(py)
 }
 
@@ -688,10 +689,10 @@ fn betweenness_centrality<'py>(
     let g = snapshot.inner.clone();
     match k {
         None => py
-            .detach(move || alg::betweenness_centrality(&g, weighted, normalized, endpoints))
+            .compute(move || alg::betweenness_centrality(&g, weighted, normalized, endpoints))?
             .to_py(py),
         Some(k) => py
-            .detach(move || {
+            .compute(move || {
                 alg::approximate_betweenness_centrality(
                     &g, k, seed, weighted, normalized, endpoints,
                 )
@@ -714,7 +715,7 @@ fn betweenness_centrality_subset<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (ids(sources, "sources")?, ids(targets, "targets")?);
-    py.detach(move || {
+    py.compute(move || {
         alg::betweenness_centrality_subset(&g, &refs(&s), &refs(&t), weighted, normalized)
     })
     .py()?
@@ -731,7 +732,7 @@ fn edge_betweenness_centrality<'py>(
     normalized: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::edge_betweenness_centrality(&g, weighted, normalized))
+    py.compute(move || alg::edge_betweenness_centrality(&g, weighted, normalized))?
         .to_py(py)
 }
 
@@ -746,7 +747,7 @@ fn eigenvector_centrality<'py>(
     #[pyo3(from_py_with = arg::tol)] tol: f64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::eigenvector_centrality(&g, weighted, max_iter, tol))
+    py.compute(move || alg::eigenvector_centrality(&g, weighted, max_iter, tol))
         .py()?
         .to_py(py)
 }
@@ -767,7 +768,7 @@ fn katz_centrality<'py>(
     normalized: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::katz_centrality(&g, alpha, beta, weighted, max_iter, tol, normalized))
+    py.compute(move || alg::katz_centrality(&g, alpha, beta, weighted, max_iter, tol, normalized))
         .py()?
         .to_py(py)
 }
@@ -785,7 +786,7 @@ fn hits<'py>(
     normalized: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::hits(&g, weighted, max_iter, tol, normalized))
+    py.compute(move || alg::hits(&g, weighted, max_iter, tol, normalized))
         .py()?
         .to_py(py)
 }
@@ -800,7 +801,7 @@ fn laplacian_centrality<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::laplacian_centrality(&g, normalized, weighted))
+    py.compute(move || alg::laplacian_centrality(&g, normalized, weighted))
         .py()?
         .to_py(py)
 }
@@ -814,7 +815,7 @@ fn voterank<'py>(
     #[pyo3(from_py_with = arg::number_of_nodes)] number_of_nodes: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::voterank(&g, number_of_nodes))
+    py.compute(move || alg::voterank(&g, number_of_nodes))?
         .to_py(py)
 }
 

@@ -22,6 +22,7 @@ mod algorithms;
 mod arg;
 mod arrow;
 mod attrs;
+mod cancel;
 mod datalog;
 mod dominators;
 mod incremental;
@@ -37,6 +38,7 @@ mod sparql;
 mod standing;
 
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
+use cancel::{Compute, Objects, dict, list};
 
 /// Exception classes of `chronograph._errors`, imported on first use.
 mod exc {
@@ -74,6 +76,8 @@ mod exc {
     pyo3::import_exception!(chronograph._errors, ParallelEdgeExistsError);
     pyo3::import_exception!(chronograph._errors, ParallelEdgeNotFoundError);
     pyo3::import_exception!(chronograph._errors, QuerySyntaxError);
+    pyo3::import_exception!(chronograph._errors, ComputationCancelledError);
+    pyo3::import_exception!(chronograph._errors, ComputationTimeoutError);
 }
 
 fn to_py_err(e: core::Error) -> PyErr {
@@ -142,6 +146,8 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::NotFastForward { name, current, new } => {
             exc::NotFastForwardError::new_err((msg, name, current, new))
         }
+        E::Cancelled { timed_out: true } => exc::ComputationTimeoutError::new_err((msg,)),
+        E::Cancelled { timed_out: false } => exc::ComputationCancelledError::new_err((msg,)),
         other => match other.kind() {
             core::ErrorKind::NotFound => exc::NotFoundError::new_err((msg,)),
             core::ErrorKind::Overflow => exc::LimitExceededError::new_err((msg,)),
@@ -295,6 +301,13 @@ impl<T> IntoPyResult<T> for core::Result<T> {
     }
 }
 
+/// What `Compute::compute` returns for a computation that can fail for reasons of its own.
+impl<T> IntoPyResult<T> for PyResult<core::Result<T>> {
+    fn py(self) -> PyResult<T> {
+        self?.map_err(to_py_err)
+    }
+}
+
 /// Validated edge weight: an `int` (not `bool`) in `0..=2**64-1`. Validation happens on the
 /// Python object before any numeric extraction.
 struct Weight(u64);
@@ -418,12 +431,13 @@ fn parse_direction(direction: &str) -> PyResult<core::Direction> {
 }
 
 fn names_to_list<'py>(py: Python<'py>, names: &[Arc<str>]) -> PyResult<Bound<'py, PyList>> {
-    PyList::new(py, names.iter().map(|n| &**n))
+    list(py, names.iter().map(|n| &**n))
 }
 
 fn groups_to_list<'py>(py: Python<'py>, groups: &[Vec<Arc<str>>]) -> PyResult<Bound<'py, PyList>> {
-    let out = PyList::empty(py);
+    let (out, mut objects) = (PyList::empty(py), Objects::default());
     for g in groups {
+        objects.next(py)?;
         out.append(names_to_list(py, g)?)?;
     }
     Ok(out)
@@ -433,7 +447,7 @@ fn edges_to_list<'py>(
     py: Python<'py>,
     edges: &[(Arc<str>, Arc<str>, u64)],
 ) -> PyResult<Bound<'py, PyList>> {
-    PyList::new(py, edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))
+    list(py, edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))
 }
 
 /// The changes between two indexes as ``{node: (old, new)}``, in ID order.
@@ -442,8 +456,9 @@ fn changes_to_dict<'py, T, V: IntoPyObject<'py>>(
     changes: Vec<core::ValueChange<T>>,
     value: impl Fn(T) -> V,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
+    let (d, mut objects) = (PyDict::new(py), Objects::default());
     for (node, old, new) in changes {
+        objects.next(py)?;
         d.set_item(&*node, (value(old), value(new)))?;
     }
     Ok(d)
@@ -554,8 +569,9 @@ fn convert_items<T>(
     items: &Bound<'_, PyAny>,
     mut convert: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
 ) -> PyResult<(Vec<T>, Option<PyErr>)> {
-    let mut out = Vec::new();
+    let (mut out, mut objects) = (Vec::new(), Objects::default());
     for item in items.try_iter()? {
+        objects.next(items.py())?;
         match item.and_then(|item| convert(&item)) {
             Ok(x) => out.push(x),
             Err(e) => return Ok((out, Some(e))),
@@ -567,8 +583,9 @@ fn convert_items<T>(
 /// Node attribute items `(node, key, value)` from ``{node: {key: value}}``, in input order, until
 /// the first conversion failure (see `PyGraph::batch`).
 fn node_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
-    let mut out = Vec::new();
+    let (mut out, mut objects) = (Vec::new(), Objects::default());
     for entry in attrs::mapping_items(values)?.iter() {
+        objects.next(values.py())?;
         let converted = (|| {
             let (node, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
             let node = check_id(&node, "node id")?;
@@ -587,8 +604,9 @@ fn node_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<NodeAttrItem>, Op
 /// Edge attribute items `(u, v, key, value)` from ``{(u, v): {key: value}}`` (see
 /// `node_attr_items`).
 fn edge_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
-    let mut out = Vec::new();
+    let (mut out, mut objects) = (Vec::new(), Objects::default());
     for entry in attrs::mapping_items(values)?.iter() {
+        objects.next(values.py())?;
         let converted = (|| {
             let (edge, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
             let (u, v) = extract_pair(&edge)?;
@@ -690,7 +708,8 @@ impl PyGraph {
         let keys = self.batch(py, converted, sentinel, empty, |g, b| {
             g.add_parallel_edges(b)
         })?;
-        names_to_list(py, &keys)
+        // Nothing stops the call any more: the edges are there.
+        PyList::new(py, keys.iter().map(|key| &**key))
     }
 
     /// Replaces the weight and/or the attributes of an existing parallel edge (None keeps the
@@ -1247,16 +1266,16 @@ impl PySnapshot {
     /// merge includes that of the version it merged: equal in every process for equal histories;
     /// the ID under which a Repository stores it.
     #[getter]
-    fn commit_id(&self, py: Python<'_>) -> String {
+    fn commit_id(&self, py: Python<'_>) -> PyResult<String> {
         let snap = self.inner.clone();
-        py.detach(move || snap.commit_id().to_string())
+        py.compute(move || snap.commit_id().to_string())
     }
 
     /// The parent version as a Snapshot, rebuilt by undoing this commit, or None for a root.
-    fn parent(&self, py: Python<'_>) -> Option<PySnapshot> {
+    fn parent(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
         let snap = self.inner.clone();
-        py.detach(move || snap.parent())
-            .map(|inner| PySnapshot { inner })
+        let parent = py.compute(move || snap.parent())?;
+        Ok(parent.map(|inner| PySnapshot { inner }))
     }
 
     /// The version ``version_id`` of this history (this version or an ancestor) as a Snapshot,
@@ -1266,7 +1285,7 @@ impl PySnapshot {
     fn ancestor(&self, py: Python<'_>, version_id: &str) -> PyResult<PySnapshot> {
         let id: core::VersionId = version_id.parse().py()?;
         let snap = self.inner.clone();
-        let inner = py.detach(move || snap.ancestor(id)).py()?;
+        let inner = py.compute(move || snap.ancestor(id)).py()?;
         Ok(PySnapshot { inner })
     }
 
@@ -1281,7 +1300,7 @@ impl PySnapshot {
     ) -> PyResult<Option<PySnapshot>> {
         let snap = self.inner.clone();
         Ok(py
-            .detach(move || snap.as_of(timestamp))
+            .compute(move || snap.as_of(timestamp))?
             .map(|inner| PySnapshot { inner }))
     }
 
@@ -1300,8 +1319,8 @@ impl PySnapshot {
     /// The commits from the root to this version as (version_id, timestamp, message), oldest
     /// first (timestamp None for commits without one).
     fn timeline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let timeline = self.inner.timeline();
-        PyList::new(
+        let timeline = py.compute(|| self.inner.timeline())?;
+        list(
             py,
             timeline
                 .iter()
@@ -1361,12 +1380,13 @@ impl PySnapshot {
     fn nodes<'py>(&self, py: Python<'py>, data: bool) -> PyResult<Bound<'py, PyList>> {
         let snap = self.inner.clone();
         if !data {
-            let nodes = py.detach(move || snap.nodes());
+            let nodes = py.compute(move || snap.nodes())?;
             return names_to_list(py, &nodes);
         }
-        let nodes = py.detach(move || snap.nodes_with_attrs());
-        let out = PyList::empty(py);
+        let nodes = py.compute(move || snap.nodes_with_attrs())?;
+        let (out, mut objects) = (PyList::empty(py), Objects::default());
         for (id, attrs) in &nodes {
+            objects.next(py)?;
             out.append((&**id, attrs_to_dict(py, attrs)?))?;
         }
         Ok(out)
@@ -1378,12 +1398,13 @@ impl PySnapshot {
     fn edges<'py>(&self, py: Python<'py>, data: bool) -> PyResult<Bound<'py, PyList>> {
         let snap = self.inner.clone();
         if !data {
-            let edges = py.detach(move || snap.edges());
+            let edges = py.compute(move || snap.edges())?;
             return edges_to_list(py, &edges);
         }
-        let edges = py.detach(move || snap.edges_with_attrs());
-        let out = PyList::empty(py);
+        let edges = py.compute(move || snap.edges_with_attrs())?;
+        let (out, mut objects) = (PyList::empty(py), Objects::default());
         for (u, v, w, attrs) in &edges {
+            objects.next(py)?;
             out.append((&**u, &**v, *w, attrs_to_dict(py, attrs)?))?;
         }
         Ok(out)
@@ -1485,9 +1506,8 @@ impl PySnapshot {
         v: &Bound<'_, PyAny>,
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let events =
-            self.inner
-                .edge_attr_history(&check_id(u, "u")?, &check_id(v, "v")?, &check_key(key)?);
+        let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, check_key(key)?);
+        let events = py.compute(|| self.inner.edge_attr_history(&u, &v, &key))?;
         history_to_list(py, &events)
     }
 
@@ -1529,8 +1549,8 @@ impl PySnapshot {
     /// The commits from the lineage root to this version as (version_id, message) pairs,
     /// oldest first. Metadata only: ancestor graph states are not retained.
     fn history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let history = self.inner.history();
-        PyList::new(
+        let history = py.compute(|| self.inner.history())?;
+        list(
             py,
             history
                 .iter()
@@ -1547,9 +1567,9 @@ impl PySnapshot {
     /// weighted edges and attributes in a canonical encoding. Messages, version IDs and lineages
     /// are not part of it, so equal content gives equal digests everywhere. Computed once, then
     /// cached.
-    fn content_digest(&self, py: Python<'_>) -> String {
+    fn content_digest(&self, py: Python<'_>) -> PyResult<String> {
         let snap = self.inner.clone();
-        py.detach(move || snap.content_digest_hex())
+        py.compute(move || snap.content_digest_hex())
     }
 
     /// Every commit on this version's history that added or removed node ``id``, oldest first,
@@ -1560,8 +1580,9 @@ impl PySnapshot {
         py: Python<'py>,
         id: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let events = self.inner.node_history(&check_id(id, "id")?);
-        PyList::new(py, events.iter().map(|(v, b, a)| (v.to_string(), *b, *a)))
+        let id = check_id(id, "id")?;
+        let events = py.compute(|| self.inner.node_history(&id))?;
+        list(py, events.iter().map(|(v, b, a)| (v.to_string(), *b, *a)))
     }
 
     /// Every commit on this version's history that added, removed or reweighted edge (u, v),
@@ -1574,19 +1595,18 @@ impl PySnapshot {
         u: &Bound<'_, PyAny>,
         v: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let events = self
-            .inner
-            .edge_history(&check_id(u, "u")?, &check_id(v, "v")?);
-        PyList::new(py, events.iter().map(|(id, b, a)| (id.to_string(), *b, *a)))
+        let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
+        let events = py.compute(|| self.inner.edge_history(&u, &v))?;
+        list(py, events.iter().map(|(id, b, a)| (id.to_string(), *b, *a)))
     }
 
     /// Canonical binary encoding of this version's content (direction, commit message and
     /// timestamp, nodes, edges, weights and attributes; not the lineage). Equal content always
     /// gives equal bytes. See the format specification in the documentation.
-    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let snap = self.inner.clone();
-        let data = py.detach(move || snap.to_bytes());
-        PyBytes::new(py, &data)
+        let data = py.compute(move || snap.to_bytes())?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Decodes ``to_bytes()`` output (any bytes-like object) into a snapshot that is the root
@@ -1621,7 +1641,7 @@ impl PySnapshot {
         let restore = py
             .import("chronograph._native")?
             .getattr("_snapshot_from_bytes")?;
-        Ok((restore, (self.to_bytes(py),)))
+        Ok((restore, (self.to_bytes(py)?,)))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1667,7 +1687,9 @@ impl PySnapshot {
 
 fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
     let bytes = buffer_bytes(py, data)?;
-    let inner = py.detach(move || core::Snapshot::from_bytes(&bytes)).py()?;
+    let inner = py
+        .compute(move || core::Snapshot::from_bytes(&bytes))
+        .py()?;
     Ok(PySnapshot { inner })
 }
 
@@ -1799,24 +1821,16 @@ impl PyPaths {
     /// Every finite distance as {node: distance}, in node ID order.
     fn distances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let me = self.inner.clone();
-        let distances = py.detach(move || me.distances());
-        let d = PyDict::new(py);
-        for (node, dist) in distances {
-            d.set_item(&*node, dist)?;
-        }
-        Ok(d)
+        let distances = py.compute(move || me.distances())?;
+        dict(py, distances.iter().map(|(node, d)| (&**node, *d)))
     }
 
     /// The shortest-path tree as {node: predecessor} for every reachable node except the root,
     /// in node ID order. With direction "reverse" the value is the next hop towards the target.
     fn tree<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let me = self.inner.clone();
-        let tree = py.detach(move || me.tree());
-        let d = PyDict::new(py);
-        for (node, pred) in tree {
-            d.set_item(&*node, &*pred)?;
-        }
-        Ok(d)
+        let tree = py.compute(move || me.tree())?;
+        dict(py, tree.iter().map(|(node, pred)| (&**node, &**pred)))
     }
 
     /// The same index (same labels, version and stats) with another update policy for future
@@ -1834,7 +1848,7 @@ impl PyPaths {
     /// lineages; SourceMissingError if the target lacks the root.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyPaths> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyPaths { inner })
     }
 
@@ -1846,7 +1860,7 @@ impl PyPaths {
         other: PyRef<'_, PyPaths>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |distance| distance)
     }
 
@@ -1958,7 +1972,7 @@ impl PyComponents {
     /// Every component as a sorted list of node IDs; components are ordered by their smallest ID.
     fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        let groups = py.detach(move || me.components());
+        let groups = py.compute(move || me.components())?;
         groups_to_list(py, &groups)
     }
 
@@ -1974,7 +1988,7 @@ impl PyComponents {
     /// isolated nodes, are incremental too.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyComponents> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyComponents { inner })
     }
 
@@ -1987,7 +2001,7 @@ impl PyComponents {
         other: PyRef<'_, PyComponents>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |name| name.to_string())
     }
 
@@ -2044,7 +2058,9 @@ type DiffLists<'py> = (
 fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
     let mut out = Vec::new();
     if let Some(items) = items {
+        let mut objects = Objects::default();
         for item in items.try_iter()? {
+            objects.next(items.py())?;
             out.push(check_id(&item?, "node id")?.into());
         }
     }
@@ -2054,7 +2070,9 @@ fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
 fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::WeightedEdge>> {
     let mut out = Vec::new();
     if let Some(items) = items {
+        let mut objects = Objects::default();
         for item in items.try_iter()? {
+            objects.next(items.py())?;
             let (u, v, w) = extract_triple(&item?)?;
             out.push((u.into(), v.into(), w));
         }
@@ -2076,7 +2094,9 @@ fn extract_node_attr_changes(
 ) -> PyResult<Vec<core::NodeAttrDiff>> {
     let mut out = Vec::new();
     if let Some(items) = items {
+        let mut objects = Objects::default();
         for item in items.try_iter()? {
+            objects.next(items.py())?;
             let item = item?;
             check_arity(
                 &item,
@@ -2099,7 +2119,9 @@ fn extract_edge_attr_changes(
 ) -> PyResult<Vec<core::EdgeAttrDiff>> {
     let mut out = Vec::new();
     if let Some(items) = items {
+        let mut objects = Objects::default();
         for item in items.try_iter()? {
+            objects.next(items.py())?;
             let item = item?;
             check_arity(
                 &item,
@@ -2131,8 +2153,9 @@ impl PyDiff {
             Some(v) => value(py, v),
             None => Ok(py.None().into_bound(py)),
         };
-        let out = PyList::empty(py);
+        let (out, mut objects) = (PyList::empty(py), Objects::default());
         for (node, key, old, new) in &self.inner.node_attr_changes {
+            objects.next(py)?;
             out.append((&**node, &**key, slot(old)?, slot(new)?))?;
         }
         Ok(out)
@@ -2147,8 +2170,9 @@ impl PyDiff {
             Some(v) => value(py, v),
             None => Ok(py.None().into_bound(py)),
         };
-        let out = PyList::empty(py);
+        let (out, mut objects) = (PyList::empty(py), Objects::default());
         for (u, v, key, old, new) in &self.inner.edge_attr_changes {
+            objects.next(py)?;
             out.append((&**u, &**v, &**key, slot(old)?, slot(new)?))?;
         }
         Ok(out)
@@ -2247,7 +2271,7 @@ impl PyDiff {
     /// (u, v, old_weight, new_weight) for edges present in both with different weights.
     #[getter]
     fn weight_changes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(
+        list(
             py,
             self.inner
                 .weight_changes
@@ -2277,9 +2301,9 @@ impl PyDiff {
     }
 
     /// The change set that undoes this one (``diff(new, old)`` for ``diff(old, new)``).
-    fn inverse(&self, py: Python<'_>) -> PyDiff {
+    fn inverse(&self, py: Python<'_>) -> PyResult<PyDiff> {
         let d = self.inner.clone();
-        PyDiff::from(py.detach(move || d.inverse()))
+        Ok(PyDiff::from(py.compute(move || d.inverse())?))
     }
 
     /// The net change of applying this change set and then ``other``, sorted like diff()
@@ -2289,7 +2313,7 @@ impl PyDiff {
     #[pyo3(signature = (other, *, directed))]
     fn then(&self, py: Python<'_>, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let inner = py.detach(move || a.then(&b, directed)).py()?;
+        let inner = py.compute(move || a.then(&b, directed)).py()?;
         Ok(PyDiff::from(inner))
     }
 
@@ -2336,7 +2360,7 @@ fn diff(
     new: PyRef<'_, PySnapshot>,
 ) -> PyResult<PyDiff> {
     let (a, b) = (old.inner.clone(), new.inner.clone());
-    let inner = py.detach(move || core::diff(&a, &b)).py()?;
+    let inner = py.compute(move || core::diff(&a, &b)).py()?;
     Ok(PyDiff::from(inner))
 }
 
@@ -2350,7 +2374,7 @@ fn diff_since_common_ancestor(
 ) -> PyResult<PyDiff> {
     let (a, b) = (ours.inner.clone(), theirs.inner.clone());
     let inner = py
-        .detach(move || core::diff_since_common_ancestor(&a, &b))
+        .compute(move || core::diff_since_common_ancestor(&a, &b))
         .py()?;
     Ok(PyDiff::from(inner))
 }
@@ -2378,7 +2402,7 @@ fn merge(
         message.to_string(),
     );
     let inner = py
-        .detach(move || match timestamp {
+        .compute(move || match timestamp {
             None => core::merge(&a, &b, &message),
             Some(t) => core::merge_at(&a, &b, &message, t),
         })
@@ -2405,7 +2429,7 @@ fn rebase(
     onto: PyRef<'_, PySnapshot>,
 ) -> PyResult<PySnapshot> {
     let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
-    let inner = py.detach(move || core::rebase(&a, &b)).py()?;
+    let inner = py.compute(move || core::rebase(&a, &b)).py()?;
     Ok(PySnapshot { inner })
 }
 
@@ -2428,7 +2452,7 @@ fn amend(
         changes.inner.clone(),
         message.to_owned(),
     );
-    let inner = py.detach(move || core::amend(&s, id, &d, &m)).py()?;
+    let inner = py.compute(move || core::amend(&s, id, &d, &m)).py()?;
     Ok(PySnapshot { inner })
 }
 
@@ -2448,7 +2472,7 @@ fn revert(
 ) -> PyResult<PySnapshot> {
     let id: core::VersionId = version_id.parse().py()?;
     let (s, m) = (snapshot.inner.clone(), message.to_owned());
-    let inner = py.detach(move || core::revert(&s, id, &m)).py()?;
+    let inner = py.compute(move || core::revert(&s, id, &m)).py()?;
     Ok(PySnapshot { inner })
 }
 
@@ -2465,7 +2489,7 @@ fn _query<'py>(
     let values = query::params(params)?;
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
     let result = py
-        .detach(move || core::query(&snap, &owned, &values))
+        .compute(move || core::query(&snap, &owned, &values))?
         .map_err(|e| query::error(text, e))?;
     Ok((result.columns, query::rows(py, &result.rows)?))
 }
@@ -2477,7 +2501,7 @@ fn bfs<'py>(
     source: &Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyList>> {
     let (snap, s) = (snapshot.inner.clone(), check_id(source, "source")?);
-    let order = py.detach(move || core::bfs(&snap, &s)).py()?;
+    let order = py.compute(move || core::bfs(&snap, &s)).py()?;
     names_to_list(py, &order)
 }
 
@@ -2489,7 +2513,7 @@ fn dfs<'py>(
     source: &Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyList>> {
     let (snap, s) = (snapshot.inner.clone(), check_id(source, "source")?);
-    let order = py.detach(move || core::dfs(&snap, &s)).py()?;
+    let order = py.compute(move || core::dfs(&snap, &s)).py()?;
     names_to_list(py, &order)
 }
 
@@ -2507,9 +2531,10 @@ fn shortest_path<'py>(
     let snap = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
     let found = if weighted {
-        py.detach(move || core::shortest_path(&snap, &s, &t)).py()?
+        py.compute(move || core::shortest_path(&snap, &s, &t))
+            .py()?
     } else {
-        py.detach(move || core::algorithms::shortest_path(&snap, &s, &t, false))
+        py.compute(move || core::algorithms::shortest_path(&snap, &s, &t, false))
             .py()?
     };
     match found {
@@ -2536,7 +2561,7 @@ fn sssp(
         .with_direction(parse_direction(direction)?);
     let (snap, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     let inner = py
-        .detach(move || core::ShortestPaths::build_with(&snap, &s, options))
+        .compute(move || core::ShortestPaths::build_with(&snap, &s, options))
         .py()?;
     Ok(PyPaths { inner })
 }
@@ -2556,7 +2581,7 @@ fn connectivity(
         .with_weak(weak);
     let snap = snapshot.inner.clone();
     let inner = py
-        .detach(move || core::Components::build_with(&snap, options))
+        .compute(move || core::Components::build_with(&snap, options))
         .py()?;
     Ok(PyComponents { inner })
 }
@@ -2569,7 +2594,7 @@ fn strongly_connected_components<'py>(
     snapshot: PyRef<'_, PySnapshot>,
 ) -> PyResult<Bound<'py, PyList>> {
     let snap = snapshot.inner.clone();
-    let groups = py.detach(move || core::strongly_connected_components(&snap));
+    let groups = py.compute(move || core::strongly_connected_components(&snap))?;
     groups_to_list(py, &groups)
 }
 
@@ -2582,7 +2607,7 @@ fn topological_sort<'py>(
     snapshot: PyRef<'_, PySnapshot>,
 ) -> PyResult<Bound<'py, PyList>> {
     let snap = snapshot.inner.clone();
-    let order = py.detach(move || core::topological_sort(&snap)).py()?;
+    let order = py.compute(move || core::topological_sort(&snap)).py()?;
     names_to_list(py, &order)
 }
 
@@ -2596,7 +2621,7 @@ fn minimum_spanning_forest<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let snap = snapshot.inner.clone();
     let forest = py
-        .detach(move || core::minimum_spanning_forest(&snap))
+        .compute(move || core::minimum_spanning_forest(&snap))
         .py()?;
     edges_to_list(py, &forest)
 }
@@ -2611,7 +2636,7 @@ fn diff_by_content(
     new: PyRef<'_, PySnapshot>,
 ) -> PyResult<PyDiff> {
     let (a, b) = (old.inner.clone(), new.inner.clone());
-    let inner = py.detach(move || core::diff_by_content(&a, &b)).py()?;
+    let inner = py.compute(move || core::diff_by_content(&a, &b)).py()?;
     Ok(PyDiff::from(inner))
 }
 
@@ -2620,8 +2645,8 @@ fn diff_by_content(
 #[pyfunction]
 fn bridges<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Bound<'py, PyList>> {
     let snap = snapshot.inner.clone();
-    let found = py.detach(move || core::bridges(&snap)).py()?;
-    PyList::new(py, found.iter().map(|(u, v)| (&**u, &**v)))
+    let found = py.compute(move || core::bridges(&snap)).py()?;
+    list(py, found.iter().map(|(u, v)| (&**u, &**v)))
 }
 
 /// Nodes whose removal disconnects their component (cut vertices), sorted. GraphKindError for
@@ -2632,7 +2657,7 @@ fn articulation_points<'py>(
     snapshot: PyRef<'_, PySnapshot>,
 ) -> PyResult<Bound<'py, PyList>> {
     let snap = snapshot.inner.clone();
-    let found = py.detach(move || core::articulation_points(&snap)).py()?;
+    let found = py.compute(move || core::articulation_points(&snap)).py()?;
     names_to_list(py, &found)
 }
 
@@ -2646,12 +2671,8 @@ fn dominator_tree<'py>(
     root: &Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (snap, r) = (snapshot.inner.clone(), check_id(root, "root")?);
-    let tree = py.detach(move || core::dominator_tree(&snap, &r)).py()?;
-    let d = PyDict::new(py);
-    for (n, idom) in &tree {
-        d.set_item(&**n, &**idom)?;
-    }
-    Ok(d)
+    let tree = py.compute(move || core::dominator_tree(&snap, &r)).py()?;
+    dict(py, tree.iter().map(|(n, idom)| (&**n, &**idom)))
 }
 
 /// PageRank (LDBC Graphalytics definition) as ((node, score) pairs sorted by node, iterations,
@@ -2670,8 +2691,8 @@ fn _pagerank<'py>(
         .with_damping(damping)
         .with_max_iterations(max_iterations)
         .with_tolerance(tolerance);
-    let pr = py.detach(move || core::pagerank(&snap, options)).py()?;
-    let scores = PyList::new(py, pr.scores().iter().map(|(n, s)| (&**n, *s)))?;
+    let pr = py.compute(move || core::pagerank(&snap, options)).py()?;
+    let scores = list(py, pr.scores().iter().map(|(n, s)| (&**n, *s)))?;
     Ok((scores, pr.iterations(), pr.converged()))
 }
 
@@ -2684,8 +2705,8 @@ fn _label_propagation<'py>(
     max_iterations: u32,
 ) -> PyResult<(Bound<'py, PyList>, u32, bool)> {
     let snap = snapshot.inner.clone();
-    let lp = py.detach(move || core::label_propagation(&snap, max_iterations));
-    let labels = PyList::new(py, lp.labels().iter().map(|(n, l)| (&**n, &**l)))?;
+    let lp = py.compute(move || core::label_propagation(&snap, max_iterations))?;
+    let labels = list(py, lp.labels().iter().map(|(n, l)| (&**n, &**l)))?;
     Ok((labels, lp.iterations(), lp.converged()))
 }
 
@@ -2786,7 +2807,7 @@ impl PyStrongComponents {
         v: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let (me, a, b) = (self.inner.clone(), check_id(u, "u")?, check_id(v, "v")?);
-        py.detach(move || me.reaches(&a, &b)).py()
+        py.compute(move || me.reaches(&a, &b)).py()
     }
 
     /// Whether the version has no directed cycle (no multi-node component and no self-loop).
@@ -2798,7 +2819,7 @@ impl PyStrongComponents {
     /// strongly_connected_components()).
     fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        let groups = py.detach(move || me.components());
+        let groups = py.compute(move || me.components())?;
         groups_to_list(py, &groups)
     }
 
@@ -2814,7 +2835,7 @@ impl PyStrongComponents {
     /// or the component is recomputed locally).
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyStrongComponents> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyStrongComponents { inner })
     }
 
@@ -2827,7 +2848,7 @@ impl PyStrongComponents {
         other: PyRef<'_, PyStrongComponents>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |name| name.to_string())
     }
 
@@ -2862,7 +2883,7 @@ fn strong_components(
 ) -> PyResult<PyStrongComponents> {
     let (snap, policy) = (snapshot.inner.clone(), parse_policy(policy)?);
     let inner = py
-        .detach(move || core::StrongComponents::build_with(&snap, policy))
+        .compute(move || core::StrongComponents::build_with(&snap, policy))
         .py()?;
     Ok(PyStrongComponents { inner })
 }
@@ -2951,11 +2972,8 @@ impl PyTriangles {
 
     /// {node: triangle count} for every node.
     fn node_triangles<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (n, t) in self.inner.node_triangles() {
-            d.set_item(&*n, t)?;
-        }
-        Ok(d)
+        let counts = py.compute(|| self.inner.node_triangles())?;
+        dict(py, counts.iter().map(|(n, t)| (&**n, *t)))
     }
 
     /// The same index with another update policy for future at() calls. O(1).
@@ -2969,7 +2987,7 @@ impl PyTriangles {
     /// the "dynamic" policy removals are too.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyTriangles> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyTriangles { inner })
     }
 
@@ -2981,7 +2999,7 @@ impl PyTriangles {
         other: PyRef<'_, PyTriangles>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |count| count)
     }
 
@@ -3015,7 +3033,7 @@ fn triangles(
 ) -> PyResult<PyTriangles> {
     let (snap, policy) = (snapshot.inner.clone(), parse_policy(policy)?);
     let inner = py
-        .detach(move || core::Triangles::build_with(&snap, policy))
+        .compute(move || core::Triangles::build_with(&snap, policy))
         .py()?;
     Ok(PyTriangles { inner })
 }
@@ -3105,11 +3123,8 @@ impl PyCoreNumbers {
 
     /// {node: core number} for every node.
     fn core_numbers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (n, c) in self.inner.core_numbers() {
-            d.set_item(&*n, c)?;
-        }
-        Ok(d)
+        let cores = py.compute(|| self.inner.core_numbers())?;
+        dict(py, cores.iter().map(|(n, c)| (&**n, *c)))
     }
 
     /// The same index with another update policy for future at() calls.
@@ -3123,7 +3138,7 @@ impl PyCoreNumbers {
     /// the "dynamic" policy removals are too.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyCoreNumbers> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyCoreNumbers { inner })
     }
 
@@ -3135,7 +3150,7 @@ impl PyCoreNumbers {
         other: PyRef<'_, PyCoreNumbers>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |core| core)
     }
 
@@ -3169,7 +3184,7 @@ fn core_numbers(
 ) -> PyResult<PyCoreNumbers> {
     let (snap, policy) = (snapshot.inner.clone(), parse_policy(policy)?);
     let inner = py
-        .detach(move || core::CoreNumbers::build_with(&snap, policy))
+        .compute(move || core::CoreNumbers::build_with(&snap, policy))
         .py()?;
     Ok(PyCoreNumbers { inner })
 }
@@ -3278,7 +3293,7 @@ impl PyMaxFlow {
     /// was removed.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyMaxFlow> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyMaxFlow { inner })
     }
 
@@ -3291,7 +3306,7 @@ impl PyMaxFlow {
         other: PyRef<'_, PyMaxFlow>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |side| side)
     }
 
@@ -3333,7 +3348,7 @@ fn max_flow(
     let (s, t) = (check_id(source, "source")?, check_id(sink, "sink")?);
     let policy = parse_policy(policy)?;
     let inner = py
-        .detach(move || core::MaxFlow::build_with(&snap, &s, &t, policy))
+        .compute(move || core::MaxFlow::build_with(&snap, &s, &t, policy))
         .py()?;
     Ok(PyMaxFlow { inner })
 }

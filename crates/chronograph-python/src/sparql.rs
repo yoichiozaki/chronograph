@@ -7,6 +7,7 @@ use core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
+use crate::cancel::Compute;
 use crate::{PyGraph, PySnapshot, arg, query::error, to_py_err};
 
 fn invalid(message: String) -> PyErr {
@@ -61,7 +62,7 @@ fn _sparql_query<'py>(
     };
     let (s, owned) = (snapshot.inner.clone(), text.to_owned());
     let result = py
-        .detach(move || sparql::query(&s, &owned, &options))
+        .compute(move || sparql::query(&s, &owned, &options))?
         .map_err(|e| error(text, e))?;
     match result {
         QueryResult::Solutions(sol) => {

@@ -16,6 +16,7 @@ use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
 };
 
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, check_id, exc, quoted, type_name};
 
 fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
@@ -415,7 +416,7 @@ pub(crate) fn linear_program(
         lp.add_constraint(entries, rel, rhs).py()?;
     }
     let options = LpOptions::new().with_float_guidance(float_guidance);
-    let solution = py.detach(move || lp.solve_with(options)).py()?;
+    let solution = py.compute(move || lp.solve_with(options)).py()?;
     lp_result(py, &solution)
 }
 
@@ -600,7 +601,7 @@ pub(crate) fn multicommodity_flow(
     }
     let snap = snapshot.inner.clone();
     let result = py
-        .detach(move || solve_flow(&snap, &list, objective))
+        .compute(move || solve_flow(&snap, &list, objective))
         .py()?;
     flow_result(py, &result)
 }

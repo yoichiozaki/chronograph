@@ -12,6 +12,7 @@ use super::advanced::mapping_pairs;
 use super::{
     Out, ToPy, dict_items, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result,
 };
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id, extract_pair};
 
 macro_rules! plain {
@@ -20,7 +21,7 @@ macro_rules! plain {
         #[pyfunction]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g)).py()?.to_py(py)
         }
     };
 }
@@ -31,7 +32,7 @@ macro_rules! infallible {
         #[pyfunction]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g)).to_py(py)
+            py.compute(move || alg::$name(&g))?.to_py(py)
         }
     };
 }
@@ -47,7 +48,7 @@ macro_rules! with_nodes {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let v = ids(nodes, $arg)?;
-            py.detach(move || alg::$name(&g, &refs(&v))).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &refs(&v))).py()?.to_py(py)
         }
     };
 }
@@ -63,7 +64,7 @@ macro_rules! weighted {
             weighted: bool,
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g, weighted)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
         }
     };
 }
@@ -79,7 +80,7 @@ macro_rules! optional_k {
             #[pyo3(from_py_with = arg::k)] k: Option<usize>,
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g, k)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, k)).py()?.to_py(py)
         }
     };
 }
@@ -96,7 +97,7 @@ macro_rules! optional_node {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let v = opt_id($arg, stringify!($arg))?;
-            py.detach(move || alg::$name(&g, v.as_deref())).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, v.as_deref())).py()?.to_py(py)
         }
     };
 }
@@ -122,7 +123,7 @@ fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
 #[pyo3(name = "triangles")]
 fn static_triangles<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::triangles(&g)).py()?.to_py(py)
+    py.compute(move || alg::triangles(&g)).py()?.to_py(py)
 }
 
 /// Local clustering coefficient of every node (Onnela weighted variant when ``weighted``;
@@ -131,7 +132,7 @@ fn static_triangles<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Ou
 #[pyo3(signature = (snapshot, *, weighted = false))]
 fn clustering<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>, weighted: bool) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::clustering(&g, weighted)).to_py(py)
+    py.compute(move || alg::clustering(&g, weighted))?.to_py(py)
 }
 
 /// Mean clustering coefficient (over nodes with nonzero coefficient unless ``count_zeros``).
@@ -144,7 +145,7 @@ fn average_clustering(
     count_zeros: bool,
 ) -> PyResult<f64> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::average_clustering(&g, weighted, count_zeros))
+    py.compute(move || alg::average_clustering(&g, weighted, count_zeros))
         .py()
 }
 
@@ -177,7 +178,7 @@ fn average_neighbor_degree<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (source.to_owned(), target.to_owned());
-    py.detach(move || alg::average_neighbor_degree(&g, &s, &t, weighted))
+    py.compute(move || alg::average_neighbor_degree(&g, &s, &t, weighted))
         .py()?
         .to_py(py)
 }
@@ -194,7 +195,7 @@ fn average_degree_connectivity<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (source.to_owned(), target.to_owned());
-    py.detach(move || alg::average_degree_connectivity(&g, &s, &t, weighted))
+    py.compute(move || alg::average_degree_connectivity(&g, &s, &t, weighted))
         .py()?
         .to_py(py)
 }
@@ -212,7 +213,7 @@ fn common_neighbors<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (a, b) = (check_id(u, "u")?, check_id(v, "v")?);
-    py.detach(move || alg::common_neighbors(&g, &a, &b))
+    py.compute(move || alg::common_neighbors(&g, &a, &b))
         .py()?
         .to_py(py)
 }
@@ -229,7 +230,7 @@ macro_rules! pair_scores {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let p = pairs.map(self::pairs).transpose()?;
-            py.detach(move || {
+            py.compute(move || {
                 let r = p.as_deref().map(pair_refs);
                 alg::$name(&g, r.as_deref())
             })
@@ -267,7 +268,7 @@ fn common_neighbor_centrality<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let p = pairs.map(self::pairs).transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let r = p.as_deref().map(pair_refs);
         alg::common_neighbor_centrality(&g, r.as_deref(), alpha)
     })
@@ -298,7 +299,7 @@ fn simrank_similarity<'py>(
         }
     }
     let all = py
-        .detach(move || {
+        .compute(move || {
             alg::simrank_similarity(&g, importance_factor, max_iterations, tolerance, weighted)
         })
         .py()?;
@@ -341,7 +342,7 @@ fn degree_assortativity_coefficient(
 ) -> PyResult<f64> {
     let g = snapshot.inner.clone();
     let (a, b) = (x.to_owned(), y.to_owned());
-    py.detach(move || alg::degree_assortativity_coefficient(&g, &a, &b, weighted))
+    py.compute(move || alg::degree_assortativity_coefficient(&g, &a, &b, weighted))
         .py()
 }
 
@@ -358,7 +359,7 @@ fn numeric_assortativity_coefficient(
         map.insert(check_id(&k, "node")?, arg::read(&v, &"a value in values")?);
     }
     let g = snapshot.inner.clone();
-    Ok(py.detach(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied())))
+    Ok(py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))?)
 }
 
 /// Attribute assortativity of the categorical node ``labels`` (a mapping from node to any
@@ -383,7 +384,8 @@ fn attribute_assortativity_coefficient(
         map.insert(check_id(&k, "node")?, id);
     }
     let g = snapshot.inner.clone();
-    Ok(py.detach(move || alg::attribute_assortativity_coefficient(&g, |id| map.get(id).copied())))
+    Ok(py
+        .compute(move || alg::attribute_assortativity_coefficient(&g, |id| map.get(id).copied()))?)
 }
 
 plain!(
@@ -403,13 +405,13 @@ fn reciprocity<'py>(
     let g = snapshot.inner.clone();
     let Some(nodes) = nodes else {
         return py
-            .detach(move || alg::overall_reciprocity(&g))
+            .compute(move || alg::overall_reciprocity(&g))
             .py()?
             .to_py(py);
     };
     let single = nodes.is_instance_of::<PyString>();
     let wanted = one_or_many(nodes, "nodes")?;
-    let all = py.detach(move || alg::reciprocity(&g)).py()?;
+    let all = py.compute(move || alg::reciprocity(&g)).py()?;
     let mut out: alg::NodeMap<Option<f64>> = alg::NodeMap::new();
     for id in &wanted {
         match all.get_key_value(id.as_str()) {
@@ -438,7 +440,7 @@ fn is_k_regular(
     #[pyo3(from_py_with = arg::k)] k: usize,
 ) -> PyResult<bool> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::is_k_regular(&g, k)).py()
+    py.compute(move || alg::is_k_regular(&g, k)).py()
 }
 
 infallible!(
@@ -483,7 +485,7 @@ fn all_topological_sorts<'py>(
     #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::all_topological_sorts(&g, limit))
+    py.compute(move || alg::all_topological_sorts(&g, limit))
         .py()?
         .to_py(py)
 }
@@ -509,7 +511,7 @@ fn transitive_closure(
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(snapshot_result(
-        py.detach(move || alg::transitive_closure(&g, reflexive))
+        py.compute(move || alg::transitive_closure(&g, reflexive))
             .py()?,
     ))
 }
@@ -519,7 +521,7 @@ fn transitive_closure(
 fn transitive_reduction(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(snapshot_result(
-        py.detach(move || alg::transitive_reduction(&g)).py()?,
+        py.compute(move || alg::transitive_reduction(&g)).py()?,
     ))
 }
 
@@ -533,7 +535,7 @@ fn lowest_common_ancestor<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (a, b) = (check_id(u, "u")?, check_id(v, "v")?);
-    py.detach(move || alg::lowest_common_ancestor(&g, &a, &b))
+    py.compute(move || alg::lowest_common_ancestor(&g, &a, &b))
         .py()?
         .to_py(py)
 }
@@ -548,7 +550,7 @@ fn all_pairs_lowest_common_ancestor<'py>(
     let g = snapshot.inner.clone();
     let p = self::pairs(pairs)?;
     let found = py
-        .detach(move || alg::all_pairs_lowest_common_ancestor(&g, &pair_refs(&p)))
+        .compute(move || alg::all_pairs_lowest_common_ancestor(&g, &pair_refs(&p)))
         .py()?;
     let d = PyDict::new(py);
     for ((u, v), w) in &found {
@@ -572,7 +574,7 @@ fn is_d_separator(
         one_or_many(y, "y")?,
         one_or_many(z, "z")?,
     );
-    py.detach(move || alg::is_d_separator(&g, &refs(&a), &refs(&b), &refs(&c)))
+    py.compute(move || alg::is_d_separator(&g, &refs(&a), &refs(&b), &refs(&c)))
         .py()
 }
 
@@ -596,7 +598,7 @@ fn find_minimal_d_separator<'py>(
     let res = restricted
         .map(|v| one_or_many(v, "restricted"))
         .transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let r = res.as_deref().map(refs);
         alg::find_minimal_d_separator(&g, &refs(&a), &refs(&b), &refs(&inc), r.as_deref())
     })
@@ -629,7 +631,7 @@ fn is_minimal_d_separator(
     let res = restricted
         .map(|v| one_or_many(v, "restricted"))
         .transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let r = res.as_deref().map(refs);
         alg::is_minimal_d_separator(
             &g,
@@ -662,7 +664,7 @@ fn simple_cycles<'py>(
     #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::simple_cycles(&g, length_bound, limit))
+    py.compute(move || alg::simple_cycles(&g, length_bound, limit))?
         .to_py(py)
 }
 
@@ -717,7 +719,7 @@ fn all_simple_paths<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, one_or_many(target, "target")?);
-    py.detach(move || alg::all_simple_paths(&g, &s, &refs(&t), cutoff))
+    py.compute(move || alg::all_simple_paths(&g, &s, &refs(&t), cutoff))
         .py()?
         .to_py(py)
 }
@@ -731,7 +733,7 @@ fn is_simple_path(
 ) -> PyResult<bool> {
     let g = snapshot.inner.clone();
     let v = ids(nodes, "nodes")?;
-    Ok(py.detach(move || alg::is_simple_path(&g, &refs(&v))))
+    Ok(py.compute(move || alg::is_simple_path(&g, &refs(&v)))?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -771,7 +773,7 @@ fn number_of_spanning_trees(
 ) -> PyResult<f64> {
     let g = snapshot.inner.clone();
     let r = opt_id(root, "root")?;
-    py.detach(move || alg::number_of_spanning_trees(&g, r.as_deref(), weighted))
+    py.compute(move || alg::number_of_spanning_trees(&g, r.as_deref(), weighted))
         .py()
 }
 
@@ -799,7 +801,7 @@ fn steiner_tree<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (t, m) = (ids(terminals, "terminals")?, method.to_owned());
-    py.detach(move || alg::steiner_tree(&g, &refs(&t), Some(&m)))
+    py.compute(move || alg::steiner_tree(&g, &refs(&t), Some(&m)))
         .py()?
         .to_py(py)
 }
@@ -817,7 +819,7 @@ fn max_weight_matching<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::max_weight_matching(&g, maxcardinality, weighted))
+    py.compute(move || alg::max_weight_matching(&g, maxcardinality, weighted))
         .py()?
         .to_py(py)
 }
@@ -843,7 +845,7 @@ macro_rules! matching_check {
         fn $name(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>, matching: &Bound<'_, PyAny>) -> PyResult<bool> {
             let g = snapshot.inner.clone();
             let m = matching_pairs(matching)?;
-            py.detach(move || alg::$name(&g, &pair_refs(&m))).py()
+            py.compute(move || alg::$name(&g, &pair_refs(&m))).py()
         }
     };
 }
@@ -890,7 +892,7 @@ macro_rules! with_top {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let top = top_nodes.map(|t| ids(t, "top_nodes")).transpose()?;
-            py.detach(move || {
+            py.compute(move || {
                 let t = top.as_deref().map(refs);
                 alg::$name(&g, t.as_deref())
             })
@@ -921,7 +923,7 @@ fn bipartite_vertex_cover<'py>(
     let g = snapshot.inner.clone();
     let m = matching_pairs(matching)?;
     let top = top_nodes.map(|t| ids(t, "top_nodes")).transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let t = top.as_deref().map(refs);
         alg::bipartite_vertex_cover(&g, &pair_refs(&m), t.as_deref())
     })
@@ -940,7 +942,7 @@ fn minimum_weight_full_matching<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let top = top_nodes.map(|t| ids(t, "top_nodes")).transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let t = top.as_deref().map(refs);
         alg::minimum_weight_full_matching(&g, t.as_deref(), weighted)
     })
@@ -961,7 +963,7 @@ fn bipartite_projected_graph(
     let g = snapshot.inner.clone();
     let v = ids(nodes, "nodes")?;
     Ok(snapshot_result(
-        py.detach(move || alg::bipartite_projected_graph(&g, &refs(&v), weighted))
+        py.compute(move || alg::bipartite_projected_graph(&g, &refs(&v), weighted))
             .py()?,
     ))
 }
@@ -1003,7 +1005,7 @@ fn greedy_color<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let s = strategy.to_owned();
-    py.detach(move || alg::greedy_color(&g, &s, seed))
+    py.compute(move || alg::greedy_color(&g, &s, seed))
         .py()?
         .to_py(py)
 }
@@ -1020,7 +1022,7 @@ fn is_proper_coloring(
         items.push((check_id(&k, "node")?, arg::read(&v, &"a color")?));
     }
     let g = snapshot.inner.clone();
-    py.detach(move || {
+    py.compute(move || {
         let refs: Vec<(&str, usize)> = items.iter().map(|(a, c)| (a.as_str(), *c)).collect();
         alg::is_proper_coloring(&g, &refs)
     })
@@ -1050,7 +1052,7 @@ fn maximal_independent_set<'py>(
         .map(|n| ids(n, "nodes"))
         .transpose()?
         .unwrap_or_default();
-    py.detach(move || alg::maximal_independent_set(&g, &refs(&v), seed))
+    py.compute(move || alg::maximal_independent_set(&g, &refs(&v), seed))
         .py()?
         .to_py(py)
 }
@@ -1132,7 +1134,7 @@ fn k_truss<'py>(
     #[pyo3(from_py_with = arg::k)] k: usize,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::k_truss(&g, k)).py()?.to_py(py)
+    py.compute(move || alg::k_truss(&g, k)).py()?.to_py(py)
 }
 
 /// ``(density, nodes)`` of a dense subgraph (Charikar peeling; Greedy++ with more
@@ -1145,7 +1147,7 @@ fn densest_subgraph<'py>(
     #[pyo3(from_py_with = arg::iterations)] iterations: usize,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::densest_subgraph(&g, iterations))
+    py.compute(move || alg::densest_subgraph(&g, iterations))
         .py()?
         .to_py(py)
 }
@@ -1165,7 +1167,7 @@ macro_rules! source_sink {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let (s, t) = (check_id(source, "source")?, check_id(sink, "sink")?);
-            py.detach(move || alg::$core(&g, &s, &t)).py()?.to_py(py)
+            py.compute(move || alg::$core(&g, &s, &t)).py()?.to_py(py)
         }
     };
 }
@@ -1204,7 +1206,7 @@ macro_rules! optional_pair {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let (a, b) = (opt_id(s, "s")?, opt_id(t, "t")?);
-            py.detach(move || alg::$name(&g, a.as_deref(), b.as_deref()))
+            py.compute(move || alg::$name(&g, a.as_deref(), b.as_deref()))
                 .py()?
                 .to_py(py)
         }
@@ -1264,7 +1266,7 @@ fn min_cost_flow<'py>(
     }
     let g = snapshot.inner.clone();
     let directed = g.is_directed();
-    py.detach(move || {
+    py.compute(move || {
         // A key that names no edge would be ignored, leaving that capacity unbounded.
         for (u, v) in &keys {
             g.weight(u, v)?;
@@ -1311,7 +1313,7 @@ macro_rules! cut_measure {
             let g = snapshot.inner.clone();
             let s = ids(S, "S")?;
             let t = T.map(|t| ids(t, "T")).transpose()?;
-            py.detach(move || {
+            py.compute(move || {
                 let tr = t.as_deref().map(refs);
                 alg::$name(&g, &refs(&s), tr.as_deref(), weighted)
             })
@@ -1354,7 +1356,7 @@ fn volume<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let s = ids(S, "S")?;
-    py.detach(move || alg::volume(&g, &refs(&s), weighted))
+    py.compute(move || alg::volume(&g, &refs(&s), weighted))
         .py()?
         .to_py(py)
 }
@@ -1367,7 +1369,7 @@ macro_rules! set_measure {
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>, S: &Bound<'_, PyAny>) -> Out<'py> {
             let g = snapshot.inner.clone();
             let s = ids(S, "S")?;
-            py.detach(move || alg::$name(&g, &refs(&s))).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &refs(&s))).py()?.to_py(py)
         }
     };
 }
@@ -1396,7 +1398,7 @@ macro_rules! boundary {
             let g = snapshot.inner.clone();
             let s = ids(S, "S")?;
             let t = T.map(|t| ids(t, "T")).transpose()?;
-            py.detach(move || {
+            py.compute(move || {
                 let tr = t.as_deref().map(refs);
                 alg::$name(&g, &refs(&s), tr.as_deref())
             })

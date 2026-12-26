@@ -6,6 +6,7 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, to_py_err};
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
@@ -20,7 +21,7 @@ impl PyPageRankIndex {
     /// The index for ``target``, any version of the same lineage (LineageError otherwise).
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<Self> {
         let (index, target) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || index.at(&target)).py()?;
+        let inner = py.compute(move || index.at(&target)).py()?;
         Ok(PyPageRankIndex { inner })
     }
 
@@ -126,7 +127,7 @@ pub(crate) fn pagerank_index(
 ) -> PyResult<PyPageRankIndex> {
     let snap = snapshot.inner.clone();
     let inner = py
-        .detach(move || core::PageRankIndex::build(&snap, damping, tolerance))
+        .compute(move || core::PageRankIndex::build(&snap, damping, tolerance))
         .py()?;
     Ok(PyPageRankIndex { inner })
 }
@@ -212,7 +213,7 @@ impl PyLocalIndex {
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let d = PyDict::new(py);
-        for (node, old, new) in py.detach(move || a.diff(&b)).py()? {
+        for (node, old, new) in py.compute(move || a.diff(&b)).py()? {
             d.set_item(&*node, (value_to_py(py, &old)?, value_to_py(py, &new)?))?;
         }
         Ok(d)

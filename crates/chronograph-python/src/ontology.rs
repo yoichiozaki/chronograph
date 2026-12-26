@@ -12,6 +12,7 @@ use core::ontology::{
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::cancel::Compute;
 use crate::datalog::datalog_stats;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, to_py_err};
@@ -105,56 +106,56 @@ impl PyReasoner {
         datalog_stats(py, self.inner.stats())
     }
 
-    fn triples(&self, py: Python<'_>) -> Vec<Triple> {
+    fn triples(&self, py: Python<'_>) -> PyResult<Vec<Triple>> {
         let me = self.inner.clone();
-        py.detach(move || me.triples())
+        py.compute(move || me.triples())
     }
 
-    fn inferred(&self, py: Python<'_>) -> Vec<Triple> {
+    fn inferred(&self, py: Python<'_>) -> PyResult<Vec<Triple>> {
         let me = self.inner.clone();
-        py.detach(move || me.inferred())
+        py.compute(move || me.inferred())
     }
 
     fn contains(&self, s: &str, p: &str, o: &str) -> bool {
         self.inner.contains(s, p, o)
     }
 
-    fn classes(&self, py: Python<'_>) -> Vec<String> {
+    fn classes(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let me = self.inner.clone();
-        py.detach(move || me.classes())
+        py.compute(move || me.classes())
     }
 
     fn is_subclass(&self, a: &str, b: &str) -> bool {
         self.inner.is_subclass(a, b)
     }
 
-    fn superclasses(&self, py: Python<'_>, c: &str) -> Vec<String> {
+    fn superclasses(&self, py: Python<'_>, c: &str) -> PyResult<Vec<String>> {
         let (me, c) = (self.inner.clone(), c.to_owned());
-        py.detach(move || me.superclasses(&c))
+        py.compute(move || me.superclasses(&c))
     }
 
-    fn subsumptions(&self, py: Python<'_>) -> Vec<(String, String)> {
+    fn subsumptions(&self, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
         let me = self.inner.clone();
-        py.detach(move || me.subsumptions())
+        py.compute(move || me.subsumptions())
     }
 
-    fn equivalent_classes(&self, py: Python<'_>) -> Vec<Vec<String>> {
+    fn equivalent_classes(&self, py: Python<'_>) -> PyResult<Vec<Vec<String>>> {
         let me = self.inner.clone();
-        py.detach(move || me.equivalent_classes())
+        py.compute(move || me.equivalent_classes())
     }
 
-    fn unsatisfiable_classes(&self, py: Python<'_>) -> Vec<String> {
+    fn unsatisfiable_classes(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let me = self.inner.clone();
-        py.detach(move || me.unsatisfiable_classes())
+        py.compute(move || me.unsatisfiable_classes())
     }
 
     fn is_unsatisfiable(&self, c: &str) -> bool {
         self.inner.is_unsatisfiable(c)
     }
 
-    fn inconsistencies(&self, py: Python<'_>) -> Vec<(String, Vec<String>)> {
+    fn inconsistencies(&self, py: Python<'_>) -> PyResult<Vec<(String, Vec<String>)>> {
         let me = self.inner.clone();
-        py.detach(move || inconsistency_tuples(me.inconsistencies()))
+        py.compute(move || inconsistency_tuples(me.inconsistencies()))
     }
 
     /// ``(version_id, added, removed)`` from this version to ``other``.
@@ -164,7 +165,7 @@ impl PyReasoner {
         other: PyRef<'_, PyReasoner>,
     ) -> PyResult<(String, EntailmentTuple, EntailmentTuple)> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let c = py.detach(move || a.changes(&b)).py()?;
+        let c = py.compute(move || a.changes(&b)).py()?;
         Ok((
             c.version_id.to_string(),
             entailment_tuple(c.added),
@@ -180,12 +181,12 @@ impl PyReasoner {
         o: &str,
     ) -> PyResult<Option<Vec<StepTuple>>> {
         let (me, s, p, o) = (self.inner.clone(), s.to_owned(), p.to_owned(), o.to_owned());
-        py.detach(move || me.explain(&s, &p, &o)).py().map(steps)
+        py.compute(move || me.explain(&s, &p, &o)).py().map(steps)
     }
 
     fn explain_unsatisfiable(&self, py: Python<'_>, c: &str) -> PyResult<Option<Vec<StepTuple>>> {
         let (me, c) = (self.inner.clone(), c.to_owned());
-        py.detach(move || me.explain_unsatisfiable(&c))
+        py.compute(move || me.explain_unsatisfiable(&c))
             .py()
             .map(steps)
     }
@@ -198,7 +199,7 @@ impl PyReasoner {
     ) -> PyResult<Option<Vec<StepTuple>>> {
         let me = self.inner.clone();
         let i = Inconsistency::new(rule, terms);
-        py.detach(move || me.explain_inconsistency(&i))
+        py.compute(move || me.explain_inconsistency(&i))
             .py()
             .map(steps)
     }
@@ -206,7 +207,7 @@ impl PyReasoner {
     #[pyo3(signature = (message = ""))]
     fn materialize(&self, py: Python<'_>, message: &str) -> PyResult<PySnapshot> {
         let (me, message) = (self.inner.clone(), message.to_owned());
-        let inner = py.detach(move || me.materialize(&message)).py()?;
+        let inner = py.compute(move || me.materialize(&message)).py()?;
         Ok(PySnapshot { inner })
     }
 
@@ -218,14 +219,14 @@ impl PyReasoner {
     ) -> PyResult<PySnapshot> {
         let (me, message) = (self.inner.clone(), message.to_owned());
         let inner = py
-            .detach(move || me.materialize_into(graph.as_deref(), &message))
+            .compute(move || me.materialize_into(graph.as_deref(), &message))
             .py()?;
         Ok(PySnapshot { inner })
     }
 
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyReasoner> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyReasoner { inner })
     }
 
@@ -255,7 +256,7 @@ fn _ontology_reasoner(
         .with_max_work(max_work);
     let snap = snapshot.inner.clone();
     let inner = py
-        .detach(move || Reasoner::build_on(&snap, &graphs, profile, options))
+        .compute(move || Reasoner::build_on(&snap, &graphs, profile, options))?
         .map_err(to_py_err)?;
     Ok(PyReasoner { inner })
 }
@@ -324,7 +325,7 @@ fn _ontology_align(
         .with_structural(structural)
         .with_properties(properties)
         .with_subsumptions(subsumptions);
-    let found = py.detach(move || align(&a, &b, &options)).py()?;
+    let found = py.compute(move || align(&a, &b, &options)).py()?;
     Ok(found.iter().map(correspondence_tuple).collect())
 }
 
@@ -423,7 +424,7 @@ fn _ontology_repair(
     let alignment = alignment_arg(alignment)?;
     let options = repair_options(method, profile, exact_limit, max_nodes)?;
     let r = py
-        .detach(move || repair(&a, &b, &alignment, &options))
+        .compute(move || repair(&a, &b, &alignment, &options))
         .py()?;
     Ok(repair_tuple(r))
 }
@@ -468,7 +469,7 @@ fn _ontology_integrate<'py>(
         .with_provenance(provenance)
         .with_message(message);
     let out = py
-        .detach(move || integrate(&a, &b, &alignment, &options))
+        .compute(move || integrate(&a, &b, &alignment, &options))
         .py()?;
     let r = &out.report;
     let report = PyDict::new(py);
@@ -523,7 +524,7 @@ fn _ontology_generate(
         .with_structure_noise(structure_noise)
         .with_drop(drop, extra)
         .with_disjointness(disjointness);
-    let pair = py.detach(move || generate_pair(seed, &options)).py()?;
+    let pair = py.compute(move || generate_pair(seed, &options)).py()?;
     Ok((
         PySnapshot { inner: pair.a },
         PySnapshot { inner: pair.b },

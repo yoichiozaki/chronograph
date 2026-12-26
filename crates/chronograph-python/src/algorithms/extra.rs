@@ -11,6 +11,7 @@ use pyo3::types::PyDict;
 
 use super::advanced::mapping_pairs;
 use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 // ---------------------------------------------------------------------------------------------
@@ -25,7 +26,7 @@ fn is_partition<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let c = groups(communities, "communities")?;
-    py.detach(move || alg::is_partition(&g, &group_refs(&c)))
+    py.compute(move || alg::is_partition(&g, &group_refs(&c)))
         .py()?
         .to_py(py)
 }
@@ -42,7 +43,7 @@ fn modularity<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let c = groups(communities, "communities")?;
-    py.detach(move || alg::modularity(&g, &group_refs(&c), resolution, weighted))
+    py.compute(move || alg::modularity(&g, &group_refs(&c), resolution, weighted))
         .py()?
         .to_py(py)
 }
@@ -56,7 +57,7 @@ fn partition_quality<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let c = groups(communities, "communities")?;
-    py.detach(move || alg::partition_quality(&g, &group_refs(&c)))
+    py.compute(move || alg::partition_quality(&g, &group_refs(&c)))
         .py()?
         .to_py(py)
 }
@@ -73,7 +74,7 @@ fn louvain_communities<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::louvain_communities(&g, resolution, threshold, seed, weighted))
+    py.compute(move || alg::louvain_communities(&g, resolution, threshold, seed, weighted))
         .py()?
         .to_py(py)
 }
@@ -90,7 +91,7 @@ fn greedy_modularity_communities<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::greedy_modularity_communities(&g, resolution, cutoff, best_n, weighted))
+    py.compute(move || alg::greedy_modularity_communities(&g, resolution, cutoff, best_n, weighted))
         .py()?
         .to_py(py)
 }
@@ -102,7 +103,7 @@ fn label_propagation_communities<'py>(
     snapshot: PyRef<'_, PySnapshot>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::label_propagation_communities(&g))
+    py.compute(move || alg::label_propagation_communities(&g))
         .py()?
         .to_py(py)
 }
@@ -117,7 +118,7 @@ fn asyn_lpa_communities<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::asyn_lpa_communities(&g, seed, weighted))
+    py.compute(move || alg::asyn_lpa_communities(&g, seed, weighted))
         .py()?
         .to_py(py)
 }
@@ -132,7 +133,7 @@ fn fast_label_propagation_communities<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::fast_label_propagation_communities(&g, seed, weighted))
+    py.compute(move || alg::fast_label_propagation_communities(&g, seed, weighted))
         .py()?
         .to_py(py)
 }
@@ -145,7 +146,7 @@ fn k_clique_communities<'py>(
     #[pyo3(from_py_with = arg::k)] k: usize,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::k_clique_communities(&g, k))
+    py.compute(move || alg::k_clique_communities(&g, k))
         .py()?
         .to_py(py)
 }
@@ -161,7 +162,7 @@ fn girvan_newman<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let levels = levels.unwrap_or(usize::MAX);
-    py.detach(move || alg::girvan_newman(&g, levels, weighted))
+    py.compute(move || alg::girvan_newman(&g, levels, weighted))
         .py()?
         .to_py(py)
 }
@@ -205,7 +206,7 @@ fn kernighan_lin_bisection<'py>(
             Some(a)
         }
     };
-    py.detach(move || {
+    py.compute(move || {
         let side = side.as_deref().map(refs);
         alg::kernighan_lin_bisection(&g, side.as_deref(), max_iter, seed, weighted)
     })
@@ -226,7 +227,7 @@ fn is_isomorphic<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
-    py.detach(move || alg::is_isomorphic(&a, &b, weighted))
+    py.compute(move || alg::is_isomorphic(&a, &b, weighted))
         .py()?
         .to_py(py)
 }
@@ -241,7 +242,7 @@ fn find_isomorphism<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
-    py.detach(move || alg::find_isomorphism(&a, &b, weighted))
+    py.compute(move || alg::find_isomorphism(&a, &b, weighted))
         .py()?
         .to_py(py)
 }
@@ -257,7 +258,7 @@ fn all_isomorphisms<'py>(
     #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
-    py.detach(move || alg::all_isomorphisms(&a, &b, weighted, limit))
+    py.compute(move || alg::all_isomorphisms(&a, &b, weighted, limit))
         .py()?
         .to_py(py)
 }
@@ -274,7 +275,7 @@ fn subgraph_isomorphisms<'py>(
     #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let (h, p) = (host.inner.clone(), pattern.inner.clone());
-    py.detach(move || alg::subgraph_isomorphisms(&h, &p, induced, weighted, limit))
+    py.compute(move || alg::subgraph_isomorphisms(&h, &p, induced, weighted, limit))
         .py()?
         .to_py(py)
 }
@@ -290,7 +291,7 @@ fn is_subgraph_isomorphic<'py>(
     weighted: bool,
 ) -> Out<'py> {
     let (h, p) = (host.inner.clone(), pattern.inner.clone());
-    py.detach(move || alg::is_subgraph_isomorphic(&h, &p, induced, weighted))
+    py.compute(move || alg::is_subgraph_isomorphic(&h, &p, induced, weighted))
         .py()?
         .to_py(py)
 }
@@ -303,7 +304,7 @@ fn could_be_isomorphic<'py>(
     b: PyRef<'_, PySnapshot>,
 ) -> Out<'py> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
-    py.detach(move || alg::could_be_isomorphic(&a, &b))
+    py.compute(move || alg::could_be_isomorphic(&a, &b))
         .py()?
         .to_py(py)
 }
@@ -331,7 +332,7 @@ fn weisfeiler_lehman_graph_hash<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let labels = self::node_labels(node_labels)?;
-    py.detach(move || {
+    py.compute(move || {
         alg::weisfeiler_lehman_graph_hash(&g, iterations, digest_size, weighted, labels.as_ref())
     })
     .py()?
@@ -360,7 +361,7 @@ fn weisfeiler_lehman_subgraph_hashes<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let labels = self::node_labels(node_labels)?;
-    py.detach(move || {
+    py.compute(move || {
         alg::weisfeiler_lehman_subgraph_hashes(
             &g,
             iterations,
@@ -389,7 +390,7 @@ macro_rules! spectral {
             normalized: bool,
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g, weighted, normalized)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, weighted, normalized)).py()?.to_py(py)
         }
     };
 }
@@ -428,7 +429,7 @@ macro_rules! weighted_only {
             weighted: bool,
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g, weighted)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
         }
     };
 }
@@ -453,7 +454,7 @@ macro_rules! unit_adjacency {
         #[pyfunction]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g)).py()?.to_py(py)
         }
     };
 }
@@ -484,7 +485,7 @@ fn resistance_distance<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-    py.detach(move || alg::resistance_distance(&g, &u, &v, weighted))
+    py.compute(move || alg::resistance_distance(&g, &u, &v, weighted))
         .py()?
         .to_py(py)
 }
@@ -498,7 +499,7 @@ macro_rules! unary {
         #[pyfunction]
         fn $name(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<PySnapshot> {
             let g = snapshot.inner.clone();
-            Ok(snapshot_result(py.detach(move || alg::$name(&g)).py()?))
+            Ok(snapshot_result(py.compute(move || alg::$name(&g)).py()?))
         }
     };
 }
@@ -513,7 +514,7 @@ macro_rules! binary {
             b: PyRef<'_, PySnapshot>,
         ) -> PyResult<PySnapshot> {
             let (a, b) = (a.inner.clone(), b.inner.clone());
-            Ok(snapshot_result(py.detach(move || alg::$name(&a, &b)).py()?))
+            Ok(snapshot_result(py.compute(move || alg::$name(&a, &b)).py()?))
         }
     };
 }
@@ -530,7 +531,7 @@ macro_rules! product {
             separator: &str,
         ) -> PyResult<PySnapshot> {
             let (a, b, sep) = (a.inner.clone(), b.inner.clone(), separator.to_owned());
-            Ok(snapshot_result(py.detach(move || alg::$name(&a, &b, &sep)).py()?))
+            Ok(snapshot_result(py.compute(move || alg::$name(&a, &b, &sep)).py()?))
         }
     };
 }
@@ -545,7 +546,7 @@ fn subgraph(
     let g = snapshot.inner.clone();
     let v = ids(nodes, "nodes")?;
     Ok(snapshot_result(
-        py.detach(move || alg::subgraph(&g, &refs(&v))).py()?,
+        py.compute(move || alg::subgraph(&g, &refs(&v))).py()?,
     ))
 }
 
@@ -559,7 +560,7 @@ fn edge_subgraph(
     let g = snapshot.inner.clone();
     let e = pairs(edges)?;
     Ok(snapshot_result(
-        py.detach(move || alg::edge_subgraph(&g, &pair_refs(&e)))
+        py.compute(move || alg::edge_subgraph(&g, &pair_refs(&e)))
             .py()?,
     ))
 }
@@ -580,7 +581,7 @@ fn ego_graph(
     let g = snapshot.inner.clone();
     let n = check_id(n, "n")?;
     Ok(snapshot_result(
-        py.detach(move || alg::ego_graph(&g, &n, radius, center, undirected, weighted))
+        py.compute(move || alg::ego_graph(&g, &n, radius, center, undirected, weighted))
             .py()?,
     ))
 }
@@ -609,7 +610,8 @@ fn to_undirected(
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(snapshot_result(
-        py.detach(move || alg::to_undirected(&g, reciprocal)).py()?,
+        py.compute(move || alg::to_undirected(&g, reciprocal))
+            .py()?,
     ))
 }
 
@@ -648,7 +650,7 @@ fn line_graph(
 ) -> PyResult<PySnapshot> {
     let (g, sep) = (snapshot.inner.clone(), separator.to_owned());
     Ok(snapshot_result(
-        py.detach(move || alg::line_graph(&g, &sep)).py()?,
+        py.compute(move || alg::line_graph(&g, &sep)).py()?,
     ))
 }
 
@@ -660,7 +662,7 @@ fn power(
     #[pyo3(from_py_with = arg::k)] k: u128,
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
-    Ok(snapshot_result(py.detach(move || alg::power(&g, k)).py()?))
+    Ok(snapshot_result(py.compute(move || alg::power(&g, k)).py()?))
 }
 
 product!(
@@ -693,7 +695,7 @@ fn contracted_nodes(
     let g = snapshot.inner.clone();
     let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
     Ok(snapshot_result(
-        py.detach(move || alg::contracted_nodes(&g, &u, &v, self_loops))
+        py.compute(move || alg::contracted_nodes(&g, &u, &v, self_loops))
             .py()?,
     ))
 }
@@ -711,7 +713,7 @@ fn quotient_graph(
     let g = snapshot.inner.clone();
     let blocks = groups(partition, "partition")?;
     Ok(snapshot_result(
-        py.detach(move || alg::quotient_graph(&g, &group_refs(&blocks), weighted))
+        py.compute(move || alg::quotient_graph(&g, &group_refs(&blocks), weighted))
             .py()?,
     ))
 }
@@ -744,7 +746,7 @@ fn relabel_nodes(
         }
     }
     Ok(snapshot_result(
-        py.detach(move || alg::relabel_nodes(&g, &map)).py()?,
+        py.compute(move || alg::relabel_nodes(&g, &map)).py()?,
     ))
 }
 

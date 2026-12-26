@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
@@ -178,7 +179,7 @@ impl PyDatalog {
     /// relation the program does not define.
     fn relation<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
         let (me, name) = (self.inner.clone(), name.to_string());
-        let facts = py.detach(move || me.relation(&name)).py()?;
+        let facts = py.compute(move || me.relation(&name)).py()?;
         facts_to_py(py, &facts)
     }
 
@@ -188,7 +189,7 @@ impl PyDatalog {
     /// ancestor or a sibling. The cost follows the facts that at() changed between the two.
     fn changes(&self, py: Python<'_>, other: PyRef<'_, PyDatalog>) -> PyResult<PyDatalogChanges> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let inner = py.detach(move || a.changes(&b)).py()?;
+        let inner = py.compute(move || a.changes(&b)).py()?;
         Ok(PyDatalogChanges { inner })
     }
 
@@ -214,7 +215,7 @@ impl PyDatalog {
         fact: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let (me, name, fact) = (self.inner.clone(), name.to_string(), to_fact(fact)?);
-        let Some(steps) = py.detach(move || me.explain(&name, &fact)).py()? else {
+        let Some(steps) = py.compute(move || me.explain(&name, &fact)).py()? else {
             return Ok(None);
         };
         let out = PyList::empty(py);
@@ -261,7 +262,7 @@ impl PyDatalog {
     /// aggregate groups). Results always equal a fresh evaluation.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyDatalog> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyDatalog { inner })
     }
 
@@ -351,7 +352,7 @@ pub(crate) fn datalog(
         .with_max_facts(max_facts)
         .with_max_work(max_work);
     let (snap, text) = (snapshot.inner.clone(), program.to_string());
-    py.detach(move || Datalog::build_with(&snap, &text, options).map_err(|e| (text, e)))
+    py.compute(move || Datalog::build_with(&snap, &text, options).map_err(|e| (text, e)))?
         .map(|inner| PyDatalog { inner })
         .map_err(|(text, e)| program_err(&text, e))
 }

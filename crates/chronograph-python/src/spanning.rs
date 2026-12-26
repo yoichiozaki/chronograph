@@ -4,6 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, check_id, edges_to_list, parse_policy};
 
 fn forest_stats<'py>(
@@ -81,7 +82,7 @@ impl PySpanningForest {
     /// minimum_spanning_forest() of the version.
     fn edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        let edges = py.detach(move || me.edges());
+        let edges = py.compute(move || me.edges())?;
         edges_to_list(py, &edges)
     }
 
@@ -105,7 +106,7 @@ impl PySpanningForest {
     /// too.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PySpanningForest> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PySpanningForest { inner })
     }
 
@@ -119,7 +120,7 @@ impl PySpanningForest {
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let d = PyDict::new(py);
-        for (u, v, old, new) in py.detach(move || a.diff(&b)).py()? {
+        for (u, v, old, new) in py.compute(move || a.diff(&b)).py()? {
             d.set_item((&*u, &*v), (old, new))?;
         }
         Ok(d)
@@ -157,7 +158,7 @@ pub(crate) fn spanning_forest(
 ) -> PyResult<PySpanningForest> {
     let (snap, policy) = (snapshot.inner.clone(), parse_policy(policy)?);
     let inner = py
-        .detach(move || core::SpanningForest::build_with(&snap, policy))
+        .compute(move || core::SpanningForest::build_with(&snap, policy))
         .py()?;
     Ok(PySpanningForest { inner })
 }
