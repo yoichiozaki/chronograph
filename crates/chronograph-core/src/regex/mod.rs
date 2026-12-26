@@ -2,7 +2,8 @@
 //! SHACL's `sh:pattern` and SPARQL's `REGEX` and `REPLACE` use them.
 //!
 //! Matching takes time linear in the length of the input (Thompson's construction run by a
-//! Pike VM; no backtracking), so a pattern can never make validation or a query hang.
+//! Pike VM; no backtracking), so a pattern can never make validation or a query hang. That holds
+//! for [`Regex::replace`] too, which finds all matches in one pass.
 //!
 //! # Syntax
 //!
@@ -25,9 +26,10 @@
 //! has none. Other syntax errors (unbalanced parentheses, a quantifier without an atom, an
 //! unescaped `{`, `}` or `]`, an unknown property) are reported with the character position.
 //!
-//! Two limits are syntax errors too, so that a pattern from an untrusted source is safe to
-//! compile: groups and class subtractions nest at most 128 levels deep, together, and a pattern
-//! has at most 100,000 instructions once its counted repetitions are expanded (`a{3}` is `aaa`).
+//! Exceeding a limit is a syntax error too, so that a pattern from an untrusted source is safe
+//! to compile: groups and class subtractions nest at most 128 levels deep, together, and a pattern
+//! has at most 100,000 instructions once its counted repetitions are expanded (`a{3}` is `aaa`)
+//! and at most 1,000,000 ranges in its character classes (`[\w-]` has about 700).
 //!
 //! # Flags
 //!
@@ -67,13 +69,14 @@ mod parse;
 mod unicode;
 mod vm;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
 use crate::error::{Error, Result};
 
 use parse::Flags;
-use vm::Program;
+use vm::{Matcher, Program};
 
 /// The Unicode version of the general categories and blocks (`\p{...}`, `\d`, `\w`).
 pub const UNICODE_VERSION: &str = unicode::VERSION;
@@ -168,9 +171,14 @@ impl Regex {
         self.groups
     }
 
+    /// Number of instructions of the compiled pattern.
+    pub(crate) fn size(&self) -> usize {
+        self.program.len()
+    }
+
     /// Whether the pattern matches somewhere in `text` (`fn:matches`).
     pub fn is_match(&self, text: &str) -> bool {
-        self.program.search(text, 0, 0, &mut [])
+        self.matcher(&[]).run(text, 0, false, |_| {})
     }
 
     /// The leftmost match in `text`, if any.
@@ -178,16 +186,21 @@ impl Regex {
         self.find_at(text, 0)
     }
 
-    fn find_at<'t>(&self, text: &'t str, start: usize) -> Option<Match<'t>> {
-        let mut slots = [None, None];
-        if !self.program.search(text, start, 2, &mut slots) {
-            return None;
-        }
-        Some(Match {
-            text,
-            start: slots[0].expect("a match has a start"),
-            end: slots[1].expect("a match has an end"),
-        })
+    fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<Match<'t>> {
+        let mut found = None;
+        self.matcher(&[0]).run(text, from, false, |positions| {
+            found = Some(Match {
+                text,
+                start: positions[0],
+                end: positions[1],
+            });
+        });
+        found
+    }
+
+    /// A matcher that captures no group or one, which is always within its limit.
+    fn matcher(&self, groups: &[usize]) -> Matcher<'_> {
+        Matcher::new(&self.program, groups).expect("few positions")
     }
 
     /// Replaces every non-overlapping match in `text` (leftmost first) by `replacement`, as
@@ -195,8 +208,9 @@ impl Regex {
     /// that did not take part, or a number above the group count up to 9, gives the empty
     /// string; digits beyond the group count are literal), `\$` and `\\` are a literal `$` and
     /// `\`. With the `q` flag the replacement is literal. `InvalidArgument` if the pattern
-    /// matches the empty string (it would match everywhere) or the replacement has a `$`
-    /// without a digit or a lone `\`.
+    /// matches the empty string (it would match everywhere), if the replacement has a `$`
+    /// without a digit or a lone `\`, or if it uses so many groups of so large a pattern that
+    /// their positions would take more than 16 MiB.
     pub fn replace(&self, text: &str, replacement: &str) -> Result<String> {
         if self.is_match("") {
             return Err(invalid(format!(
@@ -206,105 +220,112 @@ impl Regex {
             )));
         }
         let template = if self.literal {
-            vec![Piece::Text(replacement.to_string())]
+            Template {
+                pieces: vec![Piece::Text(replacement.to_string())],
+                groups: vec![0],
+            }
         } else {
-            parse_replacement(replacement)?
+            Template::parse(replacement, self.groups)?
         };
-        let width = self.program.slots;
-        let mut slots = vec![None; width];
+        let mut matcher = Matcher::new(&self.program, &template.groups).ok_or_else(|| {
+            invalid(format!(
+                "invalid replacement string {replacement:?}: it uses {} groups, too many for a \
+                 pattern of {} instructions",
+                template.groups.len() - 1,
+                self.size()
+            ))
+        })?;
         let mut out = String::with_capacity(text.len());
-        let mut pos = 0;
-        while pos <= text.len() && self.program.search(text, pos, width, &mut slots) {
-            let (start, end) = (slots[0].expect("start"), slots[1].expect("end"));
-            out.push_str(&text[pos..start]);
-            for piece in &template {
+        let mut copied = 0;
+        matcher.run(text, 0, true, |positions| {
+            out.push_str(&text[copied..positions[0]]);
+            for piece in &template.pieces {
                 match piece {
                     Piece::Text(s) => out.push_str(s),
-                    Piece::Group(g) => self.push_group(text, &slots, g, &mut out),
+                    // The positions of a group that did not take part are not in the text.
+                    Piece::Group(i) => {
+                        out.push_str(
+                            text.get(positions[2 * i]..positions[2 * i + 1])
+                                .unwrap_or(""),
+                        );
+                    }
                 }
             }
-            if end == start {
-                // Unreachable for patterns that do not match "" (checked above).
-                let Some(c) = text[end..].chars().next() else {
-                    pos = text.len() + 1;
-                    break;
-                };
-                out.push(c);
-                pos = end + c.len_utf8();
-            } else {
-                pos = end;
-            }
-        }
-        if pos <= text.len() {
-            out.push_str(&text[pos..]);
-        }
+            copied = positions[1];
+        });
+        out.push_str(&text[copied..]);
         Ok(out)
     }
+}
 
-    /// Appends the text of group reference `digits` (`$` followed by them) per `fn:replace`.
-    fn push_group(&self, text: &str, slots: &[Option<usize>], digits: &str, out: &mut String) {
-        let mut n = digits.len();
-        // Strip trailing digits until the number names a group or is at most 9.
-        while n > 1 {
-            let value: usize = digits[..n].parse().unwrap_or(usize::MAX);
-            if value <= self.groups || value <= 9 {
-                break;
-            }
-            n -= 1;
-        }
-        let value: usize = digits[..n].parse().expect("digits");
-        if value <= self.groups
-            && let (Some(s), Some(e)) = (slots[2 * value], slots[2 * value + 1])
-        {
-            out.push_str(&text[s..e]);
-        }
-        out.push_str(&digits[n..]);
-    }
+/// A replacement string.
+struct Template {
+    pieces: Vec<Piece>,
+    /// The groups to capture: the whole match, then those the pieces use.
+    groups: Vec<usize>,
 }
 
 enum Piece {
     Text(String),
-    /// `$` and its digits.
-    Group(String),
+    /// What the group `groups[i]` matched.
+    Group(usize),
 }
 
-fn parse_replacement(replacement: &str) -> Result<Vec<Piece>> {
-    let bad = |why: &str| {
-        invalid(format!(
-            "invalid replacement string {replacement:?}: {why} (write a literal $ as \\$ and a \
-             literal \\ as \\\\)"
-        ))
-    };
-    let mut pieces = Vec::new();
-    let mut text = String::new();
-    let mut chars = replacement.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(e @ ('\\' | '$')) => text.push(e),
-                _ => return Err(bad("a \\ must be followed by \\ or $")),
-            },
-            '$' => {
-                let mut digits = String::new();
-                while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
-                    digits.push(*d);
-                    chars.next();
+impl Template {
+    /// Reads a replacement string for a pattern with `count` groups.
+    fn parse(replacement: &str, count: usize) -> Result<Template> {
+        let bad = |why: &str| {
+            invalid(format!(
+                "invalid replacement string {replacement:?}: {why} (write a literal $ as \\$ and a \
+                 literal \\ as \\\\)"
+            ))
+        };
+        let mut pieces = Vec::new();
+        let mut groups = vec![0];
+        let mut index = HashMap::from([(0, 0)]);
+        let mut text = String::new();
+        let mut chars = replacement.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some(e @ ('\\' | '$')) => text.push(e),
+                    _ => return Err(bad("a \\ must be followed by \\ or $")),
+                },
+                '$' => {
+                    // The longest number that names a group or is at most 9; the digits after it
+                    // are literal.
+                    let mut number = None;
+                    while let Some(d) = chars.peek().and_then(|d| d.to_digit(10)) {
+                        let longer = 10 * number.unwrap_or(0) + d as usize;
+                        if longer > count.max(9) {
+                            break;
+                        }
+                        number = Some(longer);
+                        chars.next();
+                    }
+                    let Some(number) = number else {
+                        return Err(bad("a $ must be followed by a digit"));
+                    };
+                    if number > count {
+                        continue;
+                    }
+                    let i = *index.entry(number).or_insert_with(|| {
+                        groups.push(number);
+                        groups.len() - 1
+                    });
+                    if !text.is_empty() {
+                        pieces.push(Piece::Text(std::mem::take(&mut text)));
+                    }
+                    pieces.push(Piece::Group(i));
                 }
-                if digits.is_empty() {
-                    return Err(bad("a $ must be followed by a digit"));
-                }
-                if !text.is_empty() {
-                    pieces.push(Piece::Text(std::mem::take(&mut text)));
-                }
-                pieces.push(Piece::Group(digits));
+                c => text.push(c),
             }
-            c => text.push(c),
         }
+        if !text.is_empty() {
+            pieces.push(Piece::Text(text));
+        }
+        Ok(Template { pieces, groups })
     }
-    if !text.is_empty() {
-        pieces.push(Piece::Text(text));
-    }
-    Ok(pieces)
 }
 
 #[cfg(test)]

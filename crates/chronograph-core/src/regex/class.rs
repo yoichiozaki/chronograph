@@ -15,10 +15,6 @@ pub(super) struct CharSet {
 }
 
 impl CharSet {
-    pub(super) fn empty() -> CharSet {
-        CharSet { ranges: Vec::new() }
-    }
-
     pub(super) fn from_ranges(mut ranges: Vec<(u32, u32)>) -> CharSet {
         ranges.sort_unstable();
         let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
@@ -43,10 +39,9 @@ impl CharSet {
         }
     }
 
-    pub(super) fn union(&self, other: &CharSet) -> CharSet {
-        let mut all = self.ranges.clone();
-        all.extend_from_slice(&other.ranges);
-        CharSet::from_ranges(all)
+    /// Number of ranges.
+    pub(super) fn len(&self) -> usize {
+        self.ranges.len()
     }
 
     /// Every code point not in the set.
@@ -103,11 +98,11 @@ impl CharSet {
     pub(super) fn with_case_variants(&self) -> CharSet {
         let table = case_table();
         let mut extra = Vec::new();
-        for &(c, class) in &table.of {
-            if self.contains_u32(c) {
-                for &v in &table.classes[class as usize] {
-                    extra.push((v, v));
-                }
+        for &(lo, hi) in &self.ranges {
+            let first = table.of.partition_point(|&(c, _)| c < lo);
+            let inside = table.of[first..].iter().take_while(|&&(c, _)| c <= hi);
+            for &(_, class) in inside {
+                extra.extend(table.classes[class as usize].iter().map(|&v| (v, v)));
             }
         }
         if extra.is_empty() {
@@ -117,8 +112,31 @@ impl CharSet {
         CharSet::from_ranges(extra)
     }
 
+    #[cfg(test)]
     fn contains_u32(&self, c: u32) -> bool {
         char::from_u32(c).is_some_and(|ch| self.contains(ch))
+    }
+}
+
+/// Collects the members of a character class. The ranges are merged whenever they have doubled:
+/// `k` members take `O(k log k)` time, and never much more memory than their union.
+#[derive(Default)]
+pub(super) struct Union {
+    ranges: Vec<(u32, u32)>,
+    merged: usize,
+}
+
+impl Union {
+    pub(super) fn add(&mut self, set: &CharSet) {
+        self.ranges.extend_from_slice(&set.ranges);
+        if self.ranges.len() > 2 * self.merged + 1000 {
+            self.ranges = CharSet::from_ranges(std::mem::take(&mut self.ranges)).ranges;
+            self.merged = self.ranges.len();
+        }
+    }
+
+    pub(super) fn finish(self) -> CharSet {
+        CharSet::from_ranges(self.ranges)
     }
 }
 
@@ -415,8 +433,22 @@ mod tests {
         assert_eq!(model(&a.subtract(&b)), minus);
         assert_eq!(a.negate().negate(), a);
         assert!(!a.negate().contains_u32(10) && a.negate().contains_u32(0));
-        assert!(CharSet::empty().negate().contains_u32(MAX));
-        assert_eq!(a.union(&b).ranges, vec![(5, 5), (10, 40)]);
+        assert!(CharSet::default().negate().contains_u32(MAX));
+        let mut both = Union::default();
+        both.add(&a);
+        both.add(&b);
+        assert_eq!(both.finish().ranges, vec![(5, 5), (10, 40)]);
+        // Many members, in no order and some twice, against a sorted set.
+        let mut union = Union::default();
+        let mut model = std::collections::BTreeSet::new();
+        for i in 0..5000u32 {
+            let lo = i.wrapping_mul(0x9E37_79B1) % 20_000;
+            union.add(&CharSet::range(lo, lo + i % 3));
+            model.extend(lo..=lo + i % 3);
+        }
+        let union = union.finish();
+        let members = union.ranges.iter().flat_map(|&(lo, hi)| lo..=hi);
+        assert!(members.eq(model));
     }
 
     #[test]

@@ -410,6 +410,12 @@ fn regex_and_replace_are_xpath_functions() {
         replaced(r#"REPLACE(?n, "-", "\\$")"#),
         ["\"Tokyo$2024\"@en"]
     );
+    // Thousands of groups cost nothing if the replacement does not use them.
+    let many = format!("{}y", "(k)?".repeat(12_000));
+    assert_eq!(
+        replaced(&format!("REPLACE(?n, \"{many}\", \"<$1$2>\")")),
+        ["\"To<k>o-2024\"@en"]
+    );
     // A pattern that matches the empty string and an invalid replacement are errors.
     assert_eq!(replaced(r#"REPLACE(?n, "x*", "-")"#), ["-"]);
     assert_eq!(replaced(r#"REPLACE(?n, "o", "$")"#), ["-"]);

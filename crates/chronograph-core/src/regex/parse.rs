@@ -4,7 +4,10 @@
 //! The parser emits the program as it reads (Thompson's construction). There is no syntax tree,
 //! and nothing recurses: the open groups are on a stack of their own.
 
-use super::class::{self, CharSet};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::class::{self, CharSet, Union};
 use super::vm::{Inst, Look};
 
 /// The code of a part of the pattern. Its jumps are relative, so it can be moved and repeated.
@@ -47,6 +50,10 @@ pub(super) const MAX_REPEAT: usize = 1000;
 /// Instructions beyond this make the pattern "too large" (counted repetitions are expanded).
 pub(super) const MAX_INSTRUCTIONS: usize = 100_000;
 
+/// Code point ranges beyond this in the character classes make the pattern "too large" as well
+/// (`\w` alone has some 700).
+const MAX_RANGES: usize = 1_000_000;
+
 /// How deep groups and character class subtractions may nest, together. (Closing a group moves
 /// its code, so the time to compile a pattern grows with the depth.)
 pub(super) const MAX_NESTING: usize = 128;
@@ -86,6 +93,10 @@ struct Parser {
     groups: usize,
     /// Instructions emitted so far.
     size: usize,
+    /// Ranges of the character classes so far.
+    ranges: usize,
+    /// The sets of the escapes met so far, by the text of the escape.
+    escapes: HashMap<String, Arc<CharSet>>,
 }
 
 /// Compiles `pattern`: its code, which goes on at the instruction after it, and its number of
@@ -103,6 +114,8 @@ pub(super) fn parse(pattern: &str, flags: Flags) -> Result<(Code, usize), Syntax
         flags,
         groups: 0,
         size: 0,
+        ranges: 0,
+        escapes: HashMap::new(),
     };
     let code = if flags.literal {
         p.plain_string()?
@@ -122,7 +135,7 @@ fn literal(c: char, flags: Flags) -> CharSet {
 }
 
 /// One character of `set`.
-fn one_of(set: CharSet) -> Inst {
+fn one_of(set: Arc<CharSet>) -> Inst {
     match set.as_single() {
         Some(c) => Inst::Char(c),
         None => Inst::Set(set),
@@ -194,6 +207,17 @@ impl Parser {
         )))
     }
 
+    /// Counts the ranges of `set`, a part of a character class.
+    fn count_ranges(&mut self, set: &CharSet) -> Result<(), SyntaxError> {
+        self.ranges += set.len();
+        if self.ranges <= MAX_RANGES {
+            return Ok(());
+        }
+        Err(self.error(format!(
+            "the pattern is too large (more than {MAX_RANGES} ranges in its character classes)"
+        )))
+    }
+
     /// Checks that a group or a class subtraction may open at the current position, inside
     /// `levels` others.
     fn check_nesting(&self, levels: usize) -> Result<(), SyntaxError> {
@@ -212,7 +236,7 @@ impl Parser {
         Ok(self
             .chars
             .iter()
-            .map(|&c| one_of(literal(c, flags)))
+            .map(|&c| one_of(literal(c, flags).into()))
             .collect())
     }
 
@@ -378,7 +402,7 @@ impl Parser {
         let look =
             |one: Look, line: Look| Inst::Assert(if self.flags.multi_line { line } else { one });
         let inst = match c {
-            '[' => return Ok(one_of(self.class_expr(levels)?)),
+            '[' => return Ok(one_of(self.class_expr(levels)?.into())),
             '\\' => {
                 let set = self.escape(false)?;
                 return Ok(one_of(set.into_set(self.flags)));
@@ -390,7 +414,7 @@ impl Parser {
                 return Err(self.error(format!("nothing to repeat before {c:?}")));
             }
             '}' | ']' => return Err(self.error(format!("{c:?} must be escaped"))),
-            _ => one_of(literal(c, self.flags)),
+            _ => one_of(literal(c, self.flags).into()),
         };
         self.pos += 1;
         Ok(inst)
@@ -415,7 +439,9 @@ impl Parser {
             '\\' | '|' | '.' | '?' | '*' | '+' | '(' | ')' | '{' | '}' | '-' | '[' | ']' | '^'
             | '$' => Escaped::Char(c),
             's' | 'S' | 'i' | 'I' | 'c' | 'C' | 'd' | 'D' | 'w' | 'W' => {
-                Escaped::Set(class::multi_char_escape(c).expect("a multi-character escape"))
+                let set = || class::multi_char_escape(c).expect("a multi-character escape");
+                let shared = self.escapes.entry(c.to_string());
+                Escaped::Set(shared.or_insert_with(|| set().into()).clone())
             }
             'p' | 'P' => {
                 if !self.eat('{') {
@@ -429,6 +455,10 @@ impl Parser {
                 if !self.eat('}') {
                     return Err(self.error(format!("unterminated \\{c}{{...}}")));
                 }
+                let escape = format!("{c}{name}");
+                if let Some(set) = self.escapes.get(&escape) {
+                    return Ok(Escaped::Set(set.clone()));
+                }
                 let set = class::property(&name).ok_or_else(|| {
                     (
                         format!(
@@ -438,7 +468,9 @@ impl Parser {
                         name_start,
                     )
                 })?;
-                Escaped::Set(if c == 'P' { set.negate() } else { set })
+                let set = Arc::new(if c == 'P' { set.negate() } else { set });
+                self.escapes.insert(escape, set.clone());
+                Escaped::Set(set)
             }
             '0'..='9' if !in_class => {
                 return Err((
@@ -480,7 +512,7 @@ impl Parser {
         let open = self.pos;
         self.pos += 1;
         let negated = self.peek() == Some('^') && self.peek_at(1) != Some(']') && self.eat('^');
-        let mut set = CharSet::empty();
+        let mut members = Union::default();
         let mut first = true;
         let subtraction = loop {
             let Some(c) = self.peek() else {
@@ -501,15 +533,17 @@ impl Parser {
                 _ => {}
             }
             let item = self.class_item(first)?;
-            set = set.union(&item);
+            self.count_ranges(&item)?;
+            members.add(&item);
             first = false;
         };
         self.pos += 1;
+        let set = members.finish();
         Ok((if negated { set.negate() } else { set }, subtraction))
     }
 
     /// One range, character or escape of a character class.
-    fn class_item(&mut self, first: bool) -> Result<CharSet, SyntaxError> {
+    fn class_item(&mut self, first: bool) -> Result<Arc<CharSet>, SyntaxError> {
         let start = self.pos;
         let lo = match self.peek().expect("an item") {
             '\\' => match self.escape(true)? {
@@ -520,7 +554,7 @@ impl Parser {
                 self.pos += 1;
                 // A '-' is a literal at the start or the end of a group.
                 if first || self.peek() == Some(']') {
-                    return Ok(literal('-', self.flags));
+                    return Ok(literal('-', self.flags).into());
                 }
                 return Err((
                     "'-' must be escaped inside a character class unless it starts or ends it"
@@ -557,26 +591,26 @@ impl Parser {
                 return Err((format!("range {lo:?}-{hi:?} is out of order"), start));
             }
             let range = CharSet::range(lo as u32, hi as u32);
-            return Ok(if self.flags.case_insensitive {
+            return Ok(Arc::new(if self.flags.case_insensitive {
                 range.with_case_variants()
             } else {
                 range
-            });
+            }));
         }
-        Ok(literal(lo, self.flags))
+        Ok(literal(lo, self.flags).into())
     }
 }
 
 /// What an escape denotes: one character, or a set (a multi-character or category escape).
 enum Escaped {
     Char(char),
-    Set(CharSet),
+    Set(Arc<CharSet>),
 }
 
 impl Escaped {
-    fn into_set(self, flags: Flags) -> CharSet {
+    fn into_set(self, flags: Flags) -> Arc<CharSet> {
         match self {
-            Escaped::Char(c) => literal(c, flags),
+            Escaped::Char(c) => literal(c, flags).into(),
             Escaped::Set(s) => s,
         }
     }

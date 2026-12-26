@@ -275,7 +275,10 @@ Versioned knowledge graphs, live queries and exact optimization
   with patterns from untrusted sources. Groups or class subtractions nested thousands of levels deep
   overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
   nothing in the engine recurses. Repeating an empty group (`(?:(?:){1000}){1000}`) took time for
-  every repetition.
+  every repetition. `REPLACE` requested gigabytes for a pattern of 8 KB with many groups, for every
+  match; it now keeps the positions of the groups that the replacement uses, and finds all matches
+  in one pass (`a.*b|a` read the rest of the text again after each). `(\w{1000}){99}` took 700 MB for
+  copies of one character class.
 
 ## 0.4.0 — unreleased
 

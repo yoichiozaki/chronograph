@@ -226,8 +226,53 @@ fn matching_takes_linear_time() {
     assert!(!matches(&long, "(a*)*b", ""));
     assert!(!matches(&long, "(a|aa)*c", ""));
     assert!(!matches(&long, "^(a?){30}a{30}b$", ""));
+    // Every match is found in one pass, although `a.*b` reads on to the end after each `a`.
+    let long = "a".repeat(100_000);
+    assert_eq!(replace(&long, "a.*b|a", "y", ""), "y".repeat(100_000));
+    assert_eq!(
+        replace(&long, "(a+)b|a(a)", "<$1$2>", ""),
+        "<a>".repeat(50_000)
+    );
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
     assert!(rejected("(((a{100}){100}){100})", "").contains("too large"));
+}
+
+#[test]
+fn hostile_patterns_take_little_time_and_memory() {
+    let start = std::time::Instant::now();
+    // Thousands of groups: a replacement keeps the positions of those it uses.
+    let groups = |n: usize| format!("{}z", "(a)?".repeat(n));
+    assert_eq!(replace("aaz", &groups(12_000), "y", ""), "y");
+    assert_eq!(replace("aaz", &groups(12_000), "$2-$1$12000", ""), "a-a");
+    // One that uses hundreds works, and one that would need gigabytes is an error.
+    let all = |n: usize| (1..=n).map(|g| format!("${g}")).collect::<String>();
+    assert_eq!(replace("aaz-az", &groups(700), &all(700), ""), "aa-a");
+    let e = Regex::new(&groups(12_000), "")
+        .unwrap()
+        .replace("z", &all(12_000));
+    let e = e.unwrap_err().to_string();
+    assert!(e.ends_with("it uses 12000 groups, too many for a pattern of 48004 instructions"));
+    // The copies of a repeated part share their sets, and equal escapes are one set.
+    let words = format!("^{}$", "\\w".repeat(40_000));
+    assert!(matches(&"é".repeat(40_000), &words, "") && !matches("é", &words, ""));
+    assert!(!matches("z", "(\\w{1000}){99}", ""));
+    // A class of many characters is merged once, not once per character; one that would take
+    // hundreds of megabytes is an error.
+    let ideographs: String = (0x4E00..0x9FFF)
+        .step_by(2)
+        .filter_map(char::from_u32)
+        .collect();
+    assert!(
+        matches("一", &format!("[{ideographs}]"), "")
+            && !matches("丁", &format!("[{ideographs}]"), "")
+    );
+    assert!(rejected(&"[\\w-]".repeat(20_000), "").contains("too large"));
+    // Many matches of a large pattern share their memory.
+    assert_eq!(
+        replace(&"a".repeat(20_000), "a|(b{1000}){99}", "y", ""),
+        "y".repeat(20_000)
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
 
 #[test]
@@ -277,7 +322,15 @@ mod model {
         }
     }
 
-    pub(super) fn generate(rng: &mut Rng, depth: u32, groups: &mut usize) -> Re {
+    /// A random pattern. Unbounded loops over a body that can match the empty string are where
+    /// Pike VMs and backtracking engines legitimately differ (see the module documentation);
+    /// without `nullable_loops`, they are bounded.
+    pub(super) fn generate(
+        rng: &mut Rng,
+        depth: u32,
+        groups: &mut usize,
+        nullable_loops: bool,
+    ) -> Re {
         let leaf = depth == 0 || rng.below(3) == 0;
         if leaf {
             return match rng.below(8) {
@@ -298,14 +351,21 @@ mod model {
             0 => {
                 *groups += 1;
                 let k = *groups;
-                Re::Group(Box::new(generate(rng, depth - 1, groups)), k)
+                Re::Group(
+                    Box::new(generate(rng, depth - 1, groups, nullable_loops)),
+                    k,
+                )
             }
             1 => Re::Cat(
                 (0..2 + rng.below(2))
-                    .map(|_| generate(rng, depth - 1, groups))
+                    .map(|_| generate(rng, depth - 1, groups, nullable_loops))
                     .collect(),
             ),
-            2 => Re::Alt((0..2).map(|_| generate(rng, depth - 1, groups)).collect()),
+            2 => Re::Alt(
+                (0..2)
+                    .map(|_| generate(rng, depth - 1, groups, nullable_loops))
+                    .collect(),
+            ),
             _ => {
                 let (min, max) = match rng.below(4) {
                     0 => (0, None),
@@ -317,15 +377,14 @@ mod model {
                     }
                 };
                 // Quantified anchors and groups are fine in the syntax; keep the atom grouped.
-                let inner = match generate(rng, depth - 1, groups) {
+                let inner = match generate(rng, depth - 1, groups, nullable_loops) {
                     r @ (Re::Group(..) | Re::Char(_) | Re::Class(..) | Re::Dot) => r,
                     r => Re::Group(Box::new(r), usize::MAX),
                 };
-                // Unbounded loops over a body that can match the empty string are where Pike
-                // VMs and backtracking engines legitimately differ (see the module
-                // documentation); bound them.
                 let max = match max {
-                    None if nullable(&inner) => Some(min + rng.below(3) as usize),
+                    None if !nullable_loops && nullable(&inner) => {
+                        Some(min + rng.below(3) as usize)
+                    }
                     m => m,
                 };
                 Re::Rep(Box::new(inner), min, max, rng.below(3) != 0)
@@ -486,10 +545,16 @@ mod model {
             .any(|iterate| if iterate { more(caps, k) } else { k(i, caps) })
     }
 
-    /// The leftmost-first match: its span and the captures of groups 1.. in order.
-    pub(super) fn find(r: &Re, groups: usize, text: &str) -> Option<((usize, usize), Caps)> {
+    /// The leftmost-first match at or after `from`: its span and the captures of groups 1.. in
+    /// order.
+    pub(super) fn find(
+        r: &Re,
+        groups: usize,
+        text: &str,
+        from: usize,
+    ) -> Option<((usize, usize), Caps)> {
         let s: Vec<char> = text.chars().collect();
-        for start in 0..=s.len() {
+        for start in from..=s.len() {
             let mut caps: Caps = vec![None; groups + 1];
             let mut end = None;
             let mut best: Caps = Vec::new();
@@ -505,54 +570,106 @@ mod model {
     }
 }
 
+fn random_text(rng: &mut model::Rng, alphabet: &[u8], most: u64) -> String {
+    (0..rng.below(most + 1))
+        .map(|_| alphabet[rng.below(alphabet.len() as u64) as usize] as char)
+        .collect()
+}
+
+/// `text` with every match replaced by `<$1><$2>...`: `find` gives the first match at or after an
+/// offset and the spans of its groups.
+fn replaced_one_by_one(
+    text: &str,
+    mut find: impl FnMut(usize) -> Option<((usize, usize), model::Caps)>,
+) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    while let Some(((start, end), groups)) = find(copied) {
+        out.push_str(&text[copied..start]);
+        for group in &groups[1..] {
+            out.push_str(&format!("<{}>", group.map_or("", |(a, b)| &text[a..b])));
+        }
+        copied = end;
+    }
+    out + &text[copied..]
+}
+
 #[test]
 fn random_patterns_agree_with_a_backtracking_model() {
     use model::*;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let mut checked = 0;
+    let (mut checked, mut replaced) = (0, 0);
     for _ in 0..3000 {
         let mut groups = 0;
-        let re = generate(&mut rng, 4, &mut groups);
+        let re = generate(&mut rng, 4, &mut groups, false);
         let mut pattern = String::new();
         render(&re, &mut pattern);
         let compiled = Regex::new(&pattern, "").unwrap_or_else(|e| panic!("{pattern}: {e}"));
         assert_eq!(compiled.group_count(), groups, "{pattern}");
         for _ in 0..8 {
-            let len = rng.below(7) as usize;
-            let text: String = (0..len)
-                .map(|_| b"abc"[rng.below(3) as usize] as char)
-                .collect();
-            let expected = find(&re, groups, &text);
+            let text = random_text(&mut rng, b"abc", 9);
+            let expected = find(&re, groups, &text, 0).map(|(span, _)| span);
             let got = compiled.find(&text).map(|m| (m.start(), m.end()));
-            assert_eq!(
-                got,
-                expected.as_ref().map(|(span, _)| *span),
-                "find {pattern:?} in {text:?}"
-            );
+            assert_eq!(got, expected, "find {pattern:?} in {text:?}");
             assert_eq!(
                 compiled.is_match(&text),
                 expected.is_some(),
                 "{pattern:?} {text:?}"
             );
-            if let Some((span, caps)) = expected
-                && groups > 0
-                && !compiled.is_match("")
-            {
-                // The captures of the first match, read through replace(): its replacement
-                // follows the text before the match.
+            if !compiled.is_match("") {
+                // Every match, with its groups.
                 let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
-                let replaced = compiled.replace(&text, &template).unwrap();
-                let first: String = caps[1..]
-                    .iter()
-                    .map(|c| format!("<{}>", c.map_or("", |(a, b)| &text[a..b])))
-                    .collect();
-                assert!(
-                    replaced[span.0..].starts_with(&first),
-                    "{pattern:?} on {text:?}: {replaced:?} should continue with {first:?}"
+                assert_eq!(
+                    compiled.replace(&text, &template).unwrap(),
+                    replaced_one_by_one(&text, |from| find(&re, groups, &text, from)),
+                    "replace {pattern:?} in {text:?}"
                 );
+                replaced += 1;
             }
             checked += 1;
         }
     }
     assert_eq!(checked, 24_000);
+    assert!(replaced > 10_000, "{replaced}");
+}
+
+#[test]
+fn replacing_in_one_pass_equals_a_search_after_every_match() {
+    // Also where the model does not follow: loops whose body can match the empty string, and
+    // line anchors.
+    let mut rng = model::Rng(0xD1B5_4A32_D192_ED03);
+    let mut replaced = 0;
+    for _ in 0..3000 {
+        let mut groups = 0;
+        let re = model::generate(&mut rng, 4, &mut groups, true);
+        let mut pattern = String::new();
+        model::render(&re, &mut pattern);
+        let compiled = Regex::new(&pattern, "m").unwrap();
+        if compiled.is_match("") {
+            continue;
+        }
+        let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
+        let captured: Vec<usize> = (0..=groups).collect();
+        for _ in 0..8 {
+            let text = random_text(&mut rng, b"aabbc\n", 20);
+            let next = |from: usize| {
+                let mut found = None;
+                super::Matcher::new(&compiled.program, &captured)
+                    .unwrap()
+                    .run(&text, from, false, |p| {
+                        let span =
+                            |g: usize| (p[2 * g] <= text.len()).then(|| (p[2 * g], p[2 * g + 1]));
+                        found = Some((span(0).unwrap(), (0..=groups).map(span).collect()));
+                    });
+                found
+            };
+            assert_eq!(
+                compiled.replace(&text, &template).unwrap(),
+                replaced_one_by_one(&text, next),
+                "replace {pattern:?} in {text:?}"
+            );
+            replaced += 1;
+        }
+    }
+    assert!(replaced > 10_000, "{replaced}");
 }

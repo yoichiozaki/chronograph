@@ -897,6 +897,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a replacement keeps the matches that a better one voids",
+        REGEX_VM,
+        "                    open = rank - certain;\n                    captured.truncate(open * width);\n",
+        "                    let _ = rank;\n",
+        "regex::tests::replacing_in_one_pass_equals_a_search_after_every_match",
+        target="lib",
+    ),
+    Mutation(
         "the reasoner reads the triples of named graphs (keyed by predicate and graph)",
         ONTOLOGY_RULES,
         '&["t(S, P, O) :- triple(S, P, O), !contains(P, \\" \\")."],',
