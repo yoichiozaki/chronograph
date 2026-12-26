@@ -91,6 +91,65 @@ fn with_projects_aggregates_filters_and_pages() {
     ));
 }
 
+/// An aggregate needs groups. Where there are none it is refused before anything runs, whether or
+/// not a row would reach it, and pending edits stay.
+#[test]
+fn misplaced_aggregates_are_refused_whatever_the_graph() {
+    let misplaced = [
+        // Patterns, conditions and lists.
+        "MATCH (n {v: count(*)}) RETURN n",
+        "MATCH (n)-[{v: max(n.v)}]->() RETURN n",
+        "MATCH (n)-->({v: 1 + sum(n.v)}) RETURN n",
+        "OPTIONAL MATCH (n {v: [min(1)]}) RETURN n",
+        "MATCH (n) WHERE count(*) = 1 RETURN n",
+        "MATCH (n) WITH n WHERE count(n) > 1 RETURN n",
+        "MATCH (n) WHERE EXISTS { MATCH (m {v: avg(n.v)}) } RETURN n",
+        "MATCH (n) UNWIND collect(n) AS x RETURN x",
+        // Pages, where only the branch taken is evaluated.
+        "MATCH (n) RETURN n SKIP count(*)",
+        "MATCH (n) RETURN n LIMIT CASE WHEN true THEN 1 ELSE count(*) END",
+        // Clauses that change the graph.
+        "MATCH (n) CREATE (x {v: count(*)}) RETURN x",
+        "MATCH (n) CREATE (n)-[:T {v: count(*)}]->(x)",
+        "MATCH (n) CREATE (n)-[:T]->(x {v: count(*)})",
+        "MATCH (n) MERGE (x {v: count(*)})",
+        "MATCH (n) MERGE (x {v: 1}) ON CREATE SET x.w = count(*)",
+        "MATCH (n) MERGE (x {v: 1}) ON MATCH SET x += {w: count(*)}",
+        "MATCH (n) SET n.v = count(*) RETURN n",
+        "MATCH (n) SET n = {v: count(*)}",
+        "MATCH (n) SET (head(collect(n))).v = 1",
+        "MATCH (n) REMOVE (head(collect(n))).v",
+        "MATCH (n) DETACH DELETE head(collect(n))",
+        "MATCH (n) FOREACH (k IN collect(n) | DELETE k)",
+        "MATCH (n) FOREACH (k IN [1] | SET n.v = count(*))",
+        // An aggregate of aggregates.
+        "MATCH (n) RETURN n, count(1 + count(*))",
+        "MATCH (n) RETURN n, count(*) AS c ORDER BY max(count(*))",
+    ];
+    let mut empty = Graph::directed();
+    let mut full = Graph::directed();
+    full.add_node_with_attrs("a", [("v", i(1))]).unwrap();
+    full.add_edge("a", "a", 1).unwrap();
+    for g in [&mut empty, &mut full] {
+        let base = g.commit("base");
+        g.add_node("pending").unwrap();
+        for text in misplaced {
+            match execute(g, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains("aggregate"), "{text}: {m}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        let changes = diff(&base, &g.commit("")).unwrap();
+        assert_eq!(changes.added_nodes, ["pending".into()]);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+    }
+    // WITH makes the groups.
+    let text = "MATCH (n) WITH collect(n) AS ns UNWIND ns AS x WITH count(x) AS c \
+                CREATE (m {v: c}) RETURN c";
+    assert_eq!(x(&mut empty, text).rows, [[i(1)]]);
+    assert_eq!(x(&mut full, text).rows, [[i(2)]]);
+}
+
 #[test]
 fn unwind_optional_match_and_union() {
     let c = cities();

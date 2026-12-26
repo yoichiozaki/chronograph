@@ -279,6 +279,9 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - An aggregate where there are no groups (in the property map of a pattern, `UNWIND`, `SKIP`,
+    `LIMIT` or a clause that changes the graph) and an aggregate inside another one are errors
+    before the statement runs; they used to be accepted as long as no row reached them.
   - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
     else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
     so even if the type is missing too.

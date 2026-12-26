@@ -13,8 +13,8 @@ use std::ops::Range;
 
 use super::QueryResult;
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, mentioned, missing_param, subqueries, to_columns,
-    ungrouped,
+    check_functions, free_vars, has_aggregate, mentioned, missing_param, no_aggregates, subqueries,
+    to_columns, ungrouped,
 };
 use super::eval::{Cx, Scope};
 use super::matcher::{ClausePlan, Condition, Matcher, Step};
@@ -304,6 +304,7 @@ fn page_count(
     what: &str,
 ) -> Result<Option<usize>> {
     let Some(e) = e else { return Ok(None) };
+    no_aggregates(e)?;
     let cx = Cx {
         view: &EmptyView,
         params,
@@ -529,8 +530,15 @@ impl<'q> Planner<'q, '_> {
         Ok(())
     }
 
-    /// Checks that `e` reads only the names `visible`, and notes its subqueries.
+    /// Checks an expression outside a projection: it reads only the names `visible`, and has no
+    /// aggregate, whether or not a row will reach it.
     pub(crate) fn check_expr(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
+        no_aggregates(e)?;
+        self.check_names(e, visible)
+    }
+
+    /// Checks that `e` reads only the names `visible`, and notes its subqueries.
+    fn check_names(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
         self.find_subqueries(e, visible)?;
         let mut unknown = None;
         free_vars(e, &self.imports, &mut |v| {
@@ -547,13 +555,16 @@ impl<'q> Planner<'q, '_> {
     /// [`Planner::check_expr`] for a `WHERE` condition, which must not be a node, a relationship
     /// or a path.
     fn check_where(&mut self, e: &Expr, seg: &Segment, visible: Names<'_>) -> Result<()> {
+        if has_aggregate(e) {
+            return Err(err("aggregates are not allowed in WHERE"));
+        }
         if let Expr::Var(v) = e
             && !visible.columns.iter().any(|(_, c)| c == v)
             && let Some(Some(kind)) = seg.kinds.get(v)
         {
             return Err(err(format!("WHERE needs a boolean, and `{v}` is a {kind}")));
         }
-        self.check_expr(e, visible)
+        self.check_names(e, visible)
     }
 
     fn plan_match(
@@ -610,9 +621,6 @@ impl<'q> Planner<'q, '_> {
         let mut after: Vec<Vec<Condition>> = steps.iter().map(|_| Vec::new()).collect();
         if let Some(filter) = filter {
             self.check_where(filter, seg, visible)?;
-            if has_aggregate(filter) {
-                return Err(err("aggregates are not allowed in WHERE"));
-            }
             let mut conditions = Vec::new();
             conjuncts(filter, &mut conditions);
             for condition in conditions {
@@ -677,7 +685,7 @@ impl<'q> Planner<'q, '_> {
             }
         }
         for (e, _) in &items {
-            self.check_expr(e, Names::of(layout))?;
+            self.check_names(e, Names::of(layout))?;
         }
         let aggregating = items.iter().any(|(e, _)| has_aggregate(e));
         if aggregating {
@@ -712,7 +720,7 @@ impl<'q> Planner<'q, '_> {
         };
         let mut order = Vec::with_capacity(p.order.len());
         for (e, desc) in &p.order {
-            self.check_expr(e, visible)?;
+            self.check_names(e, visible)?;
             if !aggregating && has_aggregate(e) {
                 return Err(err(format!(
                     "ORDER BY can use aggregates only when a {clause} item aggregates"
@@ -737,9 +745,6 @@ impl<'q> Planner<'q, '_> {
             None => None,
             Some(e) => {
                 self.check_where(e, seg, visible)?;
-                if has_aggregate(e) {
-                    return Err(err("aggregates are not allowed in WHERE"));
-                }
                 if projected {
                     let e = to_columns(e, &items);
                     let column = |v: &str| columns.contains(v);

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::syntax::{BinOp, Clause, ClauseKind, Expr, Pattern, RemoveItem, SetItem, SingleQuery};
 use super::value::err;
 use crate::attrs::Value;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 pub(crate) const AGGREGATES: [&str; 6] = ["count", "sum", "avg", "min", "max", "collect"];
 
@@ -93,10 +93,30 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
     }
 }
 
-pub(crate) fn has_aggregate(e: &Expr) -> bool {
+/// The first aggregate function that `e` calls.
+fn aggregate_in(e: &Expr) -> Option<&str> {
     match e {
-        Expr::Call { name, args, .. } => is_aggregate(name) || args.iter().any(has_aggregate),
-        other => children(other).into_iter().any(has_aggregate),
+        Expr::Call { name, .. } if is_aggregate(name) => Some(name),
+        other => children(other).into_iter().find_map(aggregate_in),
+    }
+}
+
+pub(crate) fn has_aggregate(e: &Expr) -> bool {
+    aggregate_in(e).is_some()
+}
+
+/// The error for the aggregate `name` where there are no groups to aggregate.
+pub(crate) fn misplaced_aggregate(name: &str) -> Error {
+    err(format!(
+        "{name}() is an aggregate and is only allowed in RETURN, WITH and ORDER BY"
+    ))
+}
+
+/// Refuses aggregates in `e`, which is not part of a projection.
+pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
+    match aggregate_in(e) {
+        None => Ok(()),
+        Some(name) => Err(misplaced_aggregate(name)),
     }
 }
 
@@ -287,9 +307,9 @@ pub(crate) fn missing_param<'e>(e: &'e Expr, params: &BTreeMap<String, Value>) -
     }
 }
 
-/// `Error` for a call of an unknown function anywhere in `e`, or a call with the wrong number of
-/// arguments or a `*` or `DISTINCT` the function does not take: checked before any row is
-/// evaluated.
+/// `Error` for a call of an unknown function anywhere in `e`, a call with the wrong number of
+/// arguments or a `*` or `DISTINCT` the function does not take, and an aggregate inside another
+/// one or repeated by a comprehension: checked before any row is evaluated.
 pub(crate) fn check_functions(e: &Expr) -> Result<()> {
     if let Expr::Call {
         name,
@@ -322,6 +342,9 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
                 "{name}() takes {expected}, got {}",
                 args.len()
             )));
+        }
+        if aggregate && args.iter().any(has_aggregate) {
+            return Err(err("aggregates cannot be nested"));
         }
     }
     if let Expr::ListComp { filter, map, .. } = e

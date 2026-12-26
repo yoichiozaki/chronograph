@@ -182,6 +182,10 @@ adds integers exactly (an integer result outside 64 bits is an error) and return
 any value is a float; `avg` returns a float computed from the exact integer total (`avg` of
 `2^62 + 1` and `-2^62` is `0.5`) and never overflows on finite values. A global aggregate over
 no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
+Aggregates need the groups of a projection: they are allowed in the items of `RETURN` and `WITH`
+and in their `ORDER BY`, not inside each other, and nowhere else (property maps of patterns,
+`WHERE`, `UNWIND`, `SKIP`, `LIMIT`, comprehensions, the clauses that change the graph). Aggregate
+first and use the column: `WITH collect(n) AS ns UNWIND ns AS n`.
 
 Query integers are signed 64-bit (`-2**63` to `2**63 - 1`; a larger literal is a syntax error),
 like integer attributes, but edge weights are unsigned 64-bit (up to `2**64 - 1`). `weight(r)`

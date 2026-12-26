@@ -97,6 +97,24 @@ class Writes(unittest.TestCase):
         self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
         self.assertEqual(g.node_count, 5_003)
 
+    def test_misplaced_aggregates_are_errors_whatever_the_graph(self) -> None:
+        statements = [
+            "MATCH (n {v: count(*)}) RETURN n",
+            "MATCH (n) UNWIND collect(n) AS x RETURN x",
+            "MATCH (n) SET n.v = count(*) RETURN n",
+            "MATCH (n) CREATE (x {v: count(*)}) RETURN x",
+            "MATCH (n) FOREACH (k IN collect(n) | DELETE k)",
+        ]
+        for nodes in ([], ["a"]):
+            g = cg.Graph()
+            g.add_nodes(nodes)
+            for text in statements:
+                with self.subTest(nodes=nodes, text=text), self.assertRaisesRegex(cg.InvalidValueError, "aggregate"):
+                    cg.execute(g, text)
+            self.assertEqual(list(g.commit("").nodes()), nodes)
+            r = cg.execute(g, "MATCH (n) WITH collect(n) AS ns UNWIND ns AS x RETURN x")
+            self.assertEqual(r.column("x"), nodes)
+
     def test_query_rejects_writes(self) -> None:
         s = people()
         for text, position in [("CREATE (n)", 0), ("MATCH (n) SET n.x = 1", 10), ("MATCH (é) DETACH DELETE é", 10)]:

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::analysis::{has_aggregate, is_aggregate};
+use super::analysis::{is_aggregate, misplaced_aggregate};
 use super::exec::{Program, Row};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Quantifier};
@@ -852,9 +852,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         group: Group<'_>,
     ) -> Result<V> {
         let Some(rows) = group else {
-            return Err(err(format!(
-                "{name}() is an aggregate and is only allowed in RETURN, WITH and ORDER BY"
-            )));
+            return Err(misplaced_aggregate(name));
         };
         if star {
             if name != "count" || !args.is_empty() {
@@ -867,9 +865,6 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 "{name}() takes 1 argument, got {}",
                 args.len()
             )));
-        }
-        if has_aggregate(&args[0]) {
-            return Err(err("aggregates cannot be nested"));
         }
         let mut values = Vec::with_capacity(rows.len());
         for row in rows {
