@@ -243,6 +243,22 @@ Versioned knowledge graphs, live queries and exact optimization
   conference tracks of the Ontology Alignment Evaluation Initiative
   ([results](docs/performance.md#ontology-reasoning-alignment-and-repair-05)): F1 0.857 and 0.657 at the
   default options.
+- **Read-only tokens and a health endpoint** ([replication over
+  HTTP](docs/semantics.md#replication-over-http);
+  [#446](https://github.com/yoichiozaki/chronograph/issues/446)):
+  `Repository.serve(read_token=...)` (`--read-token-env` on the command line; Rust
+  `RepositoryServer::start_with` with `ServerOptions`) gives replicas and other readers a token
+  that cannot write, and `GET /healthz` tells load balancers, without a token, whether the server
+  is ready.
+- **Garbage collection of repositories** ([garbage
+  collection](docs/semantics.md#garbage-collection); [decision 85](docs/decisions.md);
+  [#443](https://github.com/yoichiozaki/chronograph/issues/443)): `Repository.gc` and
+  `python -m chronograph gc PATH` delete the commits that no ref reaches, such as those of deleted
+  refs, while other threads and processes go on reading and writing. They keep what is younger than
+  a minimum age (an hour by default), report the commits and bytes freed, and have a dry run.
+  `compact_ref(name, *, keep_last=0)` shortens the history of a ref to a root and its last commits,
+  which get new commit IDs, so that a collection can delete the older ones. Rust: `Repository::gc`
+  with `GcOptions` and `GcReport`, and `Repository::compact_ref`.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -666,6 +682,31 @@ Versioned knowledge graphs, live queries and exact optimization
   - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
     else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
     so even if the type is missing too.
+
+### Fixed
+
+- **Repositories and replication.** Deleting a ref that does not exist is a no-op also when its
+  name is a prefix of nested refs, instead of a file-system error (#290). A `publish` that loses a
+  race replays only the commits that the writer added to its base, compared by commit ID: it no
+  longer brings back what others removed from that base (#275), and it no longer creates a ref
+  again that was deleted meanwhile, but raises `RefConflictError` (#296). Ref names that differ
+  only in letter case no longer overwrite or delete each other on Windows and macOS: names are
+  compared exactly, and on every platform a ref cannot be created beside such a name (#447). Refs
+  in a directory that a repository only links to are listed, and on Windows, deleting one of them
+  no longer removes the link, which hid the others (#443). Cloning into a repository that exists
+  checks every ref before it moves the first one, so a ref that diverged no longer leaves the
+  others half updated (#293). Histories that lead round in circles, listed by a hostile server or
+  made of corrupted object headers, raise `SnapshotFormatError` instead of keeping `fetch`,
+  `clone_from`, `is_ancestor`, `push` or a server busy forever, and one transfer copies at most 2²⁴
+  commits (#427). `RemoteRepository` rejects URLs whose host holds control characters, spaces, a
+  query or a fragment, which it used to put into the `Host` header (#448). Its `timeout` holds for
+  a request as a whole, except for one second per KiB moved, so a server that keeps sending interim
+  responses or single bytes can no longer hold it; chunked answers are decoded, and conflicting
+  lengths and oversized answers are errors. A server gives up on clients that stall by the same
+  rule (#426). `python -m chronograph serve` no longer serves without a token when the variable
+  that `--token-env` names is not set or a token is empty: it exits with status 2, as it does
+  without a token on an address that other machines can reach, unless `--allow-no-token` is given;
+  the documentation says that pickles of a `RemoteRepository` contain its token (#442).
 
 ## 0.4.0 — unreleased
 

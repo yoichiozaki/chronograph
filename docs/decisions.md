@@ -1647,3 +1647,50 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - Rejected: a thread with a large stack for deep statements (WebAssembly has none), a limit on the
       length of statements (it refuses harmless ones), and refusing lists in `DELETE` (the documentation
       was the better behaviour).
+85. **Repositories: commits are compared by ID, peers are not waited for, and a collection asks nobody
+    for a lock (issues #275, #290, #293, #296, #426, #427, #442, #443, #446, #447, #448).** A review
+    found writes that undid what others had written, clients that a server could keep busy forever,
+    and commits that nothing could ever delete.
+    - **Commits are compared by their IDs.** A commit can have several versions in memory, so
+      `publish` could not see that the base of a stale snapshot was already in the tip, and replayed
+      it: what others had removed came back. Now each attempt replays the commits after the newest one
+      that both histories hold, starting from the snapshot given. A ref that was deleted meanwhile
+      stays deleted, and `publish` says so: only the caller knows whether the deletion was meant for
+      that work, too.
+    - **Ref names are exact, and one spelling keeps out the others.** Windows and macOS put `MAIN` and
+      `main` into one file. Names are compared exactly everywhere, and on every platform a ref cannot
+      be created beside one that differs only in case, so that a repository can be copied anywhere.
+      Existing pairs keep working where they can exist.
+    - **A clone checks every move before the first one.** The moves themselves stay atomic one by one.
+      A transaction over several refs would need a journal that every writer respects, older versions
+      included.
+    - **Nobody waits for a peer that only pretends to work.** One waiting time covers a request, and
+      bytes moved earn time back, so large transfers are not cut off and single bytes buy nothing.
+      Listings may not repeat a commit, walks along the parents notice circles in constant space, and
+      framing is strict because proxies disagree about contradictory lengths. `serve` without the
+      token it was told to use exits, and a read token gives readers nothing that can write.
+    - **Garbage collection and writers watch each other instead of taking turns.** Each side first
+      leaves something that the other can see and only then looks: a writer its temporary file, a
+      collection the new names of what it wants to delete. So one of them always notices the other. A
+      crashed collection holds up no writer, a crashed writer holds up a collection for the lock
+      timeout at most, and readers never wait. The unit tests run every kind of writer against a
+      collection in every order of up to two switches, and stop the collection at every step.
+    - **Two rules came from tests under load.** Commits are copied out of the trash, never moved,
+      because a writer that hangs could move one back after its ancestors are gone. And on Windows,
+      renaming and deleting first open the file by its name, so a deletion can hit a file that a
+      writer has just renamed; the collection therefore opens temporary files exclusively before it
+      deletes them.
+    - **The age of a commit is the time since its last use.** Storing it again, fetching it, or a ref
+      that lets go of it sets its file's time. The minimum age, an hour by default, is only for
+      commits that somebody holds by their ID; what refs reach is safe without it.
+    - **A shorter history is another history.** An ID covers everything before a commit, so
+      `compact_ref` makes the last commits again on a new root, with new IDs. Histories with a missing
+      beginning would keep the IDs, but nobody could check them any more, and `log`, `is_ancestor` and
+      replication would all have to deal with the gap.
+    - Rejected for collections: a lock shared by the writers (a collection reads the whole repository,
+      and one that crashed would stop everybody); a grace period alone, as in Git (a writer that
+      builds on an old commit can still lose it between the last look and the deletion); locks of the
+      operating system (they need Rust 1.89, and network file systems treat them differently);
+      collecting by itself after some writes (deleting is a decision). Rejected for names: folding
+      their case (it changes what existing repositories mean), and refusing only where the file system
+      ignores case (a repository from Linux could not be cloned on Windows).

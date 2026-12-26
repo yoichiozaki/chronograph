@@ -7,7 +7,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chronograph_core::{
-    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, Snapshot, merge,
+    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, ServerOptions,
+    Snapshot, merge,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -163,6 +164,125 @@ fn tokens_are_enforced() {
 }
 
 #[test]
+fn read_tokens_read_and_cannot_write() {
+    let tmp = TempDir::new();
+    let options = ServerOptions::new().with_token("w").with_read_token("r");
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let v1 = origin.publish("main", &base(), None).unwrap().commit_id();
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let client = |token: &str| {
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        remote.with_token(token).unwrap()
+    };
+    let (reader, writer) = (client("r"), client("w"));
+    // Everything that reads works with either token.
+    for (name, remote) in [("by-reader", &reader), ("by-writer", &writer)] {
+        let copy = Repository::clone_from(remote, tmp.join(name)).unwrap();
+        assert_eq!(copy.fetch(remote, "main").unwrap(), v1);
+        assert_eq!(copy.pull(remote, "main").unwrap(), v1);
+        assert_eq!(remote.remote_refs().unwrap(), [("main".to_string(), v1)]);
+    }
+    // A push with the read token changes nothing, whether it sends commits or only moves a ref.
+    let local = Repository::open(tmp.join("by-reader")).unwrap();
+    let v2 = commit_on_main(&local, "v2", |g| g.add_node("c").unwrap());
+    let served = Repository::open(tmp.join("origin")).unwrap();
+    let refused = |result: Result<CommitId, Error>| {
+        assert!(
+            matches!(&result, Err(Error::Io { message, .. }) if message.contains("reading only")),
+            "{result:?}"
+        );
+    };
+    refused(local.push(&reader, "main"));
+    assert!(!served.contains(v2));
+    assert_eq!(local.push(&writer, "main").unwrap(), v2);
+    refused(reader.remote_fast_forward("new", v1));
+    assert_eq!(served.refs().unwrap(), [("main".to_string(), v2)]);
+    // Route by route: 403 before the body is sent, 401 without one of the tokens.
+    let addr = server.local_addr();
+    let status = |token: Option<&str>, route: &str, more: &str| {
+        let authorization =
+            token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        raw(
+            addr,
+            format!("{route} HTTP/1.1\r\n{authorization}{more}\r\n").as_bytes(),
+        )
+    };
+    let upload = "Expect: 100-continue\r\nContent-Length: 1000000\r\n";
+    for route in [
+        "POST /objects".to_string(),
+        format!("PUT /objects/{v1}"),
+        "POST /refs/main".to_string(),
+    ] {
+        let (code, body) = status(Some("r"), &route, upload);
+        assert_eq!((code, body.lines().next()), (403, Some("Forbidden")));
+        for token in [None, Some("x"), Some("R"), Some("rr")] {
+            assert_eq!(status(token, &route, upload).0, 401, "{route}");
+        }
+    }
+    for route in [
+        "GET /refs".to_string(),
+        "GET /refs/main".to_string(),
+        format!("GET /chain/{v1}/5"),
+        format!("HEAD /objects/{v1}"),
+        format!("GET /objects/{v1}"),
+        "POST /objects/has".to_string(),
+        "POST /objects/batch".to_string(),
+    ] {
+        assert_eq!(status(Some("r"), &route, "").0, 200, "{route}");
+        assert_eq!(status(Some("w"), &route, "").0, 200, "{route}");
+        assert_eq!(status(Some("x"), &route, "").0, 401, "{route}");
+        assert_eq!(status(None, &route, "").0, 401, "{route}");
+    }
+    let shown = format!("{server:?}");
+    assert!(shown.contains("read_token") && shown.contains("<hidden>"));
+    server.stop();
+    // With the read token alone nobody can write.
+    let options = ServerOptions::new().with_read_token("r");
+    let server = RepositoryServer::start_with(served, "127.0.0.1:0", options).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    assert!(remote.remote_refs().is_err());
+    let reader = remote.with_token("r").unwrap();
+    assert_eq!(reader.remote_ref("main").unwrap(), Some(v2));
+    refused(reader.remote_fast_forward("new", v1));
+    server.stop();
+    // Tokens that would allow more than they say, or could not travel in a header.
+    for (token, read_token) in [("t", "t"), ("t", ""), ("t", "a b"), ("", "r")] {
+        let repo = Repository::open(tmp.join("origin")).unwrap();
+        let options = ServerOptions::new()
+            .with_token(token)
+            .with_read_token(read_token);
+        assert!(matches!(
+            RepositoryServer::start_with(repo, "127.0.0.1:0", options),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn the_health_endpoint_needs_no_token_and_tells_nothing() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, Some("k"));
+    let addr = server.local_addr();
+    let ask = |request: &str| raw(addr, format!("{request} HTTP/1.1\r\n\r\n").as_bytes());
+    assert_eq!(ask("GET /healthz"), (200, "ok\n".to_string()));
+    assert_eq!(ask("HEAD /healthz"), (200, String::new()));
+    assert_eq!(ask("POST /healthz").0, 405);
+    // Only this very path goes without the token.
+    for path in ["/healthz/", "/healthz?x", "/health", "//healthz", "/refs"] {
+        assert_eq!(ask(&format!("GET {path}")).0, 401, "{path}");
+    }
+    // Not ready: the repository cannot be read. The cause is not told.
+    let marker = tmp.join("origin").join("CHRONOGRAPH-REPOSITORY");
+    let text = std::fs::read(&marker).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(ask("GET /healthz"), (503, "Unavailable\n".to_string()));
+    std::fs::write(&marker, text).unwrap();
+    assert_eq!(ask("GET /healthz").0, 200);
+    assert!(remote.remote_refs().is_ok());
+    server.stop();
+}
+
+#[test]
 fn concurrent_clients_never_lose_updates() {
     let tmp = TempDir::new();
     let (server, remote, _) = serve(&tmp, Some("k"));
@@ -280,8 +400,9 @@ fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
     let mut stream = TcpStream::connect(addr)?;
     stream.write_all(request)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let response = String::from_utf8_lossy(&response);
     let status = response
         .split_whitespace()
         .nth(1)
@@ -711,6 +832,90 @@ fn batch_requests_are_bounded_and_checked() {
 }
 
 #[test]
+fn listings_that_lead_in_circles_are_detected() {
+    let tmp = TempDir::new();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    let id = |k: usize| format!("{k:064x}");
+    let page = |ids: Vec<usize>, next: usize| {
+        let lines: String = ids.into_iter().map(|k| id(k) + "\n").collect();
+        format!("{lines}next {}\n", id(next))
+    };
+    let from_to = |a: usize, b: usize| (a..b).collect::<Vec<_>>();
+    // The answers to one chain request after the other, and what is wrong with the last one.
+    let cases = [
+        (vec![page(vec![0], 0)], "ends early"),
+        (vec![page(from_to(0, 16), 0)], "comes twice"),
+        (vec![page([0, 1].repeat(8), 0)], "comes twice"),
+        (vec![page([0, 1].repeat(8), 2)], "comes twice"),
+        (
+            vec![page(from_to(0, 16), 16), page(from_to(16, 48), 3)],
+            "comes twice",
+        ),
+        (
+            vec![page(from_to(0, 16), 16), page(from_to(16, 47), 47)],
+            "ends early",
+        ),
+    ];
+    for (answers, wrong) in cases {
+        let tip = id(0);
+        // Another request would find the connection refused, which is another error.
+        let (url, done) = mock(1 + answers.len(), move |i, s| {
+            let head = head_of(s);
+            match i {
+                0 => reply(s, "200 OK", &format!("{tip}\n")),
+                _ => reply(s, "200 OK", &answers[i - 1]),
+            }
+            head
+        });
+        let result = local.fetch(&RemoteRepository::new(&url).unwrap(), "main");
+        assert!(
+            matches!(&result, Err(Error::InvalidFormat(m)) if m.contains(wrong)),
+            "{wrong}: {result:?}"
+        );
+        done.join().unwrap();
+    }
+}
+
+#[test]
+fn the_server_reports_a_history_that_leads_in_circles() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    // Two objects whose headers name each other as the parent.
+    let ids = ["b".repeat(64), "c".repeat(64)];
+    for (id, parent) in [(&ids[0], 0xcc), (&ids[1], 0xbb)] {
+        let dir = tmp.join("origin").join("objects").join(&id[..2]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = b"CHRCOMIT\x01\x00\x01".to_vec();
+        bytes.extend([parent; 32]);
+        std::fs::write(dir.join(&id[2..]), bytes).unwrap();
+    }
+    let addr = server.local_addr();
+    for limit in [2, 16, 4096] {
+        let request = format!("GET /chain/{}/{limit} HTTP/1.1\r\n\r\n", ids[0]);
+        let (status, body) = raw(addr, request.as_bytes());
+        assert_eq!((status, body.lines().next()), (400, Some("InvalidFormat")));
+        assert!(body.contains("leads back"), "{body}");
+    }
+    // A ref that points there cannot be fetched, and `main` cannot be moved there.
+    std::fs::write(
+        tmp.join("origin").join("refs").join("bad"),
+        format!("{}\n", ids[0]),
+    )
+    .unwrap();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    for result in [
+        local.fetch(&remote, "bad"),
+        remote.remote_fast_forward("main", CommitId::from_str(&ids[0]).unwrap()),
+    ] {
+        assert!(
+            matches!(&result, Err(Error::InvalidFormat(m)) if m.contains("leads back")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    server.stop();
+}
+#[test]
 fn a_dishonest_history_listing_is_detected() {
     let tmp = TempDir::new();
     let origin = Repository::init(tmp.join("origin")).unwrap();
@@ -802,6 +1007,231 @@ fn clients_retry_connections_that_break() {
         "{err:?}"
     );
     assert_eq!(done.join().unwrap().len(), 1);
+}
+
+/// Answers `connections` requests with `bytes` each and closes the connections.
+fn answer(connections: usize, bytes: String) -> RemoteRepository {
+    let (url, _) = mock(connections, move |_, s| {
+        let head = head_of(s);
+        let _ = s.write_all(bytes.as_bytes());
+        head
+    });
+    RemoteRepository::new(&url).unwrap()
+}
+
+#[test]
+fn responses_are_framed_strictly() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let refs = format!("main {id}\n");
+    let n = refs.len();
+    let (a, b) = refs.split_at(11);
+    let (la, lb) = (a.len(), b.len());
+    let ok = |headers: &str, body: &str| format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+    let chunked = |body: &str| ok("Transfer-Encoding: chunked\r\n", body);
+    let plain = ok(&format!("Content-Length: {n}\r\n"), &refs);
+    let hint = "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n";
+    for text in [
+        plain.clone(),
+        ok(
+            &format!("Content-Length: {n}\r\ncontent-length:{n}\r\n"),
+            &refs,
+        ),
+        // Until the connection closes, as HTTP/1.0 servers do.
+        format!("HTTP/1.0 200 OK\r\n\r\n{refs}"),
+        // Chunks, as proxies send them, with extensions and trailers.
+        chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n\r\n")),
+        chunked(&format!(
+            "{la:X};a=\"b\"\r\n{a}\r\n00{lb:x}\r\n{b}\r\n000\r\nX: y\r\n\r\n"
+        )),
+        format!("{}{plain}", hint.repeat(4)),
+    ] {
+        let found = answer(1, text.clone()).remote_refs();
+        assert_eq!(found.unwrap(), [("main".to_string(), id)], "{text}");
+    }
+    let huge = format!("Content-Length: {}\r\n", 1u64 << 32);
+    for (text, why) in [
+        (
+            ok(
+                &format!("Content-Length: 999\r\nContent-Length: {n}\r\n"),
+                &refs,
+            ),
+            "conflicting Content-Length",
+        ),
+        (ok("Content-Length: 70, 70\r\n", &refs), "Content-Length"),
+        (
+            ok(
+                &format!("Transfer-Encoding: chunked\r\nContent-Length: {n}\r\n"),
+                &refs,
+            ),
+            "both Content-Length and Transfer-Encoding",
+        ),
+        (
+            ok("Transfer-Encoding: gzip, chunked\r\n", &refs),
+            "unsupported transfer encoding",
+        ),
+        (
+            chunked("0\r\n\r\n").replace("HTTP/1.1", "HTTP/1.0"),
+            "unsupported transfer encoding",
+        ),
+        (chunked("\r\n"), "malformed chunked body"),
+        (chunked("zz\r\n"), "malformed chunked body"),
+        (
+            chunked("+5\r\nhello\r\n0\r\n\r\n"),
+            "malformed chunked body",
+        ),
+        (
+            chunked("5\r\nhello world\r\n0\r\n\r\n"),
+            // The line after the data should be empty.
+            "line too long",
+        ),
+        (
+            chunked(&format!("1;{}\r\na\r\n", "x".repeat(8000)).repeat(4)),
+            "malformed chunked body",
+        ),
+        (chunked("ffffffffffffffff\r\n"), "body too large"),
+        (ok(&huge, ""), "body too large"),
+        (
+            format!("{}{plain}", hint.repeat(5)),
+            "too many interim responses",
+        ),
+        ("HTTP/1.1 2000 OK\r\n\r\n".into(), "status code"),
+        (
+            "HTTP/1.1 101 Switching Protocols\r\n\r\n".into(),
+            "status code",
+        ),
+    ] {
+        // One connection: none of this is worth another attempt.
+        let failed = answer(1, text.clone()).remote_refs();
+        assert!(
+            matches!(&failed, Err(Error::Io { message, .. }) if message.contains(why)),
+            "{why}: {failed:?}"
+        );
+    }
+    // A body that breaks off is a broken connection, which is tried again.
+    for cut in [n / 2, n + 1] {
+        let whole = chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n\r\n"));
+        let head = whole.len() - n - 2 - 5;
+        let (url, done) = mock(2, move |i, s| {
+            head_of(s);
+            let end = if i == 0 { head + cut } else { whole.len() };
+            s.write_all(&whole.as_bytes()[..end]).unwrap();
+            String::new()
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        assert_eq!(remote.remote_refs().unwrap().len(), 1);
+        assert_eq!(done.join().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn bodies_without_a_length_are_bounded() {
+    let limit = 1 << 20;
+    for (length, why) in [
+        (limit, "unexpected response"),
+        (limit + 1, "body too large"),
+    ] {
+        let page = "a".repeat(length);
+        let failed = answer(1, format!("HTTP/1.1 200 OK\r\n\r\n{page}")).remote_ref("main");
+        assert!(
+            matches!(&failed, Err(Error::Io { message, .. }) if message.contains(why)),
+            "{length}"
+        );
+    }
+    // Of an error only the beginning counts, however long it is.
+    let page = format!("NotFastForward\nmain\na\nb\n{}", "x".repeat(limit));
+    let failed = answer(1, format!("HTTP/1.1 409 Conflict\r\n\r\n{page}")).remote_refs();
+    assert!(matches!(failed, Err(Error::NotFastForward { .. })));
+}
+
+#[test]
+fn servers_that_stall_are_given_up() {
+    use std::time::{Duration, Instant};
+    // What the server sends at once, and then again and again.
+    for (start, drip, why) in [
+        ("", "", "timed out"),
+        (
+            "",
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "too many interim responses",
+        ),
+        ("HTTP/1.1 ", "2", "timed out"),
+        ("HTTP/1.1 200 OK\r\nX: ", "a", "timed out"),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n",
+            "a",
+            "timed out",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "1\r\na\r\n",
+            "timed out",
+        ),
+        ("HTTP/1.1 500 Oops\r\n\r\n", "a", "timed out"),
+    ] {
+        let (url, done) = mock(1, move |_, s| {
+            head_of(s);
+            s.write_all(start.as_bytes()).unwrap();
+            let begun = Instant::now();
+            while begun.elapsed() < Duration::from_secs(30) {
+                if s.write_all(drip.as_bytes()).is_err() || (drip.is_empty() && closed(s)) {
+                    return "given up".into();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            String::new()
+        });
+        let remote = RemoteRepository::new(&url)
+            .unwrap()
+            .with_timeout(Duration::from_millis(300));
+        let begun = Instant::now();
+        let failed = remote.remote_refs();
+        assert!(
+            matches!(&failed, Err(Error::Io { message, .. }) if message.contains(why)),
+            "{start:?} {drip:?}: {failed:?}"
+        );
+        assert!(begun.elapsed() < Duration::from_secs(10), "{start:?}");
+        assert_eq!(done.join().unwrap(), ["given up"]);
+    }
+    // A server that does not take the body of a request.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        std::thread::sleep(Duration::from_secs(2));
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url)
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let failed = remote.remote_write(&[(id, vec![0; 32 << 20])]);
+    assert!(
+        matches!(&failed, Err(Error::Io { message, .. }) if message.contains("timed out")),
+        "{failed:?}"
+    );
+    done.join().unwrap();
+    // A server that is only slow may take longer than the timeout: three seconds here.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 120000\r\n\r\n")
+            .unwrap();
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(50));
+            s.write_all(&[b'\n'; 2000]).unwrap();
+        }
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url)
+        .unwrap()
+        .with_timeout(Duration::from_secs(2));
+    assert_eq!(remote.remote_refs().unwrap(), []);
+    done.join().unwrap();
+}
+
+/// Whether the other side closed the connection.
+fn closed(stream: &mut TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let read = stream.read(&mut [0; 1]);
+    stream.set_nonblocking(false).unwrap();
+    !matches!(read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 #[test]

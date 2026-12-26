@@ -130,8 +130,8 @@ pub use multi::{ParallelEdge, ParallelState};
 pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub use rational::Rational;
-pub use remote::{RemoteRepository, RepositoryServer};
-pub use repo::{CommitId, CommitInfo, Remote, Repository};
+pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
+pub use repo::{CommitId, CommitInfo, GcOptions, GcReport, Remote, Repository};
 pub use rewrite::{amend, rebase, revert};
 #[doc(hidden)]
 pub use savepoint::Savepoint;

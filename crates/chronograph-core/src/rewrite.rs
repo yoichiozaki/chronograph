@@ -8,7 +8,7 @@
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::version::{VersionId, contained, path_from_lca};
+use crate::version::{VersionId, VersionMeta, contained, path_from_lca};
 
 /// Replays the commits made on `snapshot` since its lowest common ancestor with `onto` on top of
 /// `onto`, oldest first. Each commit's own changes are applied with the three-way rule of
@@ -41,6 +41,17 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
         return Err(Error::UnrelatedLineage);
     }
     let path = path_from_lca(onto.meta(), snapshot.meta())?;
+    replay(snapshot, &path, onto)
+}
+
+/// Replays `path`, commits of `snapshot`'s history in their order, on top of `onto` (see
+/// [`rebase`]). `onto` may belong to another lineage of the same kind of graph: changes name
+/// their nodes. A merge record links versions of one lineage, so it is dropped in that case.
+pub(crate) fn replay(
+    snapshot: &Snapshot,
+    path: &[&VersionMeta],
+    onto: &Snapshot,
+) -> Result<Snapshot> {
     let mut tip = onto.clone();
     for meta in path {
         let changes = commit_diff(snapshot, meta);
@@ -52,7 +63,9 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
             },
             other => other,
         })?;
-        w.merging = meta.merged.clone();
+        if snapshot.same_lineage(onto) {
+            w.merging = meta.merged.clone();
+        }
         tip = match meta.timestamp() {
             Some(t) => w.commit_at(&meta.message, t)?,
             None => w.commit(&meta.message),

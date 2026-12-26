@@ -158,11 +158,16 @@ A `Repository` (see [semantics](semantics.md#repositories)) is a directory:
 CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a newline
 objects/ab/cdef…            one commit object per file, named by its commit ID in hex
                             (the first two digits name the subdirectory)
+objects/ab/cdef….trash      the same object while a garbage collection decides whether to
+                            delete it
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
                             subdirectories, for example refs/feature/x; a directory is
                             removed with the last ref nested in it, and an empty one left
-                            behind is not a ref)
+                            behind is not a ref; writers create no file or directory whose
+                            name differs from an existing one only in case, and readers
+                            compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
+gc.lock                     exists only while a garbage collection runs
 ```
 
 Every file is written to a temporary file in the same directory (a name starting with `.` and
@@ -171,6 +176,25 @@ a counter; a writer that finds a name taken tries another and never touches a fi
 create), synced and renamed into place; on POSIX the directory is then synced, as is the parent
 of every directory created and the directory of a deleted ref. Object files never change once
 written; a writer that finds an object already present keeps it.
+
+A **garbage collection** (`Repository.gc`) deletes objects while others read and write, and needs
+no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to
+`cdef….trash`, syncs their directories, and waits until the temporary files that exist by then are
+gone; those that do not change for the lock timeout it deletes. Then it reads the refs and the
+objects again, stores what they need after all under its own name again, and deletes the `.trash`
+files. Everybody else follows these rules:
+
+- An object is stored while a file exists under either name. A reader looks for `cdef…`, then for
+  `cdef….trash`, and then once more for `cdef…`.
+- A writer first creates its temporary file, then makes sure that the commit its object or ref
+  builds on exists under its own name (if it is only in a `.trash` file, by storing it again,
+  ancestors first), and then renames the temporary file. If that is gone, the writer starts again.
+- Only a collection creates or deletes `.trash` files.
+
+So at every moment, and after a crash at any point, the whole history of every object that has its
+own name is there, and a collection that was interrupted is finished by the next one. The time a
+file was last modified tells the age of an object: storing an object again, or moving a ref away
+from it, sets that time to now.
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
 a *string* is a varint byte length followed by UTF-8 bytes.
@@ -201,8 +225,9 @@ does not hold a commit ID is reported the same way.
 ### Replication protocol
 
 `Repository.serve` (Rust: `RepositoryServer`) speaks HTTP/1.1 to `RemoteRepository` clients, one
-request per connection (`Connection: close`). Bodies carry a `Content-Length`; transfer encodings
-are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs one per line.
+request per connection (`Connection: close`). Requests and the server's answers carry a
+`Content-Length`; transfer encodings of requests are refused (`501`). Commit IDs are 64 lowercase
+hex digits; *ID lists* are IDs one per line.
 
 | Request | Body | Response |
 |---|---|---|
@@ -216,6 +241,7 @@ are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs 
 | `HEAD /objects/<id>` | | `200` if stored, else `404` |
 | `GET /objects/<id>` | | `200`: the object |
 | `PUT /objects/<id>` | an object | `201` once stored |
+| `GET /healthz`, `HEAD /healthz` | | needs no token. `200` and `ok` if the server takes the request and can read its repository; `503` if it cannot, has no free connection or is shutting down |
 
 A received object must hash to its ID, decode as a commit object, and have its parent stored
 already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
@@ -226,8 +252,9 @@ first line and its fields on the following ones, which clients turn back into th
 |---|---|---|
 | `400` | `BadRequest` | malformed HTTP: request line, header line or `Content-Length`, request line or headers over the limits below, a body shorter than declared, a `/chain` path without a limit or with a limit outside `1..=4096` |
 | `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one |
-| `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server |
+| `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server, object headers on the server that lead round in circles |
 | `401` | `Unauthorized` | missing or wrong `Authorization: Bearer <token>` (with `WWW-Authenticate: Bearer`) |
+| `403` | `Forbidden` | `POST /refs/<name>`, `POST /objects` or `PUT /objects/<id>` with the token that allows reading only |
 | `404` | `CommitNotFound`, `RefNotFound` | the commit ID, or the ref name, on the next line |
 | `404` | `NotFound` | an unknown path |
 | `405` | `MethodNotAllowed` | a method the path does not take (with `Allow`) |
@@ -238,27 +265,29 @@ first line and its fields on the following ones, which clients turn back into th
 | `501` | `NotImplemented` | a transfer encoding |
 | `503` | `Busy` | too many connections, or a server that is shutting down |
 | `503` | `Locked` | the ref's lock was held by another writer past the server's lock timeout |
+| `503` | `Unavailable` | `/healthz` only: the repository cannot be read (the cause stays in the server) |
 
 Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a
 ref already holds changes nothing), so clients send a request again after `503` `Busy` or a
 connection that breaks before the response is complete, up to five attempts with pauses of 50,
 100, 200 and 400 ms.
 
-A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with
-`/chain` pages of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with
-`/objects/has` until it reaches a commit the destination stores (or the root). It then copies
-the missing commits, ancestors first, in batches of at most 4096: each batch is read from the
-source by the rule of `/objects/batch` (the objects stop once they total 64 MiB or more) and
-written to the destination. A client writes with `POST /objects` requests of at most 4096
-objects, adding an object while the body so far plus the object's bytes stays within 64 MiB
-(each object also takes 40 bytes of framing: its ID and its length); an object larger than that
-is sent alone, up to the 4 GiB body limit. One side of a transfer is local, so a fetch sends one
-`/chain` request per page and one `/objects/batch` request per batch, and a push one
-`/objects/has` request per page and at least one `POST /objects` request per batch. The number
-of requests therefore grows with the history copied: finding `n` missing commits takes 9 pages
-for the first 8,176 commits listed and one more page per further 4,096, and copying them takes
-at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million missing commits
-take 252 pages and at least 245 batches).
+A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with `/chain` pages
+of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with `/objects/has` until it
+reaches a commit the destination stores (or the root). A page starts with the commit asked for and
+is full unless it ends at the root, and no commit comes twice; a client rejects any other listing,
+and one of more than 2²⁴ missing commits. It then copies the missing commits, ancestors first, in
+batches of at most 4096: each batch is read from the source by the rule of `/objects/batch` (the
+objects stop once they total 64 MiB or more) and written to the destination. A client writes with
+`POST /objects` requests of at most 4096 objects, adding an object while the body so far plus the
+object's bytes stays within 64 MiB (each object also takes 40 bytes of framing: its ID and its
+length); an object larger than that is sent alone, up to the 4 GiB body limit. One side of a
+transfer is local, so a fetch sends one `/chain` request per page and one `/objects/batch` request
+per batch, and a push one `/objects/has` request per page and at least one `POST /objects` request
+per batch. The number of requests therefore grows with the history copied: finding `n` missing
+commits takes 9 pages for the first 8,176 commits listed and one more page per further 4,096, and
+copying them takes at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million
+missing commits take 252 pages and at least 245 batches).
 
 Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
 them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that
@@ -268,8 +297,21 @@ part of that total. Longer lines or headers get `400` `BadRequest`. The server t
 token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB
 for uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body.
 Clients send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after
-`100 Continue`, or after one second without an answer. Clients accept response lines of up to
-8 KiB and response headers of up to 16 KiB.
+`100 Continue`, or after one second without an answer.
+
+**What a client accepts.** Response lines of up to 8 KiB and response headers of up to 16 KiB; at
+most four interim (`1xx`) responses before the final one, and no `101`. The body ends as RFC 9112
+says: by one `Content-Length` (several that differ are an error), by the `chunked` transfer coding,
+which a proxy may use, or with the connection; both of the first two together, any other transfer
+coding and one in an HTTP/1.0 response are errors. Replies that hold commit IDs or presence flags
+may have at most 1 MiB, the list of refs 256 MiB and object batches 4 GiB; of an error at most
+64 KiB are read. A longer reply is an error, never cut off.
+
+**Peers that stall.** A server grants a client 60 seconds of waiting time for a body, and as much
+again to take the reply; a client grants its timeout to a server for each direction. The time
+covers all reads or writes together, and every KiB moved earns one second of it back, so whoever
+moves `n` KiB is given up after the waiting time and `n` seconds at the latest, also if it sends a
+byte now and then.
 
 ## Content digest
 

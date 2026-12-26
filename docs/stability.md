@@ -39,7 +39,8 @@ The following are **public API** and follow the policy above:
   `Conflict`, `SsspStats`, `ConnectivityStats`, `StrongStats`, `TriangleStats`, `CoreStats`,
   `FlowStats`, `SpanningForestStats`, `DominatorStats`, `PageRankStats`, `LocalStats`,
   `StorageFootprint`, `SsspOptions`, `ConnectivityOptions`, `PageRankOptions`, `DatalogOptions`,
-  `DatalogStats`, `StandingOptions`, `StandingStats` and `QueryChanges`, and in the modules
+  `DatalogStats`, `StandingOptions`, `StandingStats`, `QueryChanges`, `ServerOptions`, `GcOptions`
+  and `GcReport`, and in the modules
   `datalog::{Step, StepKind}`, `shacl::ShaclStats` and the option, result and report types of
   `ontology`.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest

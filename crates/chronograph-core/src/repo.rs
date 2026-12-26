@@ -1,6 +1,6 @@
 //! Durable repositories: version histories stored on disk under content-addressed commit IDs,
-//! named refs updated with compare-and-swap (safe for concurrent processes), and replication
-//! between repositories.
+//! named refs updated with compare-and-swap (safe for concurrent processes), replication
+//! between repositories, and garbage collection.
 //!
 //! # Commit IDs
 //!
@@ -30,6 +30,8 @@
 //! <repository>/objects/ab/cdef…         commit objects, named by their ID, immutable
 //! <repository>/refs/<name>              the commit ID a ref points to, in hex
 //! <repository>/refs/<name>.lock         held while the ref is updated
+//! <repository>/objects/ab/cdef….trash   an object that a garbage collection may delete
+//! <repository>/gc.lock                  held by a garbage collection
 //! ```
 //!
 //! Files are written to a temporary file, synced and renamed into place (on POSIX their directory
@@ -38,9 +40,11 @@
 //! whole history is present. A ref changes only through a compare-and-swap under its lock file,
 //! so concurrent writers in different processes never lose an update: [`Repository::publish`]
 //! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
-//! Reading needs no lock.
+//! Reading needs no lock. Only [`Repository::gc`] deletes objects, those that no ref reaches; readers
+//! and writers can go on meanwhile.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -48,16 +52,20 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::attrs::Value;
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
-use crate::diff::{GraphDiff, commit_diff, common_ancestor};
+use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rewrite::rebase;
+use crate::rewrite::replay;
 use crate::sha256::{Sha256, hex};
 use crate::version::{VersionId, VersionMeta};
+
+mod gc;
+
+pub use gc::{GcOptions, GcReport};
 
 const OBJECT_MAGIC: &[u8; 8] = b"CHRCOMIT";
 const OBJECT_FORMAT: u16 = 1;
@@ -67,6 +75,8 @@ const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
 const MARKER_TEXT: &str = "chronograph repository, format 1\n";
 /// How often [`Repository::publish`] retries after losing a race before giving up.
 const PUBLISH_ATTEMPTS: usize = 1000;
+/// How often other work starts again because a garbage collection got in between.
+const COLLECTED_ATTEMPTS: usize = 100;
 
 /// Content-addressed ID of a commit together with its whole history: the SHA-256 of its
 /// canonical object (see the module documentation). Displayed as 64 lowercase hex digits.
@@ -121,7 +131,7 @@ impl FromStr for CommitId {
     }
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     h.finish()
@@ -169,6 +179,25 @@ fn known_id(meta: &VersionMeta) -> CommitId {
             .get()
             .expect("ancestors are identified first"),
     )
+}
+
+/// The newest commit of `a`'s history that `b`'s history holds too, as `a`'s version of it; both
+/// histories must be identified. Commits are compared by their IDs, because one commit can have
+/// several versions: in several lineages, and in one lineage if the same change was committed
+/// twice. `O(depth(a) + depth(b) - 2 * depth(result))`.
+fn newest_shared<'a>(a: &'a VersionMeta, b: &VersionMeta) -> Option<&'a VersionMeta> {
+    let (mut x, mut y) = (a, b);
+    while x.depth > y.depth {
+        x = x.parent.as_deref()?;
+    }
+    while y.depth > x.depth {
+        y = y.parent.as_deref()?;
+    }
+    while known_id(x) != known_id(y) {
+        x = x.parent.as_deref()?;
+        y = y.parent.as_deref()?;
+    }
+    Some(x)
 }
 
 /// The canonical object of commit `meta` of `snapshot`'s lineage; its parent must be identified.
@@ -418,16 +447,19 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 }
 
 /// Whether an I/O error means "try again shortly" (Windows reports files being deleted or held
-/// by another process as permission errors).
+/// by another process as permission errors or sharing violations).
 fn transient(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::PermissionDenied && cfg!(windows)
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && (e.kind() == io::ErrorKind::PermissionDenied
+            || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
-/// Reads a file, retrying briefly while the platform reports a transient sharing violation.
-fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
+/// Repeats `f` briefly while the platform reports a transient sharing violation.
+fn retrying<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempts = 0;
     loop {
-        match fs::read(path) {
+        match f() {
             Err(e) if transient(&e) && attempts < 200 => {
                 attempts += 1;
                 std::thread::sleep(Duration::from_millis(5));
@@ -437,32 +469,61 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
+fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
+    retrying(|| fs::read(path))
+}
+
 /// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
 /// platform reports a transient sharing violation), then [`sync_dir`] of the directory, so that
 /// the new entry is durable when this returns. With `keep_existing`, a file already at `path`
 /// (content-addressed, so equal) is kept; its directory is synced all the same, because the
 /// writer that put it there may not have synced it yet.
-fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
+///
+/// `ready` checks what the new file relies on. It runs once the temporary file exists, which
+/// tells a garbage collection to wait for this writer (see [`gc`]). A collection that has waited
+/// long enough removes the temporary file; then the rename fails and everything starts again.
+fn write_atomic(
+    path: &Path,
+    data: &[u8],
+    keep_existing: bool,
+    ready: impl Fn() -> Result<()>,
+) -> Result<()> {
     let dir = parent_dir(path);
-    // Only a temporary file this call created is ever removed.
-    let (tmp, mut file) = create_temp(path).map_err(|e| io_error(dir, e))?;
-    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err(io_error(&tmp, e));
-    }
-    drop(file);
-    let mut attempts = 0;
+    let mut restarts = 0;
     loop {
-        if keep_existing && path.exists() {
+        // Only a temporary file this call created is ever removed.
+        let (tmp, mut file) = create_temp(path).map_err(|e| io_error(dir, e))?;
+        #[cfg(test)]
+        tests::step("write: begun");
+        let written = ready().and_then(|()| {
+            #[cfg(test)]
+            tests::step("write: ready");
+            let written = file.write_all(data).and_then(|()| file.sync_all());
+            written.map_err(|e| io_error(&tmp, e))
+        });
+        drop(file);
+        if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
-            return sync_dir(dir);
+            return Err(e);
         }
-        match fs::rename(&tmp, path) {
-            Ok(()) => break,
-            Err(e) if transient(&e) && attempts < 200 => {
-                attempts += 1;
-                std::thread::sleep(Duration::from_millis(5));
+        let renamed = retrying(|| {
+            if keep_existing && path.exists() {
+                return Ok(false);
+            }
+            fs::rename(&tmp, path).map(|()| true)
+        });
+        match renamed {
+            Ok(true) => {
+                #[cfg(test)]
+                tests::observe(tests::Event::Renamed(path.to_path_buf()));
+                break;
+            }
+            Ok(false) => {
+                let _ = fs::remove_file(&tmp);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !tmp.exists() && restarts < 100 => {
+                restarts += 1;
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
@@ -471,8 +532,38 @@ fn write_atomic(path: &Path, data: &[u8], keep_existing: bool) -> Result<()> {
         }
     }
     #[cfg(test)]
-    tests::observe(tests::Event::Renamed(path.to_path_buf()));
+    tests::step("write: done");
     sync_dir(dir)
+}
+
+/// The first bytes of an object: enough for [`parse_header`].
+fn read_header(path: &Path) -> io::Result<Vec<u8>> {
+    retrying(|| {
+        let mut header = Vec::with_capacity(43);
+        fs::File::open(path)?.take(43).read_to_end(&mut header)?;
+        Ok(header)
+    })
+}
+
+/// The parent that an object's header names (`None` for a root); `None` if it is no header.
+fn parse_header(header: &[u8]) -> Option<Option<CommitId>> {
+    if header.len() < 11
+        || &header[..8] != OBJECT_MAGIC
+        || u16::from_le_bytes([header[8], header[9]]) != OBJECT_FORMAT
+    {
+        return None;
+    }
+    match header[10] {
+        KIND_ROOT => Some(None),
+        KIND_CHANGE => Some(Some(CommitId(header.get(11..43)?.try_into().ok()?))),
+        _ => None,
+    }
+}
+
+/// The parent of commit `id`, whose object begins with `header`.
+fn parent_in(id: CommitId, header: &[u8]) -> Result<Option<CommitId>> {
+    parse_header(header)
+        .ok_or_else(|| invalid(format!("commit object {id} is corrupted (bad header)")))
 }
 
 /// The directory holding `path` (`.` for a bare file name).
@@ -530,6 +621,41 @@ fn create_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The names in directory `dir`, and whether each one is a directory or a link to one (what is
+/// stored there belongs to the repository, too). What disappears meanwhile is left out.
+fn read_entries(dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
+    retrying(|| {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            match entry.file_type() {
+                Ok(kind) => {
+                    let is_dir = kind.is_dir() || kind.is_symlink() && entry.path().is_dir();
+                    entries.push((entry.file_name(), is_dir));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(entries)
+    })
+}
+
+/// [`read_entries`], but none if there is no such directory.
+fn entries_in(dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
+    match read_entries(dir) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        other => other,
+    }
+}
+
 /// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise fails,
 /// keeping every directory that holds one.
 fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
@@ -543,6 +669,18 @@ fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
                 "the directory holds a ref or a lock",
             ));
         }
+    }
+    remove_empty_dir(dir)
+}
+
+/// Removes directory `dir` if it is empty. A link to a directory stays: Windows would remove the
+/// link even if the directory holds something, which nobody would find any more.
+fn remove_empty_dir(dir: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dir)?.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "a link to a directory",
+        ));
     }
     fs::remove_dir(dir)
 }
@@ -614,7 +752,9 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 /// version it loads that shares a stored commit with them belongs to the lineage remembered
 /// first, so the versions it loads can be diffed, merged and rebased with each other and with
 /// the snapshots of that lineage. A snapshot of an independently built lineage with equal
-/// commits is stored as given, but its commits load on the remembered lineage.
+/// commits is stored as given, but its commits load on the remembered lineage. What reaches a ref
+/// is compared by commit ID ([`Repository::publish`], [`Repository::update`]), so there such a
+/// snapshot is as good as a loaded one.
 ///
 /// ```
 /// use chronograph_core::{Graph, Repository};
@@ -657,7 +797,7 @@ impl Repository {
         }
         let marker = root.join(MARKER);
         if !marker.exists() {
-            write_atomic(&marker, MARKER_TEXT.as_bytes(), true)?;
+            write_atomic(&marker, MARKER_TEXT.as_bytes(), true, || Ok(()))?;
         }
         Repository::open(root)
     }
@@ -665,20 +805,26 @@ impl Repository {
     /// Opens an existing repository; `Io` if `path` is not one. A relative `path` is resolved
     /// against the current directory now (see [`Repository::path`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
-        let root = absolute(path.as_ref())?;
-        let marker = root.join(MARKER);
+        let repo = Repository {
+            root: absolute(path.as_ref())?,
+            lock_timeout: Duration::from_secs(10),
+            loaded: Mutex::new(HashMap::new()),
+        };
+        repo.check()?;
+        Ok(repo)
+    }
+
+    /// Checks that the directory is there and holds a repository of a format this version reads.
+    pub(crate) fn check(&self) -> Result<()> {
+        let marker = self.root.join(MARKER);
         match fs::read_to_string(&marker) {
-            Ok(text) if text == MARKER_TEXT => Ok(Repository {
-                root,
-                lock_timeout: Duration::from_secs(10),
-                loaded: Mutex::new(HashMap::new()),
-            }),
+            Ok(text) if text == MARKER_TEXT => Ok(()),
             Ok(_) => Err(Error::Io {
                 path: marker.display().to_string(),
                 message: "unsupported repository format".into(),
             }),
             Err(e) => Err(Error::Io {
-                path: root.display().to_string(),
+                path: self.root.display().to_string(),
                 message: format!("not a chronograph repository ({e})"),
             }),
         }
@@ -703,25 +849,132 @@ impl Repository {
         self.root.join("objects").join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Whether the commit (and therefore its whole history) is stored.
-    pub fn contains(&self, id: CommitId) -> bool {
-        self.object_path(id).is_file()
+    /// Where object `id` is while a garbage collection decides whether to delete it (see [`gc`]):
+    /// "in the trash", in the same directory under another name.
+    fn trash_path(&self, id: CommitId) -> PathBuf {
+        self.object_path(id).with_extension("trash")
     }
 
-    fn read_object(&self, id: CommitId) -> Result<(Vec<u8>, Object)> {
-        let path = self.object_path(id);
-        let bytes = match read_retrying(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::CommitNotFound(id.to_string()));
+    /// Whether the commit (and therefore its whole history) is stored.
+    pub fn contains(&self, id: CommitId) -> bool {
+        self.trashed(id).is_some()
+    }
+
+    /// The commits of `id`'s history that are only in the trash, newest first, down to the first
+    /// one that is not, whose history is safe (see [`gc`]); none if `id` is not in the trash.
+    /// `None` if one is nowhere.
+    fn trashed(&self, id: CommitId) -> Option<Vec<CommitId>> {
+        let mut chain = Vec::new();
+        let mut walk = Walk::default();
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if self.object_path(c).is_file() {
+                break;
             }
-            Err(e) => return Err(io_error(&path, e)),
-        };
+            match read_header(&self.trash_path(c)) {
+                Ok(header) => {
+                    walk.visit(c).ok()?;
+                    chain.push(c);
+                    cur = parse_header(&header)?;
+                }
+                // Stored again between the two looks.
+                Err(_) if self.object_path(c).is_file() => break,
+                Err(_) => return None,
+            }
+        }
+        Some(chain)
+    }
+
+    /// Makes sure that a garbage collection will not delete commit `id` once the caller has built
+    /// on it: stores what is in the trash again (see [`gc`]). `false` if the commit is not stored
+    /// (any more).
+    fn secure(&self, id: CommitId) -> Result<bool> {
+        for _ in 0..COLLECTED_ATTEMPTS {
+            let Some(chain) = self.trashed(id) else {
+                break;
+            };
+            let again = chain.iter().rev().try_for_each(|&c| {
+                #[cfg(test)]
+                tests::step("secure");
+                self.store_again(c)
+            });
+            match again {
+                Err(Error::CommitNotFound(_)) => {} // Deleted since: look again.
+                other => return other.map(|()| true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Stores object `id` from the trash, durably. The copy there stays: only a collection empties
+    /// the trash.
+    fn store_again(&self, id: CommitId) -> Result<()> {
+        let bytes = self.read_checked(id)?;
+        self.write_object(id, parent_in(id, &bytes)?, &bytes)
+    }
+
+    /// [`Repository::secure`], with `CommitNotFound` instead of `false`.
+    fn require(&self, id: CommitId) -> Result<()> {
+        if self.secure(id)? {
+            Ok(())
+        } else {
+            Err(Error::CommitNotFound(id.to_string()))
+        }
+    }
+
+    /// Makes commit `id` count as used just now, which is what the minimum age of a garbage
+    /// collection is measured from; `false` if it is not stored.
+    fn touch(&self, id: CommitId) -> Result<bool> {
+        let path = self.object_path(id);
+        while self.secure(id)? {
+            #[cfg(test)]
+            tests::step("touch: found");
+            let file = OpenOptions::new().write(true).open(&path);
+            #[cfg(test)]
+            tests::step("touch: opened");
+            match file.and_then(|f| f.set_modified(SystemTime::now())) {
+                // Otherwise a collection has moved it, perhaps after a look at its age.
+                Ok(()) if path.is_file() => return Ok(true),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    // On POSIX only its owner may set the time of a file, but everybody who can
+                    // write to the directory can put an equal file in its place.
+                    let bytes = self.read_checked(id)?;
+                    let parent = parent_in(id, &bytes)?;
+                    self.write_new(&path, parent, &bytes, false)?;
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reads object `id` with `read`, from the trash if it is there. It can be stored again and
+    /// deleted from the trash in between, so its own name is tried again.
+    fn find_object<T>(&self, id: CommitId, read: impl Fn(&Path) -> io::Result<T>) -> Result<T> {
+        let object = self.object_path(id);
+        for path in [&object, &self.trash_path(id), &object] {
+            match read(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => return other.map_err(|e| io_error(path, e)),
+            }
+        }
+        Err(Error::CommitNotFound(id.to_string()))
+    }
+
+    /// The bytes of object `id`, checked against the ID.
+    fn read_checked(&self, id: CommitId) -> Result<Vec<u8>> {
+        let bytes = self.find_object(id, read_retrying)?;
         if sha256(&bytes) != id.0 {
             return Err(invalid(format!(
                 "commit object {id} is corrupted (its content does not match its ID)"
             )));
         }
+        Ok(bytes)
+    }
+
+    fn read_object(&self, id: CommitId) -> Result<(Vec<u8>, Object)> {
+        let bytes = self.read_checked(id)?;
         let object = decode_object(&bytes)?;
         Ok((bytes, object))
     }
@@ -729,55 +982,12 @@ impl Repository {
     /// The parent of stored commit `id`, read from the object's header alone (objects are
     /// checked when they are stored, and again whenever they are read in full).
     fn parent_of(&self, id: CommitId) -> Result<Option<CommitId>> {
-        let path = self.object_path(id);
-        let mut header = [0u8; 43];
-        let mut attempts = 0;
-        let read = loop {
-            let result = fs::File::open(&path).and_then(|mut file| {
-                let mut filled = 0;
-                while filled < header.len() {
-                    match file.read(&mut header[filled..])? {
-                        0 => break,
-                        n => filled += n,
-                    }
-                }
-                Ok(filled)
-            });
-            match result {
-                Err(e) if transient(&e) && attempts < 200 => {
-                    attempts += 1;
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                other => break other,
-            }
-        };
-        let filled = match read {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::CommitNotFound(id.to_string()));
-            }
-            Err(e) => return Err(io_error(&path, e)),
-        };
-        let corrupted = || invalid(format!("commit object {id} is corrupted (bad header)"));
-        if filled < 11
-            || &header[..8] != OBJECT_MAGIC
-            || u16::from_le_bytes([header[8], header[9]]) != OBJECT_FORMAT
-        {
-            return Err(corrupted());
-        }
-        match header[10] {
-            KIND_ROOT => Ok(None),
-            KIND_CHANGE if filled == header.len() => {
-                let mut parent = [0u8; 32];
-                parent.copy_from_slice(&header[11..]);
-                Ok(Some(CommitId(parent)))
-            }
-            _ => Err(corrupted()),
-        }
+        parent_in(id, &self.find_object(id, read_header)?)
     }
 
-    /// Writes object `id` (ancestors must be stored already) and returns once it is durable.
-    fn write_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
+    /// Writes object `id` and returns once it is durable. `CommitNotFound` if its parent is not
+    /// stored.
+    fn write_object(&self, id: CommitId, parent: Option<CommitId>, bytes: &[u8]) -> Result<()> {
         let path = self.object_path(id);
         let dir = path.parent().expect("objects live in a directory");
         if path.is_file() {
@@ -785,7 +995,19 @@ impl Repository {
             return sync_dir(dir);
         }
         create_dirs(dir)?;
-        write_atomic(&path, bytes, true)
+        self.write_new(&path, parent, bytes, true)
+    }
+
+    fn write_new(
+        &self,
+        path: &Path,
+        parent: Option<CommitId>,
+        bytes: &[u8],
+        keep_existing: bool,
+    ) -> Result<()> {
+        write_atomic(path, bytes, keep_existing, || {
+            parent.map_or(Ok(()), |parent| self.require(parent))
+        })
     }
 
     fn lookup(&self, id: CommitId) -> Option<(Snapshot, VersionId)> {
@@ -835,9 +1057,22 @@ impl Repository {
     }
 
     /// Stores every commit of `snapshot`'s history that is not stored yet (ancestors first) and
-    /// returns its commit ID. `O(new commits)` after the commit IDs are known.
+    /// returns its commit ID. `O(new commits)` after the commit IDs are known. No ref reaches the
+    /// commit yet: [`Repository::gc`] keeps it for its minimum age, counted from now.
     pub fn store(&self, snapshot: &Snapshot) -> Result<CommitId> {
         let id = snapshot.commit_id();
+        // A garbage collection may remove the stored commits that the new ones build on.
+        for _ in 0..PUBLISH_ATTEMPTS {
+            if self.store_missing(snapshot, id)? {
+                self.remember(snapshot);
+                return Ok(id);
+            }
+        }
+        Err(Error::CommitNotFound(id.to_string()))
+    }
+
+    /// One attempt of [`Repository::store`]; `false` if a commit was removed meanwhile.
+    fn store_missing(&self, snapshot: &Snapshot, id: CommitId) -> Result<bool> {
         let mut missing = Vec::new();
         let mut cur = Some(&snapshot.inner.meta);
         while let Some(meta) = cur {
@@ -847,11 +1082,18 @@ impl Repository {
             missing.push(meta);
             cur = meta.parent.as_ref();
         }
-        for meta in missing.into_iter().rev() {
-            self.write_object(known_id(meta), &encode_object(snapshot, meta))?;
+        if missing.is_empty() {
+            // Without the right to touch it, the commit is stored all the same.
+            return Ok(self.touch(id).unwrap_or(true));
         }
-        self.remember(snapshot);
-        Ok(id)
+        for meta in missing.into_iter().rev() {
+            let parent = meta.parent.as_deref().map(known_id);
+            match self.write_object(known_id(meta), parent, &encode_object(snapshot, meta)) {
+                Err(Error::CommitNotFound(_)) => return Ok(false),
+                other => other?,
+            }
+        }
+        Ok(true)
     }
 
     /// The version `id` as a snapshot. A handle keeps one lineage per history: a version
@@ -960,16 +1202,19 @@ impl Repository {
     }
 
     /// Whether commit `ancestor` is `descendant` or one of its ancestors (both stored).
-    /// `O(depth)` reads of object headers.
+    /// `O(depth)` reads of object headers in constant space; `InvalidFormat` if corrupted headers
+    /// lead round in circles.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
         if !self.contains(ancestor) {
             return Err(Error::CommitNotFound(ancestor.to_string()));
         }
+        let mut walk = Walk::default();
         let mut cur = Some(descendant);
         while let Some(c) = cur {
             if c == ancestor {
                 return Ok(true);
             }
+            walk.visit(c)?;
             cur = self.parent_of(c)?;
         }
         Ok(false)
@@ -984,14 +1229,22 @@ impl Repository {
         Ok(path)
     }
 
-    /// The commit a ref points to, `None` if there is no such ref.
+    /// The commit a ref points to, `None` if there is no such ref. Names are compared exactly, also
+    /// where the file system ignores case: `MAIN` is not `main`.
     pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
+        self.read_ref(name, true)
+    }
+
+    /// The commit in the file of ref `name`. Where the file system ignores case, the file opens
+    /// under other spellings of its name, too; with `exact` those are no refs.
+    fn read_ref(&self, name: &str, exact: bool) -> Result<Option<CommitId>> {
         let path = self.ref_path(name)?;
         // A directory holds the refs nested below `name`, which is not a ref itself.
         if path.is_dir() {
             return Ok(None);
         }
         match read_retrying(&path) {
+            Ok(_) if exact && !self.is_spelled(name)? => Ok(None),
             Ok(bytes) => std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|text| text.trim_end().parse().ok())
@@ -1011,46 +1264,125 @@ impl Repository {
         }
     }
 
+    /// Whether ref `name`, whose file exists under some spelling, has exactly this one.
+    fn is_spelled(&self, name: &str) -> Result<bool> {
+        let refs = self.root.join("refs");
+        // Windows knows the real name of an open file; asking for it saves reading directories.
+        if cfg!(windows)
+            && let Ok(real) = fs::canonicalize(refs.join(name))
+            && real.ends_with(name)
+        {
+            return Ok(true);
+        }
+        let swap = |c: char| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        };
+        let other: String = name.chars().map(swap).collect();
+        if other == name || !refs.join(other).exists() {
+            return Ok(true); // No letters, or a file system that tells the two apart.
+        }
+        let mut dir = refs;
+        for part in name.split('/') {
+            let entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
+            if !entries.iter().any(|(name, _)| *name == part) {
+                return Ok(false);
+            }
+            dir.push(part);
+        }
+        Ok(true)
+    }
+
+    /// Checks that ref `name` can be created: no ref, and no directory of refs, may have the same
+    /// name in other letters' case, because many file systems take the two for one file. The rule
+    /// is the same on every file system, so that a repository can be copied to any other
+    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`). An empty directory left
+    /// behind is no obstacle and is removed.
+    fn check_new_ref(&self, name: &str) -> Result<()> {
+        let refuse = |why: String| {
+            Err(Error::InvalidArgument(format!(
+                "ref {name:?} cannot be created: {why}"
+            )))
+        };
+        if name
+            .split('/')
+            .any(|p| p.to_ascii_lowercase().ends_with(".lock"))
+        {
+            return refuse("names ending with \".lock\" are lock files".into());
+        }
+        let nested = |path: &Path, while_what: String| {
+            Err(Error::Io {
+                path: path.display().to_string(),
+                message: format!("ref {name:?} cannot be created while {while_what}"),
+            })
+        };
+        let mut path = self.root.join("refs");
+        let mut above = String::new();
+        for part in name.split('/') {
+            for (found, _) in entries_in(&path).map_err(|e| io_error(&path, e))? {
+                if found != part
+                    && found.eq_ignore_ascii_case(part)
+                    && remove_empty_dirs(&path.join(&found)).is_err()
+                    && path.join(&found).exists()
+                {
+                    return refuse(format!(
+                        "\"{above}{}\" exists, and names that differ only in letter case are the \
+                         same file on many systems",
+                        found.to_string_lossy()
+                    ));
+                }
+            }
+            path.push(part);
+            above.push_str(part);
+            if above != name {
+                if path.is_file() {
+                    return nested(&path, format!("ref {above:?} exists"));
+                }
+                above.push('/');
+            }
+        }
+        if path.is_dir() && remove_empty_dirs(&path).is_err() && path.is_dir() {
+            return nested(&path, "refs nested below it exist".into());
+        }
+        Ok(())
+    }
+
     /// Every ref and the commit it points to, sorted by name.
     pub fn refs(&self) -> Result<Vec<(String, CommitId)>> {
-        fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
-            let entries = match fs::read_dir(dir) {
-                // A directory of nested refs removed meanwhile (see `prune_ref_dirs`).
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !prefix.is_empty() => {
-                    return Ok(());
-                }
-                other => other?,
+        let mut names = Vec::new();
+        // The directories still to be read, and what the names of the refs in them begin with.
+        let mut dirs = vec![(self.root.join("refs"), String::new())];
+        while let Some((dir, above)) = dirs.pop() {
+            let entries = match read_entries(&dir) {
+                // Removed meanwhile with the last ref in it (see `prune_ref_dirs`).
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !above.is_empty() => continue,
+                other => other.map_err(|e| io_error(&dir, e))?,
             };
-            for entry in entries {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
+            for (entry, is_dir) in entries {
+                let name = entry.to_string_lossy();
                 if name.starts_with('.') || name.ends_with(".lock") {
                     continue;
                 }
-                let full = if prefix.is_empty() {
-                    name.clone()
+                if is_dir {
+                    dirs.push((dir.join(&entry), format!("{above}{name}/")));
                 } else {
-                    format!("{prefix}/{name}")
-                };
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => walk(&entry.path(), &full, out)?,
-                    Ok(_) => out.push(full),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                    names.push(format!("{above}{name}"));
                 }
             }
-            Ok(())
         }
-        let dir = self.root.join("refs");
-        let mut names = Vec::new();
-        walk(&dir, "", &mut names).map_err(|e| io_error(&dir, e))?;
+        #[cfg(test)]
+        tests::step("refs: listed");
         names.sort();
         let mut out = Vec::new();
         for name in names {
             if check_ref_name(&name).is_err() {
                 continue;
             }
-            if let Some(id) = self.get_ref(&name)? {
+            // The directories say how the names are spelled.
+            if let Some(id) = self.read_ref(&name, false)? {
                 out.push((name, id));
             }
         }
@@ -1062,6 +1394,12 @@ impl Repository {
     /// lock file (`Locked` if another writer holds it longer than the lock timeout).
     /// `CommitNotFound` if `new` is not stored. A ref and a ref nested below it (`a` and `a/b`)
     /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
+    /// Deleting a ref that does not exist (`None`, `None`) changes nothing, also for the name of
+    /// a directory of nested refs.
+    ///
+    /// Many file systems ignore the case of names, so on every one of them a ref cannot be
+    /// created beside a ref or a directory of refs whose name differs from its own only in case
+    /// (`InvalidArgument`).
     pub fn update_ref(
         &self,
         name: &str,
@@ -1074,9 +1412,13 @@ impl Repository {
         {
             return Err(Error::CommitNotFound(id.to_string()));
         }
+        if new.is_some() && expected.is_none() && self.get_ref(name)?.is_none() {
+            // Before a directory is created for it; the check that counts is under the lock.
+            self.check_new_ref(name)?;
+        }
         let dir = path.parent().expect("refs live in a directory");
-        if new.is_none() && !dir.is_dir() {
-            // Without its directory the ref does not exist: nothing to lock or delete.
+        if (new.is_none() || expected.is_some()) && !dir.is_dir() {
+            // Without its directory the ref does not exist: nothing to lock, move or delete.
             return match expected {
                 None => Ok(()),
                 Some(e) => Err(Error::RefConflict {
@@ -1098,6 +1440,8 @@ impl Repository {
                 other => break other?,
             }
         };
+        #[cfg(test)]
+        tests::step("ref: locked");
         let actual = self.get_ref(name)?;
         if actual != expected {
             return Err(Error::RefConflict {
@@ -1106,18 +1450,36 @@ impl Repository {
                 actual: actual.map(|c| c.to_string()),
             });
         }
+        if actual.is_none() {
+            // Nothing to delete (`path` may be the directory of other refs, which stay), or a
+            // name that cannot be created.
+            let refused = match new {
+                Some(_) => self.check_new_ref(name).err(),
+                None => None,
+            };
+            if new.is_none() || refused.is_some() {
+                drop(held);
+                self.prune_ref_dirs(dir);
+                return refused.map_or(Ok(()), Err);
+            }
+        }
+        if let Some(old) = actual
+            && new != actual
+            && !new.is_some_and(|id| matches!(self.parent_of(id), Ok(Some(p)) if p == old))
+        {
+            // Perhaps no ref reaches it any more: its minimum age counts from now. Best effort,
+            // because the ref can be moved without the right to touch the commit.
+            let _ = self.touch(old);
+        }
         match new {
             Some(id) => {
-                if path.is_dir() {
-                    // Left by nested refs that no longer exist: reclaim it if it holds no file.
-                    remove_empty_dirs(&path).map_err(|_| Error::Io {
-                        path: path.display().to_string(),
-                        message: format!(
-                            "ref {name:?} cannot be created while refs nested below it exist"
-                        ),
-                    })?;
+                let content = format!("{id}\n");
+                let written = write_atomic(&path, content.as_bytes(), false, || self.require(id));
+                if written.is_err() && actual.is_none() {
+                    drop(held);
+                    self.prune_ref_dirs(dir);
                 }
-                write_atomic(&path, format!("{id}\n").as_bytes(), false)
+                written
             }
             None => {
                 match fs::remove_file(&path) {
@@ -1142,7 +1504,7 @@ impl Repository {
     fn prune_ref_dirs(&self, dir: &Path) {
         let refs = self.root.join("refs");
         let mut cur = dir;
-        while cur != refs && cur.starts_with(&refs) && fs::remove_dir(cur).is_ok() {
+        while cur != refs && cur.starts_with(&refs) && remove_empty_dir(cur).is_ok() {
             match cur.parent() {
                 Some(parent) => cur = parent,
                 None => break,
@@ -1152,22 +1514,48 @@ impl Repository {
 
     /// The version ref `name` points to (`RefNotFound` if there is none).
     pub fn checkout(&self, name: &str) -> Result<Snapshot> {
-        let id = self
-            .get_ref(name)?
-            .ok_or_else(|| Error::RefNotFound(name.into()))?;
-        self.load(id)
+        match self.tip(name)? {
+            Some((_, tip)) => Ok(tip),
+            None => Err(Error::RefNotFound(name.into())),
+        }
+    }
+
+    /// The commit ref `name` points to and its version, `None` if there is no such ref.
+    fn tip(&self, name: &str) -> Result<Option<(CommitId, Snapshot)>> {
+        let mut attempts = 0;
+        loop {
+            let Some(id) = self.get_ref(name)? else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            tests::step("tip: read");
+            match self.load(id) {
+                // The ref has moved on, and a garbage collection removed what it held before.
+                Err(Error::CommitNotFound(_))
+                    if attempts < PUBLISH_ATTEMPTS && self.get_ref(name)? != Some(id) =>
+                {
+                    attempts += 1;
+                }
+                loaded => return Ok(Some((id, loaded?))),
+            }
+        }
     }
 
     /// Stores `snapshot` and points ref `name` at it, provided the ref still points at `base`
     /// (the commit the snapshot was built from; `None` for a new ref). If another writer moved
-    /// the ref in the meantime, the commits made on `snapshot` since its common ancestor with the
-    /// new tip are replayed on that tip ([`crate::rebase`]) and the update is retried, so no
-    /// update is ever lost. Returns the published version (`snapshot` itself or its replay).
+    /// the ref in the meantime, the writer's own commits are replayed on the new tip with the
+    /// three-way rule of [`crate::rebase`] and the update is retried, so no update is ever lost.
+    /// Its own commits are those of `snapshot`'s history after `base` that the tip's history does
+    /// not hold; if `snapshot` does not descend from `base` (a merge into another branch, say),
+    /// those after the newest commit that both histories hold. Commits are compared by their IDs,
+    /// so it does not matter which in-memory version of a commit `snapshot` was built from.
+    /// Returns the published version (`snapshot` itself, or its replay on the version of the tip
+    /// that this handle loads).
+    ///
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the ref was moved meanwhile and the new tip, as loaded through this handle, does not
-    /// share a lineage with `snapshot` (a history without a common root, or a snapshot of
-    /// another lineage than the one this handle keeps for the history: build snapshots from
-    /// versions loaded through the handle).
+    /// the tip's history holds no commit of `snapshot`'s; `RefConflict` with `expected: base` and
+    /// `actual: None` if the ref no longer exists, because there is no tip to replay on and
+    /// creating the ref again would undo its deletion (publish with `base` `None` to do that).
     pub fn publish(
         &self,
         name: &str,
@@ -1179,28 +1567,30 @@ impl Repository {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
             let id = self.store(&snap)?;
+            #[cfg(test)]
+            tests::step("publish: stored");
             match self.update_ref(name, Some(id), expected) {
                 Ok(()) => return Ok(snap),
-                Err(Error::RefConflict {
-                    name: n,
-                    expected: e,
-                    actual,
-                }) => {
-                    match &actual {
-                        Some(tip) => {
-                            let tip: CommitId = tip.parse()?;
-                            let theirs = self.load(tip)?;
-                            snap = rebase(&snap, &theirs)?;
-                            expected = Some(tip);
+                Err(e @ Error::RefConflict { .. }) => {
+                    last = Some(e);
+                    let tip = self.tip(name)?;
+                    // Every attempt starts from `snapshot`: the last replay holds commits of a
+                    // tip that its writer may have withdrawn since.
+                    snap = match &tip {
+                        Some((id, theirs)) => replay_on(*id, theirs, snapshot, base)?,
+                        None if base.is_none() => snapshot.clone(),
+                        None => {
+                            return Err(Error::RefConflict {
+                                name: name.into(),
+                                expected: base.map(|c| c.to_string()),
+                                actual: None,
+                            });
                         }
-                        None => expected = None,
-                    }
-                    last = Some(Error::RefConflict {
-                        name: n,
-                        expected: e,
-                        actual,
-                    });
+                    };
+                    expected = tip.map(|(id, _)| id);
                 }
+                // A garbage collection without a minimum age removed what was just stored.
+                Err(e @ Error::CommitNotFound(_)) => last = Some(e),
                 Err(e) => return Err(e),
             }
         }
@@ -1241,29 +1631,93 @@ impl Repository {
     {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
-            let tip_id = self.get_ref(name)?;
-            let tip = tip_id.map(|id| self.load(id)).transpose()?;
+            let (tip_id, tip) = self.tip(name)?.unzip();
             let next = edit(tip.as_ref())?;
             if let Some(tip) = &tip {
-                if common_ancestor(&next, tip)? != tip.version_id() {
+                let (new, old) = (next.commit_id(), tip.commit_id());
+                if new == old {
+                    return Ok(next);
+                }
+                let shared =
+                    newest_shared(next.meta(), tip.meta()).ok_or(Error::UnrelatedLineage)?;
+                if known_id(shared) != old {
                     return Err(Error::InvalidArgument(format!(
                         "the updated version of ref {name:?} must descend from the tip it was \
                          given"
                     ))
                     .into());
                 }
-                if next.version_id() == tip.version_id() {
-                    return Ok(next);
-                }
             }
             let id = self.store(&next)?;
             match self.update_ref(name, Some(id), tip_id) {
                 Ok(()) => return Ok(next),
-                Err(e @ Error::RefConflict { .. }) => last = Some(e),
+                Err(e @ (Error::RefConflict { .. } | Error::CommitNotFound(_))) => last = Some(e),
                 Err(e) => return Err(e.into()),
             }
         }
         Err(last.expect("at least one attempt failed").into())
+    }
+
+    /// Shortens the history of ref `name`: the versions before the last `keep_last` commits are
+    /// dropped, and the version they led to becomes the root of a new history
+    /// ([`Snapshot::without_history`]), on which the last commits are made again with their
+    /// changes, messages and timestamps. Returns the new tip, or the tip itself if there is
+    /// nothing before those commits. `RefNotFound` if there is no such ref.
+    ///
+    /// A commit ID stands for a whole history, so the new commits have **new IDs**, although
+    /// their contents are those of the old ones. The old commits stay stored until
+    /// [`Repository::gc`] removes them, unless another ref reaches them. For everybody who works
+    /// on the old history this is another one: a publish based on it fails with
+    /// `UnrelatedLineage`, and a copy of the repository cannot pull the ref (`NotFastForward`)
+    /// before its own is deleted. Like [`Repository::update`], this starts again if another
+    /// writer moves the ref meanwhile.
+    ///
+    /// ```
+    /// use chronograph_core::{Error, GcOptions, Graph, Repository};
+    ///
+    /// let dir = std::env::temp_dir().join(format!("chronograph-cmp-{}", std::process::id()));
+    /// let repo = Repository::init(&dir)?;
+    /// for day in 0..30 {
+    ///     repo.update("main", |tip| {
+    ///         let mut g = tip.map_or_else(Graph::directed, |t| t.branch());
+    ///         g.add_node(&format!("day {day}"))?;
+    ///         Ok::<_, Error>(g.commit(&format!("day {day}")))
+    ///     })?;
+    /// }
+    /// let tip = repo.compact_ref("main", 6)?;                       // a root and six commits
+    /// assert_eq!((tip.node_count(), repo.log(tip.commit_id())?.len()), (30, 7));
+    /// let report = repo.gc(&GcOptions::new().with_min_age(std::time::Duration::ZERO))?;
+    /// assert_eq!((report.reachable, report.removed.len()), (7, 30));
+    /// # std::fs::remove_dir_all(&dir).ok();
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn compact_ref(&self, name: &str, keep_last: usize) -> Result<Snapshot> {
+        let mut last = None;
+        for _ in 0..PUBLISH_ATTEMPTS {
+            let (tip_id, tip) = self
+                .tip(name)?
+                .ok_or_else(|| Error::RefNotFound(name.into()))?;
+            let mut kept = Vec::new();
+            let mut cut = &tip.inner.meta;
+            while kept.len() < keep_last
+                && let Some(parent) = &cut.parent
+            {
+                kept.push(&**cut);
+                cut = parent;
+            }
+            if cut.parent.is_none() {
+                return Ok(tip);
+            }
+            kept.reverse();
+            let next = replay(&tip, &kept, &tip.rewind(cut).without_history())?;
+            let id = self.store(&next)?;
+            match self.update_ref(name, Some(id), Some(tip_id)) {
+                Ok(()) => return Ok(next),
+                Err(e @ (Error::RefConflict { .. } | Error::CommitNotFound(_))) => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.expect("at least one attempt failed"))
     }
 
     /// Stores a commit object received from elsewhere after checking it: its content must hash
@@ -1273,17 +1727,30 @@ impl Repository {
         if self.contains(id) {
             return Ok(());
         }
-        if let Some(parent) = verify_object(id, bytes)?
-            && !self.contains(parent)
-        {
-            return Err(Error::CommitNotFound(parent.to_string()));
-        }
-        self.write_object(id, bytes)
+        let parent = verify_object(id, bytes)?;
+        self.write_object(id, parent, bytes)
     }
 
     /// The stored bytes of commit object `id`, checked against the ID.
     pub(crate) fn object_bytes(&self, id: CommitId) -> Result<Vec<u8>> {
         Ok(self.read_object(id)?.0)
+    }
+
+    /// The commit ref `name` holds, after checking that moving the ref to `id` is a fast-forward:
+    /// `NotFastForward` if it holds a commit from which `id` does not descend.
+    fn check_fast_forward(&self, name: &str, id: CommitId) -> Result<Option<CommitId>> {
+        let current = self.get_ref(name)?;
+        if let Some(c) = current
+            && c != id
+            && !self.is_ancestor(c, id)?
+        {
+            return Err(Error::NotFastForward {
+                name: name.into(),
+                current: c.to_string(),
+                new: id.to_string(),
+            });
+        }
+        Ok(current)
     }
 
     /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent or `id`
@@ -1292,18 +1759,9 @@ impl Repository {
     pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
-            let current = repo.get_ref(name)?;
+            let current = repo.check_fast_forward(name, id)?;
             if current == Some(id) {
                 return Ok(id);
-            }
-            if let Some(c) = current
-                && !repo.is_ancestor(c, id)?
-            {
-                return Err(Error::NotFastForward {
-                    name: name.into(),
-                    current: c.to_string(),
-                    new: id.to_string(),
-                });
             }
             match repo.update_ref(name, Some(id), current) {
                 Ok(()) => return Ok(id),
@@ -1324,8 +1782,9 @@ impl Repository {
         let id = self
             .get_ref(name)?
             .ok_or_else(|| Error::RefNotFound(name.into()))?;
-        transfer(self, remote, id)?;
-        remote.remote_fast_forward(name, id)
+        copying(self, remote, id, false, || {
+            remote.remote_fast_forward(name, id)
+        })
     }
 
     /// Copies the commits of `remote`'s ref `name` that this repository lacks, without moving
@@ -1334,8 +1793,17 @@ impl Repository {
         let id = remote
             .remote_ref(name)?
             .ok_or_else(|| Error::RefNotFound(name.into()))?;
-        transfer(remote, self, id)?;
+        self.receive(remote, id)?;
         Ok(id)
+    }
+
+    /// Copies commit `id` with its history from `remote`. If it is here already, perhaps for long
+    /// and without a ref that reaches it, it counts as stored now.
+    fn receive<R: Remote + ?Sized>(&self, remote: &R, id: CommitId) -> Result<()> {
+        copying(remote, self, id, false, || match self.touch(id) {
+            Ok(false) => Err(Error::CommitNotFound(id.to_string())),
+            _ => Ok(()), // Without the right to touch it, it is here all the same.
+        })
     }
 
     /// [`Repository::fetch`], then fast-forwards the local ref to the remote commit
@@ -1343,11 +1811,14 @@ impl Repository {
     /// work into it or rebase onto it, and publish).
     pub fn pull<R: Remote + ?Sized>(&self, remote: &R, name: &str) -> Result<CommitId> {
         let id = self.fetch(remote, name)?;
-        Repository::fast_forward(self, name, id)
+        copying(remote, self, id, true, || {
+            Repository::fast_forward(self, name, id)
+        })
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref with its history into
-    /// it (fast-forward only). The new handle has this handle's lock timeout, which already
+    /// it, fast-forward only (see [`Repository::copy_refs_from`] for what a failure leaves in a
+    /// repository that exists). The new handle has this handle's lock timeout, which already
     /// applies to the ref updates of the copy.
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
         let dest = Repository::init(path)?.with_lock_timeout(self.lock_timeout);
@@ -1356,7 +1827,8 @@ impl Repository {
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
-    /// history into it (fast-forward only) — for example from a [`crate::RemoteRepository`].
+    /// history into it, fast-forward only (see [`Repository::copy_refs_from`] for what a failure
+    /// leaves in a repository that exists) — for example from a [`crate::RemoteRepository`].
     /// The ref updates use the default lock timeout; to choose another, open the destination
     /// with [`Repository::with_lock_timeout`] and call [`Repository::copy_refs_from`].
     pub fn clone_from<R: Remote + ?Sized>(
@@ -1368,14 +1840,114 @@ impl Repository {
         Ok(dest)
     }
 
-    /// Copies every ref of `remote` with its history into this repository, fast-forward only
-    /// (`NotFastForward` for a ref that diverged here), with this handle's lock timeout for the
-    /// ref updates. [`Repository::clone_from`] is [`Repository::init`] followed by this.
+    /// Copies every ref of `remote` with its history into this repository, fast-forward only,
+    /// with this handle's lock timeout for the ref updates. [`Repository::clone_from`] is
+    /// [`Repository::init`] followed by this.
+    ///
+    /// All commits are copied first and every move is checked before the first one is made, so
+    /// a ref that diverged here (`NotFastForward`), or one that cannot be created beside the
+    /// refs that exist, leaves every ref where it was. The moves themselves are atomic one by
+    /// one, not together: if another writer gets in between, or the process stops, some refs may
+    /// have moved. Every ref then still holds a whole history, and calling this again continues.
     pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
-        for (name, id) in remote.remote_refs()? {
-            transfer(remote, self, id)?;
-            Repository::fast_forward(self, &name, id)?;
+        let refs = remote.remote_refs()?;
+        for &(_, id) in &refs {
+            self.receive(remote, id)?;
         }
+        let mut new = Vec::new();
+        for (name, id) in &refs {
+            let check = || self.check_fast_forward(name, *id);
+            if copying(remote, self, *id, true, check)?.is_none() {
+                self.check_new_ref(name)?;
+                new.push(name.as_str());
+            }
+        }
+        check_new_refs(&new)?;
+        for (name, id) in &refs {
+            copying(remote, self, *id, true, || {
+                Repository::fast_forward(self, name, *id)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The commits that `snapshot` adds, on top of `theirs`, the version of commit `tip` (see
+/// [`Repository::publish`]).
+fn replay_on(
+    tip: CommitId,
+    theirs: &Snapshot,
+    snapshot: &Snapshot,
+    base: Option<CommitId>,
+) -> Result<Snapshot> {
+    let shared = newest_shared(snapshot.meta(), theirs.meta()).ok_or(Error::UnrelatedLineage)?;
+    let mut own = Vec::new();
+    let mut cur = snapshot.meta();
+    while !std::ptr::eq(cur, shared) && base != Some(known_id(cur)) {
+        own.push(cur);
+        cur = cur
+            .parent
+            .as_deref()
+            .expect("the shared commit is an ancestor");
+    }
+    if known_id(cur) == tip {
+        return Ok(snapshot.clone());
+    }
+    own.reverse();
+    replay(snapshot, &own, theirs)
+}
+
+/// Checks that `names` can be created side by side (see [`Repository::check_new_ref`]).
+fn check_new_refs(names: &[&str]) -> Result<()> {
+    // Every name and every directory of one, by its lowercase form: its spelling, and whether it
+    // is a ref.
+    let mut seen: HashMap<String, (&str, bool)> = HashMap::new();
+    for name in names {
+        for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
+            let (part, is_ref) = (&name[..end], end == name.len());
+            if let Some((other, other_is_ref)) =
+                seen.insert(part.to_ascii_lowercase(), (part, is_ref))
+                && (other != part || is_ref || other_is_ref)
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "the refs {other:?} and {part:?} of the source cannot be created together: \
+                     names that differ only in letter case are the same file on many systems, and \
+                     a ref cannot be nested below another (delete or rename one of them there)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cyclic(id: CommitId) -> Error {
+    invalid(format!(
+        "the history of commit {id} leads back to it: an object header is corrupted"
+    ))
+}
+
+/// Notices when a walk from parent to parent goes round in circles. Commit IDs rule that out,
+/// because each one is a hash over the parent's, but the walk reads headers without checking them.
+/// Brent's algorithm: compares every commit with a mark that moves forward at doubling distances,
+/// so it needs constant space and at most three times the steps to the end of the first round.
+#[derive(Default)]
+struct Walk {
+    mark: Option<CommitId>,
+    steps: u64,
+    limit: u64,
+}
+
+impl Walk {
+    fn visit(&mut self, id: CommitId) -> Result<()> {
+        if self.mark == Some(id) {
+            return Err(cyclic(id));
+        }
+        if self.steps == self.limit {
+            self.mark = Some(id);
+            self.steps = 0;
+            self.limit = (2 * self.limit).max(1);
+        }
+        self.steps += 1;
         Ok(())
     }
 }
@@ -1397,24 +1969,79 @@ pub(crate) const MAX_BATCH: usize = 4096;
 pub(crate) const BATCH_BYTES: usize = 64 << 20;
 /// Size of the first chain page [`transfer`] asks for; later pages double up to [`MAX_BATCH`].
 const FIRST_PAGE: usize = 16;
+/// Commits that one [`transfer`] copies at most. It has to list them all before it can copy the
+/// oldest, so without a limit a remote that never ends its listing would fill the memory.
+const MAX_TRANSFER: usize = 1 << 24;
+
+/// Runs `work`, which needs commit `id` of `from` in `to`: copies it there first, unless it has been
+/// (`copied`), and again whenever a garbage collection of `to` has deleted a part of its history.
+fn copying<A: Remote + ?Sized, B: Remote + ?Sized, T>(
+    from: &A,
+    to: &B,
+    id: CommitId,
+    mut copied: bool,
+    work: impl Fn() -> Result<T>,
+) -> Result<T> {
+    let mut last = Error::CommitNotFound(id.to_string());
+    for _ in 0..COLLECTED_ATTEMPTS {
+        if !copied && !transfer(from, to, id)? {
+            continue;
+        }
+        match work() {
+            Err(e @ Error::CommitNotFound(_)) => (last, copied) = (e, false),
+            other => return other,
+        }
+    }
+    Err(last)
+}
 
 /// Copies the commits of `id`'s history that `to` lacks from `from`, ancestors first, so that
 /// `to` never holds a commit without its history. Finds them by listing `from`'s history in
 /// pages of growing size and asking `to` which it stores (stopping at the first one it has: its
 /// history is there too), then copies them in batches. Every object is checked against its ID
-/// and against the history listed.
-fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(from: &A, to: &B, id: CommitId) -> Result<()> {
+/// and against the history listed. `LimitExceeded` if more than [`MAX_TRANSFER`] are missing.
+/// Returns `false` if a garbage collection of `to` has deleted meanwhile what they build on.
+fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(
+    from: &A,
+    to: &B,
+    id: CommitId,
+) -> Result<bool> {
+    transfer_at_most(MAX_TRANSFER, from, to, id)
+}
+
+fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
+    limit: usize,
+    from: &A,
+    to: &B,
+    id: CommitId,
+) -> Result<bool> {
     let mut missing = Vec::new();
+    let mut listed = HashSet::new();
     // The newest commit of the history that `to` stores (`None`: none of it).
     let mut base = None;
     let mut next = Some(id);
     let mut page = FIRST_PAGE;
     'walk: while let Some(start) = next {
         let (chain, after) = from.remote_chain(start, page)?;
+        let bad = |why: String| {
+            invalid(format!(
+                "the history of {start} was listed incorrectly: {why}"
+            ))
+        };
         if chain.first() != Some(&start) || chain.len() > page {
-            return Err(invalid(format!(
-                "the history of {start} was listed incorrectly"
-            )));
+            return Err(bad("another page than the one asked for".into()));
+        }
+        if after.is_some() && chain.len() < page {
+            return Err(bad("a page that ends early".into()));
+        }
+        // A commit's ID covers its parent's, so no commit comes twice in a history.
+        for &c in &chain {
+            if !listed.insert(c) {
+                return Err(bad(format!("commit {c} comes twice")));
+            }
+        }
+        if let Some(c) = after.filter(|c| listed.contains(c)) {
+            return Err(bad(format!("commit {c} comes twice")));
         }
         let present = to.remote_has(&chain)?;
         if present.len() != chain.len() {
@@ -1429,9 +2056,16 @@ fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(from: &A, to: &B, id: Commit
             }
             missing.push(c);
         }
+        if missing.len() > limit {
+            return Err(Error::LimitExceeded(format!(
+                "more than {limit} commits of the history of {id} are missing, the most that one \
+                 transfer copies"
+            )));
+        }
         next = after;
         page = (page * 2).min(MAX_BATCH);
     }
+    drop(listed);
     missing.reverse();
     let mut done = 0;
     while done < missing.len() {
@@ -1454,10 +2088,13 @@ fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(from: &A, to: &B, id: Commit
             }
             batch.push((c, bytes));
         }
-        to.remote_write(&batch)?;
+        match to.remote_write(&batch) {
+            Err(Error::CommitNotFound(_)) => return Ok(false),
+            written => written?,
+        }
         done += batch.len();
     }
-    Ok(())
+    Ok(true)
 }
 
 mod sealed {
@@ -1500,8 +2137,12 @@ impl Remote for Repository {
         limit: usize,
     ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
         let mut chain = Vec::new();
+        let mut listed = HashSet::new();
         let mut cur = Some(id);
         while let Some(c) = cur {
+            if !listed.insert(c) {
+                return Err(cyclic(c));
+            }
             if chain.len() == limit.max(1) {
                 break;
             }
@@ -1569,6 +2210,26 @@ mod tests {
         static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
         static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    type Hook = Box<dyn FnMut(&str)>;
+
+    /// Runs what a test interleaves with the operation of this thread at step `at`.
+    pub(super) fn step(at: &str) {
+        // Taken out meanwhile: the operations it performs are not interleaved themselves.
+        if let Some(mut hook) = ON_STEP.with(|h| h.borrow_mut().take()) {
+            hook(at);
+            ON_STEP.with(|h| *h.borrow_mut() = Some(hook));
+        }
+    }
+
+    /// Runs `f` and calls `hook` at every step of the operations it performs on this thread.
+    pub(super) fn interleaved<T>(hook: impl FnMut(&str) + 'static, f: impl FnOnce() -> T) -> T {
+        ON_STEP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let out = f();
+        ON_STEP.with(|h| *h.borrow_mut() = None);
+        out
     }
 
     /// The name the next temporary file must try first, if a test chose one.
@@ -1594,7 +2255,7 @@ mod tests {
     }
 
     /// Runs `f` and returns its result with the steps it took.
-    fn traced<T>(f: impl FnOnce() -> T) -> (T, Vec<Event>) {
+    pub(super) fn traced<T>(f: impl FnOnce() -> T) -> (T, Vec<Event>) {
         EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
         let out = f();
         let events = EVENTS.with(|events| events.borrow_mut().take());
@@ -1609,10 +2270,10 @@ mod tests {
         out
     }
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> TempDir {
+        pub(super) fn new(tag: &str) -> TempDir {
             let dir = std::env::temp_dir().join(format!(
                 "chronograph-repo-unit-{tag}-{}-{:?}",
                 std::process::id(),
@@ -1703,6 +2364,32 @@ mod tests {
         let (result, events) = traced(|| repo.update_ref("team/main", None, None));
         result.unwrap();
         assert_eq!(events, []);
+        // A garbage collection deletes nothing before all its moves are durable.
+        let mut ids = [parent.commit_id(), child.commit_id()];
+        ids.sort();
+        let [a, b] = ids.map(|id| repo.trash_path(id));
+        let [in_a, in_b] = [&a, &b].map(|path| Synced(parent_dir(path).into()));
+        let moves = [Renamed(a.clone()), Renamed(b.clone()), in_a, in_b];
+        let crash = |at: &str| {
+            if at == "gc: delete" {
+                std::panic::resume_unwind(Box::new(()));
+            }
+        };
+        let gc = || repo.gc(&GcOptions::new().with_min_age(Duration::ZERO));
+        let (stopped, events) = traced(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| interleaved(crash, gc)))
+        });
+        assert!(stopped.is_err());
+        assert_eq!(events, moves);
+        // What is needed after all comes back ancestors first, each one durably.
+        let (result, events) = traced(|| repo.update_ref("again", Some(stored), None));
+        result.unwrap();
+        let mut expected = Vec::new();
+        for file in [&parent, &child].map(|c| repo.object_path(c.commit_id())) {
+            expected.extend([Renamed(file.clone()), Synced(parent_dir(&file).into())]);
+        }
+        expected.extend([Renamed(refs.join("again")), Synced(refs)]);
+        assert_eq!(events, expected);
     }
 
     #[test]
@@ -1745,6 +2432,171 @@ mod tests {
             "x"
         );
         drop(others);
+    }
+
+    /// Points `main` at `to`, whatever it holds.
+    fn point_main(repo: &Repository, to: Option<CommitId>) {
+        let from = repo.get_ref("main").unwrap();
+        repo.update_ref("main", to, from).unwrap();
+    }
+
+    /// Publishes `snapshot` to `main`, which another writer points at the next of `moves` right
+    /// before every attempt.
+    fn publish_while(
+        repo: &Repository,
+        snapshot: &Snapshot,
+        base: Option<&Snapshot>,
+        moves: &[Option<&Snapshot>],
+    ) -> Result<Snapshot> {
+        let other = Repository::open(repo.path()).unwrap();
+        let mut moves = moves
+            .iter()
+            .map(|to| to.map(Snapshot::commit_id))
+            .collect::<Vec<_>>()
+            .into_iter();
+        interleaved(
+            move |at| {
+                if at == "publish: stored"
+                    && let Some(to) = moves.next()
+                {
+                    point_main(&other, to);
+                }
+            },
+            || repo.publish("main", snapshot, base.map(Snapshot::commit_id)),
+        )
+    }
+
+    #[test]
+    fn a_publish_that_loses_races_adds_its_own_commits_only() {
+        let tmp = TempDir::new("own-commits");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let add = |to: &Snapshot, node: &str| {
+            let mut w = to.branch();
+            w.add_node(node).unwrap();
+            w.commit(node)
+        };
+        let root = Graph::directed().commit("root");
+        let base = add(&root, "base");
+        let mine = add(&base, "mine");
+        let theirs = add(&base, "theirs");
+        let later = add(&theirs, "later");
+        repo.store(&later).unwrap();
+        let published = |start: Option<&Snapshot>, moves: &[Option<&Snapshot>]| {
+            point_main(&repo, start.map(Snapshot::commit_id));
+            let out = publish_while(&repo, &mine, start, moves)?;
+            assert_eq!(repo.get_ref("main").unwrap(), Some(out.commit_id()));
+            let log = Repository::open(repo.path())?.log(out.commit_id())?;
+            Ok::<_, Error>(log.into_iter().map(|c| c.message).collect::<Vec<_>>())
+        };
+        // Two races lost to commits that stay.
+        assert_eq!(
+            published(Some(&base), &[Some(&theirs), Some(&later)]).unwrap(),
+            ["root", "base", "theirs", "later", "mine"]
+        );
+        // The commit that won the first race is withdrawn before the second: it stays withdrawn.
+        assert_eq!(
+            published(Some(&base), &[Some(&theirs), Some(&base)]).unwrap(),
+            ["root", "base", "mine"]
+        );
+        // The base itself is withdrawn.
+        assert_eq!(
+            published(Some(&base), &[Some(&root)]).unwrap(),
+            ["root", "mine"]
+        );
+        // A deleted ref stays deleted, whichever race the deletion wins.
+        for moves in [&[None][..], &[Some(&theirs), None]] {
+            match published(Some(&base), moves) {
+                Err(Error::RefConflict {
+                    name,
+                    expected,
+                    actual: None,
+                }) => assert_eq!(
+                    (name.as_str(), expected),
+                    ("main", Some(base.commit_id().to_string()))
+                ),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(repo.get_ref("main").unwrap(), None);
+        }
+        // A publish that creates the ref does so after another writer's was deleted, without
+        // the commits of the deleted one.
+        assert_eq!(
+            published(None, &[Some(&theirs), None]).unwrap(),
+            ["root", "base", "mine"]
+        );
+    }
+
+    /// A source whose history never ends: every page lists commits that were not listed before.
+    struct Endless(std::sync::atomic::AtomicUsize);
+
+    impl sealed::Sealed for Endless {}
+
+    impl Remote for Endless {
+        fn remote_chain(
+            &self,
+            id: CommitId,
+            limit: usize,
+        ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let mut chain = vec![id];
+            while chain.len() <= limit {
+                chain.push(CommitId(sha256(&chain.last().unwrap().0)));
+            }
+            let next = chain.pop();
+            Ok((chain, next))
+        }
+
+        fn remote_has(&self, _: &[CommitId]) -> Result<Vec<bool>> {
+            unreachable!()
+        }
+
+        fn remote_read(&self, _: &[CommitId]) -> Result<Vec<Vec<u8>>> {
+            unreachable!()
+        }
+
+        fn remote_write(&self, _: &[(CommitId, Vec<u8>)]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn remote_ref(&self, _: &str) -> Result<Option<CommitId>> {
+            unreachable!()
+        }
+
+        fn remote_refs(&self) -> Result<Vec<(String, CommitId)>> {
+            unreachable!()
+        }
+
+        fn remote_fast_forward(&self, _: &str, _: CommitId) -> Result<CommitId> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_listing_without_an_end_is_given_up() {
+        let tmp = TempDir::new("endless");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let source = Endless(Default::default());
+        let start = CommitId([7; 32]);
+        match transfer_at_most(10_000, &source, &repo, start) {
+            Err(Error::LimitExceeded(m)) => assert!(m.contains("10000 commits"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        // Pages of 16, 32, ... 4096 commits: ten of them hold 12,272.
+        assert_eq!(source.0.load(Ordering::Relaxed), 10);
+        // A history of exactly the limit is copied.
+        let mut tip = Graph::directed().commit("0");
+        for k in 1..40 {
+            tip = tip.branch().commit(&k.to_string());
+        }
+        let from = Repository::init(tmp.0.join("from")).unwrap();
+        let id = from.store(&tip).unwrap();
+        assert!(matches!(
+            transfer_at_most(39, &from, &repo, id),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(!repo.contains(id));
+        transfer_at_most(40, &from, &repo, id).unwrap();
+        assert_eq!(repo.log(id).unwrap().len(), 40);
     }
 
     #[test]

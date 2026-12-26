@@ -849,6 +849,13 @@ with tempfile.TemporaryDirectory() as tmp:
             work.add_node("Nara")
         laptop.push(remote, "main")
         assert repo.checkout("main").has_node("Nara")
+
+    repo.publish("trial", tip.branch().commit("trial"), base=None)
+    repo.update_ref("trial", None, expected=repo.get_ref("trial"))
+    assert len(repo.gc(min_age_seconds=0, dry_run=True).removed) == 1   # no ref reaches it
+    short = repo.compact_ref("main", keep_last=2)              # a root and the last two commits
+    assert [c.message for c in repo.log(short.commit_id)] == ["toll", "close Kyoto", "Nara"]
+    assert len(repo.gc(min_age_seconds=0).removed) == 6        # the trial and the old history
 ```
 
 | Member | Description |
@@ -857,29 +864,34 @@ with tempfile.TemporaryDirectory() as tmp:
 | `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history (returns the commit ID); load a version, verifying every object. |
 | `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `message`, `timestamp`), oldest first; ancestry of stored commits. |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
-| `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. |
-| `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays on a moved tip (concurrent changes combine like `merge`). |
+| `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
+| `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`). `RefConflictError` if the ref was deleted meanwhile. |
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
 | `transaction(name, *, message="", timestamp=None, directed=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
-| `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). |
-| `serve(host="127.0.0.1", port=0, *, token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. |
+| `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
+| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
+| `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
+| `compact_ref(name, *, keep_last=0)` | Shorten the history of a ref to a root and the last `keep_last` commits, which get new commit IDs; returns the new tip. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
 
 Repositories pickle by path. Use `publish` (or `transaction`) when concurrent changes should
 combine and `update` when a change depends on everything before it.
 
 `RemoteRepository(url, *, token=None, timeout=30.0)` is a repository served by `serve`
-(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`); it
-pickles with its URL, token and timeout. `RepositoryServer` has `url`, `address` (`(host, port)`),
-`running`, `stop()` (stops accepting connections), `drain(timeout=30.0)` (stops, then waits for
-the requests being executed; returns whether they all completed) and `wait(timeout=None)`
-(returns whether the server stopped; Ctrl+C interrupts it) and stops when a `with` block ends. On
-a server machine,
-`CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000`
-serves a repository until interrupted, then completes the requests in progress (`--init` creates
-it; the first output line is the URL).
-There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable from
-untrusted networks ([protocol and limits](format.md#replication-protocol)).
+(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`); it pickles
+with its URL, token (in plain text: treat the pickle like the token) and timeout.
+`RepositoryServer` has `url`, `address` (`(host, port)`), `running`, `stop()` (stops accepting
+connections), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns
+whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
+interrupts it) and stops when a `with` block ends. On a server machine,
+`CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000` serves
+a repository until interrupted, then completes the requests in progress (`--init` creates it; the
+first output line is the URL). It refuses to start (status 2) when `--token-env` names a variable
+that is not set, when the token is empty, and on addresses that other machines can reach when there
+is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data/graphs` deletes
+the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would
+delete. There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable
+from untrusted networks ([protocol and limits](format.md#replication-protocol)).
 
 ## Errors
 
@@ -914,7 +926,7 @@ matching built-in exception:
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |

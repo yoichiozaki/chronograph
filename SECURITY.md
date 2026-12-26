@@ -20,21 +20,36 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   read and write the path they are given; `save` writes a temporary file next to it and renames
   it atomically. A `Repository` ([semantics](docs/semantics.md#repositories),
   [layout](docs/format.md#repositories)) reads and writes only below the directory it is opened
-  or created at: its marker, commit objects, refs, ref lock files and temporary files. Anyone who
+  or created at: its marker, commit objects, refs, lock files and temporary files. Anyone who
   can write to a repository directory can move its refs; commit objects are checked against
-  their content-addressed IDs whenever they are read in full.
+  their content-addressed IDs whenever they are read in full. Only `Repository.gc` deletes commit
+  objects, and only those that no ref reaches; removing data for good
+  [takes more](docs/semantics.md#garbage-collection).
 - Network access is explicit and opt-in ([replication](docs/semantics.md#replication-over-http),
-  [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the
-  `http://` URL it is given when it is used. `Repository.serve` (Rust:
-  `RepositoryServer::start`) and `python -m chronograph serve` listen on the given address
-  (default `127.0.0.1`, local connections only) and serve connections on threads; nothing starts
-  other processes. The protocol is plain HTTP without TLS: require a token (it travels in
-  `Authorization: Bearer`, is compared in constant time and never appears in `repr` or logs),
-  and across untrusted networks keep the default host and reach the server through an SSH tunnel
-  or a TLS-terminating reverse proxy. The server checks the token, the path and the declared size
-  before it reads a body, bounds connections, header size and time, list lengths and upload
-  sizes, and checks every received object against its ID and its parent's presence before it
-  stores it; refs move only by fast-forward.
+  [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the `http://`
+  URL it is given when it is used. `Repository.serve` (Rust: `RepositoryServer::start`) and
+  `python -m chronograph serve` listen on the given address (default `127.0.0.1`, local connections
+  only) and serve connections on threads; nothing starts other processes. The protocol is plain
+  HTTP without TLS: require a token, and across untrusted networks keep the default host and reach
+  the server through an SSH tunnel or a TLS-terminating reverse proxy.
+- **Tokens.** A token travels in `Authorization: Bearer`, is compared in constant time and never
+  appears in `repr` or logs. Give those who only read the `read_token`, which cannot change
+  anything. Without any token, whoever can connect can read and write.
+  `python -m chronograph serve` therefore refuses to start when a token it was told to use is
+  missing or empty, and without a token on addresses that other machines can reach (unless
+  `--allow-no-token` is given); `Repository.serve` leaves that decision to its caller. **Pickling a
+  `RemoteRepository` writes its token into the pickle in plain text**, because a worker process
+  needs it: keep such pickles (files, caches, task queues) as secret as the token, or create the
+  object where it is used. `GET /healthz` answers without a token, but only whether the server is
+  ready.
+- **Hostile clients and servers.** The server checks the token, the path and the declared size
+  before it reads a body, bounds connections, header size and time, list lengths and upload sizes,
+  gives up on clients that stall, and checks every received object against its ID and its parent's
+  presence before it stores it; refs move only by fast-forward. A client does not trust the server
+  either: it checks every object against its ID and against the history listed, bounds the size of
+  every answer and the time it waits for it, and rejects histories that lead round in circles or
+  never end. What it cannot check is which commit a ref names: whoever can answer for the server
+  decides that.
 - **Untrusted serialized data.** `Snapshot.from_bytes` / `load` validate every field (magic,
   version, flags, CRC-32, minimal varints, ordering, ranges, UTF-8) before building anything,
   bound every declared count by the remaining input before allocating, and never panic on

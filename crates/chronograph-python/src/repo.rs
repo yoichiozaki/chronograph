@@ -1,7 +1,7 @@
 //! Bindings of durable repositories: ``Repository`` (commits stored under content-addressed IDs,
-//! compare-and-swap refs, replication), its ``Transaction`` context manager, ``CommitInfo``
-//! records, and replication over HTTP (``RemoteRepository``, ``RepositoryServer``). File-system
-//! and network work runs with the interpreter detached.
+//! compare-and-swap refs, replication, garbage collection), its ``Transaction`` context manager,
+//! ``CommitInfo`` and ``GcReport`` records, and replication over HTTP (``RemoteRepository``,
+//! ``RepositoryServer``). File-system and network work runs with the interpreter detached.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -95,6 +95,66 @@ impl PyCommitInfo {
     }
 }
 
+/// What ``Repository.gc`` has deleted and kept (or would, with ``dry_run``).
+#[pyclass(name = "GcReport", module = "chronograph", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyGcReport {
+    inner: core::GcReport,
+}
+
+#[pymethods]
+impl PyGcReport {
+    /// The number of commits that refs and ``keep_commits`` reach.
+    #[getter]
+    fn reachable(&self) -> usize {
+        self.inner.reachable
+    }
+
+    /// The number of other commits kept: those younger than the minimum age, and their histories.
+    #[getter]
+    fn recent(&self) -> usize {
+        self.inner.recent
+    }
+
+    /// The IDs of the commits deleted, sorted.
+    #[getter]
+    fn removed(&self) -> Vec<String> {
+        self.inner.removed.iter().map(ToString::to_string).collect()
+    }
+
+    /// The size of the deleted commits on disk.
+    #[getter]
+    fn freed_bytes(&self) -> u64 {
+        self.inner.freed_bytes
+    }
+
+    /// The number of temporary files deleted that interrupted writers had left behind.
+    #[getter]
+    fn temporary_files(&self) -> usize {
+        self.inner.temporary_files
+    }
+
+    /// Whether this only says what would be deleted.
+    #[getter]
+    fn dry_run(&self) -> bool {
+        self.inner.dry_run
+    }
+
+    fn __repr__(&self) -> String {
+        let r = &self.inner;
+        format!(
+            "GcReport(reachable={}, recent={}, removed=<{} commits>, freed_bytes={}, \
+             temporary_files={}, dry_run={})",
+            r.reachable,
+            r.recent,
+            r.removed.len(),
+            r.freed_bytes,
+            r.temporary_files,
+            if r.dry_run { "True" } else { "False" },
+        )
+    }
+}
+
 /// A repository of version histories on disk. Commits are stored under content-addressed
 /// commit IDs (``Snapshot.commit_id``: equal histories have equal IDs in every process) and
 /// named refs are updated with compare-and-swap under lock files, so several threads and
@@ -131,11 +191,14 @@ impl PyRepository {
         })
     }
 
-    /// The tip of ref `name` (if any) and its commit ID.
+    /// The version that ref `name` points to, if there is such a ref.
     fn tip(&self, py: Python<'_>, name: &str) -> PyResult<Option<core::Snapshot>> {
         let repo = &self.inner;
-        py.detach(|| repo.get_ref(name)?.map(|id| repo.load(id)).transpose())
-            .py()
+        py.detach(|| match repo.checkout(name) {
+            Err(core::Error::RefNotFound(_)) => Ok(None),
+            tip => tip.map(Some),
+        })
+        .py()
     }
 }
 
@@ -204,7 +267,8 @@ impl PyRepository {
     }
 
     /// Stores every commit of ``snapshot``'s history that is not stored yet (ancestors first)
-    /// and returns its commit ID. Does not move any ref (see ``publish``).
+    /// and returns its commit ID. Does not move any ref (see ``publish``): until one reaches the
+    /// commit, ``gc`` keeps it for its minimum age, counted from now.
     fn store(&self, py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<String> {
         let (repo, snap) = (&self.inner, snapshot.inner.clone());
         Ok(py.detach(move || repo.store(&snap)).py()?.to_string())
@@ -255,7 +319,8 @@ impl PyRepository {
     }
 
     /// The commit ID ref ``name`` points to, None if there is no such ref. Ref names are
-    /// ``/``-separated parts of letters, digits, ``-``, ``_`` and ``.``.
+    /// ``/``-separated parts of letters, digits, ``-``, ``_`` and ``.``, compared exactly on every
+    /// file system (``MAIN`` is not ``main``).
     fn get_ref(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
         let repo = &self.inner;
         Ok(py
@@ -266,7 +331,9 @@ impl PyRepository {
 
     /// Compare-and-swap: points ref ``name`` at ``commit_id`` (None deletes the ref) if it
     /// currently points at ``expected`` (None: the ref must not exist); RefConflictError
-    /// otherwise, and nothing changes. CommitNotFoundError if ``commit_id`` is not stored.
+    /// otherwise, and nothing changes. CommitNotFoundError if ``commit_id`` is not stored. A ref
+    /// cannot be created beside one whose name differs only in letter case, which many file
+    /// systems would keep in the same file (InvalidValueError).
     #[pyo3(signature = (name, commit_id, *, expected))]
     fn update_ref(
         &self,
@@ -289,11 +356,13 @@ impl PyRepository {
 
     /// Stores ``snapshot`` and points ref ``name`` at it, provided the ref still points at
     /// ``base`` (the commit ID the snapshot was built from; None for a new ref). If another
-    /// writer moved the ref meanwhile, the commits made on ``snapshot`` since its common
-    /// ancestor with the new tip are replayed on that tip (see ``rebase``) and the update is
-    /// retried, so no update is lost: concurrent changes combine like ``merge`` (identical
-    /// changes agree, different changes to the same element raise ReplayConflictError). Use
-    /// ``update`` for read-modify-write. Returns the published version.
+    /// writer moved the ref meanwhile, the commits that ``snapshot`` adds to ``base`` are
+    /// replayed on the new tip (see ``rebase``) and the update is retried, so no update is lost:
+    /// concurrent changes combine like ``merge`` (identical changes agree, different changes to
+    /// the same element raise ReplayConflictError). Commits the tip already has are recognized
+    /// by their IDs and not replayed. If the ref was deleted meanwhile, RefConflictError
+    /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
+    /// Use ``update`` for read-modify-write. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base))]
     fn publish(
         &self,
@@ -390,7 +459,9 @@ impl PyRepository {
 
     /// Creates (or opens) a repository at ``path`` and copies every ref with its history into
     /// it (fast-forward only); returns it, with this handle's lock timeout, which already
-    /// applies to the ref updates of the copy.
+    /// applies to the ref updates of the copy. In a repository that exists, every move is checked
+    /// before the first one is made: a ref that diverged there (NotFastForwardError) leaves all
+    /// refs where they were. The moves are atomic one by one, not together.
     fn clone_to(&self, py: Python<'_>, path: PathBuf) -> PyResult<PyRepository> {
         let repo = &self.inner;
         let inner = py.detach(move || repo.clone_to(path)).py()?;
@@ -401,7 +472,8 @@ impl PyRepository {
     }
 
     /// Creates (or opens) a repository at ``path`` and copies every ref of ``remote`` (a
-    /// Repository or a RemoteRepository) with its history into it (fast-forward only).
+    /// Repository or a RemoteRepository) with its history into it (fast-forward only; see
+    /// ``clone_to`` for what a failure leaves in a repository that exists).
     /// ``lock_timeout`` applies to the ref updates of the copy and to the returned handle.
     #[staticmethod]
     #[pyo3(signature = (remote, path, *, lock_timeout = 10.0))]
@@ -426,25 +498,32 @@ impl PyRepository {
     /// Serves this repository over HTTP on ``host``:``port`` (port 0 picks a free port) from
     /// background threads, so that other processes and machines can ``push``, ``fetch``,
     /// ``pull`` and ``clone_from`` it through ``RemoteRepository(server.url, token=token)``.
-    /// With ``token``, every request must carry it (visible ASCII without spaces). The default
+    /// With ``token``, every request must carry it (visible ASCII without spaces); without one,
+    /// whoever can connect can read and write. ``read_token`` is a second token that allows
+    /// reading only (a ``push`` with it raises RepositoryError); given alone, nobody can write.
+    /// ``GET /healthz`` answers without a token whether the server is ready. The default
     /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
     /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
     /// RepositoryError if the address cannot be bound.
-    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None))]
+    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None))]
     fn serve(
         &self,
         py: Python<'_>,
         host: &str,
         #[pyo3(from_py_with = arg::port)] port: u16,
         token: Option<String>,
+        read_token: Option<String>,
     ) -> PyResult<PyRepositoryServer> {
         let path = self.inner.path().to_path_buf();
         let duration = lock_timeout(self.lock_timeout)?;
+        let mut options = core::ServerOptions::new();
+        options.token = token;
+        options.read_token = read_token;
         let server = py
             .detach(move || {
                 let repo = core::Repository::open(&path)?.with_lock_timeout(duration);
-                core::RepositoryServer::start(repo, (host, port), token)
+                core::RepositoryServer::start_with(repo, (host, port), options)
             })
             .py()?;
         let addr = server.local_addr();
@@ -453,6 +532,72 @@ impl PyRepository {
             address: (addr.ip().to_string(), addr.port()),
             server: Mutex::new(Some(server)),
         })
+    }
+
+    /// Deletes the stored commits that no ref reaches, and the temporary files that interrupted
+    /// writers left behind. Nothing else ever deletes a commit, so those of deleted refs, of lost
+    /// races (``publish``) and of shortened histories (``compact_ref``) take up space until this
+    /// runs.
+    ///
+    /// The histories of all refs and of ``keep_commits`` (commit IDs) stay, and so does every
+    /// commit younger than ``min_age_seconds``, with its history: the age counts from when the
+    /// commit was last stored or fetched, or from when a ref let go of it. The minimum age
+    /// protects commits that are held by their IDs alone, for example between ``store`` and
+    /// ``update_ref``. ``dry_run`` changes nothing and reports what would be deleted.
+    ///
+    /// Other threads and processes can read and write meanwhile, whatever the minimum age: a
+    /// commit that a ref reaches is never missing. Every commit that stays is read and checked; if
+    /// one is damaged (SnapshotFormatError) or missing (CommitNotFoundError), nothing is deleted.
+    /// An interrupted collection leaves a complete repository, and the next one finishes the
+    /// work. Only one runs at a time (RepositoryLockedError after ``lock_timeout``).
+    #[pyo3(
+        signature = (*, keep_commits = None, min_age_seconds = 3600.0, dry_run = false),
+        text_signature = "(self, *, keep_commits=(), min_age_seconds=3600.0, dry_run=False)"
+    )]
+    fn gc(
+        &self,
+        py: Python<'_>,
+        keep_commits: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = arg::min_age_seconds)] min_age_seconds: f64,
+        dry_run: bool,
+    ) -> PyResult<PyGcReport> {
+        let mut keep = Vec::new();
+        if let Some(ids) = keep_commits {
+            for id in ids.try_iter()? {
+                keep.push(parse_id(&id?.extract::<String>()?)?);
+            }
+        }
+        let options = core::GcOptions::new()
+            .with_keep(keep)
+            .with_min_age(seconds("min_age_seconds", min_age_seconds, false)?)
+            .with_dry_run(dry_run);
+        let repo = &self.inner;
+        let inner = py.detach(move || repo.gc(&options)).py()?;
+        Ok(PyGcReport { inner })
+    }
+
+    /// Shortens the history of ref ``name``: drops the versions before its last ``keep_last``
+    /// commits. The version they led to becomes the root of a new history
+    /// (``Snapshot.without_history``), on which those commits are made again with their changes,
+    /// messages and timestamps. Returns the new tip, or the tip itself if there is nothing to
+    /// drop; RefNotFoundError if there is no such ref.
+    ///
+    /// A commit ID stands for a whole history, so the new commits have new IDs. The old ones stay
+    /// stored until ``gc`` deletes them, unless another ref reaches them. For everybody who works
+    /// on the old history this is another one: publishing changes that are based on it raises
+    /// LineageError, and a copy of the repository has to delete its ref before it can pull this
+    /// one. A concurrent writer's commits are not lost: if the ref moves meanwhile, this starts
+    /// again. LimitExceededError for a ``keep_last`` below 0 or above the native size range.
+    #[pyo3(signature = (name, *, keep_last = 0))]
+    fn compact_ref(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        #[pyo3(from_py_with = arg::keep_last)] keep_last: usize,
+    ) -> PyResult<PySnapshot> {
+        let repo = &self.inner;
+        let inner = py.detach(move || repo.compact_ref(name, keep_last)).py()?;
+        Ok(PySnapshot { inner })
     }
 
     /// Forgets the versions this handle remembers (see the class documentation), releasing
@@ -491,10 +636,13 @@ pub(crate) fn _open_repository(
 /// ``fetch``, ``pull`` and ``clone_from`` like a local Repository. ``url`` is
 /// ``http://host[:port][/prefix]`` (port 80 by default, IPv6 hosts in brackets; no ``https``:
 /// put a TLS-terminating proxy or an SSH tunnel in front of the server). ``token`` is sent with
-/// every request; ``timeout`` (seconds) bounds connecting and every read and write. Network
+/// every request; ``timeout`` (seconds) is how long a request waits for the server, all pauses
+/// together (every KiB moved earns a second of it back, so large transfers may take longer, but
+/// a server that sends a byte now and then cannot hold a client). Network
 /// failures, a wrong token and unexpected replies raise RepositoryError; the errors the server
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
-/// does not connect. Pickles with its URL, token and timeout.
+/// does not connect. Pickles with its URL, token and timeout; the token is in the pickle in plain
+/// text, so keep it as secret as the token itself.
 #[pyclass(name = "RemoteRepository", module = "chronograph", frozen)]
 pub(crate) struct PyRemoteRepository {
     inner: core::RemoteRepository,
@@ -531,7 +679,7 @@ impl PyRemoteRepository {
         self.inner.url()
     }
 
-    /// Seconds allowed for connecting and for every read and write.
+    /// Seconds a request waits for the server (see the class documentation).
     #[getter]
     fn timeout(&self) -> f64 {
         self.timeout
