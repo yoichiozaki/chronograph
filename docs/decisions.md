@@ -1279,3 +1279,33 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+87. **Results hold over the whole range of the inputs that the documentation admits.** A review found
+    linear programs, statistics, random graphs and layouts that were right for ordinary numbers only.
+    Each was repaired at its cause, not at the value that showed it.
+    - **Floating point proposes, exact arithmetic answers.** The guiding simplex may fail in any way
+      but three: panic, change a result, or cost much more than the exact solve. So it stops at the first
+      number beyond the range of a float, and its basis is dropped; it has a limit of pivots that grows
+      with the program; and after a degenerate step it reads all columns, because partial pricing had
+      made it cycle up to that limit. Rejected: scaling rows and columns first (it moves the limit of
+      the range and does not remove it), and a limit of time (the pivots would depend on the machine).
+    - **Differences come before rounding.** A correlation depends on differences only, so weighted
+      degrees are summed and subtracted as integers and values are taken relative to the first one.
+      Rejected: rational arithmetic for all of it (the root is rounded anyway) and compensated sums (the
+      digits were lost before the summation). Likewise `modularity` multiplies shares of at most 1 and
+      the resolution last. Louvain does so too, in the order in which it had added up its gains, so
+      that the default resolution gives the same communities as before.
+    - **Random graphs have the distribution that their name promises**, which the tests compare with the
+      exact one on small graphs. `powerlaw_cluster_graph` draws by degree and joins distinct nodes.
+      `random_regular_graph` pairs edge ends as before, then switches random pairs of edges, four times
+      for each edge: the uniform distribution is the only one that this leaves as it is, and on all
+      graphs of up to 8 nodes the distance from it is then below one in a million. Dense graphs are
+      complements of sparse ones. Rejected: the complement alone (among the 4-regular graphs on 7 nodes
+      it is further from uniform than the pairing), and pairing until no edge has to be paired again
+      (uniform, but it succeeds once in `exp((d^2 - 1) / 4)` times). Both functions give other graphs
+      for a seed than before.
+    - **Isomorphism does nothing twice.** Colors are refined class by class instead of in rounds, the
+      matching order comes from a heap, and a node starts at the first candidate that its predecessor of
+      the same kind did not have to skip. The first match of a star or a path takes nearly linear time;
+      the mappings and their order are the same as before.
+    - **Sizes are checked before the work**, for operators as for generators, and layouts return finite
+      coordinates or an error, whatever the graph.

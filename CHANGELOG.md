@@ -269,6 +269,34 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Exact linear programs**: the floating-point guidance panicked where a number leaves the range of a
+  float (`x * 10**310 <= 10**310`, or products of smaller numbers). It now gives up and the exact
+  simplex starts on its own. On programs with many degenerate pivots it cycled up to its limit: a
+  shortest path on a 25 × 25 grid took 6 to 118 s and takes 0.05 to 0.4 s. `bland_pivots` counts the
+  pivots that Bland's rule selected, not the ones that led to it.
+- **Random graphs**: `powerlaw_cluster_graph` gives every new node its `m` edges, to nodes drawn by
+  degree (it counted nodes again that it had already joined). `random_regular_graph` finds a graph for
+  every feasible degree (it failed for 38 on 40 nodes) and gives all of them the same probability
+  (it preferred some). Both give other graphs for a seed than before
+  ([decision 87](docs/decisions.md)).
+- **Statistics**: assortativity coefficients come from exact differences, so weighted degrees above
+  `2**53` and values with a large common offset stay distinct (they gave `NaN` or 0). `modularity` is
+  finite for every finite resolution and weight; with a resolution other than a power of two,
+  `louvain_communities` can break a tie differently for a seed. Normalized `katz_centrality` no longer
+  depends on the size of `beta`, and weighted `hits` without a positive weight gives uniform scores,
+  not zeros.
+- **Quadratic time** where the work is linear: the first match of `is_isomorphic` (stars, paths and
+  other graphs that need no backtracking: 3 ms instead of 0.5 s for a star with 8,000 leaves),
+  `all_topological_sorts` with a `limit`, `power` with a small `k`, and `complete_multipartite_graph`
+  and `turan_graph` with few edges.
+- **Sizes**: graph products, `line_graph` and `complement` raise `LimitExceededError` for a result that
+  a version or the memory cannot hold, instead of filling the memory. The generators admit
+  `2**32 - 2` nodes, as many as a version holds, and no longer one more.
+- **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
+  for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README
