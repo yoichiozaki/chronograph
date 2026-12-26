@@ -16,6 +16,7 @@ use super::dataset::{Labelled, for_each_blank_in_id, labels_apart};
 use super::iri;
 use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple, write_node_id};
 use super::xsd;
+use crate::algorithms::frozen::{HandleIndex, NONE};
 use crate::attrs::{Attrs, Value};
 use crate::bulk::{Content, Edge, text_order};
 use crate::diff::{Composed, compose_all};
@@ -533,97 +534,109 @@ pub(crate) fn require_rdf_graph(directed: bool, multi: bool) -> Result<()> {
 /// Replaces the working state of `g` (a directed multigraph) with `target`, applying only the
 /// differences: nodes, parallel edges and attributes that stay the same are not touched, so the
 /// next commit's change set is exactly the triple-level change. All or nothing.
+///
+/// Nodes, the neighbors of a node and the records of an edge are in the order of their IDs and keys
+/// on both sides, so walking along both finds the differences.
 pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
     require_rdf_graph(g.is_directed(), g.is_multigraph())?;
     let names = g.names_view();
     let state = g.state.clone();
-    // Current nodes, sorted by ID.
-    let mut current: Vec<(&str, Handle)> = Vec::with_capacity(state.node_count());
-    state
-        .nodes
-        .for_each(|h, _| current.push((names.get(h as Handle), h as Handle)));
-    current.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let target_nodes: HashSet<&str> = target.nodes.iter().map(|n| &**n).collect();
-    let current_nodes: HashSet<&str> = current.iter().map(|c| c.0).collect();
-    let removed_nodes: Vec<&str> = current
-        .iter()
-        .map(|c| c.0)
-        .filter(|n| !target_nodes.contains(n))
-        .collect();
-    let added_nodes: Vec<&str> = target
-        .nodes
-        .iter()
-        .map(|n| &**n)
-        .filter(|n| !current_nodes.contains(n))
-        .collect();
+    let mut current: Vec<Handle> = state.nodes.iter().map(|(h, _)| h as Handle).collect();
+    match state.ranks(&g.lineage.symbols, true) {
+        Some(ranks) => current.sort_unstable_by_key(|&h| ranks[h as usize]),
+        None => current.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
+    }
+    // The position in the target of every current node.
+    let mut place = vec![NONE; current.len()];
+    let mut handles = vec![Handle::MAX; target.nodes.len()];
+    let mut removed_nodes: Vec<&str> = Vec::new();
+    let mut added_nodes: Vec<u32> = Vec::new();
+    let mut rest = (0..).zip(&target.nodes).peekable();
+    for (place, &h) in place.iter_mut().zip(&current) {
+        let id = names.get(h);
+        while let Some((i, _)) = rest.next_if(|n| **n.1 < *id) {
+            added_nodes.push(i);
+        }
+        match rest.next_if(|n| **n.1 == *id) {
+            Some((i, _)) => (*place, handles[i as usize]) = (i, h),
+            None => removed_nodes.push(id),
+        }
+    }
+    added_nodes.extend(rest.map(|n| n.0));
+
+    let index = HandleIndex::new(&current, state.edge_count, state.bound);
     let mut node_attrs: Vec<(&str, Arc<str>)> = Vec::new();
-    // Current edges between kept nodes: (u, v) → records.
-    let mut current_edges: HashMap<(&str, &str), (u64, Arc<Attrs>)> = HashMap::new();
-    for &(id, h) in &current {
-        if !target_nodes.contains(id) {
+    let mut removed_pairs: Vec<(&str, &str)> = Vec::new();
+    let mut removed_records: Vec<(&str, &str, Arc<str>)> = Vec::new();
+    let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
+    let mut set_records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
+    let mut added_edges: Vec<&Edge> = Vec::new();
+    let mut rest = target.edges.iter().peekable();
+    for (&u, &h) in place.iter().zip(&current) {
+        // The edges of a removed node go with it.
+        if u == NONE {
             continue;
         }
+        let id = names.get(h);
         if let Some(attrs) = state.node_attr_map(h) {
             node_attrs.extend(attrs.keys().map(|k| (id, k.clone())));
         }
         for a in state.out(h) {
-            let v = names.get(a.node);
-            if target_nodes.contains(v) {
-                let records = state
-                    .edge_attr_map((h, a.node))
-                    .cloned()
-                    .unwrap_or_default();
-                current_edges.insert((id, v), (a.weight(), records));
+            let v = place[index.get(a.node) as usize];
+            if v == NONE {
+                continue;
             }
-        }
-    }
-    let mut removed_pairs: Vec<(&str, &str)> = Vec::new();
-    let mut removed_records: Vec<(&str, &str, Arc<str>)> = Vec::new();
-    let mut added_pairs: Vec<(&str, &str, u64)> = Vec::new();
-    let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
-    let mut set_records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
-    let mut kept_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(target.edges.len());
-    for e in &target.edges {
-        let (u, v) = (&*target.nodes[e.u as usize], &*target.nodes[e.v as usize]);
-        let records = e.attrs.as_deref().expect("every edge has records");
-        kept_pairs.insert((u, v));
-        match current_edges.get(&(u, v)) {
-            None => {
-                added_pairs.push((u, v, 1));
-                set_records.extend(records.iter().map(|(k, r)| (u, v, k.clone(), r.clone())));
+            while let Some(e) = rest.next_if(|e| (e.u, e.v) < (u, v)) {
+                added_edges.push(e);
             }
-            Some((weight, have)) => {
-                for k in have.keys() {
-                    if !records.contains_key(k) {
-                        removed_records.push((u, v, k.clone()));
-                    }
+            let kept = rest.next_if(|e| (e.u, e.v) == (u, v));
+            let (u, v) = (id, names.get(a.node));
+            let Some(e) = kept else {
+                removed_pairs.push((u, v));
+                continue;
+            };
+            if a.weight() != 1 {
+                reweighed.push((u, v, 1));
+            }
+            let records = e.attrs.as_ref().expect("every edge has records");
+            let have = state
+                .edge_attr_map((h, a.node))
+                .expect("every edge has records");
+            if Arc::ptr_eq(have, records) {
+                continue;
+            }
+            for k in have.keys() {
+                if !records.contains_key(k) {
+                    removed_records.push((u, v, k.clone()));
                 }
-                for (k, r) in records {
-                    if have.get(k) != Some(r) {
-                        set_records.push((u, v, k.clone(), r.clone()));
-                    }
-                }
-                if *weight != 1 {
-                    reweighed.push((u, v, 1));
+            }
+            for (k, r) in records.iter() {
+                if have.get(k) != Some(r) {
+                    set_records.push((u, v, k.clone(), r.clone()));
                 }
             }
         }
     }
-    for pair in current_edges.keys() {
-        if !kept_pairs.contains(pair) {
-            removed_pairs.push(*pair);
-        }
-    }
-    removed_pairs.sort_unstable();
-    removed_records.sort_unstable();
+    added_edges.extend(rest);
     g.unlocked(|g| {
         g.remove_nodes(removed_nodes.iter().copied())?;
-        g.remove_node_attrs(node_attrs.iter().map(|(n, k)| (*n, k.clone())))?;
-        g.remove_edges(removed_pairs.iter().copied())?;
-        g.remove_edge_attrs(removed_records.iter().map(|(u, v, k)| (*u, *v, k.clone())))?;
-        g.add_nodes(added_nodes.iter().copied())?;
-        g.add_edges(added_pairs.iter().copied())?;
-        g.set_weights(reweighed.iter().copied())?;
+        g.remove_node_attrs(node_attrs)?;
+        g.remove_edges(removed_pairs)?;
+        g.remove_edge_attrs(removed_records)?;
+        let ids: Vec<&str> = added_nodes
+            .iter()
+            .map(|&i| &*target.nodes[i as usize])
+            .collect();
+        g.add_nodes(&ids)?;
+        for (&i, h) in added_nodes.iter().zip(g.lineage.symbols.lookup_many(&ids)) {
+            handles[i as usize] = h.expect("just added");
+        }
+        g.add_pairs(added_edges.iter().map(|e| {
+            let records = e.attrs.clone().expect("every edge has records");
+            let ends = (handles[e.u as usize], handles[e.v as usize]);
+            (ends, e.weight, records)
+        }));
+        g.set_weights(reweighed)?;
         g.set_edge_attrs(set_records)
     })
 }

@@ -182,8 +182,8 @@ struct PairPlan {
     edge: (Handle, Handle),
     /// The projected weight and the records before the batch (`None`: no edge connects the pair).
     before: Option<(u64, Arc<Attrs>)>,
-    /// The records added, as long as they are the shared map of a [`PlainEdge`].
-    alone: Option<Arc<Attrs>>,
+    /// The records added, as long as they are a map that other pairs may share.
+    shared: Option<Arc<Attrs>>,
     /// The records added otherwise.
     added: Attrs,
     /// The smallest weight added.
@@ -198,7 +198,7 @@ impl PairPlan {
         static NONE: Attrs = Attrs::new();
         [
             self.before.as_ref().map_or(&NONE, |(_, records)| records),
-            self.alone.as_deref().unwrap_or(&NONE),
+            self.shared.as_deref().unwrap_or(&NONE),
             &self.added,
         ]
     }
@@ -225,8 +225,8 @@ impl PairPlan {
 
     /// Adds a record that [`PairPlan::has`] does not have yet.
     fn add(&mut self, key: Arc<str>, record: Value) {
-        if let Some(one) = self.alone.take() {
-            self.added = Arc::unwrap_or_clone(one);
+        if let Some(first) = self.shared.take() {
+            self.added = Arc::unwrap_or_clone(first);
         }
         self.added.insert(key, record);
     }
@@ -443,7 +443,7 @@ impl Graph {
                         ends: (hu, hv),
                         edge,
                         before,
-                        alone: None,
+                        shared: None,
                         added: Attrs::new(),
                         least: u64::MAX,
                         automatic: 0,
@@ -472,7 +472,7 @@ impl Graph {
                 let edge = plain.edge(key, weight);
                 keys.push(edge.key.clone());
                 if pair.records().iter().all(|r| r.is_empty()) {
-                    pair.alone = Some(edge.alone.clone());
+                    pair.shared = Some(edge.alone.clone());
                 } else {
                     pair.add(edge.key.clone(), edge.record.clone());
                 }
@@ -485,6 +485,25 @@ impl Graph {
         }
         self.apply_pairs(pairs, &names);
         Ok(keys)
+    }
+
+    /// Adds edges between nodes of the workspace that no edge connects yet, with their weights and
+    /// records (inside `unlocked`).
+    pub(crate) fn add_pairs(
+        &mut self,
+        edges: impl Iterator<Item = ((Handle, Handle), u64, Arc<Attrs>)>,
+    ) {
+        let pair = |(ends, least, records): ((Handle, Handle), u64, _)| PairPlan {
+            ends,
+            edge: self.key(ends.0, ends.1),
+            before: None,
+            shared: Some(records),
+            added: Attrs::new(),
+            least,
+            automatic: 0,
+        };
+        let pairs = edges.map(pair).collect();
+        self.apply_pairs(pairs, &self.names_view());
     }
 
     /// Writes the validated additions of a batch: the projected edges (new ones, and those that
@@ -509,7 +528,7 @@ impl Graph {
         for owner in pairs.chunk_by_mut(|a, b| a.edge.0 == b.edge.0) {
             let mut maps = Vec::with_capacity(owner.len());
             for p in &mut *owner {
-                let added = match p.alone.take() {
+                let added = match p.shared.take() {
                     Some(shared) => shared,
                     None => Arc::new(std::mem::take(&mut p.added)),
                 };
