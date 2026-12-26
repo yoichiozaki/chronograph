@@ -60,8 +60,11 @@ check("create, commit, diff and merge", () => {
   const right = cg.commit(base.snapshot, [{ op: "add_node", id: "g" }], "right");
   const d = cg.diff(base.snapshot, left.snapshot);
   assert.deepEqual(d.weight_changes, [["a", "b", 1, 9]]);
+  const changes = cg.mergeChanges(left.snapshot, right.snapshot);
   const merged = cg.merge(left.snapshot, right.snapshot, "both");
   assert.equal(merged.nodes, 7);
+  assert.deepEqual(changes, cg.diff(left.snapshot, merged.snapshot));
+  assert.deepEqual(cg.call("merge_bases", { a: merged.snapshot, b: right.snapshot }), [right.version]);
   assert.deepEqual(
     cg.history(merged.snapshot).map((e) => e.message),
     ["base", "left", "both"],

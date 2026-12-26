@@ -226,6 +226,10 @@ export class Chronograph {
   merge(ours, theirs, message = "merge", timestamp) {
     return this.call("merge", { ours, theirs, message, timestamp });
   }
+  /** What `merge(ours, theirs)` changes in `ours`, or cannot decide, as a change set like that of `diff`. */
+  mergeChanges(ours, theirs) {
+    return this.call("merge_changes", { ours, theirs });
+  }
   diff(old, current) {
     return this.call("diff", { old, new: current });
   }

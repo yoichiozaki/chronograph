@@ -9,7 +9,7 @@ use chronograph_core::{
     Attrs, Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
     UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend, common_ancestor, diff,
-    diff_by_content, execute, merge, merge_at, query, rebase, revert,
+    diff_by_content, execute, merge, merge_at, merge_bases, merge_changes, query, rebase, revert,
 };
 
 use crate::args::{Args, What};
@@ -958,6 +958,15 @@ impl Session {
             "diff_by_content" => {
                 let (old, new) = (self.snapshot(a, "old")?, self.snapshot(a, "new")?);
                 Out::Value(diff_json(&diff_by_content(&old, &new)?))
+            }
+            "merge_changes" => {
+                let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
+                Out::Value(diff_json(&merge_changes(&ours, &theirs)?))
+            }
+            "merge_bases" => {
+                let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
+                let bases = merge_bases(&x, &y)?.into_iter();
+                Out::Value(Json::Arr(bases.map(|v| Json::Str(v.to_string())).collect()))
             }
             "common_ancestor" => {
                 let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
