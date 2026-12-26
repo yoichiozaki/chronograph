@@ -242,6 +242,22 @@ await browserChecks(page, async (t) => {
   check("a missing source leaves the index from before at work, and says so", index.one === 1 && index.state[0] === 1 && index.error.includes('"missing" not found') && index.error.includes("still active: shortest paths from Tokyo") && index.state[2].includes("distance from Tokyo (index)"), JSON.stringify(index));
   check("and it follows the next commit", index.moved[0] === 2 && index.moved[1].startsWith("incremental") && index.moved[2] === "5" && index.moved[3].endsWith("at v" + (await evaluate(`$("#view-title").textContent.match(/v(\\d+:\\d+)/)[1]`)) + "."), JSON.stringify(index.moved));
   check("a new index takes the place of the old one", index.after === 1 && index.followed.includes("shortest paths from Hakata"), index.followed);
+  const kinds = await evaluate(`["shortest_paths", "components", "pagerank", "shortest_paths"].map((kind) => {
+    $("#tab-index").click();
+    $("#index-source").value = '"unfinished';
+    $("#index-kind").value = kind;
+    $("#index-kind").dispatchEvent(new Event("change", { bubbles: true }));
+    const visible = ["#index-source", "#index-policy"].map((field) => $(field).offsetParent !== null);
+    $("#build-index").click();
+    return [...visible, $("#index-error").textContent.split(":")[0], $("#index-state").textContent.replace(/^.*?: |, at .*/g, ""), act.handles().indexes];
+  })`);
+  check("each kind of index shows and reads its own fields only", same(kinds, [
+    [true, true, "Source node", "shortest paths from Hakata", 1],
+    [false, true, "", "connected components", 1],
+    [false, false, "", "PageRank", 1],
+    [true, true, "Source node", "PageRank", 1],
+  ]), JSON.stringify(kinds));
+  await evaluate(`$("#index-source").value = "Hakata"; $("#build-index").click(); $("#tab-edit").click()`);
   const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
 

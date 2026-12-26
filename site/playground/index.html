@@ -167,8 +167,8 @@
           <option value="components">Connected components</option>
           <option value="pagerank">PageRank (dynamic push)</option>
         </select></label>
-        <label>Source node (shortest paths) <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-        <label>Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
+        <label data-index="shortest_paths">Source node <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="shortest_paths components">Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
         <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
         <div id="index-error" class="pg-error" role="alert" hidden></div>
         <p id="index-state" class="small"></p>

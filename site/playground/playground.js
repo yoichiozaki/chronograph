@@ -1482,6 +1482,12 @@ function indexMarks() {
   return marks;
 }
 
+/** Shows the fields of the chosen kind of index only. */
+function showIndexFields() {
+  const kind = $("index-kind").value;
+  for (const label of document.querySelectorAll("[data-index]")) label.hidden = !label.dataset.index.split(" ").includes(kind);
+}
+
 /** Builds the chosen index on the branch head. Only a finished one replaces the one before: after
  * a typo in the source that one goes on. */
 function buildIndex() {
@@ -1489,14 +1495,18 @@ function buildIndex() {
   const rec = head();
   const kind = $("index-kind").value;
   const fields = { snapshot: rec.snapshot, kind };
-  if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
+  if (kind === "components") fields.weak = rec.directed;
+  if (kind !== "pagerank") fields.policy = $("index-policy").value;
   let info;
   let source;
   try {
-    // An empty field names no node, so it stands for the selected or the first one.
-    const typed = $("index-source").value;
-    source = typed === "" ? S.selected[0] ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
-    if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
+    // What is left in the field of another kind is not read, whether or not it is an ID.
+    if (kind === "shortest_paths") {
+      // An empty field names no node, so it stands for the selected or the first one.
+      const typed = $("index-source").value;
+      source = typed === "" ? S.selected[0] ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
+      fields.source = source;
+    }
     info = cg.call("index", fields);
   } catch (e) {
     showError("index-error", e, S.index ? `\nThe index from before is still active: ${indexName(S.index)}.` : "");
@@ -1741,6 +1751,8 @@ function setup(version) {
   algorithms.addEventListener("change", proposeArguments);
   $("fill-args").addEventListener("click", proposeArguments);
   $("run-algorithm").addEventListener("click", runAlgorithm);
+  $("index-kind").addEventListener("change", showIndexFields);
+  showIndexFields(); // a browser may restore the choice when the page is loaded again
   $("build-index").addEventListener("click", buildIndex);
   $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
   setupForms();
