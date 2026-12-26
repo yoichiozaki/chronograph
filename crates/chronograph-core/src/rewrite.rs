@@ -65,7 +65,8 @@ pub(crate) fn replay(
 }
 
 /// Makes commit `meta` of `snapshot`'s lineage again on top of `onto`, with its message and
-/// timestamp and with `merged`, a version that shares an ancestor with `onto`, as the one it merged.
+/// timestamp and with `merged`, a version that shares an ancestor with `onto`, as the one it
+/// merged.
 pub(crate) fn replay_commit(
     snapshot: &Snapshot,
     meta: &VersionMeta,

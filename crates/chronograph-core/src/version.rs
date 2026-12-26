@@ -585,6 +585,24 @@ pub(crate) fn contained_until(
     found
 }
 
+/// Whether the histories of `versions` begin at one root. Visits the versions between them and
+/// their lowest common ancestor, each once: `O(r log k)` for `r` such versions and `k` given ones.
+pub(crate) fn have_one_root<'a>(versions: impl Iterator<Item = &'a Arc<VersionMeta>>) -> bool {
+    let mut frontier: BinaryHeap<Newest> = versions.map(Newest).collect();
+    while let Some(Newest(version)) = frontier.pop() {
+        match (frontier.peek(), &version.parent) {
+            (None, _) => break,
+            // A version that several others descend from comes out once for each, in a row.
+            (Some(Newest(next)), _) if Arc::ptr_eq(next, version) => {}
+            (_, Some(parent)) => frontier.push(Newest(parent)),
+            (_, None) => return false,
+        }
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+    }
+    true
+}
+
 /// The versions that `tip` keeps alive and `base` does not, newest first and each once: those that
 /// parent links and merge records lead to from `tip` but not from `base`. Every link leads to an
 /// older version, so when a version is visited, all links to it have been followed and it is known

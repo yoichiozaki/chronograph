@@ -2430,7 +2430,8 @@ fn a_merge_that_is_replayed_records_the_same_commit() {
     }
 }
 
-/// A merge holds both sides, whichever of them is its parent, so a ref at either one can move to it.
+/// A merge holds both sides, whichever of them is its parent, so a ref at either one can move to
+/// it.
 #[test]
 fn a_ref_can_move_to_a_merge_of_its_commit() {
     let tmp = TempDir::new("both-sides");

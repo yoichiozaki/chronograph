@@ -21,7 +21,8 @@
 //! move is therefore atomic, and possible whatever volume the directory is on. At every moment,
 //! and so after a crash too, every commit outside the trash has its whole history inside or outside
 //! of it: commits are stored after those they link to, and every move is durable before the first
-//! object is deleted. What an interrupted collection leaves in the trash is sorted out by the next one.
+//! object is deleted. What an interrupted collection leaves in the trash is sorted out by the next
+//! one.
 //!
 //! The temporary file of a writer that crashed would keep the collection waiting, so one that has
 //! not changed for the lock timeout is deleted. If its writer is alive after all, it cannot rename

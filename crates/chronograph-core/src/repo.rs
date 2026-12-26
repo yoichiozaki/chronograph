@@ -69,7 +69,9 @@ use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rewrite::{replay, replay_commit};
 use crate::sha256::{Sha256, hex};
-use crate::version::{VersionMeta, contained, contained_until, lowest_common_ancestor};
+use crate::version::{
+    VersionMeta, contained, contained_until, have_one_root, lowest_common_ancestor,
+};
 
 mod gc;
 
@@ -83,8 +85,11 @@ pub(crate) const MERGE_FORMAT: u16 = 2;
 const KIND_ROOT: u8 = 0;
 const KIND_CHANGE: u8 = 1;
 const KIND_MERGE: u8 = 2;
-/// The most bytes that an object has before its message: magic, format, kind and two IDs.
-const HEADER_BYTES: u64 = 8 + 2 + 1 + 2 * 32;
+/// Where an object says of which kind it is.
+const KIND_AT: usize = 8 + 2;
+const ID_BYTES: usize = 32;
+/// What a change has before its message: magic, format, kind and one ID. A merge has a second ID.
+const HEADER_BYTES: usize = KIND_AT + 1 + ID_BYTES;
 const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
 const MARKER_TEXT: &str = "chronograph repository, format 1\n";
 /// How often [`Repository::publish`] retries after losing a race before giving up.
@@ -701,9 +706,13 @@ fn write_atomic(
 /// The first bytes of an object: enough for [`links_in`].
 fn read_header(path: &Path) -> io::Result<Vec<u8>> {
     retrying(|| {
-        let mut header = Vec::with_capacity(HEADER_BYTES as usize);
-        let file = fs::File::open(path)?;
-        file.take(HEADER_BYTES).read_to_end(&mut header)?;
+        let mut header = Vec::with_capacity(HEADER_BYTES + ID_BYTES);
+        let mut file = fs::File::open(path)?.take(HEADER_BYTES as u64);
+        file.read_to_end(&mut header)?;
+        if header.get(KIND_AT) == Some(&KIND_MERGE) {
+            file.set_limit(ID_BYTES as u64);
+            file.read_to_end(&mut header)?;
+        }
         Ok(header)
     })
 }
@@ -1168,11 +1177,11 @@ impl Repository {
     ///
     /// A handle keeps one version per commit, and so one lineage per history. The versions that it
     /// loads have to fit together: every commit that one contains loads as a version that it
-    /// contains. So a version is remembered only if its parent is, as itself, and the commit that it
-    /// merged is remembered as a version that it contains. If `snapshot` reaches a commit through
-    /// another version than the one remembered (a history built independently, with equal commits),
-    /// what follows on it is left out, `load` rebuilds it on the remembered one, and `None` is
-    /// returned (unless the tip's commit is remembered).
+    /// contains. So a version is remembered only if its parent is, as itself, and the commit that
+    /// it merged is remembered as a version that it contains. If `snapshot` reaches a commit
+    /// through another version than the one remembered (a history built independently, with equal
+    /// commits), what follows on it is left out, `load` rebuilds it on the remembered one, and
+    /// `None` is returned (unless the tip's commit is remembered).
     fn remember(&self, snapshot: &Snapshot) -> Option<Remembered> {
         let tip = &snapshot.inner.meta;
         let mut loaded = self.loaded();
@@ -1198,7 +1207,7 @@ impl Repository {
                 known.is_some_and(|(_, known)| contained(version, known.id()).is_some())
             };
             let fits = version.parent.as_ref().is_none_or(as_itself)
-                && version.merged.as_ref().is_none_or(within)
+                && (version.merged.as_ref()).is_none_or(|link| as_itself(link) || within(link))
                 && line.get(&id).is_none_or(|&seq| seq == version.seq);
             if fits && let Entry::Vacant(free) = loaded.entry(id) {
                 free.insert((snapshot.clone(), version.clone()));
@@ -1309,11 +1318,9 @@ impl Repository {
 
         // A merge joins versions that share an ancestor, so all lines of descent begin at one root.
         let roots = objects.values().filter(|o| o.links.parent.is_none());
-        let roots = roots.count();
-        let mut ends = known.values().map(|(_, version)| version);
-        let one_root = match ends.next() {
-            Some(first) => roots == 0 && ends.all(|v| lowest_common_ancestor(first, v).is_some()),
-            None => roots == 1,
+        let one_root = match roots.count() {
+            0 => have_one_root(known.values().map(|(_, version)| version)),
+            roots => roots == 1 && known.is_empty(),
         };
         if !one_root {
             return Err(invalid(format!(
@@ -1994,8 +2001,8 @@ impl Repository {
     }
 
     /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent, or the
-    /// history of `id` holds its commit). If another writer moves the ref meanwhile, the check is repeated
-    /// against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
+    /// history of `id` holds its commit). If another writer moves the ref meanwhile, the check is
+    /// repeated against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
     pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
@@ -2258,8 +2265,8 @@ const FIRST_PAGE: usize = 16;
 /// Commits that one [`transfer`] copies at most. It has to list them all before it can copy the
 /// oldest, so without a limit a remote that never ends its listing would fill the memory.
 const MAX_TRANSFER: usize = 1 << 24;
-/// The pages of one [`transfer`] hold at most this many times as many commits: after a merge, a page
-/// can show again what was on an earlier one, but a remote may not go on with that for ever.
+/// The pages of one [`transfer`] list at most this many times as many commits. After a merge, a
+/// page can show again what was on an earlier one, but a remote may not go on with that for ever.
 const MAX_REPETITION: usize = 4;
 
 /// Runs `work`, which needs commit `id` of `from` in `to`: copies it there first, unless it has been
@@ -3014,8 +3021,8 @@ mod tests {
 
     #[test]
     fn a_listing_that_goes_on_repeating_itself_is_given_up() {
-        // Commits with even numbers are on a line, and every other one links to the first of them. A
-        // page begins with what was asked for, and is filled with that line from its beginning.
+        // Commits with even numbers are on a line, and every other one links to the first of them.
+        // A page begins with what was asked for, and is filled with that line from its beginning.
         let next = |k: u64| links(Some(commit(k + 2)), (k % 2 == 1).then(|| commit(0)));
         let numbers: HashMap<CommitId, u64> = (0..12_000).map(|k| (commit(k), k)).collect();
         let source = Listing::new(|ids: &[CommitId], limit| {
@@ -3164,6 +3171,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every version of one line merges a version of another one that is as long, and older.
+    #[test]
+    fn the_work_for_merges_follows_their_number() {
+        use crate::graph::work::{LINKS_FOLLOWED, take};
+        use crate::version::VERSIONS_SEARCHED;
+
+        let n = 100;
+        let mut line = vec![Graph::directed().commit("root")];
+        for i in 0..n {
+            line.push(line[i].branch().commit("next"));
+        }
+        let merge = |ours: Snapshot, theirs: &Snapshot| crate::merge(&ours, theirs, "").unwrap();
+        let tip = line[1..].iter().fold(line[0].clone(), merge);
+
+        let tmp = TempDir::new("merge-work");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        take(&VERSIONS_SEARCHED);
+        let id = repo.store(&tip).unwrap();
+        let searched = take(&VERSIONS_SEARCHED);
+        assert!(searched <= 5 * n, "{searched} versions searched");
+
+        let handle = Repository::open(repo.path()).unwrap();
+        handle.load(line[n].commit_id()).unwrap();
+        take(&LINKS_FOLLOWED);
+        let loaded = handle.load(id).unwrap();
+        let followed = take(&LINKS_FOLLOWED);
+        assert!(followed <= 5 * n, "{followed} links followed");
+        assert_eq!(loaded.commit_id(), id);
     }
 
     #[test]
