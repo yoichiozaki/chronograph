@@ -5,6 +5,8 @@
 //! they are, so the uncorrected history remains available (and diffable) next to the corrected
 //! one. Replayed commits keep their messages, timestamps and merge records.
 
+use std::sync::Arc;
+
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -41,37 +43,50 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
         return Err(Error::UnrelatedLineage);
     }
     let path = path_from_lca(onto.meta(), snapshot.meta())?;
-    replay(snapshot, &path, onto)
+    replay(snapshot, &path, onto, |merged| Ok(merged.clone()))
 }
 
 /// Replays `path`, commits of `snapshot`'s history in their order, on top of `onto` (see
-/// [`rebase`]). `onto` may belong to another lineage of the same kind of graph: changes name
-/// their nodes. A merge record links versions of one lineage, so it is dropped in that case.
+/// [`rebase`]). `onto` may belong to another lineage of the same kind of graph, so `record` says
+/// which version of `onto`'s history a replayed merge commit records for the one that the original
+/// merged.
 pub(crate) fn replay(
     snapshot: &Snapshot,
     path: &[&VersionMeta],
     onto: &Snapshot,
+    mut record: impl FnMut(&Arc<VersionMeta>) -> Result<Arc<VersionMeta>>,
 ) -> Result<Snapshot> {
     let mut tip = onto.clone();
     for meta in path {
-        let changes = commit_diff(snapshot, meta);
-        let mut w = tip.branch();
-        w.apply_diff(&changes).map_err(|e| match e {
-            Error::MergeConflict(conflicts) => Error::ReplayConflict {
-                version: meta.id().to_string(),
-                conflicts,
-            },
-            other => other,
-        })?;
-        if snapshot.same_lineage(onto) {
-            w.merging = meta.merged.clone();
-        }
-        tip = match meta.timestamp() {
-            Some(t) => w.commit_at(&meta.message, t)?,
-            None => w.commit(&meta.message),
-        };
+        let merged = meta.merged.as_ref().map(&mut record).transpose()?;
+        tip = replay_commit(snapshot, meta, &tip, merged)?;
     }
     Ok(tip)
+}
+
+/// Makes commit `meta` of `snapshot`'s lineage again on top of `onto`, with its message and
+/// timestamp and with `merged`, a version that shares an ancestor with `onto`, as the one it merged.
+pub(crate) fn replay_commit(
+    snapshot: &Snapshot,
+    meta: &VersionMeta,
+    onto: &Snapshot,
+    merged: Option<Arc<VersionMeta>>,
+) -> Result<Snapshot> {
+    // The changes name their nodes, so they apply in any lineage.
+    let changes = commit_diff(snapshot, meta);
+    let mut w = onto.branch();
+    w.apply_diff(&changes).map_err(|e| match e {
+        Error::MergeConflict(conflicts) => Error::ReplayConflict {
+            version: meta.id().to_string(),
+            conflicts,
+        },
+        other => other,
+    })?;
+    w.merging = merged;
+    match meta.timestamp() {
+        Some(t) => w.commit_at(&meta.message, t),
+        None => Ok(w.commit(&meta.message)),
+    }
 }
 
 /// Corrects version `version` of `snapshot`'s history (itself or an ancestor, the root

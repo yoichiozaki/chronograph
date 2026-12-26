@@ -14,21 +14,31 @@
 //! | `GET /refs` | `200`: one `name id` line per ref |
 //! | `GET /refs/<name>` | `200` with the commit ID, or `404` |
 //! | `POST /refs/<name>` with a commit ID | the ref fast-forwards to the stored commit (compare-and-swap under the server's lock): `200`, `404` or `409` |
-//! | `GET /chain/<id>/<limit>` | `200`: `id` and up to `limit - 1` of its ancestors (`limit` at most 4096), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
+//! | `GET /chain/<id>/<limit>` | `200`: up to `limit` commits (at most 4096) of the history of `id`, `id` first and the nearest ones first, each on a line with the IDs it links to: `id`, `id parent` or `id parent merged` |
+//! | `POST /chain/<limit>` with commit IDs, one per line (at most `limit`) | the same for the histories of several commits together, which are listed first |
 //! | `POST /objects/has` with commit IDs, one per line (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order |
 //! | `POST /objects/batch` with commit IDs, one per line (at most 4096) | `200`: their objects in order, each an 8-byte little-endian length followed by the bytes; the objects stop once they total 64 MiB or more (at least one is sent, and the last can take the total past 64 MiB) |
 //! | `POST /objects` with objects, each a 32-byte commit ID, an 8-byte little-endian length and the bytes | `201` once all are stored, in order, each checked as for `PUT /objects/<id>` |
 //! | `HEAD /objects/<id>` | `200` if the commit is stored, else `404` |
 //! | `GET /objects/<id>` | `200` with the commit object |
-//! | `PUT /objects/<id>` with a commit object | `201` once stored; the content must hash to `id`, decode as a commit object, and its parent must be stored (`400`, `404`) |
+//! | `PUT /objects/<id>` with a commit object | `201` once stored; the content must hash to `id`, decode as a commit object, and the commits it links to must be stored (`400`, `404`) |
 //! | `GET /healthz` (also `HEAD`), without a token | `200` if the server can take the request and read its repository, else `503`; nothing more is told |
 //!
 //! Clients use the batch requests: replication lists the source's history in pages of 16, 32,
-//! ... commits, doubling up to 4096, until it reaches a commit the destination stores, then
-//! copies the missing commits ancestors first in batches of at most 4096 objects (uploads within
-//! 64 MiB, objects and framing included, unless one object is larger). Each page and each batch
-//! is a request, so the number of requests grows with the history copied: 9 pages for the first
-//! 8,176 commits and one per further 4,096, and at least one batch per 4,096 commits or 64 MiB.
+//! ... commits, doubling up to 4096, until every line of descent has reached a commit the
+//! destination stores, then copies the missing commits in batches of at most 4096 objects, each
+//! after those it links to (uploads within 64 MiB, objects and framing included, unless one object
+//! is larger). Each page and each batch is a request, so the number of requests grows with the
+//! history copied: 9 pages for the first 8,176 commits and one per further 4,096 (a few more after
+//! merges, because a page can show again what was on an earlier one), and at least one batch per
+//! 4,096 commits or 64 MiB.
+//!
+//! Every request of a client says which format of commit objects is the newest it reads:
+//! `Chronograph-Object-Format: 2`. A client that does not say so does not know merges. It gets the
+//! `/chain` that it knows: `id` and up to `limit - 1` of its ancestors from parent to parent, one
+//! per line, then `next <id>` (the parent of the last one) unless the root was listed. That is all
+//! there is in a history without merges, and it refuses the object of a merge by its format.
+//! Clients that know merges take this answer, too, because older servers give it.
 //!
 //! Error bodies are text: the error kind on the first line, its fields on the following lines;
 //! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`,
@@ -75,7 +85,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::repo::{BATCH_BYTES, CommitId, MAX_BATCH, Remote, Repository, check_ref_name, sha256};
+use crate::repo::{
+    BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Remote, Repository, check_ref_name,
+    sha256,
+};
 
 /// Largest object a server accepts and a client reads.
 const MAX_BODY: u64 = 1 << 32;
@@ -114,6 +127,8 @@ const MAX_INTERIM: usize = 4;
 const MAX_ID_REPLY: u64 = 1 << 20;
 const MAX_REF_LIST: u64 = 1 << 28;
 const MAX_ERROR_REPLY: u64 = 1 << 16;
+/// The header by which a client tells the newest format of commit objects that it reads.
+const FORMAT_HEADER: &str = "Chronograph-Object-Format";
 /// Attempts of a request that the server turned away as busy, or whose connection broke before
 /// the response was complete, with doubling pauses from 50 ms.
 const RETRY_ATTEMPTS: u32 = 5;
@@ -606,7 +621,8 @@ impl RemoteRepository {
         let url = self.url();
         let expect = body.len() >= EXPECT_THRESHOLD;
         let mut head = format!(
-            "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+             {FORMAT_HEADER}: {MERGE_FORMAT}\r\nContent-Length: {}\r\n",
             self.prefix,
             self.authority,
             body.len()
@@ -832,6 +848,17 @@ impl RemoteRepository {
             .and_then(|text| CommitId::from_str(text.trim()).ok())
             .ok_or_else(|| self.unexpected("the body is not a commit ID"))
     }
+
+    /// A reply holding a page of a history, which `parse` reads.
+    fn reply_page(
+        &self,
+        body: &[u8],
+        parse: impl Fn(&str) -> Option<Vec<(CommitId, Links)>>,
+    ) -> Result<Vec<(CommitId, Links)>> {
+        let text = std::str::from_utf8(body).ok();
+        text.and_then(parse)
+            .ok_or_else(|| self.unexpected("malformed history listing"))
+    }
 }
 
 fn parse_id(text: &[u8], source: &str) -> Result<CommitId> {
@@ -909,29 +936,53 @@ fn put_frame(out: &mut Vec<u8>, id: Option<CommitId>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// Reads a page of a history: on each line a commit and the commits it links to.
+fn parse_page(text: &str) -> Option<Vec<(CommitId, Links)>> {
+    let commit = |line: &str| {
+        let ids: Result<Vec<CommitId>> = line.split(' ').map(CommitId::from_str).collect();
+        let ids = ids.ok().filter(|ids| ids.len() <= 3)?;
+        let links = Links {
+            parent: ids.get(1).copied(),
+            merged: ids.get(2).copied(),
+        };
+        Some((ids[0], links))
+    };
+    text.lines().map(commit).collect()
+}
+
+/// Reads the page of a server that does not know merges: a commit and its ancestors from parent to
+/// parent, one per line, and then `next` with the parent of the last one unless that is the root.
+fn parse_chain(text: &str) -> Option<Vec<(CommitId, Links)>> {
+    let text = text.trim_end();
+    let (listed, next) = match text.rsplit_once("\nnext ") {
+        Some((listed, next)) => (listed, Some(CommitId::from_str(next).ok()?)),
+        None => (text, None),
+    };
+    let ids: Result<Vec<CommitId>> = listed.lines().map(CommitId::from_str).collect();
+    let ids = ids.ok()?;
+    let parents = ids.iter().skip(1).copied().map(Some).chain([next]);
+    let links = parents.map(|parent| Links {
+        parent,
+        merged: None,
+    });
+    Some(ids.iter().copied().zip(links).collect())
+}
+
 impl Remote for RemoteRepository {
-    fn remote_chain(
-        &self,
-        id: CommitId,
-        limit: usize,
-    ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
-        let limit = limit.clamp(1, MAX_BATCH);
-        let path = format!("/chain/{id}/{limit}");
-        let body = self.expect("GET", &path, &[], &[200], MAX_ID_REPLY)?;
-        let malformed = || self.unexpected("malformed history listing");
-        let text = String::from_utf8(body).map_err(|_| malformed())?;
-        let mut chain = Vec::new();
-        let mut next = None;
-        for line in text.lines().filter(|l| !l.is_empty()) {
-            if next.is_some() {
-                return Err(malformed());
-            }
-            match line.strip_prefix("next ") {
-                Some(after) => next = Some(CommitId::from_str(after).map_err(|_| malformed())?),
-                None => chain.push(CommitId::from_str(line).map_err(|_| malformed())?),
-            }
-        }
-        Ok((chain, next))
+    fn remote_chain(&self, id: CommitId, limit: usize) -> Result<Vec<(CommitId, Links)>> {
+        let path = format!("/chain/{id}/{}", limit.clamp(1, MAX_BATCH));
+        let page = self.expect("GET", &path, &[], &[200], MAX_ID_REPLY)?;
+        self.reply_page(&page, |text| match text.split_once('\n') {
+            // A commit without links is a root, and then nothing follows it.
+            Some((first, rest)) if !first.contains(' ') && !rest.is_empty() => parse_chain(text),
+            _ => parse_page(text),
+        })
+    }
+
+    fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>> {
+        let path = format!("/chain/{}", limit.clamp(1, MAX_BATCH));
+        let page = self.expect("POST", &path, &id_lines(ids), &[200], MAX_ID_REPLY)?;
+        self.reply_page(&page, parse_page)
     }
 
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>> {
@@ -1398,6 +1449,8 @@ struct Head {
     authorization: Option<String>,
     length: u64,
     expect_continue: bool,
+    /// Whether the client reads the objects of merges.
+    knows_merges: bool,
 }
 
 /// The path that tells whether the server is ready, for load balancers and orchestrators.
@@ -1409,7 +1462,10 @@ enum Action {
     ListRefs,
     GetRef(String),
     MoveRef(String),
+    /// The ancestors of a commit, for clients that do not know merges.
     Chain(CommitId, usize),
+    /// The history of a commit, or of those in the body.
+    History(Option<CommitId>, usize),
     HasObjects,
     ReadObjects,
     WriteObjects,
@@ -1431,7 +1487,9 @@ impl Action {
     fn body_limit(&self) -> u64 {
         match self {
             Action::WriteObjects | Action::PutObject(_) => MAX_BODY,
-            Action::HasObjects | Action::ReadObjects => 65 * MAX_BATCH as u64,
+            Action::HasObjects | Action::ReadObjects | Action::History(None, _) => {
+                65 * MAX_BATCH as u64
+            }
             _ => MAX_SMALL_BODY,
         }
     }
@@ -1645,6 +1703,7 @@ fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, Reply> {
     let mut length = None;
     let mut authorization = None;
     let mut expect_continue = false;
+    let mut knows_merges = false;
     let mut total = 0;
     loop {
         let header = read_line(reader, MAX_LINE).map_err(|_| bad("unreadable header"))?;
@@ -1674,6 +1733,8 @@ fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, Reply> {
             authorization = Some(value.trim().to_string());
         } else if name.eq_ignore_ascii_case("expect") {
             expect_continue |= value.trim().eq_ignore_ascii_case("100-continue");
+        } else if name.eq_ignore_ascii_case(FORMAT_HEADER) {
+            knows_merges = parse_length(value).is_some_and(|f| f >= u64::from(MERGE_FORMAT));
         }
     }
     Ok(Head {
@@ -1682,6 +1743,7 @@ fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, Reply> {
         authorization,
         length: length.unwrap_or(0),
         expect_continue,
+        knows_merges,
     })
 }
 
@@ -1709,16 +1771,20 @@ fn plan(head: &Head) -> std::result::Result<Action, Reply> {
         };
     }
     if let Some(rest) = path.strip_prefix("/chain/") {
-        let (id, limit) = rest
-            .split_once('/')
-            .ok_or_else(|| Reply::bad_request("use /chain/<id>/<limit>"))?;
-        let id = CommitId::from_str(id).map_err(|e| Reply::error(&e))?;
+        let (id, limit) = match rest.split_once('/') {
+            Some((id, limit)) => (Some(id), limit),
+            None if method == "POST" => (None, rest),
+            None => return Err(Reply::bad_request("use /chain/<id>/<limit>")),
+        };
+        let id = id.map(CommitId::from_str).transpose();
+        let id = id.map_err(|e| Reply::error(&e))?;
         let limit = parse_length(limit)
             .and_then(|l| usize::try_from(l).ok())
             .filter(|l| (1..=MAX_BATCH).contains(l))
             .ok_or_else(|| Reply::bad_request("the limit must be between 1 and 4096"))?;
-        return match method {
-            "GET" => Ok(Action::Chain(id, limit)),
+        return match (method, id) {
+            ("GET", Some(id)) if !head.knows_merges => Ok(Action::Chain(id, limit)),
+            ("GET", Some(_)) | ("POST", None) => Ok(Action::History(id, limit)),
             _ => Err(Reply::not_allowed("GET")),
         };
     }
@@ -1772,13 +1838,33 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
             Repository::fast_forward(repo, &name, id).map(|id| Reply::text(200, format!("{id}\n")))
         }
         Action::Chain(id, limit) => {
-            let (chain, next) = repo.remote_chain(id, limit)?;
+            let (chain, next) = repo.ancestors(id, limit)?;
             let mut text = String::with_capacity(65 * (chain.len() + 1));
             for c in chain {
                 text.push_str(&format!("{c}\n"));
             }
             if let Some(next) = next {
                 text.push_str(&format!("next {next}\n"));
+            }
+            Ok(Reply::text(200, text))
+        }
+        Action::History(start, limit) => {
+            let starts = match start {
+                Some(id) => vec![id],
+                None => parse_id_lines(body)?,
+            };
+            if starts.len() > limit {
+                return Err(Error::InvalidArgument(format!(
+                    "at most {limit} commit IDs for a page of {limit} commits"
+                )));
+            }
+            let mut text = String::new();
+            for (c, links) in repo.remote_chains(&starts, limit)? {
+                text.push_str(&c.to_string());
+                for link in links.iter() {
+                    text.push_str(&format!(" {link}"));
+                }
+                text.push('\n');
             }
             Ok(Reply::text(200, text))
         }
