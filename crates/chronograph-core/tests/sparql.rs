@@ -650,6 +650,106 @@ fn distinct_solutions_differ_in_a_variable_of_the_query() {
     assert_eq!(grouped, [2, 1, 2, 3], "p, q, rdf:first, rdf:rest");
 }
 
+/// `pattern` with each `@` replaced by a VALUES block of the bindings in `context`; `@-x` leaves
+/// out `x` (which the clause around it assigns).
+fn in_context(pattern: &str, context: &[(&str, &str)]) -> String {
+    let mut parts = pattern.split('@');
+    let mut out = parts.next().unwrap().to_string();
+    for part in parts {
+        let (without, rest) = part.split_once(' ').unwrap();
+        let context = context
+            .iter()
+            .filter(|(v, t)| *t != "-" && without != format!("-{v}"));
+        let (names, terms): (Vec<_>, Vec<_>) = context.map(|(v, t)| (format!("?{v}"), *t)).unzip();
+        out += &format!(
+            "VALUES ({}) {{ ({}) }} {rest}",
+            names.join(" "),
+            terms.join(" ")
+        );
+    }
+    out
+}
+
+#[test]
+fn exists_gives_its_solution_to_subqueries() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :a :p :b , :c ; :v 1 . :b :p :c ; :v 2 . :c :v 1 , 3 . :g1 { :a :p :a . :b :p :c }
+         :g2 { :c :p :a }",
+        Format::TriG,
+    );
+    let outer = "VALUES (?x ?n) { (:a 1) (:a 2) (:b 1) (:c 2) (:none 3) (UNDEF 2) (:b UNDEF) }
+                 OPTIONAL { ?x :p ?y }";
+    let prologue = "PREFIX : <http://example.org/>";
+    let rows = select(&s, &format!("{prologue} SELECT ?x ?n ?y {{ {outer} }}"));
+    assert_eq!(rows.len(), 11);
+    for pattern in [
+        // The projected variable is bound outside.
+        "{@ { SELECT ?x {@ ?x :p ?z } } }",
+        "{@ { SELECT ?x {@ VALUES ?x { :a :c } } } }",
+        "{@ { SELECT ?x ?n {@ VALUES (?x ?n) { (:a UNDEF) (UNDEF 2) } } } }",
+        "{@ { SELECT * {@ ?x :p ?z } VALUES ?z { :b } } }",
+        "{@ { SELECT ?x {@ ?x :p ?z } OFFSET 1 } }",
+        "{@ { SELECT DISTINCT ?x {@ ?z :p ?x } ORDER BY ?z LIMIT 1 } }",
+        // Aggregates over the solutions that agree with it; an alias is compared.
+        "{@ { SELECT ?x {@ ?x :p ?z } GROUP BY ?x HAVING (COUNT(*) > 1) } }",
+        "{@ { SELECT ?x (COUNT(*) AS ?m) {@ ?x :p ?z } GROUP BY ?x } FILTER(?m = ?n) }",
+        "{@ { SELECT (COUNT(*) AS ?n) {@-n ?x :p ?z } } }",
+        "{@ { SELECT ?x (?w + 1 AS ?n) {@-n ?x :v ?w } } }",
+        // A variable the subquery does not project, and one it only filters by.
+        "{@ { SELECT ?z {@ ?y :p ?z } } }",
+        "{@ { SELECT ?z {@ ?z :v ?w FILTER(?w > ?n) } } }",
+        "{@ { SELECT ?z {@ ?z :v ?w FILTER(BOUND(?y)) } } }",
+        // Subqueries in subqueries and in the other elements of a group.
+        "{@ { SELECT ?x {@ { SELECT ?x ?w {@ ?x :v ?w } } { SELECT ?w {@ ?y :v ?w } } } } }",
+        "{@ {@ { SELECT ?x {@ ?x :v ?n } } } UNION {@ ?y :v ?n } }",
+        "{@ ?x :p ?z OPTIONAL {@ { SELECT ?z ?w {@ ?z :v ?w FILTER(?w > ?n) } } } FILTER(!BOUND(?w)) }",
+        "{@ GRAPH ?g {@ { SELECT ?x ?z {@ ?x :p ?z } } } }",
+        "{@ GRAPH ?g {@ ?z :p ?w } GRAPH ?g { { SELECT ?w {@ ?x :p ?w } } } }",
+        "{@ ?z :v ?w FILTER EXISTS {@ { SELECT ?z {@ ?z :p ?y } } } FILTER(?w >= ?n) }",
+        "{@ ?x :v ?w FILTER NOT EXISTS {@ { SELECT ?w {@ ?z :v ?w } GROUP BY ?w HAVING (COUNT(?z) > 1) } } }",
+    ] {
+        // Section 17.4.1.4 of SPARQL 1.2: the pattern, whose every group starts with the
+        // solution at hand, has a solution.
+        let mut expected = Vec::new();
+        for row in &rows {
+            let context = [("x", &*row[0]), ("n", &*row[1]), ("y", &*row[2])];
+            let ask = format!("{prologue} ASK {}", in_context(pattern, &context));
+            let r = sparql::query(&s, &ask, &QueryOptions::default());
+            expected.push(
+                r.unwrap_or_else(|e| panic!("{ask}: {e}"))
+                    .boolean()
+                    .unwrap(),
+            );
+        }
+        let plain = in_context(&pattern.replace("@-n", "@"), &[]).replace("VALUES () { () }", "");
+        for (word, wanted) in [("EXISTS", true), ("NOT EXISTS", false)] {
+            let q = format!("{prologue} SELECT ?x ?n ?y {{ {outer} FILTER {word} {plain} }}");
+            let kept = rows.iter().zip(&expected).filter(|(_, e)| **e == wanted);
+            let kept: Vec<_> = kept.map(|(row, _)| row.clone()).collect();
+            assert_eq!(select(&s, &q), kept, "{q}");
+        }
+        assert!(
+            expected.contains(&true) && expected.contains(&false),
+            "{pattern}"
+        );
+    }
+    // A subquery as the whole pattern, and an assignment to a variable that is bound outside.
+    let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let is = |t: &str, names: &str| names.split(' ').any(|n| t == format!("<{EX}{n}>"));
+    let kept: [(&str, &dyn Fn(&[String]) -> bool); 4] = [
+        ("{ SELECT ?x { ?x :p ?z } }", &|r| is(&r[0], "a b")),
+        ("{ { SELECT (:a AS ?x) {} } }", &|r| is(&r[0], "a")),
+        ("{ BIND(1 + 1 AS ?n) }", &|r| r[1] == two || r[1] == "-"),
+        ("{ BIND(1 / 0 AS ?n) }", &|_| true),
+    ];
+    for (pattern, keep) in kept {
+        let q = format!("{prologue} SELECT ?x ?n ?y {{ {outer} FILTER EXISTS {pattern} }}");
+        let expected: Vec<_> = rows.iter().filter(|r| keep(r)).cloned().collect();
+        assert_eq!(select(&s, &q), expected, "{pattern}");
+    }
+}
+
 #[test]
 fn a_named_grouping_expression_is_assigned_before_grouping() {
     let s = parse("", Format::Turtle);

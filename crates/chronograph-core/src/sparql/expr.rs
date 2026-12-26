@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::Boxed as Result;
-use super::algebra::{CExpr, Op};
+use super::algebra::{CExpr, Exists};
 use super::ast::{ArithOp, Builtin, CmpOp};
 use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
@@ -468,7 +468,7 @@ impl Eval<'_> {
             CExpr::Arith(a, rest) => self.arithmetic(a, rest, row),
             CExpr::Neg(a) => self.number(a, row).map(|n| Val::Num(n.neg())),
             CExpr::Plus(a) => self.number(a, row).map(Val::Num),
-            CExpr::Exists(op, negated) => self.exists(op, row).map(|b| Val::Bool(b != *negated)),
+            CExpr::Exists(e) => self.exists(e, row).map(Val::Bool),
             CExpr::Unknown => bad(),
             CExpr::Cast(dt, a) => self.expr(a, row).and_then(|x| self.cast(dt, &x)),
             CExpr::Builtin(b, args) => self.builtin(*b, args, row),
@@ -523,9 +523,9 @@ impl Eval<'_> {
         Num::op(op, &x, &y).map(Val::Num).ok_or(Fail::Expr)
     }
 
-    /// Whether the pattern `op` has a solution with the variables bound in `row` (and around
-    /// it) replaced by their values.
-    fn exists(&mut self, op: &Op, row: &Row) -> Er<bool> {
+    /// The value of `EXISTS`: whether its pattern has a solution with the variables bound in
+    /// `row` (and around it) replaced by their values.
+    fn exists(&mut self, e: &Exists, row: &Row) -> Er<bool> {
         let mut merged = if self.subst.is_empty() {
             vec![super::store::UNBOUND; self.slots]
         } else {
@@ -536,10 +536,13 @@ impl Eval<'_> {
                 *m = t;
             }
         }
+        for &(outer, inner) in &e.same {
+            merged[inner] = merged[outer];
+        }
         let saved = std::mem::replace(&mut self.subst, merged);
-        let rows = self.eval(op);
+        let rows = self.eval(&e.pattern);
         self.subst = saved;
-        Ok(!rows?.is_empty())
+        Ok(rows?.is_empty() == e.negated)
     }
 
     /// `||` (`decisive` is true) or `&&` (false) with the three-valued logic of section 17.2:

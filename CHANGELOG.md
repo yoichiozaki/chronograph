@@ -285,6 +285,9 @@ Versioned knowledge graphs, live queries and exact optimization
     `ORDER BY` samples a variable that is not grouped instead of ignoring it.
   - `DESCRIBE *` describes the values of parameters, of a trailing `VALUES` and of
     `GROUP BY (... AS ?k)` too: it stands for the same variables as `SELECT *`.
+  - `EXISTS` and `NOT EXISTS` give the values of the solution at hand to the variables of
+    subqueries too. A `SELECT` in the pattern ignored them, so the filter passed as soon as the
+    subquery had any solution.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 

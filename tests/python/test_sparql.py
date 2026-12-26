@@ -599,6 +599,17 @@ def gen_filter(rng: random.Random, pool: list[str] | None = None, depth: int = 0
         return f"EXISTS {{ {v} {rng.choice(P)} ?e{depth} }}"
     if k < 0.2:
         return f"NOT EXISTS {{ {v} {rng.choice(P)} {w} }}"
+    if k < 0.27:
+        # The solution also binds the variables of a subquery, projected or not.
+        e, p = f"?e{depth}", rng.choice(P)
+        subquery = rng.choice(
+            [
+                f"SELECT {v} {{ {v} {p} {e} }}",
+                f"SELECT {e} {{ {v} {p} {e} OPTIONAL {{ {e} {rng.choice(P)} {w} }} }}",
+                f"SELECT {v} {{ {v} {p} {e} }} GROUP BY {v} HAVING (COUNT({e}) > 1)",
+            ]
+        )
+        return f"{rng.choice(['', 'NOT '])}EXISTS {{ {{ {subquery} }} }}"
     atom = rng.choice(
         [
             f"isIRI({v})",

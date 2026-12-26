@@ -90,7 +90,17 @@ pub(crate) enum CExpr {
     Cast(&'static str, Box<CExpr>),
     /// A function this engine does not know: always an evaluation error.
     Unknown,
-    Exists(Box<Op>, bool),
+    Exists(Box<Exists>),
+}
+
+/// `EXISTS`, or `NOT EXISTS` if `negated`.
+#[derive(Clone, Debug)]
+pub(crate) struct Exists {
+    pub(crate) pattern: Op,
+    pub(crate) negated: bool,
+    /// The variables of the subqueries in the pattern, each after the variable of the same name
+    /// in the scope around it: the solution `EXISTS` is evaluated for gives both one value.
+    pub(crate) same: Vec<(Slot, Slot)>,
 }
 
 /// An aggregate of a group.
@@ -258,6 +268,8 @@ pub(crate) struct Translator<'s> {
     /// The initial solution of the outermost group (query parameters) and its variables.
     initial: Option<(Op, Vec<Var>)>,
     params: Vec<Var>,
+    /// `Exists::same` of the enclosing `EXISTS`, in the reverse order.
+    exists: Vec<Vec<(Slot, Slot)>>,
 }
 
 impl<'s> Translator<'s> {
@@ -269,6 +281,7 @@ impl<'s> Translator<'s> {
             hidden: 0,
             initial: None,
             params: Vec::new(),
+            exists: Vec::new(),
         }
     }
 
@@ -574,9 +587,21 @@ impl<'s> Translator<'s> {
                 (Some(dt), [a]) => self.boxed(a, names).map(|a| CExpr::Cast(dt, a)),
                 _ => Ok(CExpr::Unknown),
             },
-            Expr::Exists(g, not) => self.group(g).map(|op| CExpr::Exists(Box::new(op), *not)),
+            Expr::Exists(g, not) => self.exists(g, *not),
             Expr::Aggregate(a) => names(self, Name::Aggregate(a)).map(CExpr::Var),
         }
+    }
+
+    fn exists(&mut self, g: &Group, negated: bool) -> Result<CExpr> {
+        self.exists.push(Vec::new());
+        let pattern = self.group(g);
+        let mut same = self.exists.pop().expect("pushed above");
+        same.reverse();
+        Ok(CExpr::Exists(Box::new(Exists {
+            pattern: pattern?,
+            negated,
+            same,
+        })))
     }
 
     fn boxed(&mut self, e: &Expr, names: Names<'_, 's>) -> Result<Box<CExpr>> {
@@ -834,8 +859,11 @@ impl<'s> Translator<'s> {
     fn subquery(&mut self, q: &ast::Query) -> Result<Op> {
         self.scopes.push(HashMap::new());
         let result = self.query(q);
-        self.scopes.pop();
+        let scope = self.scopes.pop().expect("pushed above");
         let (mut op, columns) = result?;
+        if !self.exists.is_empty() {
+            self.correlate(scope);
+        }
         let distinct = matches!(
             q.form,
             Form::Select { distinct: true, .. } | Form::Select { reduced: true, .. }
@@ -853,6 +881,19 @@ impl<'s> Translator<'s> {
             op = Op::Slice(Box::new(op), q.offset, q.limit);
         }
         Ok(op)
+    }
+
+    /// Relates the variables of a subquery to those around it for the enclosing `EXISTS`, which
+    /// replaces "every occurrence of a variable v in pattern by μ(v)" (section 18.6): also of
+    /// those the subquery does not project.
+    fn correlate(&mut self, scope: HashMap<Var, Slot>) {
+        let mut inner: Vec<(Slot, Var)> = scope.into_iter().map(|(v, s)| (s, v)).collect();
+        inner.retain(|(_, v)| !v.starts_with("_:"));
+        inner.sort_unstable();
+        for (s, v) in inner {
+            let outer = self.slot(&v);
+            self.exists.last_mut().expect("an EXISTS").push((outer, s));
+        }
     }
 
     pub(crate) fn template(&mut self, triples: &[ast::TemplateTriple]) -> Vec<TTriple> {

@@ -90,7 +90,8 @@ pub(crate) struct Eval<'a> {
     pub(crate) dataset: Dataset,
     /// The active graph.
     pub(crate) graph: GraphSel,
-    /// The substitution of the enclosing `EXISTS` (variables bound outside), or empty.
+    /// The substitution of the enclosing `EXISTS`, or empty: the values of the variables that
+    /// are bound outside. A solution inside never binds such a variable to anything else.
     pub(crate) subst: Vec<Tid>,
     pub(crate) settings: Settings,
     pub(crate) rng: u64,
@@ -147,6 +148,12 @@ impl<'a> Eval<'a> {
         if t.is_bound() {
             return t;
         }
+        self.substituted(s)
+    }
+
+    /// The value an enclosing `EXISTS` gives to slot `s`.
+    #[inline]
+    fn substituted(&self, s: Slot) -> Tid {
         self.subst.get(s).copied().unwrap_or(UNBOUND)
     }
 
@@ -233,7 +240,7 @@ impl<'a> Eval<'a> {
             let mut row = self.unit();
             for (&s, &t) in slots.iter().zip(d) {
                 // Under an EXISTS substitution, rows must agree with it.
-                let outer = self.subst.get(s).copied().unwrap_or(UNBOUND);
+                let outer = self.substituted(s);
                 if outer.is_bound() && t.is_bound() && outer != t {
                     continue 'rows;
                 }
@@ -251,7 +258,9 @@ impl<'a> Eval<'a> {
             .map(|r| {
                 let mut out = self.unit();
                 for &(from, to) in map {
-                    out[to] = r[from];
+                    if !self.substituted(to).is_bound() {
+                        out[to] = r[from];
+                    }
                 }
                 out
             })
@@ -259,7 +268,7 @@ impl<'a> Eval<'a> {
     }
 
     /// The solutions `rows` after one more element of their group.
-    fn follow(&mut self, mut rows: Vec<Row>, step: &Step) -> Result<Vec<Row>> {
+    fn follow(&mut self, rows: Vec<Row>, step: &Step) -> Result<Vec<Row>> {
         match step {
             Step::Join(Op::Bgp(atoms)) if shares_vars(&rows, atoms) => {
                 let mut out = Vec::new();
@@ -278,17 +287,29 @@ impl<'a> Eval<'a> {
                 let right = self.eval(b)?;
                 Ok(self.minus(rows, &right))
             }
-            Step::Extend(items) => {
-                for row in &mut rows {
-                    for (s, e) in items {
-                        if let Some(t) = self.value_tid(e, row)? {
-                            row[*s] = t;
-                        }
-                    }
-                }
-                Ok(rows)
-            }
+            Step::Extend(items) => self.extend(rows, items),
         }
+    }
+
+    /// Assigns the values of the expressions in every solution. A variable that an enclosing
+    /// `EXISTS` gives a value keeps it: only the solutions that assign the same one remain.
+    fn extend(&mut self, rows: Vec<Row>, items: &[(Slot, CExpr)]) -> Result<Vec<Row>> {
+        let mut out = Vec::with_capacity(rows.len());
+        'rows: for mut row in rows {
+            for (s, e) in items {
+                let Some(t) = self.value_tid(e, &mut row)? else {
+                    continue;
+                };
+                let outer = self.substituted(*s);
+                if !outer.is_bound() {
+                    row[*s] = t;
+                } else if outer != t {
+                    continue 'rows;
+                }
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     // ----- joins -----
@@ -387,7 +408,7 @@ impl<'a> Eval<'a> {
         let fixed = match name {
             PTerm::Const(t) => Some(t),
             PTerm::Var(s) => {
-                let v = self.subst.get(s).copied().unwrap_or(UNBOUND);
+                let v = self.substituted(s);
                 v.is_bound().then_some(v)
             }
         };
@@ -578,7 +599,7 @@ impl<'a> Eval<'a> {
                     let mut ok = true;
                     for (pos, value) in [(*s, x), (*o, y)] {
                         if let PTerm::Var(slot) = pos {
-                            let sub = self.subst.get(slot).copied().unwrap_or(UNBOUND);
+                            let sub = self.substituted(slot);
                             if sub.is_bound() && !new[slot].is_bound() {
                                 if sub != value {
                                     ok = false;
@@ -833,7 +854,7 @@ impl<'a> Eval<'a> {
         } else {
             let mut index: HashMap<Vec<Tid>, usize> = HashMap::new();
             for (i, row) in rows.iter().enumerate() {
-                let key: Vec<Tid> = keys.iter().map(|&s| row[s]).collect();
+                let key: Vec<Tid> = keys.iter().map(|&s| self.lookup(row, s)).collect();
                 match index.get(&key) {
                     Some(&g) => groups[g].1.push(i),
                     None => {
