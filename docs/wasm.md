@@ -176,6 +176,7 @@ digest, as the content is the same.
 | `history` | `snapshot` | `[{version, timestamp, message}]`, root first |
 | `node_history` | `snapshot`, `id` | `[{version, before, after}]` presence changes |
 | `edge_history` | `snapshot`, `u`, `v` | `[{version, before, after}]` weights (`null` = absent) |
+| `parallel_edge_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | `[{version, before, after}]` `{weight, attrs}` of one parallel edge of a multigraph (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
 | `common_ancestor` | `a`, `b` | version ID |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |

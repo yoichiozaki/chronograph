@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chronograph_core::{
-    Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
+    Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex, ParallelState,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
     UpdatePolicy, VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content,
     execute, merge, merge_at, query, rebase, revert,
@@ -890,6 +890,30 @@ impl Session {
                                 ("version", Json::Str(version.to_string())),
                                 ("before", w(before)),
                                 ("after", w(after)),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "parallel_edge_history" => {
+                let s = self.snapshot(a, "snapshot")?;
+                let write = values(a)?;
+                let state = |x: ParallelState| {
+                    x.map_or(Json::Null, |(weight, attrs)| {
+                        obj([
+                            ("weight", uint(u128::from(weight))),
+                            ("attrs", map_json(&attrs, write)),
+                        ])
+                    })
+                };
+                Out::Value(Json::Arr(
+                    s.parallel_edge_history(a.str("u")?, a.str("v")?, a.str("key")?)?
+                        .into_iter()
+                        .map(|(version, before, after)| {
+                            obj([
+                                ("version", Json::Str(version.to_string())),
+                                ("before", state(before)),
+                                ("after", state(after)),
                             ])
                         })
                         .collect(),

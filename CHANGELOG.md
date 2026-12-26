@@ -318,6 +318,18 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Fixed
 
+- **IDs of ontology work**: `ontology.repair` keeps no ID of the second ontology in the lineage of
+  the first, which it only reads, and an `ontology.integrate` that exceeds the limits of reasoning
+  takes its IDs back, like every other failed operation (#294, #370). With a limit of one step, a
+  failed integration left 56 IDs where there had been 5.
+- **Arguments that had no effect**: `rdf.canonicalize` and `shacl.Shapes` refuse `format` and `base`
+  with a snapshot, and `rdf.triples` refuses a `graph` that cannot name one instead of finding no
+  triple in it.
+- **WebAssembly**: `parallel_edge_history`, the only history that the protocol lacked.
+- The site shows a bar in the code of a table (`a|b`) without the backslash of the Markdown source.
+
+### Fixed
+
 - **Datalog** ([docs/datalog.md](docs/datalog.md)): a `sum` is exact in whatever order the values
   are added. An intermediate total outside 128 bits used to lose the sum, on an updated index or on
   a fresh one, depending on the order in which each had met the values (#328). A negated string
