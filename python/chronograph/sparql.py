@@ -310,8 +310,9 @@ def query(
     ``base`` resolves relative IRIs. ``now`` is the value of ``NOW()`` (Chronograph never reads
     a clock, so ``NOW()`` without it is an error); a naive :class:`~datetime.datetime` has no
     time zone. ``seed`` makes ``RAND()``, ``UUID()`` and ``STRUUID()`` reproducible sequences.
-    ``max_solutions`` bounds the solutions any step may hold
-    (:class:`~chronograph.LimitExceededError` beyond it).
+    ``max_solutions`` bounds the solutions any step may produce
+    (:class:`~chronograph.LimitExceededError` beyond it); a step stops when ``LIMIT``, ``ASK`` or
+    ``EXISTS`` needs no more.
 
     Returns :class:`Solutions` (``SELECT``), ``bool`` (``ASK``) or :class:`Triples`
     (``CONSTRUCT``, ``DESCRIBE``). :class:`~chronograph.QuerySyntaxError` (with ``.position``,

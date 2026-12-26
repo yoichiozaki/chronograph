@@ -2471,6 +2471,33 @@ Before, every update that created blank nodes derived the RDF mapping of the who
 which cost about as much as building the snapshot: 5.61 s in the first run, and 6.5 to 7.9 s with the
 load of the second.
 
+**Stopping early** (#269). The runs above are of an engine that computed all solutions of a pattern
+before it looked at `LIMIT` or `ASK`. Now an operator computes the solutions that it is asked for
+([decision 95](decisions.md)). Seven queries that need a part of their solutions joined the benchmark, and
+the programs with the engine before and after the change ran in turns on the same data: before, after,
+after, before, and the same again, with three repetitions each time, so every number is the median of 12.
+Same machine, 2026-12-27, raw output in `build/sparql-early-1-before.json` to
+`build/sparql-early-8-before.json`. Other builds kept the processor 34 to 100 % busy, so both programs ran
+on the performance cores with a raised priority, and the numbers are indicative.
+
+| Query | Before | After |
+|---|---:|---:|
+| `SELECT ?e ?l { ?e ex:label ?l } LIMIT 10` | 31.1 ms | 0.02 ms |
+| `SELECT ?a ?d { ?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d } LIMIT 10` | 1,118 ms | 0.03 ms |
+| `SELECT DISTINCT ?c { ?e a ?c } LIMIT 5` | 41.8 ms | 0.01 ms |
+| `ASK { ?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d }` | 1,071 ms | 0.01 ms |
+| `ASK { e:0 (ex:linksTo\|ex:related)+ ?x }` | 844 ms | 0.01 ms |
+| `?e ex:value 7 FILTER EXISTS { ?e ex:linksTo+ ?x }` (`COUNT`; `EXISTS` runs 200 times) | 2,979 ms | 0.62 ms |
+| `?e a ex:Class7 FILTER EXISTS { ?r ex:source "generator" }` (`COUNT`; 2,000 times) | 10,026 ms | 2.66 ms |
+
+How many quads such queries read does not depend on the machine: tests of the engine count them, ten for
+`LIMIT 10` of one triple pattern, three for the `ASK` of a chain of three. The eleven queries of the first
+table have nothing to stop for. They took 0.46 (annotations) to 0.93 times as long as before, since a
+pattern is matched in one row that is filled and cleared instead of a table of rows for each triple
+pattern. Counting the triples of a predicate, where next to nothing happens per solution but passing it
+on, took longer: 22 ms instead of 17 ms (median of 4). Updates took 0.93 to 1.00 times as long.
+[Stopping early](sparql.md#stopping-early) lists what still reads everything first.
+
 ## Incremental Datalog (0.5)
 
 [Datalog](datalog.md) indexes on two classic recursive programs, transitive closure

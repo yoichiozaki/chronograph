@@ -280,6 +280,14 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
+  `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
+  early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
+  three triple patterns with 200,000 solutions took 0.03 ms instead of 1.1 s
+  ([performance](docs/performance.md#sparql-05)). The order of solutions is what it was, so a `LIMIT` gives
+  the same ones. `max_solutions` bounds what a step produces, so a query that stops in time does not reach
+  it. A `SERVICE` without `SILENT` is an error whatever the data is; in an `EXISTS` that was never
+  evaluated it went unnoticed.
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module

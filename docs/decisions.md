@@ -952,14 +952,16 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       specification in more than a dozen places, which the generators avoid and a test pins.
     - **Rejected.** An existing engine (Oxigraph's `spareval`, Jena): dependencies of the
       std-only core and their own storage. A streaming engine that stops at `LIMIT`: bottom-up
-      multisets keep the algebra's semantics literal and the order deterministic.
+      multisets keep the algebra's semantics literal and the order deterministic (decision 95
+      has one that keeps both).
     - **Costs.** Every intermediate multiset is materialized (`max_solutions` bounds it), so
-      `LIMIT` and `ASK` do not stop early except in closures between bound ends. The index of
+      `LIMIT` and `ASK` do not stop early except in closures between bound ends (no longer since
+      decision 95). The index of
       edge keys costs a pass over the edges on the first query that reads a predicate alone
       (0.18 s for 1,060,000 edges). An update with blank nodes or annotations costs about as much
       as loading the whole dataset (5.6 s for 1,090,000 triples; no longer since decision 79). The
-      XML, CSV and TSV results formats, `SERVICE`, entailment regimes and the SPARQL 1.2 syntax are
-      not supported.
+      XML, CSV and TSV results formats (supported since), `SERVICE`, entailment regimes and the
+      SPARQL 1.2 syntax (supported since decision 95) are not supported.
 71. **Standing queries: delta queries from every changed element, results in persistent B+ trees
     ordered by match keys, recomputation wherever maintenance would not be exact (issue #266).**
     `standing_query` evaluates a read query once and moves with `at` like the other indexes
@@ -1751,8 +1753,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **Oracles.** rdflib shares some of these mistakes, so section 18.4 is transcribed as Python for
       the multisets of paths, and updates are compared with sets of quads that are loaded afresh. The
       harness of the W3C suite now compares the variables of a result too (#371).
-95. **SPARQL reaches inside triple terms (0.5, #450).** The RDF 1.2 terms were there, in the data and in
-    results. What was missing is the part of SPARQL 1.2 that asks for them.
+95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269).** The
+    RDF 1.2 terms were there, in the data and in results. What was missing is the part of SPARQL 1.2 that
+    asks for them. And the engine computed all solutions of a pattern for `LIMIT 10`, `ASK` and `EXISTS`.
     - **A hidden variable for every triple term.** `?r rdf:reifies <<( ?s ?p ?o )>>` is the triple pattern
       `?r rdf:reifies ?t` and a step that relates `?t` to its parts. The step takes a term apart or puts
       one together, whichever side is known, so the planner runs it as soon as one side is, and never
@@ -1781,3 +1784,33 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       rdflib on a copy of the data in which each triple term is an IRI described with RDF 1.1. The search
       found a mistake that the suite does not: a triple term inside another one had to be the object of a
       triple as well.
+    - **Operators are cursors (#269).** Each one gives its next solutions when the one above asks, and no
+      more than it asks for, so whoever stops asking stops everything below. A step that goes through its
+      input in order, and gives what one solution leads to before what the next one leads to, gives the
+      same list as the step that reads and writes whole tables, so the order of solutions, which decision 70
+      promises, is what it was. Digests of 2,000 ordered results that the former evaluator computed are part
+      of the tests. A basic graph pattern is matched depth first in one row that its atoms fill and clear,
+      where every atom wrote a table of rows before. Most complete evaluations became faster by that
+      ([measurements](performance.md#sparql-05)).
+    - **As many at a time as are asked for.** One call per solution through every operator made complete
+      evaluations slower. A filter, a projection and `DISTINCT` ask below for as many solutions as they
+      still have to give, because one solution there makes one here at most, and a step of a group asks for
+      one. The number of quads that a query reads is therefore the same as with one call per solution, and
+      tests pin it for 28 queries.
+    - **Joins decide from the first left solution.** Whether a pattern is matched for each left solution
+      or once depends on whether the first one binds a variable of it, as before. The right side of other
+      joins is read as the first left solution goes through it, then kept with an index over the variables
+      that every left solution has bound so far. A left solution that lacks one of them makes the index
+      anew without it, which can happen once per variable. The former index was over the variables that
+      all left solutions bind, but that takes all of them to know.
+    - **Functions with a state see the order of the tables.** `RAND`, `UUID`, `STRUUID` and `BNODE` give
+      values by the order of the calls. An operator that holds one still reads everything before it goes on.
+      Rejected: calling them as solutions come, which would change the results of queries that have nothing
+      to stop for.
+    - **An error is one of what is read.** Data that is no RDF and `max_solutions` count where the
+      evaluation gets. An unsupported `SERVICE` is an error from the start: whether the evaluation gets to it
+      would depend on the data.
+    - Rejected: passing the number of wanted solutions down to operators that still make tables (it helps
+      a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
+      blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
+      solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).

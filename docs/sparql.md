@@ -89,16 +89,17 @@ solution of the outermost group pattern, as if it started with `VALUES`: a param
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
 `?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
 the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
-may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
+may produce: `LimitExceededError` beyond it, instead of a runaway join that exhausts the memory. A
+step that [stops early](#stopping-early) does not produce the others.
 
 Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
 queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is
 neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
 `?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
 basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
-`InvalidValueError` for unsupported features (below) and where a pattern reads data that is not RDF:
-an edge whose key is not a predicate IRI, a node ID that is not a term, an attribute that no literal
-can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
+`InvalidValueError` for unsupported features (below), whatever the data is, and where a pattern reads
+data that is not RDF: an edge whose key is not a predicate IRI, a node ID that is not a term, an
+attribute that no literal can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
 pattern can ask for them: a query does not see them, and `rdf.serialize` refuses such a snapshot.
 
 No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
@@ -479,6 +480,30 @@ that a set of quads gives, and on graphs that hold more than RDF the same triple
 
 ## Performance
 
+### Stopping early
+
+Solutions are found one after the other, and nothing is computed that nobody asks for. `LIMIT`, `ASK` and
+`EXISTS` therefore cost what their answer needs, not what the whole pattern would: `LIMIT 10` of a chain of
+joins follows ten chains, and `EXISTS` ends with the first solution. This holds for basic graph patterns,
+joins, `OPTIONAL`, `UNION`, `GRAPH`, `FILTER`, `BIND`, `DISTINCT`, subqueries and paths from or to a node, and
+it changes no order: `LIMIT 10` gives the first ten of the solutions that the query has without it.
+
+```python
+nodes = " . ".join(f":n{i} :next :n{i + 1}" for i in range(2000))
+chain = rdf.parse(f"PREFIX : <{EX}> {nodes} .", "turtle")
+first = f"PREFIX : <{EX}> SELECT ?a ?c {{ ?a :next ?b . ?b :next ?c }}"
+assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no step went further
+assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
+```
+
+Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`, a
+path between two variables (it starts from every node of the graph), and a predicate in a merge of several
+`FROM` graphs (its triples are sorted). A query with `RAND`, `UUID`, `STRUUID` or `BNODE` is evaluated
+completely as well, because their values depend on the order of the calls, except for subqueries without
+them.
+
+### Measurements
+
 On a generated dataset of 1,090,000 triples (200,000 entities) in one snapshot, selective stars
 take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0.77 s, a
 closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
@@ -486,4 +511,5 @@ first query that reads a predicate alone or creates blank nodes (whose labels mu
 the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
 same version reuse. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
 of blank nodes that the workspace keeps from then on, and a later one that creates a single one
-0.1 ms. See [the measurements](performance.md#sparql-05).
+0.1 ms. `LIMIT 10` of that chain took 0.03 ms and `ASK` 0.01 ms, and both 1.1 s before the engine stopped
+early. See [the measurements](performance.md#sparql-05).
