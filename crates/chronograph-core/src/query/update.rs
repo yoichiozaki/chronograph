@@ -396,27 +396,77 @@ fn plan_remove<'q>(
     })
 }
 
-/// Whether `e` may give something to delete: a node, a relationship, null or a list of those. Any
-/// other expression is refused before the statement runs, whether or not a row reaches it; what
-/// a variable or a property holds is known only then.
-fn deletable(e: &Expr) -> bool {
-    match e {
-        Expr::Null | Expr::Var(_) | Expr::Prop(..) | Expr::Index(..) => true,
-        Expr::List(items) => items.iter().all(deletable),
-        // `+` with a list gives a list.
-        Expr::Chain(first, rest) => rest.iter().fold(deletable(first), |list, (op, x)| {
-            *op == BinOp::Add && (list || deletable(x))
-        }),
-        Expr::Slice(x, ..) => deletable(x),
-        Expr::ListComp { list, map, .. } => deletable(map.as_deref().unwrap_or(list)),
-        Expr::Case { whens, default, .. } => {
-            let default = default.as_deref();
-            default.is_none_or(deletable) || whens.iter().any(|(_, x)| deletable(x))
+/// How much of the value of an expression `DELETE` could take, as far as the form of the expression
+/// tells.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Deletable {
+    /// It never is or has an element: a number, a condition, a map.
+    Nothing,
+    /// It is a list that has something else in it besides.
+    Part,
+    /// It may be a node, a relationship, null or a list of only those. (What a variable or a
+    /// property holds is known when a row is there.)
+    Whole,
+}
+
+/// A target of `DELETE` that is not `Whole` is refused before the statement runs, whether or not a
+/// row reaches it.
+fn deletable(e: &Expr) -> Deletable {
+    use Deletable::{Nothing, Part, Whole};
+
+    fn list(items: &[Expr]) -> Deletable {
+        let all: Vec<Deletable> = items.iter().map(deletable).collect();
+        match (all.iter().min(), all.iter().max()) {
+            (None | Some(Whole), _) => Whole,
+            (_, Some(Nothing)) => Nothing,
+            _ => Part,
         }
-        Expr::Call { name, args, .. } => match name.as_str() {
-            "startnode" | "endnode" => true,
-            "coalesce" | "head" | "last" | "tail" | "reverse" => args.iter().any(deletable),
-            _ => false,
+    }
+
+    /// One or some of the items of the list `x`, which may leave the others out.
+    fn part_of(x: &Expr) -> Deletable {
+        match deletable(x) {
+            Nothing => Nothing,
+            Part | Whole => Whole,
+        }
+    }
+
+    match e {
+        Expr::Null | Expr::Var(_) | Expr::Prop(..) | Expr::Index(..) => Whole,
+        Expr::List(items) => list(items),
+        // `+` with a list gives a list.
+        Expr::Chain(first, rest) => {
+            rest.iter()
+                .fold(deletable(first), |before, (op, x)| match op {
+                    BinOp::Add => before.max(deletable(x)),
+                    _ => Nothing,
+                })
+        }
+        Expr::Slice(x, ..) => part_of(x),
+        Expr::ListComp {
+            map: Some(item), ..
+        } => deletable(item),
+        Expr::ListComp {
+            list,
+            filter: Some(_),
+            ..
+        } => part_of(list),
+        Expr::ListComp { list, .. } => deletable(list),
+        Expr::Case { whens, default, .. } => {
+            let default = default.as_deref().map_or(Whole, deletable);
+            let branches = whens.iter().map(|(_, x)| deletable(x));
+            branches.fold(default, Deletable::max)
+        }
+        Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
+            ("startnode" | "endnode", _) => Whole,
+            ("coalesce", _) => args.iter().map(deletable).max().unwrap_or(Nothing),
+            ("reverse", [x]) => deletable(x),
+            // Which items of a list that is written there they take is known.
+            ("head", [Expr::List(items)]) => items.first().map_or(Whole, deletable),
+            ("last", [Expr::List(items)]) => items.last().map_or(Whole, deletable),
+            ("tail", [Expr::List(items)]) => list(items.get(1..).unwrap_or_default()),
+            ("head" | "last" | "tail", [x]) => part_of(x),
+            _ => Nothing,
         },
         Expr::Lit(_)
         | Expr::Param(_)
@@ -427,7 +477,7 @@ fn deletable(e: &Expr) -> bool {
         | Expr::IsNull(..)
         | Expr::HasLabels(..)
         | Expr::Quantified { .. }
-        | Expr::Exists(_) => false,
+        | Expr::Exists(_) => Nothing,
     }
 }
 
@@ -440,7 +490,7 @@ fn plan_delete<'q>(
 ) -> Result<WriteOp<'q>> {
     for t in targets {
         planner.check_expr(t, Names::of(&plan.layouts[layout]))?;
-        if !deletable(t) {
+        if deletable(t) != Deletable::Whole {
             return Err(err(
                 "DELETE needs nodes or relationships, or lists of them (labels are removed with \
                  REMOVE)",

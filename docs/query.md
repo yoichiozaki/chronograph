@@ -390,8 +390,10 @@ order.
 - `DELETE` deletes the nodes and relationships its expressions give, at once; `null` is ignored.
   An expression may also give a list of them, with lists in it too, such as a collected one
   (`WITH collect(n) AS ns DETACH DELETE ns`) or the trail of a variable-length relationship
-  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One that can
-  never give an element, like `1 + 1`, is an error whether or not a row reaches it. A node that
+  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One whose form
+  shows that it never gives an element, like `1 + 1`, is an error whether or not a row reaches it,
+  and so is a list that is written with anything else in it, like `[n, 1]`. Where an expression takes
+  a part of a list (`head(l)`, `l[..2]`, `[x IN l WHERE x <> 1]`), only that part counts. A node that
   still has a relationship that the clause does not delete is an error unless the clause is
   `DETACH DELETE`, which deletes the node's relationships too. Afterwards every reference to a
   deleted element in the rows, in lists and maps too, is `null`, and stays so if a relationship is

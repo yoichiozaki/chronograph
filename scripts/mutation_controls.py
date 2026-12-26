@@ -483,6 +483,14 @@ MUTATIONS = [
         target="query_updates",
     ),
     Mutation(
+        "DELETE refuses a part of a list for what the rest of the list holds",
+        QUERY_UPDATE,
+        "            Part | Whole => Whole,",
+        "            all => all,",
+        "delete_refuses_by_form_only_what_a_row_refuses",
+        target="query_updates",
+    ),
+    Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
         "    let results = results?;\n    let rows = {",
