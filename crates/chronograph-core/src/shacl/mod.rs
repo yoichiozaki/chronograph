@@ -45,8 +45,8 @@
 //! # Limits
 //!
 //! Recursive shapes (a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
-//! `sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape`) are rejected: SHACL leaves their
-//! semantics undefined. SHACL-SPARQL constraints are ignored. `sh:datatype` checks the lexical
+//! `sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape`) are rejected, with or without a
+//! target: SHACL leaves their semantics undefined. SHACL-SPARQL constraints are ignored. `sh:datatype` checks the lexical
 //! forms of the datatypes [`crate::rdf::xsd`] supports; literals of other datatypes are taken as
 //! well-formed. `sh:pattern` uses [`crate::regex`].
 
@@ -112,7 +112,8 @@ impl Shapes {
     }
 
     /// The shapes of the default graph of a snapshot that holds RDF.
-    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason).
+    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason); every shape
+    /// is checked, whether or not a target leads to it.
     pub fn from_snapshot(snapshot: &Snapshot) -> Result<Shapes> {
         let view = RdfView::new(snapshot)?;
         Shapes::from_triples(Triples::new(
@@ -151,7 +152,8 @@ impl Shapes {
         Shapes::from_dataset(&rdf::parse_dataset(text, format, base)?)
     }
 
-    /// Number of shapes compiled: the shapes with targets and the shapes they refer to.
+    /// Number of shapes that take part in a validation: those with targets and those they refer
+    /// to.
     pub fn shape_count(&self) -> usize {
         self.inner.compiled.shapes.len()
     }

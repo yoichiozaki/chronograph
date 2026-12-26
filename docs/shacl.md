@@ -78,8 +78,9 @@ SHACL Core is implemented in full:
   a SHACL instance of `rdfs:Class` in the shapes graph targets the instances of itself).
 - **Shapes.** Node shapes and property shapes, recognized as section 2.1 of the Recommendation
   says (SHACL instances of `sh:NodeShape` or `sh:PropertyShape`, subjects of targets and of
-  constraint parameters, and the shapes other shapes refer to). Shapes without targets are
-  validated only when another shape refers to them.
+  constraint parameters, and the shapes other shapes refer to). A shape that no target leads to
+  validates nothing, and nothing it reads makes an update look at a node; it must be well-formed
+  all the same, so a library of definitions can be checked before anything uses it.
 - **Paths.** Predicate, inverse (`sh:inversePath`), sequence (an RDF list of at least two paths),
   alternative (`sh:alternativePath` with a list of at least two), `sh:zeroOrMorePath`,
   `sh:oneOrMorePath` and `sh:zeroOrOnePath`, nested in any way. The blank node of an operator has
@@ -119,9 +120,12 @@ decide:
   severities are IRIs; a target node is an IRI or a literal; `sh:deactivated` is `true` or `false`;
   lists and paths are well-formed.
 
+These rules hold for every shape: also for one that no target leads to, and for a deactivated one.
+
 **Recursive shapes** — a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
-`sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape` — are rejected the same way, because SHACL
-leaves their meaning undefined. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL
+`sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape` — are rejected the same way, targeted or
+not, because SHACL leaves their meaning undefined. A deactivated shape ends such a cycle: every
+node conforms to it, whatever it refers to. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL
 Advanced Features are not implemented: their triples are ignored.
 
 Points where the Recommendation leaves room, or where implementations differ:

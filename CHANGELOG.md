@@ -275,7 +275,8 @@ Versioned knowledge graphs, live queries and exact optimization
   ([SHACL](docs/shacl.md)), with the shape and the reason, instead of validating something else:
   shapes of the wrong kind (`sh:minCount` without a path, a `sh:NodeShape` with one), second values
   of parameters that have only one, values of the wrong type (`sh:class "Person"`,
-  `sh:message 1`), property paths with a list of one member or several operators.
+  `sh:message 1`), property paths with a list of one member or several operators. Shapes that no
+  target leads to and deactivated shapes are checked like the others, for recursion as well.
 
 ## 0.4.0 — unreleased
 

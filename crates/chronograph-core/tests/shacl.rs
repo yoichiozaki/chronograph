@@ -729,13 +729,35 @@ fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
         if Validator::build(&snapshot, &w3c).unwrap().conforms() == name.starts_with("ill/") {
             wrong.push(format!("{name}: the W3C's shapes graph disagrees"));
         }
-        for compiled in [Shapes::from_dataset(case), Shapes::from_snapshot(&snapshot)] {
+        // The same shapes as definitions that nothing targets, alone and beside a targeted shape.
+        let target = |p: &str| p.strip_prefix(SH).is_some_and(|p| p.starts_with("target"));
+        let untargeted: Vec<Quad> = (case.quads().iter())
+            .filter(|q| !target(q.predicate().as_str()))
+            .cloned()
+            .collect();
+        let used = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+            <urn:used> sh:targetNode <urn:x> ; sh:nodeKind sh:IRI .";
+        let used = rdf::parse_dataset(used, Format::Turtle, None).unwrap();
+        let elsewhere = Dataset::from_quads(untargeted.iter().chain(used.quads()).cloned());
+        let mut compiled = vec![Shapes::from_dataset(case), Shapes::from_snapshot(&snapshot)];
+        if !name.contains("/target") {
+            compiled.push(Shapes::from_dataset(&Dataset::from_quads(untargeted)));
+            compiled.push(Shapes::from_dataset(&elsewhere));
+        }
+        for (k, compiled) in compiled.into_iter().enumerate() {
             match compiled {
-                Ok(_) if name.starts_with("ok/") => {}
-                Ok(_) => wrong.push(format!("{name} is accepted")),
+                Ok(shapes) if name.starts_with("ok/") => {
+                    let s = Some(ex("S"));
+                    let root = [s.clone(), s, None, Some("urn:used".into())][k].clone();
+                    let found = shapes.targeted_shapes();
+                    if !found.iter().map(|s| s.to_string()).eq(root) {
+                        wrong.push(format!("{name} ({k}) has the targets {found:?}"));
+                    }
+                }
+                Ok(_) => wrong.push(format!("{name} ({k}) is accepted")),
                 Err(Error::InvalidArgument(why))
                     if !name.starts_with("ok/") && why.contains("not well-formed: shape ") => {}
-                Err(e) => wrong.push(format!("{name}: {e}")),
+                Err(e) => wrong.push(format!("{name} ({k}): {e}")),
             }
         }
     }
@@ -756,6 +778,91 @@ fn a_path_that_grows_without_bound_is_refused() {
     );
     let e = Shapes::parse(&ttl, Format::Turtle, None).unwrap_err();
     assert!(e.to_string().contains("more than 10000 steps"), "{e}");
+}
+
+#[test]
+fn unused_definitions_are_checked_but_change_no_validation() {
+    let used = "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .";
+    let unused = "ex:Library a sh:NodeShape ; sh:closed true ; sh:class ex:C ; sh:node ex:Part .
+         ex:Part sh:property [ sh:path [ sh:inversePath ex:other ] ; sh:maxCount 1 ] .";
+    let with = shapes(&format!("{used} {unused}"));
+    assert_eq!(with.shape_count(), 2);
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:a ex:name \"A\" ; ex:other 1 . ex:D rdfs:subClassOf ex:C .",
+    );
+    let v1 = Validator::build(&g.commit("v1"), &with).unwrap();
+    assert_eq!((v1.focus_node_count(), v1.conforms()), (1, true));
+    // Nothing the definitions read decides about an update: neither the removal of a triple nor
+    // a change of the class hierarchy.
+    load(&mut g, "ex:a ex:name \"A\" . ex:E rdfs:subClassOf ex:C .");
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental, "{:?}", v2.stats());
+    assert_eq!(v2.stats().affected_focus_nodes, 0);
+    // A deactivated shape ends a recursion, because every node conforms to it, but its parameters
+    // are checked like any others.
+    let ended = shapes(
+        "ex:A sh:targetNode ex:x ; sh:node ex:B ; sh:nodeKind sh:Literal .
+         ex:B sh:deactivated true ; sh:node ex:A ; sh:not ex:B .",
+    );
+    load(&mut g, "ex:x ex:p 1 .");
+    let v = Validator::build(&g.commit("v3"), &ended).unwrap();
+    assert_eq!(
+        summary(&v),
+        vec![(ex("x"), "NodeKindConstraintComponent".into(), Some(ex("x")))]
+    );
+    for (ttl, needle) in [
+        ("ex:A sh:node ex:A .", "recursive (http://example.org/A -> "),
+        (
+            "ex:A sh:property [ sh:path ex:p ; sh:or ( ex:B ) ] . ex:B sh:not ex:A .",
+            " -> http://example.org/B -> http://example.org/A",
+        ),
+        (
+            "ex:A sh:deactivated true ; sh:minCount 1 .",
+            "not well-formed: shape http://example.org/A: only property shapes",
+        ),
+        (
+            "ex:A sh:deactivated true ; sh:node ex:B . ex:B sh:class \"C\" .",
+            "not well-formed: shape http://example.org/B: ",
+        ),
+        (
+            "ex:A sh:deactivated true ; sh:or ( \"no shape\" ) .",
+            "not well-formed: shape http://example.org/A: \"no shape\"",
+        ),
+    ] {
+        for target in ["", "ex:A sh:targetNode ex:x .", used] {
+            let e = Shapes::parse(&format!("{PREFIXES}{target}{ttl}"), Format::Turtle, None);
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(needle), "{target} {ttl}: {e}");
+        }
+    }
+}
+
+#[test]
+fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
+    // A chain of shapes, each with a target; the names sort with or against the chain.
+    let chain = |n: usize, forwards: bool| {
+        let name = |i: usize| format!("ex:s{:03}", if forwards { i } else { 999 - i });
+        let links: String = (0..n - 1)
+            .map(|i| {
+                let (s, t) = (name(i), name(i + 1));
+                format!("{s} sh:targetNode ex:x ; sh:node {t} .\n")
+            })
+            .collect();
+        let last = name(n - 1);
+        let text = format!("{PREFIXES}{links}{last} sh:nodeKind sh:Literal .");
+        Shapes::parse(&text, Format::Turtle, None)
+    };
+    let data = Graph::new_multi(true).commit("empty");
+    for forwards in [true, false] {
+        let deepest = chain(256, forwards).unwrap();
+        assert_eq!(deepest.shape_count(), 256);
+        let v = Validator::build(&data, &deepest).unwrap();
+        assert_eq!(v.result_count(), 255);
+        let e = chain(257, forwards).unwrap_err();
+        assert!(e.to_string().contains("more than 256 levels"), "{e}");
+    }
 }
 
 #[test]
@@ -780,7 +887,7 @@ fn ill_formed_shapes_graphs_are_rejected() {
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:pattern \"(a\" .",
-            "invalid regular expression",
+            "shape http://example.org/A: invalid regular expression",
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:pattern \"a\" ; sh:flags \"g\" .",

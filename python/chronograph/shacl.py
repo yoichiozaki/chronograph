@@ -96,6 +96,7 @@ class Shapes:
     to Turtle except for paths, whose extension names it). Shapes are immutable and can be shared
     by any number of validators.
 
+    Every shape of the graph is checked, whether or not a target leads to it:
     :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the
     reason: an ill-formed parameter, list or path, recursive shapes, an invalid ``sh:pattern``),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
@@ -121,7 +122,7 @@ class Shapes:
 
     @property
     def shape_count(self) -> int:
-        """Number of shapes compiled: the shapes with targets and the shapes they refer to."""
+        """Number of shapes that take part in a validation: those with targets and those they refer to."""
         return self._native.shape_count
 
     @property

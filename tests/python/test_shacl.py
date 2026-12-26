@@ -278,10 +278,15 @@ class ShaclApiTests(unittest.TestCase):
             shacl.validator(cg.Graph().commit(""), self.shapes)
         with self.assertRaises(cg.InvalidValueError):
             shacl.validator(base, self.shapes, policy="eager")  # type: ignore[arg-type]
-        with self.assertRaisesRegex(cg.InvalidValueError, "recursive"):
-            shacl.Shapes(PREFIXES + "ex:A sh:targetNode ex:x ; sh:node ex:B . ex:B sh:node ex:A .")
-        with self.assertRaisesRegex(cg.InvalidValueError, "invalid regular expression"):
-            shacl.Shapes(PREFIXES + 'ex:A sh:targetNode ex:x ; sh:pattern "a{2" .')
+        # With or without a target, and beside a shape that has one.
+        for target in ("", "ex:A sh:targetNode ex:x .", "ex:B sh:targetNode ex:x ; sh:nodeKind sh:IRI ."):
+            for wrong, message in [
+                ("ex:A sh:node ex:A .", "recursive .http://example.org/A -> "),
+                ('ex:A sh:pattern "a{2" .', "shape http://example.org/A: invalid regular expression"),
+                ('ex:A sh:path ex:p ; sh:minCount "wrong" .', "shape http://example.org/A: .* integer"),
+            ]:
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    shacl.Shapes(PREFIXES + target + wrong)
         with self.assertRaises(cg.RdfSyntaxError):
             shacl.Shapes("ex:A sh:targetNode ex:x .")
         # Shapes from a snapshot, bytes or a path compile alike.
