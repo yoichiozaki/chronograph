@@ -100,13 +100,19 @@ function isPlain(value) {
   return prototype === null || Object.getPrototypeOf(prototype) === null;
 }
 
+/** Whether `value` is an instance of this built-in class, of any realm: the classes of a frame or of
+ * a Node.js context are other ones, but their instances have the same tag. */
+const isA = (value, builtin, name) => value instanceof builtin || Object.prototype.toString.call(value) === `[object ${name}]`;
+
 /** The protocol's form of a plain object or a Map with string keys; entries that are undefined
  * are left out. Anything else is a TypeError: a Set or a Date would arrive empty, and an instance
  * of a class without what makes it one. */
 function encodeRecord(value, what) {
-  if (!(value instanceof Map) && !isPlain(value)) throw new TypeError(`${what} ${kindOf(value)}`);
+  const plain = isPlain(value);
+  if (!plain && !isA(value, Map, "Map")) throw new TypeError(`${what} ${kindOf(value)}`);
   const out = {};
-  for (const [key, item] of value instanceof Map ? value : Object.entries(value)) {
+  // A Map says itself what it holds: a proxy or a subclass may keep its entries elsewhere.
+  for (const [key, item] of plain ? Object.entries(value) : value) {
     if (typeof key !== "string") throw new TypeError("object keys must be strings");
     if (item === undefined) continue;
     // Assigning to `__proto__` would set the prototype instead of a key.
@@ -190,7 +196,7 @@ export class Chronograph {
    * plain object or a Map; a TypeError reports anything else before the engine sees it. */
   call(op, fields = {}) {
     const request = encodeRecord(fields, `the fields of the request ${JSON.stringify(op)} must be an object or a Map, not`);
-    if (fields instanceof Map ? fields.has("op") : Object.hasOwn(fields, "op")) {
+    if (isPlain(fields) ? Object.hasOwn(fields, "op") : fields.has("op")) {
       throw new TypeError(`the fields of a request must not contain "op" (the operation is ${JSON.stringify(op)})`);
     }
     request.op = encode(op);
@@ -252,12 +258,12 @@ export class Chronograph {
 /** Compiles and instantiates the module from a URL, a Response, bytes or a compiled module. */
 export async function load(source) {
   let module;
-  if (source instanceof WebAssembly.Module) {
+  if (isA(source, WebAssembly.Module, "WebAssembly.Module")) {
     module = source;
-  } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+  } else if (isA(source, ArrayBuffer, "ArrayBuffer") || ArrayBuffer.isView(source)) {
     module = await WebAssembly.compile(source);
   } else {
-    const response = source instanceof Response ? source : await fetch(source);
+    const response = isA(source, Response, "Response") ? source : await fetch(source);
     if (!response.ok) throw new Error(`cannot load ${response.url}: HTTP ${response.status}`);
     const streaming = response.headers.get("content-type")?.startsWith("application/wasm");
     module = streaming

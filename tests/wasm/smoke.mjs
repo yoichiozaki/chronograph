@@ -15,7 +15,8 @@ import { runInNewContext } from "node:vm";
 import { Chronograph, ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
-const module = await WebAssembly.compile(await readFile(path));
+const bytes = await readFile(path);
+const module = await WebAssembly.compile(bytes);
 const { exports } = await WebAssembly.instantiate(module);
 const cg = new Chronograph({ exports });
 /** One request and its response as they cross the boundary, without the wrapper's conversions. */
@@ -889,10 +890,34 @@ check("create() reports unknown options instead of ignoring them", () => {
     assert.throws(() => cg.call("info", options), TypeError);
   }
   assert.throws(() => cg.create(new Map([[1, false]])), TypeError);
+  for (const text of ["[[1, false]]", "[['directed', false], ['op', 'create']]", "[['op', undefined]]"]) {
+    assert.throws(() => cg.create(runInNewContext(`new Map(${text})`)), TypeError, text);
+  }
   assert.equal(cg.call("handles").snapshots, before + 1, "a rejected create allocates nothing");
   cg.release([s]);
   const edits = [{ op: "add_node", id: "a" }];
-  for (const options of [new Map([["directed", false], ["edits", edits]]), Object.assign(Object.create(null), { directed: false, edits }), runInNewContext("({ directed: false, edits: [{ op: 'add_node', id: 'a' }] })")]) {
+  const map = new Map([["directed", false], ["edits", edits]]);
+  /** A Map that keeps its entries elsewhere, like the drafts of immutable-state libraries. */
+  class Draft extends Map {
+    has(key) {
+      return map.has(key);
+    }
+    [Symbol.iterator]() {
+      return map[Symbol.iterator]();
+    }
+  }
+  const bound = (target, key) => (typeof target[key] === "function" ? target[key].bind(target) : target[key]);
+  for (const options of [
+    map,
+    new (class Options extends Map {})(map),
+    new Draft(),
+    // Reactive state of a framework.
+    new Proxy(map, { get: bound }),
+    Object.assign(Object.create(null), { directed: false, edits }),
+    // What a frame or a context of Node.js makes has classes of its own.
+    runInNewContext("({ directed: false, edits: [{ op: 'add_node', id: 'a' }] })"),
+    runInNewContext("new Map([['directed', false], ['edits', [new Map([['op', 'add_node'], ['id', 'a']])]]])"),
+  ]) {
     const made = cg.create(options);
     assert.deepEqual([made.directed, made.nodes], [false, 1]);
     cg.release([made.snapshot]);
@@ -912,6 +937,15 @@ check("values without an exact form are refused, not emptied", () => {
   for (const value of [Symbol("x"), () => {}]) assert.throws(() => encode({ a: value }), TypeError);
   assert.deepEqual(encode([undefined, { a: undefined, b: null }]), [null, { b: null }]);
   assert.deepEqual(encode(runInNewContext("({ a: [1, { b: 2 }] })")), { a: [1, { b: 2 }] });
+  assert.deepEqual(encode(runInNewContext("[new Map([['a', new Map([['$int', 1]])]])]")), [{ a: { $map: { $int: 1 } } }]);
+});
+
+const realm = runInNewContext("({ ArrayBuffer, WebAssembly })");
+const buffer = new realm.ArrayBuffer(bytes.length);
+new Uint8Array(buffer).set(bytes);
+const loaded = await Promise.all([bytes, buffer, module, new realm.WebAssembly.Module(bytes), new Response(bytes)].map(load));
+check("the module loads from bytes, a buffer, a response and a compiled module, of any realm", () => {
+  for (const other of loaded) assert.equal(other.version().version, cg.version().version);
 });
 
 check("two different standing queries have no changes between them", () => {

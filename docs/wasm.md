@@ -43,8 +43,9 @@ The `wasm` profile is the release profile without debug information, with symbol
 whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
 is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
 or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
-one request. `fields` is a plain object or a `Map` with string keys, without `op`; anything else
-(`null`, an array, a number, …) is a `TypeError`, and the engine never sees the request.
+one request. `fields` is a plain object or a `Map` with string keys (of any realm, so also one that a
+frame or a Node.js context made), without `op`; anything else (`null`, an array, a number, …) is a
+`TypeError`, and the engine never sees the request.
 Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
