@@ -283,6 +283,27 @@ class LinearPrograms(unittest.TestCase):
             seen[status] = seen.get(status, 0) + 1
         self.assertEqual(set(seen), {"optimal", "infeasible", "unbounded"})
 
+    def test_numbers_beyond_floats(self) -> None:
+        # The floating-point guidance once panicked where a row and its right-hand side are both
+        # infinite as floats, and where the solve computes such numbers from finite ones.
+        zero, one = Fraction(0), Fraction(1)
+        cases: list[tuple[list[Fraction], list[Row], list[Bound], bool, Fraction]] = [
+            ([-one], [({0: Fraction(x)}, "<=", Fraction(x))], [(zero, None)], False, -one)
+            for x in (10**300, 10**310, 10**600)
+        ]
+        huge = Fraction(10**400)
+        cases.append(([one, one], [({0: huge, 1: huge}, "<=", 10 * huge)], [(zero, None)] * 2, True, Fraction(10)))
+        # x = 1e308 lets y reach (1e-8 * 1e308 + 0.9e300) / 1e305.
+        a, b, rhs, top = (Fraction(v) for v in (1e-8, 1e305, 0.9e300, 1e308))
+        cases.append(
+            ([zero, -one], [({0: a, 1: -b}, "==", -rhs)], [(-top, top), (zero, None)], False, -(a * top + rhs) / b)
+        )
+        for c, rows, bounds, maximize, objective in cases:
+            for guidance in (False, True):
+                res = alg.linear_program(c, rows, bounds=bounds, maximize=maximize, float_guidance=guidance)
+                self.assertEqual((res.status, res.objective), ("optimal", objective))
+                check_certificate(res, c, rows, bounds, maximize)
+
     def test_random_programs_match_highs(self) -> None:
         if not HAVE_SCIPY:
             if REQUIRE_SCIPY:

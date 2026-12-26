@@ -179,6 +179,24 @@ class Centrality(OracleCase):
         lonely = cg.from_edges([], nodes=["a", "b"])
         self.assertEqual(alg.hits(lonely), ({"a": 0.5, "b": 0.5}, {"a": 0.5, "b": 0.5}))
 
+    def test_normalized_katz_does_not_depend_on_the_size_of_beta(self) -> None:
+        # The absolute tolerance once accepted the first, uniform iterate of a small beta.
+        for seed, directed in itertools.product(SEEDS, (False, True)):
+            s, g = connected_pair(seed, 15, 20, directed=directed)
+            want = nx.katz_centrality(g, alpha=0.1, tol=1e-13, max_iter=10_000)
+            for beta in (1.0, 1e-6, 1e-9, 1e-300, 1e300, -1e-9):
+                got = alg.katz_centrality(s, alpha=0.1, beta=beta, tol=1e-13)
+                self.assertClose(got, {v: math.copysign(x, beta) for v, x in want.items()}, tol=1e-10)
+
+    def test_hits_without_strengths_are_uniform(self) -> None:
+        even = {"a": 1 / 3, "b": 1 / 3, "c": 1 / 3}
+        for directed in (False, True):
+            s = cg.from_edges([("a", "b", 0), ("a", "c", 0)], directed=directed)
+            for normalized in (False, True):
+                self.assertEqual(alg.hits(s, weighted=True, normalized=normalized), (even, even))
+        # Unweighted, both arcs count.
+        self.assertEqual(alg.hits(s), ({"a": 1.0, "b": 0.0, "c": 0.0}, {"a": 0.0, "b": 0.5, "c": 0.5}))
+
     def test_laplacian(self) -> None:
         for seed, weighted in itertools.product(SEEDS, (False, True)):
             s, g = random_pair(seed, 15, 25, directed=False, loops=True)

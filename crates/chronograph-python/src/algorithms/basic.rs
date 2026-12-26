@@ -747,7 +747,8 @@ fn eigenvector_centrality<'py>(
         .to_py(py)
 }
 
-/// Katz centrality ``x = alpha * A^T x + beta`` by power iteration.
+/// Katz centrality ``x = alpha * A^T x + beta`` by power iteration. ``normalized`` scores do not
+/// depend on the size of ``beta``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, alpha = 0.1, beta = 1.0, weighted = false, max_iter = 1000, tol = 1e-6, normalized = true))]
 #[allow(clippy::too_many_arguments)]
@@ -767,7 +768,8 @@ fn katz_centrality<'py>(
         .to_py(py)
 }
 
-/// ``(hubs, authorities)`` of HITS by power iteration.
+/// ``(hubs, authorities)`` of HITS by power iteration (uniform without an edge, or if
+/// ``weighted`` without one of positive weight).
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, weighted = false, max_iter = 100, tol = 1e-8, normalized = true))]
 fn hits<'py>(

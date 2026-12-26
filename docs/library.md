@@ -238,6 +238,12 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `subgraph_centrality`, `estrada_index` | Matrix exponential of the adjacency from a dense eigen-decomposition | `O(n^3)` |
 | `communicability`, `communicability_betweenness_centrality` | Matrix exponential of the adjacency by a Taylor polynomial and repeated squaring, adding only nonnegative terms, so even the tiny values between distant nodes keep a small relative error (`LimitExceededError` beyond the floating-point range) | `O(n^3 log n)`; communicability betweenness `O(n^4 log n)` per component |
 
+`hits` gives every node `1/n` where no edge has a strength: in a graph without edges, and with
+`weighted=True` in one whose weights are all 0.
+
+Katz scores are proportional to `beta`. With `normalized=True` they therefore depend on its sign
+alone, and they are computed for `beta = ±1`, to which `tol` then refers.
+
 ## Clustering, link prediction and statistics
 
 | Function | Method | Cost |
@@ -246,14 +252,14 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `rich_club_coefficient`, `average_neighbor_degree`, `average_degree_connectivity` | Degree statistics | `O(n + m)` |
 | `common_neighbors`, `jaccard_coefficient`, `adamic_adar_index`, `resource_allocation_index`, `preferential_attachment`, `common_neighbor_centrality` | Link prediction scores for given pairs or all non-edges | `O(d(u) + d(v))` per pair; `common_neighbor_centrality` with `alpha < 1` adds one breadth-first search per distinct first node (`O(n + m)` each, `O(n)` memory) |
 | `simrank_similarity` | SimRank iteration (one pair, one source's row, one target's column or all; NetworkX ignores a `target` given without `source` and returns all) | `O(iterations · Σ d(u) d(v))` |
-| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) | `O(n + m)` |
+| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on differences taken before any rounding, so degrees above `2**53` and values with a large common offset stay distinct; labels are counted exactly | `O(n + m)` |
 | `overall_reciprocity`, `reciprocity`, `is_regular`, `is_k_regular`, `is_complete`, `is_empty`, `number_of_selfloops`, `nodes_with_selfloops`, `non_edges` | Scans | `O(n + m)` (`non_edges` `O(n^2)`) |
 
 ## Directed acyclic graphs
 
 | Function | Method | Cost |
 |---|---|---|
-| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle) | `O(n + m)`; all sorts output-sensitive with `limit` |
+| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle); all orders by backtracking, `limit` stops early | `O(m + n log n)`; all orders `O((n + m) log n)` for each one returned |
 | `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(n + m)` |
 | `transitive_closure`, `transitive_reduction` | Reachability per node (new snapshots) | `O(n m)` |
 | `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |
@@ -349,13 +355,14 @@ arithmetic before they return; see [linear programs](linear-programming.md).
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and
-`leiden_communities`; Leiden also rejects a negative one.
+`leiden_communities`; Leiden also rejects a negative one. With any finite one `modularity` is
+finite: it multiplies the product of two shares of the total degree, which is at most 1.
 
 ## Isomorphism and hashing
 
 | Function | Method | Cost |
 |---|---|---|
-| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement, then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | exponential worst case |
+| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement (class by class, all but the largest part of a split class again), then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | refinement and order `O((n + m) log^2 n)`; the search exponential in the worst case, nearly linear when no choice has to be taken back |
 | `subgraph_isomorphisms`, `is_subgraph_isomorphic` | Induced (default) or not (monomorphisms); mappings pattern → host | exponential worst case |
 | `weisfeiler_lehman_graph_hash`, `weisfeiler_lehman_subgraph_hashes` | Weisfeiler–Lehman with BLAKE2b, identical to NetworkX ≥ 3.5 (node labels, edge weights) | `O(iterations · m log m)` |
 
@@ -392,12 +399,14 @@ A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError`
 | `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n m + iterations · n^2)` |
 | `spectral_layout` | Second and third Laplacian eigenvectors | `O(n^3)` |
 
-Parameters that cannot give finite coordinates raise `InvalidValueError` whatever the graph: a
-`k` of `spring_layout` that is not positive and finite or makes the forces overflow, and a
-non-finite `resolution` of `spiral_layout` (with `equidistant`, also one so close to 0 that the
-first angle `resolution + 2 / resolution` overflows). Likewise `shell_layout` checks the IDs of
-its shells and places only listed nodes on graphs of at most one node too, where NetworkX
-ignores the shells.
+Every coordinate returned is a finite number, up to the largest finite `scale`. Parameters that
+cannot give one raise `InvalidValueError`. Whatever the graph, these are a `scale`, `center`,
+`rotate`, `aspect_ratio`, `resolution` or `k` that is not finite, a `k` that is not positive, a
+`NaN` as `threshold`, and with `equidistant` a `resolution` so close to 0 that the spiral's first
+angle `resolution + 2 / resolution` overflows. Depending on the graph, they are a `k` that makes
+the forces of `spring_layout` overflow, and a `scale` and `center` that together put a node beyond
+the floating-point range. Likewise `shell_layout` checks the IDs of its shells and places only
+listed nodes on graphs of at most one node too, where NetworkX ignores the shells.
 
 ## Operators and rewiring
 
@@ -412,7 +421,8 @@ their attributes, its edges do not.
 |---|---|---|
 | `subgraph`, `edge_subgraph`, `ego_graph`, `complement`, `reverse`, `to_directed`, `to_undirected` | New snapshots | `O(n + m)` (`complement` `O(n^2)`) |
 | `union`, `disjoint_union`, `compose`, `intersection`, `difference`, `symmetric_difference` | Set operations on node and edge sets | `O(n + m)` |
-| `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph`, `power` | Products with `a<separator>b` node IDs; line graphs; `k`-th power | output-sized |
+| `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph` | Products with `a<separator>b` node IDs; line graphs | output-sized |
+| `power` | `k`-th power: a breadth-first search from every node, no farther than `k` hops | the edges at the nodes within `k - 1` hops of every node: `O(n + m)` for `k = 1`, `O(Σ d(v)^2)` for `k = 2` |
 | `contracted_nodes`, `quotient_graph`, `relabel_nodes` | Contraction, block graphs, renaming (mapping or callable) | `O(n + m)` |
 | `double_edge_swap`, `connected_double_edge_swap`, `directed_edge_swap` | Degree-preserving swaps (connectivity kept by Gkantsidis et al.'s window) | `O(nswap · Δ)` (+ connectivity checks) |
 | `random_reference`, `lattice_reference`, `sigma`, `omega` | Maslov–Sneppen and Sporns reference graphs; small-world coefficients | `O(niter · m · (n + m))` |
@@ -421,9 +431,9 @@ their attributes, its edges do not.
 
 `chronograph.generators` returns new snapshots with nodes `"0"`, `"1"`, ... (except
 `grid_2d_graph`'s `"i,j"`, `hypercube_graph`'s bit strings and the named datasets). Sizes are
-checked before anything is built: more than `2**32 - 1` nodes, or an edge count that cannot be
-allocated, raises `LimitExceededError`. Deterministic families equal their NetworkX namesakes
-edge for edge:
+checked before anything is built: more than `2**32 - 2` nodes, or an edge count that cannot be
+allocated, raises `LimitExceededError` (as in the products, complements and line graphs above).
+Deterministic families equal their NetworkX namesakes edge for edge:
 
 - Classic: `empty_graph`, `complete_graph`, `cycle_graph`, `path_graph`, `star_graph`,
   `wheel_graph`, `complete_bipartite_graph`, `complete_multipartite_graph`, `turan_graph`,
@@ -528,6 +538,18 @@ inputs with a sensible answer, or has a bug:
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one
   for unreachable pairs.
+- `hits` returns uniform scores where no edge has a strength (NetworkX raises).
+- `katz_centrality` with `normalized=True` does not depend on the size of `beta` (in NetworkX a
+  small one ends the iteration at its first, uniform iterate).
+- Assortativity coefficients come from exact differences: two values one float apart at the ends
+  of an edge give -1 (NetworkX: 0).
+- `powerlaw_cluster_graph` gives every node after the first `m` its `m` edges and draws their other
+  ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
+  node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,
+  `m=3` and `p=0.5` miss edges.
+- `random_regular_graph` follows the random pairing of edge ends with random switches of edges,
+  because the pairing alone prefers some graphs (on 6 nodes with `d=2`, two triangles 31% of the
+  time instead of 14%).
 - `gnm_random_graph` raises when `m` exceeds the possible edges (NetworkX returns a complete
   graph); `leiden_communities` supports undirected graphs; `greedy_modularity_communities` with
   `weighted=True` returns singletons when every weight is 0, whatever `best_n` (NetworkX

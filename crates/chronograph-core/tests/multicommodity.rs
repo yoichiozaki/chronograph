@@ -588,6 +588,33 @@ fn shared_capacity_and_known_values() {
     check_certificate(&s, &list, &infeasible);
 }
 
+/// Demands beyond the range of `f64` leave the floating-point rounds of the master problem without
+/// duals. The flows are exact all the same.
+#[test]
+fn demands_beyond_the_float_range() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 2), ("b", "c", 3), ("a", "c", 4)])
+        .unwrap();
+    let s = g.commit("triangle");
+    let huge: Rational = format!("1{}", "0".repeat(400)).parse().unwrap();
+    let list = [
+        Commodity::new("a", "c", Some(huge.clone())),
+        Commodity::new("a", "b", Some(r(1))),
+    ];
+    // Six units leave a, and the second commodity's share of them is negligible but not 0.
+    let six_of = &r(6) / &(&huge + &r(1));
+    for (objective, value) in [
+        (FlowObjective::MaxTotal, Some(r(6))),
+        (FlowObjective::MaxConcurrent, Some(six_of)),
+        (FlowObjective::MinCost("cost".into()), None),
+    ] {
+        let got = multicommodity_flow(&s, &list, objective).unwrap();
+        assert_eq!(got.value(), value.as_ref());
+        check_certificate(&s, &list, &got);
+    }
+}
+
 #[test]
 fn undirected_flows_cancel_and_conserve() {
     let mut rng = Rng(5);

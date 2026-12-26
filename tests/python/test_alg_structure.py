@@ -8,6 +8,7 @@ import math
 import random
 import statistics
 import unittest
+from fractions import Fraction
 from typing import Any, ClassVar
 
 import chronograph as cg
@@ -31,6 +32,19 @@ def random_dag(seed: int, n: int, m: int) -> tuple[cg.Snapshot, Any]:
         edges.add((u, v))
     # Sorted, so that weights do not depend on the per-process string hash order.
     return build(True, nodes, [(u, v, rng.randint(1, 9)) for u, v in sorted(edges)])
+
+
+def exact_correlation(xs: list[Fraction], ys: list[Fraction]) -> float:
+    """The Pearson correlation from exact moments, NaN without variance."""
+
+    def moment(a: list[Fraction], b: list[Fraction]) -> Fraction:
+        return len(a) * sum((x * y for x, y in zip(a, b, strict=True)), Fraction(0)) - sum(a) * sum(b)
+
+    covariance, variances = moment(xs, ys), moment(xs, xs) * moment(ys, ys)
+    if not variances:
+        return math.nan
+    size = math.sqrt(covariance**2 / variances)
+    return size if covariance > 0 else -size
 
 
 @needs_networkx
@@ -203,6 +217,37 @@ class Statistics(OracleCase):
             self.assertAlmostEqual(alg.attribute_assortativity_coefficient(s, labels), want, places=9)
         self.assertTrue(math.isnan(alg.degree_assortativity_coefficient(cg.from_edges([], nodes=["a"]))))
 
+    def test_assortativity_of_nearly_equal_numbers(self) -> None:
+        # Strengths above 2**53 and values with a common offset were once rounded to the same float.
+        rng = random.Random(309)
+        for case in range(200):
+            directed = case % 2 == 0
+            nodes = names(rng.randint(2, 6))
+            pairs = itertools.product(nodes, nodes) if directed else itertools.combinations_with_replacement(nodes, 2)
+            edges = [(u, v, 2**64 - 1 - rng.randrange(4)) for u, v in pairs if rng.random() < 0.5]
+            s = cg.from_edges(edges, nodes=nodes, directed=directed)
+            arcs = [(u, v) for u, v, _ in edges]
+            if not directed:
+                arcs += [(v, u) for u, v, _ in edges if u != v]
+            out = {n: Fraction(sum(w for u, _, w in edges if u == n)) for n in nodes}
+            into = {n: Fraction(sum(w for _, v, w in edges if v == n)) for n in nodes}
+            if not directed:
+                out = into = {n: out[n] + into[n] for n in nodes}
+            offset = rng.choice([0.0, 1.0, -3e15, 2.0**60, 1e300])
+            values = {n: offset + rng.randrange(5) * math.ulp(offset) for n in nodes}
+            exact = {n: Fraction(x) for n, x in values.items()}
+            for got, xs, ys in (
+                (alg.degree_assortativity_coefficient(s, weighted=True), out, into),
+                (alg.numeric_assortativity_coefficient(s, values), exact, exact),
+            ):
+                want = exact_correlation([xs[u] for u, _ in arcs], [ys[v] for _, v in arcs])
+                if math.isnan(want):
+                    self.assertTrue(math.isnan(got), case)
+                else:
+                    self.assertAlmostEqual(got, want, places=12)
+        edge = cg.from_edges([("a", "b")], directed=False)
+        self.assertEqual(alg.numeric_assortativity_coefficient(edge, {"a": 1.0, "b": math.nextafter(1.0, 2.0)}), -1.0)
+
 
 @needs_networkx
 class Dags(OracleCase):
@@ -235,11 +280,12 @@ class Dags(OracleCase):
             pairs = [("n00", "n05"), ("n03", "n11"), ("n02", "n02")]
             got = alg.all_pairs_lowest_common_ancestor(s, pairs)
             self.assertEqual(set(got), {p for p in pairs if alg.lowest_common_ancestor(s, *p) is not None})
-        small, sg = random_dag(1, 6, 7)
-        self.assertEqual(
-            sorted(alg.all_topological_sorts(small)), sorted(list(t) for t in nx.all_topological_sorts(sg))
-        )
-        self.assertEqual(alg.all_topological_sorts(small, limit=2), sorted(alg.all_topological_sorts(small))[:2])
+        for seed in range(20):
+            small, sg = random_dag(seed, 7, seed % 12)
+            orders = sorted(list(t) for t in nx.all_topological_sorts(sg))
+            self.assertEqual(alg.all_topological_sorts(small), orders)
+            for limit in (0, 1, 2, 50):
+                self.assertEqual(alg.all_topological_sorts(small, limit=limit), orders[:limit])
         cyc = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a")])
         self.assertFalse(alg.is_directed_acyclic_graph(cyc))
         with self.assertRaises(cg.NotAcyclicError):

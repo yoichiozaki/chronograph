@@ -46,7 +46,7 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::rational::Rational;
-use simplex::{End, Form, Hint, Phase, Simplex, State};
+use simplex::{End, Form, Hint, Phase, Simplex, State, guide};
 
 /// Whether to minimize or maximize the objective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,8 +118,9 @@ impl LpOptions {
     }
 
     /// Whether a floating-point simplex looks for the basis first (default `true`). Without it
-    /// the exact simplex starts from the basis of the constraints' slack variables. The answer
-    /// is the same exact one either way; only the work differs.
+    /// the exact simplex starts from the basis of the constraints' slack variables. The status and
+    /// the optimal value are the same either way; where several solutions are optimal, `x` and the
+    /// duals can be those of another one.
     pub fn with_float_guidance(mut self, on: bool) -> Self {
         self.float_guidance = on;
         self
@@ -166,7 +167,8 @@ pub struct LpStats {
     pub float_pivots: u64,
     /// Pivots of the exact simplex (0 when the floating-point basis was exactly optimal).
     pub exact_pivots: u64,
-    /// Exact pivots made under Bland's rule (after a run of degenerate pivots).
+    /// Exact pivots that Bland's rule selected (it takes over after 25 degenerate pivots in a row,
+    /// until the objective moves again).
     pub bland_pivots: u64,
     /// Basis factorizations, both engines.
     pub factorizations: u64,
@@ -438,23 +440,16 @@ pub(crate) enum Outcome {
 pub(crate) fn solve_form(
     form: &Form<Rational>,
     hint: Option<&Hint>,
-    guide: bool,
+    guided: bool,
 ) -> (Outcome, Hint, LpStats) {
     let mut stats = LpStats::default();
     let mut start = hint.cloned();
-    if guide {
-        let float = form.to_f64();
-        let mut fs = Simplex::<f64>::new(&float, start.as_ref());
-        let limit = 20 * (form.m + form.n) as u64 + 10_000;
-        let end = fs.run(Phase::One, Some(limit));
-        if !matches!(end, End::Stopped) && !fs.infeasible() {
-            let left = limit.saturating_sub(fs.work.pivots);
-            fs.run(Phase::Two, Some(left));
-        }
-        stats.float_pivots = fs.work.pivots;
-        stats.factorizations += fs.work.refactors;
-        stats.basis_repairs += fs.work.repairs;
-        start = Some(fs.hint());
+    if guided {
+        let found = guide(form, hint);
+        stats.float_pivots = found.work.pivots;
+        stats.factorizations += found.work.refactors;
+        stats.basis_repairs += found.work.repairs;
+        start = found.basis.or(start);
     }
     let mut ex = Simplex::<Rational>::new(form, start.as_ref());
     let outcome = exact_outcome(&mut ex);
@@ -476,7 +471,7 @@ pub(crate) fn exact_outcome(ex: &mut Simplex<'_, Rational>) -> Outcome {
         }
     }
     match ex.run(Phase::Two, None) {
-        End::Optimal | End::Stopped => {
+        End::Optimal | End::Stopped | End::Overflow => {
             let y = ex.duals(Phase::Two);
             let total = ex.values().len();
             let d = (0..total)

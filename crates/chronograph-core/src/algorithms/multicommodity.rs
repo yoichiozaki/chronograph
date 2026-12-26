@@ -21,7 +21,7 @@ use crate::attrs::Value;
 use crate::bigint::BigInt;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::lp::simplex::{End, Form, Hint, Phase, Simplex, State};
+use crate::lp::simplex::{Form, Hint, Phase, Simplex, State, guide};
 use crate::lp::{LpStatus, Outcome, exact_outcome};
 use crate::rational::Rational;
 
@@ -861,19 +861,13 @@ fn column_generation(
         let form = master.form(phase);
         if float_rounds < FLOAT_ROUND_LIMIT {
             float_rounds += 1;
-            let float = form.to_f64();
-            let mut fs = Simplex::<f64>::new(&float, Some(&master.hint));
-            let limit = 20 * (form.m + form.n) as u64 + 10_000;
-            let mut end = fs.run(Phase::One, Some(limit));
-            let feasible = !matches!(end, End::Stopped) && !fs.infeasible();
-            if feasible {
-                let left = limit.saturating_sub(fs.work.pivots);
-                end = fs.run(Phase::Two, Some(left));
+            let found = guide(&form, Some(&master.hint));
+            master.stats.float_pivots += found.work.pivots;
+            if let Some(basis) = found.basis {
+                master.hint = basis;
             }
-            master.stats.float_pivots += fs.work.pivots;
-            master.hint = fs.hint();
-            if feasible && matches!(end, End::Optimal) {
-                let y = fs.duals(Phase::Two);
+            // Without floating-point duals the round goes on in exact arithmetic.
+            if let Some(y) = found.duals {
                 let (len, theta) = master.pricing(&y, phase);
                 let len: Vec<F> = len.into_iter().map(F).collect();
                 // Only clearly improving paths: tolerance against rounding in the duals.

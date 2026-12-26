@@ -93,16 +93,22 @@ problems* (2007), the idea behind QSopt_ex:
 2. A floating-point bounded-variable primal simplex finds a candidate basis. Its basis is a
    sparse LU factorization (singletons first, then Markowitz pivots among the sparsest columns
    with a threshold of 0.1), updated with an eta file and refactored after at most 96 updates
-   (sooner when the updates are dense). It prices partially and uses Harris's ratio test.
+   (sooner when the updates are dense). It prices partially (all columns after a degenerate
+   step) and uses Harris's ratio test. It only proposes a basis, so it may give up. After
+   `20 (m + n) + 10,000` pivots for `m` constraints and `n` variables, or `200 (m + n)` if that is
+   less, it hands over the basis it has. When a number leaves the range of a `float`, a
+   coefficient above `1.8e308` or a product of smaller ones, its basis means nothing and is
+   dropped.
 3. The candidate basis is factored again in rational arithmetic, and the exact values and duals
    are computed from it. If they are primal and dual feasible, they are the answer: this is the
    usual case, and none of the measured programs needed an exact pivot.
 4. Otherwise the exact simplex continues from that basis: a composite phase 1 (Wolfe's) and
    then phase 2, with Dantzig's rule and ties broken by the smallest index. After 25
    consecutive degenerate pivots it switches to Bland's rule until the objective moves again,
-   so it terminates on every input. Beale's classic example cycles under Dantzig's rule alone,
-   and a [mutation control](verification.md#mutation-controls) checks that the switch is
-   there. A singular basis is repaired by swapping in logical variables.
+   so it terminates on every input (`bland_pivots` counts the exact pivots that this rule
+   selected). Beale's classic example cycles under Dantzig's rule alone, and a
+   [mutation control](verification.md#mutation-controls) checks that the switch is there. A
+   singular basis is repaired by swapping in logical variables.
 5. The certificate is built from the final basis and checked.
 
 `float_guidance=False` skips step 2 and runs the exact simplex from the logical basis. The
@@ -197,10 +203,11 @@ Path-based column generation (Ford and Fulkerson, 1958) on the exact solver:
    prices (plus the unit costs for `"min_cost"`), and adds every path whose reduced cost is
    negative.
 3. Rounds use the floating-point simplex, warm-started from the previous basis, while it finds
-   paths. Then the master problem is solved exactly and priced again with its exact duals:
-   shortest paths on integers scaled by the common denominator of the lengths when it fits 64
-   bits, on rationals otherwise. The process stops only when no path of any commodity has a
-   negative reduced cost in exact arithmetic.
+   paths (and while its numbers fit a `float`: a demand above `1.8e308` makes every round exact).
+   Then the master problem is solved exactly and priced again with its exact duals: shortest
+   paths on integers scaled by the common denominator of the lengths when it fits 64 bits, on
+   rationals otherwise. The process stops only when no path of any commodity has a negative
+   reduced cost in exact arithmetic.
 4. `"min_cost"` first minimizes the flow on artificial columns (phase 1): a positive minimum
    means that the demands cannot be routed, and its duals give the infeasibility certificate.
 
@@ -278,9 +285,12 @@ The solver has no presolve, no interior-point method and no integer variables.
   `int` and `Fraction` through a test hook.
 - **Linear programs.** 400 random programs (Rust) and 120 more (Python) against an
   enumeration of every vertex; Beale's example; Klee–Minty cubes; assignment problems;
-  infeasible and unbounded programs. In Python, 150 random programs and a 360-variable
-  transportation problem against SciPy's HiGHS (CPython 3.13, where SciPy is pinned; skipped
-  elsewhere). Tampered certificates are rejected.
+  infeasible and unbounded programs. 150 random programs keep their optimum in other units
+  (variables and rows multiplied by powers of two up to `2**1200`), with and without guidance. A
+  shortest path on a 25 × 25 grid, a program in which nearly every pivot is degenerate, against
+  Bellman and Ford's method, without an exact pivot. In Python, 150 random programs and a
+  360-variable transportation problem against SciPy's HiGHS (CPython 3.13, where SciPy is
+  pinned; skipped elsewhere). Tampered certificates are rejected.
 - **Multicommodity flows.** One commodity against `maximum_flow_value` (Dinic) and the
   incremental `max_flow` on random graphs (150 cases in Rust, 80 in Python). The path
   formulation against the arc formulation solved as a plain linear program (240 cases in Rust,

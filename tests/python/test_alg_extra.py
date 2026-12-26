@@ -186,6 +186,32 @@ class CommunityTests(OracleCase):
                 want = nx.community.modularity(g, [set(p) for p in parts], weight="weight" if weighted else None)
                 self.assertAlmostEqual(got, want, places=12)
 
+    def test_modularity_is_finite_for_every_resolution_and_weight(self) -> None:
+        # Against exact rationals. The resolution once multiplied the raw degrees, which overflowed.
+        rng = random.Random(307)
+        for case in range(40):
+            directed = case % 2 == 0
+            nodes = [f"n{i}" for i in range(rng.randint(2, 7))]
+            pairs = itertools.product(nodes, nodes) if directed else itertools.combinations_with_replacement(nodes, 2)
+            edges = [(u, v, rng.choice([1, 2**64 - 1, rng.getrandbits(64)])) for u, v in pairs if rng.random() < 0.4]
+            if not any(w for _, _, w in edges):
+                continue
+            s = cg.from_edges(edges, nodes=nodes, directed=directed)
+            label = {v: rng.randrange(3) for v in nodes}
+            parts = [part for c in range(3) if (part := [v for v in nodes if label[v] == c])]
+            total = sum(w for _, _, w in edges)
+            shares: list[tuple[Fraction, Fraction]] = []
+            for part in parts:
+                inside = sum(w for u, v, w in edges if u in part and v in part)
+                out = sum(w for u, _, w in edges if u in part)
+                into = sum(w for _, v, w in edges if v in part)
+                expected = Fraction(out * into, total**2) if directed else Fraction(out + into, 2 * total) ** 2
+                shares.append((Fraction(inside, total), expected))
+            for resolution in (1.0, 1e200, 1e280, 1.7e308, -1e280):
+                got = alg.modularity(s, parts, resolution=resolution, weighted=True)
+                want = float(sum(a - Fraction(resolution) * b for a, b in shares))
+                self.assertTrue(math.isclose(got, want, rel_tol=1e-12, abs_tol=1e-12), (case, resolution, got, want))
+
     def test_deterministic_community_methods_match_networkx(self) -> None:
         for s in self.graphs():
             g = nx_of(s)
@@ -760,6 +786,20 @@ class OperatorTests(OracleCase):
             alg.is_isomorphic(alg.cartesian_product(gen.path_graph(3), gen.path_graph(4)), gen.grid_2d_graph(3, 4))
         )
 
+    def test_impossible_products_raise_size_errors(self) -> None:
+        # More pairs of nodes than a version holds, or more edges than any memory.
+        many = gen.empty_graph(70_000)
+        for product in (
+            alg.cartesian_product,
+            alg.tensor_product,
+            alg.strong_product,
+            alg.lexicographic_product,
+        ):
+            with self.assertRaises(cg.LimitExceededError):
+                product(many, many)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.lexicographic_product(gen.complete_graph(300), gen.empty_graph(300_000))
+
     def test_contraction_quotient_and_relabeling(self) -> None:
         for seed in range(4):
             directed = seed % 2 == 1
@@ -796,6 +836,79 @@ def nx_to(g: Any, directed: bool) -> cg.Snapshot:
     out.add_nodes(sorted(str(v) for v in g.nodes()))
     out.add_edges(sorted((str(u), str(v), d.get("weight", 1)) for u, v, d in g.edges(data=True)))
     return out.commit("from networkx")
+
+
+Edges = frozenset[tuple[int, int]]
+
+
+def attachments(near: dict[int, set[int]], m: int, p: Fraction) -> list[tuple[frozenset[int], Fraction]]:
+    """The nodes that a new node joins in Holme-Kim growth, every way to choose them with its
+    probability. The first node is drawn by degree. Each other one is with probability p a neighbor
+    of the node drawn last, and otherwise another drawn node; no node is chosen twice."""
+    ways: list[tuple[frozenset[int], int | None, Fraction]] = [(frozenset(), None, Fraction(1))]
+    for _ in range(m):
+        longer: list[tuple[frozenset[int], int | None, Fraction]] = []
+        for joined, drawn, q in ways:
+            triangle = near[drawn] - joined if drawn is not None else set()
+            by_degree = q * (1 - p) if triangle else q
+            longer += [(joined | {v}, drawn, q * p / len(triangle)) for v in triangle]
+            degrees = {v: len(near[v]) for v in near if v not in joined}
+            longer += [(joined | {v}, v, by_degree * d / sum(degrees.values())) for v, d in degrees.items()]
+        ways = [way for way in longer if way[2]]
+    return [(joined, q) for joined, _, q in ways]
+
+
+def growth_by_degree(n: int, m: int, p: float) -> dict[Edges, Fraction]:
+    """The probability of every graph that Holme-Kim growth can give (Barabasi-Albert for p = 0),
+    starting with node m joined to the nodes 0 to m - 1."""
+    graphs: dict[Edges, Fraction] = {frozenset((i, m) for i in range(m)): Fraction(1)}
+    for new in range(m + 1, n):
+        grown: dict[Edges, Fraction] = {}
+        for edges, probability in graphs.items():
+            near = {v: {a + b - v for a, b in edges if v in (a, b)} for v in range(new)}
+            for joined, q in attachments(near, m, Fraction(p)):
+                graph = edges | {(v, new) for v in joined}
+                grown[graph] = grown.get(graph, Fraction(0)) + probability * q
+        graphs = grown
+    return graphs
+
+
+def regular_graphs(d: int, n: int) -> dict[Edges, Fraction]:
+    """The uniform distribution on the d-regular graphs with nodes 0 to n - 1."""
+    found = [
+        frozenset(edges)
+        for edges in itertools.combinations(itertools.combinations(range(n), 2), n * d // 2)
+        if all(sum(v in edge for edge in edges) == d for v in range(n))
+    ]
+    return {edges: Fraction(1, len(found)) for edges in found}
+
+
+class RandomGeneratorDistributions(unittest.TestCase):
+    def check(self, make: Callable[..., cg.Snapshot], args: tuple[float, ...], want: dict[Edges, Fraction]) -> None:
+        """Pearson's chi-square test on the graphs of 20 seeds for each graph that is possible."""
+        self.assertEqual(sum(want.values()), 1)
+        seeds = 20 * len(want)
+        counts = dict.fromkeys(want, 0)
+        for seed in range(seeds):
+            edges = [sorted((int(u), int(v))) for u, v, _ in make(*args, seed=seed).edges()]
+            counts[frozenset((u, v) for u, v in edges)] += 1
+        # Rare graphs share a cell, so that every cell expects at least five.
+        rare = {graph for graph, p in want.items() if p * seeds < 5}
+        cells = [(counts[graph], float(p * seeds)) for graph, p in want.items() if graph not in rare]
+        if rare:
+            expected = sum((want[graph] for graph in rare), Fraction(0)) * seeds
+            cells.append((sum(counts[graph] for graph in rare), float(expected)))
+        chi_square = sum((got - expected) ** 2 / expected for got, expected in cells)
+        freedom = len(cells) - 1
+        self.assertLess(chi_square, freedom + 4 * math.sqrt(2 * freedom), args)
+
+    def test_growth_by_degree(self) -> None:
+        for args in ((6, 2, 0.0), (6, 3, 0.0), (6, 2, 0.5), (6, 3, 0.5), (6, 3, 1.0), (7, 2, 0.25)):
+            self.check(gen.powerlaw_cluster_graph, args, growth_by_degree(*args))
+
+    def test_regular_graphs(self) -> None:
+        for args in ((1, 6), (2, 6), (3, 6), (2, 7), (4, 7)):
+            self.check(gen.random_regular_graph, args, regular_graphs(*args))
 
 
 @needs_networkx
@@ -860,19 +973,20 @@ class GeneratorTests(OracleCase):
             dense_graph = gen.gnm_random_graph(12, 60, seed=seed, directed=True)
             self.assertEqual(dense_graph.edge_count, 60)
             self.assertEqual(gen.gnm_random_graph(10, 45, seed=seed).edge_count, 45)
-            r = gen.random_regular_graph(3, 20, seed=seed)
-            self.assertTrue(all(r.out_degree(v) == 3 for v in r.nodes()))
+            for d, n in ((3, 20), (0, 5), (19, 40), (36, 40), (37, 40), (38, 40), (39, 40)):
+                r = gen.random_regular_graph(d, n, seed=seed)
+                self.assertEqual({r.out_degree(v) for v in r.nodes()}, {d})
+                self.assertEqual((r.node_count, r.edge_count), (n, n * d // 2))
             tree = gen.random_labeled_tree(25, seed=seed)
             self.assertTrue(alg.is_tree(tree))
             ba = gen.barabasi_albert_graph(40, 3, seed=seed)
             self.assertEqual(ba.edge_count, 3 * (40 - 3))
-            # A triangle step may pick a node that a later attachment step picks again (as in
-            # NetworkX), so a new node adds at most m edges.
-            hk = gen.powerlaw_cluster_graph(40, 3, 0.5, seed=seed)
-            self.assertLessEqual(hk.edge_count, 3 * (40 - 3))
-            self.assertGreater(hk.edge_count, 2 * (40 - 3))
-            self.assertTrue(alg.is_connected(hk))
-            self.assertEqual(gen.powerlaw_cluster_graph(40, 3, 0.0, seed=seed).edge_count, 3 * (40 - 3))
+            # Every new node gets m edges (in NetworkX fewer when a triangle reached the node that
+            # an attachment draws).
+            for p in (0.0, 0.5, 1.0):
+                hk = gen.powerlaw_cluster_graph(40, 3, p, seed=seed)
+                self.assertEqual(hk.edge_count, 3 * (40 - 3))
+                self.assertTrue(alg.is_connected(hk))
             ws = gen.watts_strogatz_graph(30, 4, 0.3, seed=seed)
             self.assertEqual(ws.edge_count, 30 * 2)
             nws = gen.newman_watts_strogatz_graph(30, 4, 0.3, seed=seed)
@@ -926,6 +1040,7 @@ class GeneratorTests(OracleCase):
             lambda: gen.complete_bipartite_graph(1, 2**64 - 1),
             lambda: gen.stochastic_block_model([2**64 - 1, 1], [[0, 0], [0, 0]]),
             lambda: gen.empty_graph(2**63),
+            lambda: gen.empty_graph(2**32 - 1),
             lambda: gen.random_tournament(2**31),
             lambda: gen.complete_graph(2**31),
             lambda: gen.star_graph(2**64 - 1),

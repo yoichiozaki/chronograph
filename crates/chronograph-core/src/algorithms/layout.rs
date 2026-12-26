@@ -3,11 +3,16 @@
 //! spiral). Positions are `(x, y)` pairs; most layouts are rescaled as NetworkX's
 //! `rescale_layout` does (centered on the mean, the largest absolute coordinate equal to
 //! `scale`) and then shifted to `center`.
+//!
+//! Every coordinate returned is a finite number. [`Error::InvalidArgument`] for a `scale`,
+//! `center` or other real parameter that is not finite, whatever the graph, and where `scale` and
+//! `center` together put a node beyond the range of `f64`.
 
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::search::{INF, search};
 use super::spectral::symmetric_eigen;
+use super::stats::pow2_scale;
 use super::{NodeMap, check_positive, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -15,49 +20,76 @@ use crate::graph::Snapshot;
 /// A position in the plane.
 pub type Point = (f64, f64);
 
-/// NetworkX's `rescale_layout`: subtract the mean, then scale so that the largest absolute
-/// coordinate is `scale` (unless every coordinate is 0).
-fn rescale(pos: &mut [Point], scale: f64) {
-    if pos.is_empty() {
-        return;
+/// `InvalidArgument` unless every one of the named parameters is finite.
+fn check_finite(parameters: &[(&str, f64)]) -> Result<()> {
+    match parameters.iter().find(|(_, x)| !x.is_finite()) {
+        Some((name, x)) => Err(Error::InvalidArgument(format!(
+            "{name} must be finite, got {x}"
+        ))),
+        None => Ok(()),
     }
+}
+
+/// `InvalidArgument` unless `scale` and `center` are finite.
+fn check_frame(scale: f64, center: Point) -> Result<()> {
+    check_finite(&[("scale", scale), ("center", center.0), ("center", center.1)])
+}
+
+fn all_finite<'a>(mut points: impl Iterator<Item = &'a Point>) -> bool {
+    points.all(|p| p.0.is_finite() && p.1.is_finite())
+}
+
+/// NetworkX's `rescale_layout`: subtract the mean, then scale so that the largest absolute
+/// coordinate is `scale` (unless every coordinate is 0). Finite positions stay finite whatever the
+/// finite `scale`: they are first brought near 1 by a power of two, so that their sum cannot
+/// overflow, and divided by the largest coordinate before `scale` multiplies them.
+fn rescale(pos: &mut [Point], scale: f64) {
+    let largest = |pos: &[Point]| {
+        pos.iter()
+            .fold(0.0f64, |m, p| m.max(p.0.abs()).max(p.1.abs()))
+    };
+    let unit = pow2_scale(largest(pos));
     let n = pos.len() as f64;
     let (mx, my) = pos
         .iter()
-        .fold((0.0, 0.0), |(a, b), &(x, y)| (a + x, b + y));
-    let (mx, my) = (mx / n, my / n);
-    let mut lim = 0.0f64;
+        .fold((0.0, 0.0), |(a, b), p| (a + p.0 * unit, b + p.1 * unit));
     for p in pos.iter_mut() {
-        p.0 -= mx;
-        p.1 -= my;
-        lim = lim.max(p.0.abs()).max(p.1.abs());
+        *p = (p.0 * unit - mx / n, p.1 * unit - my / n);
     }
+    let lim = largest(pos);
     if lim > 0.0 {
         for p in pos.iter_mut() {
-            p.0 *= scale / lim;
-            p.1 *= scale / lim;
+            *p = (p.0 / lim * scale, p.1 / lim * scale);
         }
     }
 }
 
-fn shifted(g: &Frozen, nodes: &[usize], pos: Vec<Point>, center: Point) -> NodeMap<Point> {
-    to_map(
-        g,
-        nodes
-            .iter()
-            .copied()
-            .zip(pos.into_iter().map(|(x, y)| (x + center.0, y + center.1))),
-    )
+/// The positions of `nodes` moved by `center`.
+fn shifted(g: &Frozen, nodes: &[usize], pos: Vec<Point>, center: Point) -> Result<NodeMap<Point>> {
+    let moved = pos.into_iter().map(|(x, y)| (x + center.0, y + center.1));
+    in_range(to_map(g, nodes.iter().copied().zip(moved)))
+}
+
+/// `layout`, or `InvalidArgument` if a position is beyond the range of `f64`.
+fn in_range(layout: NodeMap<Point>) -> Result<NodeMap<Point>> {
+    if all_finite(layout.values()) {
+        Ok(layout)
+    } else {
+        Err(Error::InvalidArgument(
+            "the parameters put a node beyond the floating-point range".into(),
+        ))
+    }
 }
 
 /// Circular layout: the nodes in ID order evenly spaced on a circle of radius `scale` around
 /// `center`, starting at angle 0 (a single node at `center`).
 pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
     let g = snapshot.frozen();
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     if n == 1 {
-        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
+        return shifted(&g, &nodes, vec![(0.0, 0.0)], center);
     }
     let mut pos: Vec<Point> = (0..n)
         .map(|i| {
@@ -66,7 +98,7 @@ pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result
         })
         .collect();
     rescale(&mut pos, scale);
-    Ok(shifted(&g, &nodes, pos, center))
+    shifted(&g, &nodes, pos, center)
 }
 
 /// Shell layout: concentric circles, one per shell of `shells` (default: one shell of all
@@ -81,6 +113,8 @@ pub fn shell_layout(
     center: Point,
     rotate: Option<f64>,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
+    check_finite(&[("rotate", rotate.unwrap_or(0.0))])?;
     let g = snapshot.frozen();
     let n = g.n();
     let groups: Vec<Vec<usize>> = match shells {
@@ -90,11 +124,11 @@ pub fn shell_layout(
     if n == 1 {
         // A single node sits at the center, if it is placed at all.
         let placed = groups.iter().any(|shell| !shell.is_empty());
-        return Ok(if placed {
+        return if placed {
             shifted(&g, &[0], vec![(0.0, 0.0)], center)
         } else {
-            NodeMap::new()
-        });
+            Ok(NodeMap::new())
+        };
     }
     if n == 0 || groups.is_empty() {
         return Ok(NodeMap::new());
@@ -116,11 +150,12 @@ pub fn shell_layout(
         radius += bump;
         first += rotate;
     }
-    Ok(out)
+    in_range(out)
 }
 
 /// Random layout: independent uniform coordinates in `[0, 1)` shifted by `center`, seeded.
 pub fn random_layout(snapshot: &Snapshot, center: Point, seed: u64) -> Result<NodeMap<Point>> {
+    check_finite(&[("center", center.0), ("center", center.1)])?;
     let g = snapshot.frozen();
     let mut rng = Rng::new(seed);
     Ok(to_map(
@@ -150,8 +185,9 @@ fn weights(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
 /// `weighted`; in a directed graph each node is pulled along its outgoing arcs, as NetworkX's
 /// adjacency matrix rows do), repulsion between all pairs, a temperature cooling linearly over
 /// `iterations` steps, stopping early once the mean displacement is below `threshold`;
-/// rescaled. `InvalidArgument` unless `k` is positive and finite (whatever the graph), or if
-/// `k` is so large or small that the forces overflow and no finite position results.
+/// rescaled. `InvalidArgument` unless `k` is positive and finite (whatever the graph), if
+/// `threshold` is NaN, or if `k` is so large or small that the forces overflow and no finite
+/// position results.
 #[allow(clippy::too_many_arguments)]
 pub fn spring_layout(
     snapshot: &Snapshot,
@@ -163,6 +199,10 @@ pub fn spring_layout(
     center: Point,
     seed: u64,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
+    if threshold.is_nan() {
+        return Err(Error::InvalidArgument("threshold must not be NaN".into()));
+    }
     let g = snapshot.frozen();
     if let Some(k) = k {
         check_positive("k", k)?;
@@ -173,7 +213,7 @@ pub fn spring_layout(
         return Ok(NodeMap::new());
     }
     if n == 1 {
-        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
+        return shifted(&g, &nodes, vec![(0.0, 0.0)], center);
     }
     let k = k.unwrap_or_else(|| (1.0 / n as f64).sqrt());
     let mut rng = Rng::new(seed);
@@ -230,13 +270,13 @@ pub fn spring_layout(
             break;
         }
     }
-    if pos.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+    if !all_finite(pos.iter()) {
         return Err(Error::InvalidArgument(format!(
             "k = {k} makes the spring forces overflow"
         )));
     }
     rescale(&mut pos, scale);
-    Ok(shifted(&g, &nodes, pos, center))
+    shifted(&g, &nodes, pos, center)
 }
 
 /// Kamada–Kawai layout: positions whose Euclidean distances approximate the graph distances
@@ -251,11 +291,12 @@ pub fn kamada_kawai_layout(
     scale: f64,
     center: Point,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
     let g = snapshot.frozen();
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     if n <= 1 {
-        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0); n], center));
+        return shifted(&g, &nodes, vec![(0.0, 0.0); n], center);
     }
     // Undirected distances.
     let undirected = if g.directed {
@@ -335,7 +376,7 @@ pub fn kamada_kawai_layout(
         }
     }
     rescale(&mut pos, scale);
-    Ok(shifted(&g, &nodes, pos, center))
+    shifted(&g, &nodes, pos, center)
 }
 
 /// Spectral layout: the eigenvectors of the second and third smallest Laplacian eigenvalues as
@@ -348,16 +389,17 @@ pub fn spectral_layout(
     scale: f64,
     center: Point,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
     let g = snapshot.frozen();
     let n = g.n();
     let nodes: Vec<usize> = (0..n).collect();
     match n {
         0 => return Ok(NodeMap::new()),
-        1 => return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center)),
+        1 => return shifted(&g, &nodes, vec![(0.0, 0.0)], center),
         2 => {
             let mut pos = vec![(0.0, 0.0), (1.0, 0.0)];
             rescale(&mut pos, scale);
-            return Ok(shifted(&g, &nodes, pos, center));
+            return shifted(&g, &nodes, pos, center);
         }
         _ => {}
     }
@@ -382,7 +424,7 @@ pub fn spectral_layout(
     let (xs, ys) = (column(1), column(2));
     let mut pos: Vec<Point> = xs.into_iter().zip(ys).collect();
     rescale(&mut pos, scale);
-    Ok(shifted(&g, &nodes, pos, center))
+    shifted(&g, &nodes, pos, center)
 }
 
 /// Bipartite layout (NetworkX's `bipartite_layout`): `nodes` on one line (in the given order)
@@ -396,6 +438,8 @@ pub fn bipartite_layout(
     center: Point,
     aspect_ratio: f64,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
+    check_finite(&[("aspect_ratio", aspect_ratio)])?;
     let g = snapshot.frozen();
     let mut top: Vec<usize> = Vec::new();
     let mut in_top = vec![false; g.n()];
@@ -434,7 +478,7 @@ pub fn bipartite_layout(
         pos.iter_mut().for_each(|p| *p = (p.1, p.0));
     }
     let order: Vec<usize> = top.into_iter().chain(bottom).collect();
-    Ok(shifted(&g, &order, pos, center))
+    shifted(&g, &order, pos, center)
 }
 
 /// Multipartite layout (NetworkX's `multipartite_layout` with a dict of layers): one line per
@@ -447,6 +491,7 @@ pub fn multipartite_layout(
     scale: f64,
     center: Point,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
     let g = snapshot.frozen();
     let mut sorted: Vec<&(i64, Vec<&str>)> = layers.iter().collect();
     sorted.sort_by_key(|(key, _)| *key);
@@ -475,7 +520,7 @@ pub fn multipartite_layout(
     if horizontal {
         pos.iter_mut().for_each(|p| *p = (p.1, p.0));
     }
-    Ok(shifted(&g, &order, pos, center))
+    shifted(&g, &order, pos, center)
 }
 
 /// Spiral layout (NetworkX's `spiral_layout`): node `i` (in ID order) at radius `i` and angle
@@ -489,6 +534,7 @@ pub fn spiral_layout(
     resolution: f64,
     equidistant: bool,
 ) -> Result<NodeMap<Point>> {
+    check_frame(scale, center)?;
     let g = snapshot.frozen();
     let (chord, step) = (1.0, 0.5);
     let first = resolution + chord / (step * resolution);
@@ -508,7 +554,7 @@ pub fn spiral_layout(
         return Ok(NodeMap::new());
     }
     if n == 1 {
-        return Ok(shifted(&g, &nodes, vec![(0.0, 0.0)], center));
+        return shifted(&g, &nodes, vec![(0.0, 0.0)], center);
     }
     let mut pos: Vec<Point> = Vec::with_capacity(n);
     if equidistant {
@@ -524,11 +570,11 @@ pub fn spiral_layout(
             pos.push((r * a.cos(), r * a.sin()));
         }
     }
-    rescale(&mut pos, scale);
-    if pos.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+    if !all_finite(pos.iter()) {
         return Err(Error::InvalidArgument(format!(
             "resolution {resolution} puts the spiral beyond the floating-point range"
         )));
     }
-    Ok(shifted(&g, &nodes, pos, center))
+    rescale(&mut pos, scale);
+    shifted(&g, &nodes, pos, center)
 }

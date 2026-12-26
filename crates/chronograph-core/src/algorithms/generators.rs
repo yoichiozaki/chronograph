@@ -4,48 +4,50 @@
 //! library's seeded generator: the same seed gives the same graph on every platform (not the
 //! same graph as NetworkX for the same seed).
 //!
-//! Sizes are checked before anything is enumerated: more nodes than one lineage can hold
-//! (`2^32 - 1`), including node counts whose computation overflows, give
+//! Sizes are checked before anything is enumerated: more nodes than one version can hold
+//! (`2^32 - 2`), including node counts whose computation overflows, give
 //! [`Error::CapacityExceeded`], and a calculated number of edges that cannot be allocated gives
 //! [`Error::Overflow`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::new_snapshot;
 use super::rng::Rng;
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
-use crate::symbols::MAX_HANDLES;
+use crate::graph::{MAX_LIVE_NODES, Snapshot};
 
 type Edges = Vec<(Arc<str>, Arc<str>, u64)>;
+
+/// An edge by node numbers.
+type Pair = (usize, usize);
 
 fn name(i: usize) -> Arc<str> {
     i.to_string().into()
 }
 
-/// `n` as a node count: `CapacityExceeded` beyond the handles of one lineage.
-fn nodes(n: usize) -> Result<usize> {
-    if n <= MAX_HANDLES {
+/// `n` as a node count: `CapacityExceeded` beyond the nodes of one version.
+pub(super) fn nodes(n: usize) -> Result<usize> {
+    if n <= MAX_LIVE_NODES {
         Ok(n)
     } else {
         Err(Error::CapacityExceeded)
     }
 }
 
-/// The node count `a + b`, `CapacityExceeded` if it overflows or exceeds one lineage.
-fn nodes_sum(a: usize, b: usize) -> Result<usize> {
+/// The node count `a + b`, `CapacityExceeded` if it overflows or exceeds one version.
+pub(super) fn nodes_sum(a: usize, b: usize) -> Result<usize> {
     nodes(a.checked_add(b).ok_or(Error::CapacityExceeded)?)
 }
 
-/// The node count `a * b`, `CapacityExceeded` if it overflows or exceeds one lineage.
-fn nodes_product(a: usize, b: usize) -> Result<usize> {
+/// The node count `a * b`, `CapacityExceeded` if it overflows or exceeds one version.
+pub(super) fn nodes_product(a: usize, b: usize) -> Result<usize> {
     nodes(a.checked_mul(b).ok_or(Error::CapacityExceeded)?)
 }
 
 /// An empty vector with room for `len` items, reserved fallibly: `Overflow(what)` if that
 /// much memory cannot be reserved (instead of a capacity panic or an aborted process).
-fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
+pub(super) fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
     let len = usize::try_from(len).map_err(|_| Error::Overflow(what))?;
     let mut out = Vec::new();
     out.try_reserve_exact(len)
@@ -53,9 +55,16 @@ fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
     Ok(out)
 }
 
+/// A copy of `value` for each of `n` nodes, reserved fallibly.
+fn per_node<T: Clone>(n: usize, value: T) -> Result<Vec<T>> {
+    let mut out = room(n as u128, "node count")?;
+    out.resize(n, value);
+    Ok(out)
+}
+
 /// `Overflow` unless the list of `count` edges can be allocated, checked before work
 /// proportional to `count` starts.
-fn edges_fit(count: u128) -> Result<()> {
+pub(super) fn edges_fit(count: u128) -> Result<()> {
     room::<(Arc<str>, Arc<str>, u64)>(count, "edge count").map(drop)
 }
 
@@ -162,14 +171,24 @@ pub fn complete_multipartite_graph(sizes: &[usize]) -> Result<Snapshot> {
     let n = sizes.iter().try_fold(0, |n, &s| nodes_sum(n, s))?;
     let squares: u128 = sizes.iter().map(|&s| s as u128 * s as u128).sum();
     edges_fit((n as u128 * n as u128 - squares) / 2)?;
-    let mut part = room(n as u128, "node count")?;
-    for (i, &s) in sizes.iter().enumerate() {
-        part.extend(std::iter::repeat_n(i, s));
-    }
-    let pairs = (0..n)
-        .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
-        .filter(|&(u, v)| part[u] != part[v]);
-    build(false, n, pairs, "complete multipartite graph")
+    build(
+        false,
+        n,
+        multipartite_pairs(sizes, n),
+        "complete multipartite graph",
+    )
+}
+
+/// The edges of a complete multipartite graph on `n` nodes: every node of a part with the nodes of
+/// the later parts, which are consecutive, so that no pair within a part is looked at.
+fn multipartite_pairs(sizes: &[usize], n: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut start = 0;
+    sizes.iter().flat_map(move |&size| {
+        let part = start..start + size;
+        let after = part.end;
+        start = after;
+        part.flat_map(move |u| (after..n).map(move |v| (u, v)))
+    })
 }
 
 /// Turán graph `T(n, r)`: the complete `r`-partite graph with parts as equal as possible, the
@@ -179,9 +198,8 @@ pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
         return Err(Error::InvalidArgument("r must satisfy 1 <= r <= n".into()));
     }
     nodes(n)?;
-    let sizes: Vec<usize> = (0..r)
-        .map(|i| n / r + usize::from(i >= r - n % r))
-        .collect();
+    let mut sizes = room(r as u128, "node count")?;
+    sizes.extend((0..r).map(|i| n / r + usize::from(i >= r - n % r)));
     complete_multipartite_graph(&sizes)
 }
 
@@ -304,7 +322,7 @@ pub fn balanced_tree(r: usize, h: usize) -> Result<Snapshot> {
             (r.checked_pow(exp).ok_or_else(too_large)? - 1) / (r - 1)
         }
     };
-    if n > MAX_HANDLES {
+    if n > MAX_LIVE_NODES {
         return Err(too_large());
     }
     full_rary_tree(r, n)
@@ -512,9 +530,15 @@ pub fn barabasi_albert_graph(n: usize, m: usize, seed: u64) -> Result<Snapshot> 
     build(false, n, pairs, "barabasi-albert graph")
 }
 
-/// Holme–Kim powerlaw cluster graph (as NetworkX's): Barabási–Albert growth from `m`
-/// isolated nodes where, after each preferential attachment, a triangle is closed with
-/// probability `p` instead of the next attachment.
+/// Holme–Kim powerlaw cluster graph: growth from `m` isolated nodes, all of which the first new
+/// node joins. Every later node gets `m` edges to distinct earlier nodes. The first one goes to a
+/// node drawn with probability proportional to its degree. Each other one closes a triangle with
+/// probability `p`: it goes to a random neighbor of the node drawn last. Otherwise, or if the new
+/// node has joined all those neighbors, it goes to another drawn node. `p = 0` is
+/// Barabási–Albert growth.
+///
+/// NetworkX counts a node as joined again when a triangle has already reached it, so its graphs
+/// miss edges, and it counts the `m` initial nodes once more than their degrees.
 pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<Snapshot> {
     check_p(p)?;
     if m < 1 || n < m {
@@ -522,54 +546,46 @@ pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<S
     }
     edges_fit(m as u128 * (nodes(n)? - m) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    let mut repeated: Vec<usize> = (0..m).collect();
+    let mut nbrs: Vec<Vec<usize>> = per_node(n, Vec::new())?;
+    // The latest node to join each node.
+    let mut joined_by: Vec<usize> = per_node(n, usize::MAX)?;
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // Both ends of every edge: each node as often as its degree.
+    let mut ends: Vec<usize> = Vec::new();
     for source in m..n {
-        let mut possible: BTreeSet<usize> = BTreeSet::new();
-        while possible.len() < m {
-            possible.insert(repeated[rng.below(repeated.len() as u64) as usize]);
-        }
-        let mut target = possible.pop_last().unwrap_or(0);
-        adj[source].insert(target);
-        adj[target].insert(source);
-        repeated.push(target);
-        let mut count = 1;
-        while count < m {
-            if rng.unit() < p {
-                let options: Vec<usize> = adj[target]
+        let first = pairs.len();
+        let mut drawn = None;
+        while pairs.len() < first + m {
+            let next = pairs.len() - first;
+            let triangle = drawn.filter(|_| rng.unit() < p).and_then(|v: usize| {
+                let open: Vec<usize> = nbrs[v]
                     .iter()
                     .copied()
-                    .filter(|&x| x != source && !adj[source].contains(&x))
+                    .filter(|&x| joined_by[x] != source)
                     .collect();
-                if !options.is_empty() {
-                    let nbr = options[rng.below(options.len() as u64) as usize];
-                    adj[source].insert(nbr);
-                    adj[nbr].insert(source);
-                    repeated.push(nbr);
-                    count += 1;
-                    continue;
-                }
-            }
-            let Some(next) = possible.pop_last() else {
-                break;
+                (!open.is_empty()).then(|| open[rng.below(open.len() as u64) as usize])
+            });
+            let target = match triangle {
+                Some(x) => x,
+                // The first new node has no degrees to go by and joins the isolated nodes.
+                None if source == m => next,
+                None => loop {
+                    let v = ends[rng.below(ends.len() as u64) as usize];
+                    if joined_by[v] != source {
+                        drawn = Some(v);
+                        break v;
+                    }
+                },
             };
-            target = next;
-            adj[source].insert(target);
-            adj[target].insert(source);
-            repeated.push(target);
-            count += 1;
+            joined_by[target] = source;
+            pairs.push((target, source));
         }
-        repeated.extend(std::iter::repeat_n(source, m));
+        for &(target, source) in &pairs[first..] {
+            nbrs[target].push(source);
+            nbrs[source].push(target);
+            ends.extend([target, source]);
+        }
     }
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| {
-            adj[u]
-                .iter()
-                .filter(move |&&v| u < v)
-                .map(move |&v| (u, v))
-                .collect::<Vec<_>>()
-        })
-        .collect();
     build(false, n, pairs, "powerlaw cluster graph")
 }
 
@@ -586,7 +602,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
     }
     edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     for j in 1..=k / 2 {
         for u in 0..n {
             let v = (u + j) % n;
@@ -636,7 +652,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     // The lattice edges and at most one shortcut each.
     edges_fit(2 * nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     let mut lattice = Vec::new();
     for j in 1..=k / 2 {
         for u in 0..n {
@@ -668,50 +684,91 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     build(false, n, pairs, "newman-watts-strogatz graph")
 }
 
-/// Uniformly random-ish `d`-regular graph on `n` nodes (Steger–Wormald pairing, as NetworkX):
-/// stubs are paired at random, rejected pairs are re-paired, and dead ends restart. Needs
-/// `n * d` even and `d < n`.
+/// Random `d`-regular graph on `n` nodes, every such graph with (almost exactly) the same
+/// probability. Needs `n * d` even and `d < n`. A degree above `(n - 1) / 2` is drawn as the
+/// complement of the regular graph of the other `n - 1 - d` edges per node, because pairing stubs
+/// at random gets stuck in dense graphs. [`Error::NoConvergence`] if 1,000 pairings get stuck
+/// (below that degree, more than one in ten succeeds).
 pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
     let stubs = nodes(n)? as u128 * d as u128;
     if !stubs.is_multiple_of(2) || d >= n {
         return Err(Error::InvalidArgument("need n * d even and d < n".into()));
     }
     edges_fit(stubs / 2)?;
-    let mut rng = Rng::new(seed);
-    'attempt: for _ in 0..1000 {
-        let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
-        let mut stubs: Vec<usize> = (0..n).flat_map(|v| std::iter::repeat_n(v, d)).collect();
-        while !stubs.is_empty() {
-            let mut potential: std::collections::BTreeMap<usize, usize> = Default::default();
-            rng.shuffle(&mut stubs);
-            for pair in stubs.chunks(2) {
-                let (a, b) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
-                if a != b && edges.insert((a, b)) {
-                    continue;
-                }
-                *potential.entry(a).or_insert(0) += 1;
-                *potential.entry(b).or_insert(0) += 1;
-            }
-            let nodes: Vec<usize> = potential.keys().copied().collect();
-            let suitable = nodes.is_empty()
-                || nodes.iter().enumerate().any(|(i, &a)| {
-                    nodes[..i]
-                        .iter()
-                        .any(|&b| !edges.contains(&(b.min(a), b.max(a))))
-                });
-            if !suitable {
-                continue 'attempt;
-            }
-            stubs = potential
-                .into_iter()
-                .flat_map(|(v, k)| std::iter::repeat_n(v, k))
-                .collect();
-        }
-        return build(false, n, edges, "random regular graph");
+    let sparse = d.min(n - 1 - d);
+    let (pairs, present) = regular_pairs(sparse, n, &mut Rng::new(seed))?;
+    if sparse == d {
+        return build(false, n, pairs, "random regular graph");
     }
-    Err(Error::InvalidArgument(
-        "failed to generate a simple regular graph".into(),
-    ))
+    let others = (0..n)
+        .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
+        .filter(|pair| !present.contains(pair));
+    build(false, n, others, "random regular graph")
+}
+
+/// The edges `(u, v)`, `u < v`, of a random `d`-regular graph on `n` nodes, for `n * d` even and
+/// `d <= (n - 1) / 2`: as a list, and as a set.
+///
+/// Steger and Wormald's pairing (as NetworkX does it) finds a graph: stubs are paired at random,
+/// pairs that cannot be edges are paired again, and dead ends restart. For a fixed degree its
+/// distribution tends to the uniform one as `n` grows, but it is not uniform: on 6 nodes it
+/// returns two triangles 31% of the time instead of 14%. So random switches of two edges follow.
+/// They are a symmetric random walk on the `d`-regular graphs and reach all of them, so only the
+/// uniform distribution is left unchanged. On all cases of up to 8 nodes, four switches per edge
+/// bring the total variation distance from it below 1e-6.
+fn regular_pairs(d: usize, n: usize, rng: &mut Rng) -> Result<(Vec<Pair>, HashSet<Pair>)> {
+    let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
+    let attempts = 1000;
+    for _ in 0..attempts {
+        let mut edges: Vec<Pair> = Vec::new();
+        let mut present = HashSet::new();
+        let mut stubs: Vec<usize> = (0..n).flat_map(|v| std::iter::repeat_n(v, d)).collect();
+        let stuck = loop {
+            rng.shuffle(&mut stubs);
+            let mut rest = Vec::new();
+            for pair in stubs.chunks(2) {
+                let e = ordered(pair[0], pair[1]);
+                if e.0 != e.1 && present.insert(e) {
+                    edges.push(e);
+                } else {
+                    rest.extend([e.0, e.1]);
+                }
+            }
+            if rest.is_empty() {
+                break false;
+            }
+            rest.sort_unstable();
+            stubs = rest;
+            let mut open = stubs.clone();
+            open.dedup();
+            let possible = (0..open.len())
+                .any(|i| (0..i).any(|j| !present.contains(&ordered(open[i], open[j]))));
+            if !possible {
+                break true;
+            }
+        };
+        if stuck {
+            continue;
+        }
+        for _ in 0..4 * edges.len() {
+            let i = rng.below(edges.len() as u64) as usize;
+            let j = rng.below(edges.len() as u64) as usize;
+            // {a, b}, {x, y} becomes {a, x}, {b, y}, with x and y either way round.
+            let ((a, b), (x, y)) = (edges[i], edges[j]);
+            let (x, y) = if rng.below(2) == 0 { (x, y) } else { (y, x) };
+            let (e, f) = (ordered(a, x), ordered(b, y));
+            let shared = a == x || a == y || b == x || b == y;
+            if shared || present.contains(&e) || present.contains(&f) {
+                continue;
+            }
+            present.remove(&edges[i]);
+            present.remove(&edges[j]);
+            present.extend([e, f]);
+            (edges[i], edges[j]) = (e, f);
+        }
+        return Ok((edges, present));
+    }
+    Err(Error::NoConvergence(attempts))
 }
 
 /// Stochastic block model: blocks of the given sizes (nodes numbered consecutively), an edge
@@ -841,6 +898,7 @@ pub fn planted_partition_graph(
     p_out: f64,
     seed: u64,
 ) -> Result<Snapshot> {
+    room::<f64>(l as u128 * l as u128, "number of blocks")?;
     let p: Vec<Vec<f64>> = (0..l)
         .map(|i| (0..l).map(|j| if i == j { p_in } else { p_out }).collect())
         .collect();
@@ -856,8 +914,13 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
             "radius must be nonnegative, got {radius}"
         )));
     }
+    // The expected number of edges: two random points of the square are this likely to be within
+    // `r <= 1` of each other, and little likelier for a larger radius.
+    let r = radius.min(1.0);
+    let near = r * r * (std::f64::consts::PI - 8.0 * r / 3.0 + r * r / 2.0);
+    edges_fit((near * pair_count(nodes(n)?, false) as f64) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut pos = room(nodes(n)? as u128, "node count")?;
+    let mut pos = room(n as u128, "node count")?;
     pos.extend((0..n).map(|_| (rng.unit(), rng.unit())));
     build(
         false,
@@ -923,10 +986,10 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
     if n <= 2 {
         return path_graph(n, false);
     }
-    nodes(n)?;
+    let mut degree = per_node(nodes(n)?, 1usize)?;
     let mut rng = Rng::new(seed);
-    let code: Vec<usize> = (0..n - 2).map(|_| rng.below(n as u64) as usize).collect();
-    let mut degree = vec![1usize; n];
+    let mut code: Vec<usize> = room(n as u128 - 2, "node count")?;
+    code.extend((0..n - 2).map(|_| rng.below(n as u64) as usize));
     for &c in &code {
         degree[c] += 1;
     }
@@ -1158,6 +1221,55 @@ const KITE: &[(&str, &str, u64)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pair of nodes was once tested, also for a graph without edges. Now the pairs looked
+    /// at are the edges.
+    #[test]
+    fn multipartite_pairs_are_the_edges() {
+        let n = 1_000_000;
+        for (sizes, edges) in [
+            (vec![n], 0),
+            (vec![n, 1], n),
+            (vec![0, n, 0, 1], n),
+            (vec![0, 0], 0),
+            (vec![], 0),
+        ] {
+            assert_eq!(
+                multipartite_pairs(&sizes, sizes.iter().sum()).count(),
+                edges
+            );
+        }
+        for sizes in [vec![2, 3, 1], vec![4, 4, 4], vec![1; 7], vec![3, 0, 2]] {
+            let part: Vec<usize> = (0..sizes.len())
+                .flat_map(|i| std::iter::repeat_n(i, sizes[i]))
+                .collect();
+            let n = part.len();
+            let want: Vec<(usize, usize)> = (0..n)
+                .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
+                .filter(|&(u, v)| part[u] != part[v])
+                .collect();
+            assert_eq!(multipartite_pairs(&sizes, n).collect::<Vec<_>>(), want);
+        }
+    }
+
+    /// There are 70 2-regular graphs on 6 nodes, 10 of them two triangles, and as many 3-regular
+    /// ones, their complements. Pairing alone gives two triangles for 31% of the seeds.
+    #[test]
+    fn regular_graphs_are_equally_likely() {
+        for d in [2, 3] {
+            let mut count = std::collections::BTreeMap::new();
+            let each = 200;
+            for seed in 0..70 * each {
+                let edges = random_regular_graph(d, 6, seed).unwrap().edges();
+                *count.entry(edges).or_insert(0) += 1;
+            }
+            assert_eq!(count.len(), 70);
+            // Chi-square with 69 degrees of freedom: 110 is exceeded once in a thousand times.
+            let square = |c: &u64| (*c as f64 - each as f64).powi(2);
+            let chi_square = count.values().map(square).sum::<f64>() / each as f64;
+            assert!(chi_square < 110.0, "{chi_square} for d = {d}");
+        }
+    }
 
     fn brute_force(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

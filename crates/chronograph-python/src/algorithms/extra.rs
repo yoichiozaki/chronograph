@@ -649,7 +649,7 @@ fn line_graph(
     ))
 }
 
-/// The ``k``-th power of an undirected graph.
+/// The ``k``-th power of an undirected graph: an edge between every two nodes within ``k`` hops.
 #[pyfunction]
 fn power(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>, k: u128) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();

@@ -849,6 +849,11 @@ pub fn eigenvector_centrality(
 /// Katz centrality: the fixed point of `x = alpha * A^T x + beta` by power iteration, scaled
 /// to unit Euclidean norm when `normalized`. `alpha` must be below the reciprocal of the
 /// largest eigenvalue of the adjacency matrix for convergence. Empty for a graph without nodes.
+///
+/// Converges when the L1 change is below `n * tol`, an absolute tolerance on the scores. The
+/// fixed point is proportional to `beta`, so normalized scores depend on its sign alone and are
+/// computed for `beta = ±1`: they are the same for every scale of `beta`. With `beta = 0` every
+/// score is 0, normalized or not.
 pub fn katz_centrality(
     snapshot: &Snapshot,
     alpha: f64,
@@ -869,6 +874,11 @@ pub fn katz_centrality(
     if n == 0 {
         return Ok(NodeMap::new());
     }
+    let beta = if normalized && beta != 0.0 {
+        beta.signum()
+    } else {
+        beta
+    };
     let mut x = vec![0.0; n];
     let mut next = vec![0.0; n];
     for _ in 0..max_iter {
@@ -896,7 +906,8 @@ pub fn katz_centrality(
 
 /// HITS hub and authority scores (Kleinberg) by power iteration from the uniform vector,
 /// `(hubs, authorities)`. Converges when the L1 change of the hub vector is below `tol`;
-/// `normalized` scales each vector to sum 1. A graph without edges scores `1/n` everywhere.
+/// `normalized` scales each vector to sum 1. A graph without edges, or when `weighted` without
+/// an edge of positive weight, scores `1/n` everywhere.
 pub fn hits(
     snapshot: &Snapshot,
     weighted: bool,
@@ -911,10 +922,16 @@ pub fn hits(
         return Ok((NodeMap::new(), NodeMap::new()));
     }
     let uniform = || to_map(&g, (0..n).map(|v| (v, 1.0 / n as f64)));
-    if g.edges == 0 {
+    let w = |x: u64| if weighted { x as f64 } else { 1.0 };
+    if g.out_arrays().2.iter().all(|&x| w(x) == 0.0) {
         return Ok((uniform(), uniform()));
     }
-    let w = |x: u64| if weighted { x as f64 } else { 1.0 };
+    // From 0.0, because the sum of no terms is -0.0.
+    let product = |nbrs: &[u32], ws: &[u64], x: &[f64]| {
+        nbrs.iter()
+            .zip(ws)
+            .fold(0.0, |sum, (&v, &weight)| sum + x[v as usize] * w(weight))
+    };
     let mut h = vec![1.0 / n as f64; n];
     let mut a = vec![0.0; n];
     let mut converged = false;
@@ -922,20 +939,11 @@ pub fn hits(
         // a = A^T h, then h = A a.
         for (v, av) in a.iter_mut().enumerate() {
             let (from, ws) = g.adj(v, g.directed);
-            *av = from
-                .iter()
-                .zip(ws)
-                .map(|(&u, &x)| h[u as usize] * w(x))
-                .sum();
+            *av = product(from, ws, &h);
         }
         let mut next = vec![0.0; n];
         for (u, hv) in next.iter_mut().enumerate() {
-            *hv = g
-                .out(u)
-                .iter()
-                .zip(g.out_w(u))
-                .map(|(&v, &x)| a[v as usize] * w(x))
-                .sum();
+            *hv = product(g.out(u), g.out_w(u), &a);
         }
         let (hmax, amax) = (
             next.iter().copied().fold(0.0, f64::max),
@@ -1142,6 +1150,36 @@ mod tests {
             let raw = katz_centrality(&s, 0.1, beta, false, 100, 1e-6, false).unwrap();
             assert!(raw.values().all(|&x| x == beta));
         }
+        // The arc's weight does not count: the scores are (beta, 3 beta). The absolute tolerance
+        // once accepted the first, uniform iterate when beta was below it.
+        let mut g = Graph::directed();
+        g.add_nodes(["x", "y"]).unwrap();
+        g.add_edge("x", "y", 0).unwrap();
+        let s = g.commit("arc");
+        let root = 10f64.sqrt();
+        for beta in [
+            1.0,
+            1e-7,
+            1e-20,
+            1e-200,
+            5e-324,
+            1e200,
+            f64::MAX,
+            -1.0,
+            -1e-9,
+        ] {
+            let k = katz_centrality(&s, 2.0, beta, false, 100, 1e-6, true).unwrap();
+            let want = [beta.signum() / root, beta.signum() * 3.0 / root];
+            for (x, want) in k.values().zip(want) {
+                assert!((x - want).abs() <= 4.0 * f64::EPSILON, "beta {beta}: {k:?}");
+            }
+        }
+        for normalized in [false, true] {
+            let zero = katz_centrality(&s, 2.0, 0.0, false, 100, 1e-6, normalized).unwrap();
+            assert!(zero.values().all(|&x| x == 0.0));
+        }
+        let raw = katz_centrality(&s, 2.0, 1e-3, false, 100, 1e-6, false).unwrap();
+        assert_eq!(raw.into_values().collect::<Vec<_>>(), [1e-3, 3e-3]);
         // Unchanged where the plain sum of squares neither overflows nor underflows.
         let plain = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>().sqrt();
         for x in [[3.0, 4.0], [0.1, 0.7], [3e100, -4e100], [1e-100, 2e-100]] {
@@ -1151,6 +1189,50 @@ mod tests {
             assert!((norm2(&x) / want - 1.0).abs() <= 2.0 * f64::EPSILON);
         }
         assert_eq!(norm2(&[0.0, -0.0]), 0.0);
+    }
+
+    /// Edges of weight 0 carry no strength, so the scores are those of the graph without them, also
+    /// where that leaves no edge: there they were once all zero, though called normalized.
+    #[test]
+    fn weighted_hits_ignore_edges_without_strength() {
+        let mut rng = Rng::new(305);
+        for round in 0..100 {
+            let directed = round % 2 == 0;
+            let n = 1 + rng.below(6) as usize;
+            let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let (mut all, mut positive) = (Graph::new(directed), Graph::new(directed));
+            all.add_nodes(names.iter().map(String::as_str)).unwrap();
+            positive
+                .add_nodes(names.iter().map(String::as_str))
+                .unwrap();
+            for u in 0..n {
+                for v in if directed { 0 } else { u }..n {
+                    let weight = rng.below(4 + 4 * (round % 5)).saturating_sub(3);
+                    if rng.below(2) == 0 {
+                        all.add_edge(&names[u], &names[v], weight).unwrap();
+                        if weight > 0 {
+                            positive.add_edge(&names[u], &names[v], weight).unwrap();
+                        }
+                    }
+                }
+            }
+            let score = |g: &mut Graph| hits(&g.commit(""), true, 1_000_000, 1e-10, true).unwrap();
+            let (got, want) = (score(&mut all), score(&mut positive));
+            assert_eq!(got, want, "round {round}");
+            for scores in [&got.0, &got.1] {
+                assert!((scores.values().sum::<f64>() - 1.0).abs() < 1e-12);
+                assert!(scores.values().all(|x| x.is_sign_positive()));
+            }
+        }
+        // Unweighted, an edge of weight 0 is an edge.
+        let mut g = Graph::directed();
+        g.add_nodes(["x", "y"]).unwrap();
+        g.add_edge("x", "y", 0).unwrap();
+        let s = g.commit("arc");
+        let (hubs, authorities) = hits(&s, false, 100, 1e-8, true).unwrap();
+        assert_eq!((hubs["x"], authorities["y"]), (1.0, 1.0));
+        let (hubs, authorities) = hits(&s, true, 100, 1e-8, true).unwrap();
+        assert_eq!((hubs["x"], authorities["y"]), (0.5, 0.5));
     }
 
     /// Node and arc betweenness (unnormalized, ordered pairs from `sources` to `targets`) by

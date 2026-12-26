@@ -31,6 +31,17 @@ pub(crate) trait Num: Clone + fmt::Debug + PartialEq {
     fn size(&self) -> u64;
 }
 
+/// `x + y`, or zero when that is only cancellation noise. The comparison is strict so that an
+/// overflow (`inf < inf` is false) stays infinite, for the simplex to notice.
+fn sum(x: f64, y: f64) -> f64 {
+    let r = x + y;
+    if r.abs() < 1e-14 * x.abs().max(y.abs()) {
+        0.0
+    } else {
+        r
+    }
+}
+
 impl Num for f64 {
     const EXACT: bool = false;
 
@@ -56,22 +67,10 @@ impl Num for f64 {
         -self
     }
     fn sub_mul(&mut self, a: &Self, b: &Self) {
-        let t = a * b;
-        let r = *self - t;
-        *self = if r.abs() <= 1e-14 * self.abs().max(t.abs()) {
-            0.0
-        } else {
-            r
-        };
+        *self = sum(*self, -(a * b));
     }
     fn add_mul(&mut self, a: &Self, b: &Self) {
-        let t = a * b;
-        let r = *self + t;
-        *self = if r.abs() <= 1e-14 * self.abs().max(t.abs()) {
-            0.0
-        } else {
-            r
-        };
+        *self = sum(*self, a * b);
     }
     fn sign(&self) -> Ordering {
         self.partial_cmp(&0.0).unwrap_or(Ordering::Equal)

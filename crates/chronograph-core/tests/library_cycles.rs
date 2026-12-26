@@ -4,7 +4,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use chronograph_core::algorithms::simple_cycles;
+use chronograph_core::algorithms::generators::path_graph;
+use chronograph_core::algorithms::{all_topological_sorts, simple_cycles};
 use chronograph_core::{Graph, Snapshot};
 
 /// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
@@ -186,4 +187,23 @@ fn searches_match_brute_force_and_limit_order() {
         }
     }
     assert!(cases > 200, "{cases}");
+}
+
+/// A chain has one topological order, however many are asked for. Every step once read the nodes
+/// already placed: half a trillion of them here.
+#[test]
+fn topological_orders_of_a_chain_take_linear_steps() {
+    let n = 1_000_000;
+    let s = path_graph(n, true).unwrap();
+    for limit in [Some(1), Some(2), None] {
+        let s = s.clone();
+        let orders = in_time(move || all_topological_sorts(&s, limit).unwrap());
+        assert_eq!(orders.len(), 1);
+        assert!(
+            orders[0]
+                .iter()
+                .enumerate()
+                .all(|(i, v)| **v == *i.to_string())
+        );
+    }
 }
