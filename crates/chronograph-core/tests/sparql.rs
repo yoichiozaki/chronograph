@@ -556,6 +556,57 @@ fn long_texts_cost_no_stack() {
 }
 
 #[test]
+fn a_blank_node_of_a_string_belongs_to_one_solution() {
+    let s = parse("", Format::Turtle);
+    let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let count = |q: &str| select(&s, q)[0][0].clone();
+    // One per solution, wherever the expression stands.
+    for q in [
+        "SELECT (COUNT(DISTINCT BNODE('k')) AS ?n) { VALUES ?x { 1 2 3 } }",
+        "SELECT (COUNT(DISTINCT IF(true, BNODE('k'), 0)) AS ?n) { VALUES ?x { 1 1 1 } }",
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) { VALUES ?x { 1 2 3 } BIND(BNODE('k') AS ?b) }",
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) \
+         { { SELECT ?b { VALUES ?x { 1 2 3 } } GROUP BY (BNODE('k') AS ?b) } }",
+        "SELECT (COUNT(*) AS ?n) \
+         { VALUES ?x { 1 2 3 } BIND(BNODE('k') AS ?b) FILTER(BNODE('k') = ?b) }",
+        "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 2 3 } FILTER(BNODE('k') = BNODE('k')) \
+         FILTER(BNODE('k') != BNODE('j')) FILTER(BNODE() != BNODE()) }",
+    ] {
+        assert_eq!(count(q), integer(3), "{q}");
+    }
+    // The same one in every expression for a solution: BIND, FILTER, ORDER BY and SELECT.
+    let rows = select(
+        &s,
+        "SELECT ?a (BNODE('k') AS ?b) (BNODE('j') AS ?c) { VALUES ?x { 1 2 } \
+         BIND(BNODE('k') AS ?a) FILTER(isBlank(BNODE('k'))) } ORDER BY (BNODE('k') != ?a)",
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r[0] == r[1] && r[0] != r[2]));
+    assert!(rows[0][0] != rows[1][0] && rows[0][2] != rows[1][2]);
+    // Aggregates share the blank nodes of a solution of the group, but the group is another one.
+    let rows = select(
+        &s,
+        "SELECT (SAMPLE(BNODE('k')) AS ?a) (MIN(BNODE('k')) AS ?b) (BNODE('k') AS ?c) {}",
+    );
+    assert!(rows[0][0] == rows[0][1] && rows[0][0] != rows[0][2]);
+    // A join makes new solutions; the pattern of EXISTS has its own, and leaves the outer alone.
+    let rows = select(
+        &s,
+        "SELECT ?a (BNODE('k') AS ?b) \
+         { VALUES ?x { 1 2 } BIND(BNODE('k') AS ?a) VALUES ?y { 1 2 } }",
+    );
+    let distinct = |k: usize| rows.iter().map(|r| &r[k]).collect::<BTreeSet<_>>().len();
+    assert_eq!((rows.len(), distinct(0), distinct(1)), (4, 2, 4));
+    assert_eq!(
+        count(
+            "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 2 } BIND(BNODE('k') AS ?a) \
+             FILTER(EXISTS { BIND(BNODE('k') AS ?b) FILTER(?a != ?b) } && BNODE('k') = ?a) }"
+        ),
+        integer(2)
+    );
+}
+
+#[test]
 fn operators_bind_as_in_the_grammar() {
     // tests/python/test_sparql.py compares generated expressions with Python.
     let s = parse("", Format::Turtle);

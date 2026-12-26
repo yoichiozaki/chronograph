@@ -274,6 +274,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL texts cannot overflow the stack** ([docs](docs/sparql.md#queries)): queries and updates
   that nest more than 128 levels are a `QuerySyntaxError` with the position instead of the end of
   the process, and long chains (`1 + 1 + ...`, thousands of `OPTIONAL` blocks) cost no stack.
+- **SPARQL answers follow the Recommendation** in these cases, which two reviews found:
+  - `BNODE("x")` gives every solution its own blank node, also in aggregates, `GROUP BY` and
+    filters, and the same one in all expressions for one solution.
 
 ## 0.4.0 — unreleased
 

@@ -25,7 +25,43 @@ use crate::error::Error;
 use crate::rdf::Literal;
 
 /// A solution: one term (or [`UNBOUND`]) per slot.
-pub(crate) type Row = Vec<Tid>;
+#[derive(Clone, Debug)]
+pub(crate) struct Row {
+    terms: Vec<Tid>,
+    /// Which solution this is to `BNODE(string)`, 0 before the first expression is evaluated
+    /// for it. Filters, assignments and sorting keep a solution, joins and projections make new
+    /// ones.
+    scope: u64,
+}
+
+impl Row {
+    fn new(terms: Vec<Tid>) -> Row {
+        Row { terms, scope: 0 }
+    }
+
+    pub(crate) fn scope(&self) -> u64 {
+        self.scope
+    }
+
+    /// The start of another solution with the same bindings.
+    fn renewed(&self) -> Row {
+        Row::new(self.terms.clone())
+    }
+}
+
+impl std::ops::Deref for Row {
+    type Target = [Tid];
+
+    fn deref(&self) -> &[Tid] {
+        &self.terms
+    }
+}
+
+impl std::ops::DerefMut for Row {
+    fn deref_mut(&mut self) -> &mut [Tid] {
+        &mut self.terms
+    }
+}
 
 /// The dataset of a query: the default graph and the named graphs it may read.
 #[derive(Clone, Debug)]
@@ -55,12 +91,14 @@ pub(crate) struct Eval<'a> {
     /// The active graph.
     pub(crate) graph: GraphSel,
     /// The substitution of the enclosing `EXISTS` (variables bound outside), or empty.
-    pub(crate) subst: Row,
+    pub(crate) subst: Vec<Tid>,
     pub(crate) settings: Settings,
     pub(crate) rng: u64,
     pub(crate) bnodes: u64,
-    /// The blank nodes of `BNODE(string)` in the current solution.
-    pub(crate) bnode_labels: HashMap<String, Arc<str>>,
+    /// The last scope given to a solution (see [`Row`]).
+    scopes: u64,
+    /// The blank nodes of `BNODE(string)`, by the scope of the solution and the string.
+    pub(crate) bnode_labels: HashMap<(u64, String), Arc<str>>,
     /// The regular expressions of `REGEX` and `REPLACE`, compiled once.
     pub(crate) patterns: super::regex::Patterns,
 }
@@ -89,6 +127,7 @@ impl<'a> Eval<'a> {
             settings,
             rng,
             bnodes: 0,
+            scopes: 0,
             bnode_labels: HashMap::new(),
             patterns: super::regex::Patterns::default(),
         }
@@ -122,7 +161,15 @@ impl<'a> Eval<'a> {
     }
 
     fn unit(&self) -> Row {
-        vec![UNBOUND; self.slots]
+        Row::new(vec![UNBOUND; self.slots])
+    }
+
+    /// Makes `row` a solution that expressions can be evaluated for.
+    pub(crate) fn begin(&mut self, row: &mut Row) {
+        if row.scope == 0 {
+            self.scopes += 1;
+            row.scope = self.scopes;
+        }
     }
 
     pub(crate) fn eval(&mut self, op: &Op) -> Result<Vec<Row>> {
@@ -160,9 +207,9 @@ impl<'a> Eval<'a> {
     fn filter(&mut self, fs: &[CExpr], a: &Op) -> Result<Vec<Row>> {
         let rows = self.eval(a)?;
         let mut out = Vec::with_capacity(rows.len());
-        'rows: for row in rows {
+        'rows: for mut row in rows {
             for f in fs {
-                if !self.ebv_of(f, &row)? {
+                if !self.ebv_of(f, &mut row)? {
                     continue 'rows;
                 }
             }
@@ -217,7 +264,7 @@ impl<'a> Eval<'a> {
             Step::Join(Op::Bgp(atoms)) if shares_vars(&rows, atoms) => {
                 let mut out = Vec::new();
                 for row in rows {
-                    out.extend(self.bgp(atoms, row)?);
+                    out.extend(self.bgp(atoms, row.renewed())?);
                     self.check_size(out.len())?;
                 }
                 Ok(out)
@@ -233,8 +280,6 @@ impl<'a> Eval<'a> {
             }
             Step::Extend(items) => {
                 for row in &mut rows {
-                    // BNODE(string) gives one blank node per string and solution.
-                    self.bnode_labels.clear();
                     for (s, e) in items {
                         if let Some(t) = self.value_tid(e, row)? {
                             row[*s] = t;
@@ -274,10 +319,10 @@ impl<'a> Eval<'a> {
         let mut out = Vec::new();
         if let Op::Bgp(atoms) = b {
             for l in left {
-                let matches = self.bgp(atoms, l.clone())?;
+                let matches = self.bgp(atoms, l.renewed())?;
                 let mut any = false;
-                for m in matches {
-                    if f.map_or(Ok(true), |f| self.ebv_of(f, &m))? {
+                for mut m in matches {
+                    if f.map_or(Ok(true), |f| self.ebv_of(f, &mut m))? {
                         any = true;
                         out.push(m);
                     }
@@ -296,8 +341,8 @@ impl<'a> Eval<'a> {
             let candidates = probe(&index, right.len(), &l, &keys);
             let mut any = false;
             for i in candidates.as_slice() {
-                if let Some(m) = merge(&l, &right[i])
-                    && f.map_or(Ok(true), |f| self.ebv_of(f, &m))?
+                if let Some(mut m) = merge(&l, &right[i])
+                    && f.map_or(Ok(true), |f| self.ebv_of(f, &mut m))?
                 {
                     any = true;
                     out.push(m);
@@ -318,7 +363,7 @@ impl<'a> Eval<'a> {
             .filter(|l| {
                 !right.iter().any(|r| {
                     let mut shared = false;
-                    for (a, b) in l.iter().zip(r) {
+                    for (a, b) in l.iter().zip(r.iter()) {
                         if a.is_bound() && b.is_bound() {
                             if a != b {
                                 return false;
@@ -499,7 +544,7 @@ impl<'a> Eval<'a> {
                 let graph = self.graph.clone();
                 self.store
                     .match_quads(s, p, o, &graph, &mut |_, ms, mp, mo| {
-                        let mut new = row.clone();
+                        let mut new = row.renewed();
                         for (target, value) in targets.iter().zip([ms, mp, mo]) {
                             if let Some(slot) = *target {
                                 if new[slot].is_bound() {
@@ -529,7 +574,7 @@ impl<'a> Eval<'a> {
                     if check_zero && x == y && !self.in_graph(x)? {
                         continue;
                     }
-                    let mut new = row.clone();
+                    let mut new = row.renewed();
                     let mut ok = true;
                     for (pos, value) in [(*s, x), (*o, y)] {
                         if let PTerm::Var(slot) = pos {
@@ -778,7 +823,7 @@ impl<'a> Eval<'a> {
 
     fn group(
         &mut self,
-        rows: Vec<Row>,
+        mut rows: Vec<Row>,
         keys: &[(CExpr, Slot)],
         aggs: &[(Slot, Agg)],
     ) -> Result<Vec<Row>> {
@@ -787,7 +832,7 @@ impl<'a> Eval<'a> {
             groups.push((Vec::new(), (0..rows.len()).collect()));
         } else {
             let mut index: HashMap<Vec<Tid>, usize> = HashMap::new();
-            for (i, row) in rows.iter().enumerate() {
+            for (i, row) in rows.iter_mut().enumerate() {
                 let mut key = Vec::with_capacity(keys.len());
                 for (e, _) in keys {
                     key.push(self.value_tid(e, row)?.unwrap_or(UNBOUND));
@@ -808,7 +853,7 @@ impl<'a> Eval<'a> {
                 row[*s] = *t;
             }
             for (s, agg) in aggs {
-                if let Some(v) = self.aggregate(agg, &rows, &members)? {
+                if let Some(v) = self.aggregate(agg, &mut rows, &members)? {
                     row[*s] = v;
                 }
             }
@@ -819,11 +864,11 @@ impl<'a> Eval<'a> {
 
     /// The value of an aggregate over the solutions `members` of `rows` (`None`: an error, the
     /// variable stays unbound).
-    fn aggregate(&mut self, agg: &Agg, rows: &[Row], members: &[usize]) -> Result<Option<Tid>> {
+    fn aggregate(&mut self, agg: &Agg, rows: &mut [Row], members: &[usize]) -> Result<Option<Tid>> {
         let Some(expr) = &agg.expr else {
             // COUNT(*) and COUNT(DISTINCT *).
             let n = if agg.distinct {
-                let mut seen: HashSet<&Row> = HashSet::new();
+                let mut seen: HashSet<&[Tid]> = HashSet::new();
                 members.iter().filter(|&&i| seen.insert(&rows[i])).count()
             } else {
                 members.len()
@@ -833,7 +878,7 @@ impl<'a> Eval<'a> {
         let mut values: Vec<Tid> = Vec::with_capacity(members.len());
         let mut errors = 0usize;
         for &i in members {
-            match self.value_tid(expr, &rows[i])? {
+            match self.value_tid(expr, &mut rows[i])? {
                 Some(t) => values.push(t),
                 None => errors += 1,
             }
@@ -903,10 +948,10 @@ impl<'a> Eval<'a> {
 
     fn order(&mut self, rows: Vec<Row>, conds: &[(CExpr, bool)]) -> Result<Vec<Row>> {
         let mut keyed: Vec<(Vec<Option<Tid>>, Row)> = Vec::with_capacity(rows.len());
-        for row in rows {
+        for mut row in rows {
             let mut key = Vec::with_capacity(conds.len());
             for (e, _) in conds {
-                key.push(self.value_tid(e, &row)?);
+                key.push(self.value_tid(e, &mut row)?);
             }
             keyed.push((key, row));
         }
@@ -941,9 +986,9 @@ fn unique(items: Vec<Tid>) -> Vec<Tid> {
 }
 
 fn distinct(rows: Vec<Row>) -> Vec<Row> {
-    let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
+    let mut seen: HashSet<Vec<Tid>> = HashSet::with_capacity(rows.len());
     rows.into_iter()
-        .filter(|r| seen.insert(r.clone()))
+        .filter(|r| seen.insert(r.terms.clone()))
         .collect()
 }
 
@@ -1025,9 +1070,9 @@ fn probe<'i>(
 }
 
 /// The union of two compatible solutions, `None` if they disagree on a variable.
-pub(crate) fn merge(a: &Row, b: &Row) -> Option<Row> {
-    let mut out = a.clone();
-    for (x, y) in out.iter_mut().zip(b) {
+fn merge(a: &Row, b: &Row) -> Option<Row> {
+    let mut out = a.renewed();
+    for (x, y) in out.iter_mut().zip(b.iter()) {
         if y.is_bound() {
             if x.is_bound() {
                 if x != y {

@@ -151,7 +151,9 @@ terms. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:
 Nothing depends on the environment: `NOW()` is the `now` option (an `xsd:dateTime` lexical form
 or a `datetime`; without it `NOW()` is an error, because Chronograph never reads a clock),
 `RAND()`, `UUID()` and `STRUUID()` are reproducible sequences of `seed`, and `BNODE()` labels are
-counters checked against the snapshot.
+counters checked against the snapshot. `BNODE("x")` is one blank node in all expressions for a
+solution (`BIND`, `FILTER`, `GROUP BY`, aggregates, `SELECT`, `ORDER BY`) and another one for every
+other solution; joining solutions makes new ones.
 
 ### Values
 
