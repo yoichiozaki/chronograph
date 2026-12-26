@@ -294,6 +294,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - `remove_nodes`, `remove_edges` and `set_weights` rewrite every adjacency list and attribute bucket
   once per batch, like the other batches. Removing `n` neighbors of a hub copied the attributes of
   its remaining edges `n` times (#277).
+- `diff` across a `without_history` cut, and `local_index` and `pagerank_index` moved over one, no
+  longer walk the whole history before it. The step from a version to its cut costs the same
+  however long that history is (#273).
 - Work on a small version no longer grows with what other branches of its lineage hold. A batch of
   edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
   the library's view of a version that uses few of them sorts and indexes its own nodes only

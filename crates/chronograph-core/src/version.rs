@@ -277,6 +277,8 @@ pub(crate) fn descendant_path<'a>(
         match cur.parent.as_deref() {
             _ if cur.seq < from.seq => break false,
             Some(parent) => {
+                #[cfg(test)]
+                crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
                 path.push(cur);
                 cur = parent;
             }
@@ -293,68 +295,96 @@ pub(crate) fn descendant_path<'a>(
 }
 
 /// Whether `to` is `from` or a descendant of it, by walking parent links: `O(depth(to) -
-/// depth(from))` time and constant space.
+/// depth(from))` time at most and constant space. Ancestors are older, so the walk also ends at
+/// the first version older than `from`.
 pub(crate) fn is_descendant(from: &VersionMeta, to: &VersionMeta) -> bool {
     let mut cur = to;
-    while cur.depth > from.depth {
-        match cur.parent.as_deref() {
-            Some(parent) => cur = parent,
-            None => return false,
-        }
+    while cur.depth > from.depth && cur.seq > from.seq {
+        let Some(parent) = cur.parent.as_deref() else {
+            return false;
+        };
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+        cur = parent;
     }
     std::ptr::eq(cur, from)
 }
 
-/// Paths from the lowest common ancestor down to `a` and to `b` (LCA excluded, oldest first).
-/// Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
-pub(crate) fn paths_from_lca<'a>(
+/// The lowest common ancestor of `a` and `b` (either one itself when related), `None` if their
+/// histories have none. `passed(of_a, version)` is called for every version on the way, newest
+/// first on each side.
+///
+/// A version is newer than its ancestors, so the newer one of two different versions is not an
+/// ancestor of the other: the walk always continues from that one. It visits the versions of both
+/// sides since the common ancestor, `O(depth(a) + depth(b) - 2 * depth(lca))`. Without one, it
+/// ends at a root and visits none that is older than this root, so the history of a version that
+/// [`crate::Snapshot::without_history`] cut off is not searched for what came after.
+fn walk_back<'a>(
     a: &'a VersionMeta,
     b: &'a VersionMeta,
-) -> Result<(Vec<&'a VersionMeta>, Vec<&'a VersionMeta>)> {
+    mut passed: impl FnMut(bool, &'a VersionMeta),
+) -> Option<&'a VersionMeta> {
     let (mut x, mut y) = (a, b);
-    let (mut pa, mut pb) = (Vec::new(), Vec::new());
-    while x.depth > y.depth {
-        pa.push(x);
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
-    while y.depth > x.depth {
-        pb.push(y);
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
     while !std::ptr::eq(x, y) {
-        pa.push(x);
-        pb.push(y);
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
+        let of_a = x.seq > y.seq;
+        let newer = if of_a { &mut x } else { &mut y };
+        passed(of_a, newer);
+        *newer = newer.parent.as_deref()?;
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+    }
+    Some(x)
+}
+
+/// The commits between `a` and `b`: those that lead to each of them from a common starting point,
+/// oldest first. That is their lowest common ancestor or, where the history of one of them starts
+/// from the other ([`crate::Snapshot::without_history`]), that other version, whose content the
+/// new root took over. `None` if they have no such point. The cost is that of the walk to it.
+pub(crate) fn paths_between<'a>(
+    a: &'a VersionMeta,
+    b: &'a VersionMeta,
+) -> Option<(Vec<&'a VersionMeta>, Vec<&'a VersionMeta>)> {
+    let (mut pa, mut pb) = (Vec::new(), Vec::new());
+    let met = walk_back(a, b, |of_a, version| {
+        if of_a {
+            pa.push(version);
+        } else {
+            pb.push(version);
+        }
+    });
+    if met.is_none() {
+        // The walk ended at the root of one side; the other one must not have moved.
+        let (walked, start) = match (pa.is_empty(), pb.is_empty()) {
+            (false, true) => (&mut pa, b),
+            (true, false) => (&mut pb, a),
+            _ => return None,
+        };
+        let root = walked.pop()?;
+        if root.continues.is_none() || root.continues != start.successor() {
+            return None;
+        }
     }
     #[cfg(test)]
     crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, pa.len() + pb.len());
     pa.reverse();
     pb.reverse();
-    Ok((pa, pb))
+    Some((pa, pb))
 }
 
 /// The path from the lowest common ancestor of `other` and `target` down to `target` (LCA
-/// excluded, oldest first), without collecting `other`'s side: the time of
-/// [`paths_from_lca`], space for `target`'s side only.
+/// excluded, oldest first), without collecting `other`'s side: the time of [`paths_between`],
+/// space for `target`'s side only.
 pub(crate) fn path_from_lca<'a>(
     other: &'a VersionMeta,
     target: &'a VersionMeta,
 ) -> Result<Vec<&'a VersionMeta>> {
-    let (mut x, mut y) = (other, target);
     let mut path = Vec::new();
-    while x.depth > y.depth {
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
-    while y.depth > x.depth {
-        path.push(y);
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
-    while !std::ptr::eq(x, y) {
-        path.push(y);
-        x = x.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-        y = y.parent.as_deref().ok_or(Error::UnrelatedLineage)?;
-    }
+    walk_back(other, target, |of_other, version| {
+        if !of_other {
+            path.push(version);
+        }
+    })
+    .ok_or(Error::UnrelatedLineage)?;
     #[cfg(test)]
     crate::graph::work::add(&crate::graph::work::PATH_ENTRIES, path.len());
     path.reverse();
@@ -362,23 +392,12 @@ pub(crate) fn path_from_lca<'a>(
 }
 
 /// The lowest common ancestor of `a` and `b` (either one itself when related), `None` for
-/// unrelated lineages. Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
+/// unrelated histories. Cost: `O(depth(a) + depth(b) - 2 * depth(lca))`.
 pub(crate) fn lowest_common_ancestor<'a>(
     a: &'a VersionMeta,
     b: &'a VersionMeta,
 ) -> Option<&'a VersionMeta> {
-    let (mut x, mut y) = (a, b);
-    while x.depth > y.depth {
-        x = x.parent.as_deref()?;
-    }
-    while y.depth > x.depth {
-        y = y.parent.as_deref()?;
-    }
-    while !std::ptr::eq(x, y) {
-        x = x.parent.as_deref()?;
-        y = y.parent.as_deref()?;
-    }
-    Some(x)
+    walk_back(a, b, |_, _| ())
 }
 
 #[cfg(test)]

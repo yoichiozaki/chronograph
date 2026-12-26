@@ -285,6 +285,8 @@ pub(crate) mod work {
         pub(crate) static RECORD_DECODES: Cell<usize> = const { Cell::new(0) };
         /// Version metadata collected into history paths.
         pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+        /// Parent links followed between two versions, also by walks that find no connection.
+        pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
         /// Persistent-vector iterators created (each allocates its traversal stack).
         pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
     }

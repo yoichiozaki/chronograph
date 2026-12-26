@@ -352,6 +352,7 @@ mutant and requires its named test to fail:
 | `revert` undoes a merged-in commit against the merge base (its branch's earlier commits too) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge does not record the version it merged (merged-in commits cannot be reverted) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | an index of any version moves to a history started from another one | `only_an_index_of_the_cut_version_moves_on` (`tests/without_history.rs`) |
+| a diff composes the commits after a cut from any older version | `tests::a_version_without_history_shares_the_graph_and_releases_the_past` (core unit) |
 | a new history keeps the old one alive (memory of an endless stream grows) | `tests::a_version_without_history_shares_the_graph_and_releases_the_past` (core unit) |
 | `advance` moves the indexes to the last version only | `stream::tests::advance_equals_one_request_per_commit_and_index` (wasm) |
 | a flow whose source side lost an arc keeps its old cut | `reductions_away_from_the_flow_keep_the_cut` (`tests/max_flow.rs`) |

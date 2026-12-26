@@ -87,13 +87,16 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 ## Structural diff
 
 `diff(a, b)` walks both metadata chains up to the lowest common ancestor (`O(depth(a) + depth(b) −
-2 depth(lca))`), composes the commit deltas of each side into first-before / last-after maps and
+2 depth(lca))`): a version is always newer than its ancestors, so the walk continues from the newer
+of the two versions it has reached until they are the same. It then composes the commit deltas of
+each side into first-before / last-after maps and
 compares the final values per key: `O(P + K log K)` where `P` is the number of delta entries on
 both paths and `K` the number of reported changes (sorting). No graph is scanned, so the cost is
 independent of graph size. A very long history that rewrites the same keys many times makes `P`
 larger than the net result. Two versions whose histories `without_history` separated have no such
-paths; their contents are compared in `O(n log n + m)`, unless one of them is the version from
-which the other's history starts.
+paths. The walk ends at the newer of the two roots, so the history that was cut off is not
+searched. If that root took over the content of the other version, the commits after it are the
+difference; otherwise the contents are compared in `O(n log n + m)`.
 
 `diff_since_common_ancestor(ours, theirs)` composes only the `theirs` side of the same walk:
 `O(P_theirs + K log K)`.

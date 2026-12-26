@@ -847,6 +847,61 @@ fn a_version_without_history_shares_the_graph_and_releases_the_past() {
 }
 
 #[test]
+fn a_cut_off_history_is_not_walked_for_the_versions_after_the_cut() {
+    use crate::graph::work::{LINKS_FOLLOWED as LINKS, PATH_ENTRIES, SORTED_NODE_LISTS, take};
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let mut old = g.commit("root");
+    for _ in 0..2000 {
+        old = g.commit("");
+    }
+    let one = |_: &Snapshot, _: &str| Ok::<_, Error>(Value::Int(1));
+    let local = LocalIndex::build(&old, 1, one).unwrap();
+    let ranks = PageRankIndex::build(&old, 0.85, 1e-6).unwrap();
+    let cut = old.without_history();
+    let mut w = cut.branch();
+    let [_, _, later] = [2, 3, 4].map(|weight| {
+        w.set_weight("a", "b", weight).unwrap();
+        w.commit("after the cut")
+    });
+    for (target, links) in [(&cut, 0), (&later, 3)] {
+        for (a, b) in [(&old, target), (target, &old)] {
+            take(&SORTED_NODE_LISTS);
+            take(&PATH_ENTRIES);
+            take(&LINKS);
+            let changes = diff(a, b).unwrap();
+            let walked = (take(&LINKS), take(&PATH_ENTRIES));
+            assert_eq!(walked, (links, links));
+            assert_eq!(take(&SORTED_NODE_LISTS), 0, "composed, not compared");
+            assert_eq!(changes.len(), usize::from(links > 0));
+            assert_eq!(changes, diff_by_content(a, b).unwrap());
+        }
+        take(&LINKS);
+        let moved = local.at(target, one).unwrap();
+        assert_eq!(moved.stats().recomputed, 2 * usize::from(links > 0));
+        assert_eq!(take(&LINKS), links);
+        let moved = ranks.at(target).unwrap();
+        assert_eq!(
+            (moved.mode(), moved.stats().pushes),
+            (UpdateMode::Incremental, 0)
+        );
+        assert_eq!(take(&LINKS), links);
+    }
+    // Two histories without a connection: known at the newer root, whichever side is deeper.
+    assert_eq!(common_ancestor(&old, &later), Err(Error::UnrelatedLineage));
+    assert!(diff_since_common_ancestor(&later, &old).is_err());
+    assert_eq!(take(&LINKS), 3 + 3);
+    assert!(!old.is_ancestor_of(&later) && !later.is_ancestor_of(&old));
+    assert_eq!(take(&LINKS), 0);
+    // Siblings at the end of a long history: their own commits only.
+    let (x, y) = (old.branch().commit("x"), old.branch().commit("y"));
+    assert!(diff(&x, &y).unwrap().is_empty());
+    assert_eq!(common_ancestor(&y, &x), Ok(old.version_id()));
+    assert_eq!(take(&LINKS), 2 + 2);
+}
+
+#[test]
 fn a_merge_keeps_the_version_it_merged_alive_until_it_is_dropped() {
     let base = tokyo();
     let mut side = base.branch();

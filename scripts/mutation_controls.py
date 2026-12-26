@@ -1008,6 +1008,14 @@ MUTATIONS = [
         target="without_history",
     ),
     Mutation(
+        "a diff composes the commits after a cut from any older version",
+        "crates/chronograph-core/src/version.rs",
+        "if root.continues.is_none() || root.continues != start.successor() {",
+        "if root.continues.is_none() {",
+        "tests::a_version_without_history_shares_the_graph_and_releases_the_past",
+        target="lib",
+    ),
+    Mutation(
         "a new history keeps the old one alive (memory of an endless stream grows)",
         GRAPH,
         "            merged: None,\n            continues: old.meta.successor(),\n",
