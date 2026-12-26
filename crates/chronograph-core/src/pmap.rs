@@ -349,6 +349,27 @@ impl<K: Clone, V: Clone> PMap<K, V> {
         }
     }
 
+    /// The number of entries before the first one whose key `pred` rejects: `pred` must hold for
+    /// every key up to some point of the order and for none behind it. `O(log n)`.
+    pub(crate) fn partition_point(&self, pred: &impl Fn(&K) -> bool) -> usize {
+        let Some(mut node) = self.root.as_deref() else {
+            return 0;
+        };
+        let mut before = 0;
+        loop {
+            match node {
+                Node::Leaf(entries) => {
+                    return before + entries.partition_point(|(k, _)| pred(k));
+                }
+                Node::Inner(inner) => {
+                    let i = inner.seps.partition_point(pred);
+                    before += inner.kids[..i].iter().map(|k| k.len()).sum::<usize>();
+                    node = &inner.kids[i];
+                }
+            }
+        }
+    }
+
     /// The entries in key order.
     pub(crate) fn iter(&self) -> Iter<'_, K, V> {
         self.iter_from(0)
@@ -595,6 +616,12 @@ mod tests {
                     assert_eq!(got, all[skip.min(all.len())..]);
                 }
                 assert_eq!(m.first().map(|(k, v)| (*k, *v)), all.first().copied());
+                for bound in [0, 1, space as u32 / 3, space as u32] {
+                    assert_eq!(
+                        m.partition_point(&|k| *k > bound),
+                        all.partition_point(|(k, _)| *k > bound)
+                    );
+                }
             }
         }
     }

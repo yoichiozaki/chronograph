@@ -165,14 +165,22 @@
 //! clause becomes an operator over rows of variable slots, the variables of each segment
 //! between two projections get their slots, and every variable, parameter and call is checked
 //! before anything runs. The pattern matcher (`matcher`) binds one clause's patterns in a row by
-//! a depth-first search that starts from the nodes it is given (or every node) and the edges
-//! next to bound nodes, and gives one complete binding after the other; reading operators
-//! stream rows, one row through all of them before the next, so a `LIMIT` stops the search,
-//! while projections that need every row (`ORDER BY`, `DISTINCT`, aggregates) and the clauses
-//! that change the graph (`update`) collect all rows first. Expressions (`eval`) and the matcher
-//! read the graph only through a small trait (`view`), implemented by a snapshot's dense
-//! adjacency and by the working copy of [`execute`] (`store`), which keeps the created, deleted
-//! and changed elements beside the dense view of the workspace and applies them at the end.
+//! a depth-first search that starts from the nodes it is given and the edges next to bound
+//! nodes, and gives one complete binding after the other; reading operators stream rows, one
+//! row through all of them before the next, so a `LIMIT` stops the search, while projections
+//! that need every row (`ORDER BY`, `DISTINCT`, aggregates) and the clauses that change the graph
+//! (`update`) collect all rows first. Where a pattern starts at a node that is not bound, the
+//! search takes the nodes that its checks ask for from the symbol table or an index (`seek`), and
+//! every node only without such a check. The indexes, of labels and of the values of
+//! attributes, are persistent trees that the first statement to use one builds and that then
+//! follow the versions (`crate::lookup`).
+//!
+//! Expressions (`eval`) and the matcher read the graph only through a small trait (`view`),
+//! implemented by the content of a version or a workspace and by the working copy of [`execute`]
+//! (`store`), which keeps the created, deleted and changed elements beside the workspace and
+//! applies them at the end. The content is read as it is, by node handles, until a statement has
+//! followed the relationships of so many nodes that building the dense adjacency costs less; the
+//! statement then starts over on that, with the same result.
 //!
 //! **Stack.** Only nesting takes stack: a statement nests at most 128 levels (parentheses,
 //! lists, calls, subqueries, `FOREACH`, `NOT`, signs, `.key` and the like), and so do the lists
@@ -184,6 +192,7 @@ mod analysis;
 mod eval;
 mod exec;
 mod matcher;
+mod seek;
 pub mod standing;
 mod store;
 mod syntax;
@@ -192,12 +201,20 @@ mod value;
 mod view;
 
 pub use standing::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
+pub(crate) use value::{cmp_values, node_labels, value_prefix};
+
+/// The order of attribute values as an `ORDER BY` has it, for tests.
+#[cfg(test)]
+pub(crate) fn cmp_total_of(a: &Value, b: &Value) -> std::cmp::Ordering {
+    value::cmp_total(&value::V::from_value(a), &value::V::from_value(b))
+}
 
 use std::collections::BTreeMap;
 
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use view::GraphView as _;
 
 /// The result of [`query`]: column names and rows of values (nodes as IDs, edges as `[u, v]`
 /// lists, `Value::Null` for null).
@@ -287,8 +304,14 @@ pub fn execute(
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
         return Err(Error::RequiresSimpleGraph);
     }
-    let mut store = store::Store::new(graph);
-    let results = update::run(&mut store, &program, params)?;
+    let kinds = program.kinds();
+    let mut store = store::Store::new(graph, &kinds, program.traverses_all());
+    let mut results = update::run(&mut store, &program, params);
+    if results.is_err() && store.exhausted() {
+        store = store::Store::new(graph, &kinds, true);
+        results = update::run(&mut store, &program, params);
+    }
+    let results = results?;
     let rows = {
         let cx = eval::Cx {
             view: &store,

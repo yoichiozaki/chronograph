@@ -1620,6 +1620,121 @@ fn standing_change_feeds_cancel_rows_lost_and_regained() {
     );
 }
 
+/// Moves a standing query by one commit and checks its rows, and those of its change feed, against
+/// fresh queries.
+fn standing_follows(g: &mut Graph, text: &str, edit: impl FnOnce(&mut Graph)) {
+    let sq = standing_dynamic(&g.commit(""), text);
+    standing_assert_fresh(&sq);
+    edit(g);
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    standing_assert_fresh(&moved);
+    let feed = sq.changes(&moved).unwrap();
+    let before = sq.result().rows.len() + feed.added.len() - feed.removed.len();
+    assert_eq!(before, moved.result().rows.len(), "{feed:?}");
+}
+
+/// A pair of changed matches of two unconnected patterns is found from the first of them only.
+#[test]
+fn standing_unconnected_patterns_count_two_changes_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let text = "MATCH (x)-->(y) MATCH (z)-->(w) RETURN count(z) AS pairs";
+    standing_follows(&mut g, text, |g| {
+        g.add_edges([("b", "c", 1), ("c", "d", 1)]).unwrap();
+    });
+}
+
+/// A row of nulls goes when its `OPTIONAL MATCH` gets a match, and comes back without one.
+#[test]
+fn standing_optional_matches_trade_places_with_their_row_of_nulls() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y"]).unwrap();
+    let text = "MATCH (a) OPTIONAL MATCH (a)-->(b) RETURN a, b";
+    standing_follows(&mut g, text, |g| g.add_edge("x", "y", 1).unwrap());
+    standing_follows(&mut g, text, |g| g.remove_edge("x", "y").unwrap());
+}
+
+/// A row of nulls that belongs to one of the two versions leads to no match of the other one.
+#[test]
+fn standing_a_row_of_nulls_of_one_version_is_no_prefix_in_the_other() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y", "z"]).unwrap();
+    let text = "MATCH (a) OPTIONAL MATCH (a)-[:T]->(b) MATCH (a)-[:U]->(c) RETURN a, b, c";
+    standing_follows(&mut g, text, |g| {
+        g.add_edge_with_attrs("x", "y", 1, [("type", "T".into())])
+            .unwrap();
+        g.add_edge_with_attrs("x", "z", 1, [("type", "U".into())])
+            .unwrap();
+    });
+}
+
+/// A changed edge matters to every trail through it, wherever it is on the trail.
+#[test]
+fn standing_trails_change_with_an_edge_in_their_middle() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "w", "x"]).unwrap();
+    g.add_edges([("u", "v", 1), ("v", "w", 1), ("w", "x", 1)])
+        .unwrap();
+    let text = "MATCH (a)-[*1..3]->(b) RETURN a, b";
+    standing_follows(&mut g, text, |g| g.remove_edge("v", "w").unwrap());
+    standing_follows(&mut g, text, |g| g.add_edge("v", "w", 1).unwrap());
+}
+
+/// A query that holds a trail can read the nodes in its middle.
+#[test]
+fn standing_held_trails_change_with_a_node_in_their_middle() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "w"]).unwrap();
+    g.add_edges([("u", "v", 1), ("v", "w", 1)]).unwrap();
+    let text = "MATCH (a)-[p*2]->(b) RETURN [r IN p | endNode(r).k] AS ks";
+    standing_follows(&mut g, text, |g| g.set_node_attr("v", "k", 1).unwrap());
+}
+
+/// A row that enters the page of a `WITH` pushes another one out, which did not change.
+#[test]
+fn standing_a_page_hands_on_the_rows_that_others_shift() {
+    let mut g = Graph::directed();
+    for (id, k) in [("a", 1), ("b", 2), ("c", 3)] {
+        g.add_node_with_attrs(id, [("k", chronograph_core::Value::Int(k))])
+            .unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1)])
+        .unwrap();
+    let text = "MATCH (x) WITH x ORDER BY x.k LIMIT 2 MATCH (x)-->(y) RETURN x, y";
+    standing_follows(&mut g, text, |g| {
+        g.add_node_with_attrs("d", [("k", 0.into())]).unwrap();
+    });
+    standing_follows(&mut g, text, |g| g.remove_node("d").unwrap());
+}
+
+/// A row that goes on from another one moves with it, also if its own values stay the same.
+#[test]
+fn standing_rows_move_with_the_rows_they_go_on_from() {
+    let mut g = Graph::directed();
+    for (id, k, label) in [("a", 1, "A"), ("b", 2, "B")] {
+        g.add_node_with_attrs(id, [("k", k.into()), ("label", label.into())])
+            .unwrap();
+    }
+    let text = "MATCH (n) WITH n ORDER BY n.k RETURN labels(n) AS l \
+                UNION MATCH (n:C) RETURN labels(n) AS l";
+    standing_follows(&mut g, text, |g| g.set_node_attr("a", "k", 3).unwrap());
+}
+
+/// What follows from a row that an update touched is evaluated for the row as a whole, and not
+/// once more for a changed element behind it.
+#[test]
+fn standing_a_touched_row_goes_on_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "x", "y"]).unwrap();
+    g.add_edges([("u", "x", 1), ("x", "y", 1)]).unwrap();
+    let text = "MATCH (a)-->(b) WITH b, count(*) AS n MATCH (b)-->(c) RETURN count(c) AS all";
+    standing_follows(&mut g, text, |g| {
+        g.add_edges([("v", "x", 1), ("x", "v", 1)]).unwrap();
+    });
+}
+
 const SHACL_PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
 @prefix ex: <http://example.org/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .

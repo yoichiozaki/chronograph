@@ -2796,11 +2796,61 @@ of three processes of 11 runs; each run starts from a fresh `branch()`):
 | `MATCH (n:A) WHERE n.x < 10 DETACH DELETE n` | 668 nodes, 6,577 edges | 18.6 ms |
 | `UNWIND range(0, 999) AS i MERGE (n:M {k: i % 100})` | 100 nodes | 711 ms |
 
-The same `MATCH ... RETURN` as a query on the snapshot took 2.4 ms: a statement that reads the
-graph first builds the dense adjacency of its workspace, about 2.5 ms here, which a snapshot
-builds once and caches. A statement that only creates does not read it. `MERGE` matches its
-pattern against the whole graph for every row (there are no indexes), so the 1,000 rows above
-scan 20,000 nodes each; for large imports, prefer the batch methods of `Graph`.
+The same `MATCH ... RETURN` as a query on the snapshot took 2.4 ms: a statement that read the
+graph first built the dense adjacency of its workspace, about 2.5 ms here, which a snapshot
+builds once and caches. `MERGE` matched its pattern against the whole graph for every row, so the
+1,000 rows above scanned 20,000 nodes each. Neither is so any more, as the next section shows.
+
+### Lookups by property and label
+
+Since issue #269, a pattern that asks for an ID, a label, or a value or range of values of a
+property finds its nodes through [indexes that follow the versions](query.md#results-and-errors),
+and a statement reads the persistent state of its version directly until it has read so much
+that building the dense adjacency costs less. Measured with the `query_lookups` example, which uses
+only the public interface, compiled against the commit the work started from (`927a4a6`) and
+against the new engine with the release settings of the workspace: 20,000 nodes and 100,000 random
+arcs from a fixed seed, every node with a `label` (`A`, `B`, `C`, and one in 1,000 `Rare`), `x`
+(0 to 99), a unique integer `k` and a unique string `mail`. Before and after ran alternately, three
+processes each, and the table gives the medians of their results; every process reports the median
+over 7 batches of at least 10 ms (*warm*), and over the first run on each of five versions, one
+edit apart (*next version*). The last column is one run of the new engine on a graph ten times as
+large. Intel Core i7-12700K, Windows 11, Rust 1.100.1 `x86_64-pc-windows-gnu`, 2026-12-26; other
+builds kept the machine about 70% busy, so the numbers are indicative.
+
+| Query (µs) | Warm: before | after | Next version: before | after | 200,000 nodes, warm |
+|---|---:|---:|---:|---:|---:|
+| `MATCH (n) WHERE id(n) = $id RETURN n.x` | 3,160 | 6.5 | 6,273 | 7.5 | 7.1 |
+| `MATCH (n {mail: $mail}) RETURN n` | 2,684 | 4.8 | 4,976 | 4.3 | 5.6 |
+| `MATCH (n) WHERE n.mail IN $mails RETURN n` (10) | 10,518 | 16.4 | 12,981 | 13.2 | 20.5 |
+| `MATCH (n) WHERE n.k >= $lo AND n.k < $hi RETURN count(*)` (100) | 3,550 | 30.3 | 6,922 | 21.4 | 39.2 |
+| `MATCH (n:Rare) RETURN n` (19; 211 in the large graph) | 1,912 | 9.0 | 4,411 | 8.1 | 67.6 |
+| `MATCH (a {mail: $mail})-->(b)-->(c) RETURN count(*)` | 2,677 | 11.2 | 5,584 | 14.1 | 16.8 |
+| `MATCH (a)-[:R]->(b {mail: $mail}) RETURN a` | 35,034 | 10.3 | 46,695 | 14.6 | 10.2 |
+| `MATCH (n:A) RETURN n LIMIT 1` | 4.4 | 5.6 | 2,480 | 6.8 | 5.6 |
+| `MATCH (n:A) WHERE n.x > 50 RETURN count(*)` (3,247) | 2,740 | 2,378 | 5,164 | 2,168 | 24,125 |
+| `MATCH (a:A)-[r:R]->(b:B) WHERE weight(r) < 5 RETURN count(*)` | 19,581 | 17,596 | 20,884 | 19,355 | 253,406 |
+| `MATCH (a)-->(b)-->(c)-->(a) RETURN count(*)` | 194,751 | 155,709 | 174,723 | 162,941 | 3,000,189 |
+
+| Statement on a new branch (ms) | Before | After | 200,000 nodes |
+|---|---:|---:|---:|
+| `MATCH (n {mail: $mail}) SET n.x = 1` | 6.5 | 0.017 | 0.016 |
+| `UNWIND range(0, 999) AS i MERGE (n:M {k: i % 100})` | 1,908 | 2.5 | 2.5 |
+| `UNWIND range(0, 999) AS i MERGE (n:N {key: i})` | 2,654 | 6.8 | 9.2 |
+| `UNWIND range(0, 999) AS i MATCH (a {k: i}), (b {k: i + 1}) CREATE (a)-[:NEXT]->(c)-[:NEXT]->(b)` | 6,514 | 7.7 | 14.7 |
+| `MATCH (n:A) WHERE n.x < 10 DETACH DELETE n` | 24.9 | 26.2 | 573 |
+| `UNWIND range(1, 10000) AS i CREATE (:N {i: i})` | 41.1 | 51.3 | 94.6 |
+| 1,000 × `MERGE (n:N {key: $i}) ON CREATE SET n.v = 1 ON MATCH SET n.v = n.v + 1` in a row | 5,808 | 19.0 | 23.6 |
+
+- **Lookups cost what they find**, also on a version that was never queried before: 100 to 3,400
+  times less than trying the 20,000 nodes, and the same on a graph ten times as large.
+- **The first lookup of a lineage builds its index**: 4.0 ms for `k`, 5.0 ms for `mail` and 6.1 ms for
+  the labels of 20,000 nodes, about what the first query of a version took before (5.1 to 5.4 ms).
+  Later versions take the index over with the changes since.
+- **Queries that read most of the graph take as long as before.** Without a lookup, a query that
+  follows the relationships of every node builds the dense adjacency at once; one that cannot be
+  told beforehand starts over on it, and costs at most about twice as much, once per version.
+- **Writes keep the indexes up to date**: 10,000 created nodes cost 1 µs more each on a workspace with
+  four indexes.
 
 ## Exact linear programs and multicommodity flows (0.5)
 
@@ -2949,6 +2999,47 @@ running on the machine, so the times are indicative. The raw output is under the
 - The conservative policy, the default, was not measured: it rebuilds on every batch that deletes
   an arc (or, for the label-filtered query, changes a label), which costs an evaluation like the
   build.
+
+### Every clause that reads
+
+Since issue #269, standing queries also maintain `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION` and
+relationships of variable length, which made `at` evaluate the query from scratch before. The same
+example on the same graph, compiled against the commit the work started from (`927a4a6`) and
+against the new engine; before and after ran alternately, three processes each, and the table gives
+the medians of their results (each a median over 5 scenarios). *Cold* is the first fresh `query` on the
+target with the new engine. 2026-12-26, otherwise as above; other builds kept the machine about 65%
+busy.
+
+| Query | Rows | Batch | `at` before (ms) | after (ms) | Cold query (ms) | Cold / after | Delta | Changed | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MATCH (a:A) OPTIONAL MATCH (a)-[r]->(b:B) WHERE weight(r) > 5 RETURN a, b` | 4,502 | 1 | 10.5 | 0.067 | 6.1 | 90× | 0 | 0 | 2 |
+| | | 10 | 9.1 | 0.104 | 5.6 | 54× | 0 | 0 | 37 |
+| | | 100 | 8.6 | 0.399 | 7.0 | 18× | 12 | 12 | 687 |
+| `MATCH (a:A) UNWIND [1, 5, 9] AS w MATCH (a)-[r]->(b) WHERE weight(r) = w RETURN a, w, b` | 7,011 | 1 | 20.7 | 0.085 | 27.1 | 318× | 0 | 0 | 2 |
+| | | 10 | 19.1 | 0.123 | 27.0 | 219× | 2 | 1 | 68 |
+| | | 100 | 24.1 | 0.429 | 28.9 | 67× | 20 | 10 | 1,086 |
+| `MATCH (a:A)-->(b) WITH b, count(*) AS n WHERE n > 2 MATCH (b)-->(c:B) RETURN b, n, c` | 1,662 | 1 | 23.1 | 0.096 | 19.6 | 205× | 0 | 0 | 5 |
+| | | 10 | 24.5 | 0.238 | 18.1 | 76× | 4 | 1 | 66 |
+| | | 100 | 21.4 | 0.954 | 19.7 | 21× | 77 | 16 | 1,050 |
+| `MATCH ()-->(b) WITH b, count(*) AS n ORDER BY n DESC, b LIMIT 100 MATCH (b)-->(c) RETURN b, n, collect(c) AS cs` | 100 | 1 | 81.6 | 0.104 | 63.5 | 611× | 1 | 0 | 5 |
+| | | 10 | 85.5 | 0.325 | 61.6 | 190× | 10 | 0 | 50 |
+| | | 100 | 78.3 | 1.453 | 58.6 | 40× | 105 | 4 | 490 |
+| `MATCH (a:A)-->(b:B) RETURN a, b UNION MATCH (a:A)<--(b:B) RETURN a, b` | 7,769 | 1 | 23.6 | 0.067 | 16.9 | 252× | 0 | 0 | 4 |
+| | | 10 | 21.7 | 0.171 | 19.3 | 113× | 1 | 1 | 50 |
+| | | 100 | 20.0 | 0.684 | 15.9 | 23× | 22 | 22 | 1,076 |
+| `MATCH (a:A)-[*2..3]->(b:B) RETURN a, count(DISTINCT b) AS reach` | 4,166 | 1 | 158.3 | 0.185 | 161.9 | 875× | 10 | 4 | 163 |
+| | | 10 | 191.0 | 0.888 | 154.5 | 174× | 39 | 32 | 1,705 |
+| | | 100 | 174.8 | 10.024 | 169.6 | 17× | 601 | 563 | 25,854 |
+
+- One edit costs 0.07 to 0.19 ms instead of a full evaluation: 150 to 860 times less than before.
+  What grows with the batch is the work of the delta queries; for a relationship of variable
+  length, that is the number of trails through each changed arc.
+- The builds of these queries take 1.1 to 2.9 times as long as before (24.8 ms instead of 15.7 ms with
+  `UNWIND`, 53.2 ms instead of 18.6 ms from the filtered groups), because they keep the rows and
+  matches of every stage. The first or second update makes up for it.
+- The queries that were maintained before do the same work with the same counts. An update takes 2 µs
+  more for planning the stages, and up to 10% more in batches (measured on 5,000 nodes with 400 runs
+  of each update).
 
 ## Ontology Studio (0.5)
 
@@ -3176,6 +3267,8 @@ python scripts/bench_library.py --report build/bench/my-library
 cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
 # Incremental Datalog: fresh evaluation vs at() on transitive closure and same generation:
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
+# Queries and statements with lookups by ID, label and property (it also builds in older checkouts, for the times before):
+cargo run --release --locked -p chronograph-core --example query_lookups             # add -- --quick for 2,000 nodes, -- --large for 200,000
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
 # SHACL: fresh validation vs at() on 131,364 generated triples (both policies):
