@@ -1,13 +1,13 @@
 //! The ontology operations of the protocol (see `docs/wasm.md`): `reasoner` indexes (built with
-//! `index`, moved with `index_at`, read with `index_read`, explained with `explain`) and
-//! `ontology_materialize`, `ontology_rules`, `ontology_align`, `ontology_evaluate`,
-//! `ontology_repair`, `ontology_integrate` and `ontology_generate`.
+//! `index`, moved with `index_at`, read with `index_read`, explained with `explain`, compared with
+//! `ontology_changes`) and `ontology_materialize`, `ontology_rules`, `ontology_align`,
+//! `ontology_evaluate`, `ontology_repair`, `ontology_integrate` and `ontology_generate`.
 
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
-    AlignOptions, Correspondence, EntityKind, Explanation, Inconsistency, IntegrateOptions,
-    PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod, RepairOptions, Vocabulary,
-    align, evaluate, generate_pair, integrate, repair, rule_table,
+    AlignOptions, Correspondence, Entailments, EntityKind, Explanation, Inconsistency,
+    IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod,
+    RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
 };
 use chronograph_core::rdf::{self, Format, Prefixes};
 use chronograph_core::{Snapshot, UpdatePolicy};
@@ -134,11 +134,32 @@ fn read_triple(a: &Args, key: &str) -> Result<(String, String, String), ApiError
     }
 }
 
-fn inconsistency_json(i: &Inconsistency) -> Json {
-    obj([
-        ("rule", Json::Str(i.rule.clone())),
-        ("terms", strs(&i.terms)),
-    ])
+fn inconsistencies_json(found: &[Inconsistency]) -> Json {
+    let one = |i: &Inconsistency| {
+        obj([
+            ("rule", Json::Str(i.rule.clone())),
+            ("terms", strs(&i.terms)),
+        ])
+    };
+    Json::Arr(found.iter().map(one).collect())
+}
+
+/// `ontology_changes` (`index`, `other`: two reasoners) → `{version, added, removed}`, each
+/// `{triples, unsatisfiable, inconsistencies}` as `index_read` lists them.
+pub(crate) fn changes(r: &Reasoner, other: &Reasoner) -> Result<Json, ApiError> {
+    let c = r.changes(other)?;
+    let entailments = |e: &Entailments| {
+        obj([
+            ("triples", triples_json(&e.triples)),
+            ("unsatisfiable", strs(&e.unsatisfiable_classes)),
+            ("inconsistencies", inconsistencies_json(&e.inconsistencies)),
+        ])
+    };
+    Ok(obj([
+        ("version", Json::Str(c.version_id.to_string())),
+        ("added", entailments(&c.added)),
+        ("removed", entailments(&c.removed)),
+    ]))
 }
 
 /// `index_read` on a reasoner: `query` (`"triples"` by default, `"inferred"`, `"classes"`,
@@ -166,7 +187,7 @@ pub(crate) fn read(r: &Reasoner, a: &Args) -> Result<Json, ApiError> {
         "unsatisfiable" => obj([("classes", strs(&r.unsatisfiable_classes()))]),
         "inconsistencies" => obj([(
             "inconsistencies",
-            Json::Arr(r.inconsistencies().iter().map(inconsistency_json).collect()),
+            inconsistencies_json(&r.inconsistencies()),
         )]),
         "contains" => {
             let (s, p, o) = read_triple(a, "triple")?;
@@ -618,6 +639,75 @@ mod tests {
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         let e = err(&mut s, r#"{"op":"ontology_materialize","index":1}"#);
         assert_eq!(e.at("name"), &Json::Str("HandleError".into()));
+    }
+
+    #[test]
+    fn ontology_changes_list_what_a_release_entails_anew_and_no_more() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","data":"{DOC}","format":"turtle"}}"#),
+        );
+        // Tom becomes a dog as well, and there are no cat dogs any more.
+        let release = DOC
+            .replace(":tom a :Cat .", ":tom a :Cat, :Dog .")
+            .replace(":CatDog rdfs:subClassOf :Cat, :Dog .", "");
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_commit","parent":1,"data":"{release}","format":"turtle"}}"#),
+        );
+        let old = ok(&mut s, r#"{"op":"index","snapshot":1,"kind":"reasoner"}"#);
+        let new = ok(&mut s, r#"{"op":"index_at","index":3,"snapshot":2}"#);
+        let changes = ok(&mut s, r#"{"op":"ontology_changes","index":3,"other":4}"#);
+        let back = ok(&mut s, r#"{"op":"ontology_changes","index":4,"other":3}"#);
+        assert_eq!(changes.at("version"), new.at("version"));
+        assert_eq!(back.at("version"), old.at("version"));
+        assert_eq!(back.at("added"), changes.at("removed"));
+        assert_eq!(back.at("removed"), changes.at("added"));
+        for (side, query, field) in [
+            ("added", "triples", "triples"),
+            ("removed", "triples", "triples"),
+            ("added", "unsatisfiable", "classes"),
+            ("removed", "unsatisfiable", "classes"),
+            ("added", "inconsistencies", "inconsistencies"),
+            ("removed", "inconsistencies", "inconsistencies"),
+        ] {
+            let mut read = |index: u8| {
+                let read = format!(r#"{{"op":"index_read","index":{index},"query":"{query}"}}"#);
+                let Json::Arr(items) = ok(&mut s, &read).at(field).clone() else {
+                    panic!("{query}")
+                };
+                items
+            };
+            let (from, to) = if side == "added" { (3, 4) } else { (4, 3) };
+            let known = read(from);
+            let mut expected = read(to);
+            expected.retain(|x| !known.contains(x));
+            assert_eq!(
+                changes.at(side).at(query),
+                &Json::Arr(expected),
+                "{side} {query}"
+            );
+        }
+        let types = r#"["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Dog"]"#;
+        assert!(changes.at("added").at("triples").to_text().contains(types));
+        assert_eq!(
+            changes.at("added").at("inconsistencies").to_text(),
+            r#"[{"rule":"cax-dw","terms":["http://ex/tom","http://ex/Cat","http://ex/Dog"]}]"#
+        );
+        assert_eq!(
+            changes.at("removed").at("unsatisfiable").to_text(),
+            r#"["http://ex/CatDog"]"#
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":1,"kind":"reasoner","profile":"rdfs"}"#,
+        );
+        ok(&mut s, r#"{"op":"index","snapshot":1,"kind":"pagerank"}"#);
+        for (other, name) in [(5, "IndexMismatchError"), (6, "RequestError")] {
+            let request = format!(r#"{{"op":"ontology_changes","index":3,"other":{other}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+        }
     }
 
     #[test]

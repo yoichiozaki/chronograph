@@ -452,15 +452,16 @@ impl Graph {
                 }
             };
             let pair = &mut pairs[at];
-            let key: &str = match &key {
-                Some(k) if pair.has(k.as_ref()) => {
+            // Converted once, too: what was checked is what is written.
+            let key: &str = match key.as_ref().map(N::as_ref) {
+                Some(k) if pair.has(k) => {
                     return Err(Error::ParallelEdgeExists {
                         u: u.into(),
                         v: v.into(),
-                        key: k.as_ref().into(),
+                        key: k.into(),
                     });
                 }
-                Some(k) => k.as_ref(),
+                Some(k) => k,
                 None => {
                     pair.next_key(&mut automatic);
                     &automatic

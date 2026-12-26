@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime as _dt
 import email
 import hashlib
@@ -36,6 +37,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -52,9 +54,10 @@ EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
 # Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
-# The version whose installed-wheel tests require NumPy and SciPy (requirements-test.txt installs them
+# The version whose installed-wheel tests require these packages (requirements-test.txt installs them
 # there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
+ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas")
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
 # Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
 # every other file of the repository, so that a new input cannot be forgotten here.
@@ -149,7 +152,13 @@ class GpuTests(CargoTests):
 
 # The tests of the core crate that read vendored suites (tests/data). A package without these files, or
 # without these tests, still compiles.
-CONFORMANCE_TESTS = ("opencypher_tck", "w3c_rdf_test_suites", "w3c_shacl_core_tests", "w3c_sparql11_suite")
+CONFORMANCE_TESTS = (
+    "opencypher_tck",
+    "w3c_rdf_test_suites",
+    "w3c_shacl_core_tests",
+    "w3c_sparql11_suite",
+    "w3c_sparql12_suite",
+)
 
 
 @dataclass(frozen=True)
@@ -221,6 +230,35 @@ class Campaign(CargoTests):
 Evidence = CargoTests | UnitTests
 
 
+def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float | None) -> tuple[str, int | None]:
+    """The output of a command and its exit code; after a timeout what it printed until then, and None."""
+    session = {} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **session,  # type: ignore[call-overload]
+    )
+    try:
+        return proc.communicate(timeout=timeout)[0], proc.returncode
+    except BaseException as e:
+        # Also the processes that the command started: a hanging test keeps the output of `cargo test` open.
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        output = proc.communicate()[0]
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
+        return f"{output}\n[verify] TIMEOUT after {timeout}s", None
+
+
 class Runner:
     def __init__(self, profile: str, env: dict[str, str], toolchain_note: str) -> None:
         stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -263,24 +301,7 @@ class Runner:
         log_path = self._log_path(name)
         print(f"[verify] {name}: {' '.join(args)}", flush=True)
         start = time.perf_counter()
-        try:
-            proc = subprocess.run(
-                [exe, *args[1:]],
-                cwd=cwd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
-            output, code = proc.stdout, proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            output = exc.stdout if isinstance(exc.stdout, str) else ""
-            output += f"\n[verify] TIMEOUT after {timeout}s"
-            code = None
+        output, code = execute([exe, *args[1:]], cwd, env, timeout)
         seconds = time.perf_counter() - start
         log_path.write_text(output, encoding="utf-8")
         counts = parse(output) if parse else {}
@@ -1142,11 +1163,11 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
 
 
 def python_suite_skips(py: Path, *, numpy: bool = False) -> frozenset[str]:
-    """Skip reasons the Python suite may report under interpreter `py`: a missing NumPy or SciPy
-    (unless ``numpy`` requires both), the GIL checks of test_threads.py, which run only on
-    free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
+    """Skip reasons the Python suite may report under interpreter `py`: a missing package of
+    ONE_PYTHON (unless ``numpy`` requires them), the GIL checks of test_threads.py, which run only
+    on free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
     observe there."""
-    allowed = set() if numpy else {"numpy is not installed", "scipy is not installed"}
+    allowed = set() if numpy else {f"{package.lower()} is not installed" for package in ONE_PYTHON}
     allowed.add("no GIL to release" if free_threaded(py) else "free-threaded CPython only")
     return frozenset(allowed)
 
@@ -1242,14 +1263,15 @@ def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bo
 def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
     (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
-    with ``numpy`` NumPy and SciPy too (CHRONOGRAPH_REQUIRE_NUMPY=1, CHRONOGRAPH_REQUIRE_SCIPY=1).
+    with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY, _SCIPY and _ARROW).
     Verbose output names every skip, so that only the known platform skips can pass. A suite that
     hangs fails after 30 minutes instead of blocking the run."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_SCIPY"] = "1"
-    required = ", NumPy, SciPy required" if numpy else ""
+        env["CHRONOGRAPH_REQUIRE_ARROW"] = "1"
+    required = f", {', '.join(ONE_PYTHON)} required" if numpy else ""
     r.run(
         f"{label}Python test suite (installed wheel, -I, unittest discover{required})",
         [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
@@ -1370,23 +1392,14 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         typed_target = py
     tools = tool_python(r)
     if tools is not None and typed_target is not None:
+        strict = [tools, "-m", "mypy", "--strict", "--python-executable", typed_target, "--no-incremental"]
+        strict += ["--config-file", ROOT / "pyproject.toml"]
         r.run(
             "mypy --strict: typed consumer, examples and Python tests against the installed wheel",
-            [
-                tools,
-                "-m",
-                "mypy",
-                "--strict",
-                "--python-executable",
-                typed_target,
-                "--no-incremental",
-                "--config-file",
-                ROOT / "pyproject.toml",
-                ROOT / "examples",
-                ROOT / "tests" / "python",
-            ],
+            [*strict, ROOT / "examples", ROOT / "tests" / "python"],
             cwd=outside,
         )
+        r.run("mypy --strict: the installed package itself", [*strict, "-p", "chronograph"], cwd=outside)
     else:
         r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
     # Independent install from the source distribution (builds the extension from source).
@@ -1860,7 +1873,7 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
         python_tests(r, py, outside, "FFI: ")
 
 
-def profile_full(r: Runner) -> None:
+def profile_full(r: Runner, controls: bool = True) -> None:
     profile_quick(r)
     r.run(
         "release-mode test suite (incl. full-size stress subprocesses)",
@@ -1898,7 +1911,10 @@ def profile_full(r: Runner) -> None:
         parse=campaign_counts,
         evidence=campaign,
     )
-    r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
+    if controls:
+        r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
+    else:
+        r.skip("mutation controls", "--no-controls: run scripts/mutation_controls.py as well", mandatory=False)
     ffi_pass(r)
     run_id = f"verify-smoke-{r.out_dir.name}"
     if (
@@ -1974,6 +1990,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="comma-separated CPython versions for the dist profile (default: %(default)s)",
     )
     parser.add_argument("--with-target", action="store_true", help="bench: also run the target profile")
+    parser.add_argument(
+        "--no-controls",
+        action="store_true",
+        help="full: leave out the mutation controls, which CI runs in jobs of their own",
+    )
     args = parser.parse_args(argv)
     env, note = toolchain_environment()
     print(f"[verify] toolchain: {note}")
@@ -1983,7 +2004,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.profile == "dist":
         profile_dist(runner, [p for p in args.pythons.split(",") if p])
     elif args.profile == "full":
-        profile_full(runner)
+        profile_full(runner, controls=not args.no_controls)
     else:
         profile_bench(runner, args.with_target)
     return runner.finish()

@@ -257,6 +257,141 @@ fn random_histories_match_the_model() {
     }
 }
 
+/// What a batch of assignments to nodes (`v` is `None`) or edges must do to `m`: the first item
+/// in input order that cannot be applied fails the batch, and then nothing changes.
+fn assign(m: &mut AModel, items: &[(&str, Option<&str>, &str, Value)]) -> Result<(), Error> {
+    let mut after = m.clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for (u, v, k, value) in items {
+        let (attrs, target, id) = match v {
+            None => (
+                after.nodes.get_mut(*u),
+                AttrTarget::Node(u.to_string()),
+                (u.to_string(), String::new()),
+            ),
+            Some(v) => {
+                if let Some(missing) = [*u, *v].iter().find(|n| !m.nodes.contains_key(**n)) {
+                    return Err(Error::NodeNotFound(missing.to_string()));
+                }
+                let key = m.key(u, v);
+                let edge = after.edges.get_mut(&key).map(|e| &mut e.1);
+                (edge, AttrTarget::Edge(u.to_string(), v.to_string()), key)
+            }
+        };
+        let Some(attrs) = attrs else {
+            return Err(match v {
+                None => Error::NodeNotFound(u.to_string()),
+                Some(v) => Error::EdgeNotFound(u.to_string(), v.to_string()),
+            });
+        };
+        if *value == Value::Null {
+            return Err(Error::InvalidArgument(String::new()));
+        }
+        if !seen.insert((id, *k)) {
+            let key = k.to_string();
+            return Err(Error::DuplicateAttribute { target, key });
+        }
+        attrs.insert(k.to_string(), value.clone());
+    }
+    *m = after;
+    Ok(())
+}
+
+#[test]
+fn random_batches_match_the_model() {
+    let mut rng = Rng::new(444);
+    let many: Vec<String> = (0..60).map(|i| format!("n{i}")).collect();
+    let keys: Vec<String> = (0..40).map(|i| format!("k{i}")).collect();
+    let (mut applied, mut large, mut refused) = (0, 0, [0; 4]);
+    for round in 0..96 {
+        let directed = round % 2 == 0;
+        // Few names make repetitions likely; the many of every eighth round give long batches.
+        let names: Vec<&str> = match round % 8 {
+            0 | 1 => many.iter().map(String::as_str).collect(),
+            _ => NAMES.to_vec(),
+        };
+        let mut g = Graph::new(directed);
+        let mut m = AModel::new(directed);
+        for n in &names[1..] {
+            g.add_node(n).unwrap();
+            m.nodes.insert(n.to_string(), AttrMap::new());
+        }
+        for u in &names[1..] {
+            for v in &names[1..] {
+                let key = m.key(u, v);
+                if rng.below(10) < 7 && !m.edges.contains_key(&key) {
+                    g.add_edge(u, v, 1).unwrap();
+                    m.edges.insert(key, (1, AttrMap::new()));
+                }
+            }
+        }
+        for _ in 0..4 {
+            let before = g.commit("before");
+            let nodes = rng.below(3) == 0;
+            // Every pair once, in random order, and then perhaps something that is wrong.
+            let targets: Vec<(&str, Option<&str>)> = if nodes {
+                m.nodes.keys().map(|n| (n.as_str(), None)).collect()
+            } else {
+                m.edges
+                    .keys()
+                    .map(|(u, v)| {
+                        let turned = !directed && rng.below(2) == 0;
+                        let (u, v) = if turned { (v, u) } else { (u, v) };
+                        (u.as_str(), Some(v.as_str()))
+                    })
+                    .collect()
+            };
+            let mut items: Vec<(&str, Option<&str>, &str, Value)> = Vec::new();
+            for &(u, v) in &targets {
+                for k in &keys[..rng.below(if nodes { 40 } else { 6 }) as usize] {
+                    items.push((u, v, k, random_value(&mut rng, 0)));
+                }
+            }
+            if rng.below(2) == 0 {
+                rng.shuffle(&mut items);
+            }
+            for _ in 0..rng.below(3) {
+                let at = rng.below(items.len() as u64 + 1) as usize;
+                let (u, v) = (*rng.pick(&names), *rng.pick(&names));
+                let value = match rng.below(3) {
+                    0 => Value::Null,
+                    _ => Value::Int(7),
+                };
+                let k = rng.pick(&keys[..4]);
+                items.insert(at, (u, (!nodes).then_some(v), k, value));
+            }
+            let mut after = m.clone();
+            let expected = assign(&mut after, &items);
+            let found = if nodes {
+                g.set_node_attrs(items.iter().map(|(u, _, k, x)| (*u, *k, x.clone())))
+            } else {
+                let edges = items.iter();
+                g.set_edge_attrs(edges.map(|(u, v, k, x)| (*u, v.unwrap(), *k, x.clone())))
+            };
+            match (&found, &expected) {
+                (Err(Error::InvalidArgument(_)), Err(Error::InvalidArgument(_))) => refused[0] += 1,
+                _ => assert_eq!(found, expected, "round {round}"),
+            }
+            match expected {
+                Ok(()) => {
+                    applied += 1;
+                    large += usize::from(items.len() > 4096);
+                }
+                Err(Error::DuplicateAttribute { .. }) => refused[1] += 1,
+                Err(Error::NodeNotFound(_)) => refused[2] += 1,
+                Err(Error::EdgeNotFound(..)) => refused[3] += 1,
+                Err(_) => {}
+            }
+            let snap = g.commit("after");
+            assert_eq!(content(&snap), after, "round {round}");
+            assert_eq!(diff(&before, &snap).unwrap(), model_diff(&m, &after));
+            m = after;
+        }
+    }
+    assert!(applied > 50 && large > 5, "{applied} {large}");
+    assert!(refused.iter().all(|&n| n > 10), "{refused:?}");
+}
+
 #[test]
 fn attribute_edits_validate_and_are_atomic() {
     let mut g = Graph::undirected();

@@ -202,6 +202,22 @@ impl PyLocalIndex {
         })
     }
 
+    /// Changed values {node: (old, new)} versus another index of the lineage (siblings allowed),
+    /// for nodes present in both versions, sorted by node ID. The indexes should hold the values
+    /// of one function, which is not checked.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyLocalIndex>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let d = PyDict::new(py);
+        for (node, old, new) in py.detach(move || a.diff(&b)).py()? {
+            d.set_item(&*node, (value_to_py(py, &old)?, value_to_py(py, &new)?))?;
+        }
+        Ok(d)
+    }
+
     /// The value of ``node`` (NodeNotFoundError if it is absent).
     fn value<'py>(&self, py: Python<'py>, node: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let node = check_id(node, "node")?;

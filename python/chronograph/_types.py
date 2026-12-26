@@ -5,9 +5,10 @@ annotations that use them, and are public through :mod:`chronograph.typing`."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypeAlias, TypedDict
+from typing import Literal, Protocol, TypeAlias, TypedDict
 
 __all__ = [
+    "ArrowStream",
     "AttrInput",
     "AttrValue",
     "ColoringStrategy",
@@ -42,6 +43,15 @@ attribute that is not set is absent, never ``None``."""
 AttrInput: TypeAlias = bool | int | float | str | Sequence["AttrInput | None"] | Mapping[str, "AttrInput | None"]
 """An attribute value chronograph accepts: sequences (``list``, ``tuple``, ...; not bytes) are stored
 as lists and mappings with ``str`` keys as dicts."""
+
+
+class ArrowStream(Protocol):
+    """A table that :func:`chronograph.from_arrow` reads: whatever offers itself as a stream of Arrow record
+    batches, such as a PyArrow table or reader, a data frame of Polars or pandas and a DuckDB relation."""
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        """An ``ArrowArrayStream`` in a capsule (the PyCapsule interface of the Arrow C stream)."""
+
 
 Mode: TypeAlias = Literal["build", "incremental", "rebuild"]
 """How an index got to its version: built there, moved with the changes by ``at``, or built anew by

@@ -1,7 +1,8 @@
 //! The SHACL operations of the protocol (see `docs/wasm.md`): `shacl` indexes (built with
-//! `index`, moved with `index_at`, read with `index_read`), the one-shot `shacl_validate`, and
-//! `shacl_report`, the report graph of an index as a snapshot.
+//! `index`, moved with `index_at`, read with `index_read`, compared with `shacl_changes`), the
+//! one-shot `shacl_validate`, and `shacl_report`, the report graph of an index as a snapshot.
 
+use chronograph_core::ontology::Reasoner;
 use chronograph_core::rdf::{self, Format};
 use chronograph_core::shacl::{Shapes, ValidationResult, Validator};
 use chronograph_core::{Snapshot, UpdatePolicy};
@@ -11,8 +12,15 @@ use crate::convert::{ApiError, uint};
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
 
-/// Resolves the snapshot handle in a field of the request.
-pub(crate) type Resolve<'a> = &'a dyn Fn(&str) -> Result<Snapshot, ApiError>;
+/// Resolves the handle in a field of the request.
+type Resolve<'a, T> = &'a dyn Fn(&str) -> Result<T, ApiError>;
+
+/// The handles that a request can name.
+pub(crate) struct Handles<'a> {
+    pub(crate) snapshot: Resolve<'a, Snapshot>,
+    /// Of an index of the kind `reasoner`.
+    pub(crate) reasoner: Resolve<'a, Reasoner>,
+}
 
 fn policy(a: &Args<'_>) -> Result<UpdatePolicy, ApiError> {
     match a.str_or("policy", "conservative")? {
@@ -28,7 +36,7 @@ fn policy(a: &Args<'_>) -> Result<UpdatePolicy, ApiError> {
 /// The shapes of a request: `shapes`, the handle of a snapshot, or `shapes_data`, a document in
 /// `shapes_format` (default `"turtle"`) with an optional `shapes_base`. The shapes graph is the
 /// default graph or what `shapes_graph` selects.
-fn shapes(a: &Args<'_>, snapshot: Resolve<'_>) -> Result<Shapes, ApiError> {
+fn shapes(a: &Args<'_>, snapshot: Resolve<'_, Snapshot>) -> Result<Shapes, ApiError> {
     let graphs = a.graphs("shapes_graph")?;
     match (a.opt("shapes").is_some(), a.opt("shapes_data").is_some()) {
         (true, false) => Ok(Shapes::from_snapshot_graphs(&snapshot("shapes")?, &graphs)?),
@@ -90,16 +98,41 @@ fn results_json(results: &[ValidationResult]) -> Json {
     Json::Arr(results.iter().map(result_json).collect())
 }
 
-/// The `shacl` kind of `index`: `shapes` or `shapes_data` (see [`shapes`]), `policy`
-/// ("conservative") and `graph` (the data graph, see [`Args::graphs`]).
-pub(crate) fn build(
-    s: &Snapshot,
+/// The validation that a request asks for: of the snapshot in the field `data`, with `graph` (the data
+/// graph, see [`Args::graphs`]), or of the entailments of a `reasoner`; against `shapes` or
+/// `shapes_data` (see [`shapes`]).
+fn validator(
     a: &Args<'_>,
-    snapshot: Resolve<'_>,
+    data: &str,
+    policy: UpdatePolicy,
+    handles: &Handles<'_>,
 ) -> Result<Validator, ApiError> {
-    let shapes = shapes(a, snapshot)?;
-    let graphs = a.graphs("graph")?;
-    Ok(Validator::build_on(s, &graphs, &shapes, policy(a)?)?)
+    if a.opt("reasoner").is_none() {
+        let s = (handles.snapshot)(data)?;
+        let shapes = shapes(a, handles.snapshot)?;
+        return Ok(Validator::build_on(
+            &s,
+            &a.graphs("graph")?,
+            &shapes,
+            policy,
+        )?);
+    }
+    if let Some(other) = [data, "graph"].into_iter().find(|k| a.opt(k).is_some()) {
+        return Err(ApiError::request(format!(
+            "{} and {} are exclusive",
+            a.field("reasoner"),
+            a.field(other)
+        )));
+    }
+    let reasoner = (handles.reasoner)("reasoner")?;
+    let shapes = shapes(a, handles.snapshot)?;
+    Ok(Validator::from_reasoner(&reasoner, &shapes, policy)?)
+}
+
+/// The `shacl` kind of `index`: `snapshot` and `graph`, or `reasoner`; `shapes` or `shapes_data`;
+/// `policy` ("conservative").
+pub(crate) fn build(a: &Args<'_>, handles: &Handles<'_>) -> Result<Validator, ApiError> {
+    validator(a, "snapshot", policy(a)?, handles)
 }
 
 /// The index summary of a SHACL validator.
@@ -116,6 +149,11 @@ pub(crate) fn summary(handle: u64, v: &Validator) -> Json {
         ("results", uint(v.result_count() as u128)),
         ("focus_nodes", n(v.focus_node_count())),
         ("graph", graphs_json(v.graphs())),
+        (
+            "profile",
+            v.reasoner()
+                .map_or(Json::Null, |r| Json::Str(r.profile().as_str().into())),
+        ),
         (
             "stats",
             obj([
@@ -147,13 +185,20 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
     ]))
 }
 
-/// The one-shot `shacl_validate`: `data` (a snapshot handle), the shapes and `graph` →
+/// `shacl_changes` (`index`, `other`) → `{version, added: [results], removed: [results]}`.
+pub(crate) fn changes(v: &Validator, other: &Validator) -> Result<Json, ApiError> {
+    let c = v.changes(other)?;
+    Ok(obj([
+        ("version", Json::Str(c.version_id.to_string())),
+        ("added", results_json(&c.added)),
+        ("removed", results_json(&c.removed)),
+    ]))
+}
+
+/// The one-shot `shacl_validate`: `data` (a snapshot) and `graph`, or `reasoner`; the shapes →
 /// `{conforms, results}`.
-pub(crate) fn validate(a: &Args<'_>, snapshot: Resolve<'_>) -> Result<Json, ApiError> {
-    let data = snapshot("data")?;
-    let shapes = shapes(a, snapshot)?;
-    let graphs = a.graphs("graph")?;
-    let v = Validator::build_on(&data, &graphs, &shapes, UpdatePolicy::Conservative)?;
+pub(crate) fn validate(a: &Args<'_>, handles: &Handles<'_>) -> Result<Json, ApiError> {
+    let v = validator(a, "data", UpdatePolicy::Conservative, handles)?;
     Ok(obj([
         ("conforms", Json::Bool(v.conforms())),
         ("results", results_json(&v.results())),
@@ -230,6 +275,21 @@ mod tests {
         assert_eq!(moved.at("conforms"), &Json::Bool(true));
         assert_eq!(moved.at("stats").at("affected_focus_nodes"), &Json::Int(1));
         assert_eq!(moved.at("stats").at("removed_results"), &Json::Int(1));
+        // The feed names the result that is resolved, and the one that is new the other way round.
+        let changes = ok(&mut s, r#"{"op":"shacl_changes","index":2,"other":4}"#);
+        assert_eq!(
+            [
+                changes.at("version"),
+                changes.at("added"),
+                changes.at("removed")
+            ],
+            [moved.at("version"), &Json::Arr(vec![]), read.at("results")]
+        );
+        let back = ok(&mut s, r#"{"op":"shacl_changes","index":4,"other":2}"#);
+        assert_eq!(
+            [back.at("version"), back.at("added"), back.at("removed")],
+            [idx.at("version"), read.at("results"), &Json::Arr(vec![])]
+        );
         // The report of the first version as a snapshot.
         let report = ok(&mut s, r#"{"op":"shacl_report","index":2}"#);
         assert_eq!(report.at("multigraph"), &Json::Bool(true));
@@ -252,6 +312,97 @@ mod tests {
         assert_eq!(once.at("conforms"), &Json::Bool(false));
         let once = ok(&mut s, r#"{"op":"shacl_validate","data":3,"shapes":6}"#);
         assert_eq!(once.to_text(), r#"{"conforms":true,"results":[]}"#);
+        // Validations of other data or against other shapes have no changes, nor have snapshots.
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":3,"kind":"shacl","shapes_data":""}"#,
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":6,"kind":"shacl","shapes":6}"#,
+        );
+        for (other, name) in [
+            (7, "IndexMismatchError"),
+            (8, "LineageError"),
+            (3, "HandleError"),
+        ] {
+            let request = format!(r#"{{"op":"shacl_changes","index":2,"other":{other}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+        }
+    }
+
+    #[test]
+    fn entailments_are_validated_and_followed() {
+        let mut s = Session::new();
+        // Nothing says that a is a P, but its Q does.
+        let doc = r#"PREFIX : <http://ex/>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\n:Q owl:equivalentClass :P .\n:a a :Q ."#;
+        let (parse, commit) = (r#""op":"rdf_parse""#, r#""op":"rdf_commit","parent":1"#);
+        for (op, data) in [
+            (parse, doc.to_string()),
+            (commit, format!(r#"{doc}\n:a :name \"A\" . :b a :Q ."#)),
+        ] {
+            ok(
+                &mut s,
+                &format!(r#"{{{op},"format":"turtle","data":"{data}"}}"#),
+            );
+        }
+        let shapes = format!(r#""shapes_data":"{SHAPES}""#);
+        ok(
+            &mut s,
+            r#"{"op":"index","kind":"reasoner","snapshot":1,"policy":"dynamic"}"#,
+        );
+        let validate = |s: &mut Session, data: &str| {
+            ok(s, &format!(r#"{{"op":"shacl_validate",{data},{shapes}}}"#))
+        };
+        assert_eq!(
+            validate(&mut s, r#""data":1"#).to_text(),
+            r#"{"conforms":true,"results":[]}"#
+        );
+        let once = validate(&mut s, r#""reasoner":3"#);
+        assert!(once.at("results").to_text().contains("http://ex/a"));
+        let index = ok(
+            &mut s,
+            &format!(r#"{{"op":"index","kind":"shacl","reasoner":3,"policy":"dynamic",{shapes}}}"#),
+        );
+        assert_eq!(index.at("profile"), &Json::Str("owl-rl".into()));
+        assert_eq!(ok(&mut s, r#"{"op":"index_read","index":4}"#), once);
+        // Moved by the snapshot, and by the reasoner that is there already.
+        let by_snapshot = ok(&mut s, r#"{"op":"index_at","index":4,"snapshot":2}"#);
+        ok(&mut s, r#"{"op":"index_at","index":3,"snapshot":2}"#);
+        let by_reasoner = ok(&mut s, r#"{"op":"index_at","index":4,"reasoner":6}"#);
+        assert_eq!(by_snapshot.at("mode"), &Json::Str("incremental".into()));
+        assert_eq!(by_snapshot.at("stats"), by_reasoner.at("stats"));
+        let read = ok(&mut s, r#"{"op":"index_read","index":5}"#);
+        assert_eq!(ok(&mut s, r#"{"op":"index_read","index":7}"#), read);
+        assert_eq!(validate(&mut s, r#""reasoner":6"#), read);
+        assert!(read.at("results").to_text().contains("http://ex/b"));
+        assert!(!read.at("results").to_text().contains("http://ex/a"));
+        // Requests that make no sense.
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"index","kind":"shacl","snapshot":1,{shapes}}}"#),
+        );
+        let request = |s: &mut Session, fields: &str, name: &str| {
+            let e = err(s, &format!("{{{fields}}}"));
+            assert_eq!(e.at("name"), &Json::Str(name.into()), "{fields}");
+            e.at("message").to_text()
+        };
+        let build = format!(r#""op":"index","kind":"shacl","reasoner":3,{shapes}"#);
+        for other in [r#""snapshot":1"#, r#""graph":"urn:g""#] {
+            let why = request(&mut s, &format!("{build},{other}"), "RequestError");
+            assert!(why.contains("are exclusive"), "{why}");
+        }
+        let both = r#""op":"index_at","index":4,"snapshot":2,"reasoner":6"#;
+        let why = request(&mut s, both, "RequestError");
+        assert!(why.contains("request.snapshot"), "{why}");
+        let one = format!(r#""op":"shacl_validate","reasoner":4,{shapes}"#);
+        let why = request(&mut s, &one, "RequestError");
+        assert!(why.contains("not a reasoner index"), "{why}");
+        let asserted = r#""op":"index_at","index":8,"reasoner":6"#;
+        request(&mut s, asserted, "IndexMismatchError");
+        let changes = r#""op":"shacl_changes","index":4,"other":8"#;
+        request(&mut s, changes, "IndexMismatchError");
+        assert_eq!(s.live_handles(), (2, 6));
     }
 
     #[test]

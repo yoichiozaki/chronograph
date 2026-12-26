@@ -109,6 +109,22 @@ impl PySpanningForest {
         Ok(PySpanningForest { inner })
     }
 
+    /// The edges whose place in the forest differs versus another index of the lineage (siblings
+    /// allowed), as {(u, v): (old, new)} with u <= v and the edge's weight in each forest (None:
+    /// not in it), sorted by (u, v).
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PySpanningForest>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let d = PyDict::new(py);
+        for (u, v, old, new) in py.detach(move || a.diff(&b)).py()? {
+            d.set_item((&*u, &*v), (old, new))?;
+        }
+        Ok(d)
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }

@@ -336,9 +336,13 @@ each way, and counting writes rather than distinct labels bounds what an update 
 converts however often it rewrites a label. Updates below the threshold (local edits and
 mid-sized improvements) never pay for a conversion.
 
-**Distance diff.** `Paths.diff` walks both label tries and skips subtrees shared by pointer, so its
-cost is proportional to the unshared label-trie nodes (32 labels each) plus sorting the output; for
-an index produced by a rebuild nothing is shared and the walk is `O(N)`.
+**Differences of indexes.** `Paths.diff` walks both label tries and skips subtrees shared by pointer,
+so its cost is proportional to the unshared label-trie nodes (32 labels each) plus sorting the
+output; for an index produced by a rebuild nothing is shared and the walk is `O(N)`. The other
+indexes compare their per-node tries in the same way and drop slots whose answer is the same (a
+moved k-order position, a changed depth). In a spanning forest a re-rooted path holds its edges at
+their other ends, so the two weights of an edge are matched by its endpoints. For the components
+see [connectivity](#connectivity).
 
 ## Connectivity
 
@@ -370,9 +374,20 @@ then unioned as usual, and no target component can be larger than the old compon
 inserted edges. A disconnecting removal, a removed node with an edge to another node or an exhausted
 budget rebuilds with a reason.
 
+**Names and differences.** The root of a component also stores the member with the smallest ID, which
+names the component (`representative`): a build finds it in one more pass over the nodes, and a union
+keeps the smaller of the two. `Components.diff` lists the nodes whose component has another name. For
+such a node some union-find entry on the path to its root differs between the two versions, and the
+first one belongs to a node of the same old and the same new component, because the links that lead
+to it are the same in both. So the entries that differ, `u` of them, give every pair of an old and a
+new component with a renamed node in common, in `O(u log n)` trie reads, and the smaller component of
+each such pair is read from the adjacency of its version. No component is read twice, so a difference
+never costs more than a pass over both versions.
+
 ## Strongly connected components (incremental)
 
-A persistent disjoint-set forest (union by size, no path compression) whose roots store a
+A persistent disjoint-set forest (union by size, no path compression) whose roots store the smallest
+member, as [above](#connectivity) (`StrongComponents.diff` works like `Components.diff`), a
 *topological label* and a label *span*: every arc between two components goes from a smaller to a
 larger label, and each component owns the interval `[label, label + span)`. Builds run Tarjan's
 algorithm and space components `2^32` apart. Each multi-node component may also keep, in two more
@@ -445,8 +460,10 @@ in neither tree, nothing changes. If it is `y`'s out-tree arc, `y` takes another
 in `C` (an arc that is neither removed nor a pending insertion) with `level_out(w) < level_out(y)`;
 if it is `x`'s in-tree arc, `x` takes a successor with a lower in-level. Levels never change, so
 every member keeps a valid parent and the certificate proves `C` strongly connected again; each
-repair reads one adjacency list, `O(deg)`. When no such neighbor exists, or `C` has no
-certificate, a bidirectional BFS restricted to `C` looks for another path `x ⇝ y`. Repairs and
+repair reads one adjacency list, `O(deg)`, but of a hub no more than half of what is left of the
+budget below allows. When it finds no such neighbor, or `C` has no
+certificate, a bidirectional BFS restricted to `C` looks for another path `x ⇝ y`, always on the
+side that will have examined fewer entries, as in the connectivity index. Repairs and
 searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries. If every
 removed arc of `C` is covered, `C` is still strongly connected: without a certificate because any
 path through a removed arc can be rerouted; with one by induction over the levels — a member whose

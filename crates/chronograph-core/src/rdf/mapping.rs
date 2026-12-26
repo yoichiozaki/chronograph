@@ -223,7 +223,8 @@ struct Folds {
     annotated: Vec<(usize, Arc<Attrs>)>,
 }
 
-/// Folds annotations into attributes.
+/// Folds annotations into attributes, except for those with `keep(reifier, triple it annotates)`,
+/// whose triples stay triples.
 ///
 /// A blank node `r` is folded into the attributes of the triple `s p o` of graph `g` when: `r`
 /// occurs only as a subject, in `g` only (never as an object, inside a triple term or as a graph
@@ -232,7 +233,7 @@ struct Folds {
 /// least one such triple; and no other blank node satisfies all this for the same triple. The
 /// attributes are the literal values (see [`literal_to_value`]) keyed by
 /// [`iri_to_key`] of the predicates.
-fn fold(quads: &Labelled<'_>) -> Folds {
+fn fold(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -> bool) -> Folds {
     let mut elsewhere: HashSet<Arc<str>> = HashSet::new();
     for q in &quads.blank {
         mark_blanks(&q.object, &mut elsewhere);
@@ -241,7 +242,7 @@ fn fold(quads: &Labelled<'_>) -> Folds {
         }
     }
     // The quads of a subject follow each other.
-    let mut candidates: HashMap<usize, Vec<(Range<usize>, Attrs)>> = HashMap::new();
+    let mut candidates: HashMap<usize, Vec<(Range<usize>, Attrs, bool)>> = HashMap::new();
     let mut next = quads.ground.len();
     for rows in quads.blank.chunk_by(|a, b| a.subject == b.subject) {
         let at = next..next + rows.len();
@@ -251,13 +252,18 @@ fn fold(quads: &Labelled<'_>) -> Folds {
             && let Some((asserted, attrs)) = annotation(rows)
             && let Some(annotated) = quads.position(&asserted)
         {
-            candidates.entry(annotated).or_default().push((at, attrs));
+            let kept = keep(&rows[0].subject, &asserted);
+            candidates
+                .entry(annotated)
+                .or_default()
+                .push((at, attrs, kept));
         }
     }
     let mut folds = Folds::default();
     for (annotated, mut list) in candidates {
-        if list.len() == 1 {
-            let (rows, attrs) = list.pop().expect("one candidate");
+        if list.len() == 1
+            && let Some((rows, attrs, false)) = list.pop()
+        {
             folds.removed.extend(rows);
             folds.annotated.push((annotated, Arc::new(attrs)));
         }
@@ -371,7 +377,7 @@ pub(crate) fn standardize_apart(a: &Snapshot, b: &Snapshot) -> HashMap<Arc<str>,
 }
 
 /// The record of a parallel edge of weight 1 without attributes, shared by all of them.
-fn plain_record() -> Value {
+pub(crate) fn plain_record() -> Value {
     static PLAIN: OnceLock<Value> = OnceLock::new();
     PLAIN
         .get_or_init(|| record(1, Arc::new(Attrs::new())))
@@ -432,7 +438,12 @@ impl Numbers {
 /// What a snapshot of `quads` holds: a node for every subject and object, and an edge for every pair
 /// of them with a triple, whose attributes are the parallel-edge records by edge key.
 pub(crate) fn content(quads: &Labelled<'_>) -> Content {
-    let folds = fold(quads);
+    content_unless(quads, |_, _| false)
+}
+
+/// [`content`], but the triples of a reifier stay triples if `keep(reifier, triple it annotates)`.
+pub(crate) fn content_unless(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -> bool) -> Content {
+    let folds = fold(quads, keep);
     let mut removed = folds.removed.into_iter().peekable();
     let mut annotated = folds.annotated.into_iter().peekable();
     // The records of parallel edges with attributes, after the plain one.
@@ -645,12 +656,6 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
 pub(crate) fn snapshot_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
     unfold_quads(snapshot.state(), &snapshot.names())
-}
-
-/// The quads of the dataset the working state of a workspace holds (see [`unfold_quads`]).
-pub(crate) fn workspace_quads(g: &Graph) -> Result<Vec<Quad>> {
-    require_rdf_graph(g.is_directed(), g.is_multigraph())?;
-    unfold_quads(&g.state, &g.names_view())
 }
 
 /// The quads of the dataset a directed multigraph holds, in no particular order (without

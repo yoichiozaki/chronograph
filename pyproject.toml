@@ -84,6 +84,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 "scripts/bench_report.py" = ["RUF001"]
 "scripts/bench_python.py" = ["RUF001"]
 "scripts/bench_library.py" = ["RUF001"]
+"scripts/bench_interop.py" = ["RUF001"]
 # Place names and lanes ("Hakodate–Aomori", "Tokyo → Kyoto") are typeset on purpose.
 "examples/resilience_lab/*.py" = ["RUF001", "RUF002", "RUF003"]
 
@@ -91,9 +92,12 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 strict = true
 python_version = "3.11"
 
-# NetworkX and NumPy are optional dependencies (only used by the interop helpers and their
-# tests), and SciPy and owlrl are optional test oracles; NetworkX, SciPy and owlrl have no inline
-# types.
+# NetworkX, NumPy and PyArrow are optional dependencies (only used by the interop helpers and their
+# tests), and SciPy, owlrl, Polars and pandas are optional test oracles; all but NumPy and Polars
+# have no inline types.
 [[tool.mypy.overrides]]
-module = ["networkx", "networkx.*", "numpy", "numpy.*", "scipy", "scipy.*", "owlrl", "owlrl.*"]
+module = [
+    "networkx", "networkx.*", "numpy", "numpy.*", "scipy", "scipy.*", "owlrl", "owlrl.*",
+    "pyarrow", "pyarrow.*", "polars", "polars.*", "pandas", "pandas.*",
+]
 ignore_missing_imports = true

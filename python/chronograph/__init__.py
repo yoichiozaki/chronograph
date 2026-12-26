@@ -33,6 +33,7 @@ leaves all objects unchanged.
 
 from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
 from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
+from chronograph._arrow import ArrowTables, from_arrow, to_arrow
 from chronograph._errors import (
     AttributeNotFoundError,
     ChronographError,
@@ -80,8 +81,10 @@ from chronograph._native import (
     Components,
     CoreNumbers,
     Datalog,
+    DatalogChanges,
     Diff,
     Dominators,
+    GcReport,
     Graph,
     LocalIndex,
     MaxFlow,
@@ -131,6 +134,7 @@ from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
+    "ArrowTables",
     "AttrInput",
     "AttrValue",
     "AttributeNotFoundError",
@@ -142,6 +146,7 @@ __all__ = [
     "ConvergenceError",
     "CoreNumbers",
     "Datalog",
+    "DatalogChanges",
     "Diff",
     "Dominators",
     "DuplicateAttributeError",
@@ -150,6 +155,7 @@ __all__ = [
     "EdgeExistsError",
     "EdgeNotFoundError",
     "ExecuteResult",
+    "GcReport",
     "Graph",
     "GraphKindError",
     "IndexMismatchError",
@@ -213,6 +219,7 @@ __all__ = [
     "dominator_tree",
     "dominators",
     "execute",
+    "from_arrow",
     "from_edges",
     "from_networkx",
     "generators",
@@ -238,6 +245,7 @@ __all__ = [
     "standing_query",
     "strong_components",
     "strongly_connected_components",
+    "to_arrow",
     "to_networkx",
     "topological_sort",
     "triangles",

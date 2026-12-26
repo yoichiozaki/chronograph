@@ -267,12 +267,16 @@ pub fn load_into(
 /// * a triple that both have (in the same graph) stays one triple, and one that both annotate
 ///   keeps both annotations, as the triples of two reifiers instead of attributes;
 /// * nodes, triples and annotations that the document does not concern are not touched, so
-///   committing gives the triple-level change.
+///   committing gives the triple-level change. That includes what RDF does not see, such as weights
+///   and the attributes of nodes, as in an [update](crate::sparql::update).
+///
+/// The cost follows the document and the blank nodes connected to its own, not the workspace. (The
+/// first append with a blank node to a workspace makes an index of the places of blank nodes, which
+/// the workspace keeps.)
 ///
 /// All or nothing: on error the workspace and its uncommitted changes are as before. Errors as for
-/// [`load_into`], and as for [`serialize`] if the workspace holds something that is not RDF.
-/// `options.work_limit` bounds the labelling of all blank nodes, those of the workspace included.
-/// An append reads the whole workspace once.
+/// [`load_into`]. `options.work_limit` bounds the labelling of the blank nodes that the document
+/// brings or concerns.
 ///
 /// ```
 /// use chronograph_core::Graph;
@@ -294,8 +298,10 @@ pub fn append_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let document = parse_dataset(text, format, options.base.as_deref())?;
-    let held = Dataset::from_quads(mapping::workspace_quads(graph)?);
-    replace_dataset(graph, held.merge(document), options.work_limit)
+    if graph.node_count() == 0 {
+        return replace_dataset(graph, document, options.work_limit);
+    }
+    crate::sparql::append(graph, &document, options.work_limit)
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the

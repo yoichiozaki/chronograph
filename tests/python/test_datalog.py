@@ -4,8 +4,10 @@ Random version histories (insertions, deletions, attribute changes, branches) co
 index version, advanced under both policies and evaluated fresh, with pure-Python oracles:
 transitive closure by breadth-first search (and with ``cg.algorithms.transitive_closure`` and,
 when installed, NetworkX), same generation by enumerating walks, a negation and an aggregate
-evaluated from their definitions. Explanations are checked step by step: every step is a fact
-that holds and every rule step an instance of its rule whose premises hold, without cycles.
+evaluated from their definitions. The change feeds between any two of the versions are compared
+with the differences of the oracles' relations. Explanations are checked step by step: every step
+is a fact that holds and every rule step an instance of its rule whose premises hold, without
+cycles.
 """
 
 from __future__ import annotations
@@ -93,6 +95,20 @@ def expected(s: cg.Snapshot) -> dict[str, set[tuple[object, ...]]]:
 
 def as_sets(d: cg.Datalog) -> dict[str, set[tuple[object, ...]]]:
     return {name: set(d.relation(name)) for name in d.relations()}
+
+
+Relations = dict[str, set[tuple[object, ...]]]
+
+
+def check_changes(test: unittest.TestCase, old: tuple[cg.Datalog, Relations], new: tuple[cg.Datalog, Relations]) -> int:
+    """The feed from one version to another lists the facts that only one of their models has, in
+    the order of ``relation``. Returns how many there are."""
+    (a, before), (b, after) = old, new
+    found = a.changes(b)
+    test.assertEqual(found.version_id, b.version_id)
+    test.assertEqual(found.added, {name: [f for f in b.relation(name) if f not in before[name]] for name in after})
+    test.assertEqual(found.removed, {name: [f for f in a.relation(name) if f not in after[name]] for name in after})
+    return sum(len(facts) for side in (found.added, found.removed) for facts in side.values())
 
 
 def random_edit(g: cg.Graph, rng: random.Random, n: int) -> None:
@@ -188,6 +204,7 @@ class DatalogTest(unittest.TestCase):
         self.assertTrue(d.contains("t", ("a", ["x", 1.5, None])))
 
     def test_random_histories_match_the_definitions(self) -> None:
+        listed = 0
         for seed in range(6):
             rng = random.Random(seed)
             directed = seed % 2 == 0
@@ -200,6 +217,7 @@ class DatalogTest(unittest.TestCase):
             con = cg.datalog(base, PROGRAM)
             self.assertEqual(as_sets(dyn), expected(base))
             versions = [(base, dyn, con)]
+            models = [expected(base)]
             for step in range(12):
                 parent = versions[rng.randrange(len(versions))]
                 w = parent[0].branch()
@@ -220,6 +238,13 @@ class DatalogTest(unittest.TestCase):
                     self.assertEqual(steps[0]["fact"], fact)
                     check_explanation(d, s, steps)
                 versions.append((s, d, c))
+                models.append(want)
+                # To and from the parent, and any other version: an ancestor or on another branch.
+                for i in (versions.index(parent), rng.randrange(len(versions))):
+                    old, new = (rng.choice(versions[i][1:]), models[i]), (rng.choice((d, c)), want)
+                    listed += check_changes(self, old, new)
+                    check_changes(self, new, old)
+        self.assertGreater(listed, 500)
 
     def test_transitive_closure_matches_other_implementations(self) -> None:
         rng = random.Random(7)
@@ -357,6 +382,7 @@ class DatalogTest(unittest.TestCase):
             }
             s = load(cg.Graph(directed=True, multigraph=True), quads)
             d = cg.datalog(s, program, policy="dynamic")
+            seen = [(d, expected(s))]
             for step in range(20):
                 ours = edited(quads, rng)
                 target = load(s.branch(), ours)
@@ -376,6 +402,42 @@ class DatalogTest(unittest.TestCase):
                 self.assertEqual(as_sets(d), want, (seed, step))
                 self.assertEqual(as_sets(cg.datalog(s, program)), want, (seed, step))
                 self.assertEqual(d.mode, "incremental", (seed, step, d.stats["reason"]))
+                for old in (seen[-1], rng.choice(seen)):
+                    check_changes(self, old, (d, want))
+                    check_changes(self, (d, want), old)
+                seen.append((d, want))
+
+    def test_changes_between_versions(self) -> None:
+        program = 'tag(X, T) :- attr(X, "tag", T).\nlone(X) :- node(X), !edge(_, X), !edge(X, _).\norigin("home").'
+        g = cg.Graph(directed=True)
+        g.add_node("a", {"tag": ["x", {"deep": 1}]})
+        g.add_nodes(["b", "c"])
+        base = g.commit("base")
+        g.set_node_attr("a", "tag", ["x", {"deep": 2}])
+        g.add_edge("a", "b", 1)
+        left = cg.datalog(g.commit("left"), program)
+        other = base.branch()
+        other.set_node_attr("b", "tag", 2**63 - 1)
+        old = cg.datalog(base, program, policy="dynamic")
+        right = old.at(other.commit("right"))
+        found = old.changes(left)
+        assert_type(found, cg.DatalogChanges)
+        self.assertEqual(found.version_id, left.version_id)
+        self.assertEqual(found.added, {"lone": [], "origin": [], "tag": [("a", ["x", {"deep": 2}])]})
+        self.assertEqual(found.removed, {"lone": [("a",), ("b",)], "origin": [], "tag": [("a", ["x", {"deep": 1}])]})
+        self.assertEqual(repr(found), f"DatalogChanges(version_id='{left.version_id}', added=1, removed=3)")
+        self.assertEqual(found, old.with_policy("conservative").changes(left))
+        self.assertNotEqual(found, left.changes(old))
+        # Two versions on different branches; and from a version to itself.
+        self.assertEqual(right.changes(left).removed["tag"], [("a", ["x", {"deep": 1}]), ("b", 2**63 - 1)])
+        nothing = left.changes(left)
+        self.assertEqual((nothing.added, nothing.removed), ({"lone": [], "origin": [], "tag": []},) * 2)
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different programs"):
+            old.changes(cg.datalog(base, program + " "))
+        with self.assertRaises(cg.LineageError):
+            old.changes(cg.datalog(cg.Graph(directed=True).commit(), program))
+        with self.assertRaises(TypeError):
+            old.changes(base)  # type: ignore[arg-type]
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)

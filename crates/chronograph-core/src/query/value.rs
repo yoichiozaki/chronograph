@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-use super::syntax::BinOp;
+use super::syntax::{BinOp, MAX_DEPTH};
 use crate::attrs::{Attrs, Value};
+use crate::bigint::BigInt;
 use crate::error::{Error, Result};
+use crate::rational::Rational;
 
 /// A value during evaluation: attribute values plus nodes and edges, identified by the node
 /// numbers of the graph view being read (see [`super::view::GraphView`]); an edge is `(tail,
@@ -94,6 +96,29 @@ impl V {
         }
     }
 
+    /// The levels of lists and maps in the value.
+    pub(crate) fn depth(&self) -> usize {
+        let deepest = match self {
+            V::List(items) => items.iter().map(V::depth).max(),
+            V::Map(map) => map.values().map(V::depth).max(),
+            _ => return 0,
+        };
+        1 + deepest.unwrap_or(0)
+    }
+
+    /// The value as an element of a list or a map that a statement builds: an error if it would
+    /// nest more than [`MAX_DEPTH`] levels deep. A statement could otherwise wrap a value once
+    /// per clause (`WITH [x] AS x ...`) until the code that walks values runs out of stack.
+    pub(crate) fn inner(self) -> Result<V> {
+        if self.depth() < MAX_DEPTH {
+            Ok(self)
+        } else {
+            Err(err(format!(
+                "lists and maps may nest at most {MAX_DEPTH} levels deep"
+            )))
+        }
+    }
+
     /// The value as an attribute value: `None` for a node, a relationship or a list or map
     /// holding one (they cannot be stored).
     pub(crate) fn to_attr(&self) -> Option<Value> {
@@ -129,6 +154,132 @@ pub(crate) fn float_to_int(f: f64) -> Option<i64> {
     (-TWO_POW_63..TWO_POW_63)
         .contains(&f)
         .then(|| f.trunc() as i64)
+}
+
+/// The integer part of the decimal number `s`, computed on its digits, if it is an `i64`; `None`
+/// also for text that is not a number. The syntax is that of `f64`: a sign, digits with a decimal
+/// point among, before or after them, and an exponent.
+pub(crate) fn decimal_to_int(s: &str) -> Option<i64> {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let sign = |s: &'_ str| match s.as_bytes().first() {
+        Some(b'-') => (true, 1),
+        Some(b'+') => (false, 1),
+        _ => (false, 0),
+    };
+    let (negative, skip) = sign(s);
+    let s = &s[skip..];
+    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+        None => (s, 0),
+        Some((mantissa, e)) => {
+            let (down, skip) = sign(e);
+            let e = &e[skip..];
+            if e.is_empty() || !digits(e) {
+                return None;
+            }
+            // Far outside the range of any mantissa, the value of the exponent does not matter.
+            let e = e.parse::<i64>().unwrap_or(i64::MAX);
+            (mantissa, if down { -e } else { e })
+        }
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.len() + fraction.len() == 0 || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let all = || whole.bytes().chain(fraction.bytes());
+    let Some(first) = all().position(|b| b != b'0') else {
+        return Some(0);
+    };
+    // The digits from the first that is not 0 up to the decimal point, wherever the exponent
+    // puts it.
+    let count = (whole.len() as i64 - first as i64).saturating_add(exponent);
+    if count > 19 {
+        return None;
+    }
+    let taken = all().skip(first).chain(std::iter::repeat(b'0'));
+    let magnitude = taken
+        .take(count.max(0) as usize)
+        .fold(0u64, |n, b| n * 10 + u64::from(b - b'0'));
+    if negative {
+        0i64.checked_sub_unsigned(magnitude)
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// The sum of `values`, all numbers. Integers are added exactly (an i128 holds any realistic
+/// number of i64 values), floats on their own, so that integer cancellation is never lost to
+/// rounding.
+pub(crate) fn sum(values: &[V]) -> Result<V> {
+    let mut ints: i128 = 0;
+    let mut floats = None;
+    for v in values {
+        match v {
+            V::Int(i) => {
+                let total = ints.checked_add(i128::from(*i));
+                ints = total.ok_or_else(|| err("sum() overflows"))?;
+            }
+            V::Float(x) => floats = Some(floats.unwrap_or(0.0) + x),
+            _ => unreachable!("numbers only"),
+        }
+    }
+    match floats {
+        Some(floats) => Ok(V::Float(ints as f64 + floats)),
+        None => i64::try_from(ints)
+            .map(V::Int)
+            .map_err(|_| err("sum() overflows 64-bit integers")),
+    }
+}
+
+/// The arithmetic mean of `values`, all numbers: the float nearest to the exact mean, whatever
+/// their order and size. Infinities and NaN among them give what adding those gives. `None`
+/// without values.
+pub(crate) fn mean(values: &[V]) -> Option<f64> {
+    // The sums of the integers m of the values m * 2^e, by e. An m has at most 64 bits, so an
+    // i128 holds any realistic number of them.
+    let mut sums: BTreeMap<i64, i128> = BTreeMap::new();
+    let mut unbounded = None;
+    for v in values {
+        let (m, e) = match v {
+            V::Int(i) => (*i, 0),
+            V::Float(x) if x.is_finite() => scaled(*x),
+            V::Float(x) => {
+                unbounded = Some(unbounded.unwrap_or(0.0) + x);
+                continue;
+            }
+            _ => unreachable!("numbers only"),
+        };
+        *sums.entry(e).or_default() += i128::from(m);
+    }
+    if values.is_empty() || unbounded.is_some() {
+        return unbounded;
+    }
+    let least = sums.keys().next().copied().unwrap_or(0);
+    let total = sums.iter().fold(BigInt::zero(), |total, (e, m)| {
+        &total + &BigInt::from(*m).shl((e - least) as u64)
+    });
+    let count = BigInt::from(values.len());
+    let (total, count) = if least < 0 {
+        (total, count.shl(least.unsigned_abs()))
+    } else {
+        (total.shl(least as u64), count)
+    };
+    Rational::new(total, count).ok().map(|mean| mean.to_f64())
+}
+
+/// A finite float as `m * 2^e`, with an odd `m` or 0.
+fn scaled(x: f64) -> (i64, i64) {
+    let bits = x.to_bits();
+    let (exponent, fraction) = ((bits >> 52) & 0x7ff, bits & ((1 << 52) - 1));
+    let (m, e) = match exponent {
+        0 => (fraction, -1074),
+        _ => (fraction | 1 << 52, exponent as i64 - 1075),
+    };
+    if m == 0 {
+        return (0, 0);
+    }
+    let zeros = m.trailing_zeros();
+    let m = (m >> zeros) as i64;
+    (if x < 0.0 { -m } else { m }, e + i64::from(zeros))
 }
 
 /// Exact order of an integer and a float (NaN after every number).
@@ -211,6 +362,77 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => cmp_numbers(a, b),
         _ => rank(a).cmp(&rank(b)),
     }
+}
+
+/// The place of the type of an attribute value in the order of [`cmp_with`].
+fn stored_rank(v: &Value) -> u8 {
+    match v {
+        Value::Map(_) => 0,
+        Value::List(_) => 1,
+        Value::Str(_) => 2,
+        Value::Bool(_) => 3,
+        Value::Int(_) | Value::Float(_) => 4,
+        Value::Null => 5,
+    }
+}
+
+/// Whether the values are of the same type, a number being an integer or a float.
+pub(crate) fn same_type(a: &Value, b: &Value) -> bool {
+    stored_rank(a) == stored_rank(b)
+}
+
+/// The order of [`cmp_total`] for attribute values.
+pub(crate) fn cmp_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
+            cmp_numbers(&V::from_value(a), &V::from_value(b))
+        }
+        (Value::List(x), Value::List(y)) => {
+            let first = x.iter().zip(y.iter()).map(|(p, q)| cmp_values(p, q));
+            let first = first.into_iter().find(|o| o.is_ne());
+            first.unwrap_or_else(|| x.len().cmp(&y.len()))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            let entries = x.iter().zip(y.iter());
+            let first = entries
+                .map(|((kx, vx), (ky, vy))| {
+                    let keys = kx.as_bytes().cmp(ky.as_bytes());
+                    keys.then_with(|| cmp_values(vx, vy))
+                })
+                .find(|o| o.is_ne());
+            first.unwrap_or_else(|| x.len().cmp(&y.len()))
+        }
+        _ => stored_rank(a).cmp(&stored_rank(b)),
+    }
+}
+
+/// A number that never decreases in the order of [`cmp_values`], so that values with different
+/// ones compare like them: the type, and the first bytes of a string or a number as a float.
+pub(crate) fn value_prefix(v: &Value) -> u64 {
+    let float = |x: f64| -> u64 {
+        if x.is_nan() {
+            return u64::MAX >> 3;
+        }
+        // The bits of floats are in the order of their magnitude (-0.0 counts as 0.0).
+        let bits = (x + 0.0).to_bits();
+        (if x < 0.0 { !bits } else { bits | 1 << 63 }) >> 3
+    };
+    let within = match v {
+        Value::Str(s) => {
+            let mut first = [0; 8];
+            let n = s.len().min(7);
+            first[1..=n].copy_from_slice(&s.as_bytes()[..n]);
+            u64::from_be_bytes(first)
+        }
+        Value::Bool(b) => u64::from(*b),
+        Value::Int(i) => float(*i as f64),
+        Value::Float(x) => float(*x),
+        Value::Null | Value::List(_) | Value::Map(_) => 0,
+    };
+    u64::from(stored_rank(v)) << 61 | within
 }
 
 /// [`cmp_with`] ordering nodes by their numbers: a consistent order for grouping and `DISTINCT`
@@ -297,7 +519,7 @@ pub(crate) fn equal(a: &V, b: &V) -> Option<bool> {
 
 /// The outcome of comparing two values with `<`, `<=`, `>` or `>=` (null aside).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Order {
+enum Order {
     /// The values are ordered this way.
     Is(Ordering),
     /// Numbers that are not ordered, because one is NaN: every inequality is false.
@@ -309,7 +531,7 @@ pub(crate) enum Order {
 /// element: the first pair that is not equal decides, a pair that cannot be compared makes the
 /// result null, and after an equal prefix the shorter list is smaller (unlike the total order of
 /// `ORDER BY`, where null sorts last and NaN after every number).
-pub(crate) fn compare(a: &V, b: &V) -> Option<Order> {
+fn compare(a: &V, b: &V) -> Option<Order> {
     match (a, b) {
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => {
             if matches!(a, V::Float(x) if x.is_nan()) || matches!(b, V::Float(x) if x.is_nan()) {
@@ -330,6 +552,23 @@ pub(crate) fn compare(a: &V, b: &V) -> Option<Order> {
             Some(Order::Is(x.len().cmp(&y.len())))
         }
         _ => None,
+    }
+}
+
+/// `a op b` for a comparison `op`, null (`None`) if it is undecided.
+pub(crate) fn related(op: BinOp, a: &V, b: &V) -> Option<bool> {
+    match op {
+        BinOp::Eq => equal(a, b),
+        BinOp::Ne => equal(a, b).map(|e| !e),
+        _ => compare(a, b).map(|o| match o {
+            Order::Unordered => false,
+            Order::Is(o) => match op {
+                BinOp::Lt => o == Ordering::Less,
+                BinOp::Le => o != Ordering::Greater,
+                BinOp::Gt => o == Ordering::Greater,
+                _ => o != Ordering::Less,
+            },
+        }),
     }
 }
 
@@ -363,18 +602,22 @@ pub(crate) fn has_label(attrs: Option<&Attrs>, label: &str) -> bool {
 /// The labels of a node with attributes `attrs`: its `label` attribute if it is a string, then
 /// the strings of its `labels` list attribute, each once.
 pub(crate) fn labels(attrs: Option<&Attrs>) -> Vec<Arc<str>> {
+    let get = |key| attrs.and_then(|m| m.get(key));
+    node_labels(get("label"), get("labels"))
+}
+
+/// [`labels`] from the two attributes.
+pub(crate) fn node_labels(label: Option<&Value>, labels: Option<&Value>) -> Vec<Arc<str>> {
     let mut out = Vec::new();
-    if let Some(m) = attrs {
-        if let Some(Value::Str(s)) = m.get("label") {
-            out.push(s.clone());
-        }
-        if let Some(Value::List(items)) = m.get("labels") {
-            for item in items.iter() {
-                if let Value::Str(s) = item
-                    && !out.contains(s)
-                {
-                    out.push(s.clone());
-                }
+    if let Some(Value::Str(s)) = label {
+        out.push(s.clone());
+    }
+    if let Some(Value::List(items)) = labels {
+        for item in items.iter() {
+            if let Value::Str(s) = item
+                && !out.contains(s)
+            {
+                out.push(s.clone());
             }
         }
     }
@@ -393,7 +636,88 @@ pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {
     )
 }
 
-pub(crate) fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
+/// Whether `x op ...` has the value `x` whatever comes after: `false AND ...`, `true OR ...`. An
+/// error if a logical operator cannot take `x`.
+pub(crate) fn decides(op: BinOp, x: &V) -> Result<bool> {
+    Ok(match op {
+        BinOp::And => truth(x, "AND")? == Some(false),
+        BinOp::Or => truth(x, "OR")? == Some(true),
+        BinOp::Xor => {
+            truth(x, "XOR")?;
+            false
+        }
+        _ => false,
+    })
+}
+
+/// `x op y`.
+#[inline(never)]
+pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
+    match op {
+        // Three-valued logic: null is undecided.
+        BinOp::And => {
+            let (x, y) = (truth(&x, "AND")?, truth(&y, "AND")?);
+            Ok(bool_or_null(match (x, y) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }))
+        }
+        BinOp::Or => {
+            let (x, y) = (truth(&x, "OR")?, truth(&y, "OR")?);
+            Ok(bool_or_null(match (x, y) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }))
+        }
+        BinOp::Xor => {
+            let (x, y) = (truth(&x, "XOR")?, truth(&y, "XOR")?);
+            Ok(bool_or_null(x.zip(y).map(|(p, q)| p != q)))
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            Ok(bool_or_null(related(op, &x, &y)))
+        }
+        BinOp::In => match y {
+            V::Null => Ok(V::Null),
+            V::List(items) => {
+                let mut unknown = false;
+                for item in &items {
+                    match equal(&x, item) {
+                        Some(true) => return Ok(V::Bool(true)),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                }
+                Ok(if unknown { V::Null } else { V::Bool(false) })
+            }
+            other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
+        },
+        BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => match (x, y) {
+            (V::Str(x), V::Str(y)) => Ok(V::Bool(match op {
+                BinOp::StartsWith => x.starts_with(&*y),
+                BinOp::EndsWith => x.ends_with(&*y),
+                _ => x.contains(&*y),
+            })),
+            _ => Ok(V::Null),
+        },
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arithmetic(op, x, y),
+    }
+}
+
+/// `-x`.
+pub(crate) fn negated(x: &V) -> Result<V> {
+    match x {
+        V::Null => Ok(V::Null),
+        V::Int(i) => Ok(V::Int(
+            i.checked_neg().ok_or_else(|| err("integer overflow"))?,
+        )),
+        V::Float(f) => Ok(V::Float(-f)),
+        other => Err(err(format!("cannot negate a {}", other.type_name()))),
+    }
+}
+
+fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
     let overflow = || err("integer overflow");
     Ok(match (op, a, b) {
         (_, V::Null, _) | (_, _, V::Null) => V::Null,
@@ -402,11 +726,11 @@ pub(crate) fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
             V::List(x)
         }
         (BinOp::Add, V::List(mut x), y) => {
-            x.push(y);
+            x.push(y.inner()?);
             V::List(x)
         }
         (BinOp::Add, x, V::List(mut y)) => {
-            y.insert(0, x);
+            y.insert(0, x.inner()?);
             V::List(y)
         }
         (BinOp::Add, V::Str(x), V::Str(y)) => V::Str(format!("{x}{y}").into()),

@@ -17,6 +17,10 @@
 //! (`from_bytes`), as an import of its parallel edges into a new multigraph (`add_nodes` and
 //! `add_parallel_edges`) and by loading the N-Triples document into a branch of a version that
 //! lacks every hundredth of its lines (`load_into`, which changes only what differs).
+//!
+//! `appends` adds documents to branches of the snapshot (`append_into`): one person, a blank node with
+//! a name and a link from an entity, then a second one, and a dataset of a hundredth of its size; and
+//! the whole dataset to a workspace of one triple. The results equal the merge of the datasets.
 
 use std::time::Instant;
 
@@ -158,6 +162,43 @@ fn builds(s: &Snapshot, text: &str, reps: usize) -> Value {
     })
 }
 
+/// Times appends to branches of `s`, the snapshot of `data`.
+fn appends(s: &Snapshot, data: &Dataset, entities: usize, reps: usize) -> Value {
+    let options = ParseOptions::default();
+    let append = |g: &mut Graph, doc: &str| {
+        let t = Instant::now();
+        rdf::append_into(g, doc, Format::NTriples, &options).expect("a valid document");
+        seconds(t)
+    };
+    let person = |name| format!("_:p <{EX}name> \"{name}\" .\n<{EX}entity/0> <{EX}knows> _:p .\n");
+    let part = dataset(entities.div_ceil(100)).to_nquads();
+    let part = part.replace(&format!("<{EX}entity/"), &format!("<{EX}more/"));
+    let single = format!("<{EX}a> <{EX}b> <{EX}c> .");
+    let (mut first, mut second, mut some, mut all) = (vec![], vec![], vec![], vec![]);
+    for _ in 0..reps {
+        let mut g = s.branch();
+        first.push(append(&mut g, &person("Ann")));
+        second.push(append(&mut g, &person("Ben")));
+        drop(g);
+        let mut g = s.branch();
+        some.push(append(&mut g, &part));
+        let more = rdf::parse_dataset(&part, Format::NTriples, None).expect("a valid document");
+        let expected = rdf::from_dataset(&data.clone().merge(more), None, "").expect("a dataset");
+        assert_eq!(g.commit("").content_digest(), expected.content_digest());
+        let mut g = Graph::new_multi(true);
+        rdf::load_into(&mut g, &single, Format::NTriples, &options).expect("a triple");
+        all.push(append(&mut g, &data.to_nquads()));
+        assert_eq!(g.commit("").node_count(), s.node_count() + 2);
+    }
+    let of = |times: Vec<f64>| json!({ "median_s": median(times.clone()), "seconds": times });
+    json!({
+        "first_person": of(first),
+        "second_person": of(second),
+        "hundredth": of(some),
+        "everything_to_one_triple": of(all),
+    })
+}
+
 /// Runs the benchmark: `rdf [--entities N] [--rep N] [--out FILE]`.
 pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
     let (mut entities, mut reps, mut out) = (200_000usize, 3usize, None);
@@ -184,7 +225,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
         .expect("prefix");
     let mut results = Vec::new();
     let mut digests = Vec::new();
-    let mut others = Value::Null;
+    let (mut others, mut appended) = (Value::Null, Value::Null);
     for format in [Format::NTriples, Format::Turtle] {
         let text = rdf::write(&data, format, &prefixes).map_err(|e| e.to_string())?;
         let (mut quads_s, mut parse_s, mut write_s) = (Vec::new(), Vec::new(), Vec::new());
@@ -218,6 +259,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
         digests.push(s.content_digest_hex());
         if format == Format::NTriples {
             others = builds(&s, &text, reps);
+            appended = appends(&s, &data, entities, reps);
         }
         let n = data.len() as f64;
         let (q, p, w) = (
@@ -252,6 +294,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
             "digest": digests[0],
             "results": results,
             "builds": others,
+            "appends": appended,
         }),
         out,
     ))

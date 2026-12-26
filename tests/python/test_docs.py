@@ -3,8 +3,9 @@
 in order, like a notebook, so a page can build on its earlier examples. Tracebacks point at the
 Markdown line of the failing statement.
 
-Blocks that import NetworkX are skipped when it is not installed, unless
-``CHRONOGRAPH_REQUIRE_NETWORKX=1`` (set by ``scripts/verify.py`` and CI).
+Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas) are left
+out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1`` or ``CHRONOGRAPH_REQUIRE_ARROW=1`` (set by
+``scripts/verify.py`` and CI) demands it. So the blocks after them must not build on them.
 """
 
 from __future__ import annotations
@@ -22,8 +23,15 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = [ROOT / "README.md", ROOT / "python" / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 FENCE = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
-HAVE_NETWORKX = importlib.util.find_spec("networkx") is not None
-REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
+#: The optional packages, how a block that needs one is told by a name in it, and the variable that
+#: demands the package.
+OPTIONAL = {
+    "networkx": (re.compile(r"networkx\b"), "CHRONOGRAPH_REQUIRE_NETWORKX"),
+    "rdflib": (re.compile(r"rdflib\b"), "CHRONOGRAPH_REQUIRE_NETWORKX"),
+    "pyarrow": (re.compile(r"\b(pyarrow|from_arrow|to_arrow)\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+    "polars": (re.compile(r"\bpolars\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+    "pandas": (re.compile(r"\bpandas\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+}
 
 
 def blocks(path: Path) -> list[tuple[int, str]]:
@@ -180,10 +188,13 @@ class Documentation(unittest.TestCase):
             with self.subTest(page=path.name):
                 namespace: dict[str, object] = {"__name__": f"docs_{path.stem.replace('-', '_')}"}
                 for line, code in found:
-                    if "networkx" in code and not HAVE_NETWORKX:
-                        if REQUIRE_NETWORKX:
-                            self.fail(f"{path.name}:{line} needs networkx, which is not installed")
-                        break
+                    needed = [package for package, (name, _) in OPTIONAL.items() if name.search(code)]
+                    missing = [package for package in needed if importlib.util.find_spec(package) is None]
+                    for package in missing:
+                        if os.environ.get(OPTIONAL[package][1]) == "1":
+                            self.fail(f"{path.name}:{line} needs {package}, which is not installed")
+                    if missing:
+                        continue
                     with contextlib.redirect_stdout(io.StringIO()):
                         exec(compile("\n" * (line - 1) + code, str(path), "exec"), namespace)
 

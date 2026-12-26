@@ -159,24 +159,6 @@ pub(crate) fn advance(
     })
 }
 
-/// `paths_changes`: the nodes whose distance differs between two shortest-path indexes of the
-/// same source, as `[node, distance in the first, distance in the second]`.
-pub(crate) fn paths_changes(p: &ShortestPaths, other: &ShortestPaths) -> Result<Json, ApiError> {
-    let distance = |d: Option<u128>| d.map_or(Json::Null, uint);
-    Ok(Json::Arr(
-        p.diff(other)?
-            .into_iter()
-            .map(|(node, old, new)| {
-                Json::Arr(vec![
-                    Json::Str(node.to_string()),
-                    distance(old),
-                    distance(new),
-                ])
-            })
-            .collect(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use crate::Session;
@@ -649,5 +631,36 @@ mod tests {
             let e = err(&mut s, request);
             assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         }
+    }
+
+    #[test]
+    fn components_changes_lists_the_nodes_whose_component_has_another_name() {
+        let mut s = Session::new();
+        ring(&mut s);
+        ok(&mut s, r#"{"op":"index","snapshot":1,"kind":"components"}"#);
+        let r = ok(
+            &mut s,
+            r#"{"op":"advance","parent":1,"indexes":[2],"commits":[{"edits":[
+                {"op":"remove_edge","u":"a","v":"d"},{"op":"remove_edge","u":"a","v":"f"},
+                {"op":"remove_edge","u":"c","v":"d"}]}]}"#,
+        );
+        let cut = int(list(r.at("indexes"))[0].at("index"));
+        let changes = |s: &mut Session, a: i128, b: i128| {
+            let op = format!(r#"{{"op":"components_changes","index":{a},"other":{b}}}"#);
+            ok(s, &op).to_text()
+        };
+        let split = r#"[["d","a","d"],["e","a","d"],["f","a","d"]]"#;
+        assert_eq!(changes(&mut s, 2, cut), split);
+        assert_eq!(changes(&mut s, cut, cut), "[]");
+        let read = ok(
+            &mut s,
+            &format!(r#"{{"op":"index_read","index":{cut},"node":"f"}}"#),
+        );
+        assert_eq!(
+            read.to_text(),
+            r#"{"component_size":3,"representative":"d"}"#
+        );
+        let e = err(&mut s, r#"{"op":"components_changes","index":2,"other":1}"#);
+        assert_eq!(e.at("name"), &Json::Str("HandleError".into()));
     }
 }

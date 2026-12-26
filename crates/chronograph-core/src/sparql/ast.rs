@@ -1,12 +1,13 @@
-//! The abstract syntax of SPARQL 1.1 queries and updates, as the parser produces it.
+//! The abstract syntax of SPARQL queries and updates, as the parser produces it.
 //!
 //! Prefixed names are expanded and relative IRIs resolved while parsing, so every IRI here is
 //! absolute. Blank nodes of graph patterns become hidden variables named `_:label` (labels the
-//! query wrote) or `_:#n` (anonymous ones), which cannot clash with query variables.
+//! query wrote) or `_:#n` (anonymous ones), which cannot clash with query variables. Reified
+//! triples and annotations are written out as the triples they stand for.
 
 use std::sync::Arc;
 
-use crate::rdf::{Iri, Term};
+use crate::rdf::{Iri, Term, Triple};
 
 /// A variable name (without `?` or `$`); hidden variables start with `_:`.
 pub(crate) type Var = Arc<str>;
@@ -18,8 +19,11 @@ pub(crate) enum TermPat {
     Var(Var),
     /// A blank node of a template (a fresh blank node per solution), by label.
     Blank(Arc<str>),
-    /// An IRI or a literal.
+    /// An IRI, a literal or a triple term.
     Term(Term),
+    /// A triple term with a variable or a blank node in it, or one that RDF does not have because
+    /// its subject is a literal or a triple term.
+    Triple(Arc<TemplateTriple>),
 }
 
 impl TermPat {
@@ -27,6 +31,44 @@ impl TermPat {
         match self {
             TermPat::Var(v) => Some(v),
             _ => None,
+        }
+    }
+
+    /// The triple term `<<( subject predicate object )>>`.
+    pub(crate) fn triple(subject: TermPat, predicate: TermPat, object: TermPat) -> TermPat {
+        match (subject, predicate, object) {
+            (TermPat::Term(s), TermPat::Term(Term::Iri(p)), TermPat::Term(o))
+                if s.is_resource() =>
+            {
+                TermPat::Term(Term::from(Triple::unchecked(s, p, o)))
+            }
+            (subject, predicate, object) => TermPat::Triple(Arc::new(TemplateTriple {
+                subject,
+                predicate,
+                object,
+            })),
+        }
+    }
+
+    /// How many levels of triple terms this has (see [`Term::nesting`]).
+    pub(crate) fn nesting(&self) -> usize {
+        match self {
+            TermPat::Term(t) => t.nesting(),
+            TermPat::Triple(t) => 1 + t.object.nesting(),
+            TermPat::Var(_) | TermPat::Blank(_) => 0,
+        }
+    }
+
+    /// Calls `f` with every variable, also inside triple terms.
+    pub(crate) fn each_var<'a>(&'a self, f: &mut dyn FnMut(&'a Var)) {
+        match self {
+            TermPat::Var(v) => f(v),
+            TermPat::Triple(t) => {
+                for part in [&t.subject, &t.predicate, &t.object] {
+                    part.each_var(f);
+                }
+            }
+            TermPat::Blank(_) | TermPat::Term(_) => {}
         }
     }
 }
@@ -61,7 +103,19 @@ pub(crate) struct TriplePattern {
     pub(crate) object: TermPat,
 }
 
-/// A triple of a template (CONSTRUCT, INSERT, DELETE): the predicate is a variable or an IRI.
+impl TriplePattern {
+    /// Calls `f` with every variable (hidden ones included), also inside triple terms.
+    pub(crate) fn each_var<'a>(&'a self, f: &mut dyn FnMut(&'a Var)) {
+        self.subject.each_var(f);
+        if let Pred::Var(v) = &self.predicate {
+            f(v);
+        }
+        self.object.each_var(f);
+    }
+}
+
+/// A triple of a template (CONSTRUCT, INSERT, DELETE) or of a triple term: the predicate is a
+/// variable or an IRI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TemplateTriple {
     pub(crate) subject: TermPat,
@@ -132,7 +186,7 @@ pub(crate) enum ArithOp {
     Div,
 }
 
-/// Built-in functions (section 17.4), by name.
+/// Built-in functions (section 17.4 of SPARQL 1.1 and of SPARQL 1.2), by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Builtin {
     Str,
@@ -184,6 +238,15 @@ pub(crate) enum Builtin {
     IsLiteral,
     IsNumeric,
     Regex,
+    LangDir,
+    StrLangDir,
+    HasLang,
+    HasLangDir,
+    Triple,
+    Subject,
+    Predicate,
+    Object,
+    IsTriple,
 }
 
 impl Builtin {
@@ -242,6 +305,15 @@ impl Builtin {
             "ISLITERAL" => (IsLiteral, 1, Some(1)),
             "ISNUMERIC" => (IsNumeric, 1, Some(1)),
             "REGEX" => (Regex, 2, Some(3)),
+            "LANGDIR" => (LangDir, 1, Some(1)),
+            "STRLANGDIR" => (StrLangDir, 3, Some(3)),
+            "HASLANG" => (HasLang, 1, Some(1)),
+            "HASLANGDIR" => (HasLangDir, 1, Some(1)),
+            "TRIPLE" => (Triple, 3, Some(3)),
+            "SUBJECT" => (Subject, 1, Some(1)),
+            "PREDICATE" => (Predicate, 1, Some(1)),
+            "OBJECT" => (Object, 1, Some(1)),
+            "ISTRIPLE" => (IsTriple, 1, Some(1)),
             _ => return None,
         })
     }
@@ -268,17 +340,21 @@ pub(crate) struct Aggregate {
     pub(crate) separator: Option<String>,
 }
 
-/// An expression.
+/// An expression. A chain of operators is one node, however long it is, so the depth of the
+/// tree is bounded by the nesting of the text (see `parser::MAX_NESTING`).
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
     Var(Var),
     Term(Term),
-    Or(Box<Expr>, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
+    /// `a || b || ...`.
+    Or(Vec<Expr>),
+    /// `a && b && ...`.
+    And(Vec<Expr>),
     Not(Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     In(Box<Expr>, Vec<Expr>, bool),
-    Arith(ArithOp, Box<Expr>, Box<Expr>),
+    /// `a + b - ...` or `a * b / ...`, from left to right.
+    Arith(Box<Expr>, Vec<(ArithOp, Expr)>),
     Neg(Box<Expr>),
     Plus(Box<Expr>),
     Bound(Var),
@@ -307,9 +383,15 @@ impl Expr {
     pub(crate) fn visit(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Or(a, b) | Expr::And(a, b) | Expr::Cmp(_, a, b) | Expr::Arith(_, a, b) => {
+            Expr::Cmp(_, a, b) => {
                 a.visit(f);
                 b.visit(f);
+            }
+            Expr::Arith(a, rest) => {
+                a.visit(f);
+                for (_, e) in rest {
+                    e.visit(f);
+                }
             }
             Expr::Not(a) | Expr::Neg(a) | Expr::Plus(a) => a.visit(f),
             Expr::In(a, list, _) => {
@@ -318,7 +400,7 @@ impl Expr {
                     e.visit(f);
                 }
             }
-            Expr::Builtin(_, args) | Expr::Function(_, args) => {
+            Expr::Or(args) | Expr::And(args) | Expr::Builtin(_, args) | Expr::Function(_, args) => {
                 for e in args {
                     e.visit(f);
                 }
@@ -329,18 +411,6 @@ impl Expr {
             | Expr::Exists(..)
             | Expr::Aggregate(_) => {}
         }
-    }
-
-    /// The variables the expression mentions outside aggregates and `EXISTS` patterns, in order
-    /// of first mention.
-    pub(crate) fn vars(&self, out: &mut Vec<Var>) {
-        self.visit(&mut |e| {
-            if let Expr::Var(v) | Expr::Bound(v) = e
-                && !out.contains(v)
-            {
-                out.push(v.clone());
-            }
-        });
     }
 }
 
@@ -387,8 +457,11 @@ pub(crate) struct Query {
     pub(crate) form: Form,
     pub(crate) dataset: Option<DatasetClause>,
     pub(crate) pattern: Group,
-    pub(crate) group_by: Vec<(Expr, Option<Var>)>,
-    pub(crate) having: Vec<Expr>,
+    /// The grouping conditions, each with the variable it is assigned to (`AS ?var`) and the
+    /// byte offset of that variable.
+    pub(crate) group_by: Vec<(Expr, Option<(Var, usize)>)>,
+    /// The conditions of `HAVING` with their byte offsets.
+    pub(crate) having: Vec<(Expr, usize)>,
     pub(crate) order_by: Vec<OrderCondition>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: u64,
@@ -408,7 +481,14 @@ pub(crate) enum GraphTarget {
     All,
 }
 
-/// One operation of an update request.
+/// An operation of an update request and the base IRI in effect for it (for `IRI()`).
+#[derive(Clone, Debug)]
+pub(crate) struct Operation {
+    pub(crate) op: UpdateOp,
+    pub(crate) base: Option<String>,
+}
+
+/// What an operation of an update request does.
 #[derive(Clone, Debug)]
 pub(crate) enum UpdateOp {
     InsertData(Vec<QuadPattern>),

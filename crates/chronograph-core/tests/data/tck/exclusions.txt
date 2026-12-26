@@ -1,6 +1,7 @@
 # Scenarios of the vendored openCypher TCK that are expected to fail, one per line:
 # `Feature [n] Title => category: details`. The runner (crates/chronograph-core/tests/tck.rs)
-# fails when a listed scenario passes or an unlisted one fails, so this list is exact.
+# fails when a listed scenario passes, or fails for another reason than its category's, and when
+# an unlisted one fails, so this list is exact.
 
 Create3 [7] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Create4 [1] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
@@ -32,6 +33,7 @@ Merge7 [4] => attribute model: labels and relationship types are the attributes 
 Merge7 [5] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
 Quantifier1 [8] => named paths: path values and named patterns (p = ...) are not supported
 Quantifier1 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier1 [15] => type errors: raised when a row reaches the expression, not before the statement runs
 Quantifier10 [1] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Quantifier10 [2] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Quantifier10 [4] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
@@ -48,10 +50,13 @@ Quantifier12 [4] => nondeterminism: rand() is not supported (results depend only
 Quantifier12 [5] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Quantifier2 [8] => named paths: path values and named patterns (p = ...) are not supported
 Quantifier2 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier2 [16] => type errors: raised when a row reaches the expression, not before the statement runs
 Quantifier3 [8] => named paths: path values and named patterns (p = ...) are not supported
 Quantifier3 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier3 [15] => type errors: raised when a row reaches the expression, not before the statement runs
 Quantifier4 [8] => named paths: path values and named patterns (p = ...) are not supported
 Quantifier4 [9] => named paths: path values and named patterns (p = ...) are not supported
+Quantifier4 [15] => type errors: raised when a row reaches the expression, not before the statement runs
 Quantifier9 [1] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Quantifier9 [2] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Quantifier9 [3] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
@@ -99,3 +104,4 @@ WithOrderBy2 [19] => temporal values: date and time values and functions are not
 WithOrderBy2 [20] => temporal values: date and time values and functions are not supported
 WithOrderBy4 [13] => grouping: ORDER BY after aggregation may aggregate the rows of each group (documented rule of RETURN)
 WithOrderBy4 [14] => grouping: ORDER BY after aggregation may aggregate the rows of each group (documented rule of RETURN)
+WithOrderBy4 [20] => grouping: ORDER BY after aggregation may use an expression equal to an item (documented rule of RETURN), so what fails is only that the item has no name

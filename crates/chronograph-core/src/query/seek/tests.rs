@@ -1,0 +1,690 @@
+//! Statements that look nodes up, against the same statements that try every node.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::super::matcher::probes::TRIED;
+use super::super::{execute, query};
+use super::probes::{DENSE, FOUND, LIMIT, SCAN};
+use crate::attrs::Value;
+use crate::graph::{Graph, Snapshot};
+
+type Params = BTreeMap<String, Value>;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+
+    fn pick<'a, T: ?Sized>(&mut self, from: &[&'a T]) -> &'a T {
+        from[self.below(from.len())]
+    }
+}
+
+/// How a statement finds nodes and reads the graph.
+#[derive(Clone, Copy, Debug)]
+struct Way {
+    scan: bool,
+    dense: bool,
+    /// The number of adjacency lists that it may read by handles.
+    limit: u64,
+}
+
+/// The first is the oracle: it tries every node, and reads the dense adjacency. The last one
+/// starts over on that in the middle of most statements.
+const WAYS: [Way; 5] = [
+    Way {
+        scan: true,
+        dense: true,
+        limit: 0,
+    },
+    Way {
+        scan: true,
+        dense: false,
+        limit: u64::MAX,
+    },
+    Way {
+        scan: false,
+        dense: true,
+        limit: 0,
+    },
+    Way {
+        scan: false,
+        dense: false,
+        limit: u64::MAX,
+    },
+    Way {
+        scan: false,
+        dense: false,
+        limit: 3,
+    },
+];
+
+impl Way {
+    fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        SCAN.set(self.scan);
+        DENSE.set(Some(self.dense));
+        LIMIT.set(Some(self.limit));
+        let out = f();
+        SCAN.set(false);
+        DENSE.set(None);
+        LIMIT.set(None);
+        out
+    }
+}
+
+/// Writes statements. Many raise an error on some nodes, so that it shows whether a lookup keeps
+/// a statement from getting there.
+struct Writer {
+    rng: Rng,
+    /// The variables in scope: nodes (or null), and anything else.
+    nodes: Vec<String>,
+    values: Vec<String>,
+    count: usize,
+}
+
+const KEYS: [&str; 3] = ["x", "x", "y"];
+const LABELS: [&str; 6] = ["L", "L", "L", "M", "M", "Rare"];
+const OPERANDS: [&str; 30] = [
+    "0",
+    "1",
+    "1",
+    "1",
+    "1",
+    "2",
+    "2",
+    "2",
+    "3",
+    "1.0",
+    "2.5",
+    "-0.0",
+    "9007199254740993",
+    "'a'",
+    "'ab'",
+    "'abc'",
+    "''",
+    "true",
+    "null",
+    "[1, 2]",
+    "[1.0, 2]",
+    "[1, null]",
+    "{k: 1}",
+    "$nan",
+    "$big",
+    "$list",
+    "$text",
+    "$null",
+    "1 / 0",
+    "1 + 1",
+];
+
+fn params() -> Params {
+    let list = vec![Value::Int(1), "ab".into(), Value::Null, Value::Float(2.5)];
+    let all = [
+        ("nan", Value::Float(f64::NAN)),
+        ("big", Value::Float(9_007_199_254_740_992.0)),
+        ("list", Value::from(list)),
+        ("text", "a".into()),
+        ("null", Value::Null),
+    ];
+    all.map(|(k, v)| (k.to_owned(), v)).into()
+}
+
+/// The values of the attributes: of every type, and close to the operands.
+fn stored() -> Vec<Value> {
+    let map = BTreeMap::from([(Arc::from("k"), Value::Int(1))]);
+    let mut out: Vec<Value> = [0, 1, 1, 1, 2, 2, 3, 9_007_199_254_740_993]
+        .map(Value::Int)
+        .to_vec();
+    let floats = [-0.0, 1.0, 2.5, f64::NAN, 9_007_199_254_740_992.0];
+    out.extend(floats.map(Value::Float));
+    out.extend(["a", "ab", "ab", "abc", "b", ""].map(Value::from));
+    out.extend([Value::Bool(true), Value::Bool(false)]);
+    out.push(Value::from(vec![Value::Int(1), Value::Int(2)]));
+    out.push(Value::from(vec![Value::Int(1), Value::Null]));
+    out.push(Value::Map(Arc::new(map)));
+    out
+}
+
+impl Writer {
+    fn chance(&mut self, one_in: usize) -> bool {
+        self.rng.below(one_in) == 0
+    }
+
+    fn fresh(&mut self) -> String {
+        self.count += 1;
+        format!("v{}", self.count)
+    }
+
+    fn node(&mut self) -> Option<String> {
+        let n = self.nodes.len();
+        (n > 0).then(|| self.nodes[self.rng.below(n)].clone())
+    }
+
+    fn operand(&mut self) -> String {
+        let n = self.values.len();
+        if n > 0 && self.chance(3) {
+            let value = self.values[self.rng.below(n)].clone();
+            return if self.chance(8) {
+                format!("{value}.y")
+            } else {
+                value
+            };
+        }
+        if self.chance(6)
+            && let Some(a) = self.node()
+        {
+            return format!("{a}.{}", self.rng.pick(&KEYS));
+        }
+        self.rng.pick(&OPERANDS).to_owned()
+    }
+
+    /// The checks of a pattern node; `created` leaves out what cannot be created.
+    fn checks(&mut self, created: bool) -> String {
+        let mut out = String::new();
+        for _ in 0..[0, 0, 0, 1, 1, 1, 2][self.rng.below(7)] {
+            out += &format!(":{}", self.rng.pick(&LABELS));
+        }
+        if self.chance(5) || created {
+            let x = self.operand();
+            out += &format!(" {{x: {x}");
+            if self.chance(4) {
+                let y = self.operand();
+                out += &format!(", y: {y}");
+            }
+            out += "}";
+        }
+        out
+    }
+
+    fn pattern_node(&mut self) -> String {
+        let var = match self.rng.below(8) {
+            0 | 1 => self.node().unwrap_or_default(),
+            2 => String::new(),
+            // A variable that may hold anything.
+            3 if self.chance(4) && !self.values.is_empty() => {
+                let i = self.rng.below(self.values.len());
+                self.values[i].clone()
+            }
+            _ => {
+                let var = self.fresh();
+                self.nodes.push(var.clone());
+                var
+            }
+        };
+        let checks = self.checks(false);
+        format!("({var}{checks})")
+    }
+
+    fn pattern(&mut self) -> String {
+        let mut out = self.pattern_node();
+        for _ in 0..[0, 0, 1, 1, 1, 2][self.rng.below(6)] {
+            let name = if self.chance(4) {
+                self.fresh()
+            } else {
+                String::new()
+            };
+            let types = self.rng.pick(&["", "", ":T", ":T", ":S", ":T|S"]);
+            let hops = self.rng.pick(&["", "", "", "", "*1..2", "*0..1", "*2"]);
+            let props = self.rng.pick(&["", "", "", "", "", "", " {w: 1}"]);
+            let rel = format!("[{name}{types}{hops}{props}]");
+            let node = self.pattern_node();
+            out += &match self.rng.below(3) {
+                0 => format!("-{rel}->{node}"),
+                1 => format!("<-{rel}-{node}"),
+                _ => format!("-{rel}-{node}"),
+            };
+        }
+        out
+    }
+
+    fn condition(&mut self, a: &str) -> String {
+        let key = self.rng.pick(&KEYS);
+        let (x, y) = (self.operand(), self.operand());
+        let label = self.rng.pick(&LABELS);
+        match self.rng.below(24) {
+            0..4 => format!("{a}.{key} = {x}"),
+            4 => format!("{x} = {a}.{key}"),
+            5 | 6 => format!("{a}.{key} {} {x}", self.rng.pick(&["<", "<=", ">", ">="])),
+            7 => format!("{x} {} {a}.{key}", self.rng.pick(&["<", "<=", ">", ">="])),
+            8 => format!("{x} < {a}.{key} <= {y}"),
+            9 | 10 => format!("{a}.{key} IN [{x}, {y}, 2]"),
+            11 => format!("{a}.{key} IN $list"),
+            12 => format!("{a}.{key} IN {x}"),
+            13 => format!("{a}.{key} STARTS WITH {x}"),
+            14 => format!("{a}.{key} STARTS WITH 'a'"),
+            15 => format!("{a}:{label}"),
+            16 => format!("id({a}) = 'n{}'", self.rng.below(14)),
+            17 => format!("id({a}) IN ['n1', 'n5', {x}, 'zz']"),
+            18 => format!("{a}.{key} <> {x}"),
+            19 => format!("{a}.{key} IS NOT NULL"),
+            20 => format!("(NOT {a}.{key} = {x} OR {a}:{label})"),
+            // These raise an error for some values.
+            21 => format!("{a}.{key} + 1 > 1"),
+            22 => format!("{a}.{key}"),
+            _ => format!("exists(({a})-->(:{label}))"),
+        }
+    }
+
+    fn filter(&mut self) -> String {
+        let n = [0, 0, 1, 1, 1, 2, 3][self.rng.below(7)];
+        let nodes: Vec<String> = (0..n).filter_map(|_| self.node()).collect();
+        let all: Vec<String> = nodes.iter().map(|a| self.condition(a)).collect();
+        if all.is_empty() {
+            return String::new();
+        }
+        format!(" WHERE {}", all.join(" AND "))
+    }
+
+    fn reading(&mut self) -> String {
+        match self.rng.below(10) {
+            0 => {
+                let items: Vec<String> = (0..3).map(|_| self.operand()).collect();
+                let var = self.fresh();
+                self.values.push(var.clone());
+                format!("UNWIND [{}] AS {var} ", items.join(", "))
+            }
+            1 => {
+                let page = self.rng.pick(&["", " LIMIT 2", " SKIP 1 LIMIT 3"]);
+                format!("WITH *{page} ")
+            }
+            i => {
+                let optional = if i == 2 { "OPTIONAL " } else { "" };
+                let mut patterns = self.pattern();
+                if self.chance(4) {
+                    patterns += &format!(", {}", self.pattern());
+                }
+                let filter = self.filter();
+                format!("{optional}MATCH {patterns}{filter} ")
+            }
+        }
+    }
+
+    fn writing(&mut self) -> String {
+        let checks = self.checks(true);
+        let (x, y) = (self.operand(), self.operand());
+        let (key, label) = (self.rng.pick(&KEYS), self.rng.pick(&LABELS));
+        let bound = self.node();
+        match (self.rng.below(12), bound) {
+            (0 | 1, _) => {
+                let var = self.fresh();
+                self.nodes.push(var.clone());
+                format!("CREATE ({var}{checks}) ")
+            }
+            (2, Some(a)) => format!("MERGE ({a})-[:T]->({checks}) "),
+            (3, Some(a)) => format!("SET {a}.{key} = {x} "),
+            (4, Some(a)) => format!("SET {a}:{label} "),
+            (5, Some(a)) => format!("REMOVE {a}:{label} "),
+            (6, Some(a)) => format!("REMOVE {a}.{key} "),
+            (7, Some(a)) if self.chance(2) => format!("DETACH DELETE {a} "),
+            (8, _) => {
+                format!("FOREACH (i IN [{x}, {y}, 1] | MERGE (:{label} {{{key}: i}})) ")
+            }
+            _ => {
+                let var = self.fresh();
+                let set = match self.rng.below(4) {
+                    0 => format!("ON CREATE SET {var}.{key} = {x} "),
+                    1 => format!("ON MATCH SET {var}.{key} = {x} "),
+                    _ => String::new(),
+                };
+                self.nodes.push(var.clone());
+                format!("MERGE ({var}{checks}) {set}")
+            }
+        }
+    }
+
+    fn end(&mut self) -> String {
+        if self.nodes.is_empty() && self.values.is_empty() {
+            return "RETURN count(*)".into();
+        }
+        let page = self
+            .rng
+            .pick(&["", "", " LIMIT 1", " LIMIT 4", " SKIP 2 LIMIT 5"]);
+        format!("RETURN {}*{page}", self.rng.pick(&["", "", "DISTINCT "]))
+    }
+
+    /// A statement, which changes the graph if `writes` is set.
+    fn statement(&mut self, writes: bool) -> String {
+        self.nodes.clear();
+        self.values.clear();
+        let mut out = String::new();
+        if !writes || self.chance(2) {
+            for i in 0..[1, 1, 2, 2, 3][self.rng.below(5)] {
+                // Keeps the rows from multiplying.
+                if i > 1 || i > 0 && self.chance(2) {
+                    out += "WITH * LIMIT 3 ";
+                }
+                out += &self.reading();
+            }
+        }
+        if writes {
+            out += &self.writing();
+            if self.chance(2) {
+                out += "WITH * ";
+                out += &self.reading();
+            }
+            if self.chance(3) {
+                out += &self.writing();
+            }
+        }
+        out + &self.end()
+    }
+}
+
+/// A graph whose ID order is not the order in which its nodes came.
+fn graph(rng: &mut Rng) -> Graph {
+    let mut g = match rng.below(6) {
+        0 => Graph::new_multi(true),
+        i => Graph::new(i > 1),
+    };
+    let values = stored();
+    let n = 3 + rng.below(6);
+    for i in 0..n {
+        let id = format!("n{}", (i * 5 + 3) % 14);
+        let mut attrs: Vec<(&str, Value)> = Vec::new();
+        for key in ["x", "y"] {
+            if rng.below(4) > 0 {
+                attrs.push((key, values[rng.below(values.len())].clone()));
+            }
+        }
+        match rng.below(6) {
+            0..3 => attrs.push(("label", rng.pick(&LABELS).into())),
+            3 => attrs.push(("labels", Value::from(vec!["L".into(), "M".into()]))),
+            4 => attrs.push(("label", Value::Int(1))),
+            _ => {}
+        }
+        g.add_node_with_attrs(&id, attrs).unwrap();
+    }
+    let ids: Vec<Arc<str>> = g.commit("nodes").nodes();
+    for _ in 0..n / 2 + rng.below(2 * n) {
+        let (u, v) = (&ids[rng.below(n)], &ids[rng.below(n)]);
+        if g.has_edge(u, v) {
+            continue;
+        }
+        let mut attrs = vec![("type", Value::from(rng.pick(&["T", "S"])))];
+        if rng.below(3) == 0 {
+            attrs.push(("w", Value::Int(1)));
+        }
+        if g.is_multigraph() {
+            g.add_parallel_edge(u, v, None, 1, attrs).unwrap();
+        } else {
+            g.add_edge_with_attrs(u, v, 1, attrs).unwrap();
+        }
+    }
+    g
+}
+
+fn verify(g: &mut Graph) {
+    let state = g.with_lookups(&[]);
+    state.lookups.verify(&state, &g.lineage);
+}
+
+/// What a query gives, or its error.
+fn answer(s: &Snapshot, text: &str, params: &Params) -> String {
+    match query(s, text, params) {
+        Ok(r) => format!("{:?} {:?}", r.columns, r.rows),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+fn cases(default: u64) -> u64 {
+    let cases = std::env::var("CHRONOGRAPH_LOOKUP_CASES").ok();
+    cases.map_or(default, |n| n.parse().expect("a number"))
+}
+
+#[test]
+fn queries_with_lookups_answer_like_scans() {
+    let params = params();
+    let (mut rows, mut errors) = (0, 0);
+    FOUND.set(0);
+    for seed in 1..=cases(400) {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        // Each way has versions of its own, so that none reads what another one prepared.
+        let versions: Vec<Snapshot> = WAYS
+            .iter()
+            .map(|_| graph(&mut Rng(rng.0)).commit("graph"))
+            .collect();
+        let mut writer = Writer {
+            rng: Rng(rng.0 ^ 0xA5A5),
+            nodes: Vec::new(),
+            values: Vec::new(),
+            count: 0,
+        };
+        for i in 0..25 {
+            let text = writer.statement(false);
+            let mut answers = WAYS.iter().zip(&versions).map(|(way, s)| {
+                // A version without the dense adjacency that an earlier statement left.
+                let s = if i % 5 == 0 { &s.without_history() } else { s };
+                way.run(|| answer(s, &text, &params))
+            });
+            let expected = answers.next().unwrap();
+            for (way, answer) in WAYS[1..].iter().zip(answers) {
+                assert_eq!(answer, expected, "seed {seed}, {way:?}: {text}");
+            }
+            if expected.starts_with('[') {
+                rows += usize::from(!expected.ends_with(" []"));
+            } else {
+                errors += 1;
+            }
+        }
+        rng.below(2);
+    }
+    let found = FOUND.get();
+    // (Three ways look nodes up.)
+    assert!(
+        rows > 2500 && errors > 700 && found > 10_000,
+        "{rows} with rows, {errors} errors, {found} lookups"
+    );
+}
+
+#[test]
+fn statements_with_lookups_change_the_graph_like_scans() {
+    let params = params();
+    let (mut changed, mut errors) = (0, 0);
+    FOUND.set(0);
+    for seed in 1..=cases(400) {
+        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let start = graph(&mut Rng(rng.0));
+        let state = rng.0;
+        let mut workspaces: Vec<Graph> = WAYS.iter().map(|_| graph(&mut Rng(state))).collect();
+        drop(start);
+        let mut writer = Writer {
+            rng: Rng(rng.0 ^ 0x5A5A),
+            nodes: Vec::new(),
+            values: Vec::new(),
+            count: 0,
+        };
+        for i in 0..12 {
+            let writes = rng.below(5) > 0;
+            let text = writer.statement(writes);
+            let mut answers = WAYS.iter().zip(&mut workspaces).map(|(way, g)| {
+                let answer = way.run(|| execute(g, &text, &params));
+                verify(g);
+                match answer {
+                    Ok(r) => format!("{:?} {:?} {:?}", r.columns, r.rows, r.counters),
+                    Err(e) => format!("{e:?}"),
+                }
+            });
+            let expected = answers.next().unwrap();
+            for (way, answer) in WAYS[1..].iter().zip(answers) {
+                assert_eq!(answer, expected, "seed {seed}, {way:?}: {text}");
+            }
+            if expected.starts_with('[') {
+                changed += usize::from(writes);
+            } else {
+                errors += 1;
+            }
+            if i % 4 == 3 {
+                // The workspace goes on from its version, or a branch of it does.
+                let own = rng.below(2) == 0;
+                let mut digests = Vec::new();
+                for g in &mut workspaces {
+                    let s = g.commit("step");
+                    digests.push(s.content_digest());
+                    if own {
+                        *g = s.branch();
+                    }
+                }
+                assert!(
+                    digests.iter().all(|d| *d == digests[0]),
+                    "seed {seed}: {text}"
+                );
+            }
+        }
+    }
+    let found = FOUND.get();
+    assert!(
+        changed > 1500 && errors > 500 && found > 5000,
+        "{changed} changes, {errors} errors, {found} lookups"
+    );
+}
+
+/// The rows of `text` and the number of nodes that its patterns tried.
+fn tried(s: &Snapshot, text: &str) -> (usize, usize) {
+    TRIED.with(|t| t.set(0));
+    let rows = query(s, text, &params()).unwrap().rows.len();
+    (rows, TRIED.with(Cell::get))
+}
+
+#[test]
+fn lookups_try_only_what_they_find() {
+    let n = 1000;
+    let mut g = Graph::directed();
+    for i in 0..n {
+        let label = if i % 100 == 0 { "Rare" } else { "Common" };
+        let attrs = [
+            ("x", Value::Int(i)),
+            ("name", Value::from(format!("name{i:03}"))),
+            ("label", label.into()),
+        ];
+        g.add_node_with_attrs(&format!("n{i}"), attrs).unwrap();
+    }
+    for i in 0..n {
+        let to = format!("n{}", (i + 1) % n);
+        g.add_edge(&format!("n{i}"), &to, 1).unwrap();
+    }
+    let s = g.commit("ring");
+    // (rows, nodes tried)
+    for (text, expected) in [
+        ("MATCH (a {x: 7}) RETURN a", (1, 1)),
+        ("MATCH (a) WHERE a.x = 7 RETURN a", (1, 1)),
+        ("MATCH (a) WHERE 7.0 = a.x RETURN a", (1, 1)),
+        ("MATCH (a) WHERE a.x = 'seven' RETURN a", (0, 0)),
+        ("MATCH (a) WHERE a.missing = 7 RETURN a", (0, 0)),
+        ("MATCH (a) WHERE id(a) = 'n7' RETURN a", (1, 1)),
+        (
+            "MATCH (a) WHERE id(a) IN ['n7', 'n8', 'none'] RETURN a",
+            (2, 2),
+        ),
+        ("MATCH (a) WHERE a.x IN [7, 8, 8.0, null] RETURN a", (2, 2)),
+        ("MATCH (a) WHERE a.x >= 990 RETURN a", (10, 10)),
+        ("MATCH (a) WHERE 990 <= a.x < 995 RETURN a", (5, 5)),
+        ("MATCH (a) WHERE a.x > 'text' RETURN a", (0, 0)),
+        (
+            "MATCH (a) WHERE a.name STARTS WITH 'name99' RETURN a",
+            (10, 10),
+        ),
+        ("MATCH (a:Rare) RETURN a", (10, 10)),
+        ("MATCH (a) WHERE a:Rare RETURN a", (10, 10)),
+        ("MATCH (a:Rare {x: 100}) RETURN a", (1, 1)),
+        // The rarest check counts, wherever it is.
+        ("MATCH (a:Common) WHERE a.x = 7 RETURN a", (1, 1)),
+        ("MATCH (a:Common) WHERE a.x = 100 RETURN a", (0, 1)),
+        // The start and its neighbor for each.
+        ("MATCH (a {x: 7})-->(b) RETURN b", (1, 2)),
+        // Back from the end of the pattern: again the start and its neighbor.
+        ("MATCH (a)-->(b {x: 7}) RETURN a", (1, 2)),
+        ("MATCH (a)-->()-->(b {x: 7}) RETURN a", (1, 3)),
+        ("MATCH (a)<--(b {x: 7}) RETURN a", (1, 2)),
+        ("MATCH (a:Common)-->(b {x: 7}) RETURN a", (1, 2)),
+        ("MATCH (b {x: 7}) MATCH (a)-->(b) RETURN a", (1, 3)),
+        ("MATCH (b {x: 7}), (a)-->(b) RETURN a", (1, 3)),
+        // The operand comes from the row.
+        ("UNWIND [7, 8, 9] AS x MATCH (a {x: x}) RETURN a", (3, 3)),
+        (
+            "MATCH (a {x: 7}) MATCH (b) WHERE b.x = a.x + 1 RETURN b",
+            (1, 2),
+        ),
+        // A page and EXISTS need the first ones only.
+        ("MATCH (a:Common) RETURN a LIMIT 1", (1, 1)),
+        ("MATCH (a:Rare) RETURN a LIMIT 3", (3, 3)),
+        (
+            "MATCH (a {x: 7}) WHERE EXISTS { MATCH (b:Rare) } RETURN a",
+            (1, 2),
+        ),
+        // Not a lookup, and one that would leave most nodes.
+        ("MATCH (a) WHERE a.x + 0 = 7 RETURN a", (1, 1000)),
+        ("MATCH (a) WHERE a.x >= 100 RETURN a", (900, 1000)),
+    ] {
+        assert_eq!(tried(&s, text), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_lookup_does_not_hide_the_errors_of_other_nodes() {
+    let mut g = Graph::directed();
+    for (id, x, y) in [("a", 1, 1), ("b", 2, 2)] {
+        let y = Value::Int(y);
+        g.add_node_with_attrs(id, [("x", Value::Int(x)), ("y", y)])
+            .unwrap();
+    }
+    g.add_node_with_attrs("c", [("x", Value::from("text"))])
+        .unwrap();
+    g.add_edge("b", "c", 1).unwrap();
+    let s = g.commit("mixed");
+    let ask = |text: &str| query(&s, text, &params()).map(|r| r.rows.len());
+    // `c.x - 1` is an error, whatever its `y` is: the check that raises it comes first.
+    assert!(ask("MATCH (a) WHERE a.x - 1 = 0 AND a.y = 1 RETURN a").is_err());
+    // The other way around no node with that `y` raises it.
+    assert_eq!(
+        ask("MATCH (a) WHERE a.y = 1 AND a.x - 1 = 0 RETURN a").unwrap(),
+        1
+    );
+    // The error of an operand needs a node to get there.
+    assert!(ask("MATCH (a) WHERE a.y = 1 / 0 RETURN a").is_err());
+    assert_eq!(ask("MATCH (a:None) WHERE a.y = 1 / 0 RETURN a").unwrap(), 0);
+    assert!(ask("MATCH (a) WHERE a.y IN 1 RETURN a").is_err());
+    // The properties of a pattern node are checked before whether it is the bound one, here on `c`.
+    assert!(ask("MATCH (a {y: 1}) MATCH (b)-->(a {x: 1 / 0}) RETURN b").is_err());
+    // A variable that a pattern uses may hold anything if it got its value elsewhere.
+    let text = "WITH 5 AS a MATCH (b), (a) WHERE b.y <> a.x AND b.y = 9 RETURN b";
+    assert!(ask(text).is_err());
+    let text = "WITH 5 AS a OPTIONAL MATCH (:None)-->(a) \
+                MATCH (b) WHERE b.y <> a.x AND b.y = 9 RETURN b";
+    assert!(ask(text).is_err());
+}
+
+#[test]
+fn a_statement_that_reads_much_starts_over_on_the_dense_adjacency() {
+    let mut g = Graph::directed();
+    let n = 2000;
+    for i in 0..n {
+        let attrs = [("label", Value::from(["Even", "Odd"][i % 2]))];
+        g.add_node_with_attrs(&format!("n{i}"), attrs).unwrap();
+    }
+    for i in 0..n {
+        g.add_edge(&format!("n{i}"), &format!("n{}", (i + 1) % n), 1)
+            .unwrap();
+    }
+    let s = g.commit("ring");
+    let rows = |s: &Snapshot, text: &str| query(s, text, &params()).unwrap().rows.len();
+    let some = "MATCH (a:Even)-->(b) RETURN b LIMIT 300";
+    // Few lists are read as they are.
+    assert_eq!(rows(&s, some), 300);
+    assert!(s.frozen_if_built().is_none());
+    // Later statements add to them.
+    assert_eq!(rows(&s, some), 300);
+    assert!(s.frozen_if_built().is_some());
+    let other = s.without_history();
+    assert_eq!(
+        rows(&g.commit("again"), "MATCH (a:Even)-->(b) RETURN b"),
+        1000
+    );
+    assert!(other.frozen_if_built().is_some());
+}

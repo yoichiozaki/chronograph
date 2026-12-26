@@ -39,6 +39,7 @@ fn check(m: &Model, c: &Components) {
     for comp in &expected {
         for a in comp {
             assert_eq!(c.component_size(a).unwrap(), comp.len());
+            assert_eq!(*c.representative(a).unwrap(), comp[0]);
             for b in &m.nodes {
                 assert_eq!(c.connected(a, b).unwrap(), comp.contains(b), "{a} {b}");
             }

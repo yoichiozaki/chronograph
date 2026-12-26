@@ -262,8 +262,8 @@ abandoned update, both):
 
 ### When an update gives up
 
-What a version gains costs a full evaluation as much work as an update, so it is no reason to stop,
-however much it is. What a version loses costs only the update something: it goes through the
+What a version derives anew costs a full evaluation as much work as an update, so it is no reason to
+stop, however much it is. What a version loses costs only the update something: it goes through the
 derivations that go, where a full evaluation goes through those that stay. An update therefore
 estimates what its losses will still cost, and rebuilds when that is more than a full evaluation:
 
@@ -279,10 +279,30 @@ estimates what its losses will still cost, and rebuilds when that is more than a
 
 The other side of the comparison is the last full evaluation in the index's history, scaled to the
 number of facts that the version before the update has, less those that are expected to go. It counts
-as at least 4,096 units, so small updates never give up. All of this is counted, not timed: the same
+as at least 4,096 units, however small the version is. All of this is counted, not timed: the same
 versions always take the same way. A wrong estimate costs time, never a result.
 [Performance](performance.md#when-an-update-gives-up-05) shows what the estimates are worth for batches
 of up to 10,000 changes.
+
+## What changed between two versions
+
+`changes(other)` returns the facts that appear and disappear from one version to another as a
+`DatalogChanges` with `version_id` (`other`'s), `added` and `removed`. Both have an entry for every
+relation that the program defines, sorted like `relation(name)`:
+
+```python
+change = d.changes(d2)
+assert change.version_id == d2.version_id
+assert change.added == {"exit": [], "reach": [], "stuck": [("a",), ("b",)]}
+assert change.removed["reach"] == [("a", "c"), ("a", "d"), ("b", "c"), ("b", "d")]
+assert d2.changes(d).added == change.removed    # any two versions compare, in either direction
+```
+
+`other` is a version of the same program (`IndexMismatchError` otherwise; the policies and limits may
+differ) anywhere in the lineage: a descendant, an ancestor or a sibling. The comparison walks the
+trees that hold the facts of the two versions and skips the nodes that they share, so from a version
+to one that `at` made from it, it costs the facts that changed and not the facts that there are. A
+version that was rebuilt shares nothing, and its facts are read.
 
 ## Explanations
 
@@ -348,12 +368,13 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and two operations:
+The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 
 | `op` | Fields | Result |
 |---|---|---|
 | `index` with `kind: "datalog"` | `snapshot`, `program`, `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, facts, relations: {name: count}, stats}` |
 | `index_at`, `index_read` | `index_read`: `index`, `relation`, `fact` (optional) | `{facts: [...]}` (sorted), or `{contains}` for one fact |
+| `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 
@@ -372,4 +393,5 @@ let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic).with_max_
 let d = Datalog::build_with(&snapshot, program, options)?;   // or chronograph_core::datalog(&snapshot, program)
 let reach: Vec<Vec<Term>> = d.relation("reach")?;
 let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
+let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
 ```

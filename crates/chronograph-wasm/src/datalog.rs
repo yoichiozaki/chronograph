@@ -1,5 +1,9 @@
 //! The Datalog operations of the protocol: `Datalog` indexes (built with `index`, moved with
-//! `index_at`, read with `index_read`), `explain`, and the one-shot `datalog` evaluation.
+//! `index_at`, read with `index_read`, compared with `datalog_changes`), `explain`, and the
+//! one-shot `datalog` evaluation.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chronograph_core::datalog::{Datalog, DatalogOptions, StepKind, Term};
 use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value};
@@ -24,6 +28,10 @@ fn term_json(t: &Term) -> Json {
 
 fn tuple_json(t: &[Term]) -> Json {
     Json::Arr(t.iter().map(term_json).collect())
+}
+
+fn facts_json(facts: &[Vec<Term>]) -> Json {
+    Json::Arr(facts.iter().map(|t| tuple_json(t)).collect())
 }
 
 /// A fact given in a request: an array of values (integers of any size up to 128 bits, as
@@ -140,10 +148,22 @@ pub(crate) fn read(d: &Datalog, a: &Args<'_>) -> Result<Json, ApiError> {
         let fact = read_fact(a, "fact")?;
         return Ok(obj([("contains", Json::Bool(d.contains(name, &fact)?))]));
     }
-    Ok(obj([(
-        "facts",
-        Json::Arr(d.relation(name)?.iter().map(|t| tuple_json(t)).collect()),
-    )]))
+    Ok(obj([("facts", facts_json(&d.relation(name)?))]))
+}
+
+/// `datalog_changes` (`index`, `other`) → `{version, added: {name: [facts]}, removed}`, an entry
+/// for every relation that the program defines.
+pub(crate) fn changes(d: &Datalog, other: &Datalog) -> Result<Json, ApiError> {
+    let c = d.changes(other)?;
+    let relations = |facts: &BTreeMap<Arc<str>, Vec<Vec<Term>>>| {
+        let entry = |(name, facts): (&Arc<str>, &Vec<_>)| (name.to_string(), facts_json(facts));
+        Json::Obj(facts.iter().map(entry).collect())
+    };
+    Ok(obj([
+        ("version", Json::Str(c.version_id.to_string())),
+        ("added", relations(&c.added)),
+        ("removed", relations(&c.removed)),
+    ]))
 }
 
 /// `explain`: `index`, `relation`, `fact` → the steps of a derivation, or `null`.
@@ -204,11 +224,7 @@ pub(crate) fn evaluate(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
     debug_assert_eq!(d.mode(), UpdateMode::Build);
     let mut relations = Vec::new();
     for (name, _) in d.relations() {
-        let facts = d.relation(&name)?;
-        relations.push((
-            name.to_string(),
-            Json::Arr(facts.iter().map(|t| tuple_json(t)).collect()),
-        ));
+        relations.push((name.to_string(), facts_json(&d.relation(&name)?)));
     }
     Ok(obj([("relations", Json::Obj(relations))]))
 }
@@ -301,6 +317,37 @@ mod tests {
         assert_eq!(moved.at("stats").at("overdeleted_facts"), &Json::Int(2));
         let facts = ok(&mut s, r#"{"op":"index_read","index":4,"relation":"tc"}"#);
         assert_eq!(facts.to_text(), r#"{"facts":[["b","c"]]}"#);
+        // What changed, in both directions.
+        let changes = ok(&mut s, r#"{"op":"datalog_changes","index":2,"other":4}"#);
+        assert_eq!(
+            [changes.at("version"), changes.at("added")],
+            [
+                moved.at("version"),
+                &parse(r#"{"tc":[],"w":[]}"#).expect("JSON")
+            ]
+        );
+        assert_eq!(
+            changes.at("removed").to_text(),
+            r#"{"tc":[["a","b"],["a","c"]],"w":[["a",1]]}"#
+        );
+        let back = ok(&mut s, r#"{"op":"datalog_changes","index":4,"other":2}"#);
+        assert_eq!(
+            [back.at("version"), back.at("added"), back.at("removed")],
+            [
+                idx.at("version"),
+                changes.at("removed"),
+                changes.at("added")
+            ]
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":3,"kind":"datalog","program":"p(X) :- node(X)."}"#,
+        );
+        ok(&mut s, r#"{"op":"index","snapshot":3,"kind":"pagerank"}"#);
+        for (other, name) in [(5, "IndexMismatchError"), (6, "RequestError")] {
+            let request = format!(r#"{{"op":"datalog_changes","index":2,"other":{other}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+        }
     }
 
     #[test]

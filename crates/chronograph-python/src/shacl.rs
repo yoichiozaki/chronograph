@@ -7,6 +7,7 @@ use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
+use crate::ontology::PyReasoner;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, buffer_bytes, parse_policy, to_py_err};
 
@@ -104,6 +105,9 @@ type ResultTuple = (
     Vec<String>,
 );
 
+/// `(version_id, added, removed)`.
+type Changes = (String, Vec<ResultTuple>, Vec<ResultTuple>);
+
 /// A predicate path is its IRI, any other path SPARQL property path syntax.
 fn path_text(p: &Path) -> String {
     match p.as_predicate() {
@@ -187,6 +191,13 @@ impl PyValidator {
         graph_names(self.inner.graphs())
     }
 
+    /// The reasoner whose entailments are validated, if any.
+    #[getter]
+    fn reasoner(&self) -> Option<PyReasoner> {
+        let inner = self.inner.reasoner()?.clone();
+        Some(PyReasoner { inner })
+    }
+
     #[getter]
     fn mode(&self) -> &'static str {
         self.inner.mode().as_str()
@@ -232,6 +243,27 @@ impl PyValidator {
         Ok(PyValidator { inner })
     }
 
+    fn at_reasoner(&self, py: Python<'_>, target: PyRef<'_, PyReasoner>) -> PyResult<PyValidator> {
+        let (me, reasoner) = (self.inner.clone(), target.inner.clone());
+        let inner = py.detach(move || me.at_reasoner(&reasoner)).py()?;
+        Ok(PyValidator { inner })
+    }
+
+    /// ``(version_id, added, removed)`` from this version to ``other``.
+    fn changes(&self, py: Python<'_>, other: PyRef<'_, PyValidator>) -> PyResult<Changes> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        py.detach(move || {
+            let c = a.changes(&b)?;
+            let tuples = |results: &[ValidationResult]| results.iter().map(result_tuple).collect();
+            Ok((
+                c.version_id.to_string(),
+                tuples(&c.added),
+                tuples(&c.removed),
+            ))
+        })
+        .py()
+    }
+
     fn with_policy(&self, policy: &str) -> PyResult<PyValidator> {
         Ok(PyValidator {
             inner: self.inner.with_policy(parse_policy(policy)?),
@@ -257,11 +289,28 @@ fn _shacl_validator(
     Ok(PyValidator { inner })
 }
 
+/// Validates what a reasoner entails against compiled shapes.
+#[pyfunction]
+fn _shacl_validator_of_reasoner(
+    py: Python<'_>,
+    reasoner: PyRef<'_, PyReasoner>,
+    shapes: PyRef<'_, PyShapes>,
+    policy: &str,
+) -> PyResult<PyValidator> {
+    let policy = parse_policy(policy)?;
+    let (r, shapes) = (reasoner.inner.clone(), shapes.inner.clone());
+    let inner = py
+        .detach(move || Validator::from_reasoner(&r, &shapes, policy))
+        .py()?;
+    Ok(PyValidator { inner })
+}
+
 /// Adds the SHACL classes and functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShapes>()?;
     m.add_class::<PyValidator>()?;
     m.add_function(wrap_pyfunction!(_shacl_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator, m)?)?;
+    m.add_function(wrap_pyfunction!(_shacl_validator_of_reasoner, m)?)?;
     Ok(())
 }

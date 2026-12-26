@@ -1,7 +1,7 @@
 //! Whether an update is still worth it.
 //!
-//! What a version gains costs a full evaluation as much as an update, so it is no reason to stop.
-//! What a version loses costs only the update something: it goes through the derivations that go,
+//! What a version derives anew costs a full evaluation as much as an update, so it is no reason to
+//! stop. What it loses costs only the update something: it goes through the derivations that go,
 //! where a full evaluation goes through those that stay. So an update gives up as soon as the losses
 //! still to come are expected to cost more than a full evaluation.
 //!

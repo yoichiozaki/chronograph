@@ -6,7 +6,8 @@
 //! compression** (queries never mutate shared state). A find follows at most `O(log n)` parent
 //! links (union by size), each a persistent-trie read of `O(log_32 n)`, so a query costs
 //! `O(log n · log_32 n)`. A union path-copies one trie path (`O(log_32 n)` nodes of 32 entries).
-//! Builds label components by BFS so every initial tree has depth one.
+//! Builds label components by BFS so every initial tree has depth one. The root of a component also
+//! knows its member with the smallest ID, which names the component ([`Components::representative`]).
 //!
 //! Advancing to a descendant adds new nodes as singletons and unions inserted edges; weight
 //! changes are ignored. Removals depend on the [`UpdatePolicy`]:
@@ -27,21 +28,25 @@
 //!   what other branches of the lineage did.
 
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::diff::{ValueChange, compose};
+use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::strong::Set;
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, descendant_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DsuEntry {
+    /// The parent; at a root, the member with the smallest ID.
     parent: Handle,
+    /// Number of members at a root, `0` elsewhere.
     size: u32,
 }
 
@@ -57,6 +62,23 @@ impl Slot for DsuEntry {
     #[inline]
     fn is_vacant(&self) -> bool {
         self.parent == NO_HANDLE
+    }
+}
+
+impl SetSlot for DsuEntry {
+    #[inline]
+    fn link(&self) -> Handle {
+        self.parent
+    }
+
+    #[inline]
+    fn set_link(&mut self, h: Handle) {
+        self.parent = h;
+    }
+
+    #[inline]
+    fn size(&self) -> u32 {
+        self.size
     }
 }
 
@@ -186,17 +208,6 @@ impl fmt::Debug for Components {
     }
 }
 
-fn find(dsu: &PVec<DsuEntry>, mut x: Handle, steps: &mut u64) -> Handle {
-    loop {
-        let p = dsu.get(x as usize).expect("node present in index").parent;
-        if p == x {
-            return x;
-        }
-        x = p;
-        *steps += 1;
-    }
-}
-
 /// Neighbors of `x` ignoring orientation (for directed graphs both adjacency directions).
 fn for_each_neighbor(
     state: &GraphState,
@@ -219,56 +230,51 @@ fn for_each_neighbor(
     }
 }
 
-/// Outcome of a bounded reconnection search.
-enum Reach {
+/// Outcome of a bounded search from two ends.
+pub(crate) enum Reach {
     Connected,
     Disconnected,
     OverBudget,
 }
 
-/// One side of a reconnection search: breadth-first from one endpoint.
+/// One side of [`meet`]: breadth-first from one end.
 struct Side {
-    seen: HashSet<Handle>,
+    seen: Set<Handle>,
     /// Nodes whose neighbors were not examined yet.
     queue: VecDeque<Handle>,
     /// Adjacency entries examined.
     read: u64,
 }
 
-/// Whether the nodes `ends` are connected in `state` (orientation ignored), searching from both.
+/// Whether the searches from the two nodes `ends` meet. The one from `ends[side]` follows the
+/// lists `rows(side, x)` from a node `x`, except entries `y` for which `skips(side, x, y)` holds,
+/// and goes on from the neighbors that `enters` accepts.
+///
 /// The next node is always one of the side that will have examined fewer entries after it, on a
-/// tie one of the first node's side. So neither side examines more than all entries of the
-/// component of the other one. Every entry examined costs one unit of `budget` and counts in
-/// `scanned`, successful or not; the search stops at the first entry that meets the other side,
-/// and as soon as the budget is spent.
-fn reconnects(
-    state: &GraphState,
-    directed: bool,
+/// tie one of the first. So neither side examines more entries than the other one has in reach.
+/// Every entry examined costs one unit of `budget` and counts in `scanned`, successful or not; the
+/// search stops at the first entry that meets the other side, and as soon as the budget is spent.
+pub(crate) fn meet<'a>(
     ends: [Handle; 2],
+    rows: impl Fn(usize, Handle) -> [Neighbors<'a>; 2],
+    skips: impl Fn(usize, Handle, Handle) -> bool,
+    mut enters: impl FnMut(Handle) -> bool,
     budget: &mut u64,
     scanned: &mut u64,
 ) -> Reach {
-    let neighbors = |x: Handle| {
-        let inc = if directed {
-            state.inc(x)
-        } else {
-            Neighbors::EMPTY
-        };
-        (state.out(x), inc)
-    };
     let mut sides = ends.map(|end| Side {
-        seen: HashSet::from([end]),
+        seen: Set::from_iter([end]),
         queue: VecDeque::from([end]),
         read: 0,
     });
     loop {
         let mut after = [0; 2];
-        for (side, after) in sides.iter().zip(&mut after) {
+        for (i, side) in sides.iter().enumerate() {
             let Some(&x) = side.queue.front() else {
                 return Reach::Disconnected;
             };
-            let (out, inc) = neighbors(x);
-            *after = side.read + (out.len() + inc.len()) as u64;
+            let [a, b] = rows(i, x);
+            after[i] = side.read + (a.len() + b.len()) as u64;
         }
         let next = usize::from(after[1] < after[0]);
         let [first, second] = &mut sides;
@@ -278,18 +284,22 @@ fn reconnects(
             (second, first)
         };
         let x = side.queue.pop_front().expect("a node is left");
-        let (out, inc) = neighbors(x);
-        for a in out.iter().chain(inc) {
+        for entry in rows(next, x).into_iter().flatten() {
             if *budget == 0 {
                 return Reach::OverBudget;
             }
             *budget -= 1;
             *scanned += 1;
-            if other.seen.contains(&a.node) {
+            let y = entry.node;
+            if skips(next, x, y) {
+                continue;
+            }
+            if other.seen.contains(&y) {
                 return Reach::Connected;
             }
-            if side.seen.insert(a.node) {
-                side.queue.push_back(a.node);
+            if !side.seen.contains(&y) && enters(y) {
+                side.seen.insert(y);
+                side.queue.push_back(y);
             }
         }
         side.read = after[next];
@@ -354,6 +364,7 @@ impl Components {
             }
             dense[h].size = size;
         }
+        name_sets(&mut dense, snapshot);
         Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: snapshot.clone(),
@@ -478,9 +489,19 @@ impl Components {
                 });
                 let state = target.state();
                 let mut budget = ((state.bound + state.edge_count) / 4).max(1024) as u64;
+                // Orientation does not matter: both sides follow the arcs in both directions.
+                let rows = |_, x| {
+                    let inc = if directed {
+                        state.inc(x)
+                    } else {
+                        Neighbors::EMPTY
+                    };
+                    [state.out(x), inc]
+                };
+                let scanned = &mut stats.scanned_edges;
                 for (ends, edge) in cut {
                     let [u, v] = edge.map(|h| names.get(h));
-                    match reconnects(state, directed, ends, &mut budget, &mut stats.scanned_edges) {
+                    match meet(ends, rows, |_, _, _| false, |_| true, &mut budget, scanned) {
                         Reach::Connected => stats.verified_removals += 1,
                         Reach::Disconnected => {
                             let reason =
@@ -511,6 +532,7 @@ impl Components {
         let mut dsu = self.inner.dsu.clone();
         let mut count = self.inner.count;
         let mut copies = CopyStats::default();
+        let names = target.names();
         for &h in removed {
             // An isolated node is the root of its own singleton set; nothing points to it.
             dsu.set(h as usize, DsuEntry::vacant(), &mut copies);
@@ -540,6 +562,8 @@ impl Components {
             let merged = su
                 .checked_add(sv)
                 .ok_or(Error::Overflow("component size"))?;
+            let (a, b) = (smallest(&dsu, ru), smallest(&dsu, rv));
+            let first = if names.get(a) < names.get(b) { a } else { b };
             dsu.set(
                 small as usize,
                 DsuEntry {
@@ -551,7 +575,7 @@ impl Components {
             dsu.set(
                 big as usize,
                 DsuEntry {
-                    parent: big,
+                    parent: first,
                     size: merged,
                 },
                 &mut copies,
@@ -589,6 +613,40 @@ impl Components {
             .dsu
             .get(root as usize)
             .map_or(0, |e| e.size as usize))
+    }
+
+    /// The smallest node ID in `u`'s component, which names it: two nodes are connected exactly
+    /// when they have the same representative. `NodeNotFound` if `u` is not in this version.
+    pub fn representative(&self, u: &str) -> Result<Arc<str>> {
+        let snap = &self.inner.snapshot;
+        let root = find(&self.inner.dsu, snap.resolve(u)?, &mut 0);
+        Ok(snap.names().arc(smallest(&self.inner.dsu, root)))
+    }
+
+    /// The nodes whose component has another name in `other`: `(node, old, new)`, by
+    /// [`Components::representative`], for the nodes of both versions, sorted by ID. A component
+    /// that takes in others or splits keeps its name for the nodes that stay with its smallest
+    /// ID. The indexes may describe any two versions of one lineage (siblings included);
+    /// `UnrelatedLineage` otherwise. Cost: the regions of the union-find that the indexes do not
+    /// share (all of it when one was rebuilt), plus the smaller one of the two components of the
+    /// changed nodes.
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, connectivity};
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_nodes(["a", "b", "c", "d"])?;
+    /// g.add_edges([("a", "b", 1), ("c", "d", 1)])?;
+    /// let before = connectivity(&g.commit("two components"))?;
+    /// g.add_edge("b", "d", 1)?;
+    /// let after = before.at(&g.commit("one component"))?;
+    /// let change = |node: &str| (node.into(), "c".into(), "a".into());
+    /// assert_eq!(before.diff(&after)?, [change("c"), change("d")]);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn diff(&self, other: &Components) -> Result<Vec<ValueChange<Arc<str>>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        renamed((&a.snapshot, &a.dsu), (&b.snapshot, &b.dsu))
     }
 
     /// Every component as a sorted list of node IDs; components are ordered by their smallest

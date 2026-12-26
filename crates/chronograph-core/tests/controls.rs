@@ -900,6 +900,36 @@ fn query_variable_length_reaches_the_maximum() {
     assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
 }
 
+/// An aggregate in ORDER BY goes through the rows before the projection: a column with the name
+/// of a variable does not hide it there.
+#[test]
+fn query_columns_do_not_hide_variables_from_aggregates() {
+    let mut g = Graph::directed();
+    for (id, v) in [("a", 1), ("b", 2)] {
+        g.add_node_with_attrs(id, [("v", chronograph_core::Value::Int(v))])
+            .unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "a", 1)]).unwrap();
+    let r = chronograph_core::query(
+        &g.commit(""),
+        "MATCH (n)-->(m) RETURN m AS n, count(*) AS c ORDER BY sum(n.v) LIMIT 1",
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.rows[0][0], "b".into());
+}
+
+/// Text that nests deeper than 128 levels is refused before anything recurses into it.
+#[test]
+fn query_nesting_is_limited() {
+    let s = Graph::directed().commit("");
+    for levels in [128, 129] {
+        let text = format!("RETURN {}1{}", "(".repeat(levels), ")".repeat(levels));
+        let result = chronograph_core::query(&s, &text, &std::collections::BTreeMap::new());
+        assert_eq!(result.is_ok(), levels == 128, "{levels}: {result:?}");
+    }
+}
+
 fn run(g: &mut Graph, text: &str) -> chronograph_core::Result<chronograph_core::ExecuteResult> {
     chronograph_core::execute(g, text, &std::collections::BTreeMap::new())
 }
@@ -944,6 +974,51 @@ fn execute_merge_sees_the_rows_before() {
     assert_eq!(g.node_count(), 2);
 }
 
+/// A node that an iteration of FOREACH deletes is null in the later ones, which cannot write it
+/// back.
+#[test]
+fn execute_foreach_iterations_forget_deleted_nodes() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let text = "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE a) RETURN a";
+    let r = run(&mut g, text).unwrap();
+    assert_eq!(r.rows, [[chronograph_core::Value::Null]]);
+    assert_eq!(
+        (r.counters.nodes_deleted, r.counters.properties_set),
+        (1, 1)
+    );
+    assert_eq!(g.node_count(), 0);
+}
+
+/// A variable of a deleted relationship does not mean the one created after it between the same
+/// nodes.
+#[test]
+fn execute_recreated_relationships_are_other_ones() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let text = "MATCH (a)-[r]->(b) FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) \
+                SET r.note = 'old' RETURN r";
+    let r = run(&mut g, text).unwrap();
+    assert_eq!(r.rows, [[chronograph_core::Value::Null]]);
+    assert!(!g.edge_attrs("a", "b").unwrap().contains_key("note"));
+}
+
+/// MERGE matches the weighted relationship that it created before.
+#[test]
+fn execute_merge_matches_the_edge_weight() {
+    let mut g = Graph::directed();
+    for created in [1, 0] {
+        let r = run(
+            &mut g,
+            "MERGE (:A)-[r:T {weight: 3}]->(:B) RETURN weight(r)",
+        )
+        .unwrap();
+        assert_eq!(r.rows, [[chronograph_core::Value::Int(3)]]);
+        assert_eq!(r.counters.edges_created, created);
+    }
+}
+
 /// A failing statement leaves the workspace as it was, including the changes of the clauses
 /// before the failure.
 #[test]
@@ -957,6 +1032,19 @@ fn execute_errors_leave_the_workspace_unchanged() {
     assert!(err.to_string().contains("DETACH"), "{err}");
     assert!(!w.has_uncommitted_edits());
     assert_eq!((w.node_count(), w.edge_count()), (2, 1));
+}
+
+/// Copying a relationship leaves the edge weight alone, also if an attribute is called `weight`.
+#[test]
+fn execute_relationship_copies_keep_the_weight() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let shadow = [("weight", chronograph_core::Value::Int(7))];
+    g.add_edge_with_attrs("a", "b", 4, shadow).unwrap();
+    for text in ["MATCH ()-[r]->() SET r = r", "MATCH ()-[r]->() SET r += r"] {
+        assert_eq!(run(&mut g, text).unwrap().counters.properties_set, 0);
+        assert_eq!(g.weight("a", "b").unwrap(), 4);
+    }
 }
 
 /// Generated node IDs count up from the node count and skip the IDs in use.
@@ -1530,6 +1618,130 @@ fn standing_change_feeds_cancel_rows_lost_and_regained() {
         (moved.stats().added_rows, moved.stats().removed_rows),
         (0, 0)
     );
+    // Nor is one that another match gives now.
+    let sq = standing_dynamic(moved.snapshot(), "MATCH (x)-->(y) RETURN x");
+    g.add_node("c").unwrap();
+    g.remove_edge("a", "b").unwrap();
+    g.add_edge("a", "c", 1).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.stats().delta_rows, 2);
+    let feed = sq.changes(&moved).unwrap();
+    assert!(feed.added.is_empty() && feed.removed.is_empty(), "{feed:?}");
+}
+
+/// Moves a standing query by one commit and checks its rows, and those of its change feed, against
+/// fresh queries.
+fn standing_follows(g: &mut Graph, text: &str, edit: impl FnOnce(&mut Graph)) {
+    let sq = standing_dynamic(&g.commit(""), text);
+    standing_assert_fresh(&sq);
+    edit(g);
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Incremental);
+    standing_assert_fresh(&moved);
+    let feed = sq.changes(&moved).unwrap();
+    let before = sq.result().rows.len() + feed.added.len() - feed.removed.len();
+    assert_eq!(before, moved.result().rows.len(), "{feed:?}");
+}
+
+/// A pair of changed matches of two unconnected patterns is found from the first of them only.
+#[test]
+fn standing_unconnected_patterns_count_two_changes_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let text = "MATCH (x)-->(y) MATCH (z)-->(w) RETURN count(z) AS pairs";
+    standing_follows(&mut g, text, |g| {
+        g.add_edges([("b", "c", 1), ("c", "d", 1)]).unwrap();
+    });
+}
+
+/// A row of nulls goes when its `OPTIONAL MATCH` gets a match, and comes back without one.
+#[test]
+fn standing_optional_matches_trade_places_with_their_row_of_nulls() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y"]).unwrap();
+    let text = "MATCH (a) OPTIONAL MATCH (a)-->(b) RETURN a, b";
+    standing_follows(&mut g, text, |g| g.add_edge("x", "y", 1).unwrap());
+    standing_follows(&mut g, text, |g| g.remove_edge("x", "y").unwrap());
+}
+
+/// A row of nulls that belongs to one of the two versions leads to no match of the other one.
+#[test]
+fn standing_a_row_of_nulls_of_one_version_is_no_prefix_in_the_other() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y", "z"]).unwrap();
+    let text = "MATCH (a) OPTIONAL MATCH (a)-[:T]->(b) MATCH (a)-[:U]->(c) RETURN a, b, c";
+    standing_follows(&mut g, text, |g| {
+        g.add_edge_with_attrs("x", "y", 1, [("type", "T".into())])
+            .unwrap();
+        g.add_edge_with_attrs("x", "z", 1, [("type", "U".into())])
+            .unwrap();
+    });
+}
+
+/// A changed edge matters to every trail through it, wherever it is on the trail.
+#[test]
+fn standing_trails_change_with_an_edge_in_their_middle() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "w", "x"]).unwrap();
+    g.add_edges([("u", "v", 1), ("v", "w", 1), ("w", "x", 1)])
+        .unwrap();
+    let text = "MATCH (a)-[*1..3]->(b) RETURN a, b";
+    standing_follows(&mut g, text, |g| g.remove_edge("v", "w").unwrap());
+    standing_follows(&mut g, text, |g| g.add_edge("v", "w", 1).unwrap());
+}
+
+/// A query that holds a trail can read the nodes in its middle.
+#[test]
+fn standing_held_trails_change_with_a_node_in_their_middle() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "w"]).unwrap();
+    g.add_edges([("u", "v", 1), ("v", "w", 1)]).unwrap();
+    let text = "MATCH (a)-[p*2]->(b) RETURN [r IN p | endNode(r).k] AS ks";
+    standing_follows(&mut g, text, |g| g.set_node_attr("v", "k", 1).unwrap());
+}
+
+/// A row that enters the page of a `WITH` pushes another one out, which did not change.
+#[test]
+fn standing_a_page_hands_on_the_rows_that_others_shift() {
+    let mut g = Graph::directed();
+    for (id, k) in [("a", 1), ("b", 2), ("c", 3)] {
+        g.add_node_with_attrs(id, [("k", chronograph_core::Value::Int(k))])
+            .unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "a", 1)])
+        .unwrap();
+    let text = "MATCH (x) WITH x ORDER BY x.k LIMIT 2 MATCH (x)-->(y) RETURN x, y";
+    standing_follows(&mut g, text, |g| {
+        g.add_node_with_attrs("d", [("k", 0.into())]).unwrap();
+    });
+    standing_follows(&mut g, text, |g| g.remove_node("d").unwrap());
+}
+
+/// A row that goes on from another one moves with it, also if its own values stay the same.
+#[test]
+fn standing_rows_move_with_the_rows_they_go_on_from() {
+    let mut g = Graph::directed();
+    for (id, k, label) in [("a", 1, "A"), ("b", 2, "B")] {
+        g.add_node_with_attrs(id, [("k", k.into()), ("label", label.into())])
+            .unwrap();
+    }
+    let text = "MATCH (n) WITH n ORDER BY n.k RETURN labels(n) AS l \
+                UNION MATCH (n:C) RETURN labels(n) AS l";
+    standing_follows(&mut g, text, |g| g.set_node_attr("a", "k", 3).unwrap());
+}
+
+/// What follows from a row that an update touched is evaluated for the row as a whole, and not
+/// once more for a changed element behind it.
+#[test]
+fn standing_a_touched_row_goes_on_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "x", "y"]).unwrap();
+    g.add_edges([("u", "x", 1), ("x", "y", 1)]).unwrap();
+    let text = "MATCH (a)-->(b) WITH b, count(*) AS n MATCH (b)-->(c) RETURN count(c) AS all";
+    standing_follows(&mut g, text, |g| {
+        g.add_edges([("v", "x", 1), ("x", "v", 1)]).unwrap();
+    });
 }
 
 const SHACL_PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
