@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
-import { curie, EQUIVALENT_CLASS, MAIN, numeric, parseLiteral, SH, Studio } from "./studio.js";
+import { curie, EQUIVALENT_CLASS, MAIN, numeric, parseLiteral, parseParams, SH, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -777,6 +777,12 @@ function renderQuery(panel) {
   const result = q.result;
   const updateMode = backend.id === "sparql" && examples[q.example]?.update;
   const watch = studio.watch;
+  /** The query and its parameters as they stand in the form. */
+  const typed = () => {
+    S.query.text = $("query-text").value;
+    if ($("query-params")) S.query.params = $("query-params").value;
+    return { text: S.query.text, params: backend.id === "datalog" ? {} : parseParams(S.query.params) };
+  };
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "Query"),
     h("p", {}, "Query the viewed version with SPARQL, Cypher or Datalog. SPARQL updates commit on the selected branch, a Cypher query can be watched as a standing query that follows the branch, and Datalog explains every fact it derives."),
@@ -798,7 +804,8 @@ function renderQuery(panel) {
       ),
       h("label", { for: "query-text" }, "Text"),
       h("textarea", { id: "query-text", rows: "12", spellcheck: "false", oninput: (e) => { S.query.text = e.target.value; } }, q.text),
-      backend.id !== "datalog" ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
+      // An update request takes no parameters.
+      backend.id !== "datalog" && !updateMode ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
       h("div", { class: "row" },
         updateMode
           ? button(`Commit the update on ${S.branch}`, () => act(() => {
@@ -807,9 +814,8 @@ function renderQuery(panel) {
             return `${committed(out)} · ${out.update.operations} operation(s), ${out.update.deleted} quads deleted, ${out.update.inserted} inserted in ${ms(out.update.ms)}`;
           }), { class: "act primary", id: "run-update" })
           : button(`Run on version ${rec.version}`, () => act(() => {
-            S.query.text = $("query-text").value;
-            const params = backend.id === "datalog" ? {} : JSON.parse($("query-params").value || "{}");
-            const out = studio.query(backend.id, rec.version, S.query.text, params, examples[q.example]?.show ?? null);
+            const { text, params } = typed();
+            const out = studio.query(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
             if (S.query.result?.index !== undefined) studio.cg.release([], [S.query.result.index]);
             S.query.result = { ...out, version: rec.version, backend: backend.id };
             S.query.explained = null;
@@ -819,7 +825,8 @@ function renderQuery(panel) {
           ? watch
             ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "unwatch" })
             : button(`Watch on ${S.branch}`, () => act(() => {
-              const w = studio.startWatch(S.branch, $("query-text").value, JSON.parse($("query-params").value || "{}"));
+              const { text, params } = typed();
+              const w = studio.startWatch(S.branch, text, params);
               return `Watching ${w.index.rows} rows on ${S.branch}: every later commit there moves the standing query.`;
             }), { id: "watch" })
           : null,

@@ -17,6 +17,13 @@ await browserChecks(page, async (t) => {
   };
   const status = () => evaluate(`document.getElementById("status").textContent`);
   const alert = () => evaluate(`document.getElementById("alert").hidden ? "" : document.getElementById("alert").textContent`);
+  const show = async (view) => {
+    await evaluate(`location.hash = "#${view}"`);
+    await until(`!document.getElementById(${JSON.stringify(view)}).hidden`, `the ${view} view`);
+  };
+  /** Replaces what a field holds, as somebody who types would. */
+  const fill = (id, text) => evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(text)}; e.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  const cells = (table) => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${table} tbody tr`)})].map((row) => [...row.children].map((cell) => cell.textContent))`);
 
   const t0 = Date.now();
   await t.open("demo/ontology/index.html");
@@ -47,15 +54,26 @@ await browserChecks(page, async (t) => {
   await key("Home");
   check("Home selects the first view", (await evaluate(`document.activeElement.dataset.view`)) === views[0]);
 
+  // Parameters keep every digit on their way from the form to the engine.
+  await show("query");
+  await fill("query-text", "RETURN $x = 9007199254740993 AS same, $deep[0].n = -9223372036854775808 AS low");
+  await fill("query-params", '{"x": 9007199254740993, "deep": [{"n": -9223372036854775808}]}');
+  await click("run-query");
+  check("a query compares a large parameter exactly", JSON.stringify(await cells("#query")) === '[["true","true"]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
+  await click("watch");
+  check("so does a watched query", (await evaluate(`JSON.stringify(studio.cg.call("index_read", { index: studio.watch.index.index }).rows)`)) === "[[true,true]]", await alert());
+  await click("unwatch");
+  await fill("query-params", "[9007199254740993]");
+  await click("run-query");
+  check("parameters that are no object are refused", (await alert()).startsWith("the parameters must be a JSON object"), await alert());
+
   // The workflow through the page's own controls.
-  await evaluate(`location.hash = "#repair"`);
-  await until(`!document.getElementById("repair").hidden`, "the repair view");
+  await show("repair");
   await click("compute-repair");
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
   await click("apply-repair");
   check("applying the repair commits, and the reasoner follows incrementally", /reasoner incremental/.test(await status()), await status());
-  await evaluate(`location.hash = "#curators"`);
-  await until(`!document.getElementById("curators").hidden`, "the curators view");
+  await show("curators");
   for (const who of ["alice", "bob"]) {
     await click(`step-${who}-0`);
     await click(`steps-${who}`);
@@ -74,25 +92,21 @@ await browserChecks(page, async (t) => {
   await evaluate(`document.getElementById("undo-version").value = ${JSON.stringify(undo)}`);
   await click("undo");
   check("undoing the axiom restores coherence", /^Undo: /.test(await status()) && (await evaluate(`document.querySelector("#kpis div:nth-child(4) dd").textContent.startsWith("0 ")`)), await status());
-  await evaluate(`location.hash = "#query"`);
-  await until(`!document.getElementById("query").hidden`, "the query view");
+  await show("query");
   check("SPARQL is available", (await evaluate(`!document.querySelector("#query input[value=sparql]").disabled`)) === true);
   await evaluate(`document.querySelector("#query input[value=sparql]").click()`);
   await until(`document.getElementById("run-query") !== null`, "the SPARQL view");
   await click("run-query");
   check("a SPARQL query runs on the viewed version", /rows? in/.test(await status()), await status());
-  await evaluate(`location.hash = "#export"`);
-  await until(`!document.getElementById("export").hidden`, "the export view");
+  await show("export");
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());
-  await evaluate(`location.hash = "#history"`);
-  await until(`!document.getElementById("history").hidden`, "the history view");
+  await show("history");
   const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
 
   for (const view of views) {
-    await evaluate(`location.hash = "#${view}"`);
-    await until(`!document.getElementById(${JSON.stringify(view)}).hidden`, view);
+    await show(view);
     await t.audit(`accessible names in ${view}`);
   }
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));

@@ -11,6 +11,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ChronographError, Float64, float } from "../../playground/chronograph.js";
+import { parseJson } from "../../playground/values.js";
 
 export const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 export const RDFS = "http://www.w3.org/2000/01/rdf-schema#";
@@ -296,6 +297,23 @@ export function termOfBinding(b) {
   if (b["xml:lang"]) return `"${text}"@${b["xml:lang"]}${b["its:dir"] ? `--${b["its:dir"]}` : ""}`;
   if (b.datatype && b.datatype !== "http://www.w3.org/2001/XMLSchema#string") return `"${text}"^^<${b.datatype}>`;
   return `"${text}"`;
+}
+
+/** The parameters of a query from the text of a form, as exact as the literals of a query: integers
+ * keep every digit (`JSON.parse` would round beyond 2^53), `1.0` stays a float, and a repeated name
+ * is an error. No text means no parameters. */
+export function parseParams(text) {
+  if (!text.trim()) return {};
+  let params;
+  try {
+    params = parseJson(text);
+  } catch (e) {
+    throw new Error(`the parameters are not valid JSON: ${e.message}`);
+  }
+  if (params === null || typeof params !== "object" || Array.isArray(params) || params instanceof Float64) {
+    throw new Error('the parameters must be a JSON object, for example {"name": 1}');
+  }
+  return params;
 }
 
 /** Whether the engine knows operation `op` (an unknown operation is a RequestError that says so;

@@ -18,6 +18,7 @@ import {
   engineSupports,
   numeric,
   parseLiteral,
+  parseParams,
   QUERY_BACKENDS,
   Studio,
   SUBCLASS,
@@ -345,6 +346,22 @@ check("query backends: Cypher examples run, SPARQL is enabled exactly when the e
   const curated = studio.query("cypher", v, backends[0].examples[1].text, backends[0].examples[1].params);
   assert.ok(curated.rows.some((r) => r[2] === "alice") && curated.rows.some((r) => r[2] === "bob"));
   assert.throws(() => studio.query("cypher", v, "MATCH (n RETURN n"), (e) => e.name === "QuerySyntaxError");
+});
+
+check("parameters typed as JSON are as exact as the literals of a query, watched or not", () => {
+  const v = main().version;
+  for (const [n, next] of [["9007199254740993", "9007199254740992"], ["-9007199254740993", "-9007199254740992"], ["9223372036854775807", "9223372036854775806"], ["-9223372036854775808", "-9223372036854775807"]]) {
+    const params = parseParams(`{"x": ${n}, "nested": {"list": [0, ${n}]}}`);
+    const text = `RETURN $x = ${n} AS same, $nested.list[1] = ${n} AS deep, $x = ${next} AS other`;
+    assert.deepEqual(studio.query("cypher", v, text, params).rows, [[true, true, false]], n);
+    const watch = studio.startWatch("main", text, params);
+    assert.deepEqual(cg.call("index_read", { index: watch.index.index }).rows, [[true, true, false]], `${n}, watched`);
+    studio.stopWatch();
+  }
+  assert.deepEqual(studio.query("cypher", v, "RETURN toString($a), toString($b)", parseParams('{"a": 1.0, "b": 1}')).rows, [["1.0", "1"]]);
+  assert.deepEqual(parseParams(" \n"), {});
+  for (const bad of ["[1]", "3", "1.0", "null", '"x"']) assert.throws(() => parseParams(bad), /must be a JSON object/, bad);
+  for (const bad of ["{", "{} x", '{"x": 1, "x": 2}', "{x: 1}"]) assert.throws(() => parseParams(bad), /not valid JSON/, bad);
 });
 
 check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {

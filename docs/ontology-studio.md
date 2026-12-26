@@ -163,7 +163,9 @@ Datalog builds a `datalog` index and keeps it for `explain`; SPARQL is enabled w
 has the `sparql_query` operation, reads its JSON results back into node IDs, and commits
 `sparql_update` requests on the selected branch (the update examples repair the malformed case
 IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A new language
-is one more entry.
+is one more entry. The parameters of a query are a JSON object that is read as exactly as the
+literals in its text: integers keep every digit, also beyond JavaScript's 2^53, `1.0` is a float,
+and a repeated name is an error.
 
 The pipeline that runs when the page opens (load, align, integrate) runs on the page's thread in
 three steps, with the page updated between them, and takes about a second.
