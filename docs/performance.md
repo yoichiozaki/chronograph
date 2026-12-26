@@ -2767,25 +2767,26 @@ issue #356: a rebuild used to count the results that stay as well.)
 **Constraints that are SPARQL queries.** The example then takes the same changes with rules of the same
 kind as [queries](shacl.md#constraints-that-are-sparql-queries): five `SELECT` queries (one groups and
 counts, three have a `FILTER NOT EXISTS`) and a constraint component whose `ASK` query matches the
-emails. They find the same 1,107 results on the base version. Both halves of one run, on the same
-machine on 2026-12-27 while others built on it (`build/shacl-bench-queries.txt`); times under the dynamic
-policy, medians as above:
+emails. They find the same 1,107 results on the base version. Both halves were run three times, on the
+same machine on 2026-12-27 while others built on it (`build/shacl-bench-queries1.txt` to `3.txt`). The
+table has the medians of the three runs under the dynamic policy, the ratio of those for the queries,
+and their work, which was the same in every run:
 
-| Change | SHACL Core: fresh ms | Update ms | Queries: fresh ms | Update ms | Ratio | Affected | Results |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 227.7 | 0.046 | 480.3 | 0.101 | 4,746× | 1 | 0 |
-| insert 10 | 225.3 | 0.218 | 501.5 | 0.391 | 1,281× | 20 | 4 |
-| insert 100 | 213.0 | 1.812 | 505.9 | 3.917 | 129× | 196 | 48 |
-| delete 1 | 226.2 | 0.068 | 488.0 | 0.169 | 2,888× | 2 | 1 |
-| delete 10 | 288.9 | 0.309 | 572.3 | 0.598 | 957× | 19 | 5 |
-| delete 100 | 238.1 | 2.707 | 594.7 | 4.021 | 148× | 177 | 50 |
-| an organization's name | 226.8 | 0.598 | 481.1 | 1.068 | 451× | 137 | 136 |
-| person 0's email | 222.3 | 65.958 | 456.1 | 109.888 | 4.2× | 5,003 | 5,002 |
-| the subclass axiom | 276.8 | 304.519 (rebuild) | 294.9 | 305.141 (rebuild) | 1.0× | – | 369 |
+| Change | SHACL Core: fresh ms | Update ms | Queries: fresh ms | Update ms | Ratio | Affected | Results | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| insert 1 | 278.9 | 0.061 | 503.4 | 0.137 | 3,674× | 1 | 0 | 37 |
+| insert 10 | 263.3 | 0.258 | 544.8 | 0.504 | 1,081× | 20 | 4 | 484 |
+| insert 100 | 276.3 | 2.242 | 571.2 | 3.662 | 156× | 196 | 48 | 4,897 |
+| delete 1 | 272.2 | 0.092 | 469.5 | 0.163 | 2,880× | 2 | 1 | 54 |
+| delete 10 | 262.1 | 0.340 | 451.3 | 0.425 | 1,062× | 19 | 5 | 418 |
+| delete 100 | 286.7 | 2.529 | 439.0 | 2.808 | 156× | 177 | 50 | 3,896 |
+| an organization's name | 292.0 | 0.825 | 482.9 | 0.816 | 592× | 137 | 136 | 2,518 |
+| person 0's email | 343.5 | 86.525 | 476.8 | 122.626 | 3.9× | 5,003 | 5,002 | 174,280 |
+| the subclass axiom | 212.2 | 256.207 (rebuild) | 440.1 | 340.520 (rebuild) | 1.3× | – | 369 | 329,809 |
 
-- A query costs about twice as much as the constraint of SHACL Core that says the same, fresh and in an
-  update, and the updates concern the same nodes: the triples that a query can read lead back to the
-  focus nodes in the same way as those of a path. (The deletions concern fewer nodes because no query
+- A query costs up to about twice as much as the constraint of SHACL Core that says the same, fresh and
+  in an update, and the updates concern the same nodes: the triples that a query can read lead back to
+  the focus nodes in the same way as those of a path. (The deletions concern fewer nodes because no query
   asks for the class of an acquaintance, as `sh:class` does.)
 - One plan of a query serves all focus nodes of a version. An update plans the queries that it runs
   again.

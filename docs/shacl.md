@@ -594,9 +594,9 @@ patterns and texts.
   large as the number of focus nodes that read the changed triples — a node that thousands of
   others refer to, or a class whose hierarchy changes.
 - A query costs an evaluation for every focus node, or for every value node if it is an `ASK` query. In
-  the [measurements](performance.md#shacl-validation-05) that is about twice the time of a constraint of
-  SHACL Core that says the same, fresh and in an update. A change that matches a pattern without a
-  [connection](#incremental-validation) to the focus nodes costs as much as a fresh validation.
+  the [measurements](performance.md#shacl-validation-05) that is up to about twice the time of a
+  constraint of SHACL Core that says the same, fresh and in an update. A change that matches a pattern
+  without a [connection](#incremental-validation) to the focus nodes costs as much as a fresh validation.
 - Recursive shapes cost an evaluation for every shape and node that the focus node leads to, and
   another one when an assumption about it turns out wrong. They use a queue, not the stack, so ways may
   be long.
