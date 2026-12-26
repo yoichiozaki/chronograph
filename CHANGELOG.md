@@ -302,6 +302,8 @@ Versioned knowledge graphs, live queries and exact optimization
   - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
     from it, is the same for the first query on a snapshot and for later ones. The estimates that
     order a join came from an index only if an earlier query had built it.
+  - `AVG` over a group in which the variable is never bound is 0, as over an empty one; it was
+    unbound.
   - `ROUND` of an `xsd:double` or `xsd:float` is the nearest whole number: it added a half first,
     which changed odd integers above 2⁵² and rounded 0.49999999999999994 up, and it keeps the
     sign of negative zero.

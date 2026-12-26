@@ -934,6 +934,9 @@ impl<'a> Eval<'a> {
         }
         Ok(match agg.func {
             AggFunc::Count => Some(self.integer(values.len() as u64)),
+            // "Avg(M) = "0"^^xsd:integer, where Count(M) = 0", and Count leaves out the errors
+            // (sections 18.5.1.2 and 18.5.1.4). Sum does not.
+            AggFunc::Avg if values.is_empty() => Some(self.integer(0)),
             AggFunc::Sum | AggFunc::Avg => {
                 if errors > 0 {
                     return Ok(None);
@@ -946,7 +949,7 @@ impl<'a> Eval<'a> {
                         Err(Fail::Hard(e)) => return Err(e),
                     }
                 }
-                if agg.func == AggFunc::Avg && !values.is_empty() {
+                if agg.func == AggFunc::Avg {
                     let count = Val::integer(values.len() as u64);
                     match self.divide_values(&total, &count) {
                         Ok(v) => total = v,

@@ -1277,6 +1277,49 @@ fn value(s: &Snapshot, expression: &str) -> String {
 }
 
 #[test]
+fn the_average_of_no_values_is_zero() {
+    let s = parse(
+        "PREFIX : <http://example.org/> :a a :Sensor ; :v 1, 2.0 . :b a :Sensor .",
+        Format::Turtle,
+    );
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    for (values, average) in [
+        ("", "integer 0"),
+        ("UNDEF UNDEF", "integer 0"),
+        ("1 2", "decimal 1.5"),
+        // The sum of a value and an error is an error, and so is a value that is not a number.
+        ("1 UNDEF", "-"),
+        ("'x'", "-"),
+        ("'x' UNDEF", "-"),
+        ("<http://example.org/a>", "-"),
+    ] {
+        for aggregate in ["AVG(?x)", "AVG(DISTINCT ?x)", "AVG(?x + 0)"] {
+            // Adding 0 to a value that is not a number is an error, like an unbound variable.
+            let average = match aggregate {
+                "AVG(?x + 0)" if !values.contains(['1', '2']) => "integer 0",
+                _ => average,
+            };
+            let q = format!("SELECT ({aggregate} AS ?a) {{ VALUES ?x {{ {values} }} }}");
+            let expected = average
+                .split_once(' ')
+                .map(|(t, v)| format!("\"{v}\"^^<{xsd}{t}>"));
+            assert_eq!(select(&s, &q), [[expected.unwrap_or("-".into())]], "{q}");
+        }
+    }
+    let grouped = "PREFIX : <http://example.org/> SELECT ?s (AVG(?v) AS ?a) (SUM(?v) AS ?t)
+                   { ?s a :Sensor OPTIONAL { ?s :v ?v } } GROUP BY ?s HAVING (AVG(?v) >= 0) ORDER BY ?s";
+    let rows = select(&s, grouped);
+    assert_eq!(
+        rows[0][1..],
+        [
+            format!("\"1.5\"^^<{xsd}decimal>"),
+            format!("\"3.0\"^^<{xsd}decimal>")
+        ]
+    );
+    assert_eq!(rows[1][1..], [format!("\"0\"^^<{xsd}integer>"), "-".into()]);
+}
+
+#[test]
 fn round_gives_the_nearest_whole_number() {
     let s = parse("", Format::Turtle);
     for (x, rounded) in [
