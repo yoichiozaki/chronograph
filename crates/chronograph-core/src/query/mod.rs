@@ -41,8 +41,9 @@
 //!   values (`1 = 1.0`, even beyond `2^53`). `CASE` (simple and searched), list comprehensions
 //!   `[x IN list WHERE p | e]`, the quantifiers `all`, `any`, `none` and `single`, and pattern
 //!   predicates, true when the pattern (or query) has a result for the row: `(a)-->(b)` in
-//!   `WHERE` and `exists((a)-->(b))` anywhere (both over bound variables only), and
-//!   `EXISTS { MATCH ... }` subqueries.
+//!   `WHERE` (of a clause, a comprehension or a quantifier) and `exists((a)-->(b))` anywhere
+//!   (both over bound variables only), and `EXISTS { MATCH ... }` subqueries. They read the
+//!   variables of the row and of the comprehensions around them.
 //! * **Functions.** `id`, `weight`, `startNode`, `endNode`, `type`, `labels`, `properties`, `keys`,
 //!   `degree`, `in_degree`, `out_degree`, `size`, `length`, `head`, `last`, `tail`, `reverse`,
 //!   `range`, `coalesce`, `abs`, `sign`, `ceil`, `floor`, `round`, `sqrt`, `exp`, `log`,
@@ -50,10 +51,12 @@
 //!   case-insensitive), and the aggregates `count(*)`, `count`, `sum`, `avg`, `min`, `max` and
 //!   `collect`, optionally with `DISTINCT`. Items of `RETURN` and `WITH` without aggregates group
 //!   the rows, and outside its aggregates an item that aggregates may read only these grouping
-//!   keys. Functions return `null` for a `null` argument (except the aggregates, `coalesce` and
-//!   `range`); `toInteger` and `toFloat` return `null` for a value they cannot convert, while
-//!   the other functions reject arguments of a type they do not take, and `range` returns at
-//!   most 10,000,000 values.
+//!   keys. Aggregates are allowed in those items and in `ORDER BY` only, and not in each other;
+//!   their arguments read the rows before the projection. `avg` is the float nearest to the
+//!   exact mean. Functions return `null` for a `null` argument (except the aggregates, `coalesce`
+//!   and `range`); `toInteger` and `toFloat` return `null` for a value they cannot convert
+//!   (`toInteger` truncates the decimal digits of a string), while the other functions reject
+//!   arguments of a type they do not take, and `range` returns at most 10,000,000 values.
 //! * **Results.** `RETURN` items are named by their `AS` alias or their text (the names must be
 //!   distinct); `RETURN *` returns every variable. Nodes are returned as their IDs, edges as
 //!   `[u, v]` lists (`u` the tail; the smaller ID first if undirected), variable-length
@@ -83,13 +86,14 @@
 //! * `MERGE pattern [ON CREATE SET ...] [ON MATCH SET ...]` works row by row, in the order of
 //!   the rows: a row binds every match of the pattern in the graph as the earlier rows left it,
 //!   and creates the pattern (like `CREATE`) where there is none. `ON MATCH SET` applies to the
-//!   matches of a row, `ON CREATE SET` to what the row created, each atomically. A property that
-//!   is null where `MERGE` creates is an error.
+//!   matches of a row, `ON CREATE SET` to what the row created, each atomically. Where `MERGE`
+//!   would create what its pattern cannot match (a property that is null, or a list `labels`
+//!   without a label of the pattern), it is an error.
 //! * `SET` (`x.key = v`, `x = map`, `x += map`, `n:Label`) is atomic: every item is evaluated
 //!   for every row on the graph before the clause, then all changes apply at once, so
 //!   `SET a.x = b.x, b.x = a.x` swaps. Two different values for the same property are an error
 //!   (assigning one value twice is not). Setting a property to null removes it; `x = map` also
-//!   removes the properties the map does not name.
+//!   sets every property that the map does not name to null, whether or not `x` has it.
 //! * `REMOVE` (`x.key`, `n:Label`) applies its removals at once.
 //! * `DELETE` deletes the nodes and relationships it names, or those in the lists it names, at
 //!   once; a node that keeps a relationship the clause does not delete is an error, unless the
@@ -97,7 +101,7 @@
 //!   reference to a deleted element in the rows (in lists and maps too) is null. Null targets are
 //!   ignored.
 //! * `FOREACH (x IN list | clauses)` runs its clauses (which change the graph) once per element
-//!   of each row's list, in order.
+//!   of each row's list, in order. What an iteration deletes is null in everything after it.
 //!
 //! The model maps as for reading, with these rules for writes:
 //!
@@ -108,10 +112,11 @@
 //! * **Labels** that a statement adds go to the `labels` list attribute (created when missing;
 //!   an error if it is not a list); removing a label also clears a `label` attribute equal to
 //!   it. **Types** are the `type` attribute of a created relationship.
-//! * **Weights.** The property `weight` of a relationship pattern in `CREATE` and `MERGE`, and of
-//!   a relationship in `SET`, is the edge weight, a nonnegative integer (default 1); it is not
-//!   stored as an attribute and cannot be removed. Weights above `2^63 - 1` need the typed
-//!   workspace API.
+//! * **Weights.** The property `weight` of a relationship pattern in `CREATE` and `MERGE` (to
+//!   match, too), and of a relationship in `SET`, is the edge weight, a nonnegative integer
+//!   (default 1); it is not stored as an attribute and cannot be removed. `SET r = s` of two
+//!   relationships copies neither the type nor the weight. Weights above `2^63 - 1` need the
+//!   typed workspace API.
 //! * **Edges.** A simple graph holds one edge per pair, so creating an existing edge is
 //!   `EdgeExists`. In a multigraph `CREATE` adds a parallel edge with the key
 //!   [`Graph::add_parallel_edge`] would pick; its relationships are projected edges, so `SET` and
