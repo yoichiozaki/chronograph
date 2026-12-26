@@ -32,6 +32,27 @@ ROOT = build_site.ROOT
 # A WebAssembly header, then bytes no real build produces.
 ENGINE = b"\0asm\x01\0\0\0 stand-in engine"
 
+# What rustdoc writes on Windows for a source file two directories below its crate (shortened): the head, with the
+# script that loads the fonts, source code that looks like a path, and the page of an item that links to it.
+SOURCE_PAGE = "src/chronograph_core/query/standing/keys.rs.html"
+SOURCE_CODE = r'let a = &quot;..\../static.files/&quot;; // &lt;a href="..\../x"&gt;'
+UP = r"../../..\../"
+WINDOWS_RUSTDOC = {
+    SOURCE_PAGE: (
+        '<!DOCTYPE html><html><head><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML('
+        '"beforeend","A.ttf.woff2,B.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"'
+        f'href="{UP}static.files/${{f}}">`).join(""))</script><link rel="stylesheet" href="{UP}static.files/a.css">'
+        f'<meta name="rustdoc-vars" data-root-path="{UP}" data-static-root-path="{UP}static.files/">'
+        f'<script defer src="{UP}src-files.js"></script></head><body><pre class="rust"><code>'
+        f'<a href="#7" id="7">7</a>{SOURCE_CODE}</code></pre></body></html>'
+    ),
+    "chronograph_core/struct.Keys.html": (
+        rf'<html><head></head><body><img src="{build_site.SITE}/assets/icon.svg">'
+        r'<a class="src" href="../src/chronograph_core/query\standing/keys.rs.html#7">Source</a></body></html>'
+    ),
+    **dict.fromkeys(("static.files/A.ttf.woff2", "static.files/B.woff2", "static.files/a.css", "src-files.js"), "x"),
+}
+
 
 class SiteBuild(unittest.TestCase):
     def setUp(self) -> None:
@@ -265,6 +286,9 @@ class Pages(unittest.TestCase):
         for page in ("chronograph_core/index.html", "chronograph_core/algorithms/index.html", "help.html"):
             (tmp / "doc" / page).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "doc" / page).write_text(f"<html><head></head><body>{icon}</body></html>", encoding="utf-8")
+        for page, text in WINDOWS_RUSTDOC.items():
+            (tmp / "doc" / page).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "doc" / page).write_text(text, encoding="utf-8")
         with (
             mock.patch.object(build_site, "ENGINE", engine),
             mock.patch.object(build_site, "RUSTDOC", tmp / "doc"),
@@ -297,7 +321,7 @@ class Pages(unittest.TestCase):
         self.assertGreater(len(self.pages), 40)
         for page in self.pages:
             for target, fragment in self.links(page):
-                # The stand-in for the Rust API has three pages.
+                # The stand-in for the Rust API has few pages.
                 if target.startswith("rustdoc/") and target not in self.pages:
                     continue
                 with self.subTest(page=page, target=target, fragment=fragment):
@@ -379,6 +403,24 @@ class Pages(unittest.TestCase):
                 up = "../" * page.count("/")
                 self.assertIn(f'<img src="{up}assets/icon.svg">', text)
         self.assertIn('href="chronograph_core/index.html"', self.pages["rustdoc/index.html"])
+
+    def test_the_paths_of_the_rust_api_lead_to_files_on_every_system(self) -> None:
+        name = f"rustdoc/{SOURCE_PAGE}"
+        head, _, body = self.pages[name].partition("</head>")
+        fonts = re.search(r'"beforeend","([^"]+)"', head)
+        assert fonts is not None
+        paths = re.findall(r'(?:href|src|data-root-path|data-static-root-path)="([^"]+)"', head)
+        self.assertEqual(len(paths), 5)
+        for path in paths:
+            # As JavaScript reads the template: a backslash would be gone.
+            for font in fonts[1].split(",") if "${f}" in path else [""]:
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(name), path.replace("${f}", font)))
+                with self.subTest(path=path, font=font):
+                    self.assertNotIn("\\", path)
+                    self.assertTrue(target == "rustdoc" or target.startswith("rustdoc/"), target)
+                    self.assertTrue((self.out / target).exists(), target)
+        self.assertIn(f"</a>{SOURCE_CODE}</code>", body)
+        self.assertIn((name, "7"), self.links("rustdoc/chronograph_core/struct.Keys.html"))
 
     def test_the_pages_share_one_header(self) -> None:
         for page, text in self.pages.items():

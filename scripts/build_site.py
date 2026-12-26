@@ -556,6 +556,22 @@ def text_of(fragment: str) -> str:
 # --- the Rust API ---------------------------------------------------------------------------------------
 
 
+HEAD_PATH = re.compile(r'(\b(?:href|src|data-root-path|data-static-root-path)=")([^"]*)')
+BODY_LINK = re.compile(r'(<a\b[^<>]*?\bhref=")([^"<>]*\\[^"<>]*)')
+
+
+def with_slashes(page: str) -> str:
+    """A page of rustdoc with slashes in its paths. On Windows those of nested source files have backslashes, too. A
+    browser takes them for slashes, but the script in the head that loads the fonts reads ``\\.`` as a dot. The source
+    code that a page shows stays as it is."""
+
+    def fix(m: re.Match[str]) -> str:
+        return m[1] + m[2].replace("\\", "/")
+
+    head, end, body = page.partition("</head>")
+    return HEAD_PATH.sub(fix, head) + end + BODY_LINK.sub(fix, body)
+
+
 def copy_rustdoc(out: Path) -> None:
     """The Rust API pages, with the project's icon from this site and a first page, which rustdoc's own
     help and settings pages link to."""
@@ -564,7 +580,7 @@ def copy_rustdoc(out: Path) -> None:
     for page in root.rglob("*.html"):
         text = page.read_text(encoding="utf-8")
         up = "../" * len(page.relative_to(out).parent.parts)
-        local = text.replace(f"{SITE}/assets/icon.svg", f"{up}assets/icon.svg")
+        local = with_slashes(text).replace(f"{SITE}/assets/icon.svg", f"{up}assets/icon.svg")
         if local != text:
             page.write_text(local, encoding="utf-8", newline="\n")
     crates = [

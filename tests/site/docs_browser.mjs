@@ -154,6 +154,17 @@ await browserChecks(
         await go(path);
         t.check(`${path} shows the icon`, await t.evaluate(`[...document.images].filter((i) => i.src.includes("icon")).every((i) => i.complete && i.naturalWidth > 0)`));
       }
+      // The source file that lies deepest: rustdoc on Windows wrote a backslash into the paths of such pages.
+      const [source] = rustdoc.filter((p) => p.startsWith("rustdoc/src/")).sort((a, b) => b.split("/").length - a.split("/").length);
+      if (source) {
+        await go(source);
+        const assets = await t.evaluate(`(async () => {
+          const urls = [...document.querySelectorAll("link[href], script[src]")].map((e) => e.href || e.src);
+          const lost = (await Promise.all(urls.map(async (url) => [(await fetch(url)).status, url]))).filter(([status]) => status !== 200);
+          return { fonts: document.querySelectorAll("link[rel=preload][as=font]").length, lost, slashes: !document.head.innerHTML.includes("..\\\\") };
+        })()`);
+        t.check(`${source} finds its fonts, styles and scripts`, assets.fonts > 0 && assets.lost.length === 0 && assets.slashes, JSON.stringify(assets));
+      }
       for (const path of ["rustdoc/help.html", "rustdoc/settings.html"]) {
         if (!rustdoc.includes(path)) continue;
         await go(path);
