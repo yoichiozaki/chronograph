@@ -140,6 +140,38 @@ await browserChecks(
     await t.key("Escape");
     t.check("Escape closes the results", await t.evaluate("document.querySelector('.search-panel').hidden && document.activeElement.id === 'search'"));
 
+    // The index can take long, or not come at all. The reader has gone on then, and nothing opens over the page.
+    await t.emulate({ size: [320, 690] });
+    for (const [how, answer] of [["late", "resolve(load(url, ...rest))"], ["lost", "reject(new TypeError('no network'))"]]) {
+      const restore = await t.before(`(() => {
+        const load = window.fetch;
+        window.fetch = (url, ...rest) => window.online || !String(url).endsWith("search.json") ? load(url, ...rest) : new Promise((resolve, reject) => (window.answer = () => void ${answer}));
+      })()`);
+      const state = () => t.evaluate(`(() => {
+        const field = document.getElementById("search"), panel = document.querySelector(".search-panel");
+        return { on: document.activeElement.tagName, hidden: panel.hidden, expanded: field.getAttribute("aria-expanded"), page: location.pathname, found: panel.querySelectorAll("li").length };
+      })()`);
+      // Whoever pressed Enter before leaving is not taken to another page either.
+      for (const keys of [["Tab"], ["Enter", "Tab"]]) {
+        await go("docs/library.html");
+        await t.evaluate("document.activeElement.blur()");
+        await t.text("/");
+        await t.text("from_arrow");
+        for (const key of keys) await t.key(key);
+        await t.evaluate("answer()");
+        await t.sleep(600);
+        const after = await state();
+        t.check(`a ${how} index opens nothing after ${keys.join(" and ")}`, after.on !== "INPUT" && after.hidden && after.expanded === "false" && after.page.endsWith("/docs/library.html"), JSON.stringify(after));
+      }
+      // Back in the field, the text that is still there has its results.
+      await t.evaluate("window.online = true; document.getElementById('search').focus()");
+      await t.until("!document.querySelector('.search-panel').hidden", "the results");
+      const back = await state();
+      t.check(`and back in the field the results of a ${how} index are there`, back.found > 0 && back.expanded === "true", JSON.stringify(back));
+      await restore();
+    }
+    await t.emulate({ size: [1440, 900] });
+
     // 6. The reference: the parameters of a function, one step from the library page.
     await go("docs/library.html");
     await t.evaluate(`[...document.querySelectorAll("a.api-link")].find((a) => a.textContent === "node2vec_walks").click()`);
