@@ -941,7 +941,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       then inserts. Changes of ground triples without annotations edit the parallel edges they
       touch; a change that involves blank nodes or annotations re-derives the mapping of the
       whole resulting dataset, exactly as `rdf::load_into` would, so blank node labels stay
-      stable and annotations fold. The mapping has no empty graphs: `CREATE` changes nothing,
+      stable and annotations fold (only of the part it concerns since decision 79). The mapping has
+      no empty graphs: `CREATE` changes nothing,
       and `CLEAR`, `DROP`, `ADD`, `MOVE` and `COPY` of a graph without triples fail unless
       `SILENT`. `LOAD` is refused unless `SILENT`: Chronograph does not fetch documents.
     - **Verification.** The W3C SPARQL 1.1 query and update tests are vendored under the W3C
@@ -955,8 +956,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `LIMIT` and `ASK` do not stop early except in closures between bound ends. The index of
       edge keys costs a pass over the edges on the first query that reads a predicate alone
       (0.18 s for 1,060,000 edges). An update with blank nodes or annotations costs about as much
-      as loading the whole dataset (5.6 s for 1,090,000 triples). The XML, CSV and TSV results
-      formats, `SERVICE`, entailment regimes and the SPARQL 1.2 syntax are not supported.
+      as loading the whole dataset (5.6 s for 1,090,000 triples; no longer since decision 79). The
+      XML, CSV and TSV results formats, `SERVICE`, entailment regimes and the SPARQL 1.2 syntax are
+      not supported.
 71. **Standing queries: delta queries from every changed element, results in persistent B+ trees
     ordered by match keys, recomputation wherever maintenance would not be exact (issue #266).**
     `standing_query` evaluates a read query once and moves with `at` like the other indexes
@@ -1279,3 +1281,58 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+79. **SPARQL updates write what differs, and answers follow the Recommendation to the letter (0.5,
+    #315–#327, #340, #341, #344, #348, #358, #366, #371, #432, #433).** A review found 22 places where
+    answers or updates departed from the text of SPARQL 1.1 or from the promises of our own page. These
+    are the choices behind the fixes.
+    - **An update writes the quads that differ (#341).** An operation comes down to a set of quads to
+      delete and one to insert. A ground quad without an annotation is one parallel edge. For the
+      others the update reads the part of the workspace that the mapping derives them from: the
+      components of their blank nodes and the reifiers of their triples. It labels and folds that part
+      with the code that loading uses, and writes the parallel edges that differ. The former path
+      loaded the whole dataset again, which lost what RDF does not see and cost as much as the first
+      load.
+    - **Labels stay those of loading the result.** Equal content has equal snapshots only if a blank
+      node gets its label from its component, however it came about, so an update renames the blank
+      nodes of the components it changes. If copies of a structure go, the last copies take over their
+      numbers. Rejected: labels that stay once given. That would be simpler, but a workspace would then
+      differ from its own serialization, and diffs and merges between the two would show every blank
+      node.
+    - **What RDF does not see pins the labels.** Weights, attributes, nodes without triples and edges
+      that are no triples stay where they are, and no document describes a component that has some. Its
+      blank nodes keep their labels, and new ones connected to them are labelled as if those were
+      constants. Rejected: moving the attributes to a node with a new label (whoever holds the node ID
+      would lose it), and refusing such workspaces as `rdf::serialize` does. Triples next to the
+      weights and attributes of a property graph are a legitimate use, and what an update has to say
+      about triples does not depend on them. Queries do not refuse them either; a pattern is an error
+      only if it reads something that is no triple.
+    - **The index of hidden blank nodes travels with the state.** No adjacency list leads from a blank
+      node to the triple terms that contain it or to the graph it names. One pass over the node IDs and
+      edge keys finds these places. Persistent B+ trees keep them together with the state they
+      describe, and the next update brings them up to date by what that state and the current one do
+      not share. Only the first update that needs the index costs a pass. Rejected: a pass per update,
+      and an index in every graph from the start (most hold no RDF).
+    - **New blank nodes have labels that no data can have** until the update writes them (they contain
+      a space), so nothing has to be searched for a free one. The results of queries keep valid labels,
+      checked against nodes, triple terms, names of graphs and annotations.
+    - **Nesting is counted, length is not (#432).** At most 128 levels, all constructs together, as in
+      the other languages. What repeats without nesting (sums, groups with thousands of elements) is a
+      list in the tree, not a chain of nodes, so it costs no stack in any phase.
+    - **A solution has an identity (#318).** `BNODE("x")` is one blank node for one solution, whatever
+      expression asks for it, and equal solutions are different ones. A number that filters,
+      assignments and sorting keep and joins renew says which solution a row is.
+    - **`EXISTS` substitutes, also into subqueries (#433).** The values of the solution at hand take
+      the place of the variables in the whole pattern, projected or not, which is the literal reading
+      of section 18.6. Those of `MINUS` inside are constants then, not shared variables.
+    - **Estimates depend on the content only (#320).** The planner used the index of edge keys if an
+      earlier query had built one, and so the order of solutions without `ORDER BY` depended on the
+      past. An estimate now reads the index only where the scan that follows needs it anyway.
+    - **Merges rename only what is shared (#322).** The RDF merge of several `FROM` graphs keeps blank
+      nodes of different graphs apart. Only those that two graphs share get new labels, so that a
+      result still names nodes of the snapshot wherever it can.
+    - **Counts and random numbers belong to the request (#325, #358).** `deleted` and `inserted` are
+      the net effect of each operation, summed. `RAND()`, `UUID()` and `STRUUID()` are one sequence for
+      all operations.
+    - **Oracles.** rdflib shares some of these mistakes, so section 18.4 is transcribed as Python for
+      the multisets of paths, and updates are compared with sets of quads that are loaded afresh. The
+      harness of the W3C suite now compares the variables of a result too (#371).
