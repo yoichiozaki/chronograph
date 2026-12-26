@@ -293,6 +293,8 @@ Versioned knowledge graphs, live queries and exact optimization
   (#421).
   A mistake in a new live index no longer ends the current one (#379).
   The tools are tabs with names and arrow keys (#381).
+  Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
+  touch screens, whose width the page now fits (#380).
 
 ## 0.4.0 — unreleased
 

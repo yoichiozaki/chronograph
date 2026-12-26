@@ -281,4 +281,108 @@ await browserChecks(page, async (t) => {
     await evaluate(`$("#tab-${name}").click()`);
     await t.audit(`names, labels, tabs and IDs are sound in ${name}`);
   }
+
+  // --- The keyboard alone: versions of every branch, nodes, edges and their history.
+  const log = () => evaluate(`({ focused: document.activeElement.dataset?.version, viewed: $("#graph-log .viewed")?.dataset.version, title: $("#view-title").textContent, branch: $("#branch").value, selected: all('#graph-log [aria-selected="true"]').length, stops: all("#graph-log .commit").filter((e) => e.tabIndex === 0).length, scrub: $("#scrub").getAttribute("aria-valuetext") })`);
+  await evaluate(`$("#form-branch button").focus()`);
+  await t.key("Tab");
+  const newest = await log();
+  check("the versions are one stop of the Tab key, at the one that is viewed", newest.focused !== undefined && newest.focused === newest.viewed && newest.selected === 1 && newest.stops === 1 && newest.title.startsWith("Faster Nozomi"), JSON.stringify(newest));
+  await t.key("ArrowDown");
+  const maglev = await log();
+  check("ArrowDown shows a commit of another branch without checking it out", maglev.title.startsWith("Chuo maglev") && maglev.focused === maglev.viewed && maglev.branch === "main" && maglev.stops === 1, JSON.stringify(maglev));
+  await t.key("End");
+  const oldest = await log();
+  await t.key("ArrowUp");
+  const above = await log();
+  await t.key("Home");
+  check("Home, End and ArrowUp work as in a list, and the time axis says where it is", oldest.title.startsWith("2024 timetable") && oldest.scrub === "1/3: 2024 timetable (t=2024)" && above.title.startsWith("Hokuriku line") && same(await log(), newest), JSON.stringify([oldest, above]));
+  const names = await evaluate(`all("#graph-log .commit").map((e) => e.getAttribute("aria-label"))`);
+  check("every version has a name", names.length === 5 && names[0].startsWith("Faster Nozomi: Nagoya–Kyoto 33 min, head of main, version ") && names[0].endsWith("time 2026, 26 nodes, 26 edges"), names[0]);
+
+  const node = () => evaluate(`({ focused: document.activeElement.dataset?.id, selected: all('#canvas [aria-selected="true"]').map((e) => e.dataset.id).sort().join(), stops: all("#canvas .node").filter((e) => e.tabIndex === 0).length, heading: $("#inspector h3")?.textContent ?? "" })`);
+  await evaluate(`$("#clear-highlight").focus()`);
+  await t.key("Tab");
+  const start = await node();
+  check("the graph is one stop of the Tab key", start.focused === "Atami" && start.stops === 1, JSON.stringify(start));
+  await t.key("ArrowRight");
+  const second = await node();
+  await t.key("End");
+  const end = await node();
+  await t.text("shin-o");
+  const found = await node();
+  check("arrow keys, End and the first letters go from node to node", second.focused === "Gifu-Hashima" && end.focused === "Toyohashi" && found.focused === "Shin-Osaka" && found.stops === 1, JSON.stringify([second, end, found]));
+  await t.key("Enter");
+  const one = await node();
+  await t.text("k");
+  await t.sleep(750);
+  await t.text("ky");
+  await t.key("Enter", { shift: true });
+  const two = await node();
+  check("Enter selects a node, Shift+Enter the edge to a second one, and the focus stays", one.focused === "Shin-Osaka" && one.selected === "Shin-Osaka" && one.heading === "Node Shin-Osaka" && two.focused === "Kyoto" && two.selected === "Kyoto,Shin-Osaka" && two.heading === "Edge Shin-Osaka – Kyoto", JSON.stringify([one, two]));
+  const history = await evaluate(`[...$("#inspector").querySelectorAll("ol li")].map((e) => e.textContent)`);
+  check("the inspector gives the edge's weight and history", history.length === 1 && /^absent → 14 in v\d+:0 2024 timetable$/.test(history[0]) && (await evaluate(`$("#inspector dd").textContent`)) === "14", JSON.stringify(history));
+  await t.key("Escape");
+  check("Escape clears the selection", (await node()).selected === "" && (await node()).focused === "Kyoto");
+  const spoken = await evaluate(`(() => { act.sample("rail"); $("#index-source").value = "Tokyo"; $("#build-index").click(); return all("#canvas .node").filter((n) => ["Tokyo", "Omiya"].includes(n.dataset.id)).map((n) => n.getAttribute("aria-label")); })()`);
+  check("a node's name says what the picture shows", same(spoken, ["Omiya, 24", "Tokyo, 0"]), JSON.stringify(spoken));
+
+  // The same without the graph: two lists and the edges of a node, for the keyboard and for touch.
+  await evaluate(`$("#tab-inspect").focus(); $("#tab-inspect").click()`);
+  await t.key("Tab");
+  await t.text("Nagoya");
+  await t.key("Tab");
+  const picked = await node();
+  await t.text("Kyoto");
+  await t.key("Tab");
+  const edge = await node();
+  check("two labelled lists select a node and an edge", picked.selected === "Nagoya" && picked.heading === "Node Nagoya" && edge.selected === "Kyoto,Nagoya" && edge.heading === "Edge Nagoya – Kyoto", JSON.stringify([picked, edge]));
+  await evaluate(`$("#inspect-second").value = ""; $("#inspect-second").dispatchEvent(new Event("change")); $("#inspect-second").focus()`);
+  await reach(`document.activeElement.closest(".pg-edges li") !== null`);
+  await t.key("Tab");
+  await t.key("Enter");
+  const followed = await evaluate(`[document.activeElement.tagName, document.activeElement.textContent, $("#inspect-node").value, $("#inspect-second").value]`);
+  check("the edges of a node lead to the inspector of each", followed[0] === "H3" && followed[1].startsWith("Edge ") && followed[2] !== "" && followed[3] !== "", JSON.stringify(followed));
+  await evaluate(`$("#tab-edit").click(); act.submit("#form-node", "add", { node: "one", attrs: "" }); act.submit("#form-node", "add", { node: "two" }); $("#pending button").focus()`);
+  await t.key("Enter");
+  const kept = await evaluate(`[$("#pending").children.length, document.activeElement.getAttribute("aria-label")]`);
+  await t.key("Enter");
+  check("unstaging keeps the focus in the list, then at the field below", same(kept, [1, "Unstage + node two"]) && (await evaluate(`document.activeElement.name`)) === "message", JSON.stringify(kept));
+  await evaluate(`$("#graph-log .commit:last-of-type").dispatchEvent(new MouseEvent("click")); $("#banner button").focus()`);
+  await t.key("Enter");
+  check("leaving a past version through the banner leads to the title", await evaluate(`document.activeElement.id === "view-title" && $("#banner").hidden`));
+
+  // --- A phone: whatever the tools show, nothing is wider than the screen.
+  const wide = [];
+  const broken = [];
+  for (const [graph, load] of [["rail", `act.sample("rail")`], ["a long ID", `act.open("long.cgs", ["x".repeat(300), "y"].map((id) => ({ op: "add_node", id, attrs: { note: "z".repeat(300) } })).concat([{ op: "add_edge", u: "x".repeat(300), v: "y", weight: 1 }]))`]]) {
+    await t.emulate({ size: [1440, 900] });
+    await evaluate(load);
+    await evaluate(`(() => {
+      $("#query-text").value = "MATCH (n) RETURN n"; $("#run-query").click();
+      $("#algorithm").value = "pagerank"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click();
+      $("#build-index").click();
+      const [id] = all("#canvas .node").map((n) => n.dataset.id);
+      $("#inspect-node").value = id; $("#inspect-second").value = ""; $("#inspect-node").dispatchEvent(new Event("change"));
+      act.submit("#form-node", "add", { node: id, attrs: "" }); act.commit();
+    })()`);
+    for (const width of [320, 360, 390, 1440]) {
+      await t.emulate({ size: [width, 740] });
+      for (const name of tabs) {
+        const over = await evaluate(`(() => {
+          $("#tab-${name}").click();
+          const { clientWidth, scrollWidth } = document.documentElement;
+          const out = all("main button, main input, main select, main textarea, main table, #view-title, #status").filter((e) => e.getClientRects().length && !e.closest(".pg-result, .pg-edges") && e.getBoundingClientRect().right > clientWidth);
+          return scrollWidth > clientWidth || out.length ? [scrollWidth - clientWidth, ...out.map((e) => e.id || e.name || e.tagName)] : null;
+        })()`);
+        if (over) wide.push([graph, width, name, ...over]);
+        const words = await t.broken("main label, main button:not(.pg-edges button)");
+        if (words.length) broken.push([graph, width, name, ...words]);
+      }
+    }
+  }
+  check("the page fits a phone with every tool, also with an ID of 300 letters", wide.length === 0, JSON.stringify(wide));
+  check("and no label is broken in the middle of a word", broken.length === 0, JSON.stringify(broken));
+  await t.emulate({});
+  await evaluate(`$("#tab-edit").click()`);
 });

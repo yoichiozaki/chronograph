@@ -1303,3 +1303,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       for `Tokyo`).
     - **The last request wins.** A file that is still being read yields to the next request, and to work
       on the current graph. Rejected: locking the page meanwhile, and asking whether to replace it.
+    - **The graph is one stop of the Tab key**, a list box in which the arrow keys, Home, End and the
+      first letters of an ID go from node to node. Two lists beside it name a node or an edge as well,
+      also on a touch screen, which has no Shift key. Rejected: a stop for every node (hundreds of
+      them before the next control).

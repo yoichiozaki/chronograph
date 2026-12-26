@@ -25,7 +25,8 @@ const S = {
   pending: [],
   failedEdit: -1,
   positions: new Map(),
-  selected: [],
+  selected: [], // a node, or the two ends of an edge (the same node twice for a loop)
+  cursor: null, // the node where the Tab key enters the graph
   marks: emptyMarks(),
   cache: new Map(), // snapshot handle -> content
   diffs: new Map(), // "old->new" -> diff
@@ -210,7 +211,7 @@ const SAMPLES = {
 function freshState() {
   return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
-    compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], marks: emptyMarks(), cache: new Map(),
+    compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), cache: new Map(),
     diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
   };
 }
@@ -370,6 +371,8 @@ function renderTitle() {
 
 function renderBanner() {
   const b = $("banner");
+  // Its buttons end what they are about. The title then says where the reader is.
+  if (b.contains(document.activeElement)) $("view-title").focus();
   b.replaceChildren();
   b.hidden = true;
   if (S.view.derived) {
@@ -422,11 +425,12 @@ function renderLog() {
   const width = Math.max(180, (box.clientWidth || 240) - 2);
   const chars = Math.max(12, Math.floor((width - textX - 4) / 6.6));
   const clip = (text) => (text.length > chars ? `${text.slice(0, chars - 1)}…` : text);
-  const s = svg("svg", { width, height: commits.length * rowH + 8, "aria-label": "Versions, newest first" });
+  // Without a tabindex browsers take the SVG for something to scroll, and stop at it as well.
+  const s = svg("svg", { width, height: commits.length * rowH + 8, tabindex: -1, role: "listbox", "aria-label": "Versions, newest first" });
   const row = new Map(commits.map((c, i) => [c.version, i]));
   const cx = (c) => x0 + laneOf(c) * laneW;
   const cy = (c) => row.get(c.version) * rowH + 18;
-  const links = svg("g", {}, s);
+  const links = svg("g", { "aria-hidden": "true" }, s);
   for (const c of commits) {
     for (const [target, dashed] of [[c.parent, false], [c.mergeOf, true]]) {
       const p = target && S.commits.get(target);
@@ -437,8 +441,12 @@ function renderLog() {
   }
   const heads = new Map();
   for (const [b, v] of S.branches) heads.set(v, [...(heads.get(v) ?? []), b]);
+  const isViewed = (c) => !S.view.derived && S.view.version === c.version;
+  const stop = commits.find(isViewed) ?? commits[0];
+  // Drawing anew must not take the focus from the row that has it.
+  const focused = box.contains(document.activeElement) ? document.activeElement.dataset.version : undefined;
   for (const c of commits) {
-    const g = svg("g", { class: `commit${!S.view.derived && S.view.version === c.version ? " viewed" : ""}` }, s);
+    const g = svg("g", { class: `commit${isViewed(c) ? " viewed" : ""}`, role: "option", "aria-selected": String(isViewed(c)), tabindex: c === stop ? 0 : -1, "data-version": c.version }, s);
     svg("rect", { class: "hit", x: 0, y: cy(c) - rowH / 2, width, height: rowH, fill: "transparent" }, g);
     svg("circle", { cx: cx(c), cy: cy(c), r: 5, fill: LANES[laneOf(c) % LANES.length], stroke: "var(--panel)", "stroke-width": 2 }, g);
     const label = svg("text", { x: textX, y: cy(c) - 2 }, g);
@@ -452,9 +460,41 @@ function renderLog() {
     }
     const title = svg("title", {}, g);
     title.textContent = `${c.message}\nversion ${c.version}${c.parent ? `, parent ${c.parent}` : " (root)"}\ndigest ${c.digest.slice(0, 16)}…`;
+    g.setAttribute("aria-label", [
+      c.message || "(no message)",
+      ...(names ?? []).map((name) => `head of ${name}`),
+      `version ${c.version}`,
+      ...(c.timestamp !== null && c.timestamp !== undefined ? [`time ${c.timestamp}`] : []),
+      `${c.nodes} nodes`,
+      `${c.edges} edges`,
+    ].join(", "));
     g.addEventListener("click", () => viewVersion(c.version));
   }
   box.replaceChildren(s);
+  if (focused !== undefined) focusVersion(focused);
+}
+
+/** Puts the focus on the row of a version. */
+function focusVersion(version) {
+  const row = $("graph-log").querySelector(`[data-version="${version}"]`);
+  row?.focus();
+  row?.scrollIntoView({ block: "nearest" });
+}
+
+/** The versions of every branch from the keyboard: the arrow keys, Home and End show the next one.
+ * No branch is checked out for it. */
+function setupLog() {
+  $("graph-log").addEventListener("keydown", (event) => {
+    const rows = [...$("graph-log").querySelectorAll(".commit")];
+    const i = rows.indexOf(event.target);
+    if (i < 0) return;
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1, Enter: i, " ": i }[event.key];
+    if (to === undefined) return;
+    event.preventDefault();
+    const { version } = rows[Math.max(0, Math.min(rows.length - 1, to))].dataset;
+    if (S.view.derived || version !== S.view.version) viewVersion(version);
+    focusVersion(version);
+  });
 }
 
 let scrubHistory = [];
@@ -469,6 +509,7 @@ function renderScrub() {
   scrub.disabled = scrubHistory.length < 2;
   const e = scrubHistory[Number(scrub.value)];
   $("scrub-label").textContent = e ? `${Number(scrub.value) + 1}/${scrubHistory.length}: ${e.message || "(no message)"}${e.timestamp !== null ? ` (t=${e.timestamp})` : ""}` : "";
+  scrub.setAttribute("aria-valuetext", $("scrub-label").textContent);
 }
 
 function ensureVersion(version) {
@@ -600,9 +641,12 @@ function describeEdit(e) {
 
 function renderPending() {
   const list = $("pending");
+  const at = [...list.querySelectorAll("button")].indexOf(document.activeElement);
   list.replaceChildren(...S.pending.map((e, i) => h("li", { class: i === S.failedEdit ? "failed" : "" }, describeEdit(e),
-    h("button", { type: "button", title: "Unstage", onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
+    h("button", { type: "button", title: "Unstage", "aria-label": `Unstage ${describeEdit(e)}`, onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
   $("pending-count").textContent = String(S.pending.length);
+  // After the last edit is unstaged, the field below is the next thing to use.
+  if (at >= 0) (list.querySelectorAll("button")[Math.min(at, S.pending.length - 1)] ?? field($("form-commit"), "message")).focus();
 }
 
 function commitPending(message, timestamp) {
@@ -775,15 +819,19 @@ function render() {
   const pathEdges = new Set();
   for (let i = 0; i + 1 < marks.path.length; i++) pathEdges.add(edgeKey(marks.path[i], marks.path[i + 1], m.directed));
   const radius = (id) => (values && values.has(id) ? 5 + 9 * Math.sqrt(norm(values.get(id))) : 8);
+  if (!m.nodes.has(S.cursor)) S.cursor = S.selected.find((id) => m.nodes.has(id)) ?? m.nodes.keys().next().value ?? null;
+  // Drawing anew must not take the focus from the node that has it.
+  const focused = canvas.contains(document.activeElement);
 
   canvas.replaceChildren();
   const defs = svg("defs", {}, canvas);
   const marker = svg("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
   svg("path", { d: "M0,0 L10,5 L0,10 z" }, marker);
   const { x, y, k } = S.transform;
-  const world = svg("g", { id: "world", transform: `translate(${x},${y}) scale(${k})` }, canvas);
-  const edgeLayer = svg("g", {}, world);
-  const nodeLayer = svg("g", {}, world);
+  const world = svg("g", { id: "world", role: "presentation", transform: `translate(${x},${y}) scale(${k})` }, canvas);
+  // The edges have no names here: selecting a node lists them in the inspector.
+  const edgeLayer = svg("g", { "aria-hidden": "true" }, world);
+  const nodeLayer = svg("g", { role: "presentation" }, world);
   elements = { nodes: new Map(), edges: [] };
   const showWeights = $("show-weights").checked;
   const showLabels = $("show-labels").checked;
@@ -810,9 +858,14 @@ function render() {
     if (marks.nodes.has(n.id)) classes.push("marked");
     if (marks.path.includes(n.id)) classes.push("path");
     if (S.selected.includes(n.id)) classes.push("selected");
-    const g = svg("g", { class: classes.join(" "), "data-id": n.id }, nodeLayer);
+    const said = [fieldText(n.id)];
+    if (values && values.has(n.id)) said.push(fmt(values.get(n.id)));
+    if (groupOf.has(n.id)) said.push(`group ${groupOf.get(n.id) + 1}`);
+    said.push(...classes.filter((c) => !["node", "selected"].includes(c)));
+    const g = svg("g", { class: classes.join(" "), "data-id": n.id, role: "option", "aria-selected": String(S.selected.includes(n.id)), "aria-label": said.join(", "), tabindex: n.id === S.cursor ? 0 : -1 }, nodeLayer);
     const r = radius(n.id);
-    const c = svg("circle", { r }, g);
+    svg("circle", { class: "focus-ring", r: r + 7 }, g);
+    const c = svg("circle", { class: "dot", r }, g);
     if (values && values.has(n.id)) c.style.fill = colorRamp(norm(values.get(n.id)));
     else if (groupOf.has(n.id)) c.style.fill = PALETTE[groupOf.get(n.id) % PALETTE.length];
     if (showLabels) {
@@ -828,6 +881,7 @@ function render() {
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
+  if (focused) elements.nodes.get(S.cursor)?.g.focus({ preventScroll: true });
   renderLegend(marks, least, most);
 }
 
@@ -900,6 +954,31 @@ function fit() {
   render();
 }
 
+function applyTransform() {
+  $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+}
+
+/** Zooms by `factor` around a point of the canvas, its middle by default. */
+function zoom(factor, px = $("canvas").clientWidth / 2, py = $("canvas").clientHeight / 2) {
+  const { x, y, k } = S.transform;
+  const nk = Math.min(6, Math.max(0.1, k * factor));
+  S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
+  applyTransform();
+}
+
+/** Puts the focus on a node, and the node into view if it is outside the canvas. */
+function focusNode(id) {
+  const p = S.positions.get(id);
+  const { x, y, k } = S.transform;
+  const { clientWidth: w, clientHeight: hgt } = $("canvas");
+  const pad = 30;
+  const inside = (at, size) => Math.max(pad, Math.min(size - pad, at));
+  const [sx, sy] = [p.x * k + x, p.y * k + y];
+  S.transform = { k, x: x + inside(sx, w) - sx, y: y + inside(sy, hgt) - sy };
+  applyTransform();
+  elements.nodes.get(id).g.focus({ preventScroll: true });
+}
+
 // ---------------------------------------------------------------- canvas interaction
 
 function worldPoint(event) {
@@ -931,7 +1010,7 @@ function setupCanvas() {
     const dy = event.clientY - drag.start.y;
     if (drag.kind === "pan") {
       S.transform = { ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy };
-      $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+      applyTransform();
     } else if (drag.moved || Math.hypot(dx, dy) > 4) {
       drag.moved = true;
       S.positions.set(drag.id, worldPoint(event));
@@ -946,26 +1025,58 @@ function setupCanvas() {
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
     const rect = canvas.getBoundingClientRect();
-    const px = event.clientX - rect.left;
-    const py = event.clientY - rect.top;
-    const { x, y, k } = S.transform;
-    const nk = Math.min(6, Math.max(0.1, k * Math.exp(-event.deltaY * 0.0015)));
-    S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
-    $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+    zoom(Math.exp(-event.deltaY * 0.0015), event.clientX - rect.left, event.clientY - rect.top);
   }, { passive: false });
   canvas.addEventListener("dblclick", (event) => {
     if (downOnNode || S.view?.derived) return;
-    const id = nextNodeId();
-    S.positions.set(id, worldPoint(event));
+    const at = worldPoint(event);
+    // The edit goes on top of the head, so its ID must be free there.
     if (!isHeadView()) viewVersion(S.branches.get(S.branch));
+    const id = nextNodeId();
+    S.positions.set(id, at);
     stage({ op: "add_node", id });
     setStatus(`Staged node ${id}. Select two nodes (shift-click) to fill in the edge form, then commit.`);
   });
+  // The node with the focus is where the Tab key comes back to.
+  canvas.addEventListener("focusin", (event) => {
+    const id = event.target.dataset?.id;
+    if (id === undefined || id === S.cursor) return;
+    elements.nodes.get(S.cursor)?.g.setAttribute("tabindex", "-1");
+    event.target.setAttribute("tabindex", "0");
+    S.cursor = id;
+  });
+  let typed = { text: "", at: 0 };
+  canvas.addEventListener("keydown", (event) => {
+    const { id } = event.target.dataset;
+    if (id === undefined || event.ctrlKey || event.metaKey || event.altKey) return;
+    const ids = [...elements.nodes.keys()];
+    const i = ids.indexOf(id);
+    const to = { ArrowRight: i + 1, ArrowDown: i + 1, ArrowLeft: i - 1, ArrowUp: i - 1, Home: 0, End: ids.length - 1 }[event.key];
+    if (to !== undefined) focusNode(ids[Math.max(0, Math.min(ids.length - 1, to))]);
+    else if (event.key === "Enter" || event.key === " ") select(id, event.shiftKey);
+    else if (event.key === "Escape") setSelection([]);
+    else if (event.key.length === 1) {
+      // The first letters of an ID, typed in quick succession; the same letter again goes on.
+      const now = performance.now();
+      typed = { text: (now - typed.at < 700 ? typed.text : "") + event.key.toLowerCase(), at: now };
+      const from = typed.text.length > 1 ? i : i + 1;
+      const next = [...ids.slice(from), ...ids.slice(0, from)].find((x) => fieldText(x).toLowerCase().startsWith(typed.text));
+      if (next !== undefined) focusNode(next);
+    } else return;
+    event.preventDefault();
+  });
 }
 
+/** What a click or Enter on a node does: selects it alone (or nothing, if it was), or with `add` as
+ * the second end of an edge, which the first end can be as well. */
 function select(id, add) {
-  if (add && S.selected.length && S.selected[0] !== id) S.selected = [S.selected[0], id];
-  else S.selected = S.selected.length === 1 && S.selected[0] === id ? [] : [id];
+  if (add && S.selected.length) setSelection([S.selected[0], id]);
+  else setSelection(S.selected.length === 1 && S.selected[0] === id ? [] : [id]);
+}
+
+/** Selects no node, one, or the two ends of an edge, and fills them in where the tools take them. */
+function setSelection(selected) {
+  S.selected = selected;
   const [a, b] = S.selected;
   const node = $("form-node");
   const edge = $("form-edge");
@@ -1002,14 +1113,42 @@ function findEdge(u, v) {
 
 // ---------------------------------------------------------------- inspector
 
+/** Fills the two lists with the nodes of the viewed version and shows the selection in them. */
+function renderPickers(rec) {
+  const [a, b] = S.selected;
+  for (const [id, value, none] of [["inspect-node", a, "(none)"], ["inspect-second", b, "(none: the node itself)"]]) {
+    const list = $(id);
+    if (list.dataset.snapshot !== String(rec.snapshot)) {
+      list.replaceChildren(h("option", { value: "" }, none), ...content(rec).nodes.map((n) => h("option", { value: n.id }, fieldText(n.id))));
+      list.dataset.snapshot = rec.snapshot;
+    }
+    list.value = value ?? "";
+    // The selection stays when another version is viewed, also if that has no such node.
+    if (value !== undefined && list.value !== value) {
+      list.append(h("option", { value }, `${fieldText(value)} (not in this version)`));
+      list.value = value;
+      delete list.dataset.snapshot;
+    }
+  }
+}
+
+/** Shows the edge from `u` to `v` in the inspector and moves the reader there. */
+function inspectEdge(u, v) {
+  setSelection([u, v]);
+  $("inspector").querySelector("h3")?.focus();
+}
+
 function renderInspector() {
   const box = $("inspector");
   const rec = viewed();
   const [a, b] = S.selected;
-  if (!rec || !a) {
-    box.replaceChildren(h("p", { class: "muted" }, "Select a node, or shift-click a second node to inspect the edge between them."));
+  if (!rec) return;
+  renderPickers(rec);
+  if (a === undefined) {
+    box.replaceChildren(h("p", { class: "muted" }, "Nothing is selected."));
     return;
   }
+  const arrow = rec.directed ? "→" : "–";
   const data = content(rec);
   const versionText = (v) => {
     const c = S.commits.get(v);
@@ -1017,27 +1156,42 @@ function renderInspector() {
   };
   const parts = [];
   const node = data.nodes.find((n) => n.id === a);
-  if (!b) {
+  if (b === undefined) {
     if (!node) {
       parts.push(h("p", {}, `Node ${fieldText(a)} is not in this version.`));
     } else {
-      const degree = data.edges.filter((e) => e.u === a || e.v === a).length;
-      parts.push(h("h3", {}, `Node ${fieldText(a)}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))));
+      const edges = data.edges.filter((e) => e.u === a || e.v === a);
+      const listed = edges.slice(0, 200);
+      parts.push(
+        h("h3", { tabindex: -1 }, `Node ${fieldText(a)}`),
+        h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(edges.length)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))),
+        h("ul", { class: "pg-edges", "aria-label": `Edges of ${fieldText(a)}` }, listed.map((e) => h("li", {},
+          h("button", { type: "button", onclick: () => inspectEdge(e.u, e.v) }, `${fieldText(e.u)} ${arrow} ${fieldText(e.v)}`), ` ${e.weight}`))),
+        listed.length < edges.length ? h("p", { class: "muted small" }, `The first ${listed.length} of ${edges.length} edges; choose the second node above for any other.`) : null,
+      );
     }
     if (!S.view.derived) {
       const events = cg.call("node_history", { snapshot: rec.snapshot, id: a });
-      parts.push(h("h3", {}, "History on this version's lineage"), h("ol", {}, events.map((e) => h("li", {}, `${e.after ? "added" : "removed"} in ${versionText(e.version)}`))));
+      parts.push(h("h4", {}, "History on this version's lineage"), h("ol", {}, events.map((e) => h("li", {}, `${e.after ? "added" : "removed"} in ${versionText(e.version)}`))));
     }
   } else {
     const e = findEdge(a, b);
-    parts.push(h("h3", {}, `Edge ${fieldText(a)} ${rec.directed ? "→" : "–"} ${fieldText(b)}`));
+    parts.push(h("h3", { tabindex: -1 }, `Edge ${fieldText(a)} ${arrow} ${fieldText(b)}`));
     parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))) : h("p", {}, "No such edge in this version."));
     if (!S.view.derived) {
       const events = cg.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
-      parts.push(h("h3", {}, "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
+      parts.push(h("h4", {}, "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
     }
   }
-  box.replaceChildren(...parts);
+  box.replaceChildren(...parts.filter(Boolean));
+}
+
+/** The two lists do what a click and a shift-click on a node do. */
+function setupPickers() {
+  const [first, second] = [$("inspect-node"), $("inspect-second")];
+  const choose = () => setSelection([first.value, second.value].filter((id) => id !== ""));
+  first.addEventListener("change", choose);
+  second.addEventListener("change", choose);
 }
 
 // ---------------------------------------------------------------- queries
@@ -1521,6 +1675,8 @@ function setup(version) {
     if (e) viewVersion(ensureVersion(e.version));
   });
   $("relayout").addEventListener("click", () => relayout(true));
+  $("zoom-in").addEventListener("click", () => zoom(1.25));
+  $("zoom-out").addEventListener("click", () => zoom(0.8));
   $("fit").addEventListener("click", fit);
   $("clear-highlight").addEventListener("click", () => { S.marks = emptyMarks(); S.compare = null; S.selected = []; refreshView(); });
   $("show-weights").addEventListener("change", render);
@@ -1544,7 +1700,9 @@ function setup(version) {
   $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
   setupForms();
   setupTabs();
+  setupLog();
   setupCanvas();
+  setupPickers();
   window.addEventListener("resize", () => renderLog());
 }
 

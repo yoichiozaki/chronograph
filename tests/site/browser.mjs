@@ -221,6 +221,20 @@ const AUDIT = `(() => {
   };
 })()`;
 
+/** The words in these elements that are broken in the middle, at the end of a line. */
+const BROKEN = (selector) => `[...document.querySelectorAll(${JSON.stringify(selector)})].flatMap((e) => {
+  const texts = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), found = [];
+  for (let n; (n = texts.nextNode()); ) {
+    for (const { index, 0: word } of n.data.matchAll(/[\\p{L}\\p{N}]+/gu)) {
+      const range = document.createRange();
+      range.setStart(n, index);
+      range.setEnd(n, index + word.length);
+      if (new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size > 1) found.push(word);
+    }
+  }
+  return found;
+})`;
+
 /**
  * Runs the checks of one page and exits with their result.
  *
@@ -228,8 +242,8 @@ const AUDIT = `(() => {
  *   what is checked, the built site's directory, the files it must contain, the window size and
  *   further command-line flags of the browser
  * @param {(t: object) => Promise<void>} body the checks: `t.open(path)`, `t.evaluate(js)`,
- *   `t.until(js, label)`, `t.key(name)`, `t.text(characters)`, `t.mouse(type, x, y)`, `t.touch(type, ...[x, y])`,
- *   `t.check(label, ok, detail)`, `t.audit(label)`,
+ *   `t.until(js, label)`, `t.key(name, {shift})`, `t.text(characters)`, `t.mouse(type, x, y)`, `t.touch(type, ...[x, y])`,
+ *   `t.check(label, ok, detail)`, `t.audit(label)`, `t.broken(selector)` (words cut in two by a line break),
  *   `t.emulate({size, scale, features})`, `t.before(js)` (runs before the scripts of every page
  *   opened later, until the function it returns is called), `t.shot(file)`, `t.sleep(ms)`,
  *   `t.requests`, `t.note(text)`
@@ -315,10 +329,10 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
       }
       throw new Error(`timed out waiting for ${label}`);
     };
-    const key = async (k) => {
+    const key = async (k, { shift = false } = {}) => {
       // Links and summaries follow Enter only when it carries its character.
       const more = k === "Enter" ? { text: "\r" } : {};
-      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: k, code: k === " " ? "Space" : k, windowsVirtualKeyCode: KEYS[k], ...(type === "keyDown" ? more : {}) });
+      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: k, code: k === " " ? "Space" : k, windowsVirtualKeyCode: KEYS[k], modifiers: shift ? 8 : 0, ...(type === "keyDown" ? more : {}) });
     };
     const text = async (characters) => {
       for (const c of characters) {
@@ -342,7 +356,8 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     };
     const mouse = (type, x, y, more = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...more });
     const touch = (type, ...points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
-    await body({ open, evaluate, until, key, text, mouse, touch, check, audit, emulate, before, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
+    const broken = (selector) => evaluate(BROKEN(selector));
+    await body({ open, evaluate, until, key, text, mouse, touch, check, audit, broken, emulate, before, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
     check("no request left the local server (works offline)", offsite.length === 0, offsite.join(", "));
     check("no request failed", failed.length + missing.length === 0, [...failed, ...missing.map((path) => `404 ${path}`)].join(", "));
     check("no script error", errors.length === 0, errors.join(" | "));
