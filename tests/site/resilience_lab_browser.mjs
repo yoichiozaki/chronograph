@@ -98,8 +98,7 @@ await browserChecks(page, async (t) => {
   check("playback goes on after a drag", await player("playing"));
 
   // The same storm on the network with the plan.
-  await press(`[data-chapter="0"]`);
-  await press("#play");
+  await evaluate(`document.querySelector('[data-chapter="0"]').click(); document.getElementById("play").click()`);
   await press(`[data-network="plan"]`);
   const plan = await evaluate(`({
     built: document.querySelectorAll("#map .lane.built:not(.hit)").length,
@@ -121,14 +120,17 @@ await browserChecks(page, async (t) => {
   check("the map closes in on an earthquake and back out for a year", zoomed < 0.7 * (await evaluate(`document.getElementById("map").viewBox.baseVal.width`)), String(zoomed));
   const year = report.replay.years.find((y) => y.id === "disaster");
   check("a year lists its events", (await evaluate(`document.querySelectorAll("#chapters li").length`)) === new Set(year.events.map((e) => e[0])).size);
+  // Read in the step that clicks: the year plays on, and at this speed the day is over after 24 ms.
   const worst = await evaluate(`(() => {
     const list = [...document.querySelectorAll("#chapters .pair")].map((p) => Number(p.title.match(/[\\d,]+/)[0].replace(/,/g, "")));
-    const i = list.indexOf(Math.max(...list));
-    document.querySelector('[data-chapter="' + i + '"]').click();
-    return { i, value: list[i], date: document.querySelector('[data-chapter="' + i + '"] b').textContent };
+    const i = list.indexOf(Math.max(...list)), entry = document.querySelector('[data-chapter="' + i + '"]');
+    entry.click();
+    const text = (selector) => document.querySelector(selector).textContent;
+    const marked = [...document.querySelectorAll("#chapters li")].findIndex((li) => li.classList.contains("current"));
+    return { i, marked, value: list[i], unserved: text('[data-live="now.unserved"]'), date: entry.querySelector("b").textContent, clock: text("#clock") };
   })()`);
-  check("a click on an event goes to its day", (await text("#clock")) === worst.date && (await live("now.unserved")) === fmt(worst.value), JSON.stringify(worst));
-  check("the list marks the event", (await evaluate(`[...document.querySelectorAll("#chapters li")].findIndex((li) => li.classList.contains("current"))`)) === worst.i);
+  check("a click on an event goes to its day", worst.clock === worst.date && worst.unserved === fmt(worst.value), JSON.stringify(worst));
+  check("the list marks the event", worst.marked === worst.i, JSON.stringify(worst));
   await evaluate(`window.lab.player.seek(1e9)`);
   check("the year loses what the report says", (await live("now.lost")) === fmt(year.lost[0]) && (await live("plan.lost")) === fmt(year.lost[1]));
 
