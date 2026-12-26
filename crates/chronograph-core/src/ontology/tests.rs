@@ -1704,6 +1704,67 @@ fn alignment_uses_synonyms_structure_and_properties() {
 }
 
 #[test]
+fn names_that_are_nodes_count_like_literals() {
+    use crate::rdf::{Format, ParseOptions, load_into};
+    let load = |g: &mut Graph, doc: &str| {
+        let doc = format!(
+            "PREFIX a: <http://a/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+             PREFIX xl: <http://www.w3.org/2008/05/skos-xl#>
+             PREFIX obo: <http://www.geneontology.org/formats/oboInOwl#> {doc}"
+        );
+        load_into(g, &doc, Format::Turtle, &ParseOptions::default()).unwrap();
+    };
+    let nodes = [
+        "a:1 a owl:Class ; obo:hasRelatedSynonym a:g . a:g rdfs:label \"myocardium\" .",
+        "a:2 a owl:Class ; obo:hasExactSynonym [ rdfs:label \"femur\" ] .",
+        "a:3 a owl:Class ; xl:prefLabel a:l . a:l a xl:Label ; xl:literalForm \"skull\"@en .",
+        "a:4 a owl:Class ; xl:altLabel [ xl:literalForm \"thorax\"@en ] .",
+        "a:5 a owl:Class ; xl:hiddenLabel [ xl:literalForm \"kidney\"@en ] .",
+        // No names: a node without a text, and the text of another property's node.
+        "a:1 obo:hasSynonym a:silent ; obo:hasDefinition [ rdfs:label \"Femur\" ] .",
+    ];
+    let literals = "a:1 a owl:Class ; obo:hasRelatedSynonym \"myocardium\" .
+         a:2 a owl:Class ; obo:hasExactSynonym \"femur\" .
+         a:3 a owl:Class ; skos:prefLabel \"skull\"@en .
+         a:4 a owl:Class ; skos:altLabel \"thorax\"@en .
+         a:5 a owl:Class ; skos:altLabel \"kidney\"@en .";
+    let of = |docs: &[&str]| {
+        // Each document adds to the ones before, so their order is that of the insertions.
+        let mut g = Graph::new_multi(true);
+        for n in 1..=docs.len() {
+            load(&mut g, &docs[..n].join("\n"));
+        }
+        g.commit("")
+    };
+    let reversed: Vec<&str> = nodes.iter().rev().copied().collect();
+    let b = labelled(
+        &[
+            (":1", "Myocardium"),
+            (":2", "Femur"),
+            (":3", "Skull"),
+            (":4", "Thorax"),
+            (":5", "Kidney"),
+        ],
+        &[],
+        &[],
+    );
+    for structural in [true, false] {
+        let options = AlignOptions::new().with_structural(structural);
+        let expected = align(&of(&[literals]), &b, &options).unwrap();
+        let matchers: Vec<&str> = expected.iter().map(|c| c.matcher.as_str()).collect();
+        assert_eq!(
+            matchers,
+            ["synonym", "synonym", "label", "synonym", "synonym"]
+        );
+        for docs in [&nodes[..], &reversed] {
+            assert_eq!(align(&of(docs), &b, &options).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn subsumptions_are_proposed_from_label_containment() {
     let a = labelled(
         &[(":viral", "Viral Hepatitis"), (":liver", "Liver")],

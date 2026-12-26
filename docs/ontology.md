@@ -494,10 +494,13 @@ subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
   `owl:ObjectProperty`, `owl:DatatypeProperty` or `rdf:Property`, a term of an
   `rdfs:subPropertyOf` triple, or the subject of an `rdfs:domain` or `rdfs:range` triple. The
   terms of RDF, RDFS, OWL, XSD and SKOS are left out.
-- **Names.** Labels (`rdfs:label`, `skos:prefLabel`), synonyms (`skos:altLabel`,
-  `oboInOwl:hasExactSynonym`, `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an
-  entity without a label, the local name of its IRI. Names are normalized: camel case and
-  letter–digit boundaries split, lower case, everything that is not a letter or a digit a space.
+- **Names.** Labels (`rdfs:label`, `skos:prefLabel`, `skosxl:prefLabel`), synonyms
+  (`skos:altLabel`, `skosxl:altLabel`, `skosxl:hiddenLabel`, `oboInOwl:hasExactSynonym`,
+  `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an entity without a label, the
+  local name of its IRI. When the value of such a property is a node, as in SKOS-XL and in OBO's
+  first OWL form, the name is the node's `rdfs:label` or `skosxl:literalForm`. Names are
+  normalized: camel case and letter–digit boundaries split, lower case, everything that is not a
+  letter or a digit a space.
 - **Lexical matchers.** Two entities have an equal-name score and a similarity, each that of
   their best pair of names, and their lexical score is the larger one:
   - The *equal-name score* is 1 for two equal labels (matcher `"label"`), 0.9 for a label equal to

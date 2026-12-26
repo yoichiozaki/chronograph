@@ -284,6 +284,9 @@ Versioned knowledge graphs, live queries and exact optimization
   space) instead of finding nothing to validate.
 - `Reasoner.is_unsatisfiable` is true for `owl:Nothing` in the OWL 2 RL profile, as
   `explain_unsatisfiable` proves; only the list `unsatisfiable_classes` leaves it out.
+- `ontology.align` reads names that are nodes: the synonyms of OBO's first OWL form
+  (`oboInOwl:hasRelatedSynonym` to a node with an `rdfs:label`) and SKOS-XL labels
+  (`skosxl:prefLabel`, `altLabel` and `hiddenLabel` to a node with a `skosxl:literalForm`).
 - **Classes that only an `owl:unionOf` or `owl:intersectionOf` axiom names** are aligned, and the
   taxonomy of `integrate` tells which ontology they come from: `ontologies` was empty for them, and
   `merged_groups` and `cross_subsumptions` missed them.

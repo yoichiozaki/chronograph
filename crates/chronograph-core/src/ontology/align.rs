@@ -22,6 +22,7 @@ const RDFS_SUBPROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subPrope
 const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
 const RDFS_RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
 const OBO: &str = "http://www.geneontology.org/formats/oboInOwl#";
+const SKOS_XL: &str = "http://www.w3.org/2008/05/skos-xl#";
 
 /// How the source of a correspondence relates to its target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -580,13 +581,28 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
             }
         }
     }
-    let label_props = [RDFS_LABEL.to_string(), format!("{SKOS}prefLabel")];
+    let label_props = [
+        RDFS_LABEL.to_string(),
+        format!("{SKOS}prefLabel"),
+        format!("{SKOS_XL}prefLabel"),
+    ];
     let synonym_props = [
         format!("{SKOS}altLabel"),
+        format!("{SKOS_XL}altLabel"),
+        format!("{SKOS_XL}hiddenLabel"),
         format!("{OBO}hasExactSynonym"),
         format!("{OBO}hasRelatedSynonym"),
         format!("{OBO}hasSynonym"),
     ];
+    // The text of names that are nodes: OBO's first OWL form and SKOS-XL give a name a node of
+    // its own, which holds its text.
+    let literal_form = format!("{SKOS_XL}literalForm");
+    let mut texts: HashMap<&str, Vec<&str>> = HashMap::new();
+    for q in &quads {
+        if q.predicate() == RDFS_LABEL || q.predicate() == literal_form {
+            texts.entry(q.subject()).or_default().push(q.object());
+        }
+    }
     for q in &quads {
         let (s, p, o) = (q.subject(), q.predicate(), q.object());
         let synonym = if label_props.iter().any(|x| x == p) {
@@ -596,12 +612,14 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
         } else {
             continue;
         };
-        let Some(text) = lexical(o) else { continue };
-        for side in [&mut classes, &mut props] {
-            if let Some(&i) = side.index.get(s)
-                && let Some(name) = Name::new(&text, synonym)
-            {
-                side.names[i].push(name);
+        let of_node = texts.get(o).into_iter().flatten().copied();
+        for text in std::iter::once(o).chain(of_node).filter_map(lexical) {
+            for side in [&mut classes, &mut props] {
+                if let Some(&i) = side.index.get(s)
+                    && let Some(name) = Name::new(&text, synonym)
+                {
+                    side.names[i].push(name);
+                }
             }
         }
     }
@@ -1097,15 +1115,16 @@ fn containment(
 /// `owl:equivalentClass`, `owl:disjointWith`, `owl:unionOf` or `owl:intersectionOf` axioms) and
 /// properties, sorted by kind, source and target.
 ///
-/// * **Lexical**: names are labels (`rdfs:label`, `skos:prefLabel`), synonyms
-///   (`skos:altLabel`, `oboInOwl:has*Synonym`) or, without a label, the IRI's local name,
-///   [normalized](normalize). Equal names score 1 (labels) or 0.9 (a synonym). The similarity
-///   of two names is a symmetric Monge–Elkan measure of their tokens (words without stop words):
-///   the mean, weighted `1/sqrt(df)`, of each token's best match in the other name (1 for an
-///   equal token, the [`isub`] of a token if at least 0.75, else 0), averaged over both
-///   directions. Whole names are compared by [`isub`] only when one consists of stop words. The
-///   lexical score is the larger of the two. Candidate pairs share a token or enough character
-///   trigrams.
+/// * **Lexical**: names are labels (`rdfs:label`, `skos:prefLabel`, `skosxl:prefLabel`), synonyms
+///   (`skos:altLabel`, `skosxl:altLabel`, `skosxl:hiddenLabel`, `oboInOwl:has*Synonym`) or,
+///   without a label, the IRI's local name, [normalized](normalize). A name that is a node
+///   counts with the node's `rdfs:label` or `skosxl:literalForm`. Equal names score 1 (labels)
+///   or 0.9 (a synonym). The similarity of two names is a symmetric Monge–Elkan measure of their
+///   tokens (words without stop words): the mean, weighted `1/sqrt(df)`, of each token's best
+///   match in the other name (1 for an equal token, the [`isub`] of a token if at least 0.75,
+///   else 0), averaged over both directions. Whole names are compared by [`isub`] only when one
+///   consists of stop words. The lexical score is the larger of the two. Candidate pairs share a
+///   token or enough character trigrams.
 /// * **Structural**: anchors are mutually best pairs with a lexical score of at least 0.8;
 ///   the neighbours of anchored classes become candidates too. Similarity flooding propagates
 ///   the lexical scores along superclass and subclass links, and neighbourhood agreement is the
