@@ -282,6 +282,8 @@ Versioned knowledge graphs, live queries and exact optimization
   inserted.
 - **A SHACL validator refuses a `graph` that cannot name a graph** (a literal, an IRI with a
   space) instead of finding nothing to validate.
+- `Reasoner.is_unsatisfiable` is true for `owl:Nothing` in the OWL 2 RL profile, as
+  `explain_unsatisfiable` proves; only the list `unsatisfiable_classes` leaves it out.
 
 ## 0.4.0 — unreleased
 

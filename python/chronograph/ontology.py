@@ -226,12 +226,14 @@ class Reasoner:
         return self._native.equivalent_classes()
 
     def unsatisfiable_classes(self) -> list[str]:
-        """The named classes that can have no instance (``owl:Nothing`` excluded), sorted. Always
-        empty for the RDFS profile."""
+        """The named classes that can have no instance, sorted, without ``owl:Nothing``, which is
+        empty by definition. Always empty for the RDFS profile."""
         return self._native.unsatisfiable_classes()
 
     def is_unsatisfiable(self, cls: str) -> bool:
-        """Whether a named class is unsatisfiable (see :meth:`unsatisfiable_classes`)."""
+        """Whether a named class is unsatisfiable: whether :meth:`explain_unsatisfiable` has a
+        derivation for it. That holds for ``owl:Nothing`` too, which only the list
+        :meth:`unsatisfiable_classes` leaves out."""
         return self._native.is_unsatisfiable(cls)
 
     def inconsistencies(self) -> list[Inconsistency]:

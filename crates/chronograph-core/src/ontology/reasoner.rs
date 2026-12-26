@@ -372,8 +372,9 @@ impl Reasoner {
         out
     }
 
-    /// The named classes that are unsatisfiable (no instance in any model), `owl:Nothing`
-    /// excluded, sorted. Always empty for the RDFS profile, which cannot express it.
+    /// The named classes that are unsatisfiable (no instance in any model), sorted, without
+    /// `owl:Nothing`, which is empty by definition. Always empty for the RDFS profile, which cannot
+    /// express it.
     pub fn unsatisfiable_classes(&self) -> Vec<String> {
         self.relation("unsat")
             .iter()
@@ -382,13 +383,13 @@ impl Reasoner {
             .collect()
     }
 
-    /// Whether a named class is unsatisfiable (see [`Reasoner::unsatisfiable_classes`]).
+    /// Whether a named class is unsatisfiable: whether [`Reasoner::explain_unsatisfiable`] has a
+    /// derivation for it. That holds for `owl:Nothing` too, which only the list
+    /// [`Reasoner::unsatisfiable_classes`] leaves out. Always false for the RDFS profile.
     pub fn is_unsatisfiable(&self, c: &str) -> bool {
-        c != OWL_NOTHING
-            && self
-                .index
-                .contains("unsat", &[Term::from(c)])
-                .unwrap_or(false)
+        self.index
+            .contains("unsat", &[Term::from(c)])
+            .unwrap_or(false)
     }
 
     /// The violations of rules that conclude `false` (members of `owl:Nothing`, disjointness,

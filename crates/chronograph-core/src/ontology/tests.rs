@@ -1178,6 +1178,37 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
 }
 
 #[test]
+fn unsatisfiable_classes_are_those_with_a_derivation() {
+    let bottom = id("owl:Nothing");
+    let s = snapshot(
+        &[
+            (":X", "owl:equivalentClass", "owl:Nothing"),
+            (":Y", "rdfs:subClassOf", ":X"),
+            (":Z", "rdfs:subClassOf", ":W"),
+        ],
+        &[],
+    );
+    for profile in [Profile::OwlRl, Profile::Rdfs] {
+        let r = reason(&s, profile);
+        let owl = profile == Profile::OwlRl;
+        for (class, empty) in [
+            (bottom.clone(), owl),
+            (id(":X"), owl),
+            (id(":Y"), owl),
+            (id(":Z"), false),
+            (id(":unknown"), false),
+        ] {
+            assert_eq!(r.is_unsatisfiable(&class), empty, "{class}");
+            let proof = r.explain_unsatisfiable(&class).unwrap();
+            assert_eq!(proof.is_some(), empty, "{class}");
+        }
+        // The list leaves out owl:Nothing, which is empty by definition.
+        let listed: &[String] = if owl { &[id(":X"), id(":Y")] } else { &[] };
+        assert_eq!(r.unsatisfiable_classes(), listed);
+    }
+}
+
+#[test]
 fn equivalent_classes_group_mutual_subclasses() {
     let s = snapshot(
         &[

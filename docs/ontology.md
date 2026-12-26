@@ -218,7 +218,7 @@ it; named graphs are ignored). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `m
 | `classes()` | the named classes: IRIs typed as classes or used in class axioms |
 | `is_subclass(a, b)`, `superclasses(c)`, `subsumptions()` | entailed subsumptions between named classes (below) |
 | `equivalent_classes()` | groups of named classes that are subclasses of each other |
-| `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance |
+| `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance; the list leaves out `owl:Nothing`, which is empty by definition |
 | `inconsistencies()` | violations of the rules that conclude `false`, as `Inconsistency(rule, terms)` |
 | `explain(triple)`, `explain_unsatisfiable(c)`, `explain_inconsistency(i)` | a derivation (below), or `None` |
 | `materialize(message="")` | a child snapshot with every inferred triple added (below) |
