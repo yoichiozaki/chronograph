@@ -35,6 +35,10 @@ try:
     import pyarrow as pa
 except ImportError:  # pragma: no cover - depends on the environment
     pa = None
+try:
+    import rdflib
+except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
+    rdflib = None  # type: ignore[assignment]
 
 PAGES = generator().collect()
 """The public names of every module, with their signatures."""
@@ -94,7 +98,9 @@ def calls() -> Iterator[Call]:
     for page in PAGES:
         prefix = "" if page.name == "chronograph" else f"{page.name}."
         for entry in page.entries:
-            if pa is None and entry.name in ("from_arrow", "to_arrow"):
+            if (pa is None and entry.name in ("from_arrow", "to_arrow")) or (
+                rdflib is None and entry.name in ("from_rdflib", "to_rdflib")
+            ):
                 continue
             shown = getattr(module(page.name), entry.name)
             # Dataclasses keep what they are given, and the constructors of the classes that wrap
@@ -205,6 +211,9 @@ class Arguments(unittest.TestCase):
         elif isinstance(node, ast.Constant):
             if not leaf:
                 yield node.value
+        elif ast.unparse(node) == "rdflib.Graph":  # not the Graph of this package
+            if not leaf:
+                yield rdflib.Graph()
         else:
             name = node.attr if isinstance(node, ast.Attribute) else ast.unparse(node)
             if name in VALUES:

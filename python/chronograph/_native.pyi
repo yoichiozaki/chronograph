@@ -97,6 +97,7 @@ __all__ = [
     "_rdf_compare",
     "_rdf_double",
     "_rdf_expand",
+    "_rdf_from_terms",
     "_rdf_iri",
     "_rdf_literal",
     "_rdf_load_into",
@@ -105,6 +106,7 @@ __all__ = [
     "_rdf_quads",
     "_rdf_serialize",
     "_rdf_term",
+    "_rdf_to_terms",
     "_rdf_triple",
     "_rdf_xsd",
     "_shacl_shapes",
@@ -1291,6 +1293,18 @@ def _rdf_canonicalize(
     work_limit: int | None = None,
 ) -> str: ...
 def _rdf_quads(snapshot: Snapshot) -> list[tuple[str, str, str, str | None]]: ...
+def _rdf_from_terms(
+    quads: Iterable[tuple[object, ...]],
+    classes: tuple[type[str], type[str], type[str]],
+    message: str = "",
+    work_limit: int | None = None,
+) -> Snapshot: ...
+def _rdf_to_terms(
+    snapshot: Snapshot,
+) -> tuple[
+    list[tuple[Literal["iri", "blank", "literal"], str, str | None, str | None]],
+    list[tuple[int, int, int, int | None]],
+]: ...
 def _rdf_term(
     node_id: str,
 ) -> tuple[

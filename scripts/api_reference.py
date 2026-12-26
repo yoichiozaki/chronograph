@@ -225,7 +225,10 @@ def _definitions(file: Path, docs: dict[str, str]) -> dict[str, Entry]:
     for i, node in enumerate(tree.body):
         if isinstance(node, ast.FunctionDef):
             signature = _signature(node, method=False)
-            if node.name in out:
+            if node.name in out and not node.decorator_list:
+                # The function behind the overloads before it, which describes them.
+                out[node.name].doc = ast.get_docstring(node) or ""
+            elif node.name in out:
                 out[node.name].signatures.append(signature)
             else:
                 out[node.name] = Entry(
