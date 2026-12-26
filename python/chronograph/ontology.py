@@ -443,7 +443,7 @@ def _correspondence(raw: _RawCorrespondence) -> Correspondence:
 
 
 def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCorrespondence]:
-    out = []
+    out: list[_RawCorrespondence] = []
     for item in alignment:
         if isinstance(item, str):
             raise TypeError("an alignment is an iterable of correspondences, not of str")

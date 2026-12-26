@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime as _dt
 import email
 import hashlib
@@ -36,6 +37,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -150,7 +152,13 @@ class GpuTests(CargoTests):
 
 # The tests of the core crate that read vendored suites (tests/data). A package without these files, or
 # without these tests, still compiles.
-CONFORMANCE_TESTS = ("opencypher_tck", "w3c_rdf_test_suites", "w3c_shacl_core_tests", "w3c_sparql11_suite")
+CONFORMANCE_TESTS = (
+    "opencypher_tck",
+    "w3c_rdf_test_suites",
+    "w3c_shacl_core_tests",
+    "w3c_sparql11_suite",
+    "w3c_sparql12_suite",
+)
 
 
 @dataclass(frozen=True)
@@ -222,6 +230,35 @@ class Campaign(CargoTests):
 Evidence = CargoTests | UnitTests
 
 
+def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float | None) -> tuple[str, int | None]:
+    """The output of a command and its exit code; after a timeout what it printed until then, and None."""
+    session = {} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **session,  # type: ignore[call-overload]
+    )
+    try:
+        return proc.communicate(timeout=timeout)[0], proc.returncode
+    except BaseException as e:
+        # Also the processes that the command started: a hanging test keeps the output of `cargo test` open.
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        output = proc.communicate()[0]
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
+        return f"{output}\n[verify] TIMEOUT after {timeout}s", None
+
+
 class Runner:
     def __init__(self, profile: str, env: dict[str, str], toolchain_note: str) -> None:
         stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -264,24 +301,7 @@ class Runner:
         log_path = self._log_path(name)
         print(f"[verify] {name}: {' '.join(args)}", flush=True)
         start = time.perf_counter()
-        try:
-            proc = subprocess.run(
-                [exe, *args[1:]],
-                cwd=cwd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
-            output, code = proc.stdout, proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            output = exc.stdout if isinstance(exc.stdout, str) else ""
-            output += f"\n[verify] TIMEOUT after {timeout}s"
-            code = None
+        output, code = execute([exe, *args[1:]], cwd, env, timeout)
         seconds = time.perf_counter() - start
         log_path.write_text(output, encoding="utf-8")
         counts = parse(output) if parse else {}
@@ -1372,23 +1392,14 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         typed_target = py
     tools = tool_python(r)
     if tools is not None and typed_target is not None:
+        strict = [tools, "-m", "mypy", "--strict", "--python-executable", typed_target, "--no-incremental"]
+        strict += ["--config-file", ROOT / "pyproject.toml"]
         r.run(
             "mypy --strict: typed consumer, examples and Python tests against the installed wheel",
-            [
-                tools,
-                "-m",
-                "mypy",
-                "--strict",
-                "--python-executable",
-                typed_target,
-                "--no-incremental",
-                "--config-file",
-                ROOT / "pyproject.toml",
-                ROOT / "examples",
-                ROOT / "tests" / "python",
-            ],
+            [*strict, ROOT / "examples", ROOT / "tests" / "python"],
             cwd=outside,
         )
+        r.run("mypy --strict: the installed package itself", [*strict, "-p", "chronograph"], cwd=outside)
     else:
         r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
     # Independent install from the source distribution (builds the extension from source).

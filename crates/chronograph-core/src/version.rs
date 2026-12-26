@@ -18,6 +18,7 @@ use std::sync::{Arc, Weak};
 
 use crate::attrs::Value;
 use crate::error::{Error, Result};
+use crate::lookup::Recent;
 use crate::symbols::{Handle, SymbolTable};
 
 static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
@@ -61,6 +62,8 @@ pub(crate) struct Lineage {
     /// Whether the lineage is a multigraph (parallel edges; see `multi`).
     pub(crate) multi: bool,
     pub(crate) symbols: SymbolTable,
+    /// Indexes for lookups by label and attribute that later versions can start from.
+    pub(crate) recent: Recent,
     next_seq: AtomicU64,
     /// The [`VersionMeta::order`] of the last commit that took the next one.
     newest: AtomicU64,
@@ -77,6 +80,7 @@ impl Lineage {
             directed,
             multi,
             symbols: SymbolTable::default(),
+            recent: Recent::default(),
             next_seq: AtomicU64::new(0),
             newest: AtomicU64::new(0),
         });

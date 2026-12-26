@@ -1,14 +1,14 @@
-//! The working copy of a workspace while a statement runs: the dense view of the workspace at
-//! the start of the statement plus the changes the statement has made so far, read through
+//! The working copy of a workspace while a statement runs: the workspace as it was at the start
+//! of the statement (a [`StateView`]) plus the changes the statement has made so far, read through
 //! [`GraphView`] like a snapshot, and applied to the workspace only after the whole statement
 //! succeeded ([`Store::apply`]).
 //!
-//! Nodes of the workspace keep the numbers of the dense view (node `i` is the `i`-th ID);
-//! created nodes are numbered after them in creation order. Created and deleted elements and
-//! changed attributes live in maps beside the view, and the edges that the view lacks in
-//! per-node adjacency lists sorted by ID, so every enumeration stays in ID order.
+//! Nodes of the workspace keep the numbers of the view; created nodes are numbered after them in
+//! creation order. Created and deleted elements and changed attributes live in maps beside the
+//! view, and the edges that the view lacks in per-node adjacency lists sorted by ID, so every
+//! enumeration stays in ID order. The indexes of the workspace follow the changes of attributes,
+//! so that a lookup finds what the clauses before it wrote.
 
-use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasherDefault;
@@ -17,13 +17,12 @@ use std::sync::Arc;
 use super::UpdateCounters;
 use super::syntax::Dir;
 use super::value::NameHasher;
-use super::view::GraphView;
-use crate::algorithms::frozen::Frozen;
+use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
-use crate::graph::{Graph, GraphState};
+use crate::graph::Graph;
+use crate::lookup::{Index, Kind, Lookups};
 use crate::multi::{fresh_key, record};
-use crate::version::Lineage;
 
 /// The weight and attributes of an edge the statement created or changed (for a multigraph,
 /// the projected edge: its smallest parallel weight and its parallel-edge records).
@@ -49,10 +48,13 @@ struct ParallelEdge {
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<NameHasher>>;
 
 pub(crate) struct Store {
-    lineage: Arc<Lineage>,
-    state: GraphState,
-    base: OnceCell<Frozen>,
+    base: StateView,
+    /// The number of the first created node.
     base_n: u32,
+    /// The indexes that the statement uses, with the changes so far. They name the nodes of the
+    /// workspace by their handles and the created ones by the numbers from the workspace's handle
+    /// bound on.
+    lookups: Lookups,
     new_ids: Vec<Arc<str>>,
     /// Created nodes by ID: their enumeration order.
     new_order: BTreeMap<Arc<str>, u32>,
@@ -78,13 +80,12 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn new(graph: &Graph) -> Store {
-        let state = graph.state.clone();
-        let n = state.node_count();
+    /// The workspace `graph` with the indexes of `kinds`; `dense` as for [`StateView`].
+    pub(crate) fn new(graph: &mut Graph, kinds: &[Kind], dense: bool) -> Store {
+        let base = StateView::of_workspace(graph, kinds, dense);
         Store {
-            lineage: graph.lineage.clone(),
-            base: OnceCell::new(),
-            base_n: n as u32,
+            base_n: base.end() as u32,
+            lookups: base.state.lookups.only(kinds),
             new_ids: Vec::new(),
             new_order: BTreeMap::new(),
             nodes: FastMap::default(),
@@ -93,36 +94,59 @@ impl Store {
             extra_in: FastMap::default(),
             cleared: BTreeSet::new(),
             parallel: Vec::new(),
-            edge_count: state.edge_count,
+            edge_count: base.state.edge_count,
             deletions: 0,
             deleted_edges: FastMap::default(),
-            next_id: n as u64,
+            next_id: base.state.node_count() as u64,
             counters: UpdateCounters::default(),
-            state,
+            base,
         }
     }
 
     pub(crate) fn multigraph(&self) -> bool {
-        self.lineage.multi
-    }
-
-    /// The dense view of the workspace at the start, built when first read.
-    fn base(&self) -> &Frozen {
-        self.base
-            .get_or_init(|| Frozen::build_state(&self.state, &self.lineage))
+        self.base.multigraph()
     }
 
     pub(crate) fn node_alive(&self, v: u32) -> bool {
         match self.nodes.get(&v) {
             Some(state) => state.is_some(),
-            None => v < self.base_n,
+            None => v < self.base_n && self.base.contains(v),
         }
+    }
+
+    /// The number that the indexes have for node `v`.
+    fn entry(&self, v: u32) -> u32 {
+        if v < self.base_n {
+            self.base.handle(v)
+        } else {
+            v - self.base_n + self.base.state.bound as u32
+        }
+    }
+
+    /// The external ID of a node by its number in the indexes.
+    fn entry_name(&self, entry: u32) -> &str {
+        match (entry as usize).checked_sub(self.base.state.bound) {
+            None => self.base.name(entry),
+            Some(i) => &self.new_ids[i],
+        }
+    }
+
+    /// Lets the indexes follow a change of the attributes of node `v`.
+    fn reindex(&mut self, v: u32, new: Option<&Attrs>) {
+        if self.lookups.is_empty() {
+            return;
+        }
+        let mut lookups = std::mem::take(&mut self.lookups);
+        lookups.change(self.entry(v), self.node_attrs(v), new, &|a, b| {
+            self.entry_name(a).cmp(self.entry_name(b))
+        });
+        self.lookups = lookups;
     }
 
     /// The key of the edge from `tail` to `head`: the pair itself if directed, otherwise the
     /// endpoints in ID order.
     pub(crate) fn key(&self, tail: u32, head: u32) -> (u32, u32) {
-        if self.lineage.directed || self.node_order(tail, head) != Ordering::Greater {
+        if self.base.directed() || self.node_order(tail, head) != Ordering::Greater {
             (tail, head)
         } else {
             (head, tail)
@@ -130,7 +154,7 @@ impl Store {
     }
 
     fn in_base(&self, (a, b): (u32, u32)) -> bool {
-        a < self.base_n && b < self.base_n && self.base().has_edge(a as usize, b as usize)
+        a < self.base_n && b < self.base_n && self.base.edge_weight(a, b).is_some()
     }
 
     pub(crate) fn edge_alive(&self, key: (u32, u32)) -> bool {
@@ -156,20 +180,17 @@ impl Store {
     fn adjacency(&self, v: u32, incoming: bool) -> Vec<u32> {
         let mut from_base = Vec::new();
         if v < self.base_n {
-            let g = self.base();
-            let list = if incoming {
-                g.inc(v as usize)
-            } else {
-                g.out(v as usize)
-            };
-            from_base.extend(list.iter().copied().filter(|&n| {
-                let key = if incoming {
-                    self.key(n, v)
-                } else {
-                    self.key(v, n)
-                };
-                !matches!(self.edges.get(&key), Some(None))
-            }));
+            from_base = self.base.list(v, incoming);
+            if !self.edges.is_empty() {
+                from_base.retain(|&n| {
+                    let key = if incoming {
+                        self.key(n, v)
+                    } else {
+                        self.key(v, n)
+                    };
+                    !matches!(self.edges.get(&key), Some(None))
+                });
+            }
         }
         let extra = if incoming {
             self.extra_in.get(&v)
@@ -206,7 +227,7 @@ impl Store {
         let mut out = self.extra_out.remove(&tail).unwrap_or_default();
         self.insert_sorted(&mut out, head);
         self.extra_out.insert(tail, out);
-        let (owner, n, incoming) = if self.lineage.directed {
+        let (owner, n, incoming) = if self.base.directed() {
             (head, tail, true)
         } else if tail != head {
             (head, tail, false)
@@ -237,7 +258,7 @@ impl Store {
             }
         };
         drop_one(self.extra_out.get_mut(&tail), head);
-        if self.lineage.directed {
+        if self.base.directed() {
             drop_one(self.extra_in.get_mut(&head), tail);
         } else if tail != head {
             drop_one(self.extra_out.get_mut(&head), tail);
@@ -247,12 +268,7 @@ impl Store {
     /// Whether `id` names a node of the workspace at the start of the statement or one the
     /// statement created (generated IDs are never reused within a statement).
     fn id_taken(&self, id: &str) -> bool {
-        self.new_order.contains_key(id)
-            || self
-                .lineage
-                .symbols
-                .lookup(id)
-                .is_some_and(|h| self.state.contains(h))
+        self.new_order.contains_key(id) || self.base.find(id).is_some()
     }
 
     /// The ID of the next created node: the decimal number counting up from the number of nodes
@@ -276,6 +292,7 @@ impl Store {
         let id = self.fresh_id();
         self.new_ids.push(id.clone());
         self.new_order.insert(id, v);
+        self.reindex(v, Some(&attrs));
         self.nodes.insert(v, Some(Arc::new(attrs)));
         self.counters.nodes_created += 1;
         Ok(v)
@@ -293,7 +310,7 @@ impl Store {
         let key = self.key(tail, head);
         let alive = self.edge_alive(key);
         let attrs = Arc::new(attrs);
-        let state = if self.lineage.multi {
+        let state = if self.multigraph() {
             // The records of the pair are copied from the workspace once per statement, then
             // extended in place.
             let mut pair = match self.edges.remove(&key).flatten() {
@@ -341,6 +358,7 @@ impl Store {
     /// Replaces the attributes of a live node.
     pub(crate) fn set_node_attrs(&mut self, v: u32, attrs: Attrs) {
         debug_assert!(self.node_alive(v), "a deleted node would come back");
+        self.reindex(v, Some(&attrs));
         self.nodes.insert(v, Some(Arc::new(attrs)));
     }
 
@@ -364,14 +382,14 @@ impl Store {
 
     /// Deletes a live edge (in a multigraph, every parallel edge of the pair).
     pub(crate) fn delete_edge(&mut self, key: (u32, u32)) {
-        let parallel = if self.lineage.multi {
+        let parallel = if self.multigraph() {
             self.edge_attrs(key.0, key.1).map_or(0, Attrs::len) as u64
         } else {
             1
         };
         if self.in_base(key) {
             self.edges.insert(key, None);
-            if self.lineage.multi {
+            if self.multigraph() {
                 self.cleared.insert(key);
             }
         } else {
@@ -387,6 +405,7 @@ impl Store {
 
     /// Deletes a live node without edges.
     pub(crate) fn delete_node(&mut self, v: u32) {
+        self.reindex(v, None);
         self.nodes.insert(v, None);
         self.counters.nodes_deleted += 1;
         self.deletions += 1;
@@ -398,10 +417,11 @@ impl Store {
         if self.nodes.is_empty() && self.edges.is_empty() {
             return Ok(());
         }
-        let multi = self.lineage.multi;
+        let multi = self.multigraph();
         let id = |v: u32| self.id(v).clone();
-        let attrs_of =
-            |v: u32| -> Option<&Attrs> { (v < self.base_n).then(|| self.base_attrs(v)).flatten() };
+        let attrs_of = |v: u32| -> Option<&Attrs> {
+            (v < self.base_n).then(|| self.base.node_attrs(v)).flatten()
+        };
         // Deleted and changed edges of the workspace, in key order.
         let mut removed: Vec<(Arc<str>, Arc<str>)> = Vec::new();
         let mut reweighted: Vec<(Arc<str>, Arc<str>, u64)> = Vec::new();
@@ -434,7 +454,7 @@ impl Store {
                     }
                 }
                 (true, Some(s)) => {
-                    let before = self.base().weight(key.0 as usize, key.1 as usize);
+                    let before = self.base.edge_weight(key.0, key.1);
                     if before != Some(s.weight) {
                         reweighted.push((u.clone(), v.clone(), s.weight));
                     }
@@ -494,17 +514,8 @@ impl Store {
         })
     }
 
-    fn base_attrs(&self, v: u32) -> Option<&Attrs> {
-        self.state
-            .node_attr_map(self.base().handles[v as usize])
-            .map(|a| &**a)
-    }
-
     fn base_edge_attrs(&self, (tail, head): (u32, u32)) -> Option<&Attrs> {
-        let g = self.base();
-        let (a, b) = (g.handles[tail as usize], g.handles[head as usize]);
-        let key = if g.directed || a <= b { (a, b) } else { (b, a) };
-        self.state.edge_attr_map(key).map(|a| &**a)
+        self.base.edge_attrs(tail, head)
     }
 }
 
@@ -530,7 +541,9 @@ impl GraphView for Store {
 
     fn nodes(&self) -> std::vec::IntoIter<u32> {
         let mut out = Vec::new();
-        let base = (0..self.base_n).filter(|&v| self.node_alive(v));
+        // (The base has no other nodes than those that were alive when the statement started.)
+        let deleted = |v: u32| matches!(self.nodes.get(&v), Some(None));
+        let base = self.base.nodes().filter(|&v| !deleted(v));
         let mut created = self
             .new_order
             .values()
@@ -552,12 +565,41 @@ impl GraphView for Store {
         out.into_iter()
     }
 
+    fn node_count(&self) -> usize {
+        let deleted = self.counters.nodes_deleted as usize;
+        self.base.node_count() + self.new_ids.len() - deleted
+    }
+
+    fn find(&self, id: &str) -> Option<u32> {
+        let v = self
+            .new_order
+            .get(id)
+            .copied()
+            .or_else(|| self.base.find(id));
+        v.filter(|&v| self.node_alive(v))
+    }
+
+    fn index(&self, kind: &Kind) -> Option<&Index> {
+        self.lookups.get(kind)
+    }
+
+    fn indexed(&self, entry: u32) -> u32 {
+        match (entry as usize).checked_sub(self.base.state.bound) {
+            None => self.base.indexed(entry),
+            Some(i) => self.base_n + i as u32,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.base.exhausted()
+    }
+
     fn edge_count(&self) -> usize {
         self.edge_count
     }
 
     fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
-        if !self.lineage.directed {
+        if !self.base.directed() {
             return self
                 .adjacency(v, false)
                 .into_iter()
@@ -600,7 +642,7 @@ impl GraphView for Store {
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
         match self.nodes.get(&v) {
             Some(state) => state.as_deref(),
-            None if v < self.base_n => self.base_attrs(v),
+            None if v < self.base_n => self.base.node_attrs(v),
             None => None,
         }
     }
@@ -616,16 +658,13 @@ impl GraphView for Store {
     fn weight(&self, tail: u32, head: u32) -> u64 {
         match self.edges.get(&(tail, head)) {
             Some(Some(s)) => s.weight,
-            _ => self
-                .base()
-                .weight(tail as usize, head as usize)
-                .expect("a bound edge exists"),
+            _ => self.base.weight(tail, head),
         }
     }
 
     fn id(&self, v: u32) -> &Arc<str> {
         if v < self.base_n {
-            &self.base().ids[v as usize]
+            self.base.id(v)
         } else {
             &self.new_ids[(v - self.base_n) as usize]
         }
@@ -636,11 +675,11 @@ impl GraphView for Store {
     }
 
     fn in_degree(&self, v: u32) -> usize {
-        self.adjacency(v, self.lineage.directed).len()
+        self.adjacency(v, self.base.directed()).len()
     }
 
     fn degree(&self, v: u32) -> usize {
-        if self.lineage.directed {
+        if self.base.directed() {
             self.out_degree(v) + self.in_degree(v)
         } else {
             self.out_degree(v)
@@ -649,7 +688,7 @@ impl GraphView for Store {
 
     fn node_order(&self, a: u32, b: u32) -> Ordering {
         if a < self.base_n && b < self.base_n {
-            a.cmp(&b)
+            self.base.node_order(a, b)
         } else {
             self.id(a).as_bytes().cmp(self.id(b).as_bytes())
         }

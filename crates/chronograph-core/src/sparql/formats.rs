@@ -1,6 +1,7 @@
 //! The results formats of SPARQL 1.1 beside JSON: CSV and TSV (W3C Recommendation *SPARQL 1.1
 //! Query Results CSV and TSV Formats*) and XML (*SPARQL Query Results XML Format, Second
-//! Edition*). Triple terms and base directions are written as in the drafts for SPARQL 1.2.
+//! Edition*). Triple terms and base directions are written as in the working drafts for SPARQL 1.2
+//! (CSV and TSV of 19 November 2026, XML of 10 December 2026, JSON of 17 December 2026).
 
 use super::results::{QueryResult, Solutions};
 use crate::error::{Error, Result};
@@ -14,8 +15,8 @@ impl Solutions {
     /// variables, then one line per solution, every line ending in CRLF (RFC 4180).
     ///
     /// Values are plain strings: IRIs and lexical forms without datatype or language, `_:label`
-    /// for a blank node, nothing for an unbound variable. The format cannot tell them apart;
-    /// [`Solutions::to_tsv`] can.
+    /// for a blank node, `<<( s p "o" )>>` for a triple term, nothing for an unbound variable. The
+    /// format cannot tell them apart; [`Solutions::to_tsv`] can.
     pub fn to_csv(&self) -> String {
         let mut out = String::new();
         let mut line = |fields: &mut dyn Iterator<Item = String>| {
@@ -23,23 +24,17 @@ impl Solutions {
                 if i > 0 {
                     out.push(',');
                 }
-                if field.contains(['"', ',', '\r', '\n']) {
-                    out.push('"');
-                    out.push_str(&field.replace('"', "\"\""));
-                    out.push('"');
-                } else {
-                    out.push_str(&field);
-                }
+                out.push_str(&csv_field(field));
             }
             out.push_str("\r\n");
         };
         line(&mut self.variables.iter().cloned());
         for row in &self.rows {
-            line(&mut row.iter().map(|t| match t {
-                None => String::new(),
-                Some(Term::Literal(l)) => l.lexical().to_owned(),
-                Some(t) => t.to_node_id(),
-            }));
+            line(
+                &mut row
+                    .iter()
+                    .map(|t| t.as_ref().map_or(String::new(), csv_term)),
+            );
         }
         out
     }
@@ -136,6 +131,40 @@ impl QueryResult {
             ))),
             QueryResult::Graph(_) => Err(super::results::not_a_result_set()),
         }
+    }
+}
+
+fn csv_quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+/// A field of a CSV document (RFC 4180).
+fn csv_field(text: String) -> String {
+    if text.contains(['"', ',', '\r', '\n']) {
+        csv_quoted(&text)
+    } else {
+        text
+    }
+}
+
+/// A term as a string. The parts of a triple term are fields of their own, and a literal is always
+/// in quotation marks there. A triple term inside another one is not quoted again: `<<( )>>` holds
+/// it together, and its quotation marks would double with every level.
+fn csv_term(t: &Term) -> String {
+    let part = |t: &Term| match t {
+        Term::Literal(l) => csv_quoted(l.lexical()),
+        Term::Triple(_) => csv_term(t),
+        _ => csv_field(t.to_node_id()),
+    };
+    match t {
+        Term::Literal(l) => l.lexical().to_owned(),
+        Term::Triple(t) => format!(
+            "<<( {} {} {} )>>",
+            part(t.subject()),
+            csv_field(t.predicate().as_str().to_owned()),
+            part(t.object())
+        ),
+        _ => t.to_node_id(),
     }
 }
 
@@ -282,6 +311,34 @@ mod tests {
             s.to_csv(),
             "a,b\r\n\"http://ex/a,b\",\r\n\"say \"\"hi\"\"\nthere\",chat\r\n_:x,007\r\n"
         );
+    }
+
+    /// The example of section 3.4 of the CSV and TSV formats for SPARQL 1.2, then terms that it
+    /// does not show.
+    #[test]
+    fn csv_writes_the_parts_of_triple_terms_as_fields() {
+        for (term, field) in [
+            (
+                "<<( <http://example/alice> <http://example/knows> <http://example/bob> )>>",
+                "<<( http://example/alice http://example/knows http://example/bob )>>",
+            ),
+            (
+                r#"<<( <http://example/carol> <http://example/says> "Hello world, my name is \"Alice\"." )>>"#,
+                r#""<<( http://example/carol http://example/says ""Hello world, my name is """"Alice""""."" )>>""#,
+            ),
+            (
+                r#"<<( _:b <http://example/a,b> "chat"@fr--ltr )>>"#,
+                r#""<<( _:b ""http://example/a,b"" ""chat"" )>>""#,
+            ),
+            (
+                r#"<<( _:b <http://example/p> <<( _:c <http://example/p> "x" )>> )>>"#,
+                r#""<<( _:b http://example/p <<( _:c http://example/p ""x"" )>> )>>""#,
+            ),
+        ] {
+            let s = solutions(&["t"], vec![vec![Some(Term::from_node_id(term).unwrap())]]);
+            assert_eq!(s.to_csv(), format!("t\r\n{field}\r\n"));
+            assert_eq!(s.to_tsv(), format!("?t\n{term}\n"));
+        }
     }
 
     #[test]

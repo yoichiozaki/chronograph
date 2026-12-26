@@ -46,6 +46,15 @@ Versioned knowledge graphs, live queries and exact optimization
   update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
+- **Triple terms and annotations in SPARQL** ([docs](docs/sparql.md#triple-terms-and-annotations);
+  [decision 95](docs/decisions.md)): what SPARQL 1.2 adds for RDF 1.2, after its working draft of
+  22 December 2026. Patterns, templates and update data can have triple terms `<<( s p o )>>`, reified
+  triples `<< s p o ~ r >>` and annotations `s p o ~ r {| p o |}` with variables in every part, so a query
+  can join on the subject or object of an annotated triple. New functions: `TRIPLE`, `SUBJECT`,
+  `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG` and `hasLANGDIR`. Triple terms are
+  equal if their parts are, and `ORDER BY` sorts them by their parts. Queries of SPARQL 1.1 keep their
+  answers. The 271 W3C tests of SPARQL 1.2 are vendored and pass, one of them with the values of SPARQL
+  1.1 (#450).
 - **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
@@ -118,6 +127,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `execute`, `ExecuteResult`, `UpdateCounters`; WebAssembly: the `execute` operation (a child
   snapshot with the statement applied, its rows and counters) and `execute(...)` in the
   JavaScript wrapper.
+- **Lookups by property and label in Cypher** ([query language](docs/query.md#results-and-errors);
+  [decision 98](docs/decisions.md)): `query` and `execute` find the start of a pattern by its ID, a
+  label, the value of a property, an `IN` list, a range or a prefix, and search a pattern from its
+  other end where that is cheaper, instead of trying every node. The indexes behind this come about
+  by themselves: the first lookup builds one, and it then follows writes, commits and branches as a
+  persistent tree. Rows, their order and errors are unchanged. On 20,000 nodes a lookup takes 5 to
+  30 µs instead of 2 to 35 ms, and merging 1,000 rows 2.5 ms instead of 1.9 s
+  ([measurements](docs/performance.md#lookups-by-property-and-label)) (#269).
 - `cg.query` (and `execute`) read with `WITH` (projection, aggregation, `WHERE`, `ORDER BY`,
   `SKIP`, `LIMIT`), `UNWIND`, `OPTIONAL MATCH`, `UNION` and `UNION ALL`, `CASE`, list
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
@@ -137,18 +154,20 @@ Versioned knowledge graphs, live queries and exact optimization
   `version_id`, `snapshot`, `text`, `params`) whose `at(target)` evaluates only the matches that
   involve changed elements — delta queries seeded at every changed node and edge and every step of
   the patterns, in the style of Delta Generic Join — and whose `result` always equals `cg.query`
-  on the version, row for row and in order, errors included. Maintained: `MATCH` with
-  fixed-length patterns, `WHERE`, and `RETURN` with `DISTINCT`, aggregates (`count` and integer
-  `sum` through counts, the others recomputed for the groups whose matches changed), `ORDER BY`,
-  `SKIP` and `LIMIT`, across node, edge, weight, attribute, label and degree changes; other
-  constructs are evaluated from scratch on every version, with the reason. `changes(other)` and
+  on the version, row for row and in order, errors included. Every clause that reads is maintained
+  (#269; [decision 98](docs/decisions.md)): `MATCH` and `OPTIONAL MATCH` with relationships of fixed
+  and variable length, `WHERE`, `UNWIND`, `WITH` and `RETURN` with `DISTINCT`, aggregates (`count`
+  and integer `sum` through counts, the others recomputed for the groups whose matches changed),
+  `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`, across node, edge, weight, attribute, label
+  and degree changes. Queries with pattern predicates or `EXISTS` are evaluated from scratch on
+  every version, with the reason. `changes(other)` and
   `timeline(versions)` return `QueryChanges` change feeds (added and removed rows, a multiset
   difference) between any two versions. Results live in persistent B+ trees shared between
   versions; updates follow the conservative and dynamic policies and a work budget like the other
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. Eleven mutation controls for the delta rules and change feeds.
+  operations. 19 mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
@@ -254,6 +273,7 @@ Versioned knowledge graphs, live queries and exact optimization
   triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
   constructs of its profile. The results equal a validation of the materialized snapshot, which is not
   made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
+  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -332,6 +352,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `common_ancestor` and `diff_since_common_ancestor` follow the parents, as they did. `rebase` leaves
   out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
   make merges again instead of replaying their changes.
+- **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
+  `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
+  early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
+  three triple patterns with 200,000 solutions took 0.03 ms instead of 1.1 s
+  ([performance](docs/performance.md#sparql-05)). The order of solutions is what it was, so a `LIMIT` gives
+  the same ones. `max_solutions` bounds what a step produces, so a query that stops in time does not reach
+  it. A `SERVICE` without `SILENT` is an error whatever the data is; in an `EXISTS` that was never
+  evaluated it went unnoticed.
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
 - **Snapshots are built in one pass** ([performance](docs/performance.md#rdf-interchange-05);
@@ -385,6 +413,10 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Fixed
 
+- **Appending RDF** (`rdf.append_into`, `rdf_append` in WebAssembly) costs what the document holds: a
+  person with a name in 0.1 ms on a workspace of a million triples instead of 1.5 s, because the whole
+  workspace was read each time. It leaves alone what RDF does not see (weights, attributes of nodes,
+  isolated nodes), like SPARQL updates; such a workspace was refused.
 - **IDs of ontology work**: `ontology.repair` keeps no ID of the second ontology in the lineage of
   the first, which it only reads, and an `ontology.integrate` that exceeds the limits of reasoning
   takes its IDs back, like every other failed operation (#294, #370). With a limit of one step, a
@@ -835,6 +867,9 @@ Versioned knowledge graphs, live queries and exact optimization
   - `NaN` is not equal to itself (`?x = ?x`, `!=`, `IN`, `NOT IN`); `sameTerm` still holds.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
+  - `langMatches("", "")` is false: no range matches the empty tag, and the empty range no tag.
+  - A dot is needed between two triples; `?s ?p ?o ?x ?y ?z` was read as two. A character beyond ASCII
+    where no name can start (`→`) is a `QuerySyntaxError`; it raised a `PanicException`.
 - **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
   - An update that inserted or deleted a blank node or an annotation wrote the whole workspace anew
     from its triples: every weight became 1, and attributes of nodes, nodes without triples and edges

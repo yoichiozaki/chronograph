@@ -78,12 +78,11 @@ class StandingQuery:
 
     @property
     def maintained(self) -> bool:
-        """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that uses
-        constructs standing queries evaluate from scratch on every version (``OPTIONAL MATCH``,
-        ``WITH``, ``UNWIND``, ``UNION``, variable-length relationships, pattern predicates,
-        ``EXISTS``, and patterns with more than 128 nodes and relationships), and while a full
-        evaluation raises an error that :func:`~chronograph.query` skips (in a row after its
-        ``SKIP`` and ``LIMIT`` page)."""
+        """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that
+        standing queries evaluate from scratch on every version (one with a pattern predicate or
+        ``EXISTS``, or with more than 128 nodes and relationships in the patterns of a part), and
+        while a full evaluation raises an error that :func:`~chronograph.query` skips (in a row
+        after its ``SKIP`` and ``LIMIT`` page)."""
         return self._native.maintained
 
     @property
@@ -181,10 +180,9 @@ def standing_query(
     :class:`StandingQuery` that follows versions with :meth:`StandingQuery.at`, evaluating only
     the matches that involve changed elements. Its :attr:`~StandingQuery.result` always equals
     :func:`~chronograph.query` on the version, and :meth:`~StandingQuery.changes` and
-    :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. ``MATCH`` with
-    fixed-length patterns, ``WHERE``, and ``RETURN`` with ``DISTINCT``, aggregates, ``ORDER BY``,
-    ``SKIP`` and ``LIMIT`` are maintained; other queries are evaluated from scratch on every
-    version (:attr:`~StandingQuery.maintained` is ``False``). Errors like
+    :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. Every clause that
+    reads is maintained; a query with a pattern predicate or an ``EXISTS`` subquery is evaluated
+    from scratch on every version (:attr:`~StandingQuery.maintained` is ``False``). Errors like
     :func:`~chronograph.query`.
 
     Example::

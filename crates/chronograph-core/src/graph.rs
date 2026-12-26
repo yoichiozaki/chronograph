@@ -11,13 +11,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::adjacency::BucketOp;
 pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
 use crate::algorithms::frozen::Frozen;
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::error::{AttrTarget, Error, Result};
+use crate::lookup::{self, Kind, Lookups};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
@@ -176,6 +178,8 @@ pub(crate) struct GraphState {
     /// Which blank nodes occur other than as nodes, for the next SPARQL update that has to know. It
     /// describes this version or an earlier one.
     pub(crate) places: Option<Arc<crate::sparql::places::Places>>,
+    /// The indexes of `node_attrs` that lookups have asked for so far (see [`crate::lookup`]).
+    pub(crate) lookups: Lookups,
 }
 
 impl GraphState {
@@ -187,11 +191,13 @@ impl GraphState {
 
     /// Attributes of the edge with canonical key `key`, if it has any.
     pub(crate) fn edge_attr_map(&self, key: (Handle, Handle)) -> Option<&Arc<Attrs>> {
-        let bucket = self.edge_attrs.get(key.0 as usize)?.as_ref()?;
-        bucket
-            .binary_search_by_key(&key.1, |e| e.0)
-            .ok()
-            .map(|i| &bucket[i].1)
+        edge_attrs_to(self.edge_attr_bucket(key.0)?, key.1)
+    }
+
+    /// Attributes of the edges whose canonical key begins with `h`, if one of them has any.
+    #[inline]
+    pub(crate) fn edge_attr_bucket(&self, h: Handle) -> Option<&EdgeAttrBucket> {
+        self.edge_attrs.get(h as usize)?.as_ref()
     }
 
     /// Whether any node or edge of this version has an attribute.
@@ -237,6 +243,16 @@ impl GraphState {
         self.nodes.len()
     }
 
+    /// The nodes in ID order. `O(n log n)`, or `O(n)` integer comparisons with a rank table.
+    pub(crate) fn sorted_nodes(&self, symbols: &SymbolTable, names: &NamesView) -> Vec<Handle> {
+        let mut nodes: Vec<Handle> = self.nodes.iter().map(|(h, _)| h as Handle).collect();
+        match self.ranks(symbols, true) {
+            Some(ranks) => nodes.sort_unstable_by_key(|&h| ranks[h as usize]),
+            None => nodes.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
+        }
+        nodes
+    }
+
     /// The lineage's ID-rank table ([`SymbolTable::ranks`]) if it covers this version. If not and
     /// `compute` is set, the table is extended, unless most handles it would rank are no nodes of
     /// this version (as on a small branch after a sibling interned many IDs): then the caller
@@ -245,6 +261,13 @@ impl GraphState {
         let dense = self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR);
         symbols.ranks(self.bound, compute && dense)
     }
+}
+
+/// Attributes of the edge of a bucket whose canonical key ends with `h`, if it has any.
+#[inline]
+pub(crate) fn edge_attrs_to(bucket: &EdgeAttrBucket, h: Handle) -> Option<&Arc<Attrs>> {
+    let i = bucket.binary_search_by_key(&h, |e| e.0).ok()?;
+    Some(&bucket[i].1)
 }
 
 /// Copy-on-write counters for graph storage edits in one workspace (diagnostics).
@@ -635,6 +658,8 @@ impl Graph {
                 lineage: self.lineage.clone(),
                 meta,
                 state: self.state.clone(),
+                lookups: Mutex::new(self.state.lookups.clone()),
+                lists_read: AtomicU64::new(0),
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
                 sparql: OnceLock::new(),
@@ -683,6 +708,25 @@ impl Graph {
 
     pub(crate) fn names_view(&self) -> NamesView {
         self.lineage.symbols.view()
+    }
+
+    /// The working state with the indexes of `kinds`, which the workspace keeps up to date from
+    /// now on.
+    pub(crate) fn with_lookups(&mut self, kinds: &[Kind]) -> GraphState {
+        if !self.state.lookups.has_all(kinds) {
+            let parent = self.parent.as_ref().zip(self.pending.as_ref());
+            // (During a transaction, the pending changes are not all since the parent.)
+            let parent = parent.filter(|_| self.claims.is_none());
+            let parent = parent.map(|(version, pending)| {
+                let changes = move || {
+                    let changes = pending.node_attrs.iter();
+                    changes.map(|((node, key), (before, _))| (*node, key, before))
+                };
+                (version, changes)
+            });
+            lookup::of_workspace(&mut self.state, kinds, parent, &self.lineage);
+        }
+        self.state.clone()
     }
 
     /// Runs `f`; if it fails, the working state, parent version, pending changes and counters are
@@ -790,6 +834,13 @@ impl Graph {
     fn write_node_attrs(&mut self, h: Handle, attrs: Option<Arc<Attrs>>) {
         let mut copies = CopyStats::default();
         let attrs = attrs.filter(|a| !a.is_empty());
+        if !self.state.lookups.is_empty() {
+            let names = self.lineage.symbols.view();
+            let old = self.state.node_attr_map(h).cloned();
+            let order = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
+            let lookups = &mut self.state.lookups;
+            lookups.change(h, old.as_deref(), attrs.as_deref(), &order);
+        }
         self.state.node_attrs.set(h as usize, attrs, &mut copies);
         self.storage.trie_nodes_copied += copies.copied;
         self.storage.trie_nodes_created += copies.created;
@@ -1887,6 +1938,8 @@ impl Graph {
                 lineage: self.lineage.clone(),
                 meta,
                 state: self.state.clone(),
+                lookups: Mutex::new(self.state.lookups.clone()),
+                lists_read: AtomicU64::new(0),
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
                 sparql: OnceLock::new(),
@@ -2113,6 +2166,8 @@ impl Snapshot {
                 lineage: old.lineage.clone(),
                 meta: Arc::new(meta),
                 state: old.state.clone(),
+                lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
+                lists_read: AtomicU64::new(old.lists_read.load(Ordering::Relaxed)),
                 digest: old.digest.clone(),
                 frozen: old.frozen.clone(),
                 sparql: old.sparql.clone(),
@@ -2140,7 +2195,7 @@ impl Snapshot {
         let mut g = Graph {
             lineage: lineage.clone(),
             parent: None,
-            state: self.inner.state.clone(),
+            state: self.content(),
             pending: None,
             dirty: false,
             storage: StorageStats::default(),
@@ -2168,6 +2223,8 @@ impl Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,
                 meta: target.clone(),
+                lookups: Mutex::new(g.state.lookups.clone()),
+                lists_read: AtomicU64::new(0),
                 state: g.state,
                 digest: OnceLock::new(),
                 frozen: OnceLock::new(),
@@ -2182,10 +2239,14 @@ pub(crate) struct SnapshotInner {
     pub(crate) lineage: Arc<Lineage>,
     pub(crate) meta: Arc<VersionMeta>,
     pub(crate) state: GraphState,
+    /// The indexes of `state` that lookups have asked for so far, also after the commit.
+    lookups: Mutex<Lookups>,
     /// Content digest, computed on first request.
     digest: OnceLock<[u8; 32]>,
     /// Dense adjacency for the algorithm library, built on first use.
     frozen: OnceLock<Arc<Frozen>>,
+    /// How many adjacency lists queries have read without it.
+    lists_read: AtomicU64,
     /// The SPARQL index of edge keys and annotations, built on first use.
     pub(crate) sparql: OnceLock<Arc<crate::sparql::store::Index>>,
 }
@@ -2225,8 +2286,43 @@ impl Snapshot {
             .clone()
     }
 
+    /// The dense adjacency, if something has built it.
+    pub(crate) fn frozen_if_built(&self) -> Option<Arc<Frozen>> {
+        self.inner.frozen.get().cloned()
+    }
+
+    /// How many adjacency lists queries have read of this version without its dense adjacency.
+    pub(crate) fn lists_read(&self) -> u64 {
+        self.inner.lists_read.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_lists_read(&self, lists: u64) {
+        self.inner.lists_read.fetch_add(lists, Ordering::Relaxed);
+    }
+
     pub(crate) fn meta(&self) -> &VersionMeta {
         &self.inner.meta
+    }
+
+    /// The content of this version with all the indexes it has by now.
+    fn content(&self) -> GraphState {
+        GraphState {
+            lookups: lookup::lock(&self.inner.lookups).clone(),
+            ..self.inner.state.clone()
+        }
+    }
+
+    /// The content of this version with the indexes of `kinds`, which it keeps.
+    pub(crate) fn with_lookups(&self, kinds: &[Kind]) -> GraphState {
+        let mut state = self.content();
+        if !state.lookups.has_all(kinds) {
+            let inner = &*self.inner;
+            let mut own = state.lookups.clone();
+            lookup::of_version(&mut own, kinds, &state, &inner.meta, &inner.lineage);
+            lookup::lock(&inner.lookups).join(&own);
+            state.lookups = own;
+        }
+        state
     }
 
     pub(crate) fn names(&self) -> NamesView {
@@ -2830,7 +2926,7 @@ impl Snapshot {
         Graph {
             lineage: self.inner.lineage.clone(),
             parent: Some(self.inner.meta.clone()),
-            state: self.inner.state.clone(),
+            state: self.content(),
             pending: Some(Pending::default()),
             dirty: false,
             storage: StorageStats::default(),

@@ -76,6 +76,42 @@ const QUERIES: &[(&str, &str, &str)] = &[
         "path",
         "ASK { e:1 (ex:linksTo|^ex:related)+ e:12345 }",
     ),
+    // The rest needs a part of the solutions of its pattern only.
+    (
+        "LIMIT 10 of a predicate",
+        "limit",
+        "SELECT ?e ?l { ?e ex:label ?l } LIMIT 10",
+    ),
+    (
+        "LIMIT 10 of a chain of three links",
+        "limit",
+        "SELECT ?a ?d { ?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d } LIMIT 10",
+    ),
+    (
+        "LIMIT 5 of the distinct classes",
+        "limit",
+        "SELECT DISTINCT ?c { ?e a ?c } LIMIT 5",
+    ),
+    (
+        "ASK a chain of three links",
+        "ask",
+        "ASK { ?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d }",
+    ),
+    (
+        "ASK for a node behind a closure",
+        "ask",
+        "ASK { e:0 (ex:linksTo|ex:related)+ ?x }",
+    ),
+    (
+        "EXISTS a node behind a closure, 200 times",
+        "exists",
+        "SELECT (COUNT(*) AS ?n) { ?e ex:value 7 FILTER EXISTS { ?e ex:linksTo+ ?x } }",
+    ),
+    (
+        "EXISTS an annotation, 2,000 times",
+        "exists",
+        "SELECT (COUNT(*) AS ?n) { ?e a ex:Class7 FILTER EXISTS { ?r ex:source \"generator\" } }",
+    ),
 ];
 
 /// `(name, update that runs before without being timed, update)`.

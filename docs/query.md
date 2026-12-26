@@ -298,14 +298,40 @@ evaluated by `RETURN`, and the rows after the page are not looked for. So
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
 the page is taken.
 
-Evaluation enumerates matches depth first from each candidate start node over the snapshot's
-cached adjacency, so cost grows with the number of partial matches: anchor patterns with
-selective labels, properties or `WHERE` conditions on early variables, and bound variable-length
-patterns. Each row that completes a `MATCH` continues straight into the next one, so only
-complete rows are kept, and without `ORDER BY`, `DISTINCT` or aggregates only those of the page.
-Extending a variable-length trail by one edge takes constant time; a relationship
-variable on it (`[p*1..5]`) also copies the trail into `p` at every match, so leave it out when
-only the end nodes matter.
+Evaluation enumerates matches depth first from each candidate start node, so cost grows with the
+number of partial matches: anchor patterns with selective labels, properties or `WHERE`
+conditions on early variables, and bound variable-length patterns. Each row that completes a
+`MATCH` continues straight into the next one, so only complete rows are kept, and without
+`ORDER BY`, `DISTINCT` or aggregates only those of the page. Extending a variable-length trail by
+one edge takes constant time; a relationship variable on it (`[p*1..5]`) also copies the trail
+into `p` at every match, so leave it out when only the end nodes matter.
+
+**Lookups.** The start of a pattern is looked up instead of tried on every node when the
+pattern or a condition of the `WHERE` (one of those joined by `AND`) asks for one of these:
+
+| Asked of the node | Examples |
+|---|---|
+| its ID | `id(n) = 'Tokyo'`, `id(n) IN $ids` |
+| a label | `(n:City)`, `n:City` |
+| the value of a property | `(n {name: 'Tokyo'})`, `n.name = $name`, `n.pop IN [2, 3]` |
+| a range or a prefix | `n.pop > 10`, `10 <= n.pop < 20`, `n.name STARTS WITH 'T'` |
+
+The other side of a comparison may be any expression on what is bound by then, like
+`row.name` after `UNWIND $rows AS row`. Of several checks, the one that leaves the fewest nodes
+counts. A pattern that asks nothing of its first node, or little, but leads to a node that is
+bound or can be looked up is searched from there: `MATCH (a)-[:ROAD]->(b {name: 'Osaka'})` takes
+the nodes with a road to Osaka. Lookups change what a statement costs and nothing else: each node
+found passes all checks in their order, and the rows, their order and the errors are those of
+trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 > 3`,
+keeps the conditions after it from being used, so write selective ones first.
+
+The indexes behind this need no care: there is nothing to create, name or drop. The first
+statement that can use an index builds it, by sorting the values of the attribute (or the labels)
+of all nodes. From there it follows the versions. A workspace updates it with every write, its
+commits and their branches share it, and a version without it takes the index of its nearest
+ancestor and applies the changes in between. Like the graph, the indexes are persistent trees: a
+change copies one path of each, and versions share the rest
+([measurements](performance.md#lookups-by-property-and-label)).
 
 ## Changing a workspace
 
@@ -415,11 +441,13 @@ message and timestamp have the same `commit_id`.
 (a relationship's weight included), and a label when it was added or removed: writing a
 property's current value, or adding a label the node has, does not count.
 
-**Cost.** A statement that reads the graph first builds the dense adjacency of the workspace,
-one pass over its nodes and edges (a snapshot builds it once and caches it), and then matches
-like a query. `MERGE` matches its pattern against the graph for every row, and there are no
-indexes, so merging many rows into a large graph costs rows × nodes; the batch methods of
-`Graph` are the faster way to import data ([measurements](performance.md#query-engine-05)).
+**Cost.** A statement costs what its patterns look at, not the size of the workspace, as long as
+they start from [lookups](#results-and-errors) or bound nodes. `MERGE` finds its node the same way,
+row by row, and sees what the rows before it created. A statement (or a query on a new version)
+that goes on to follow the relationships of a good part of the graph first builds its dense
+adjacency, one pass over the nodes and edges, which a snapshot keeps for later queries. To import
+data in bulk, the batch methods of `Graph` are still faster
+([measurements](performance.md#query-engine-05)).
 
 ```python
 w = japan.branch()
@@ -473,9 +501,9 @@ A query that is asked again on every version can be registered once:
 `cg.standing_query(snapshot, text, params=None, *, policy="conservative")` returns a
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
-list the rows that appeared and disappeared. `MATCH` with fixed-length patterns, `WHERE` and
-`RETURN` (with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`) are maintained; the other
-clauses are evaluated from scratch on every version. See [standing queries](standing-queries.md).
+list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
+pattern predicate or an `EXISTS` subquery are evaluated from scratch on every version. See
+[standing queries](standing-queries.md).
 
 ## Conformance
 

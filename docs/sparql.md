@@ -1,17 +1,19 @@
 # SPARQL
 
 Chronograph runs [SPARQL 1.1] queries on snapshots that hold [RDF](rdf.md), and applies
-[SPARQL 1.1 Update] requests to workspaces. There is no separate triple store: a query reads the
-snapshot's RDF mapping directly, so it sees exactly one version, and an update is an ordinary
-change of a workspace, committed, diffed and merged like any other. Results are typed rows of
-RDF terms, the [SPARQL 1.1 Query Results JSON Format], or, for `CONSTRUCT`, triples and
-snapshots.
+[SPARQL 1.1 Update] requests to workspaces, both with what [SPARQL 1.2] adds for RDF 1.2: patterns,
+templates and functions for [triple terms and annotations](#triple-terms-and-annotations). There is
+no separate triple store: a query reads the snapshot's RDF mapping directly, so it sees exactly one
+version, and an update is an ordinary change of a workspace, committed, diffed and merged like any
+other. Results are typed rows of RDF terms, the [SPARQL 1.1 Query Results JSON Format], or, for
+`CONSTRUCT`, triples and snapshots.
 
 The Python module is `chronograph.sparql`, the Rust module `chronograph_core::sparql`, and the
 WebAssembly API has the [`sparql_query` and `sparql_update` operations](wasm.md#operations).
 
 [SPARQL 1.1]: https://www.w3.org/TR/sparql11-query/
 [SPARQL 1.1 Update]: https://www.w3.org/TR/sparql11-update/
+[SPARQL 1.2]: https://www.w3.org/TR/2026/WD-sparql12-query-20261222/
 [SPARQL 1.1 Query Results JSON Format]: https://www.w3.org/TR/sparql11-results-json/
 
 ```python
@@ -55,9 +57,9 @@ assert rdf.triples(inverse.to_snapshot("inverse"))[0].predicate == EX + "knownBy
 older = f"PREFIX : <{EX}> SELECT ?who {{ ?who :age ?age FILTER(?age > ?min) }}"
 assert sparql.query(v1, older, {"min": 30}).column("who") == [EX + "alice", EX + "carol"]
 
-# Annotations are queried as the reifier triples they stand for.
-since = sparql.query(v1, f"PREFIX : <{EX}> SELECT ?year {{ ?r <{rdf.RDF}reifies> ?t ; :since ?year }}")
-assert [rdf.value(y) for y in since.column("year")] == [2019]
+# An annotation is matched together with its triple.
+since = sparql.query(v1, f"PREFIX : <{EX}> SELECT ?who ?year {{ ?who :knows ?whom {{| :since ?year |}} }}")
+assert list(since) == [{"who": EX + "carol", "year": rdf.literal(2019)}]
 ```
 
 ## Queries
@@ -87,22 +89,24 @@ solution of the outermost group pattern, as if it started with `VALUES`: a param
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
 `?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
 the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
-may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
+may produce: `LimitExceededError` beyond it, instead of a runaway join that exhausts the memory. A
+step that [stops early](#stopping-early) does not produce the others.
 
 Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
 queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is
 neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
 `?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
 basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
-`InvalidValueError` for unsupported features (below) and where a pattern reads data that is not RDF:
-an edge whose key is not a predicate IRI, a node ID that is not a term, an attribute that no literal
-can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
+`InvalidValueError` for unsupported features (below), whatever the data is, and where a pattern reads
+data that is not RDF: an edge whose key is not a predicate IRI, a node ID that is not a term, an
+attribute that no literal can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
 pattern can ask for them: a query does not see them, and `rdf.serialize` refuses such a snapshot.
 
 No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
-lists, collections and blank node property lists nest at most 128 levels, all counted together;
-the first delimiter beyond that is a `QuerySyntaxError`. What a text repeats side by side (the
-operands of `||` or `+`, the elements of a group, the branches of a `UNION`) has no limit.
+lists, collections, blank node property lists, reified triples and annotations nest at most 128
+levels, all counted together; the first delimiter beyond that is a `QuerySyntaxError`. Triple terms
+nest at most 64 levels, as in RDF documents. What a text repeats side by side (the operands of `||`
+or `+`, the elements of a group, the branches of a `UNION`) has no limit.
 
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
@@ -115,7 +119,7 @@ the snapshot's edge keys, which is kept with the snapshot for the next queries.
 | JSON | `to_json()`, `sparql.to_json(result)` | everything; also the answer of `ASK` |
 | XML | `to_xml()`, `sparql.to_xml(result)` | all but control characters, which XML 1.0 cannot write (`InvalidValueError`); also the answer of `ASK` |
 | TSV | `to_tsv()` | everything, in the syntax of Turtle: `<http://ex/a>`, `"chat"@fr`, `41` |
-| CSV | `to_csv()` | the text of the values only: an IRI looks like a string of the same characters, and an unbound variable like an empty string |
+| CSV | `to_csv()` | the text of the values only: an IRI looks like a string of the same characters, and an unbound variable like an empty string; a triple term is `<<( s p "o" )>>` |
 
 ```python
 people = rdf.parse("@prefix : <http://ex/> . :ann :age 41 ; :says 'hi, you'@en .", "turtle")
@@ -143,7 +147,77 @@ different node for each graph it comes from, with labels of its own in results (
 on the snapshot's own graphs does. Other blank nodes keep their labels. `USING` in an update
 means the same.
 
-### Annotations
+### Triple terms and annotations
+
+A *triple term* `<<( s p o )>>` is a term that stands for a triple, whether the graph has that triple
+or not. A *reifier* is a resource with the property `rdf:reifies` and such a value, so that other
+triples can say something about the triple, and an *annotation* is the reifier of a triple that the
+graph has. These are terms of [RDF 1.2](rdf.md); the patterns of SPARQL 1.2 reach inside them.
+
+| Pattern | Matches |
+|---|---|
+| `?r rdf:reifies <<( ?s ?p ?o )>>` | every reifier, with the parts of its triple |
+| `<< ?s ?p ?o >> :source ?x` | what is said about a triple, in the graph or not; short for `[] rdf:reifies <<( ?s ?p ?o )>> ; :source ?x` |
+| `<< ?s ?p ?o ~ ?r >> :source ?x` | the same, with `?r` for the reifier |
+| `?s ?p ?o {\| :source ?x \|}` | what is said about a triple of the graph; short for `?s ?p ?o . << ?s ?p ?o >> :source ?x` |
+| `?s ?p ?o ~ ?r {\| :source ?x \|}` | the same, with `?r` for the reifier |
+
+```python
+claims = rdf.parse(
+    """
+    PREFIX : <http://example.org/>
+    :flu :causedBy :virus {| :source :icd ; :confidence 0.9 |} .
+    << :cold :causedBy :rain >> :source :folklore .
+    :bob :doubts <<( :flu :causedBy :virus )>> .
+    """,
+    "turtle",
+)
+prologue = f"PREFIX : <{EX}> PREFIX rdf: <{rdf.RDF}> "
+
+
+def causes(pattern):
+    return sparql.query(claims, f"{prologue} SELECT ?what ?cause {{ {pattern} }} ORDER BY ?what").rows
+
+
+flu, cold = (EX + "flu", EX + "virus"), (EX + "cold", EX + "rain")
+assert causes("<< ?what :causedBy ?cause >> :source ?source") == (cold, flu)
+assert causes("?what :causedBy ?cause {| :source ?source |}") == (flu,)  # :cold is only reified
+assert causes(":bob :doubts <<( ?what :causedBy ?cause )>>") == (flu,)
+
+# Functions take triple terms apart and put them together.
+assert causes(":bob :doubts ?t BIND(SUBJECT(?t) AS ?what) BIND(OBJECT(?t) AS ?cause)") == (flu,)
+assert causes("?what :causedBy ?cause . :bob :doubts ?t FILTER(?t = TRIPLE(?what, :causedBy, ?cause))") == (flu,)
+
+# Templates write them. This one adds a property to an annotation that is there.
+g = claims.branch()
+sparql.update(g, prologue + """
+    INSERT { ?s ?p ?o ~ ?r {| :doubtedBy ?who |} }
+    WHERE { ?s ?p ?o ~ ?r {| :source ?source |} . ?who :doubts <<( ?s ?p ?o )>> }""")
+who = "SELECT ?who { :flu :causedBy ?cause {| :source :icd ; :doubtedBy ?who |} }"
+assert sparql.query(g.commit("doubts"), prologue + who).column("who") == [EX + "bob"]
+```
+
+One triple can have several reifiers and annotations, written one after the other
+(`?s ?p ?o ~ ?r {| ... |} {| ... |}`), and a triple term can be the object inside another one. A
+blank node in a triple term of a pattern matches any term, as elsewhere. Only a triple whose predicate
+is an IRI or a variable can be annotated, not a path. RDF has no triples about literals or triple
+terms as subjects, so a pattern that asks for them has no solution.
+
+Templates (`CONSTRUCT`, `INSERT`, `DELETE`) and `INSERT DATA` and `DELETE DATA` use the same forms. A
+reifier without a name is a new blank node there, for every solution. Nothing in the workspace can be
+that node, so it is a syntax error in what `DELETE` takes; name the reifier, as in the example.
+
+- `TRIPLE(s, p, o)`, or `<<( s p o )>>` with variables and terms, is the triple term of three terms, and
+  an error if they make no triple. `SUBJECT`, `PREDICATE` and `OBJECT` are its parts, and `isTRIPLE`
+  tells whether a term is one.
+- `=` compares triple terms part by part, and each part by value: `<<( :a :p 1 )>> = <<( :a :p 1.0 )>>` is
+  true. They are different terms all the same, which a pattern, `DISTINCT` and `sameTerm` keep apart.
+- `LANGDIR` is the base direction of a string (`"ltr"`, `"rtl"`, or `""` without one),
+  `STRLANGDIR(text, language, direction)` makes a string with one, and `hasLANG` and `hasLANGDIR` tell
+  whether a string has a language and a direction.
+
+A text with triple terms that nest more than 64 levels is a `QuerySyntaxError`, and an expression or a
+template that makes one is a `LimitExceededError`: no document could hold it.
 
 An annotation stored as edge attributes (`:a :p :b {| :since 2019 |}` in Turtle) is queried as
 the reifier triples `rdf.serialize` writes for it: `?r rdf:reifies ?t ; :since ?year`, with `?t`
@@ -151,6 +225,18 @@ the triple term `<<( :a :p :b )>>` and `?r` a blank node with the same label as 
 serialization. That label, like those of `BNODE()` and of templates, is used by no blank node of
 the data, inside triple terms and as names of graphs included. `CONSTRUCT` results that contain
 such triples fold back into annotations when they become a snapshot.
+
+### SPARQL 1.2 and SPARQL 1.1
+
+SPARQL 1.2 is not finished. Chronograph follows the working drafts of 22 December 2026 for queries and
+updates, and those of 17 December (JSON), 10 December (XML) and 19 November 2026 (CSV and TSV) for the
+results formats. A text can say which version it needs (`VERSION "1.2"`, `"1.2-basic"` or `"1.1"` among
+the prefixes). That changes nothing, except that an unknown version is an error.
+
+Every query of SPARQL 1.1 keeps its answer. Where the draft gives another one than the Recommendation, the
+Recommendation decides: as a condition, a string with a language is true unless it is empty, and an
+ill-typed number or boolean is false (the draft makes both an error), and `EXISTS` puts the values of the
+solution in place of the variables (section 18.6).
 
 ### Order and determinism
 
@@ -160,8 +246,9 @@ platform or on hash seeds, so two snapshots with the same content digest give th
 the same order.
 `ORDER BY` is stable, and orders terms of different kinds as: unbound, blank nodes, IRIs,
 numbers, booleans, date-times, dates, strings, language-tagged strings, other literals, triple
-terms. In a grouped query it takes the `SAMPLE` of a variable that is not grouped. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and
-`xsd:double` (NaN last), date-times on the time line.
+terms (by subject, then predicate, then object). In a grouped query it takes the `SAMPLE` of a
+variable that is not grouped. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`,
+`xsd:float` and `xsd:double` (NaN last), date-times on the time line.
 
 Nothing depends on the environment: `NOW()` is the `now` option (an `xsd:dateTime` lexical form
 or a `datetime`; without it `NOW()` is an error, because Chronograph never reads a clock),
@@ -307,7 +394,7 @@ triples. The size of the workspace does not matter, except for two indexes:
 
 | Feature | Status |
 |---|---|
-| Prologue (`BASE`, `PREFIX`) | supported |
+| Prologue (`BASE`, `PREFIX`, `VERSION`) | supported |
 | `SELECT` (expressions, `*`), `ASK`, `CONSTRUCT` (and `CONSTRUCT WHERE`), `DESCRIBE` | supported |
 | `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES`, subqueries, `EXISTS`, `NOT EXISTS` | supported |
 | Property paths: `/`, `\|`, `^`, `*`, `+`, `?`, negated property sets | supported |
@@ -316,10 +403,10 @@ triples. The size of the workspace does not matter, except for two indexes:
 | `FROM`, `FROM NAMED`, `GRAPH` | supported |
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
 | `REGEX`, `REPLACE` | supported: XPath's `fn:matches` and `fn:replace` (see [regular expressions](#regular-expressions)) |
+| SPARQL 1.2: triple terms, reified triples and annotations in patterns, templates and expressions; `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG`, `hasLANGDIR` | supported, after the [working draft of 22 December 2026](#sparql-12-and-sparql-11) |
 | Results: typed rows, the JSON, XML, CSV and TSV results formats, triples and snapshots | supported |
 | Update: every operation but `LOAD` | supported (see above) |
 | `SERVICE` (federation), `LOAD`, entailment regimes, the protocol | not supported |
-| SPARQL 1.2 syntax (triple terms and annotations in patterns, its new functions) | not supported; triple terms in the data are matched by variables |
 
 ## Rust
 
@@ -358,6 +445,12 @@ evaluation tests and 4 CSV results tests; the numbers of tests of every kind are
 counted independently with rdflib. The result of every query evaluation test is also written as
 XML, JSON and TSV and read back.
 
+The same holds for the tests of SPARQL 1.2 in that repository (all 10 test directories of `sparql/sparql12`, as
+of 21 December 2026): 102 positive and 81 negative query syntax tests, 18 positive and 2 negative update
+syntax tests, 65 query evaluation and 3 update evaluation tests, 271 in all. One of them,
+`expression/not-not`, expects two errors where SPARQL 1.1 has a value (see
+[above](#sparql-12-and-sparql-11)); the harness expects these two values instead.
+
 The entailment, federation, protocol and service description suites were not vendored. These are
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
 conformance.
@@ -371,18 +464,45 @@ the same dataset. rdflib departs from the specification in more than a dozen pla
 (multiplicities of joins and of `*`, `?` and `!` paths, the scope of variables in nested groups,
 error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions among others);
 the test module lists them, the generators avoid them, and a test pins each one, so that a fixed
-rdflib shows up. The same module transcribes the definitions of property paths (section 18.4) and
+rdflib shows up. For 250 more queries, with triple terms, reified triples and annotations, rdflib, which
+has no triple terms, reads a copy of the data in which each one is an IRI and its parts are in a graph of
+their own. The same module transcribes the definitions of property paths (section 18.4) and
 compares the multisets they give for 500 generated paths, alone, joined with bindings of their
 ends, in `OPTIONAL` and in `EXISTS`. The generated update requests run a second time on graphs with
 weights, attributes and isolated nodes, which must stay.
 
 Rust tests check that results do not depend on the history of a snapshot, atomicity, the
-regular-expression functions and the results formats, and updates against a model: random datasets
+regular-expression functions and the results formats, patterns with nested triple terms against a
+search that tries every triple for every pattern, and updates against a model: random datasets
 with blank nodes (also in triple terms and as names of graphs), annotations and copies of the same
 structure, and random updates of them. The result must have the content digest of loading the dataset
 that a set of quads gives, and on graphs that hold more than RDF the same triples and all of the rest.
 
 ## Performance
+
+### Stopping early
+
+Solutions are found one after the other, and nothing is computed that nobody asks for. `LIMIT`, `ASK` and
+`EXISTS` therefore cost what their answer needs, not what the whole pattern would: `LIMIT 10` of a chain of
+joins follows ten chains, and `EXISTS` ends with the first solution. This holds for basic graph patterns,
+joins, `OPTIONAL`, `UNION`, `GRAPH`, `FILTER`, `BIND`, `DISTINCT`, subqueries and paths from or to a node, and
+it changes no order: `LIMIT 10` gives the first ten of the solutions that the query has without it.
+
+```python
+nodes = " . ".join(f":n{i} :next :n{i + 1}" for i in range(2000))
+chain = rdf.parse(f"PREFIX : <{EX}> {nodes} .", "turtle")
+first = f"PREFIX : <{EX}> SELECT ?a ?c {{ ?a :next ?b . ?b :next ?c }}"
+assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no step went further
+assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
+```
+
+Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`, a
+path between two variables (it starts from every node of the graph), and a predicate in a merge of several
+`FROM` graphs (its triples are sorted). A query with `RAND`, `UUID`, `STRUUID` or `BNODE` is evaluated
+completely as well, because their values depend on the order of the calls, except for subqueries without
+them.
+
+### Measurements
 
 On a generated dataset of 1,090,000 triples (200,000 entities) in one snapshot, selective stars
 take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0.77 s, a
@@ -391,4 +511,5 @@ first query that reads a predicate alone or creates blank nodes (whose labels mu
 the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
 same version reuse. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
 of blank nodes that the workspace keeps from then on, and a later one that creates a single one
-0.1 ms. See [the measurements](performance.md#sparql-05).
+0.1 ms. `LIMIT 10` of that chain took 0.03 ms and `ASK` 0.01 ms, and both 1.1 s before the engine stopped
+early. See [the measurements](performance.md#sparql-05).

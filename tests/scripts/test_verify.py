@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import types
 import unittest
@@ -52,6 +53,24 @@ def campaign_line(kind: str, histories: int) -> str:
 def check(evidence: verify.Evidence, output: str, parse: object = verify.cargo_test_counts) -> str | None:
     counts = parse(output)  # type: ignore[operator]
     return evidence.check(counts, output)[0]
+
+
+class Execute(unittest.TestCase):
+    def test_a_timeout_ends_what_the_command_started_and_keeps_the_output(self) -> None:
+        # The grandchild inherits the output, as a hanging test does from `cargo test`.
+        script = (
+            "import subprocess, sys\n"
+            "child = 'import time; print(\"test a has been running\", flush=True); time.sleep(600)'\n"
+            "subprocess.run([sys.executable, '-c', child])\n"
+        )
+        start = time.monotonic()
+        output, code = verify.execute([sys.executable, "-c", script], REAL_ROOT, dict(os.environ), 5)
+        self.assertLess(time.monotonic() - start, 60)
+        self.assertIsNone(code)
+        self.assertEqual(output.split("\n"), ["test a has been running", "", "[verify] TIMEOUT after 5s"])
+        self.assertEqual(
+            verify.execute([sys.executable, "-c", "print(1); exit(3)"], REAL_ROOT, dict(os.environ), 60), ("1\n", 3)
+        )
 
 
 class CargoEvidence(unittest.TestCase):

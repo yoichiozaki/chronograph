@@ -506,6 +506,24 @@ check("Datalog facts and standing-query rows keep the type of their numbers", ()
   cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
 });
 
+check("statements look nodes up, and standing queries follow every clause that reads", () => {
+  const query = `MATCH (a) OPTIONAL MATCH (a)-[*1..2]->(b) WITH a, count(b) AS n ORDER BY n DESC, a LIMIT 2
+    UNWIND [n, 10] AS k RETURN a, k UNION MATCH (a:City) RETURN a, a.pop AS k`;
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "x" }, { op: "add_node", id: "y" }, { op: "add_edge", u: "x", v: "y", weight: 1 }] });
+  const before = cg.call("index", { snapshot, kind: "standing_query", query, policy: "dynamic" });
+  assert.equal(before.maintained, true);
+  // The third row finds the node that the first one created, by its label and name.
+  const text = "UNWIND ['Nara', 'Kobe', 'Nara'] AS name MERGE (c:City {name: name}) ON MATCH SET c.pop = 2 RETURN id(c) AS id";
+  const next = cg.execute(snapshot, text);
+  assert.deepEqual(next.rows, [["2"], ["3"], ["2"]]);
+  const after = cg.call("index_at", { index: before.index, snapshot: next.snapshot });
+  assert.equal(after.mode, "incremental");
+  const rows = cg.call("index_read", { index: after.index }).rows;
+  assert.deepEqual(rows, cg.call("query", { snapshot: next.snapshot, query }).rows);
+  assert.deepEqual(rows, [["x", 1], ["x", 10], ["2", 0], ["2", 10], ["2", 2], ["3", null]]);
+  cg.release([snapshot, next.snapshot], [before.index, after.index]);
+});
+
 check("Datalog rules read named graphs and follow them", () => {
   const parse = (data) => cg.call("rdf_parse", { data: `PREFIX : <urn:> ${data}`, format: "trig" });
   const v1 = parse(":a :v 1 . :g1 { :a :v 2 . :b :v 3 } :g2 { :b :v 3 }");
@@ -572,6 +590,7 @@ check("SPARQL nests 128 levels on the module's stack and no deeper; length costs
     ["SELECT (", "IF(true, ", "1", ", 0)", " AS ?x) {}", 0, 1],
     ["ASK { ?x ", "^(<http://ex/q>?/", "<http://ex/p>", ")*", " ?y }", 1, 1],
     ["ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1],
+    ["ASK { ", "<< ", "<http://ex/a>", " <http://ex/p> 1 >>", " }", 1, 1],
   ];
   for (const [before, open, inner, close, after, outside, levels] of nested) {
     const text = (n) => before + open.repeat(n) + inner + close.repeat(n) + after;
@@ -592,6 +611,26 @@ check("SPARQL nests 128 levels on the module's stack and no deeper; length costs
   }
   assert.equal(run(`SELECT * { ${"OPTIONAL {} ".repeat(n)}}`).results.bindings.length, 1);
   cg.release([snapshot]);
+});
+
+check("SPARQL matches inside triple terms and annotations", () => {
+  const data = 'PREFIX : <http://ex/> :flu :causedBy :virus {| :source :icd |} . :bob :says <<( :flu :isCalled "grippe"@fr--ltr )>> .';
+  const { snapshot } = cg.call("rdf_parse", { format: "turtle", data });
+  const rows = (query, version = snapshot) =>
+    cg.call("sparql_query", { snapshot: version, query: `PREFIX : <http://ex/> SELECT * { ${query} }` }).results.bindings;
+  const iri = (name) => ({ type: "uri", value: `http://ex/${name}` });
+  assert.deepEqual(rows("?what :causedBy ?cause {| :source ?source |}"), [{ what: iri("flu"), cause: iri("virus"), source: iri("icd") }]);
+  const [said] = rows(':bob :says ?t FILTER(?t = TRIPLE(:flu, :isCalled, STRLANGDIR("grippe", "fr", "ltr"))) BIND(LANGDIR(OBJECT(?t)) AS ?dir)');
+  const called = { type: "literal", value: "grippe", "xml:lang": "fr", "its:dir": "ltr" };
+  assert.deepEqual(said.t, { type: "triple", value: { subject: iri("flu"), predicate: iri("isCalled"), object: called } });
+  assert.equal(said.dir.value, "ltr");
+  const update = "PREFIX : <http://ex/> INSERT { ?s ?p ?o ~ ?r {| :checked true |} } WHERE { ?s ?p ?o ~ ?r {| :source :icd |} }";
+  const checked = cg.call("sparql_update", { parent: snapshot, update });
+  assert.equal(rows(":flu :causedBy ?cause {| :source :icd ; :checked true |}", checked.snapshot).length, 1);
+  const nested = (n) => `?s ?p ${"<<( :a :p ".repeat(n)}?x${" )>>".repeat(n)}`;
+  assert.deepEqual(rows(nested(64)), []);
+  assert.throws(() => rows(nested(65)), (e) => e.name === "QuerySyntaxError" && e.message.includes("64 levels"));
+  cg.release([snapshot, checked.snapshot]);
 });
 
 check("SHACL indexes follow RDF versions", () => {

@@ -81,6 +81,8 @@ QUERY_STORE = "crates/chronograph-core/src/query/store.rs"
 QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
+QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
@@ -115,6 +117,7 @@ SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
+SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
@@ -445,8 +448,9 @@ MUTATIONS = [
     Mutation(
         "MERGE matches only the nodes that existed before the clause (rows miss earlier creations)",
         QUERY_STORE,
-        "            .filter(|&v| self.node_alive(v))\n            .peekable();",
-        "            .filter(|&v| self.node_alive(v) && v < self.base_n)\n            .peekable();",
+        "        self.reindex(v, Some(&attrs));\n        self.nodes.insert(v, Some(Arc::new(attrs)));\n"
+        "        self.counters.nodes_created += 1;",
+        "        self.nodes.insert(v, Some(Arc::new(attrs)));\n        self.counters.nodes_created += 1;",
         "execute_merge_sees_the_rows_before",
     ),
     Mutation(
@@ -473,11 +477,41 @@ MUTATIONS = [
     Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
-        "    let results = update::run(&mut store, &program, params)?;",
-        "    let results = update::run(&mut store, &program, params);\n"
-        "    store.apply(graph)?;\n"
-        "    let results = results?;",
+        "    let results = results?;\n    let rows = {",
+        "    store.apply(graph)?;\n    let results = results?;\n    let rows = {",
         "execute_errors_leave_the_workspace_unchanged",
+    ),
+    Mutation(
+        "a lookup keeps a statement from the nodes on which an earlier condition raises an error",
+        QUERY_SEEK,
+        "            if found.is_empty() && !self.sure_condition(c) {",
+        "            if false && found.is_empty() && !self.sure_condition(c) {",
+        "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "the lookup indexes of a workspace miss its writes",
+        GRAPH,
+        "        if !self.state.lookups.is_empty() {\n            let names",
+        "        if false && !self.state.lookups.is_empty() {\n            let names",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "a version takes over the lookup index of an ancestor without the changes since",
+        LOOKUP,
+        "        for meta in path.into_iter().rev() {",
+        "        for meta in path.into_iter().take(0) {",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "the lookup index kept for a version has the uncommitted changes of a workspace",
+        LOOKUP,
+        "                    before: &since,",
+        "                    before: none,",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
     ),
     Mutation(
         "generated node IDs do not skip the IDs in use",
@@ -744,6 +778,14 @@ MUTATIONS = [
         "is_none_or(|link| as_itself(link) || within(link) || true)",
         "versions_with_equal_commits_load_as_one",
         target="repository",
+    ),
+    Mutation(
+        "a load begins again whenever its handle forgets versions (it need not end)",
+        REPO,
+        "        let mut objects = HashMap::new();\n        loop {\n",
+        "        loop {\n            let mut objects = HashMap::new();\n",
+        "repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
+        target="lib",
     ),
     Mutation(
         "a server lists merged versions to clients that do not know them",
@@ -1073,9 +1115,9 @@ MUTATIONS = [
     ),
     Mutation(
         "an appended document shares the blank nodes of the workspace that have its labels",
-        RDF_DATASET,
-        "        if !clashes.is_empty() {",
-        "        if false {",
+        SPARQL_CHANGE,
+        'Term::blank_unchecked(format!("new {label}").into())',
+        "Term::blank_unchecked(label.clone())",
         "rdf::tests::appended_blank_nodes_are_new_ones",
         target="lib",
     ),
@@ -1130,41 +1172,95 @@ MUTATIONS = [
     Mutation(
         "a standing query looks for the matches an update loses in the target version",
         STANDING_API,
-        "        let first = Search::new(\n            &old_cx,",
-        "        let first = Search::new(\n            &new_cx,",
+        "                let mut sides = [&old_cx, &new_cx].map(|cx| Side {",
+        "                let mut sides = [&new_cx, &new_cx].map(|cx| Side {",
         "standing_lost_matches_are_found_on_the_previous_version",
     ),
     Mutation(
         "a standing query seeds delta queries at changed nodes only (changed edges seed nothing)",
         STANDING,
-        "            for &(a, b) in &changed.edges {",
-        "            for &(a, b) in changed.edges.iter().take(0) {",
+        "        for &(a, b) in &changed.edges {",
+        "        for &(a, b) in changed.edges.iter().take(0) {",
         "standing_new_edges_between_existing_nodes_seed_matches",
     ),
     Mutation(
         "a standing query's prefixes may bind changed edges (a match with two changed edges counts twice)",
         STANDING,
-        "        if changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
-        "        if false && changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
+        "        if self.changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
+        "        if false && self.changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
         "standing_a_triangle_closed_by_two_new_edges_counts_once",
     ),
     Mutation(
         "a standing query's edge seeds may start at a changed node (a new node and its edge count twice)",
         STANDING,
-        "            if changed.node(cur) {\n                return Ok(());",
-        "            if false && changed.node(cur) {\n                return Ok(());",
+        "            if self.changed.node(cur) {\n                return Ok(());",
+        "            if false && self.changed.node(cur) {\n                return Ok(());",
         "standing_a_new_node_and_its_edges_count_once",
     ),
     Mutation(
         "a standing query seeds an undirected edge in one orientation only",
         STANDING,
-        "                    if tail != head {\n"
-        "                        seed(self, head, tail)?;\n                    }\n"
-        "                    continue;",
-        "                    if false && tail != head {\n"
-        "                        seed(self, head, tail)?;\n                    }\n"
-        "                    continue;",
+        "        _ => vec![edge, back],",
+        "        _ => vec![edge],",
         "standing_undirected_edges_seed_both_orientations",
+    ),
+    Mutation(
+        "clauses that a changed element is not connected to may bind other changed ones before it",
+        STANDING,
+        "            if clean\n                && (self.changed.edge(view.key(edge.0, edge.1))\n"
+        "                    || step.new",
+        "            if false && clean\n                && (self.changed.edge(view.key(edge.0, edge.1))\n"
+        "                    || step.new",
+        "standing_unconnected_patterns_count_two_changes_once",
+    ),
+    Mutation(
+        "a standing query keeps the row of nulls of an OPTIONAL MATCH that gets a match",
+        STANDING,
+        "                if search.matches_unchanged(k, prefix)? {",
+        "                if true || search.matches_unchanged(k, prefix)? {",
+        "standing_optional_matches_trade_places_with_their_row_of_nulls",
+    ),
+    Mutation(
+        "a standing query goes on from a row of nulls that only one version has",
+        STANDING,
+        "                || k < self.clean && self.touched.contains(&self.key(start))",
+        "                || false",
+        "standing_a_row_of_nulls_of_one_version_is_no_prefix_in_the_other",
+    ),
+    Mutation(
+        "a changed edge seeds variable-length relationships as their first hop only",
+        STANDING,
+        "        let before = (0, max.map(|max| max - 1));",
+        "        let before = (0, Some(0));",
+        "standing_trails_change_with_an_edge_in_their_middle",
+    ),
+    Mutation(
+        "a standing query overlooks a change of a node in the middle of a trail that it holds",
+        STANDING,
+        "            let min = if held { 1 } else { min.max(1) };",
+        "            let min = min.max(1);",
+        "standing_held_trails_change_with_a_node_in_their_middle",
+    ),
+    Mutation(
+        "a stage of a standing query overlooks the rows that others push off the page before it",
+        STANDING_STATE,
+        "page.outside(other, &moved, order)) {",
+        "page.outside(other, &moved, order).into_iter().take(0)) {",
+        "standing_a_page_hands_on_the_rows_that_others_shift",
+    ),
+    Mutation(
+        "a row of a standing query stays in place when the row that it goes on from moves",
+        STANDING_STATE,
+        "            same_place(&a.0, &b.0) && rows(&a.1, &b.1).is_eq()",
+        "            rows(&a.1, &b.1).is_eq()",
+        "standing_rows_move_with_the_rows_they_go_on_from",
+    ),
+    Mutation(
+        "a standing query searches a row that an update touched for changed elements once more",
+        STANDING_STATE,
+        "            if fits && !self.gained.contains(&a.at.at) {",
+        "            if fits {",
+        "standing_a_touched_row_goes_on_once",
     ),
     Mutation(
         "a standing query ignores attribute and label changes of nodes",
@@ -1324,6 +1420,38 @@ MUTATIONS = [
         "        if !self.exists.is_empty() {\n            self.correlate(scope);",
         "        if false && !self.exists.is_empty() {\n            self.correlate(scope);",
         "exists_gives_its_solution_to_subqueries",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL query computes all solutions although LIMIT, ASK or EXISTS needs a part of them",
+        SPARQL_EVAL,
+        "        self.eager = stateful(op);",
+        "        self.eager = true || stateful(op);",
+        "sparql::pipeline::tests::nothing_is_read_that_the_answer_does_not_need",
+        target="lib",
+    ),
+    Mutation(
+        "the functions RAND, STRUUID and BNODE are called as solutions are asked for, not step by step",
+        SPARQL_EVAL,
+        "        self.eager = stateful(op);",
+        "        self.eager = false && stateful(op);",
+        "the_order_of_solutions_is_the_one_of_evaluating_step_by_step",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
+        SPARQL_STORE,
+        "        if !object {",
+        "        if false && !object {",
+        "patterns_match_triple_terms_like_a_search_through_all_triples",
+        target="sparql",
+    ),
+    Mutation(
+        "a triple term that a SPARQL query puts together misses the blank nodes that a merge has renamed",
+        SPARQL_STORE,
+        "            match self.restore_blanks(&term, i)? {",
+        "            match Some(term) {",
+        "from_equals_the_merge_written_out",
         target="sparql",
     ),
     Mutation(
