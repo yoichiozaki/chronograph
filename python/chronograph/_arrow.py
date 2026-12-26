@@ -36,6 +36,8 @@ _WIDTHS = {
 }
 _INTEGERS = frozenset(name for name in _WIDTHS if "int" in name)
 _STRINGS = frozenset({"string", "large_string", "string_view"})
+#: The types of single values, all of whose memory ``buffers()`` tells.
+_FLAT = frozenset({"null", "bool", *_WIDTHS, *_STRINGS})
 #: The types with items, entries or fields, by the names of the functions of ``pyarrow.types`` that tell them.
 _NESTED = ("list", "large_list", "fixed_size_list", "list_view", "large_list_view", "map", "struct")
 
@@ -187,7 +189,9 @@ class _Arrays:
     def dictionary(self, values: Any, path: tuple[int, ...]) -> _ArrowColumn:
         """The native copy of the dictionary of the column at ``path``. The batches of a table mostly
         share one, which is copied once."""
-        if self.kind(values.type) in _NESTED:
+        if self.kind(values.type) not in _FLAT:
+            # The buffers of lists, structs and dictionaries leave out the values of the dictionaries in
+            # them and where their parts begin, so two of them can look the same that are not.
             return self.read(values, path)
         buffers = [None if b is None else (b.address, b.size) for b in values.buffers()]
         identity = (values.type, len(values), values.offset, buffers)

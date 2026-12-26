@@ -9,7 +9,9 @@ failure.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import itertools
 import math
 import os
 import random
@@ -82,22 +84,26 @@ def number(rng: random.Random, name: str) -> Any:
 def random_type(rng: random.Random, depth: int = 0) -> Any:
     """An Arrow type that attributes can hold."""
     scalar = rng.choice(["bool_", "null", *INTEGERS, "float16", "float32", "float64", *STRINGS, *STRINGS])
-    if depth == 3 or rng.random() < 0.55:
+    if depth >= 3 or rng.random() < 0.55:
         return getattr(pa, scalar)()
-    kind = rng.choice(["list", "large", "fixed", "view", "large view", "struct", "map", "dictionary"])
-    if kind == "dictionary":
-        # PyArrow makes no dictionaries of views from Python values, except at the top (see `array`).
-        values = rng.choice([*INTEGERS, "float64", *(STRINGS if depth == 0 else STRINGS[:2])])
-        return pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), getattr(pa, values)())
+    kind = rng.choice(["list", "large", "fixed", "view", "large view", "struct", "map", "dictionary", "dictionary"])
+    if kind == "dictionary":  # of values of any type, often of another dictionary
+        values = random_type(rng, depth + 1)
+        if rng.random() < 0.3:
+            values = pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), values)
+        return pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), values)
     if kind == "struct":
         return pa.struct(
             [(name, random_type(rng, depth + 1)) for name in rng.sample(["a", "b", "é", ""], rng.randrange(4))]
         )
+    size = rng.randrange(4)
+    if kind == "fixed" and size == 0:  # PyArrow makes these only of items that it converts itself
+        return pa.list_(getattr(pa, scalar)(), size)
     item = random_type(rng, depth + 1)
     if kind == "map":
         return pa.map_(getattr(pa, rng.choice(STRINGS))(), item)
     if kind == "fixed":
-        return pa.list_(item, rng.randrange(4))
+        return pa.list_(item, size)
     makers = {"list": pa.list_, "large": pa.large_list, "view": pa.list_view, "large view": pa.large_list_view}
     return makers[kind](item)
 
@@ -108,7 +114,7 @@ def cell(rng: random.Random, type_: Any) -> tuple[Any, Any]:
     if types.is_null(type_) or rng.random() < 0.2:
         return None, None
     if types.is_dictionary(type_):
-        type_ = type_.value_type
+        return cell(rng, type_.value_type)
     if types.is_boolean(type_):
         value: Any = rng.random() < 0.5
     elif types.is_string(type_) or types.is_large_string(type_) or types.is_string_view(type_):
@@ -131,23 +137,80 @@ def cell(rng: random.Random, type_: Any) -> tuple[Any, Any]:
     return value, value
 
 
-def array(values: Sequence[Any], type_: Any) -> Any:
-    if pa.types.is_dictionary(type_) and pa.types.is_string_view(type_.value_type):
-        # A dictionary may hold a null and what no row uses.
-        entries = [*dict.fromkeys(values), None, "unused"]
-        indices = pa.array([None if v is None else entries.index(v) for v in values], type_.index_type)
-        return pa.DictionaryArray.from_arrays(indices, pa.array(entries, type_.value_type))
-    return pa.array(values, type_)
+class Maker:
+    """Makes the Arrow arrays of a column from Python values, of all types that attributes can hold.
+    PyArrow itself makes only dictionaries of plain values, so this puts arrays together from parts."""
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+        #: Equal lists of indices are one array. So dictionaries can differ in their values alone, which
+        #: ``buffers()`` of an array that contains them does not show.
+        self.indices: dict[tuple[str, tuple[int | None, ...]], Any] = {}
+        #: Whether a row without a value has the index of the null in its dictionary, or none.
+        self.null = rng.choice([True, None])
+
+    def array(self, values: Sequence[Any], type_: Any) -> Any:
+        """An array of ``values``, which are as :func:`cell` gives them to PyArrow."""
+        types = pa.types
+        if types.is_dictionary(type_):
+            return self.dictionary(values, type_)
+        if not types.is_nested(type_) or self.rng.random() < 0.3:
+            with contextlib.suppress(pa.ArrowNotImplementedError):
+                return pa.array(values, type_)
+        items: list[Any]
+        mask = pa.array([v is None for v in values], pa.bool_())
+        if types.is_struct(type_) and type_.num_fields > 0:
+            columns = [([None if v is None else v[field.name] for v in values], field.type) for field in type_]
+            return pa.StructArray.from_arrays([self.array(*c) for c in columns], fields=list(type_), mask=mask)
+        if types.is_struct(type_) or getattr(type_, "list_size", None) == 0:
+            return pa.array(values, type_)
+        if types.is_fixed_size_list(type_):
+            items = [x for v in values for x in (v if v is not None else [None] * type_.list_size)]
+            return pa.FixedSizeListArray.from_arrays(self.array(items, type_.value_type), type=type_, mask=mask)
+        items = [x for v in values if v is not None for x in v]
+        sizes = [0 if v is None else len(v) for v in values]
+        large = types.is_large_list(type_) or types.is_large_list_view(type_)
+        offsets = pa.array([0, *itertools.accumulate(sizes)], pa.int64() if large else pa.int32())
+        if types.is_map(type_):
+            keys, items = pa.array([k for k, _ in items], type_.key_type), [x for _, x in items]
+            return pa.MapArray.from_arrays(offsets, keys, self.array(items, type_.item_type), type=type_, mask=mask)
+        parts = [offsets]
+        if types.is_list_view(type_) or types.is_large_list_view(type_):
+            parts = [offsets[:-1], pa.array(sizes, offsets.type)]
+        makers = [pa.ListArray, pa.LargeListArray, pa.ListViewArray, pa.LargeListViewArray]
+        maker = makers[2 * (len(parts) - 1) + large]
+        return maker.from_arrays(*parts, self.array(items, type_.value_type), type=type_, mask=mask)
+
+    def dictionary(self, values: Sequence[Any], type_: Any) -> Any:
+        """An array with a dictionary that has every value once, in the order of the rows, then a null and
+        the first value again, and that perhaps begins behind other entries."""
+        entries = {repr(v): v for v in values if v is not None}
+        position = {text: i for i, text in enumerate(entries)}
+        null = self.null and len(entries)
+        at = tuple(null if v is None else position[repr(v)] for v in values)
+        key = (str(type_.index_type), at)
+        if key not in self.indices:
+            self.indices[key] = pa.array(at, type_.index_type)
+        first, skipped = next(iter(entries.values()), None), self.rng.choice([0, 0, 2])
+        listed = self.array([*[first] * skipped, *entries.values(), None, first], type_.value_type)
+        return pa.DictionaryArray.from_arrays(self.indices[key], listed.slice(skipped))
 
 
 def chunked(rng: random.Random, type_: Any, values: Sequence[Any]) -> Any:
-    """A column in chunks of random sizes, each a slice of an array with other rows around it."""
+    """A column in chunks of random sizes, each a slice of an array with other rows around it: one
+    array for all chunks, which then share their dictionaries, or another one for each."""
+    maker = Maker(rng)
     chunks: list[Any] = []
+
+    def array(values: Sequence[Any]) -> Any:
+        before, after = ([cell(rng, type_)[0] for _ in range(rng.randrange(12))] for _ in range(2))
+        return maker.array([*before, *values, *after], type_).slice(len(before), len(values))
+
+    whole = array(values) if rng.random() < 0.3 else None
     at = 0
     while at < len(values) or not chunks:
         n = rng.randint(0, len(values) - at)
-        before, after = ([cell(rng, type_)[0] for _ in range(rng.randrange(12))] for _ in range(2))
-        chunks.append(array([*before, *values[at : at + n], *after], type_).slice(len(before), n))
+        chunks.append(array(values[at : at + n]) if whole is None else whole.slice(at, n))
         at += n
     return pa.chunked_array(chunks, type_)
 
@@ -218,6 +281,30 @@ class RandomTables(ArrowCase):
                 found = cg.from_arrow(Stream(edges), nodes, directed=directed, multigraph=multigraph, default_weight=7)
                 self.assertEqual(found.content_digest(), expected.content_digest())
                 self.assertEqual((found.directed, found.multigraph), (directed, multigraph))
+
+    def test_batches_that_differ_only_in_the_values_of_a_dictionary(self) -> None:
+        # The rows of every batch repeat its values in the same order. So where these differ from each
+        # other, the indices are the same buffer in every batch, also those of a dictionary in a dictionary.
+        for seed in range(200):
+            rng = random.Random(seed)
+            type_ = pa.dictionary(pa.int8(), random_type(rng, 1))
+            if rng.random() < 0.5:
+                type_ = pa.dictionary(pa.uint8(), type_)
+            if rng.random() < 0.3:
+                type_ = rng.choice([pa.list_(type_), pa.struct([("a", type_)])])
+            maker, pattern = Maker(rng), [rng.randrange(3) for _ in range(4)]
+            chunks, raw, expected = [], [], []
+            for _ in range(4):
+                cells = [cell(rng, type_) for _ in range(3)]
+                chunks.append(maker.array([cells[i][0] for i in pattern], type_))
+                raw += [cells[i][0] for i in pattern]
+                expected += [cells[i][1] for i in pattern]
+            column = pa.chunked_array(chunks, type_)
+            with self.subTest(seed=seed, type=str(type_)):
+                self.assertEqual(typed(column.to_pylist()), typed(raw))
+                nodes = pa.table({"id": [f"{i:02}" for i in range(len(raw))], "x": column})
+                s = cg.from_arrow(pa.table({"source": pa.nulls(0), "target": pa.nulls(0)}), nodes)
+                self.assertEqual(typed([attrs.get("x") for _, attrs in s.nodes(data=True)]), typed(expected))
 
     def tables(
         self, rng: random.Random, directed: bool, multigraph: bool, faulty: bool
@@ -575,6 +662,41 @@ class Import(ArrowCase):
 
         with self.assertRaisesRegex(Exception, "the connection is lost"):
             cg.from_arrow(pa.RecordBatchReader.from_batches(schema, failing()))
+
+    def test_a_dictionary_is_copied_again_unless_it_is_the_same(self) -> None:
+        def encoded(values: Any, *levels: Any) -> Any:
+            """``values`` as the dictionary of the first indices, that as the dictionary of the next, ..."""
+            for indices in levels:
+                values = pa.DictionaryArray.from_arrays(indices, values)
+            return values
+
+        i, j = pa.array([0, 1], pa.int8()), pa.array([1, None, 0], pa.int8())
+        first, second = pa.array(["A", "B"]), pa.array(["C", "D"])
+        structs = [pa.StructArray.from_arrays([encoded(texts, i)], ["s"]) for texts in (first, second)]
+        # The chunks of a column, and how often its texts are copied.
+        cases: dict[str, tuple[list[Any], int]] = {
+            "other texts behind the same indices": ([encoded(first, i, j), encoded(second, i, j)], 2),
+            "in three levels": ([encoded(first, i, i, j), encoded(second, i, i, j)], 2),
+            "in structs": ([encoded(array, i, j) for array in structs], 2),
+            "in one level": ([encoded(first, j), encoded(second, j)], 2),
+            "parts of one array": ([encoded(first[:1], [0, 0]), encoded(first[1:], [0, 0])], 2),
+            "the same array": ([encoded(first, j), encoded(first, i), encoded(first, j)], 1),
+        }
+        copies: list[str] = []
+
+        def column(kind: str, *rest: Any) -> Any:
+            copies.append(kind)
+            return native(kind, *rest)
+
+        native = _native._ArrowColumn
+        for name, (chunks, times) in cases.items():
+            values = pa.chunked_array(chunks)
+            ids = pa.array([f"n{i}" for i in range(len(values))], pa.large_string())
+            copies.clear()
+            with self.subTest(name), mock.patch.object(_arrow, "_ArrowColumn", column):
+                s = cg.from_arrow(pa.table({"source": ids[:0], "target": ids[:0]}), pa.table({"id": ids, "x": values}))
+                self.assertEqual([attrs.get("x") for _, attrs in s.nodes(data=True)], values.to_pylist())
+                self.assertEqual(copies.count("string"), times)
 
     def test_the_order_of_rows_and_columns_does_not_matter(self) -> None:
         table = pa.table({**ENDS, "x": [1, 2, 3], "weight": [4, 5, 6]})
