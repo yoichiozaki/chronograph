@@ -12,7 +12,9 @@ use super::shapes::{
     Bound, Compiled, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, Shape, ShapeId,
 };
 use super::vocab::*;
+use crate::error::Error;
 use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef, xsd};
+use crate::sparql::prebound::Runner;
 
 /// The parts of a literal node ID.
 pub(crate) struct Lit<'a> {
@@ -68,7 +70,7 @@ pub(crate) fn literal(id: &str) -> Option<Lit<'_>> {
 }
 
 /// The node kind bit of a node ID (0 for triple terms, which SHACL 1.0 does not know).
-fn kind(id: &str) -> u8 {
+pub(crate) fn kind(id: &str) -> u8 {
     if id.starts_with("_:") {
         KIND_BLANK
     } else if id.starts_with('"') {
@@ -126,6 +128,10 @@ pub(crate) struct Eval<'c, 'd> {
     pub(crate) work: u64,
     supers: HashMap<Arc<str>, Arc<HashSet<Arc<str>>>>,
     conformance: HashMap<(ShapeId, Arc<str>), bool>,
+    /// Runs the SPARQL queries of constraints, from the first one on.
+    pub(crate) runner: Option<Runner>,
+    /// The first error of a query. The results are not complete then.
+    pub(crate) error: Option<Error>,
 }
 
 impl<'c, 'd> Eval<'c, 'd> {
@@ -136,6 +142,8 @@ impl<'c, 'd> Eval<'c, 'd> {
             work: 0,
             supers: HashMap::new(),
             conformance: HashMap::new(),
+            runner: None,
+            error: None,
         }
     }
 
@@ -258,7 +266,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             Some(_) => {
                 self.c
                     .access
-                    .values(shape.entry, shape.value, focus, &self.data, &mut self.work)
+                    .values(shape.start, shape.value, focus, &self.data, &mut self.work)
             }
             None => vec![focus.clone()],
         }
@@ -285,7 +293,8 @@ impl<'c, 'd> Eval<'c, 'd> {
             path: shape.path.clone(),
             value: value.cloned(),
             source_shape: shape.node.clone(),
-            component,
+            component: Cow::Borrowed(component),
+            source_constraint: None,
             severity: shape.severity.clone(),
             messages: shape.messages.clone(),
         };
@@ -528,6 +537,12 @@ impl<'c, 'd> Eval<'c, 'd> {
                         if !list.contains(v) {
                             emit!(result(Some(v), IN_COMPONENT));
                         }
+                    }
+                }
+                Constraint::Sparql(c) => {
+                    out.extend(self.query(c, shape, focus, &values, first));
+                    if first && out.len() > start {
+                        return true;
                     }
                 }
             }

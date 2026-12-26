@@ -13,14 +13,20 @@
 //! alone finds every affected focus node. (Membership in targets and the class hierarchy are
 //! handled separately.)
 //!
+//! The queries of SHACL-SPARQL are part of the automaton: a state for every variable that triple
+//! patterns connect to a pre-bound one (see [`prebound::Reads`]). A pattern without such a
+//! connection reads its triples anywhere, so a change of one concerns every focus node that leads
+//! to the query.
+//!
 //! [`Reads`]: super::shapes::Reads
+//! [`prebound::Reads`]: crate::sparql::prebound::Reads
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::data::Data;
 use super::path::Step;
-use super::shapes::Compiled;
+use super::shapes::{Compiled, Pattern};
 use crate::rdf::RDF_TYPE;
 
 /// The reversed access automaton and the states that read each kind of triple.
@@ -35,6 +41,11 @@ pub(crate) struct Index {
     types: Vec<u32>,
     /// States that read every triple of their node.
     all_out: Vec<u32>,
+    /// States that read every triple with their node as the object.
+    all_in: Vec<u32>,
+    /// Triples read wherever they are, and the root shapes (indexes into `Compiled::roots`) whose
+    /// validation reads them.
+    anywhere: Vec<(Pattern, Vec<usize>)>,
     /// Root shapes (indexes into `Compiled::roots`) by entry state.
     roots: HashMap<u32, Vec<usize>>,
 }
@@ -48,6 +59,8 @@ impl Index {
             inv: HashMap::new(),
             types: Vec::new(),
             all_out: Vec::new(),
+            all_in: Vec::new(),
+            anywhere: Vec::new(),
             roots: HashMap::new(),
         };
         for (q, transitions) in c.access.out.iter().enumerate() {
@@ -69,6 +82,9 @@ impl Index {
             if reads.all_out {
                 ix.all_out.push(q);
             }
+            if reads.all_in {
+                ix.all_in.push(q);
+            }
             for p in &reads.out {
                 ix.fwd.entry(p.clone()).or_default().push(q);
             }
@@ -81,7 +97,45 @@ impl Index {
             let entry = c.shapes[root as usize].entry;
             ix.roots.entry(entry).or_default().push(i);
         }
+        for (q, reads) in c.reads.iter().enumerate() {
+            if !reads.anywhere.is_empty() {
+                let roots = ix.roots_of(q as u32);
+                let patterns = reads.anywhere.iter().cloned();
+                ix.anywhere.extend(patterns.map(|p| (p, roots.clone())));
+            }
+        }
         ix
+    }
+
+    /// The root shapes whose validation can get to state `q`.
+    fn roots_of(&self, q: u32) -> Vec<usize> {
+        let mut seen: HashSet<u32> = HashSet::from([q]);
+        let mut stack = vec![q];
+        let mut out = Vec::new();
+        while let Some(q) = stack.pop() {
+            out.extend(self.roots.get(&q).into_iter().flatten());
+            let sources = self.rev[q as usize].iter().map(|(_, r)| *r);
+            stack.extend(sources.filter(|r| seen.insert(*r)));
+        }
+        out
+    }
+
+    /// The root shapes for which it does not matter where the triple `(s, p, o)` is: every focus
+    /// node can depend on it.
+    pub(crate) fn roots_reading<'a>(
+        &'a self,
+        s: &'a str,
+        p: &'a str,
+        o: &'a str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let matches = move |pattern: &Pattern| {
+            let terms = pattern.iter().zip([s, p, o]);
+            terms
+                .into_iter()
+                .all(|(t, x)| t.as_deref().is_none_or(|t| t == x))
+        };
+        let read = self.anywhere.iter().filter(move |(p, _)| matches(p));
+        read.flat_map(|(_, roots)| roots.iter().copied())
     }
 
     /// The (node, state) pairs at which a validation reads the triple `(s, p, o)`.
@@ -102,6 +156,7 @@ impl Index {
             out.extend(self.types.iter().map(|&q| (s.clone(), q)));
         }
         out.extend(self.all_out.iter().map(|&q| (s.clone(), q)));
+        out.extend(self.all_in.iter().map(|&q| (o.clone(), q)));
     }
 }
 

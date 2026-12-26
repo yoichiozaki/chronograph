@@ -80,10 +80,13 @@ fn term(id: &str) -> Result<Term> {
 pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<Quad>> {
     let mut used = HashSet::new();
     for r in results {
-        for id in [Some(&r.focus_node), r.value.as_ref(), Some(&r.source_shape)]
-            .into_iter()
-            .flatten()
-        {
+        let nodes = [
+            Some(&r.focus_node),
+            r.value.as_ref(),
+            Some(&r.source_shape),
+            r.source_constraint.as_ref(),
+        ];
+        for id in nodes.into_iter().flatten() {
             mark_blanks(&term(id)?, &mut used);
         }
     }
@@ -113,7 +116,10 @@ pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<
             w.add(&node, VALUE, term(v)?);
         }
         w.add(&node, SOURCE_SHAPE, term(&r.source_shape)?);
-        w.add(&node, SOURCE_CONSTRAINT_COMPONENT, Term::iri(r.component)?);
+        if let Some(c) = &r.source_constraint {
+            w.add(&node, SOURCE_CONSTRAINT, term(c)?);
+        }
+        w.add(&node, SOURCE_CONSTRAINT_COMPONENT, term(&r.component)?);
         w.add(&node, RESULT_SEVERITY, term(&r.severity)?);
         for m in r.messages.iter() {
             w.add(&node, RESULT_MESSAGE, term(m)?);

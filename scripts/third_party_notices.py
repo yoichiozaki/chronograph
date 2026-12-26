@@ -64,7 +64,7 @@ TEST_DATA = [
         "crates/chronograph-core/tests/data/w3c/LICENSE.md",
     ),
     (
-        "W3C SHACL test suite (the SHACL Core tests of data-shapes), an unmodified subset",
+        "W3C SHACL test suite (the SHACL Core and SHACL-SPARQL tests of data-shapes), an unmodified subset",
         "W3C Software and Document License",
         "https://github.com/w3c/data-shapes",
         "crates/chronograph-core/tests/data/shacl/LICENSE.md",

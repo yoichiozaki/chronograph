@@ -1,5 +1,5 @@
-//! The SHACL Core tests of the W3C SHACL test suite, vendored under `tests/data/shacl` (license
-//! and source in `tests/data/shacl/LICENSE.md`).
+//! The SHACL Core and SHACL-SPARQL tests of the W3C SHACL test suite, vendored under
+//! `tests/data/shacl` (license and source in `tests/data/shacl/LICENSE.md`).
 //!
 //! Manifests are read with the library's own Turtle parser, and the number of tests is pinned.
 //! Each test validates its data graph against its shapes graph; the report graph is compared with
@@ -130,12 +130,14 @@ fn manifest(iri: &str, out: &mut Vec<Test>) {
                     .any(|t| t.as_iri() == Some(&format!("{SHT}Validate"))),
                 "{entry} is not a sht:Validate test"
             );
-            let status = doc.one(&entry, &format!("{MF}status")).cloned();
-            assert_eq!(
-                status.as_ref().and_then(Term::as_iri),
-                Some(format!("{SHT}approved").as_str()),
-                "{entry}"
-            );
+            let status = doc.one(&entry, &format!("{MF}status"));
+            let status = status.and_then(Term::as_iri).expect("mf:status");
+            let expected = if iri.ends_with(PROPOSED) {
+                "proposed"
+            } else {
+                "approved"
+            };
+            assert_eq!(status, format!("{SHT}{expected}"), "{entry}");
             let action = doc.one(&entry, &format!("{MF}action")).expect("mf:action");
             let graph = |p: &str| {
                 doc.one(action, &format!("{SHT}{p}"))
@@ -327,27 +329,40 @@ fn run(t: &Test) -> Result<(), String> {
     incremental(&data, &shapes)
 }
 
-/// Tests that are not run, with the reason.
-const EXCLUDED: &[(&str, &str)] = &[];
+/// A proposed test that no manifest of the suite names.
+const PROPOSED: &str = "sparql/component/nodeValidator-001.ttl";
 
-#[test]
-fn w3c_shacl_core_tests() {
+/// The tests of optional features that are not supported, with the feature. The Recommendation asks
+/// for a failure, which they must report.
+const UNSUPPORTED: &[(&str, &str)] = &[(
+    "sparql/pre-binding/shapesGraph-001",
+    "the pre-bound variables $shapesGraph and $currentShape",
+)];
+
+/// Runs the tests of one part of the suite, which must have these numbers of tests in its
+/// directories.
+fn suite(part: &str, expected: &[(&str, usize)]) {
     let mut tests = Vec::new();
-    manifest(&format!("{BASE}core/manifest.ttl"), &mut tests);
+    manifest(&format!("{BASE}{part}/manifest.ttl"), &mut tests);
+    if PROPOSED.starts_with(part) {
+        manifest(&format!("{BASE}{PROPOSED}"), &mut tests);
+    }
     let mut by_dir: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut failures = Vec::new();
+    let mut unsupported = 0;
     let mut ids = BTreeSet::new();
-    for t in &tests {
+    for t in &mut tests {
         assert!(ids.insert(t.id.clone()), "duplicate test {}", t.id);
         let dir = t.id[BASE.len()..]
             .rsplit_once('/')
             .map_or("", |(d, _)| d)
             .to_string();
-        let entry = by_dir.entry(dir).or_default();
-        if let Some((_, why)) = EXCLUDED.iter().find(|(id, _)| t.id.ends_with(id)) {
-            println!("excluded {}: {why}", t.id);
-            continue;
+        if let Some((_, what)) = UNSUPPORTED.iter().find(|(id, _)| t.id.ends_with(id)) {
+            println!("{}: {what}, which must fail", t.id);
+            t.expected = None;
+            unsupported += 1;
         }
+        let entry = by_dir.entry(dir).or_default();
         entry.0 += 1;
         match run(t) {
             Ok(()) => entry.1 += 1,
@@ -357,7 +372,7 @@ fn w3c_shacl_core_tests() {
     for (dir, (ran, passed)) in &by_dir {
         println!("{dir}: {passed}/{ran} passed");
     }
-    println!("{} tests, {} excluded", tests.len(), EXCLUDED.len());
+    println!("{} tests, {unsupported} unsupported", tests.len());
     assert!(
         failures.is_empty(),
         "{} failures:\n{}",
@@ -367,16 +382,34 @@ fn w3c_shacl_core_tests() {
     // The manifests list these numbers of tests (counted independently with rdflib when the
     // suite was vendored); a defect in the manifest reader must not drop tests silently.
     let found: BTreeMap<&str, usize> = by_dir.iter().map(|(d, (n, _))| (d.as_str(), *n)).collect();
-    let expected: BTreeMap<&str, usize> = [
-        ("core/complex", 2),
-        ("core/misc", 5),
-        ("core/node", 32),
-        ("core/path", 13),
-        ("core/property", 38),
-        ("core/targets", 7),
-        ("core/validation-reports", 1),
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(found, expected);
+    assert_eq!(found, expected.iter().copied().collect());
+}
+
+#[test]
+fn w3c_shacl_core_tests() {
+    suite(
+        "core",
+        &[
+            ("core/complex", 2),
+            ("core/misc", 5),
+            ("core/node", 32),
+            ("core/path", 13),
+            ("core/property", 38),
+            ("core/targets", 7),
+            ("core/validation-reports", 1),
+        ],
+    );
+}
+
+#[test]
+fn w3c_shacl_sparql_tests() {
+    suite(
+        "sparql",
+        &[
+            ("sparql/component", 4),
+            ("sparql/node", 4),
+            ("sparql/pre-binding", 14),
+            ("sparql/property", 1),
+        ],
+    );
 }

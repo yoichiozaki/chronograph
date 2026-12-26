@@ -4,12 +4,17 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use super::data::Data;
+use super::eval::Eval;
 use super::path::{self, Automaton, Path, Step, read_list};
+use super::sparql::{self, Component, SparqlConstraint};
 use super::vocab::*;
 use crate::error::{Error, Result};
+use crate::graph::{Graph, Snapshot};
 use crate::rdf::xsd;
-use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
+use crate::rdf::{Graphs, RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
 use crate::regex::Regex;
+use crate::sparql::prebound;
 
 /// Pairs of node IDs by node ID: `(predicate, object)` by subject, `(predicate, subject)` by
 /// object, `(subject, object)` by predicate.
@@ -78,8 +83,25 @@ impl Triples {
         self.by_predicate.get(p).map_or(&[], Vec::as_slice)
     }
 
+    /// The triples as a graph of their own.
+    fn snapshot(&self) -> Result<Snapshot> {
+        let mut g = Graph::new_multi(true);
+        let none = std::iter::empty::<(&str, crate::Value)>;
+        for (s, triples) in &self.out {
+            for (p, o) in triples {
+                for node in [s, o] {
+                    if !g.has_node(node) {
+                        g.add_node(node)?;
+                    }
+                }
+                g.add_parallel_edge(s, o, Some(p), 1, none())?;
+            }
+        }
+        Ok(g.commit(""))
+    }
+
     /// The SHACL instances of `class` (`rdf:type/rdfs:subClassOf*`).
-    fn instances(&self, class: &str) -> BTreeSet<Arc<str>> {
+    pub(crate) fn instances(&self, class: &str) -> BTreeSet<Arc<str>> {
         let mut classes: HashSet<Arc<str>> = HashSet::new();
         let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
         while let Some(c) = queue.pop_front() {
@@ -165,6 +187,7 @@ pub(crate) enum Constraint {
     Closed(BTreeSet<Arc<str>>),
     HasValue(Arc<str>),
     In(Vec<Arc<str>>),
+    Sparql(Arc<SparqlConstraint>),
 }
 
 /// A compiled shape.
@@ -179,6 +202,9 @@ pub(crate) struct Shape {
     pub(crate) constraints: Vec<Constraint>,
     /// The state of the access automaton at the focus node.
     pub(crate) entry: u32,
+    /// The state at the focus node from which transitions follow the path alone, and not the
+    /// queries as well.
+    pub(crate) start: u32,
     /// The state at the value nodes (`entry` for node shapes).
     pub(crate) value: u32,
 }
@@ -189,11 +215,19 @@ pub(crate) struct Shape {
 pub(crate) struct Reads {
     /// The `rdf:type` objects (`sh:class`).
     pub(crate) types: bool,
-    /// Every triple of the node as subject (`sh:closed`).
+    /// Every triple of the node as subject (`sh:closed`, queries).
     pub(crate) all_out: bool,
+    /// Every triple of the node as object (queries).
+    pub(crate) all_in: bool,
     /// The objects with these predicates (property pair constraints).
     pub(crate) out: Vec<Arc<str>>,
+    /// Triples of other nodes (queries).
+    pub(crate) anywhere: Vec<Pattern>,
 }
+
+/// The subject, predicate and object of the triples that a query reads wherever they are (`None`:
+/// any).
+pub(crate) type Pattern = [Option<Arc<str>>; 3];
 
 /// A compiled shapes graph.
 pub(crate) struct Compiled {
@@ -207,9 +241,9 @@ pub(crate) struct Compiled {
     pub(crate) reads: Vec<Reads>,
     /// Classes whose SHACL instances matter: class targets and `sh:class` values.
     pub(crate) classes: Vec<Arc<str>>,
-    /// Whether some shape is closed (it reads every predicate).
+    /// Whether some shape reads triples of every predicate (closed shapes and some queries).
     pub(crate) closed: bool,
-    /// Predicates the shapes read (paths, property pairs, targets, and `rdf:type` and
+    /// Predicates the shapes read (paths, property pairs, targets, queries, and `rdf:type` and
     /// `rdfs:subClassOf` when classes matter).
     pub(crate) predicates: BTreeSet<Arc<str>>,
 }
@@ -220,15 +254,22 @@ fn invalid(node: &str, why: impl std::fmt::Display) -> Error {
     ))
 }
 
-fn literal_parts(id: &str) -> Option<(String, String)> {
+/// The lexical form and the datatype of a literal.
+pub(crate) fn literal_parts(id: &str) -> Option<(String, String)> {
     match TermRef::parse(id).ok()? {
         TermRef::Literal(l) => Some((l.lexical.into_owned(), l.datatype.to_string())),
         _ => None,
     }
 }
 
-fn is_resource(id: &str) -> bool {
+pub(crate) fn is_resource(id: &str) -> bool {
     !id.starts_with('"') && !id.starts_with("<<(")
+}
+
+/// Whether a term can be a message: a string or a language-tagged string.
+pub(crate) fn text(id: &str) -> bool {
+    let types = [xsd::STRING, RDF_LANG_STRING, RDF_DIR_LANG_STRING];
+    literal_parts(id).is_some_and(|(_, datatype)| types.contains(&&*datatype))
 }
 
 /// A non-negative `xsd:integer` parameter (values beyond `u64` saturate: no count reaches them).
@@ -402,6 +443,7 @@ fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Arc<str>>> {
 struct Compiler<'g> {
     g: &'g Triples,
     kinds: &'g Kinds,
+    components: &'g [Component],
     /// Whether the shapes are only checked. Then the parameters of deactivated shapes count as
     /// well, and references are not followed, so that nothing else of the result has a meaning.
     checking: bool,
@@ -415,10 +457,17 @@ struct Compiler<'g> {
 
 impl<'g> Compiler<'g> {
     /// Compiles `nodes`, which are [`in_order`], or only checks them.
-    fn run(g: &'g Triples, kinds: &'g Kinds, nodes: &[Arc<str>], checking: bool) -> Result<Self> {
+    fn run(
+        g: &'g Triples,
+        kinds: &'g Kinds,
+        components: &'g [Component],
+        nodes: &[Arc<str>],
+        checking: bool,
+    ) -> Result<Self> {
         let mut c = Compiler {
             g,
             kinds,
+            components,
             checking,
             shapes: Vec::with_capacity(nodes.len()),
             ids: HashMap::with_capacity(nodes.len()),
@@ -513,8 +562,7 @@ impl<'g> Compiler<'g> {
         };
         let mut messages = Vec::new();
         for m in g.objects(node, MESSAGE) {
-            let text = [xsd::STRING, RDF_LANG_STRING, RDF_DIR_LANG_STRING];
-            if !literal_parts(&m).is_some_and(|(_, datatype)| text.contains(&&*datatype)) {
+            if !text(&m) {
                 return Err(invalid(
                     node,
                     format!("its sh:message {m} is neither a string nor a language-tagged string"),
@@ -528,14 +576,15 @@ impl<'g> Compiler<'g> {
         };
         let targets = targets(g, node)?;
         let entry = self.state();
-        let value = match &path {
-            Some(p) => {
-                let v = self.state();
-                self.access.path(p, false, entry, v);
-                v
+        let (mut start, mut value) = (entry, entry);
+        if let Some(p) = &path {
+            if self.has_queries(node) {
+                start = self.state();
+                self.access.edge(entry, Step::Eps, start);
             }
-            None => entry,
-        };
+            value = self.state();
+            self.access.path(p, false, start, value);
+        }
         let mut shape = Shape {
             node: node.clone(),
             path,
@@ -545,13 +594,43 @@ impl<'g> Compiler<'g> {
             messages: messages.into(),
             constraints: Vec::new(),
             entry,
+            start,
             value,
         };
         // Every node conforms to a deactivated shape, but its parameters are checked.
         if !deactivated || self.checking {
             shape.constraints = self.constraints(node, entry, value)?;
+            self.queries(&mut shape)?;
         }
         Ok(shape)
+    }
+
+    /// Whether queries check the shape `node`.
+    fn has_queries(&self, node: &str) -> bool {
+        !self.g.objects(node, SPARQL).is_empty()
+            || self.components.iter().any(|c| c.applies(self.g, node))
+    }
+
+    /// The constraints of `sh:sparql` and of the components that the shapes graph defines.
+    fn queries(&mut self, shape: &mut Shape) -> Result<()> {
+        let mut found = Vec::new();
+        let path = shape.path.as_deref();
+        for node in self.g.objects(&shape.node, SPARQL) {
+            found.extend(sparql::constraint(self.g, &shape.node, &node, path)?);
+        }
+        for c in self.components {
+            found.extend(c.constraints(self.g, &shape.node, path)?);
+        }
+        for c in found {
+            let (query, origins) = c.origins(shape.entry, shape.value);
+            let mut reads = QueryReads {
+                compiler: self,
+                state: shape.entry,
+            };
+            query.reads(origins, &mut reads);
+            shape.constraints.push(Constraint::Sparql(Arc::new(c)));
+        }
+        Ok(())
     }
 
     /// The shape `value` that `node` refers to with `param`; nodes in state `from` are checked
@@ -774,6 +853,42 @@ impl<'g> Compiler<'g> {
     }
 }
 
+/// Puts what a query reads into the access automaton.
+struct QueryReads<'c, 'g> {
+    compiler: &'c mut Compiler<'g>,
+    /// The state of the focus nodes that the query is for.
+    state: u32,
+}
+
+impl prebound::Reads for QueryReads<'_, '_> {
+    fn follow(&mut self, from: u32, path: &Path, inverse: bool) -> u32 {
+        let to = self.compiler.state();
+        self.compiler.access.path(path, inverse, from, to);
+        to
+    }
+
+    fn merge(&mut self, states: &[u32]) -> u32 {
+        let to = self.compiler.state();
+        for &from in states {
+            self.compiler.access.edge(from, Step::Eps, to);
+        }
+        to
+    }
+
+    fn around(&mut self, state: u32) {
+        self.compiler.closed = true;
+        let reads = self.compiler.reads_at(state);
+        reads.all_out = true;
+        reads.all_in = true;
+    }
+
+    fn anywhere(&mut self, s: Option<&str>, p: Option<&str>, o: Option<&str>) {
+        self.compiler.closed |= p.is_none();
+        let pattern = [s, p, o].map(|t| t.map(Arc::from));
+        self.compiler.reads_at(self.state).anywhere.push(pattern);
+    }
+}
+
 fn targets(g: &Triples, node: &Arc<str>) -> Result<Targets> {
     let mut t = Targets {
         nodes: g.objects(node, TARGET_NODE),
@@ -822,6 +937,58 @@ fn shape_nodes(g: &Triples) -> Result<BTreeSet<Arc<str>>> {
     Ok(out)
 }
 
+/// Checks the values that the shapes `shapes` give the parameters of components: "shapes that do not
+/// conform with the constraints declared for the parameters are ill-formed" (section 6.2.1). A
+/// declaration is a property shape, which the shapes graph is validated against.
+fn check_parameters(
+    g: &Triples,
+    kinds: &Kinds,
+    components: &[Component],
+    shapes: &BTreeSet<Arc<str>>,
+) -> Result<()> {
+    let declared = components.iter().flat_map(|c| &c.parameters);
+    let nodes: BTreeSet<Arc<str>> = declared.map(|p| p.node.clone()).collect();
+    let c = Compiler::run(g, kinds, components, &in_order(g, &nodes)?, false)?;
+    if c.shapes.iter().all(|s| s.constraints.is_empty()) {
+        return Ok(());
+    }
+    let ids = c.ids;
+    let compiled = Compiled {
+        shapes: c.shapes,
+        roots: Vec::new(),
+        access: c.access,
+        reads: c.reads,
+        classes: Vec::new(),
+        closed: c.closed,
+        predicates: BTreeSet::new(),
+    };
+    let snapshot = g.snapshot()?;
+    let graphs = Graphs::default();
+    let mut ev = Eval::new(&compiled, Data::new(&snapshot, &graphs));
+    for shape in shapes {
+        for component in components.iter().filter(|c| c.applies(g, shape)) {
+            for p in &component.parameters {
+                let results = ev.validate(ids[&p.node], shape);
+                if let Some(e) = ev.error.take() {
+                    return Err(e);
+                }
+                if let Some(r) = results.first() {
+                    let value = r.value().unwrap_or("(its values)");
+                    return Err(invalid(
+                        shape,
+                        format!(
+                            "the value {value} of <{}> breaks a constraint of the parameter                              ({})",
+                            p.path,
+                            r.constraint_component()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles the shapes graph `g`.
 pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
     let kinds = Kinds {
@@ -839,14 +1006,16 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         ));
     }
     // Every shape is checked, also a definition that no target leads to (yet).
-    Compiler::run(g, &kinds, &in_order(g, &shapes)?, true)?;
+    let components = sparql::components(g)?;
+    Compiler::run(g, &kinds, &components, &in_order(g, &shapes)?, true)?;
+    check_parameters(g, &kinds, &components, &shapes)?;
     // Only what the targets lead to is compiled for validation: the rest must not add to the
     // predicates and classes whose changes matter.
     let mut targeted = implicit.clone();
     for p in TARGETS {
         targeted.extend(g.with_predicate(p).iter().map(|(s, _)| s.clone()));
     }
-    let mut c = Compiler::run(g, &kinds, &in_order(g, &targeted)?, false)?;
+    let mut c = Compiler::run(g, &kinds, &components, &in_order(g, &targeted)?, false)?;
     let mut roots = Vec::new();
     for node in &targeted {
         let id = c.ids[node];
@@ -871,6 +1040,7 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
     }
     for r in &c.reads {
         predicates.extend(r.out.iter().cloned());
+        predicates.extend(r.anywhere.iter().filter_map(|[_, p, _]| p.clone()));
     }
     for &r in &roots {
         let t = &c.shapes[r as usize].targets;

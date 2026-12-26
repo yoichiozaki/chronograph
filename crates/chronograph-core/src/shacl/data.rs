@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::graph::Snapshot;
 use crate::rdf::Graphs;
+use crate::sparql::prebound::Runner;
 use crate::symbols::{Handle, NamesView};
 
 /// The data graph of a snapshot. `work` counters count the adjacency entries examined.
@@ -22,6 +23,11 @@ impl<'a> Data<'a> {
             names: snapshot.names(),
             graphs,
         }
+    }
+
+    /// The same data for SPARQL queries.
+    pub(crate) fn runner(&self) -> Runner {
+        Runner::new(self.snapshot, self.graphs)
     }
 
     /// The objects of the triples `(s, p, ?)`, sorted by node ID.

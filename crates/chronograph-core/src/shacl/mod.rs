@@ -79,8 +79,10 @@ mod eval;
 mod path;
 mod report;
 mod shapes;
+mod sparql;
 mod vocab;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -202,14 +204,15 @@ impl Shapes {
 }
 
 /// One validation result (`sh:ValidationResult`). Results sort by focus node, source shape,
-/// constraint component, path, value, severity and messages.
+/// constraint component, path, value, severity, messages and source constraint.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ValidationResult {
     focus_node: Arc<str>,
     path: Option<Arc<Path>>,
     value: Option<Arc<str>>,
     source_shape: Arc<str>,
-    component: &'static str,
+    component: Cow<'static, str>,
+    source_constraint: Option<Arc<str>>,
     severity: Arc<str>,
     messages: Arc<[Arc<str>]>,
 }
@@ -220,8 +223,8 @@ impl ValidationResult {
         &self.focus_node
     }
 
-    /// `sh:resultPath`: the path of a property shape, or the predicate of a triple that
-    /// `sh:closed` does not allow; `None` otherwise.
+    /// `sh:resultPath`: the path of a property shape, the predicate of a triple that `sh:closed`
+    /// does not allow, or the IRI that a SPARQL query has as its `?path`; `None` otherwise.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -238,7 +241,13 @@ impl ValidationResult {
 
     /// `sh:sourceConstraintComponent`: the IRI of the constraint component.
     pub fn constraint_component(&self) -> &str {
-        self.component
+        &self.component
+    }
+
+    /// `sh:sourceConstraint`: the node ID of the SPARQL-based constraint, a value of `sh:sparql`;
+    /// `None` for results of other constraints.
+    pub fn source_constraint(&self) -> Option<&str> {
+        self.source_constraint.as_deref()
     }
 
     /// `sh:resultSeverity`: the IRI of the shape's severity (`sh:Violation` by default).
@@ -246,7 +255,8 @@ impl ValidationResult {
         &self.severity
     }
 
-    /// `sh:resultMessage`: the node IDs of the shape's `sh:message` literals.
+    /// `sh:resultMessage`: the node IDs of the shape's `sh:message` literals, or of the message that
+    /// a SPARQL query, its constraint or its constraint component has for the result.
     pub fn messages(&self) -> &[Arc<str>] {
         &self.messages
     }
@@ -257,20 +267,22 @@ impl Ord for ValidationResult {
         (
             &self.focus_node,
             &self.source_shape,
-            self.component,
+            &self.component,
             &self.path,
             &self.value,
             &self.severity,
             &self.messages,
+            &self.source_constraint,
         )
             .cmp(&(
                 &other.focus_node,
                 &other.source_shape,
-                other.component,
+                &other.component,
                 &other.path,
                 &other.value,
                 &other.severity,
                 &other.messages,
+                &other.source_constraint,
             ))
     }
 }
@@ -497,6 +509,9 @@ fn fresh(shapes: &Shapes, snapshot: &Snapshot, graphs: &Graphs) -> Result<(Store
         for f in ev.focus_nodes(root) {
             focus_count += 1;
             let mut results = ev.validate(root, &f);
+            if let Some(e) = ev.error.take() {
+                return Err(e);
+            }
             if !results.is_empty() {
                 results.sort();
                 result_count += results.len() as u64;
@@ -802,8 +817,10 @@ impl Validator {
         // triples (see `deps`).
         let mut found = deps::Found::default();
         let mut seeds = Vec::new();
+        let mut everywhere: BTreeSet<usize> = BTreeSet::new();
         for ch in &changes {
             ix.seeds(&ch.s, &ch.p, &ch.o, &mut seeds);
+            everywhere.extend(ix.roots_reading(&ch.s, &ch.p, &ch.o));
             for (i, &root) in c.roots.iter().enumerate() {
                 let t = &c.shapes[root as usize].targets;
                 if &*ch.p == RDF_TYPE && !t.classes.is_empty() || t.subjects_of.contains(&ch.p) {
@@ -813,6 +830,11 @@ impl Validator {
                     found.pairs.insert((i, ch.o.clone()));
                 }
             }
+        }
+        // A query may read a changed triple from every focus node.
+        for i in everywhere {
+            let nodes = new.focus_nodes(c.roots[i]);
+            found.pairs.extend(nodes.into_iter().map(|f| (i, f)));
         }
         let mut search = 0;
         let limit = budget.saturating_sub(old.work + new.work);
@@ -837,6 +859,9 @@ impl Validator {
             } else {
                 Vec::new()
             };
+            if let Some(e) = new.error.take() {
+                return Err(e);
+            }
             results.sort();
             if churn.add(inner.store.get(*i, f).map_or(&[], |r| r), &results) {
                 store.set(*i, f, results, &mut copies);

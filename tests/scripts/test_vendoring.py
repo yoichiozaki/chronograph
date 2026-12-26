@@ -58,11 +58,15 @@ SPARQL = {
     }.items()
 }
 CORE = "data-shapes-test-suite/tests/core"
+SHACL_SPARQL = "data-shapes-test-suite/tests/sparql"
 SHACL = {
     f"{CORE}/manifest.ttl": b"<> mf:include <node/manifest.ttl> .\n",
     f"{CORE}/node/manifest.ttl": b"<> mf:include <and-001.ttl> .\n",
     f"{CORE}/node/and-001.ttl": b"<and-001> sht:dataGraph <and-001-data.ttl> ; sht:shapesGraph <> .\r\n",
     f"{CORE}/node/and-001-data.ttl": b"<s> a <C> .\n",
+    f"{SHACL_SPARQL}/manifest.ttl": b"<> mf:include <node/manifest.ttl> .\n",
+    f"{SHACL_SPARQL}/node/manifest.ttl": b"<> mf:include <sparql-001.ttl> .\n",
+    f"{SHACL_SPARQL}/node/sparql-001.ttl": b"<sparql-001> sht:dataGraph <> ; sht:shapesGraph <> .\n",
 }
 
 
@@ -73,7 +77,7 @@ class Refresh(unittest.TestCase):
     SCRIPTS: tuple[tuple[ModuleType, list[dict[str, bytes]], dict[str, tuple[int, str]]], ...] = (
         (vendor_w3c_rdf, [RDF_TESTS, RDF_CANON], {"rdf-tests": (0, ""), "rdf-canon": (1, "")}),
         (vendor_w3c_sparql, [SPARQL], {"sparql11": (0, "sparql/sparql11/")}),
-        (vendor_w3c_shacl, [SHACL], {"core": (0, f"{CORE}/")}),
+        (vendor_w3c_shacl, [SHACL], {"core": (0, f"{CORE}/"), "sparql": (0, f"{SHACL_SPARQL}/")}),
     )
 
     def setUp(self) -> None:
@@ -127,6 +131,7 @@ class Refresh(unittest.TestCase):
                     f"{suite}/{file.removeprefix(below)}": data
                     for suite, (i, below) in suites.items()
                     for file, data in clones[i].items()
+                    if file.startswith(below)
                 }
                 kept = {file: data for file, data in old.items() if file.split("/")[0] not in suites}
                 self.assertEqual(self.content(), {**kept, **new})
@@ -167,7 +172,7 @@ class Refresh(unittest.TestCase):
                     self.assertEqual(self.content(), old)
 
     def test_the_source_must_be_the_top_of_a_clone(self) -> None:
-        old = self.destination(vendor_w3c_shacl, ["core"])
+        old = self.destination(vendor_w3c_shacl, ["core", "sparql"])
         root = self.clone("data-shapes", SHACL)
         plain = self.tmp / "plain"
         plain.mkdir()
@@ -239,8 +244,14 @@ class VendoredSuites(unittest.TestCase):
         self.assertEqual(vendor_w3c_rdf.inventory(rdf), {name: files(path) for name, path in rdf.items()})
         sparql = vendor_w3c_sparql.DEST / "sparql11"
         self.assertEqual(vendor_w3c_sparql.inventory(sparql), files(sparql))
-        core = vendor_w3c_shacl.DEST / "core"
-        self.assertEqual(vendor_w3c_shacl.files_of(core / "manifest.ttl"), files(core))
+        shacl = vendor_w3c_shacl.DEST
+        named = {
+            file for part in vendor_w3c_shacl.PARTS for file in vendor_w3c_shacl.files_of(shacl / part / "manifest.ttl")
+        }
+        self.assertEqual(
+            named | {shacl / vendor_w3c_shacl.UNLISTED},
+            {f for part in vendor_w3c_shacl.PARTS for f in files(shacl / part)},
+        )
 
 
 if __name__ == "__main__":

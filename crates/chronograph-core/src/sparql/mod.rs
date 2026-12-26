@@ -63,6 +63,7 @@ mod hash;
 mod numeric;
 mod parser;
 pub(crate) mod places;
+pub(crate) mod prebound;
 mod regex;
 mod results;
 pub(crate) mod store;
@@ -204,7 +205,7 @@ impl Query {
     pub fn parse(text: &str, base: Option<&str>) -> Result<Query> {
         let ast = parser::parse_query(text, base)?;
         let mut store = Store::of_snapshot(&empty_snapshot());
-        algebra::compile_with(algebra::Translator::new(&mut store), &ast).map_err(unbox)?;
+        algebra::compile_with(&mut algebra::Translator::new(&mut store), &ast).map_err(unbox)?;
         Ok(Query { ast })
     }
 
@@ -258,7 +259,7 @@ fn run_query(
     let plan = {
         let mut t = algebra::Translator::new(store);
         t.set_initial(bindings);
-        algebra::compile_with(t, q).map_err(unbox)?
+        algebra::compile_with(&mut t, q).map_err(unbox)?
     };
     let dataset = match &q.dataset {
         Some(clause) => Dataset::of_clause(clause),
