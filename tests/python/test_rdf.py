@@ -718,6 +718,20 @@ class AgainstRdflib(unittest.TestCase):
         with self.assertRaisesRegex(cg.InvalidValueError, "pass dataset=True$"):
             rdf.to_rdflib(named, dataset=False)
 
+    def test_no_named_graph_becomes_the_default_graph(self) -> None:
+        triple = f"<{EX}a> <{EX}p> <{EX}b>"
+        taken = str(rdflib.Dataset().default_graph.identifier)
+        for document in (f"{triple} <{taken}> .", f"{triple} .\n{triple} <{taken}> .\n{triple} <{EX}g> ."):
+            s = rdf.parse(document, "nq")
+            message = f"^rdflib cannot hold the named graph .*{re.escape(taken)}'\\): that is what it calls the "
+            with self.subTest(document=document), self.assertRaisesRegex(cg.InvalidValueError, message):
+                rdf.to_rdflib(s, dataset=True)
+        # Other names cross, those that look alike too.
+        names = ["", f"<{taken}s>", f"<{taken.upper()}>", "<urn:x-rdflib>", f"<{EX}g>", "_:default", "_:g"]
+        s = rdf.parse("".join(f"{triple} {name} .\n" for name in names), "nq")
+        back = rdf.from_rdflib(rdf.to_rdflib(s, dataset=True))
+        self.assertEqual((len(rdf.quads(s)), rdf.quads(back)), (len(names), rdf.quads(s)))
+
     def test_terms_cross_as_they_are(self) -> None:
         a, p = f"{EX}a", f"{EX}p"
         g = rdflib.Graph()

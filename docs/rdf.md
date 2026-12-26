@@ -331,7 +331,8 @@ assert rdflib.compare.isomorphic(rdf.to_rdflib(second), draft)
   formulas of N3. `from_rdflib` raises `InvalidValueError`, which shows the first such triple.
 - It also takes less, being made for RDF 1.1. `to_rdflib` raises `InvalidValueError` for strings with a
   base direction and for triple terms, and so for annotated triples, which RDF 1.2 writes with
-  them, as well as for an `xsd:token` with white space that rdflib would replace.
+  them, as well as for an `xsd:token` with white space that rdflib would replace. A graph that is
+  named `urn:x-rdflib:default` cannot cross either: rdflib gives this name to the default graph.
 
 rdflib is optional; versions 6.0 to 7.6 were tried.
 

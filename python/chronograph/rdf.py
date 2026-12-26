@@ -359,8 +359,9 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
     :class:`~chronograph.InvalidValueError` for a snapshot that is not RDF (see
     :func:`serialize`), for named graphs without ``dataset=True``, and for what rdflib cannot
     hold: strings with a base direction, triple terms, which the annotations of triples (the
-    attributes of their edges) need, and an ``xsd:token`` or ``xsd:normalizedString`` with white
-    space that it would replace."""
+    attributes of their edges) need, an ``xsd:token`` or ``xsd:normalizedString`` with white space
+    that it would replace, and a graph with the name that it gives to the default graph,
+    ``urn:x-rdflib:default``."""
     _interop._require_snapshot(snapshot)
     dataset = _interop._switch("dataset", dataset)
     try:
@@ -385,7 +386,12 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
     graph = rdflib.Dataset() if dataset else rdflib.Graph()
     graphs: dict[int | None, rdflib.Graph] = {None: graph}
     if isinstance(graph, rdflib.Dataset):
-        graphs = {None: _default_graph(graph), **{name: graph.graph(terms[name]) for name in names}}
+        default = _default_graph(graph)
+        if any(terms[name] == default.identifier for name in names):
+            raise InvalidValueError(
+                f"rdflib cannot hold the named graph {default.identifier!r}: that is what it calls the default graph"
+            )
+        graphs = {None: default, **{name: graph.graph(terms[name]) for name in names}}
     graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in quads)
     return graph
 
