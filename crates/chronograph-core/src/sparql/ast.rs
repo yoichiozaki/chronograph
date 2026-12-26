@@ -409,7 +409,14 @@ pub(crate) enum GraphTarget {
     All,
 }
 
-/// One operation of an update request.
+/// An operation of an update request and the base IRI in effect for it (for `IRI()`).
+#[derive(Clone, Debug)]
+pub(crate) struct Operation {
+    pub(crate) op: UpdateOp,
+    pub(crate) base: Option<String>,
+}
+
+/// What an operation of an update request does.
 #[derive(Clone, Debug)]
 pub(crate) enum UpdateOp {
     InsertData(Vec<QuadPattern>),

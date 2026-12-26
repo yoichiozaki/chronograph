@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use super::algebra::{Op, TPos, TTriple, Translator};
 use super::ast::{
-    DatasetClause, Elem, GraphTarget, Group, QuadPattern, TermPat, TransferKind, UpdateOp,
+    DatasetClause, Elem, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind,
+    UpdateOp,
 };
 use super::eval::{Dataset, Eval, Row, Settings};
 use super::store::{GraphSel, Store, Tid};
@@ -37,13 +38,22 @@ pub struct UpdateStats {
     pub inserted: usize,
 }
 
-pub(crate) fn run(graph: &mut Graph, ops: &[UpdateOp], settings: &Settings) -> Result<UpdateStats> {
+/// Runs the operations. The base IRI of `settings` is that of the operations without their own.
+pub(crate) fn run(
+    graph: &mut Graph,
+    ops: &[Operation],
+    settings: &Settings,
+) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let mut stats = UpdateStats::default();
     graph.transaction(|g| {
         let mut fresh = 0u64;
-        for op in ops {
-            apply(g, op, settings, &mut fresh, &mut stats)?;
+        for Operation { op, base } in ops {
+            let settings = Settings {
+                base: base.clone().or_else(|| settings.base.clone()),
+                ..settings.clone()
+            };
+            apply(g, op, &settings, &mut fresh, &mut stats)?;
             stats.operations += 1;
         }
         Ok(())

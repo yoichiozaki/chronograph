@@ -1923,6 +1923,58 @@ fn operations_of_a_request_see_each_other() {
 }
 
 #[test]
+fn an_operation_resolves_iris_against_its_own_base() {
+    let operation = |prologue: &str, function: &str| {
+        format!(
+            "{prologue} INSERT {{ <s> <relative> <ref> ; <computed> ?x }} WHERE {{ BIND({function}('ref') AS ?x) }}"
+        )
+    };
+    let requests = [
+        operation("BASE <http://a.example/x/>", "IRI"),
+        operation("BASE <http://b.example/y/z>", "URI"),
+        // A relative BASE, resolved against the one before it, and an inherited one.
+        operation("BASE <deeper/> PREFIX : <urn:>", "IRI"),
+        operation("", "URI"),
+        "CLEAR SILENT GRAPH <g>".into(),
+        operation("BASE <http://c.example/>", "IRI"),
+    ];
+    for base in [None, Some("http://option.example/".to_string())] {
+        let options = UpdateOptions {
+            base: base.clone(),
+            ..Default::default()
+        };
+        let mut text = requests.join(" ;\n");
+        let mut subjects = vec![
+            "a.example/x/s",
+            "b.example/y/s",
+            "b.example/y/deeper/s",
+            "c.example/s",
+        ];
+        if base.is_some() {
+            text = format!("{} ;\n{text}", operation("", "IRI"));
+            subjects.push("option.example/s");
+        }
+        let mut g = Graph::new_multi(true);
+        sparql::update(&mut g, &text, &options).unwrap();
+        let s = g.commit("");
+        // Each token <ref> and each IRI("ref") name one IRI.
+        let q = "SELECT ?s { ?s ?p ?o . ?s ?q ?o FILTER(STRENDS(STR(?p), '/relative') && STRENDS(STR(?q), '/computed')) }";
+        let mut expected: Vec<_> = subjects.iter().map(|s| [format!("<http://{s}>")]).collect();
+        expected.sort();
+        let mut found = select(&s, q);
+        found.sort();
+        assert_eq!(found, expected, "{text}");
+        assert_eq!(nquads(&s).len(), 2 * subjects.len());
+    }
+    // The prologue after the last operation has no effect, and without a base there is no IRI.
+    let mut g = Graph::new_multi(true);
+    let text =
+        "INSERT { <urn:s> <urn:p> ?x } WHERE { BIND(IRI('ref') AS ?x) } ; BASE <http://a.example/>";
+    let stats = sparql::update(&mut g, text, &UpdateOptions::default()).unwrap();
+    assert_eq!(stats.inserted, 0);
+}
+
+#[test]
 fn quads_round_trip_through_construct() {
     let s = parse(DOC, Format::Turtle);
     let r = sparql::query(

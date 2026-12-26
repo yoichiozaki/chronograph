@@ -110,7 +110,8 @@ pub struct QueryOptions {
 /// Options of [`update`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateOptions {
-    /// The base IRI of relative IRIs.
+    /// The base IRI of relative IRIs and of `IRI()`, for the operations before the first `BASE`
+    /// of the request (a `BASE` holds until the next one).
     pub base: Option<String>,
     /// The value of `NOW()` (see [`QueryOptions::now`]).
     pub now: Option<String>,
@@ -212,30 +213,33 @@ impl Query {
 /// A parsed and checked update request.
 #[derive(Clone, Debug)]
 pub struct Update {
-    ops: Vec<ast::UpdateOp>,
-    base: Option<String>,
+    ops: Vec<ast::Operation>,
 }
 
 impl Update {
     /// Parses `text` and checks its graph patterns, like [`Query::parse`].
     pub fn parse(text: &str, base: Option<&str>) -> Result<Update> {
-        let (ops, base) = parser::parse_update(text, base)?;
+        let ops = parser::parse_update(text, base)?;
         let mut store = Store::of_snapshot(&empty_snapshot());
-        for op in &ops {
-            if let ast::UpdateOp::Modify { pattern, .. } = op {
+        for operation in &ops {
+            if let ast::UpdateOp::Modify { pattern, .. } = &operation.op {
                 algebra::Translator::new(&mut store)
                     .group(pattern)
                     .map_err(unbox)?;
             }
         }
-        Ok(Update { ops, base })
+        Ok(Update { ops })
     }
 
     /// Runs the request on `graph` (as [`update`]).
     pub fn run(&self, graph: &mut Graph, options: &UpdateOptions) -> Result<UpdateStats> {
         require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let base = self.base.clone().or_else(|| options.base.clone());
-        let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
+        let settings = settings(
+            &options.base,
+            &options.now,
+            options.seed,
+            options.max_solutions,
+        )?;
         update::run(graph, &self.ops, &settings)
     }
 }

@@ -209,7 +209,8 @@ number of `operations` and the quads (triples in a graph) `deleted` and `inserte
 is all or nothing: if any operation fails, the workspace and its pending changes are unchanged.
 Each operation sees the workspace as the operations before it left it, and within one
 `DELETE` / `INSERT ... WHERE` the `WHERE` clause is evaluated first, then every deletion is
-applied, then every insertion.
+applied, then every insertion. `BASE` and `PREFIX` hold for the operations after them, until they
+are declared again: `<x>` and `IRI("x")` in one operation are the same IRI.
 
 ```python
 g = v1.branch()

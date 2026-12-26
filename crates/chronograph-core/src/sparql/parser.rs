@@ -142,11 +142,8 @@ pub(crate) fn parse_query(text: &str, base: Option<&str>) -> error::Result<Query
         .map_err(|e| *e)
 }
 
-/// Parses an update request; also returns the base IRI after the last prologue.
-pub(crate) fn parse_update(
-    text: &str,
-    base: Option<&str>,
-) -> error::Result<(Vec<UpdateOp>, Option<String>)> {
+/// Parses an update request.
+pub(crate) fn parse_update(text: &str, base: Option<&str>) -> error::Result<Vec<Operation>> {
     Parser::new(text, base)
         .and_then(|mut p| {
             let mut ops = Vec::new();
@@ -156,7 +153,10 @@ pub(crate) fn parse_update(
                     break;
                 }
                 p.op += 1;
-                ops.push(p.update1()?);
+                ops.push(Operation {
+                    base: p.base.clone(),
+                    op: p.update1()?,
+                });
                 if p.tok == Tok::P(";") {
                     p.advance()?;
                     continue;
@@ -164,7 +164,7 @@ pub(crate) fn parse_update(
                 break;
             }
             p.expect_eof()?;
-            Ok((ops, p.base.clone()))
+            Ok(ops)
         })
         .map_err(|e| *e)
 }
@@ -2424,7 +2424,7 @@ mod tests {
 
     #[test]
     fn updates_parse() {
-        let (ops, _) = parse_update(
+        let ops = parse_update(
             "PREFIX : <http://ex/> INSERT DATA { :a :b :c . GRAPH :g { :x :y _:z } } ; \
              DELETE { ?s ?p ?o } INSERT { ?s ?p [ :q 1 ] } USING :g WHERE { ?s ?p ?o } ; \
              CLEAR SILENT GRAPH :g ; DROP ALL ; COPY DEFAULT TO :h ; MOVE GRAPH :h TO DEFAULT",
@@ -2441,7 +2441,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(parse_update("", None).unwrap().0.is_empty());
+        assert!(parse_update("", None).unwrap().is_empty());
         assert!(parse_update("CLEAR ALL ;", None).is_ok());
         assert!(parse_update("CLEAR ALL ;;", None).is_err());
     }

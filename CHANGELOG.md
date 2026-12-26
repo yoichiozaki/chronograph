@@ -314,6 +314,9 @@ Versioned knowledge graphs, live queries and exact optimization
   - `NaN` is not equal to itself (`?x = ?x`, `!=`, `IN`, `NOT IN`); `sameTerm` still holds.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
+- **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
+  - `IRI("x")` was resolved against the last `BASE` of the request; it uses the one in effect for
+    its own operation, like `<x>`.
 
 ## 0.4.0 — unreleased
 
