@@ -62,11 +62,15 @@ fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
             exc::InvalidValueError::new_err((format!("{what} must be finite, got {x}"),))
         });
     }
-    match (obj.getattr("numerator"), obj.getattr("denominator")) {
-        (Ok(num), Ok(den)) if num.is_instance_of::<PyInt>() && den.is_instance_of::<PyInt>() => {
-            return Rational::new(int_to_big(&num)?, int_to_big(&den)?).py();
-        }
-        _ => {}
+    let ratio = (
+        obj.getattr_opt("numerator")?,
+        obj.getattr_opt("denominator")?,
+    );
+    if let (Some(num), Some(den)) = ratio
+        && num.is_instance_of::<PyInt>()
+        && den.is_instance_of::<PyInt>()
+    {
+        return Rational::new(int_to_big(&num)?, int_to_big(&den)?).py();
     }
     Err(PyTypeError::new_err(format!(
         "{what} must be an int, a float or a fractions.Fraction, not {}",

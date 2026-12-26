@@ -572,6 +572,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
   A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
   and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
+- **Python: exceptions of your own mappings.** What `items()` of a mapping of node labels or weights
+  raises comes through, where the functions of the algorithm library said that the argument is no
+  mapping. A `center` with another number of items than two is a `TypeError`, as documented (#523).
 - **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
   `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
   vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of

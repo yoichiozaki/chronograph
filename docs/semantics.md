@@ -1200,14 +1200,15 @@ Every error Chronograph reports for an invalid operation, that is every core err
 below, is a `ChronographError` and also an instance of the built-in exception in parentheses, so
 code written against the built-ins keeps working. Two kinds of exceptions are not
 `ChronographError`s: arguments of the wrong type raise the built-in `TypeError` (the first rows),
-and exceptions raised by your own code that Chronograph runs (an iterable being consumed, the
-function of `local_index`, the `edit` function of `Repository.update`, `__index__` of a number)
-propagate unchanged.
+and exceptions raised by your own code that Chronograph runs (an iterable being consumed, `items()`
+of a mapping, `__index__` or `__float__` of a number, the function of `local_index`, the `edit`
+function of `Repository.update`) propagate unchanged.
 
 An `int` parameter such as a size, a limit, a seed or a timestamp also takes an object that Python
-takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. An
-attribute of the object with that name does not count. The numbers in a graph, a query or a program
-(weights, attribute values, parameters, facts) must be `int` or `float` objects themselves.
+takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. A
+`float` parameter takes one whose type has `__float__` or else `__index__`. An attribute of the object
+with such a name does not count. The numbers in a graph, a query or a program (weights, attribute
+values, parameters, facts) must be `int` or `float` objects themselves.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|

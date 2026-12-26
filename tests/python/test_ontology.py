@@ -34,6 +34,7 @@ from typing import Any
 
 import chronograph as cg
 from chronograph import ontology, rdf, sparql
+from test_arguments import overriding
 
 try:
     import owlrl
@@ -887,6 +888,26 @@ class Alignment(unittest.TestCase):
             for wrong in ([("x:a", "x:b", "=", True)], [("x:a", "x:b", "=", "1")], [("x:a", 1)], ["ab"], "ab", [1], 1):
                 with self.subTest(use=i, wrong=wrong), self.assertRaises(TypeError):
                     use(wrong)
+
+    def test_a_confidence_of_a_subclass_is_the_number_it_stores(self) -> None:
+        called: list[str] = []
+        own_int, own_float = overriding(int, called), overriding(float, called)
+        source = rdf.parse(f"PREFIX : <{EX}> PREFIX owl: <{OWL}>\n:A a owl:Class .", "turtle")
+        target = rdf.parse(f"PREFIX : <{EX}> PREFIX owl: <{OWL}>\n:B a owl:Class .", "turtle")
+
+        def written(confidence: float) -> object:
+            c = ontology.Correspondence(EX + "A", EX + "B", "=", confidence)
+            s, p, o = c.triple()
+            return ontology.integrate(source, target, [c]).snapshot.parallel_edge(s, o, p)[1]["confidence"]
+
+        for own, plain in ((own_float(0.75), 0.75), (own_int(1), 1), (own_int(0), 0)):
+            with self.subTest(plain=plain):
+                self.assertEqual(written(own), plain)
+        for own, shown in ((own_int(10**400), "inf"), (own_int(-(10**400)), "-inf"), (own_float("nan"), "nan")):
+            message = rf"^a confidence is in \[0, 1\], not {shown}$"
+            with self.subTest(shown), self.assertRaisesRegex(cg.InvalidValueError, message):
+                written(own)
+        self.assertEqual(called, [])
 
 
 class Repairs(unittest.TestCase):

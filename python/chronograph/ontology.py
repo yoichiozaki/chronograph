@@ -29,6 +29,7 @@ See ``docs/ontology.md`` for the rule sets, the workflow and the guarantees.
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
@@ -452,10 +453,15 @@ def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCor
             raise TypeError("a correspondence relates two IRIs (str)")
         if isinstance(c.confidence, bool) or not isinstance(c.confidence, int | float):
             raise TypeError(f"a confidence is a float, not {type(c.confidence).__name__}")
-        try:
-            confidence = float(c.confidence)
-        except OverflowError:  # an int beyond the floats
-            confidence = math.inf if c.confidence > 0 else -math.inf
+        # The number that is stored, whatever a subclass of int or float overrides.
+        if isinstance(c.confidence, float):
+            confidence = float.__float__(c.confidence)
+        else:
+            number = operator.index(c.confidence)
+            try:
+                confidence = float(number)
+            except OverflowError:  # beyond the floats
+                confidence = math.inf if number > 0 else -math.inf
         if not math.isfinite(confidence):
             raise InvalidValueError(f"a confidence is in [0, 1], not {confidence}")
         if not isinstance(c.relation, str) or not isinstance(c.kind, str) or not isinstance(c.matcher, str):
