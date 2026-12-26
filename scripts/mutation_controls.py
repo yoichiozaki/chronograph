@@ -68,6 +68,8 @@ QUERY_STORE = "crates/chronograph-core/src/query/store.rs"
 QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
+QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
@@ -417,8 +419,9 @@ MUTATIONS = [
     Mutation(
         "MERGE matches only the nodes that existed before the clause (rows miss earlier creations)",
         QUERY_STORE,
-        "            .filter(|&v| self.node_alive(v))\n            .peekable();",
-        "            .filter(|&v| self.node_alive(v) && v < self.base_n)\n            .peekable();",
+        "        self.reindex(v, Some(&attrs));\n        self.nodes.insert(v, Some(Arc::new(attrs)));\n"
+        "        self.counters.nodes_created += 1;",
+        "        self.nodes.insert(v, Some(Arc::new(attrs)));\n        self.counters.nodes_created += 1;",
         "execute_merge_sees_the_rows_before",
     ),
     Mutation(
@@ -445,11 +448,41 @@ MUTATIONS = [
     Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
-        "    let results = update::run(&mut store, &program, params)?;",
-        "    let results = update::run(&mut store, &program, params);\n"
-        "    store.apply(graph)?;\n"
-        "    let results = results?;",
+        "    let results = results?;\n    let rows = {",
+        "    store.apply(graph)?;\n    let results = results?;\n    let rows = {",
         "execute_errors_leave_the_workspace_unchanged",
+    ),
+    Mutation(
+        "a lookup keeps a statement from the nodes on which an earlier condition raises an error",
+        QUERY_SEEK,
+        "            if found.is_empty() && !self.sure_condition(c) {",
+        "            if false && found.is_empty() && !self.sure_condition(c) {",
+        "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "the lookup indexes of a workspace miss its writes",
+        GRAPH,
+        "        if !self.state.lookups.is_empty() {\n            let names",
+        "        if false && !self.state.lookups.is_empty() {\n            let names",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "a version takes over the lookup index of an ancestor without the changes since",
+        LOOKUP,
+        "        for meta in path.into_iter().rev() {",
+        "        for meta in path.into_iter().take(0) {",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "the lookup index kept for a version has the uncommitted changes of a workspace",
+        LOOKUP,
+        "                    before: &since,",
+        "                    before: none,",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
     ),
     Mutation(
         "generated node IDs do not skip the IDs in use",

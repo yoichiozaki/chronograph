@@ -364,6 +364,77 @@ pub(crate) fn cmp_with(a: &V, b: &V, nodes: &impl Fn(u32, u32) -> Ordering) -> O
     }
 }
 
+/// The place of the type of an attribute value in the order of [`cmp_with`].
+fn stored_rank(v: &Value) -> u8 {
+    match v {
+        Value::Map(_) => 0,
+        Value::List(_) => 1,
+        Value::Str(_) => 2,
+        Value::Bool(_) => 3,
+        Value::Int(_) | Value::Float(_) => 4,
+        Value::Null => 5,
+    }
+}
+
+/// Whether the values are of the same type, a number being an integer or a float.
+pub(crate) fn same_type(a: &Value, b: &Value) -> bool {
+    stored_rank(a) == stored_rank(b)
+}
+
+/// The order of [`cmp_total`] for attribute values.
+pub(crate) fn cmp_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Str(x), Value::Str(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
+            cmp_numbers(&V::from_value(a), &V::from_value(b))
+        }
+        (Value::List(x), Value::List(y)) => {
+            let first = x.iter().zip(y.iter()).map(|(p, q)| cmp_values(p, q));
+            let first = first.into_iter().find(|o| o.is_ne());
+            first.unwrap_or_else(|| x.len().cmp(&y.len()))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            let entries = x.iter().zip(y.iter());
+            let first = entries
+                .map(|((kx, vx), (ky, vy))| {
+                    let keys = kx.as_bytes().cmp(ky.as_bytes());
+                    keys.then_with(|| cmp_values(vx, vy))
+                })
+                .find(|o| o.is_ne());
+            first.unwrap_or_else(|| x.len().cmp(&y.len()))
+        }
+        _ => stored_rank(a).cmp(&stored_rank(b)),
+    }
+}
+
+/// A number that never decreases in the order of [`cmp_values`], so that values with different
+/// ones compare like them: the type, and the first bytes of a string or a number as a float.
+pub(crate) fn value_prefix(v: &Value) -> u64 {
+    let float = |x: f64| -> u64 {
+        if x.is_nan() {
+            return u64::MAX >> 3;
+        }
+        // The bits of floats are in the order of their magnitude (-0.0 counts as 0.0).
+        let bits = (x + 0.0).to_bits();
+        (if x < 0.0 { !bits } else { bits | 1 << 63 }) >> 3
+    };
+    let within = match v {
+        Value::Str(s) => {
+            let mut first = [0; 8];
+            let n = s.len().min(7);
+            first[1..=n].copy_from_slice(&s.as_bytes()[..n]);
+            u64::from_be_bytes(first)
+        }
+        Value::Bool(b) => u64::from(*b),
+        Value::Int(i) => float(*i as f64),
+        Value::Float(x) => float(*x),
+        Value::Null | Value::List(_) | Value::Map(_) => 0,
+    };
+    u64::from(stored_rank(v)) << 61 | within
+}
+
 /// [`cmp_with`] ordering nodes by their numbers: a consistent order for grouping and `DISTINCT`
 /// (the ID order on a snapshot, whose nodes are numbered in ID order).
 pub(crate) fn cmp_total(a: &V, b: &V) -> Ordering {
@@ -531,18 +602,22 @@ pub(crate) fn has_label(attrs: Option<&Attrs>, label: &str) -> bool {
 /// The labels of a node with attributes `attrs`: its `label` attribute if it is a string, then
 /// the strings of its `labels` list attribute, each once.
 pub(crate) fn labels(attrs: Option<&Attrs>) -> Vec<Arc<str>> {
+    let get = |key| attrs.and_then(|m| m.get(key));
+    node_labels(get("label"), get("labels"))
+}
+
+/// [`labels`] from the two attributes.
+pub(crate) fn node_labels(label: Option<&Value>, labels: Option<&Value>) -> Vec<Arc<str>> {
     let mut out = Vec::new();
-    if let Some(m) = attrs {
-        if let Some(Value::Str(s)) = m.get("label") {
-            out.push(s.clone());
-        }
-        if let Some(Value::List(items)) = m.get("labels") {
-            for item in items.iter() {
-                if let Value::Str(s) = item
-                    && !out.contains(s)
-                {
-                    out.push(s.clone());
-                }
+    if let Some(Value::Str(s)) = label {
+        out.push(s.clone());
+    }
+    if let Some(Value::List(items)) = labels {
+        for item in items.iter() {
+            if let Value::Str(s) = item
+                && !out.contains(s)
+            {
+                out.push(s.clone());
             }
         }
     }

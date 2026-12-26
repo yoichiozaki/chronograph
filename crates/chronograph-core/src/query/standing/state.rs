@@ -25,11 +25,12 @@ use super::super::eval::{Cx, Scope};
 use super::super::exec::{ProjectOp, Row};
 use super::super::syntax::{BinOp, Expr};
 use super::super::value::{Key, Slots, V, cmp_total, cmp_with};
-use super::pmap::PMap;
+
 use super::search::{KeyOrder, MatchKey, Res};
 use super::shape::{Agg, argument};
 use super::view::HandleView;
 use crate::attrs::Value;
+use crate::pmap::PMap;
 use crate::symbols::NamesView;
 
 /// Projected values of a row.

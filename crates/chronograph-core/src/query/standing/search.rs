@@ -29,13 +29,13 @@ use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{MatchOp, Row};
-use super::super::matcher::{Condition, Step};
+use super::super::matcher::{Condition, Step, type_fits};
 use super::super::syntax::{Dir, Expr, NodePat, RelPat};
 use super::super::value::{Slots, V, equal, err, has_label};
 use super::super::view::GraphView;
 use super::shape::StepInfo;
 use super::view::HandleView;
-use crate::attrs::{Attrs, Value};
+use crate::attrs::Attrs;
 use crate::error::Error;
 use crate::symbols::NamesView;
 
@@ -218,12 +218,6 @@ fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<V>> {
             Some(None)
         }
     }
-}
-
-/// The type test of a relationship pattern.
-fn type_fits(rel: &RelPat, attrs: Option<&Attrs>) -> bool {
-    rel.types.is_empty()
-        || matches!(attrs.and_then(|m| m.get("type")), Some(Value::Str(t)) if rel.types.iter().any(|x| **x == **t))
 }
 
 /// Finds matches on one version (see the module documentation).
@@ -577,7 +571,7 @@ impl<'s, 'a, 'q> Search<'s, 'a, 'q> {
         let cx = self.cx;
         let clause = self.steps[t].clause;
         match self.step_of(t) {
-            Step::Start { pat, slot } => {
+            Step::Start { pat, slot, .. } => {
                 if let Some(Forced::Node(v)) = self.forced[t] {
                     return self.try_node(t, pat, *slot, v, row, emit);
                 }

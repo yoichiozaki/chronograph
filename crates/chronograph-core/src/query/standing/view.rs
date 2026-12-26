@@ -3,9 +3,9 @@
 //! A handle means the same node in every version of a lineage, so values (nodes, edges) and
 //! match keys computed on one version stay valid on every other, and no dense adjacency has to
 //! be built for a version: reads go straight to the persistent node trie and adjacency
-//! buckets. Unlike the dense `SnapshotView` of queries, `nodes()` enumerates in handle order,
-//! and `Both` lists outgoing arcs before incoming ones: the standing matcher orders its matches
-//! by their keys, never by the order it finds them in.
+//! buckets. Unlike in the view of queries, `nodes()` enumerates in handle order, and `Both` lists
+//! outgoing arcs before incoming ones: the standing matcher orders its matches by their keys,
+//! never by the order it finds them in.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -91,6 +91,16 @@ impl GraphView for HandleView<'_> {
     /// The nodes in handle order.
     fn nodes(&self) -> Self::Nodes<'_> {
         self.state.nodes.iter().map(handle_of)
+    }
+
+    #[inline]
+    fn node_count(&self) -> usize {
+        self.state.node_count()
+    }
+
+    /// (The standing matcher looks nothing up.)
+    fn find(&self, _: &str) -> Option<u32> {
+        None
     }
 
     #[inline]

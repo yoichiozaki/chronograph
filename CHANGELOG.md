@@ -118,6 +118,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `execute`, `ExecuteResult`, `UpdateCounters`; WebAssembly: the `execute` operation (a child
   snapshot with the statement applied, its rows and counters) and `execute(...)` in the
   JavaScript wrapper.
+- **Lookups by property and label in Cypher** ([query language](docs/query.md#results-and-errors);
+  [decision 98](docs/decisions.md)): `query` and `execute` find the start of a pattern by its ID, a
+  label, the value of a property, an `IN` list, a range or a prefix, and search a pattern from its
+  other end where that is cheaper, instead of trying every node. The indexes behind this come about
+  by themselves: the first lookup builds one, and it then follows writes, commits and branches as a
+  persistent tree. Rows, their order and errors are unchanged. On 20,000 nodes a lookup takes 5 to
+  30 µs instead of 2 to 35 ms, and merging 1,000 rows 2.5 ms instead of 1.9 s
+  ([measurements](docs/performance.md#lookups-by-property-and-label)) (#269).
 - `cg.query` (and `execute`) read with `WITH` (projection, aggregation, `WHERE`, `ORDER BY`,
   `SKIP`, `LIMIT`), `UNWIND`, `OPTIONAL MATCH`, `UNION` and `UNION ALL`, `CASE`, list
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests

@@ -1647,3 +1647,26 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - Rejected: a thread with a large stack for deep statements (WebAssembly has none), a limit on the
       length of statements (it refuses harmless ones), and refusing lists in `DELETE` (the documentation
       was the better behaviour).
+98. **The query language looks nodes up in indexes that follow the versions (0.5, #269).** A statement
+    tried every node for a pattern like `(n {mail: $mail})`, `MERGE` for every row, and built the dense
+    adjacency of its workspace before it read anything.
+    - **The indexes come about by themselves.** The first statement that can use an index of the labels
+      or of an attribute builds it; writes, commits and branches keep it, and a version without it takes
+      the one of an ancestor and the changes since. There is no `CREATE INDEX`: a user would have to know
+      which one a statement needs, and versions would differ in something that is not content.
+    - **An index is a persistent B+ tree of `(value, node)`**, in the order of `ORDER BY` and then of
+      IDs, so equal values, ranges and prefixes are runs of entries whose length is known before one is
+      read. It is the tree in which standing queries keep their rows.
+    - **It moves forward only**, to descendants of the version it was built on: its inner nodes may name
+      nodes that are gone, and only the history of a version that used a handle is sure to keep its ID.
+    - **A lookup gives candidates, and the matcher checks them as before.** So it may give too many
+      (`1` and `1.0`, a list with a null in it), and it must not leave out a node on which an earlier
+      check would raise an error: conditions after one that can fail are not looked up. Random statements
+      full of such errors compare the lookups with trying every node, in rows, order and errors.
+    - **The graph is read as it is until that costs more.** Reading an adjacency list from the persistent
+      state takes several times as long as from the dense adjacency, which takes a pass over the graph to
+      build. A statement counts the lists that it reads and starts over on the dense adjacency once they
+      would have paid for it, so no statement costs much more than twice the better way.
+    - Rejected: an index for every attribute from the start (most are never asked for, and each costs
+      about as much memory as the values); an estimate of the cost from statistics instead of starting
+      over (it is wrong for the statements that matter, and the length of a run is already exact).

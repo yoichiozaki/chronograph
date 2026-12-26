@@ -52,7 +52,6 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
-mod pmap;
 mod search;
 mod shape;
 mod state;
