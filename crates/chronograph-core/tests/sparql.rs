@@ -1923,6 +1923,55 @@ fn operations_of_a_request_see_each_other() {
 }
 
 #[test]
+fn a_request_has_one_sequence_of_random_values() {
+    let mint = |function: &str| {
+        format!("INSERT {{ <urn:a> <urn:p> ?id }} WHERE {{ BIND({function} AS ?id) }}")
+    };
+    let run = |text: &str, seed: u64| {
+        let mut g = Graph::new_multi(true);
+        let options = UpdateOptions {
+            seed,
+            ..Default::default()
+        };
+        let inserted = sparql::update(&mut g, text, &options).unwrap().inserted;
+        (inserted, nquads(&g.commit("")))
+    };
+    // The seed 0x9E3779B97F4A7C15 gives the state from which the generator does not move.
+    for seed in [0, 7, u64::MAX, 0x9E37_79B9_7F4A_7C15] {
+        for functions in [
+            ["UUID()", "UUID()", "UUID()"],
+            ["STRUUID()", "STRUUID()", "STRUUID()"],
+            ["RAND()", "RAND()", "RAND()"],
+            ["STRUUID()", "STRAFTER(STR(UUID()), 'uuid:')", "STRUUID()"],
+        ] {
+            let text = functions.map(mint).join(" ; ");
+            let (inserted, quads) = run(&text, seed);
+            assert_eq!((inserted, quads.len()), (3, 3), "{text} with seed {seed}");
+            assert_eq!(run(&text, seed).1, quads, "{text} is reproducible");
+            assert_ne!(run(&text, seed ^ 1).1, quads, "{text} depends on the seed");
+        }
+        // Operations continue the sequence of one query.
+        let values = "SELECT (STRUUID() AS ?id) { VALUES ?x { 1 2 3 } }";
+        let options = QueryOptions {
+            seed,
+            ..Default::default()
+        };
+        let r = sparql::query(&parse("", Format::Turtle), values, &options).unwrap();
+        let once: BTreeSet<_> = r
+            .solutions()
+            .unwrap()
+            .rows()
+            .iter()
+            .map(|row| format!("<urn:a> <urn:p> {} .\n", row[0].as_ref().unwrap()))
+            .collect();
+        assert_eq!(
+            run(&[(); 3].map(|()| mint("STRUUID()")).join(" ; "), seed).1,
+            once
+        );
+    }
+}
+
+#[test]
 fn an_operation_resolves_iris_against_its_own_base() {
     let operation = |prologue: &str, function: &str| {
         format!(

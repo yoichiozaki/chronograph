@@ -75,7 +75,7 @@ use crate::rdf::mapping::require_rdf_graph;
 use crate::rdf::{Literal, Term, Triple, xsd};
 
 use algebra::{Output, TPos};
-use eval::{Dataset, Eval, Row, Settings};
+use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub use results::{QueryResult, Solutions};
@@ -115,7 +115,7 @@ pub struct UpdateOptions {
     pub base: Option<String>,
     /// The value of `NOW()` (see [`QueryOptions::now`]).
     pub now: Option<String>,
-    /// The seed of `RAND()`, `UUID()` and `STRUUID()`.
+    /// The seed of `RAND()`, `UUID()` and `STRUUID()`: one sequence for the whole request.
     pub seed: u64,
     /// The most solutions any step may hold (see [`QueryOptions::max_solutions`]).
     pub max_solutions: Option<u64>,
@@ -262,7 +262,8 @@ fn run_query(
             named: None,
         },
     };
-    let mut ev = Eval::new(store, plan.slots, dataset, settings);
+    let mut random = Random::new(settings.seed);
+    let mut ev = Eval::new(store, plan.slots, dataset, settings, &mut random);
     let rows = ev.eval(&plan.op).map_err(unbox)?;
     match &plan.output {
         Output::Select(columns) => {

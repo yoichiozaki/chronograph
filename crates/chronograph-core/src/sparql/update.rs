@@ -16,7 +16,7 @@ use super::ast::{
     DatasetClause, Elem, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind,
     UpdateOp,
 };
-use super::eval::{Dataset, Eval, Row, Settings};
+use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store, Tid};
 use super::unbox;
 use crate::attrs::Value;
@@ -47,18 +47,28 @@ pub(crate) fn run(
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let mut stats = UpdateStats::default();
     graph.transaction(|g| {
-        let mut fresh = 0u64;
+        let mut names = Names {
+            blanks: 0,
+            random: Random::new(settings.seed),
+        };
         for Operation { op, base } in ops {
             let settings = Settings {
                 base: base.clone().or_else(|| settings.base.clone()),
                 ..settings.clone()
             };
-            apply(g, op, &settings, &mut fresh, &mut stats)?;
+            apply(g, op, &settings, &mut names, &mut stats)?;
             stats.operations += 1;
         }
         Ok(())
     })?;
     Ok(stats)
+}
+
+/// What the operations of one request make up, each going on where the one before it stopped.
+struct Names {
+    /// The template blank nodes labelled so far.
+    blanks: u64,
+    random: Random,
 }
 
 fn not_found(what: &str) -> Error {
@@ -71,7 +81,7 @@ fn apply(
     g: &mut Graph,
     op: &UpdateOp,
     settings: &Settings,
-    fresh: &mut u64,
+    names: &mut Names,
     stats: &mut UpdateStats,
 ) -> Result<()> {
     match op {
@@ -80,7 +90,7 @@ fn apply(
             let mut blanks = HashMap::new();
             let mut out = Vec::new();
             for q in quads {
-                if let Some(quad) = ground_quad(&store, q, None, &mut blanks, fresh)? {
+                if let Some(quad) = ground_quad(&store, q, &mut blanks, &mut names.blanks)? {
                     out.push(quad);
                 }
             }
@@ -91,7 +101,7 @@ fn apply(
             let mut blanks = HashMap::new();
             let mut out = Vec::new();
             for q in quads {
-                if let Some(quad) = ground_quad(&store, q, None, &mut blanks, fresh)? {
+                if let Some(quad) = ground_quad(&store, q, &mut blanks, &mut names.blanks)? {
                     out.push(quad);
                 }
             }
@@ -99,7 +109,7 @@ fn apply(
         }
         UpdateOp::DeleteWhere(quads) => {
             let pattern = quads_pattern(quads);
-            let deleted = modify(g, None, quads, &[], None, &pattern, settings, fresh)?.0;
+            let deleted = modify(g, None, quads, &[], None, &pattern, settings, names)?.0;
             change(g, &deleted, &[], stats)
         }
         UpdateOp::Modify {
@@ -117,7 +127,7 @@ fn apply(
                 using.as_ref(),
                 pattern,
                 settings,
-                fresh,
+                names,
             )?;
             change(g, &d, &i, stats)
         }
@@ -257,7 +267,7 @@ fn modify(
     using: Option<&DatasetClause>,
     pattern: &Group,
     settings: &Settings,
-    fresh: &mut u64,
+    names: &mut Names,
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
     let mut store = Store::of_graph(g);
     let mut t = Translator::new(&mut store);
@@ -285,10 +295,11 @@ fn modify(
             named: None,
         },
     };
-    let mut ev = Eval::new(&mut store, slots, dataset, settings.clone());
+    let Names { blanks, random } = names;
+    let mut ev = Eval::new(&mut store, slots, dataset, settings.clone(), random);
     let rows = ev.eval(&op).map_err(unbox)?;
-    let deleted = instantiate(&mut ev, &rows, &del, with, fresh, false)?;
-    let inserted = instantiate(&mut ev, &rows, &ins, with, fresh, true)?;
+    let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
+    let inserted = instantiate(&mut ev, &rows, &ins, with, blanks, true)?;
     Ok((deleted, inserted))
 }
 
@@ -307,7 +318,6 @@ fn fresh_label(store: &Store, fresh: &mut u64) -> Arc<str> {
 fn ground_quad(
     store: &Store,
     q: &QuadPattern,
-    with: Option<&Iri>,
     blanks: &mut HashMap<Arc<str>, Term>,
     fresh: &mut u64,
 ) -> Result<Option<Quad>> {
@@ -332,7 +342,7 @@ fn ground_quad(
     };
     let graph = match &q.graph {
         Some(x) => Some(term(x).ok_or_else(|| Error::InvalidArgument("graph".into()))?),
-        None => with.map(|w| Term::Iri(w.clone())),
+        None => None,
     };
     Ok(make_quad(s, p, o, graph))
 }

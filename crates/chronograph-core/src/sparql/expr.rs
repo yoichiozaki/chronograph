@@ -772,18 +772,8 @@ impl Eval<'_> {
         })
     }
 
-    fn next_random(&mut self) -> u64 {
-        // xorshift64*
-        let mut x = self.rng;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
     fn uuid(&mut self) -> String {
-        let (a, b) = (self.next_random(), self.next_random());
+        let (a, b) = (self.random.next(), self.random.next());
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&a.to_be_bytes());
         bytes[8..].copy_from_slice(&b.to_be_bytes());
@@ -852,7 +842,7 @@ impl Eval<'_> {
         Ok(match b {
             Builtin::Bnode => Val::Blank(self.fresh_blank()),
             Builtin::Rand => Val::Num(Num::Double(
-                (self.next_random() >> 11) as f64 / (1u64 << 53) as f64,
+                (self.random.next() >> 11) as f64 / (1u64 << 53) as f64,
             )),
             Builtin::Now => match &self.settings.now {
                 Some(l) => Val::Lit(l.lexical().to_string(), xsd::DATE_TIME.into()),

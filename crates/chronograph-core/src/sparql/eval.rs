@@ -95,12 +95,34 @@ impl Dataset {
 pub(crate) struct Settings {
     /// The value of `NOW()`.
     pub(crate) now: Option<Literal>,
-    /// Seed of `RAND()`, `UUID()`, `STRUUID()` and `BNODE()` labels.
+    /// The seed of [`Random`].
     pub(crate) seed: u64,
     /// The base IRI of `IRI()`.
     pub(crate) base: Option<String>,
     /// The most solutions any operator may hold (`None`: no limit).
     pub(crate) max_solutions: Option<u64>,
+}
+
+/// The random numbers behind `RAND()`, `UUID()` and `STRUUID()`: a reproducible sequence
+/// (xorshift64*) for each seed. An update request has one for all its operations.
+#[derive(Debug)]
+pub(crate) struct Random(u64);
+
+impl Random {
+    pub(crate) fn new(seed: u64) -> Random {
+        const START: u64 = 0x9E37_79B9_7F4A_7C15;
+        // The state 0 would stay 0.
+        Random(if seed == START { START } else { seed ^ START })
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
 }
 
 /// The score of a triple pattern with a constant predicate and two unbound ends (see
@@ -117,7 +139,7 @@ pub(crate) struct Eval<'a> {
     /// are bound outside. A solution inside never binds such a variable to anything else.
     pub(crate) subst: Vec<Tid>,
     pub(crate) settings: Settings,
-    pub(crate) rng: u64,
+    pub(crate) random: &'a mut Random,
     pub(crate) bnodes: u64,
     /// The last scope given to a solution (see [`Row`]).
     scopes: u64,
@@ -139,6 +161,7 @@ impl<'a> Eval<'a> {
         slots: usize,
         dataset: Dataset,
         settings: Settings,
+        random: &'a mut Random,
     ) -> Eval<'a> {
         let graph = dataset.default.clone();
         if let (GraphSel::Union(graphs), Some(named)) = (&graph, &dataset.named)
@@ -146,7 +169,6 @@ impl<'a> Eval<'a> {
         {
             store.merge(graphs, named);
         }
-        let rng = settings.seed ^ 0x9E37_79B9_7F4A_7C15;
         Eval {
             store,
             slots,
@@ -154,7 +176,7 @@ impl<'a> Eval<'a> {
             graph,
             subst: Vec::new(),
             settings,
-            rng,
+            random,
             bnodes: 0,
             scopes: 0,
             bnode_labels: HashMap::new(),

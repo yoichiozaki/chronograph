@@ -315,6 +315,8 @@ Versioned knowledge graphs, live queries and exact optimization
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 - **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
+  - `UUID()`, `STRUUID()` and `RAND()` began the sequence of the seed again in every operation, so
+    identifiers minted by several operations of one request were the same.
   - `IRI("x")` was resolved against the last `BASE` of the request; it uses the one in effect for
     its own operation, like `<x>`.
 
