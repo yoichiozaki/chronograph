@@ -6,7 +6,7 @@
 //! Then exact counters, policies, budgets, fallbacks, error fidelity and sharing on small
 //! graphs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
@@ -19,6 +19,7 @@ use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 // ---------------------------------------------------------------------------------------------
 // Random queries.
 
+#[derive(Default)]
 struct Rng(u64);
 
 impl Rng {
@@ -42,41 +43,55 @@ impl Rng {
     }
 }
 
-const NODE_VARS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
-
+/// Writes queries whose variables are in scope and used as what they are.
+#[derive(Default)]
 struct QueryGen {
     rng: Rng,
     nodes: Vec<String>,
     rels: Vec<String>,
+    /// Relationships of variable length.
+    trails: Vec<String>,
+    /// Numbers, strings and nulls.
+    values: Vec<String>,
+    /// Lists of nodes.
+    lists: Vec<String>,
+    names: usize,
 }
 
 impl QueryGen {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
+    fn any(&mut self, from: fn(&Self) -> &Vec<String>) -> Option<String> {
+        let n = from(self).len() as u64;
+        if n == 0 {
+            return None;
+        }
+        let i = self.rng.below(n) as usize;
+        Some(from(self)[i].clone())
+    }
+
     fn node(&mut self) -> String {
-        let r = &mut self.rng;
-        let var = if r.chance(20) {
+        let var = if self.rng.chance(20) {
             String::new()
-        } else if !self.nodes.is_empty() && r.chance(35) {
-            self.nodes[r.below(self.nodes.len() as u64) as usize].clone()
+        } else if !self.nodes.is_empty() && self.rng.chance(35) {
+            self.node_var().unwrap()
         } else {
-            match NODE_VARS
-                .iter()
-                .find(|v| !self.nodes.iter().any(|n| n == *v))
-            {
-                Some(v) => {
-                    self.nodes.push(v.to_string());
-                    v.to_string()
-                }
-                None => String::new(),
-            }
+            let v = self.fresh("n");
+            self.nodes.push(v.clone());
+            v
         };
-        let r = &mut self.rng;
-        let labels = if r.chance(25) {
-            format!(":{}", r.pick(&["A", "B", "A:B"]))
+        let labels = if self.rng.chance(25) {
+            format!(":{}", self.rng.pick(&["A", "B", "A:B"]))
         } else {
             String::new()
         };
-        let props = if r.chance(10) {
-            format!(" {{k: {}}}", r.below(3))
+        let props = if self.rng.chance(10) {
+            let value = self.any(|g| &g.values).filter(|_| self.rng.chance(50));
+            let value = value.unwrap_or_else(|| self.rng.below(3).to_string());
+            format!(" {{k: {value}}}")
         } else {
             String::new()
         };
@@ -84,12 +99,29 @@ impl QueryGen {
     }
 
     fn rel(&mut self) -> String {
-        let var = if self.rng.chance(60) {
-            let v = format!("r{}", self.rels.len());
-            self.rels.push(v.clone());
-            v
+        let hops = if self.rng.chance(20) {
+            self.rng
+                .pick(&["*1..2", "*1..2", "*0..1", "*2", "*..3", "*2..3", "*0..2"])
         } else {
+            ""
+        };
+        let var = if !self.rng.chance(if hops.is_empty() { 60 } else { 40 }) {
             String::new()
+        } else if hops.is_empty() {
+            if self.rng.chance(4)
+                && let Some(r) = self.rel_var()
+            {
+                // The same relationship again.
+                r
+            } else {
+                let v = self.fresh("r");
+                self.rels.push(v.clone());
+                v
+            }
+        } else {
+            let v = self.fresh("p");
+            self.trails.push(v.clone());
+            v
         };
         let r = &mut self.rng;
         let types = if r.chance(25) {
@@ -97,10 +129,10 @@ impl QueryGen {
         } else {
             String::new()
         };
-        let body = if var.is_empty() && types.is_empty() {
+        let body = if var.is_empty() && types.is_empty() && hops.is_empty() {
             String::new()
         } else {
-            format!("[{var}{types}]")
+            format!("[{var}{types}{hops}]")
         };
         match r.below(3) {
             0 => format!("-{body}->"),
@@ -125,23 +157,36 @@ impl QueryGen {
     }
 
     fn node_var(&mut self) -> Option<String> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        Some(self.nodes[self.rng.below(self.nodes.len() as u64) as usize].clone())
+        self.any(|g| &g.nodes)
     }
 
     fn rel_var(&mut self) -> Option<String> {
-        if self.rels.is_empty() {
-            return None;
-        }
-        Some(self.rels[self.rng.below(self.rels.len() as u64) as usize].clone())
+        self.any(|g| &g.rels)
     }
 
     fn atom(&mut self) -> String {
         let n = self.node_var();
         let m = self.node_var();
         let r = self.rel_var();
+        if let Some(p) = self.any(|g| &g.trails)
+            && self.rng.chance(20)
+        {
+            return match self.rng.below(3) {
+                0 => format!("size({p}) = {}", self.rng.below(3)),
+                1 => format!("all(x IN {p} WHERE weight(x) >= 2)"),
+                // What the relationships lead to, not only what is at the end.
+                _ => format!("any(x IN {p} WHERE endNode(x).k >= 1)"),
+            };
+        }
+        if let Some(v) = self.any(|g| &g.values)
+            && self.rng.chance(20)
+        {
+            return match (self.rng.below(3), n) {
+                (0, Some(n)) => format!("{n}.k = {v}"),
+                (1, _) => format!("{v} IS NOT NULL"),
+                _ => format!("{v} > {}", self.rng.below(3)),
+            };
+        }
         let rng = &mut self.rng;
         let choice = rng.below(12);
         match (choice, n, m, r) {
@@ -175,6 +220,20 @@ impl QueryGen {
     fn plain_item(&mut self) -> String {
         let n = self.node_var();
         let r = self.rel_var();
+        if self.rng.chance(20) {
+            let item = match self.rng.below(3) {
+                0 => self.any(|g| &g.values),
+                1 => self.any(|g| &g.lists),
+                _ => self.any(|g| &g.trails).map(|p| match self.rng.below(3) {
+                    0 => p,
+                    1 => format!("size({p})"),
+                    _ => format!("[x IN {p} | endNode(x).k]"),
+                }),
+            };
+            if let Some(item) = item {
+                return item;
+            }
+        }
         let rng = &mut self.rng;
         match (rng.below(9), n, r) {
             (0, Some(n), _) => n,
@@ -193,6 +252,11 @@ impl QueryGen {
     fn aggregate(&mut self) -> String {
         let n = self.node_var();
         let r = self.rel_var();
+        if let Some(v) = self.any(|g| &g.values)
+            && self.rng.chance(15)
+        {
+            return format!("{}({v})", self.rng.pick(&["count", "min", "collect"]));
+        }
         let rng = &mut self.rng;
         match (rng.below(12), n, r) {
             (0, ..) => "count(*)".into(),
@@ -211,45 +275,9 @@ impl QueryGen {
         }
     }
 
-    fn ret(&mut self) -> String {
-        let mut items = Vec::new();
-        let aggregating = self.rng.chance(40);
-        let distinct = !aggregating && self.rng.chance(20);
-        if aggregating {
-            for _ in 0..self.rng.below(3) {
-                items.push(self.plain_item());
-            }
-            for _ in 0..1 + self.rng.below(2) {
-                items.push(self.aggregate());
-            }
-        } else {
-            for _ in 0..1 + self.rng.below(3) {
-                items.push(self.plain_item());
-            }
-        }
-        // Some columns take the name of a variable, which they hide from ORDER BY.
-        let mut columns: Vec<String> = Vec::new();
-        for i in 0..items.len() {
-            let hidden = if self.rng.chance(if aggregating { 50 } else { 75 }) {
-                None
-            } else if self.rng.chance(70) {
-                self.node_var()
-            } else {
-                self.rel_var()
-            };
-            let name = hidden.filter(|v| !columns.contains(v));
-            columns.push(name.unwrap_or_else(|| format!("c{i}")));
-        }
-        let body: Vec<String> = items
-            .iter()
-            .zip(&columns)
-            .map(|(e, c)| format!("{e} AS {c}"))
-            .collect();
-        let mut text = format!(
-            " RETURN {}{}",
-            if distinct { "DISTINCT " } else { "" },
-            body.join(", ")
-        );
+    /// `ORDER BY`, `SKIP` and `LIMIT` after a projection with these `columns`.
+    fn page(&mut self, columns: &[String], aggregating: bool, distinct: bool) -> String {
+        let mut text = String::new();
         if self.rng.chance(if aggregating { 70 } else { 45 }) {
             let keys: Vec<String> = (0..1 + self.rng.below(2))
                 .map(|_| {
@@ -277,48 +305,247 @@ impl QueryGen {
         }
         text
     }
+
+    /// `width`: the number of columns, all with other names than the variables, for a part of a
+    /// `UNION`.
+    fn ret(&mut self, width: Option<usize>) -> String {
+        let mut items = Vec::new();
+        let aggregating = self.rng.chance(40);
+        let distinct = !aggregating && self.rng.chance(20);
+        if aggregating {
+            for _ in 0..self.rng.below(3) {
+                items.push(self.plain_item());
+            }
+            for _ in 0..1 + self.rng.below(2) {
+                items.push(self.aggregate());
+            }
+        } else {
+            for _ in 0..1 + self.rng.below(3) {
+                items.push(self.plain_item());
+            }
+        }
+        if let Some(width) = width {
+            items.truncate(width);
+            while items.len() < width {
+                let item = self.plain_item();
+                items.insert(0, item);
+            }
+        }
+        let aggregating = items.iter().any(|e| self.aggregates(e));
+        let distinct = distinct && !aggregating;
+        // Some columns take the name of a variable, which they hide from ORDER BY.
+        let mut columns: Vec<String> = Vec::new();
+        for i in 0..items.len() {
+            let hidden = if width.is_some() || self.rng.chance(if aggregating { 50 } else { 75 }) {
+                None
+            } else if self.rng.chance(70) {
+                self.node_var()
+            } else {
+                self.rel_var()
+            };
+            let name = hidden.filter(|v| !columns.contains(v));
+            columns.push(name.unwrap_or_else(|| format!("c{i}")));
+        }
+        let body: Vec<String> = items
+            .iter()
+            .zip(&columns)
+            .map(|(e, c)| format!("{e} AS {c}"))
+            .collect();
+        format!(
+            "RETURN {}{}{}",
+            if distinct { "DISTINCT " } else { "" },
+            body.join(", "),
+            self.page(&columns, aggregating, distinct)
+        )
+    }
+
+    fn aggregates(&self, item: &str) -> bool {
+        ["count(", "sum(", "min(", "max(", "avg(", "collect("]
+            .iter()
+            .any(|f| item.contains(f))
+    }
+
+    /// A `WITH` that keeps some of the variables, some under another name, and perhaps groups.
+    fn with(&mut self) -> String {
+        if self.rng.chance(15) && !self.nodes.is_empty() {
+            let filter = if self.rng.chance(50) {
+                format!(" WHERE {}", self.condition())
+            } else {
+                String::new()
+            };
+            return format!("WITH *{filter} ");
+        }
+        let before = std::mem::take(self);
+        *self = QueryGen {
+            rng: Rng(before.rng.0),
+            names: before.names,
+            ..QueryGen::default()
+        };
+        let mut items: Vec<String> = Vec::new();
+        for (from, to) in [
+            (&before.nodes, &mut self.nodes),
+            (&before.rels, &mut self.rels),
+            (&before.trails, &mut self.trails),
+            (&before.values, &mut self.values),
+            (&before.lists, &mut self.lists),
+        ] {
+            for v in from {
+                if !self.rng.chance(70) {
+                    continue;
+                }
+                if self.rng.chance(75) {
+                    items.push(v.clone());
+                    to.push(v.clone());
+                } else {
+                    self.names += 1;
+                    items.push(format!("{v} AS w{}", self.names));
+                    to.push(format!("w{}", self.names));
+                }
+            }
+        }
+        // Values read the variables before the projection.
+        let after = std::mem::replace(
+            self,
+            QueryGen {
+                rng: Rng(self.rng.0),
+                names: self.names,
+                ..before
+            },
+        );
+        let (mut values, mut lists) = (after.values.clone(), after.lists.clone());
+        let mut aggregating = false;
+        for _ in 0..self.rng.below(3) {
+            let name = self.fresh("v");
+            let node = self.node_var();
+            let item = match (self.rng.below(6), node) {
+                (0, Some(n)) => format!("{n}.k"),
+                (1, Some(n)) if self.rng.chance(70) => {
+                    aggregating = true;
+                    items.push(format!("collect({n}) AS {name}"));
+                    lists.push(name);
+                    continue;
+                }
+                (2, Some(n)) => format!("sum({n}.k)"),
+                (3, Some(n)) => format!("coalesce({n}.k, 1)"),
+                (4, _) => "count(*)".to_string(),
+                _ => self.rng.below(3).to_string(),
+            };
+            aggregating |= self.aggregates(&item);
+            items.push(format!("{item} AS {name}"));
+            values.push(name);
+        }
+        if items.is_empty() {
+            let name = self.fresh("v");
+            items.push(format!("1 AS {name}"));
+            values.push(name);
+        }
+        let distinct = !aggregating && self.rng.chance(20);
+        let columns: Vec<String> = items
+            .iter()
+            .map(|i| i.rsplit(' ').next().unwrap().to_string())
+            .collect();
+        let page = if self.rng.chance(35) {
+            self.page(&columns, aggregating, distinct)
+        } else {
+            String::new()
+        };
+        *self = QueryGen {
+            rng: Rng(self.rng.0),
+            names: self.names,
+            values,
+            lists,
+            ..after
+        };
+        let filter = if self.rng.chance(35) {
+            format!(" WHERE {}", self.condition())
+        } else {
+            String::new()
+        };
+        let distinct = if distinct { "DISTINCT " } else { "" };
+        format!("WITH {distinct}{}{page}{filter} ", items.join(", "))
+    }
+
+    fn unwind(&mut self) -> String {
+        // The elements of a list of nodes are nodes, and those of a trail relationships.
+        if let Some(list) = self.any(|g| &g.lists)
+            && self.rng.chance(60)
+        {
+            let v = self.fresh("u");
+            self.nodes.push(v.clone());
+            return format!("UNWIND {list} AS {v} ");
+        }
+        if let Some(p) = self.any(|g| &g.trails)
+            && self.rng.chance(40)
+        {
+            let v = self.fresh("u");
+            self.rels.push(v.clone());
+            return format!("UNWIND {p} AS {v} ");
+        }
+        let node = self.node_var();
+        let v = self.fresh("v");
+        let list = match (self.rng.below(4), node) {
+            (0, Some(n)) => format!("labels({n})"),
+            (1, Some(n)) => format!("[{n}.k, 1]"),
+            (2, Some(n)) => format!("{n}.k"),
+            _ => "[0, 1, null, 1]".to_string(),
+        };
+        self.values.push(v.clone());
+        format!("UNWIND {list} AS {v} ")
+    }
+
+    fn part(&mut self, width: Option<usize>) -> String {
+        let mut text = String::new();
+        let clauses = [1, 1, 2, 2, 3, 4][self.rng.below(6) as usize];
+        for c in 0..clauses {
+            let choice = self.rng.below(100);
+            match choice {
+                0..12 if c > 0 => text += &self.unwind(),
+                12..15 => text += &self.unwind(),
+                15..38 if c > 0 => text += &self.with(),
+                _ => {
+                    let optional = if choice >= 75 && c > 0 {
+                        "OPTIONAL "
+                    } else {
+                        ""
+                    };
+                    let patterns = if self.rng.chance(20) { 2 } else { 1 };
+                    let ps: Vec<String> = (0..patterns).map(|_| self.pattern()).collect();
+                    write!(text, "{optional}MATCH {}", ps.join(", ")).unwrap();
+                    if self.rng.chance(45) {
+                        write!(text, " WHERE {}", self.condition()).unwrap();
+                    }
+                    text.push(' ');
+                }
+            }
+        }
+        text + &self.ret(width)
+    }
 }
 
 fn random_query(seed: u64) -> String {
     let mut g = QueryGen {
         rng: Rng(seed | 1),
-        nodes: Vec::new(),
-        rels: Vec::new(),
+        ..QueryGen::default()
     };
     for _ in 0..4 {
         g.rng.next();
     }
-    let mut text = String::new();
-    // A few queries use constructs that standing queries recompute.
-    let unsupported = g.rng.below(14);
-    let clauses = if g.rng.chance(25) { 2 } else { 1 };
-    for c in 0..clauses {
-        let patterns = if g.rng.chance(25) { 2 } else { 1 };
-        let ps: Vec<String> = (0..patterns).map(|_| g.pattern()).collect();
-        let optional = if c > 0 && unsupported == 0 {
-            "OPTIONAL "
-        } else {
-            ""
-        };
-        write!(text, "{}MATCH {}", optional, ps.join(", ")).unwrap();
-        if g.rng.chance(45) {
-            write!(text, " WHERE {}", g.condition()).unwrap();
-        }
-        text.push(' ');
+    let parts = [1, 1, 1, 1, 1, 1, 2, 2, 3][g.rng.below(9) as usize];
+    if parts == 1 {
+        return g.part(None);
     }
-    match unsupported {
-        1 => text = text.replacen("]->", "*1..2]->", 1),
-        2 => {
-            if let Some(n) = g.node_var() {
-                write!(text, "WITH {n} ").unwrap();
-                g.nodes = vec![n];
-                g.rels.clear();
-            }
-        }
-        _ => {}
-    }
-    text.push_str(g.ret().trim_start());
-    text
+    let width = 1 + g.rng.below(2) as usize;
+    let between = g.rng.pick(&[" UNION ", " UNION ALL "]);
+    let texts: Vec<String> = (0..parts)
+        .map(|_| {
+            let mut own = QueryGen {
+                rng: Rng(g.rng.next() | 1),
+                ..QueryGen::default()
+            };
+            own.part(Some(width))
+        })
+        .collect();
+    texts.join(between)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -367,20 +594,23 @@ fn multiset_difference(
     old: &[Vec<Value>],
     new: &[Vec<Value>],
 ) -> (Vec<Vec<Value>>, Vec<Vec<Value>>) {
-    let mut used = vec![false; old.len()];
+    // By what they print, which equal rows have in common.
+    let mut left: HashMap<String, Vec<&Vec<Value>>> = HashMap::new();
+    for row in old {
+        left.entry(format!("{row:?}")).or_default().push(row);
+    }
     let mut added = Vec::new();
     for row in new {
-        match (0..old.len()).find(|&i| !used[i] && old[i] == *row) {
-            Some(i) => used[i] = true,
-            None => added.push(row.clone()),
+        let alike = left.get_mut(&format!("{row:?}"));
+        let found = alike.and_then(|rows| {
+            let i = rows.iter().rposition(|r| *r == row)?;
+            Some(rows.swap_remove(i))
+        });
+        if found.is_none() {
+            added.push(row.clone());
         }
     }
-    let mut removed: Vec<Vec<Value>> = old
-        .iter()
-        .zip(&used)
-        .filter(|(_, u)| !**u)
-        .map(|(r, _)| r.clone())
-        .collect();
+    let mut removed: Vec<Vec<Value>> = left.into_values().flatten().cloned().collect();
     added.sort_by(|x, y| row_order(x, y));
     removed.sort_by(|x, y| row_order(x, y));
     (added, removed)
@@ -520,8 +750,16 @@ fn check(label: &str, got: &Indexed, fresh: &Result<QueryResult, Error>) -> Resu
             if sq.row_count() != want.rows.len() {
                 return Err(format!("{label}: row_count {}", sq.row_count()));
             }
-            if sq.mode() == UpdateMode::Rebuild && sq.stats().reason.is_none() {
-                return Err(format!("{label}: a rebuild without a reason"));
+            let reason = sq.stats().reason.as_deref().unwrap_or_default();
+            if (sq.mode() == UpdateMode::Rebuild) == reason.is_empty() {
+                return Err(format!(
+                    "{label}: mode {:?} with reason {reason:?}",
+                    sq.mode()
+                ));
+            }
+            // (A bug that a rebuild would hide.)
+            if reason.contains("an error that a full evaluation does not") {
+                return Err(format!("{label}: {reason}"));
             }
             Ok(())
         }
@@ -868,29 +1106,10 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
     g.add_nodes(["a", "b", "c"]).unwrap();
     g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
     let base = g.commit("");
-    for (text, construct) in [
-        (
-            "MATCH (x) OPTIONAL MATCH (x)-->(y) RETURN x, y",
-            "OPTIONAL MATCH",
-        ),
-        (
-            "MATCH (x)-[*1..2]->(y) RETURN x, y",
-            "a variable-length relationship",
-        ),
-        ("MATCH (x) WITH x WHERE x.k IS NULL RETURN x", "WITH"),
-        ("UNWIND [1, 2] AS i MATCH (x) RETURN i, x", "UNWIND"),
-        (
-            "MATCH (x) RETURN x UNION MATCH (x)-->(y) RETURN y AS x",
-            "UNION",
-        ),
-        (
-            "MATCH (x) WHERE (x)-->() RETURN x",
-            "a pattern predicate or an EXISTS subquery",
-        ),
-        (
-            "MATCH (x)-[r]->(y), (y)-[r]->(z) RETURN x",
-            "a relationship variable bound twice",
-        ),
+    for text in [
+        "MATCH (x) WHERE (x)-->() RETURN x",
+        "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE y.k IS NULL } RETURN x",
+        "MATCH (x) RETURN x UNION MATCH (x)-->(y) WHERE (y)-->() RETURN y AS x",
     ] {
         let sq = standing(&base, text, UpdatePolicy::Dynamic);
         assert!(!sq.is_maintained(), "{text}");
@@ -901,9 +1120,298 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
         let next = sq.at(&w.commit("")).unwrap();
         assert_eq!(next.mode(), UpdateMode::Rebuild);
         let why = next.stats().reason.clone().unwrap();
-        assert!(why.contains(construct), "{text}: {why}");
+        assert!(
+            why.contains("a pattern predicate or an EXISTS subquery"),
+            "{text}: {why}"
+        );
         assert_fresh(&next);
     }
+}
+
+/// Every construct follows the same edits, one commit each.
+#[test]
+fn every_reading_clause_is_maintained() {
+    let mut g = Graph::directed();
+    for (i, id) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        let label = Value::from(["A", "B"][i % 2]);
+        g.add_node_with_attrs(id, [("k", Value::Int(i as i64)), ("label", label)])
+            .unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "c", 2), ("c", "a", 3), ("d", "d", 4)])
+        .unwrap();
+    let base = g.commit("");
+    let mut versions = Vec::new();
+    for edit in 0..14 {
+        match edit {
+            0 => g.add_edge("a", "c", 2).unwrap(),
+            1 => g.remove_edge("b", "c").unwrap(),
+            2 => g.add_edges([("e", "a", 1), ("c", "e", 9)]).unwrap(),
+            3 => g.set_node_attr("a", "k", 9).unwrap(),
+            4 => g.set_weight("c", "a", 7).unwrap(),
+            5 => g.remove_node("b").unwrap(),
+            6 => g.set_node_attr("c", "label", "B").unwrap(),
+            7 => g.add_node_with_attrs("b", [("k", Value::Int(2))]).unwrap(),
+            8 => g
+                .add_edges([("b", "a", 1), ("a", "b", 1), ("b", "b", 1)])
+                .unwrap(),
+            9 => g.set_edge_attr("a", "b", "type", "T").unwrap(),
+            10 => g.remove_node_attr("d", "k").unwrap(),
+            11 => g
+                .remove_edges([("a", "b"), ("a", "c"), ("e", "a")])
+                .unwrap(),
+            12 => g.set_node_attr("d", "k", 1).unwrap(),
+            _ => g.remove_nodes(["a", "d"]).unwrap(),
+        }
+        versions.push(g.commit(""));
+    }
+    for text in [
+        "MATCH (x) OPTIONAL MATCH (x)-->(y) RETURN x, y",
+        "MATCH (x) OPTIONAL MATCH (x)-->(y:B)-->(z) WHERE y.k < z.k RETURN x, y, z",
+        "OPTIONAL MATCH (x:A)-->(y:A) RETURN x, y",
+        "MATCH (x) OPTIONAL MATCH (x)-->(y) OPTIONAL MATCH (y)-->(z:B) RETURN x, y, z",
+        "MATCH (x) OPTIONAL MATCH (x)-->(y) MATCH (y)-->(z) RETURN x, y, z",
+        "MATCH (x) OPTIONAL MATCH (x)-->(y) RETURN x, count(y) AS n ORDER BY n DESC, x",
+        "MATCH (x)-[*1..2]->(y) RETURN x, y",
+        "MATCH (x)-[p*0..3]->(y) RETURN x, [r IN p | endNode(r).k] AS ks, size(p) AS n",
+        "MATCH (x)-[*]-(y:B) RETURN x, count(*) AS trails",
+        "MATCH (x)-->(y), (x)-[:T*2..]->(y) RETURN x, y",
+        "MATCH (x)-->(y) MATCH (y)-[*..2]->(z)-->(x) RETURN x, y, z",
+        "MATCH (x) UNWIND [x.k, 2] AS k RETURN x, k",
+        "UNWIND [1, 2, 9] AS k MATCH (x {k: k})-->(y) RETURN k, x, y",
+        "MATCH (x)-->(y) WITH x, collect(y) AS ys UNWIND ys AS y MATCH (y)-->(z) RETURN x, y, z",
+        "MATCH (x) WITH x AS y WHERE y.k > 1 MATCH (y)-->(z) RETURN y, z",
+        "MATCH (x)-->(y) WITH y, count(*) AS n, sum(x.k) AS s WHERE n > 1 RETURN y, n, s",
+        "MATCH (x)-->(y) WITH DISTINCT y MATCH (y)-->(z) RETURN y, z",
+        "MATCH (x) WITH x ORDER BY x.k DESC SKIP 1 LIMIT 2 MATCH (x)-->(y) RETURN x, y",
+        "MATCH (x) WITH x ORDER BY x.k LIMIT 3 WHERE x:B RETURN x, x.k AS k",
+        "MATCH (x) WITH x.k AS k, count(*) AS n WITH max(k) AS top, sum(n) AS all RETURN top, all",
+        "MATCH (x)-[r]->(y) WITH r ORDER BY weight(r) LIMIT 2 MATCH (z)-[r]->() RETURN z, r",
+        "MATCH (x:A) RETURN x UNION MATCH (x)-->(y) RETURN y AS x",
+        "MATCH (x:A) RETURN x.k AS k UNION ALL MATCH (x:B) RETURN x.k AS k ORDER BY k LIMIT 1",
+        "MATCH (x)-[r]->(y), (z)-[r]->(w) RETURN x, z",
+        "MATCH (x)-[r]->(y) MATCH (z)-[r]->(w) RETURN x, z",
+    ] {
+        let mut sq = standing(&base, text, UpdatePolicy::Dynamic);
+        assert!(sq.is_maintained(), "{text}");
+        assert_fresh(&sq);
+        let mut before = sq.result();
+        for v in &versions {
+            let next = sq.at(v).unwrap();
+            assert_eq!(next.mode(), UpdateMode::Incremental, "{text}");
+            assert_fresh(&next);
+            let after = next.result();
+            let feed = sq.changes(&next).unwrap();
+            check_changes(text, &feed, &before, &after).unwrap();
+            (sq, before) = (next, after);
+        }
+        assert_fresh(&sq.at(&versions[13]).unwrap());
+    }
+}
+
+/// One edit costs a few steps, whatever the size of the graph.
+#[test]
+fn updates_of_every_clause_cost_what_they_change() {
+    let n = 1000;
+    let ids: Vec<String> = (0..n).map(|i| format!("v{i:04}")).collect();
+    let mut g = Graph::directed();
+    for (i, id) in ids.iter().enumerate() {
+        g.add_node_with_attrs(id, [("k", Value::Int(i as i64))])
+            .unwrap();
+    }
+    for i in 0..n {
+        g.add_edge(&ids[i], &ids[(i + 1) % n], 1).unwrap();
+    }
+    let base = g.commit("ring");
+    g.add_edge(&ids[500], &ids[700], 1).unwrap();
+    g.remove_edge(&ids[600], &ids[601]).unwrap();
+    let next = g.commit("");
+    for text in [
+        "MATCH (a) OPTIONAL MATCH (a)-->(b) RETURN a, b",
+        "MATCH (a) OPTIONAL MATCH (a)-->(b) OPTIONAL MATCH (b)-->(c) RETURN a, b, c",
+        "MATCH (a)-[*1..3]->(b) RETURN a, b",
+        "MATCH (a)-[p*2]->(b)-->(c) RETURN a, c, size(p) AS n",
+        "MATCH (a) UNWIND [1, 2] AS i MATCH (a)-->(b) RETURN i, b",
+        "MATCH (a) WITH a AS b WHERE b.k >= 0 MATCH (b)-->(c) RETURN b, c",
+        "MATCH (a)-->(b) WITH b, count(*) AS n MATCH (b)-->(c) RETURN c, n",
+        "MATCH (a)-->(b) WITH b, count(*) AS n WHERE n > 0 MATCH (c)-->(b) RETURN c, n",
+        "MATCH (a) WITH a ORDER BY a.k SKIP 10 LIMIT 900 MATCH (a)-->(b) RETURN a, b",
+        "MATCH (a)-->(b) RETURN a UNION MATCH (a)-->(b) RETURN b AS a",
+        "MATCH (a)-->(b) RETURN a UNION ALL MATCH (a)-->(b) RETURN b AS a",
+    ] {
+        let sq = standing(&base, text, UpdatePolicy::Dynamic);
+        let moved = sq.at(&next).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental, "{text}");
+        assert_fresh(&moved);
+        let (all, some) = (sq.stats().work, moved.stats().work);
+        assert!(all >= 1000 && some <= 120, "{text}: {some} of {all}");
+        assert!(
+            moved.stats().copied_blocks <= 90,
+            "{text}: {:?}",
+            moved.stats()
+        );
+    }
+}
+
+/// The counters of an update that gives a node its first neighbor, counted by hand. The new edge is
+/// a seed on the new version (1), whose run tries the node `a` in both clauses, the edge and the
+/// node `b` (4). After the prefix with `a` alone nothing matches that did not change (`a` twice and
+/// the edge, 3), so it had a row of nulls on the previous version (`a`, 1).
+#[test]
+fn an_optional_match_trades_places_with_its_row_of_nulls() {
+    let mut g = Graph::directed();
+    g.add_nodes(["x", "y"]).unwrap();
+    let text = "MATCH (a) OPTIONAL MATCH (a)-->(b) RETURN a, b";
+    let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+    let null = |id: &str| vec![Value::from(id), Value::Null];
+    assert_eq!(rows(&sq), [null("x"), null("y")]);
+    g.add_edge("x", "y", 1).unwrap();
+    let next = sq.at(&g.commit("")).unwrap();
+    assert_eq!(rows(&next), [strs(&[&["x", "y"]]).remove(0), null("y")]);
+    let st = next.stats();
+    assert_eq!((st.seeds, st.delta_rows, st.work), (1, 2, 1 + 4 + 3 + 1));
+    assert_eq!((st.added_rows, st.removed_rows), (1, 1));
+    // A second neighbor changes nothing for the row of nulls; without both it comes back.
+    g.add_edge("x", "x", 1).unwrap();
+    let two = next.at(&g.commit("")).unwrap();
+    assert_eq!((two.row_count(), two.stats().delta_rows), (3, 1));
+    g.remove_edges([("x", "x"), ("x", "y")]).unwrap();
+    let none = two.at(&g.commit("")).unwrap();
+    assert_eq!(rows(&none), rows(&sq));
+    assert_eq!(none.stats().delta_rows, 3);
+}
+
+/// Cutting a chain in its middle: the lost trails are those through the edge, from each of the
+/// starts before it to each of the ends behind it.
+#[test]
+fn trails_are_lost_and_gained_through_any_of_their_edges() {
+    let mut g = Graph::directed();
+    g.add_nodes(["u", "v", "w", "x", "y"]).unwrap();
+    g.add_edges([("u", "v", 1), ("v", "w", 1), ("w", "x", 1), ("x", "y", 1)])
+        .unwrap();
+    let base = g.commit("");
+    g.remove_edge("v", "w").unwrap();
+    let cut = g.commit("");
+    for (hops, lost) in [
+        ("*", 6),
+        ("*1..2", 3),
+        ("*2..3", 4),
+        ("*4", 1),
+        ("*0..1", 1),
+    ] {
+        let text = format!("MATCH (a)-[{hops}]->(b) RETURN a, b");
+        let sq = standing(&base, &text, UpdatePolicy::Dynamic);
+        let moved = sq.at(&cut).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_fresh(&moved);
+        let st = moved.stats();
+        assert_eq!((st.delta_rows, st.removed_rows), (lost, lost), "{hops}");
+    }
+    // A node in the middle of a trail matters only if the query can read it.
+    let mut w = base.branch();
+    w.set_node_attr("w", "k", 1).unwrap();
+    let changed = w.commit("");
+    for (text, delta) in [
+        // The trail to it is lost, and the one from it lost and gained.
+        ("MATCH (a)-[*2]->(b) WHERE b.k IS NULL RETURN a, b", 1 + 2),
+        (
+            "MATCH (a)-[p*2]->(b) WHERE b.k IS NULL RETURN a, b",
+            1 + 2 + 2,
+        ),
+        (
+            "MATCH (a)-[p*2]->(b) RETURN [r IN p | endNode(r).k] AS ks",
+            2 * 3,
+        ),
+    ] {
+        let sq = standing(&base, text, UpdatePolicy::Dynamic);
+        let moved = sq.at(&changed).unwrap();
+        assert_fresh(&moved);
+        assert_eq!(moved.stats().delta_rows, delta, "{text}");
+    }
+}
+
+/// The `WHERE` of a paged `WITH` is evaluated for the rows of the page only.
+#[test]
+fn errors_behind_the_page_of_a_with_are_not_raised() {
+    let text = "MATCH (n) WITH n ORDER BY n.k DESC LIMIT 1 WHERE 10 / n.k > 1 RETURN n";
+    let mut g = Graph::directed();
+    for (id, k) in [("a", 5), ("b", 0)] {
+        g.add_node_with_attrs(id, [("k", Value::Int(k))]).unwrap();
+    }
+    let base = g.commit("");
+    let sq = standing(&base, text, UpdatePolicy::Dynamic);
+    assert!(sq.is_maintained());
+    assert_eq!(rows(&sq), strs(&[&["a"]]));
+    g.set_node_attr("a", "k", 20).unwrap();
+    let next = sq.at(&g.commit("")).unwrap();
+    assert_eq!(
+        (next.mode(), next.row_count()),
+        (UpdateMode::Incremental, 0)
+    );
+    // Now `b` is the first row.
+    g.set_node_attr("a", "k", -1).unwrap();
+    let target = g.commit("");
+    let fresh = query(&target, text, &no_params()).unwrap_err();
+    assert_eq!(next.at(&target).unwrap_err().to_string(), fresh.to_string());
+    assert!(fresh.to_string().contains("division by zero"), "{fresh}");
+}
+
+/// A row can move because the row that it goes on from moves, without a change of its own.
+#[test]
+fn regression_a_row_moves_with_the_row_it_goes_on_from() {
+    let mut g = Graph::directed();
+    for (id, k, label) in [("a", 1, "A"), ("b", 2, "B")] {
+        let attrs = [("k", Value::Int(k)), ("label", Value::from(label))];
+        g.add_node_with_attrs(id, attrs).unwrap();
+    }
+    let base = g.commit("");
+    g.set_node_attr("a", "k", 3).unwrap();
+    let next = g.commit("");
+    let ordered = "MATCH (n) WITH n ORDER BY n.k RETURN labels(n)[0] AS l";
+    for text in [
+        ordered.to_string(),
+        format!("{ordered} UNION MATCH (n:C) RETURN n.k AS l"),
+        "MATCH (n) WITH n ORDER BY n.k WITH labels(n)[0] AS l RETURN collect(l) AS all".into(),
+        "MATCH (n) WITH n ORDER BY n.k WITH DISTINCT labels(n)[0] AS l MATCH (m) RETURN l, m"
+            .into(),
+    ] {
+        let sq = standing(&base, &text, UpdatePolicy::Dynamic);
+        let moved = sq.at(&next).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_ne!(rows(&moved), rows(&sq), "{text}");
+        assert_fresh(&moved);
+    }
+}
+
+/// The standing matcher recurses per step: the longest query that it maintains runs on 1 MiB.
+#[test]
+fn the_longest_maintained_queries_fit_a_small_stack() {
+    let run = || {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+        let base = g.commit("");
+        g.add_edge("c", "a", 1).unwrap();
+        let next = g.commit("");
+        let group = |i: usize| {
+            format!("OPTIONAL MATCH (x {{k: x.k}})-[*1..2]->(y{i}:A) WITH * UNWIND [1] AS u{i} ",)
+        };
+        let nested: String = (0..31).map(group).collect();
+        let stages: String = (0..126)
+            .map(|i| format!("WITH DISTINCT x, {i} AS i "))
+            .collect();
+        for text in [
+            format!("MATCH (x) {nested}RETURN x, u0, y30"),
+            format!("MATCH (x)-->(y) {stages}RETURN x, i"),
+        ] {
+            let sq = standing(&base, &text, UpdatePolicy::Dynamic);
+            assert!(sq.is_maintained());
+            assert_fresh(&sq);
+            let moved = sq.at(&next).unwrap();
+            assert_fresh(&moved);
+        }
+    };
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    small.spawn(run).unwrap().join().unwrap();
 }
 
 /// What the commits changed is counted whether an update is maintained, refused by the policy or

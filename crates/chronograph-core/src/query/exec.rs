@@ -42,7 +42,7 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    fn new(names: Vec<String>) -> Self {
+    pub(crate) fn new(names: Vec<String>) -> Self {
         let slots = names
             .iter()
             .enumerate()
@@ -1105,21 +1105,9 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             super::matcher::probes::count_kept();
         }
         let slots = &self.plan.layouts[p.layout].slots;
-        let mut values = Vec::with_capacity(p.items.len());
-        for (e, _) in &p.items {
-            values.push(self.cx.eval(e, &Scope::new(row, slots), None)?);
-        }
-        if let Some(filter) = &p.filter {
-            let mut columns = HashMap::new();
-            name_columns(&p.items, &values, &mut columns);
-            let scope = Scope {
-                aliases: Some(&columns),
-                ..Scope::new(row, slots)
-            };
-            if truth(&self.cx.eval(filter, &scope, None)?, "WHERE")? != Some(true) {
-                return Ok(done);
-            }
-        }
+        let Some(values) = projected(self.cx, p, slots, row)? else {
+            return Ok(done);
+        };
         let Some(next) = p.next else {
             self.results.push(values);
             return Ok(if self.first_only { Flow::Stop } else { done });
@@ -1131,6 +1119,32 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         });
         Ok(Flow::Continue)
     }
+}
+
+/// The values that the projection `p`, which takes one row after the other, makes of `row`, unless
+/// its `WHERE` refuses them.
+pub(crate) fn projected<G: GraphView>(
+    cx: &Cx<'_, G>,
+    p: &ProjectOp,
+    slots: &Slots,
+    row: &Row,
+) -> Result<Option<Vec<V>>> {
+    let mut values = Vec::with_capacity(p.items.len());
+    for (e, _) in &p.items {
+        values.push(cx.eval(e, &Scope::new(row, slots), None)?);
+    }
+    if let Some(filter) = &p.filter {
+        let mut columns = HashMap::new();
+        name_columns(&p.items, &values, &mut columns);
+        let scope = Scope {
+            aliases: Some(&columns),
+            ..Scope::new(row, slots)
+        };
+        if truth(&cx.eval(filter, &scope, None)?, "WHERE")? != Some(true) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(values))
 }
 
 /// Sets `columns` to the projected values by column name.

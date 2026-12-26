@@ -11,8 +11,8 @@
 //! makes all of its checks on them, in the usual order, and takes them in ID order like it takes
 //! all nodes. So the matches are the same, in the same order, and so are the errors: a node is
 //! left out only if it fails the check in question, and only if none of the checks made before it
-//! can raise an error ([`Planner::sure`]). An operand whose own evaluation fails is not used either:
-//! trying the nodes then raises the error if any node gets that far.
+//! can raise an error ([`Planner::sure`]). An operand whose own evaluation fails is not used
+//! either: trying the nodes then raises the error if any node gets that far.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;

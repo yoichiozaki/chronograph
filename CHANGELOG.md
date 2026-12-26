@@ -145,18 +145,20 @@ Versioned knowledge graphs, live queries and exact optimization
   `version_id`, `snapshot`, `text`, `params`) whose `at(target)` evaluates only the matches that
   involve changed elements — delta queries seeded at every changed node and edge and every step of
   the patterns, in the style of Delta Generic Join — and whose `result` always equals `cg.query`
-  on the version, row for row and in order, errors included. Maintained: `MATCH` with
-  fixed-length patterns, `WHERE`, and `RETURN` with `DISTINCT`, aggregates (`count` and integer
-  `sum` through counts, the others recomputed for the groups whose matches changed), `ORDER BY`,
-  `SKIP` and `LIMIT`, across node, edge, weight, attribute, label and degree changes; other
-  constructs are evaluated from scratch on every version, with the reason. `changes(other)` and
+  on the version, row for row and in order, errors included. Every clause that reads is maintained
+  (#269; [decision 98](docs/decisions.md)): `MATCH` and `OPTIONAL MATCH` with relationships of fixed
+  and variable length, `WHERE`, `UNWIND`, `WITH` and `RETURN` with `DISTINCT`, aggregates (`count`
+  and integer `sum` through counts, the others recomputed for the groups whose matches changed),
+  `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`, across node, edge, weight, attribute, label
+  and degree changes. Queries with pattern predicates or `EXISTS` are evaluated from scratch on
+  every version, with the reason. `changes(other)` and
   `timeline(versions)` return `QueryChanges` change feeds (added and removed rows, a multiset
   difference) between any two versions. Results live in persistent B+ trees shared between
   versions; updates follow the conservative and dynamic policies and a work budget like the other
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. Eleven mutation controls for the delta rules and change feeds.
+  operations. 19 mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
