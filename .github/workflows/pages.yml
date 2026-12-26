@@ -1,19 +1,22 @@
 name: Pages
 
+# Builds the site and checks its pages in a browser, for pull requests too; only `main` is deployed.
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: pages-${{ github.event_name == 'pull_request' && github.ref || 'deployment' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    name: build the site and check it in a browser
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,11 +62,13 @@ jobs:
           node tests/site/resilience_lab_browser.mjs build/site
           node tests/site/ontology_studio_browser.mjs build/site
           node tests/site/constellation_browser.mjs build/site
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: build/site
 
   deploy:
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:

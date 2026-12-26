@@ -1,7 +1,8 @@
 """Self-check of the jobs in .github/workflows/ci.yml and macos.yml: every supported
 OS/architecture builds and installs all three wheel families of the release checklist (cp311-abi3,
 cp314-cp314t, cp315-abi3.abi3t) under a matching interpreter, Linux x86_64 and Windows keep every
-tested CPython version, and macOS runs all its checks on a single runner. A minimal reader of the
+tested CPython version, and macOS runs all its checks on a single runner. The site is built and
+checked in a browser for pull requests, and deployed from `main` only. A minimal reader of the
 workflows keeps this test dependency-free."""
 
 from __future__ import annotations
@@ -98,6 +99,20 @@ class WheelMatrix(unittest.TestCase):
         )
         assert listed, "the `macos` job lost its list of interpreters"
         self.assertLessEqual({v for _, v in macos_legs(self.macos["macos"])}, set(listed.group(1).split()))
+
+
+class Site(unittest.TestCase):
+    def test_pull_requests_check_the_site_and_do_not_deploy_it(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"(?m)^  pull_request:$")
+        pages = jobs("pages.yml")
+        self.assertEqual(set(pages), {"build", "deploy"})
+        checks = {f"node tests/site/{p.name} build/site" for p in (ROOT / "tests" / "site").glob("*_browser.mjs")}
+        self.assertGreaterEqual(len(checks), 3)
+        self.assertLessEqual(checks, commands(pages["build"]))
+        # Code of a pull request runs without the rights that a deployment has.
+        self.assertNotRegex(pages["build"], r"permissions:|environment:|if: github.event_name == 'pull_request'")
+        self.assertIn("    if: github.event_name != 'pull_request'\n", pages["deploy"])
 
 
 if __name__ == "__main__":

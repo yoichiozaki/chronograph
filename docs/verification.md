@@ -108,7 +108,7 @@ network of [Constellation](constellation.md) on the engine (`tests/site/constell
 headless browser checks of the three demos on a built site (`tests/site/ontology_studio_browser.mjs`,
 `tests/site/resilience_lab_browser.mjs` and `tests/site/constellation_browser.mjs`, with the harness
 they share in `tests/site/browser.mjs`) need a Chrome, Edge or Chromium. The Pages workflow runs them on the site
-it is about to deploy, with the runner's Chrome (`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing
+of every pull request and on the one it is about to deploy, with the runner's Chrome (`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing
 browser fails instead of skipping), after the playback logic on the report it has just computed.
 `CHRONOGRAPH_BROWSER_FLAGS` adds command-line flags of the browser: with `--disable-gpu` the
 processor draws, as on the runner, which has no graphics card. Locally they run by hand:
