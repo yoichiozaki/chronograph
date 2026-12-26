@@ -601,10 +601,34 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// An exact sum of `i128` values, `low + wraps · 2^128`: no intermediate result is lost, so only
+/// the total has to fit 128 bits, whatever the order of the additions (which follows the order in
+/// which an index met the values, and so differs between an updated and a fresh one).
+#[derive(Clone, Copy, Default)]
+struct ExactSum {
+    low: i128,
+    wraps: i64,
+}
+
+impl ExactSum {
+    fn add(&mut self, x: i128) {
+        let (low, wrapped) = self.low.overflowing_add(x);
+        self.low = low;
+        if wrapped {
+            self.wraps += if x < 0 { -1 } else { 1 };
+        }
+    }
+
+    fn total(self) -> Option<i128> {
+        (self.wraps == 0).then_some(self.low)
+    }
+}
+
 /// An aggregate's running value.
 enum Acc {
     Count(u64),
-    Sum(Option<i128>),
+    /// `None` once a value was undefined or not an integer.
+    Sum(Option<ExactSum>),
     Best {
         min: bool,
         best: Option<Term>,
@@ -616,7 +640,7 @@ impl Acc {
     fn new(f: AggFn) -> Self {
         match f {
             AggFn::Count => Acc::Count(0),
-            AggFn::Sum => Acc::Sum(Some(0)),
+            AggFn::Sum => Acc::Sum(Some(ExactSum::default())),
             AggFn::Min | AggFn::Max => Acc::Best {
                 min: f == AggFn::Min,
                 best: None,
@@ -629,12 +653,10 @@ impl Acc {
     fn add(&mut self, v: Option<Term>) {
         match self {
             Acc::Count(n) => *n += 1,
-            Acc::Sum(s) => {
-                *s = match (*s, v) {
-                    (Some(s), Some(Term::Int(x))) => s.checked_add(x),
-                    _ => None,
-                }
-            }
+            Acc::Sum(sum) => match (sum.as_mut(), v) {
+                (Some(s), Some(Term::Int(x))) => s.add(x),
+                _ => *sum = None,
+            },
             Acc::Best {
                 min,
                 best,
@@ -661,8 +683,10 @@ impl Acc {
     fn finish(self, dict: &mut Dict, copies: &mut u64) -> Result<Id> {
         Ok(match self {
             Acc::Count(n) => dict.intern(Term::Int(i128::from(n)), copies)?,
-            Acc::Sum(Some(s)) => dict.intern(Term::Int(s), copies)?,
-            Acc::Sum(None) => UNDEFINED,
+            Acc::Sum(s) => match s.and_then(ExactSum::total) {
+                Some(total) => dict.intern(Term::Int(total), copies)?,
+                None => UNDEFINED,
+            },
             Acc::Best {
                 best: Some(b),
                 undefined: false,

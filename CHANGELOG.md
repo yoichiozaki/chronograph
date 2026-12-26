@@ -269,6 +269,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Datalog** ([docs/datalog.md](docs/datalog.md)): a `sum` is exact in whatever order the values
+  are added. An intermediate total outside 128 bits used to lose the sum, on an updated index or on
+  a fresh one, depending on the order in which each had met the values (#328).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

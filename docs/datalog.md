@@ -137,9 +137,10 @@ assert types == ["ex:Animal", "ex:Cat", "ex:Mammal"]
   distinct assignments of the body's other variables (anonymous ones included): `count` counts
   them; `sum` adds the integer values of `E` (0 for a group without matches); `min` and `max`
   take the smallest and largest value in the order of values below (no value for a group without
-  matches). A `sum` that overflows or meets a value that is not an integer, and a `min` or `max`
-  that meets an expression without a value, have no value; a rule whose aggregate has no value
-  derives nothing for that group.
+  matches). A `sum` is exact in whatever order the values are added: only the total has to fit 128
+  bits, not the sums on the way to it. A `sum` whose total does not fit or that meets a value that
+  is not an integer, and a `min` or `max` that meets an expression without a value, have no value;
+  a rule whose aggregate has no value derives nothing for that group.
 - **Safety.** Every variable of a head, a negated atom, a test, a comparison or an aggregate's
   group must be bound by a positive atom, an assignment or an aggregate.
 - **Errors.** Syntax errors, unsafe rules, arity mismatches and negation or aggregation through

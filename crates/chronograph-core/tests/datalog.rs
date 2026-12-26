@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use chronograph_core::datalog::{Datalog, DatalogOptions, Step, StepKind, Term};
-use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms};
+use chronograph_core::{
+    BigInt, Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms,
+};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 
@@ -278,15 +280,15 @@ fn aggregate(db: &Db, f: Agg, e: &Option<E>, body: &[L], env: &Env) -> Option<Te
     match f {
         Agg::Count => Some(Term::Int(assignments.len() as i128)),
         Agg::Sum => {
-            let mut s: i128 = 0;
+            let mut s = BigInt::zero();
             for a in &assignments {
                 let m: Env = a.iter().cloned().collect();
                 match eval_expr(e.as_ref().unwrap(), &m)? {
-                    Term::Int(x) => s = s.checked_add(x)?,
+                    Term::Int(x) => s = &s + &BigInt::from(x),
                     _ => return None,
                 }
             }
-            Some(Term::Int(s))
+            s.to_i128().map(Term::Int)
         }
         Agg::Min | Agg::Max => {
             let mut vals = Vec::new();
@@ -1781,6 +1783,94 @@ fn arithmetic_is_exact_and_partial() {
         ),
         vec![vec![int(big * big * 2)]]
     );
+}
+
+/// Every order of `0..n`.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for p in permutations(n - 1) {
+        for at in 0..n {
+            let mut q = p.clone();
+            q.insert(at, n - 1);
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// The sums of an index moved from commit to commit and those of a fresh one must be the exact
+/// sum of the values, or no value where that does not fit 128 bits, whatever the order in which
+/// the values came and went: the additions may leave the range on the way.
+#[test]
+fn sums_are_exact_in_every_order() {
+    const MAX: i128 = i128::MAX;
+    const MIN: i128 = i128::MIN;
+    // `none` holds where the sum has no value, which is what a wrong sum changes downstream.
+    let program = "total(T) :- T = sum to_int(V) : { attr(_, \"val\", V) }.\n\
+                   none(\"none\") :- !total(_).";
+    let cases: [&[i128]; 7] = [
+        &[MAX, 1, -1],
+        &[MIN, -1, 1],
+        &[MAX, MAX, MIN, MIN],
+        &[MAX, MAX, MIN],
+        &[MIN, MIN, MAX],
+        &[MAX, 1],
+        &[MAX, MAX, MAX, MIN, 3],
+    ];
+    for values in cases {
+        for order in permutations(values.len()) {
+            let mut g = Graph::directed();
+            let mut present = BTreeSet::new();
+            let mut index = dynamic(&g.commit(""), program);
+            let mut check = |s: &Snapshot, present: &BTreeSet<usize>| {
+                index = index.at(s).unwrap();
+                assert_eq!(index.mode(), UpdateMode::Incremental);
+                let mut exact = BigInt::zero();
+                for &i in present {
+                    exact = &exact + &BigInt::from(values[i]);
+                }
+                let want: Vec<Vec<Term>> = exact
+                    .to_i128()
+                    .map(|x| vec![x.into()])
+                    .into_iter()
+                    .collect();
+                let what = format!("{values:?} in the order {order:?}, {present:?} present");
+                for d in [&index, &dynamic(s, program)] {
+                    assert_eq!(d.relation("total").unwrap(), want, "{what}");
+                    assert_eq!(
+                        d.count("none").unwrap(),
+                        usize::from(want.is_empty()),
+                        "{what}"
+                    );
+                }
+            };
+            let id = |i: usize| format!("n{i}");
+            // The values come one by one, then go and come back one by one across history cuts.
+            for &i in &order {
+                g.add_node(&id(i)).unwrap();
+                g.set_node_attr(&id(i), "val", values[i].to_string())
+                    .unwrap();
+                present.insert(i);
+                check(&g.commit(""), &present);
+            }
+            for &i in &order {
+                g.remove_node_attr(&id(i), "val").unwrap();
+                present.remove(&i);
+                let gone = g.commit("");
+                check(&gone, &present);
+                let cut = gone.without_history();
+                check(&cut, &present);
+                g = cut.branch();
+                g.set_node_attr(&id(i), "val", values[i].to_string())
+                    .unwrap();
+                present.insert(i);
+                check(&g.commit(""), &present);
+            }
+        }
+    }
 }
 
 #[test]

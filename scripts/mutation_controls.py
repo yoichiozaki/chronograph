@@ -4,7 +4,8 @@
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
-``crates/chronograph-core/tests/without_history.rs``, the core crate's unit tests (storage,
+``crates/chronograph-core/tests/without_history.rs``, Datalog's values in
+``crates/chronograph-core/tests/datalog.rs``, the core crate's unit tests (storage,
 arithmetic, RDF, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -613,6 +614,14 @@ MUTATIONS = [
         "datalog_aggregate_groups_follow_lost_matches",
     ),
     Mutation(
+        "a Datalog sum whose additions left 128 bits on the way and came back loses its total",
+        DATALOG,
+        "            self.wraps += if x < 0 { -1 } else { 1 };",
+        "            self.wraps += 1;",
+        "sums_are_exact_in_every_order",
+        target="datalog",
+    ),
+    Mutation(
         "the conservative Datalog policy maintains deletions without reporting a rebuild",
         DATALOG_API,
         "edb::first_deletion(meta, &names, target.is_multigraph(), used)",
@@ -1077,6 +1086,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         env=env,
         parse=verify.cargo_test_counts,
     )
+    base_datalog = runner.run(
+        "baseline: Datalog tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "datalog"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
     base_lib = runner.run(
         "baseline: core unit tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
@@ -1142,6 +1158,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline_wasm"] = base_wasm.status
     runner.extra["baseline_remote"] = base_remote.status
     runner.extra["baseline_history"] = base_history.status
+    runner.extra["baseline_datalog"] = base_datalog.status
     runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 

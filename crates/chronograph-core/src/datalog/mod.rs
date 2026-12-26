@@ -42,8 +42,10 @@
 //!   before the aggregate. The aggregate ranges over the distinct assignments of the body's
 //!   other variables (anonymous ones included): `count` counts them, `sum` adds the integer
 //!   values of `E` (0 for a group without matches), `min` and `max` take the smallest and
-//!   largest value in the order of [`Term`] (no value without matches). A sum that overflows
-//!   or meets a non-integer value, and a `min` or `max` with an undefined value, have no value.
+//!   largest value in the order of [`Term`] (no value without matches). A sum is exact in
+//!   whatever order the values are added (only the total has to fit 128 bits); one whose total
+//!   does not fit or that meets a non-integer value, and a `min` or `max` with an undefined
+//!   value, have no value.
 //! * **Safety.** Every variable of a head, a negated atom, a test, a comparison or an
 //!   aggregate's group must be bound by a positive atom, an assignment or an aggregate. Syntax,
 //!   safety, arity and stratification errors are [`Error::QuerySyntax`]
