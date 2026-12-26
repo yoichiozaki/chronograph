@@ -5,7 +5,7 @@
 //! with a directed cycle and with [`Error::RequiresDirected`] on an undirected graph.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
@@ -108,7 +108,10 @@ pub fn topological_generations(snapshot: &Snapshot) -> Result<Vec<Vec<Arc<str>>>
 }
 
 /// Every topological order in lexicographic order, at most `limit` of them (all when `None`).
-/// The number of orders can grow factorially with the graph.
+/// The number of orders can grow factorially with the graph, but each one takes at most
+/// `O((n + m) log n)`: the nodes that can come next are kept in an ordered set, which placing a
+/// node and taking it back change only at that node and its successors, and every partial order
+/// leads to a complete one.
 pub fn all_topological_sorts(
     snapshot: &Snapshot,
     limit: Option<usize>,
@@ -117,52 +120,44 @@ pub fn all_topological_sorts(
     require_dag(&g)?;
     let n = g.n();
     let limit = limit.unwrap_or(usize::MAX);
+    if n == 0 {
+        return Ok(vec![Vec::new(); limit.min(1)]);
+    }
     let mut indeg: Vec<usize> = (0..n).map(|v| g.inc(v).len()).collect();
-    let mut used = vec![false; n];
+    // The unplaced nodes whose predecessors are all placed.
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
     let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut out = Vec::new();
-    // Frames: the candidate scanned next at each depth.
-    let mut next_candidate: Vec<usize> = vec![0];
-    while let Some(&start) = next_candidate.last() {
-        if out.len() >= limit {
+    // The smallest node to try next after `order`.
+    let mut from = 0;
+    while out.len() < limit {
+        if let Some(&v) = ready.range(from..).next() {
+            ready.remove(&v);
+            order.push(v);
+            for &u in g.out(v) {
+                let u = u as usize;
+                indeg[u] -= 1;
+                if indeg[u] == 0 {
+                    ready.insert(u);
+                }
+            }
+            if order.len() == n {
+                out.push(to_ids(&g, order.iter().copied()));
+            }
+            from = 0;
+        } else if let Some(v) = order.pop() {
+            for &u in g.out(v) {
+                let u = u as usize;
+                if indeg[u] == 0 {
+                    ready.remove(&u);
+                }
+                indeg[u] += 1;
+            }
+            ready.insert(v);
+            from = v + 1;
+        } else {
             break;
         }
-        if order.len() == n {
-            out.push(to_ids(&g, order.iter().copied()));
-            next_candidate.pop();
-            if let Some(v) = order.pop() {
-                used[v] = false;
-                for &u in g.out(v) {
-                    indeg[u as usize] += 1;
-                }
-            }
-            continue;
-        }
-        match (start..n).find(|&v| !used[v] && indeg[v] == 0) {
-            Some(v) => {
-                if let Some(top) = next_candidate.last_mut() {
-                    *top = v + 1;
-                }
-                used[v] = true;
-                order.push(v);
-                for &u in g.out(v) {
-                    indeg[u as usize] -= 1;
-                }
-                next_candidate.push(0);
-            }
-            None => {
-                next_candidate.pop();
-                if let Some(v) = order.pop() {
-                    used[v] = false;
-                    for &u in g.out(v) {
-                        indeg[u as usize] += 1;
-                    }
-                }
-            }
-        }
-    }
-    if n == 0 && limit > 0 {
-        return Ok(vec![Vec::new()]);
     }
     Ok(out)
 }
@@ -742,6 +737,62 @@ mod tests {
         assert!(adj.iter().map(Vec::len).sum::<usize>() <= 4 * k);
         assert!(!is_d_separator(&s, &["p0000"], &["p0001"], &["z"]).unwrap());
         assert!(is_d_separator(&s, &["p0000"], &["p0001"], &[]).unwrap());
+    }
+
+    /// Against every permutation in lexicographic order. The search for the next node once began at
+    /// the first node of the graph in every step, which took quadratic time for a single order.
+    #[test]
+    fn topological_orders_match_brute_force() {
+        fn extend(
+            arcs: &[(usize, usize)],
+            n: usize,
+            order: &mut Vec<usize>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            if order.len() == n {
+                out.push(order.clone());
+            }
+            for v in 0..n {
+                let ready = arcs.iter().all(|&(u, x)| x != v || order.contains(&u));
+                if ready && !order.contains(&v) {
+                    order.push(v);
+                    extend(arcs, n, order, out);
+                    order.pop();
+                }
+            }
+        }
+        let mut rng = super::super::rng::Rng::new(304);
+        for round in 0..200 {
+            let n = rng.below(7) as usize;
+            // Arcs along a random order, so that index order is not topological.
+            let mut hidden: Vec<usize> = (0..n).collect();
+            rng.shuffle(&mut hidden);
+            let mut arcs = Vec::new();
+            for i in 0..n {
+                for j in i + 1..n {
+                    if rng.below(3) == 0 {
+                        arcs.push((hidden[i], hidden[j]));
+                    }
+                }
+            }
+            let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let mut g = Graph::directed();
+            g.add_nodes(names.iter().map(String::as_str)).unwrap();
+            g.add_edges(arcs.iter().map(|&(u, v)| (&*names[u], &*names[v], 1)))
+                .unwrap();
+            let s = g.commit("dag");
+            let mut want = Vec::new();
+            extend(&arcs, n, &mut Vec::new(), &mut want);
+            for limit in [None, Some(0), Some(1), Some(2), Some(5), Some(want.len())] {
+                let got: Vec<Vec<usize>> = all_topological_sorts(&s, limit)
+                    .unwrap()
+                    .iter()
+                    .map(|order| order.iter().map(|v| v.parse().unwrap()).collect())
+                    .collect();
+                let len = limit.unwrap_or(usize::MAX).min(want.len());
+                assert_eq!(got, want[..len], "round {round}, limit {limit:?}");
+            }
+        }
     }
 
     #[test]

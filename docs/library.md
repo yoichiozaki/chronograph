@@ -253,7 +253,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 | Function | Method | Cost |
 |---|---|---|
-| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle) | `O(n + m)`; all sorts output-sensitive with `limit` |
+| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle); all orders by backtracking, `limit` stops early | `O(m + n log n)`; all orders `O((n + m) log n)` for each one returned |
 | `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(n + m)` |
 | `transitive_closure`, `transitive_reduction` | Reachability per node (new snapshots) | `O(n m)` |
 | `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |

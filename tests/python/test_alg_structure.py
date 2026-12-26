@@ -235,11 +235,12 @@ class Dags(OracleCase):
             pairs = [("n00", "n05"), ("n03", "n11"), ("n02", "n02")]
             got = alg.all_pairs_lowest_common_ancestor(s, pairs)
             self.assertEqual(set(got), {p for p in pairs if alg.lowest_common_ancestor(s, *p) is not None})
-        small, sg = random_dag(1, 6, 7)
-        self.assertEqual(
-            sorted(alg.all_topological_sorts(small)), sorted(list(t) for t in nx.all_topological_sorts(sg))
-        )
-        self.assertEqual(alg.all_topological_sorts(small, limit=2), sorted(alg.all_topological_sorts(small))[:2])
+        for seed in range(20):
+            small, sg = random_dag(seed, 7, seed % 12)
+            orders = sorted(list(t) for t in nx.all_topological_sorts(sg))
+            self.assertEqual(alg.all_topological_sorts(small), orders)
+            for limit in (0, 1, 2, 50):
+                self.assertEqual(alg.all_topological_sorts(small, limit=limit), orders[:limit])
         cyc = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a")])
         self.assertFalse(alg.is_directed_acyclic_graph(cyc))
         with self.assertRaises(cg.NotAcyclicError):
