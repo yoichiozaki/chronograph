@@ -128,7 +128,7 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists `[1, 2]` and maps `{k: 1}`.
   `$name` is a parameter from `params` (any attribute value, or `None`).
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
-  between backquotes: ``n.`zip code` AS `Zip code` ``.
+  between backquotes: `` n.`zip code` AS `Zip code` ``.
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
   `list[i]` an element (negative from the end; `null` out of range).
 - **Operators** by precedence: `OR`, `XOR`, `AND`, `NOT`, comparisons (`=`, `<>` or `!=`, `<`,

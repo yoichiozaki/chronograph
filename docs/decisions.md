@@ -1974,3 +1974,27 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+102. **`MERGE` creates only what it finds again, and the engine has no names of its own (0.5, #465,
+     #473, #474, #477).** A second review of the query language found a lookup that took a list with a
+     node in it for a value without an order, a standing query that hid a column behind a name that it had
+     made up, a `MERGE` that created the same node for every row, and a `DELETE` that refused a target
+     for what the target leaves out.
+     - **`MERGE` refuses a value that does not equal itself.** A pattern matches where a property equals its
+       value, and null, NaN and every list or map that holds one of them equal nothing. The openCypher TCK
+       wants an error for null (`MergeReadOwnWrites`); Neo4j has one for null and NaN, and cannot store a
+       list with a null. Attributes can hold such lists and maps here, so the rule is the equality of the
+       matcher and no list of values. A property that a pattern gives two different values falls under it,
+       too. Rejected: an equality for `MERGE` alone in which null is null (it would find what a `MATCH` with
+       the same map does not), and creating such an element once per statement (the next one would create
+       it again).
+     - **A range over lists looks at every list.** A comparison of two lists is decided by their first items
+       that differ, and is null where these have no order, while the index, like `ORDER BY`, puts all values
+       in one. So the lists below another one are no run of the index. That they are lists is all that is
+       sure, and enough to leave out the other nodes.
+     - **What the engine computes ahead belongs to an expression, not to a name.** Between backquotes a name
+       can have any characters, so every name that the engine makes up can be one of the user's. Rejected:
+       reserved names (a valid query would fail, or run slower, for what it calls a column).
+     - **A check of the form refuses only what no row could do.** The TCK wants `DELETE 1 + 1` refused before
+       the statement runs. What an expression takes of a list is another matter: only the row shows it. Each
+       random target of the test is compared with the same expression behind a `WITH`, where the check
+       cannot see it.
