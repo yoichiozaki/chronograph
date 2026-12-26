@@ -791,8 +791,9 @@ abandoned incremental attempt as well as the rebuild's.
   file; anything but a snapshot is a `TypeError` and leaves the file alone. `load(path)` reads it
   back.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
-  `copy.copy` and `copy.deepcopy` of snapshots, indexes and diffs return the same object
-  (they are immutable). `Graph`, `Paths` and `Components` cannot be pickled.
+  `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes and exact optimization
+  results return the same object (they are immutable), also inside a container. Of these, only
+  snapshots and [diffs](#changes-and-merges) pickle; a workspace does not either (`TypeError`).
 
 ## Repositories
 

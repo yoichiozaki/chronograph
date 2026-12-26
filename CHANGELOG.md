@@ -275,6 +275,11 @@ Versioned knowledge graphs, live queries and exact optimization
   ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots)). Changing a list or dict in
   `StandingQuery.result`, in an exact optimization result or in `MergeConflictError.conflicts` no
   longer changes what the object returns afterwards (#349).
+- **Python: objects that wrap native ones.** `copy.deepcopy` works for an `ontology.Reasoner` and for
+  the results of `linear_program` and `multicommodity_flow`, and like `copy.copy` returns the same
+  object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
+  of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
+  name the public class, and `ontology.SKOS` is exported (#350).
 - **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
   because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
   a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).

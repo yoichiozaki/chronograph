@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import array
 import copy
+import inspect
 import os
 import pickle
 import tempfile
 import unittest
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import chronograph as cg
+from chronograph import algorithms, ontology, rdf, shacl
 
 if TYPE_CHECKING:
     from typing_extensions import Buffer
@@ -113,22 +115,45 @@ class Pickling(unittest.TestCase):
                 self.assertIsInstance(t, cg.Snapshot)
                 self.assertEqual((t.nodes(), t.edges(), t.message), (s.nodes(), s.edges(), s.message))
 
+    def indexes(self) -> list[Any]:
+        """One index of every kind."""
+        s, u = sample(), sample(directed=False)
+        zoo = rdf.parse("<http://ex/a> <http://ex/p> <http://ex/b> .", "nt")
+        shapes = shacl.Shapes("<http://ex/S> <http://www.w3.org/ns/shacl#targetNode> <http://ex/a> .", "nt")
+        return [
+            *(cg.sssp(s, "a"), cg.strong_components(s), cg.max_flow(s, "a", "b"), cg.dominators(s, "a")),
+            *(cg.connectivity(u), cg.triangles(u), cg.core_numbers(u), cg.spanning_forest(u)),
+            *(cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: len(node))),
+            *(cg.datalog(s, "r(X) :- node(X)."), cg.standing_query(s, "MATCH (n) RETURN n")),
+            *(ontology.reasoner(zoo), shacl.validator(zoo, shapes)),
+        ]
+
     def test_immutable_objects_copy_to_themselves(self) -> None:
-        s = sample(directed=False)
-        objects: list[object] = [s, cg.sssp(s, "a"), cg.connectivity(s), cg.diff(s, s)]
-        objects += [cg.strong_components(sample()), cg.triangles(s), cg.core_numbers(s), cg.max_flow(s, "a", "b")]
-        objects += [cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: len(node))]
+        s = sample()
+        built = self.indexes()
+        # Every exported class that follows versions is an index.
+        exported = {getattr(m, name) for m in (cg, ontology, shacl) for name in m.__all__}
+        self.assertEqual({type(i) for i in built}, {c for c in exported if inspect.isclass(c) and hasattr(c, "at")})
+        moved = [i.at(i.snapshot.branch().commit("next")) for i in built]
+        dynamic = [i.with_policy("dynamic") for i in moved if hasattr(i, "with_policy")]
+        objects = [*built, *moved, *dynamic, s, cg.diff(s, s), shacl.validator(built[-2].snapshot, built[-1].shapes)]
+        objects += [built[-1].shapes, algorithms.linear_program([1], [([1], ">=", 1)])]
+        objects += [algorithms.multicommodity_flow(s, [("a", "b")])]
         for obj in objects:
-            with self.subTest(kind=type(obj).__name__):
+            with self.subTest(kind=type(obj).__name__, mode=getattr(obj, "mode", None)):
                 self.assertIs(copy.copy(obj), obj)
                 self.assertIs(copy.deepcopy(obj), obj)
-                self.assertIs(copy.deepcopy([obj])[0], obj)
+                self.assertIs(copy.deepcopy({"scenario": [obj]})["scenario"][0], obj)
 
     def test_indexes_and_graphs_do_not_pickle(self) -> None:
-        s = sample()
-        for obj in (cg.Graph(), cg.sssp(s, "a")):
-            with self.subTest(kind=type(obj).__name__), self.assertRaises(TypeError):
-                pickle.dumps(obj)
+        objects = [cg.Graph(), *self.indexes(), algorithms.linear_program([1])]
+        objects += [objects[-2].shapes, algorithms.multicommodity_flow(sample(), [("a", "b")])]
+        for obj in objects:
+            # The error names the class that the user knows, not a native object inside.
+            name = type(obj).__name__
+            message = rf"^cannot pickle '(chronograph\.([a-z]+\.)?)?{name}' object$"
+            with self.subTest(kind=name), self.assertRaisesRegex(TypeError, message):
+                pickle.dumps([obj])
 
 
 class Files(unittest.TestCase):

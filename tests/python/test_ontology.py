@@ -532,7 +532,10 @@ PREFIX rdfs: <{RDFS}>
         self.assertIn((EX + "tom", TYPE, EX + "Animal"), r)
         self.assertIn(rdf.Triple(EX + "rex", TYPE, EX + "Dog"), r.inferred())
         self.assertNotIn((EX + "tom", TYPE, EX + "Dog"), r)
-        self.assertNotIn("not a triple", r)
+        others: list[object] = ["not a triple", None, 3, (), (EX + "tom", TYPE), (EX + "tom", TYPE, None), (1, 2, 3)]
+        others += [(EX + "tom", TYPE, EX + "Animal", None), [EX + "tom", TYPE, EX + "Animal"], cg.diff(self.s, self.s)]
+        for other in others:
+            self.assertNotIn(other, r)
         self.assertEqual(r.unsatisfiable_classes(), [EX + "CatDog"])
         self.assertEqual(r.inconsistencies(), [])
         self.assertEqual(r.superclasses(EX + "Cat"), [EX + "Animal", EX + "Cat", EX + "Mammal"])

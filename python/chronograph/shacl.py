@@ -25,7 +25,7 @@ Example::
 from __future__ import annotations
 
 import os
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, NoReturn, TypedDict
 
 from chronograph._native import Snapshot, _shacl_shapes, _shacl_validator, _ShaclShapes, _ShaclValidator
 from chronograph.rdf import Format, Source, _read
@@ -135,6 +135,9 @@ class Shapes:
     def __deepcopy__(self, memo: object) -> Shapes:
         return self
 
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'Shapes' object")
+
     def __repr__(self) -> str:
         return f"Shapes(shapes={self.shape_count}, targeted={len(self.targeted_shapes)})"
 
@@ -153,6 +156,8 @@ class Validator:
 
     def __init__(self, native: _ShaclValidator) -> None:
         """Wraps a native validator; use :func:`validator` to create one."""
+        if not isinstance(native, _ShaclValidator):
+            raise TypeError("create validators with chronograph.shacl.validator()")
         self._native = native
 
     @property
@@ -244,6 +249,9 @@ class Validator:
 
     def __deepcopy__(self, memo: object) -> Validator:
         return self
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'Validator' object")
 
     def __repr__(self) -> str:
         return (

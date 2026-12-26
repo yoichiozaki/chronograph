@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, TypeAlias
 
 from chronograph._native import (
     Snapshot,
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from chronograph._native import DatalogStats
 
 __all__ = [
+    "SKOS",
     "Conflict",
     "Correspondence",
     "Evaluation",
@@ -145,6 +146,8 @@ class Reasoner:
     __slots__ = ("_native",)
 
     def __init__(self, native: _Reasoner) -> None:
+        if not isinstance(native, _Reasoner):
+            raise TypeError("create reasoners with chronograph.ontology.reasoner()")
         self._native = native
 
     @property
@@ -199,9 +202,9 @@ class Reasoner:
         return self._native.contains(*_triple(triple))
 
     def __contains__(self, triple: object) -> bool:
-        if not isinstance(triple, tuple):
+        if not isinstance(triple, tuple) or len(triple) != 3 or not all(isinstance(term, str) for term in triple):
             return False
-        return self.contains(triple)  # type: ignore[arg-type]
+        return self.contains(triple)
 
     def classes(self) -> list[str]:
         """The named classes: IRIs typed as classes or used in class axioms, sorted."""
@@ -275,6 +278,15 @@ class Reasoner:
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Reasoner:
         """The same reasoner with another update policy for future :meth:`at` calls."""
         return Reasoner(self._native.with_policy(policy))
+
+    def __copy__(self) -> Reasoner:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Reasoner:
+        return self
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'Reasoner' object")
 
     def __repr__(self) -> str:
         return (

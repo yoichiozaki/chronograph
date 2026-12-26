@@ -699,6 +699,14 @@ class Interpreter(unittest.TestCase):
         for call in calls:
             with self.assertRaisesRegex(TypeError, "cannot create"):
                 call()
+        for cls, name in (
+            (cg.StandingQuery, "chronograph.standing_query"),
+            (ontology.Reasoner, "chronograph.ontology.reasoner"),
+            (shacl.Validator, "chronograph.shacl.validator"),
+        ):
+            for wrong in (None, "MATCH (n) RETURN n", cg.Graph().commit()):
+                with self.assertRaisesRegex(TypeError, rf"^create .* with {name}\(\)$"):
+                    cls(wrong)  # type: ignore[arg-type]
         s = cg.from_edges([("a", "b")], directed=False)
         assert_type(s, cg.Snapshot)
         assert_type(cg.sssp(s, "a"), cg.Paths)
