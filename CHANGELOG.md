@@ -291,6 +291,11 @@ Versioned knowledge graphs, live queries and exact optimization
   that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
   where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
   run into each other there (#383).
+- **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
+  into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
+  first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with
+  buttons, keys and a cell for each neighbor; the page says what made the version on display, and a
+  branch starts from exactly that one (#416).
 
 ## 0.4.0 — unreleased
 

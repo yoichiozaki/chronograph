@@ -17,6 +17,9 @@ const CURVES = 40;
 /** The branch is compared with the network as it is, and all tables with new ones, this often. */
 const COMPARE = 200;
 const CHECK = 1000;
+/** While the network stands still, the page gets this many versions before and after the one on
+ * display. */
+const AROUND = 64;
 
 let cg;
 let network;
@@ -81,6 +84,9 @@ function frame() {
   const message = {
     type: "frame",
     time: network.clock,
+    version: network.version,
+    first: line.first,
+    last: line.last,
     live: network.live,
     playing: network.playing,
     speed: network.speed,
@@ -93,7 +99,7 @@ function frame() {
       time: l.time,
       oldest: l.oldest,
       begin: l.begin,
-      lost: l.losses.filter((loss) => loss.time <= network.clock).length,
+      lost: l.failed(l === line ? network.version : l.versionAt(network.clock), network.clock),
       cut: l.old?.cut ?? 0,
       cutOff: l.cutOff,
     })),
@@ -105,10 +111,11 @@ function frame() {
     opened: network.view?.opened ?? null,
     comparison: network.branch !== null && network.live ? comparison : null,
   };
+  if (!network.playing) [message.change, message.around] = [network.change(), network.around(AROUND)];
   const transfer = [];
   if (changed || time - sent.table > TABLE) {
     message.table = network.read(network.table());
-    message.lost = line.losses.length ? lostAt(line, network.clock) : null;
+    message.lost = line.losses.length ? lost(line) : null;
     transfer.push(message.table.latency.buffer, message.table.next.buffer);
     sent.table = time;
   }
@@ -130,11 +137,11 @@ function frame() {
   postMessage(message, transfer);
 }
 
-/** Which satellites a line has lost at a moment (1), by number. */
-function lostAt(line, time) {
-  const lost = new Uint8Array(network.net.satellites);
-  for (const loss of line.losses) if (loss.time <= time) lost[loss.satellite] = 1;
-  return lost;
+/** Which satellites are lost in the version on display (1), by number. */
+function lost(line) {
+  const out = new Uint8Array(network.net.satellites);
+  for (const { satellite } of line.losses.slice(0, line.failed(network.version, network.clock))) out[satellite] = 1;
+  return out;
 }
 
 const commands = {
@@ -164,6 +171,12 @@ const commands = {
   },
   seek({ time }) {
     network.seek(time);
+  },
+  open({ version }) {
+    network.open(version);
+  },
+  step({ by }) {
+    network.open(network.version + by);
   },
   show({ line }) {
     network.show(line);

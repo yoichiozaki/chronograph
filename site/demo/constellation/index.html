@@ -103,7 +103,16 @@
     </div>
     <div class="strip-wrap">
       <p class="strip-title"><span id="strip-title"></span><small>bars: links that come or go, per second</small></p>
-      <canvas id="strip" tabindex="0" role="slider" aria-label="Moment on display" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
+      <canvas id="strip" tabindex="0" role="slider" aria-label="Moment on display" aria-describedby="keys" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
+      <p class="sr" id="keys">The arrow keys go by a second, Page Up and Page Down by 15 seconds, comma and period by one version.</p>
+      <div class="versions" role="group" aria-label="Single versions">
+        <button type="button" id="back" aria-label="Previous version" title="Previous version (key , on the timeline)">‹</button>
+        <label>version <input type="number" id="version" min="0" max="0" step="1" value="0"></label>
+        <span>of <span id="newest">0</span></span>
+        <button type="button" id="forth" aria-label="Next version" title="Next version (key . on the timeline)">›</button>
+        <p id="change"></p>
+        <canvas id="cells" aria-hidden="true"></canvas>
+      </div>
     </div>
   </section>
   <p class="sr" id="say" role="status"></p>

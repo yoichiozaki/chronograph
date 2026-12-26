@@ -3,9 +3,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Constellation, inFibre, overGround } from "./orbits.js";
+import { APPEARS, CHANGES, Constellation, inFibre, overGround } from "./orbits.js";
 import { Globe } from "./globe.js";
-import { Strip, clockText } from "./strip.js";
+import { FAILS } from "./history.js";
+import { Cells, Strip, clockText } from "./strip.js";
 
 const SECOND = 1_000_000;
 const PLAY = "M8 5v14l11-7z";
@@ -47,6 +48,9 @@ const planeWith = (satellite) => net.planeOf.flatMap((plane, i) => (plane === ne
 const worker = new Worker(new URL("worker.js", import.meta.url), { type: "module" });
 const send = (type, fields = {}) => worker.postMessage({ type, ...fields });
 const strip = new Strip($("strip"));
+const cells = new Cells($("cells"));
+/** The width of the cell of a version in CSS pixels: more for fingers. */
+const CELL = matchMedia("(pointer: coarse)").matches ? 18 : 10;
 let globe = null;
 try {
   globe = new Globe($("globe"), net, earth.land);
@@ -116,6 +120,19 @@ function play(on) {
 function seek(time) {
   play(false);
   send("seek", { time });
+}
+
+/** Shows a single version by its number, or the one `by` numbers further. What made it is read out. */
+let unspoken = null;
+function open(version) {
+  play(false);
+  unspoken = frame?.version;
+  send("open", { version });
+}
+function step(by) {
+  play(false);
+  unspoken = frame?.version;
+  send("step", { by });
 }
 
 function lose(losses, text) {
@@ -199,6 +216,11 @@ function fit() {
   dirty = true;
 }
 new ResizeObserver(fit).observe(app);
+// The cells get the room that the numbers beside them leave.
+new ResizeObserver(([{ contentRect: { width, height } }]) => {
+  cells.resize(width, height, devicePixelRatio || 1, CELL);
+  dirty = true;
+}).observe($("cells"));
 
 function drawRoutes() {
   const color = frame.shown ? BRANCH : ROUTE;
@@ -370,11 +392,40 @@ addEventListener("keydown", (event) => event.key === "Escape" && hideCard());
     if (!frame) return;
     const by = { ArrowLeft: -1, ArrowRight: 1, ArrowDown: -1, ArrowUp: 1, PageDown: -15, PageUp: 15 }[event.key];
     if (by) seek(frame.time + by * SECOND);
+    else if (event.key === ",") step(-1);
+    else if (event.key === ".") step(1);
     else if (event.key === "Home") seek(0);
     else if (event.key === "End") seek(Number.MAX_SAFE_INTEGER);
     else if (event.key === " " || event.key === "Enter") play(!playing);
     else return;
     event.preventDefault();
+  });
+}
+
+// Single versions: buttons, a number, and a cell for each around the one on display.
+
+/** Somebody is writing a number. */
+let typing = false;
+{
+  $("back").onclick = () => step(-1);
+  $("forth").onclick = () => step(1);
+  const field = $("version");
+  field.oninput = () => (typing = true);
+  field.onblur = () => (typing = false);
+  field.onchange = () => {
+    typing = false;
+    if (field.value !== "") open(Number(field.value));
+  };
+  const canvas = $("cells");
+  const under = (event) => cells.at(event.clientX - canvas.getBoundingClientRect().left);
+  canvas.addEventListener("pointermove", (event) => {
+    const version = under(event);
+    canvas.style.cursor = version === null ? "" : "pointer";
+    canvas.title = version === null ? "" : `Version ${number.format(version)}`;
+  });
+  canvas.addEventListener("click", (event) => {
+    const version = under(event);
+    if (version !== null) open(version);
   });
 }
 
@@ -388,12 +439,16 @@ const COLORS = {
   text: "#94a1b8",
   live: "#e9eef7",
   head: "#7cc4ff",
+  appear: "#72ffcc",
+  vanish: "#ff4d40",
+  change: "#6d8fc7",
 };
 
 function drawStrip() {
   const end = Math.max(...frame.lines.map((l) => l.time));
   const lines = curves.map((curve, i) => ({ curve, begin: frame.lines[i]?.begin ?? 0, end: frame.lines[i]?.time ?? end }));
   strip.draw({ from: end - WINDOW * SECOND, to: end, clock: frame.time, lines, shown: frame.shown, activity, live: frame.live }, COLORS);
+  cells.draw(frame.around ?? null, frame.version, COLORS);
 }
 
 // --- Numbers
@@ -444,7 +499,7 @@ function drawNumbers() {
     write($("rate-unit"), `versions per second, ${mode === "refresh" ? "with routes up to 15 seconds old" : "each with exact routes"}`);
   } else {
     write($("rate"), number.format(frame.kept));
-    write($("rate-unit"), "versions can be opened: drag the timeline");
+    write($("rate-unit"), "versions can be opened, by time or by number");
   }
   // The same on the stage, where the panel is not beside it.
   write($("pulse"), $("rate").textContent);
@@ -463,8 +518,10 @@ function drawNumbers() {
   const warm = mode === "recompute" || performance.now() - since > WARM;
   const slow = playing && frame.live && warm && !full && frame.achieved < 0.9 * frame.speed;
   write($("pace"), !playing ? "paused" : full ? `${pace} times real time` : slow ? `only ${pace}× on this machine` : `${frame.speed} times real time`);
+  if (frame.live && document.activeElement === $("live")) $("play").focus();
   $("live").disabled = frame.live;
   write($("live"), frame.live ? "live" : "to the newest");
+  drawVersion();
 
   const cost = strong(micro(stats.perVersion));
   if (mode === "follow") {
@@ -484,15 +541,47 @@ function drawNumbers() {
 
   const title = [strong(`${nameOf(frame.source)} to ${nameOf(frame.target)}`), ", latency at every version"];
   if (lines.length > 1) title.push(": ", strong("as it is", line ? COLORS.other : COLORS.line), " and ", strong("with the failures", COLORS.branch));
-  if (!frame.live && frame.opened !== null) title.push(`. This version was opened in ${frame.opened < 1 ? "less than a millisecond" : `${Number(frame.opened.toFixed(1))} ms`}.`);
-  else if (!playing) title.push(". Drag to open any version.");
+  if (!frame.live && frame.opened !== null) title.push(`. Version ${number.format(frame.version)} was opened in ${frame.opened < 1 ? "less than a millisecond" : `${Number(frame.opened.toFixed(1))} ms`}.`);
+  else if (!playing) title.push(". Drag to go back.");
   write($("strip-title"), ...title);
 
   const slider = $("strip");
   slider.setAttribute("aria-valuemin", Math.floor(lines[line].oldest / SECOND));
   slider.setAttribute("aria-valuemax", Math.ceil(lines[line].time / SECOND));
   slider.setAttribute("aria-valuenow", Math.round(frame.time / SECOND));
-  slider.setAttribute("aria-valuetext", `${clockText(frame.time)}${frame.live ? ", live" : ""}`);
+  slider.setAttribute("aria-valuetext", `${clockText(frame.time)}, version ${number.format(frame.version)}${frame.live ? ", live" : ""}`);
+}
+
+/** The number of the version on display, and what made it. */
+function drawVersion() {
+  const { version, first, last, change } = frame;
+  const field = $("version");
+  [field.min, field.max] = [first, last];
+  if (!typing && !(frame.playing && document.activeElement === field)) field.value = version;
+  write($("newest"), number.format(last));
+  // Not `disabled`, which would take the focus away at the ends.
+  $("back").setAttribute("aria-disabled", version <= first);
+  $("forth").setAttribute("aria-disabled", version >= last);
+  if (!change) {
+    write($("change"), "Pause to go from one version to the next.");
+    return;
+  }
+  const { time, place, of, kind } = change;
+  const what = describe(change);
+  const when = kind === null ? "" : ` at ${clockText(time, 6)}${of > 1 ? `, ${place} of ${of} in this microsecond` : ""}`;
+  write($("change"), strong(what), when);
+  if (unspoken !== null && unspoken !== version) {
+    say(`Version ${number.format(version)}: ${what}${when}`);
+    unspoken = null;
+  }
+}
+
+function describe({ kind, a, b, before, after, links }) {
+  if (kind === null) return "The launch";
+  if (kind === FAILS) return `${net.ids[a]} fails with ${links === 1 ? "1 link" : `${links} links`}`;
+  const link = `${net.ids[a]} – ${net.ids[b]}`;
+  if (kind === APPEARS) return `${link} appears, ${ms(after)} ms`;
+  return kind === CHANGES ? `${link}: ${ms(before)} → ${ms(after)} ms` : `${link} disappears`;
 }
 
 function drawBranch() {

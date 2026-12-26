@@ -5,6 +5,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { Curve, FAILS, Log } from "./history.js";
 import { APPEARS, CHANGES, DISAPPEARS, Cursor, STEP } from "./orbits.js";
 
 const SECOND = 1_000_000; // µs of network time
@@ -23,45 +24,6 @@ export const MODES = ["follow", "recompute", "refresh"];
 
 const OPS = { [APPEARS]: "add_edge", [CHANGES]: "set_weight", [DISAPPEARS]: "remove_edge" };
 const NOWHERE = 0xffff;
-
-/** A step function of time: `values[i]` holds from `times[i]` on; `null` means unreachable. */
-export class Curve {
-  constructor() {
-    this.times = [];
-    this.values = [];
-  }
-  push(time, value) {
-    if (this.values.length && this.values.at(-1) === value) return;
-    this.times.push(time);
-    this.values.push(value);
-  }
-  /** Forgets what is over before `time`. */
-  trim(time) {
-    let keep = 0;
-    while (keep + 1 < this.times.length && this.times[keep + 1] <= time) keep++;
-    // Dropping a few entries at a time would copy the arrays again and again.
-    if (keep > 256 || (keep && keep * 2 > this.times.length)) {
-      this.times.splice(0, keep);
-      this.values.splice(0, keep);
-    }
-  }
-  /** The value at `time`, `undefined` before the first entry. */
-  at(time) {
-    let [low, high] = [0, this.times.length];
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (this.times[middle] <= time) low = middle + 1;
-      else high = middle;
-    }
-    return low ? this.values[low - 1] : undefined;
-  }
-  copy() {
-    const out = new Curve();
-    out.times = this.times.slice();
-    out.values = this.values.slice();
-    return out;
-  }
-}
 
 /** The routes of a table that is not kept up to date: what became of them since it was computed. */
 class OldTable {
@@ -128,25 +90,32 @@ function add(map, key, value) {
 
 /** One line of versions: the network as the orbits make it, or a branch in which satellites are
  * lost. It holds the version at `time`, the route table there, and the last versions of the
- * finished stretches of its history, from which every version in between can be opened. */
+ * finished stretches of its history, from which every version in between can be opened: the log of
+ * a stretch says which change made which version, and when. */
 class Line {
-  constructor(network, { head, time, from, stretches = [], losses = [], curves }) {
+  constructor(network, { head, time, log = new Log(time, 0), stretches = [], floor = 0, losses = [], known = 0, curves }) {
     this.network = network;
     this.head = head;
     this.time = time;
-    /** When the history of `head` starts. */
-    this.from = from;
+    /** The changes since the history of `head` starts, and the finished stretches before:
+     * `{ snapshot, to, log }`, the oldest first. */
+    this.log = log;
     this.stretches = stretches;
-    /** When this line began, and how many versions it has made since. */
+    /** Moments before this one cannot be opened. */
+    this.floor = floor;
+    /** When this line began, and with which version. That one may lie between the changes of one
+     * microsecond: `known` of them, not counting losses, are in it. */
     this.begin = time;
-    this.versions = 0;
+    this.beginning = log.last;
+    this.known = known;
     /** The satellites to lose, in the order of time; those until `begin` are gone already. */
     this.losses = losses;
     this.lost = new Uint8Array(network.net.satellites);
     this.lostCount = 0;
     this.nextLoss = 0;
     while (this.nextLoss < losses.length && losses[this.nextLoss].time <= time) this.forget(losses[this.nextLoss++].satellite);
-    this.cursor = new Cursor(network.net, Math.floor(time / STEP));
+    // The events of a step come after its start, up to and with the start of the next one.
+    this.cursor = new Cursor(network.net, Math.max(0, Math.ceil(time / STEP) - 1));
     this.events = [];
     this.position = 0;
     this.table = null;
@@ -159,6 +128,14 @@ class Line {
   forget(satellite) {
     this.lost[satellite] = 1;
     this.lostCount++;
+  }
+
+  /** The number of the newest version, and how many versions this line has made. */
+  get last() {
+    return this.log.last;
+  }
+  get versions() {
+    return this.last - this.beginning;
   }
 
   /** Computes the route table of the current version from scratch. */
@@ -202,42 +179,45 @@ class Line {
       while (this.position === this.events.length) {
         if (this.cursor.time >= until) {
           const loss = this.losses[this.nextLoss];
-          if (loss === undefined || loss.time > until) return null;
-          this.nextLoss++;
-          return { time: loss.time, satellite: loss.satellite };
+          return loss === undefined || loss.time > until ? null : this.fail();
         }
         [this.events, this.position] = [this.cursor.next(), 0];
       }
       const event = this.events[this.position];
       const loss = this.losses[this.nextLoss];
-      if (loss !== undefined && loss.time <= Math.min(event.time, until)) {
-        this.nextLoss++;
-        return { time: loss.time, satellite: loss.satellite };
-      }
+      if (loss !== undefined && loss.time <= Math.min(event.time, until)) return this.fail();
       if (event.time > until) return null;
       this.position++;
       // The version that the line began with holds what happened before, and lost satellites
       // have no links.
-      if (event.time > this.begin && !this.lost[event.a] && !this.lost[event.b]) return event;
+      if (event.time < this.begin || this.lost[event.a] || this.lost[event.b]) continue;
+      if (event.time > this.begin || this.known-- <= 0) return event;
     }
+  }
+  /** The next loss as an event. In a microsecond, losses come before what happens to links. */
+  fail() {
+    const { time, satellite } = this.losses[this.nextLoss++];
+    this.forget(satellite);
+    return { time, kind: FAILS, a: satellite, b: satellite, latency: 0 };
   }
 
   /** Moves on to `until`, one version per event. */
   run(until) {
     const { network } = this;
     while (this.time < until) {
-      let stop = Math.min(until, this.from + STRETCH);
+      const end = this.log.from + STRETCH;
+      let stop = Math.min(until, end);
       if (network.mode === "refresh") stop = Math.min(stop, this.old.time + REFRESH);
-      const events = [];
       const size = network.mode === "recompute" ? 1 : BATCH;
-      for (let event; events.length < size && (event = this.take(stop)) !== null; ) {
-        if (event.satellite !== undefined) this.forget(event.satellite);
-        events.push(event);
-      }
-      if (events.length) this.commit(events);
-      if (events.length < size) this.time = stop;
-      if (network.mode === "refresh" && this.time === this.old.time + REFRESH) this.build();
-      if (this.time === this.from + STRETCH) this.cut();
+      let events;
+      do {
+        events = [];
+        for (let event; events.length < size && (event = this.take(stop)) !== null; ) events.push(event);
+        if (events.length) this.commit(events);
+      } while (events.length === size);
+      this.time = stop;
+      if (network.mode === "refresh" && stop === this.old.time + REFRESH) this.build();
+      if (stop === end) this.cut();
     }
   }
 
@@ -246,8 +226,8 @@ class Line {
     const { cg, net } = network;
     const commits = events.map((event) => ({
       edits: [
-        event.satellite !== undefined
-          ? { op: "remove_node", id: net.ids[event.satellite] }
+        event.kind === FAILS
+          ? { op: "remove_node", id: net.ids[event.a] }
           : event.kind === DISAPPEARS
             ? { op: OPS[event.kind], u: net.ids[event.a], v: net.ids[event.b] }
             : { op: OPS[event.kind], u: net.ids[event.a], v: net.ids[event.b], weight: event.latency },
@@ -269,7 +249,7 @@ class Line {
     cg.release([this.head], table === this.table ? [] : [this.table]);
     network.spent(network.now() - start, events.length);
     [this.head, this.table, this.time] = [reply.snapshot, table, events.at(-1).time];
-    this.versions += events.length;
+    for (const event of events) this.log.push(event);
     network.seen(this, events);
     if (follow) {
       for (const [commit, name, latency] of reply.indexes[0].watched) {
@@ -281,7 +261,7 @@ class Line {
       // What the events do to the routes of a table that nobody updates.
       for (const event of events) {
         this.countOutage(event.time);
-        this.note(event.time, event.satellite !== undefined ? this.old.fail(event.satellite) : this.old.apply(event));
+        this.note(event.time, event.kind === FAILS ? this.old.fail(event.a) : this.old.apply(event));
       }
     }
   }
@@ -295,42 +275,72 @@ class Line {
       cg.release([], [this.table]);
       this.table = index;
     }
-    this.stretches.push({ snapshot: this.head, from: this.from, to: this.time });
-    [this.head, this.from] = [snapshot, this.time];
-    const oldest = this.time - this.network.window;
-    while (this.stretches.length && this.stretches[0].to <= oldest) cg.release([this.stretches.shift().snapshot]);
-    for (const curve of this.curves) curve.trim(oldest);
+    this.log.resize(this.log.length);
+    this.stretches.push({ snapshot: this.head, to: this.time, log: this.log });
+    [this.head, this.log] = [snapshot, new Log(this.time, this.last)];
+    // The microsecond before the oldest moment stays: it tells which changes came in that moment.
+    while (this.stretches[0].to < this.oldest) cg.release([this.stretches.shift().snapshot]);
+    for (const curve of this.curves) curve.trim(this.oldest);
   }
 
-  /** The earliest time that can still be opened. */
+  /** The earliest time that can still be opened, and the number of the version there. */
   get oldest() {
-    return Math.max(this.stretches[0]?.from ?? this.from, this.time - this.network.window);
+    return Math.max(this.floor, this.time - this.network.window);
+  }
+  get first() {
+    return this.versionAt(this.oldest);
   }
 
-  /** The version at `time`, as a new handle. */
-  open(time) {
-    const { cg } = this.network;
-    const stretch = time >= this.from ? { snapshot: this.head } : this.stretches.find((s) => time < s.to);
-    return cg.call("as_of", { snapshot: stretch.snapshot, time: Math.min(time, this.time), digest: false }).snapshot;
+  /** The number of the version at `time`: the last one of its microsecond. */
+  versionAt(time) {
+    return (this.stretches.find((s) => time < s.to) ?? this).log.versionAt(time);
+  }
+  /** The stretch in which a version was made, or that starts with it if none is older. */
+  stretch(version) {
+    return this.stretches.find((s) => version <= s.log.last) ?? { snapshot: this.head, log: this.log };
+  }
+  /** When a version was made. */
+  timeOf(version) {
+    return this.stretch(version).log.timeOf(version);
   }
 
-  /** A line of its own from the version at `time` on. */
-  fork(time, losses) {
+  /** A version by its number, as a new handle. */
+  open(version, { snapshot, log } = this.stretch(version)) {
     const { cg } = this.network;
-    const head = this.open(time);
-    const stretches = this.stretches.filter((s) => s.to <= time);
-    const start = this.stretches.find((s) => time < s.to)?.from ?? this.from;
+    const time = log.timeOf(version);
+    let opened = cg.call("as_of", { snapshot, time, digest: false }).snapshot;
+    // This is the last version of the microsecond; those before it are one change apart.
+    for (let more = log.versionAt(time) - version; more > 0; more--) {
+      const { snapshot: before } = cg.call("parent", { snapshot: opened, digest: false });
+      cg.release([opened]);
+      opened = before;
+    }
+    return opened;
+  }
+
+  /** How many satellites are lost in a version that is on display at `time`. */
+  failed(version, time) {
+    const before = this.losses.filter((l) => l.time < time).length;
+    const now = this.losses.filter((l) => l.time === time).length;
+    return before + Math.min(now, version - this.versionAt(time - 1));
+  }
+
+  /** A line of its own from a version on that is on display at `time`. */
+  fork(version, time, losses) {
+    const { cg } = this.network;
+    const failed = this.failed(version, time);
+    const inside = this.stretches.findIndex((s) => time < s.to || (time === s.to && version < s.log.last));
+    const older = inside < 0 ? this.stretches : this.stretches.slice(0, inside);
+    const stretch = this.stretches[inside] ?? { snapshot: this.head, log: this.log };
     return new Line(this.network, {
-      head,
+      head: this.open(version, stretch),
       time,
-      from: start,
-      stretches: stretches.map((s) => ({ ...s, snapshot: cg.call("as_of", { snapshot: s.snapshot, time: s.to, digest: false }).snapshot })),
-      losses: [...this.losses.filter((l) => l.time <= time), ...losses],
-      curves: this.curves.map((curve) => {
-        const out = curve.copy();
-        while (out.times.length && out.times.at(-1) > time) out.times.pop(), out.values.pop();
-        return out;
-      }),
+      log: stretch.log.until(version),
+      stretches: older.map((s) => ({ ...s, snapshot: cg.call("as_of", { snapshot: s.snapshot, time: s.to, digest: false }).snapshot })),
+      floor: this.oldest,
+      losses: [...this.losses.slice(0, failed), ...losses],
+      known: version - this.versionAt(time - 1) - this.losses.slice(0, failed).filter((l) => l.time === time).length,
+      curves: this.curves.map((curve) => curve.before(time)),
     });
   }
 
@@ -355,6 +365,9 @@ export class Network {
     this.achieved = 0;
     this.lines = [];
     this.shown = 0;
+    /** The number of the version on display if it was chosen by its number: the clock alone stands
+     * for the last version of its microsecond. */
+    this.chosen = null;
     /** The version that was opened to show a moment of the past, with its route table. */
     this.view = null;
     this.targetCities = targets;
@@ -362,7 +375,7 @@ export class Network {
     /** Links that appeared or disappeared on the line on display since the caller last emptied
      * the list, as `a, b, kind` in a row. */
     this.flashes = [];
-    /** Events per second of network time on the main line: [links appearing or disappearing, all]. */
+    /** Links that appear or disappear per second of network time on the main line. */
     this.activity = new Map();
     this.versions = 0;
     this.stats = { perVersion: 0, fromScratch: 0, checks: 0, wrong: 0 };
@@ -370,7 +383,7 @@ export class Network {
     const edits = net.ids.map((id) => ({ op: "add_node", id }));
     for (const [a, b, latency] of net.links(0)) edits.push({ op: "add_edge", u: net.ids[a], v: net.ids[b], weight: latency });
     const { snapshot } = cg.call("create", { directed: false, edits, message: "launch", timestamp: 0, digest: false });
-    this.lines = [new Line(this, { head: snapshot, time: 0, from: 0 })];
+    this.lines = [new Line(this, { head: snapshot, time: 0 })];
   }
 
   get main() {
@@ -383,15 +396,16 @@ export class Network {
   get line() {
     return this.lines[this.shown];
   }
-  /** Whether the display shows the newest version of its line. */
-  get live() {
-    return this.clock >= this.line.time;
+  /** The number of the version on display, and whether it is the newest of its line. */
+  get version() {
+    return this.chosen ?? this.line.versionAt(this.clock);
   }
-  /** Versions of the network as it is that can be opened. */
+  get live() {
+    return this.version === this.line.last;
+  }
+  /** Versions of the network as it is that can be opened, besides the launch. */
   get kept() {
-    let sum = 0;
-    for (const [second, [, events]] of this.activity) if ((second + 1) * SECOND > this.main.oldest) sum += events;
-    return sum;
+    return this.main.last - Math.max(this.main.first, 1) + 1;
   }
 
   /** The city that the routes start from: new tables, and latencies recorded anew. */
@@ -468,29 +482,17 @@ export class Network {
   }
 
   seen(line, events) {
-    const main = line === this.main;
-    for (const event of events) {
-      if (event.kind === CHANGES) {
-        if (main) this.count(event.time, 0);
-        continue;
-      }
-      if (main && event.satellite === undefined) this.count(event.time, 1);
-      if (line === this.line && this.flashes.length < 1500) {
-        if (event.satellite !== undefined) this.flashes.push(event.satellite, event.satellite, DISAPPEARS);
-        else this.flashes.push(event.a, event.b, event.kind);
-      }
+    for (const { time, kind, a, b } of events) {
+      if (kind === CHANGES) continue;
+      if (line === this.main) this.count(time);
+      if (line === this.line && this.flashes.length < 1500) this.flashes.push(a, b, kind === FAILS ? DISAPPEARS : kind);
     }
   }
 
-  count(time, links) {
+  count(time) {
     const second = Math.floor(time / SECOND);
-    let entry = this.activity.get(second);
-    if (entry === undefined) {
-      this.activity.set(second, (entry = [0, 0]));
-      this.activity.delete(second - this.window / SECOND - STRETCH / SECOND);
-    }
-    entry[0] += links;
-    entry[1]++;
+    if (!this.activity.has(second)) this.activity.delete(second - this.window / SECOND - STRETCH / SECOND);
+    this.activity.set(second, (this.activity.get(second) ?? 0) + 1);
   }
 
   /** The whole table: the latency of every node and its next node towards the source. */
@@ -516,6 +518,7 @@ export class Network {
     const target = Math.round(start + elapsed * 1000 * this.speed);
     const deadline = this.now() + budget;
     const slice = this.mode === "recompute" ? STEP / 50 : STEP;
+    this.chosen = null;
     do {
       this.clock = Math.min(target, this.clock + slice);
       for (const line of this.lines) line.run(this.clock);
@@ -527,7 +530,16 @@ export class Network {
 
   /** Turns the clock to another moment: any that the line on display still keeps. */
   seek(time) {
+    this.chosen = null;
     this.clock = Math.round(Math.max(this.line.oldest, Math.min(this.line.time, time)));
+    this.look();
+  }
+
+  /** Shows a version by its number: any that the line on display still keeps. */
+  open(version) {
+    const { line } = this;
+    this.chosen = Math.round(Math.max(line.first, Math.min(line.last, version)));
+    this.clock = Math.max(line.oldest, line.timeOf(this.chosen));
     this.look();
   }
 
@@ -542,23 +554,23 @@ export class Network {
    * (µs from the moment on display): a branch from the version on display, which replaces an
    * earlier branch. */
   lose(losses) {
-    const { line } = this;
-    const gone = new Set(line.losses.filter((l) => l.time <= this.clock).map((l) => l.satellite));
+    const { line, version } = this;
+    const gone = new Set(line.losses.slice(0, line.failed(version, this.clock)).map((l) => l.satellite));
     const branch = line.fork(
+      version,
       this.clock,
       losses.filter((l) => !gone.has(l.satellite)).map(({ after, satellite }) => ({ time: this.clock + Math.max(1, after), satellite })),
     );
     if (this.lines.length > 1) this.lines.pop().close();
     this.lines.push(branch);
-    this.shown = 1;
-    this.look();
+    this.show(1);
   }
 
   /** Back to the network as it is, without the branch. */
   discard() {
-    this.shown = 0;
-    if (this.lines.length > 1) this.lines.pop().close();
     this.look();
+    if (this.lines.length > 1) this.lines.pop().close();
+    this.show(0);
   }
 
   /** Closes the older version that was opened for the display. */
@@ -573,7 +585,7 @@ export class Network {
     if (this.live) return this.line.table;
     if (this.view === null) {
       const start = this.now();
-      const snapshot = this.line.open(this.clock);
+      const snapshot = this.line.open(this.version);
       const opened = this.now() - start;
       this.view = { snapshot, index: this.compute(snapshot), opened };
     }
@@ -593,6 +605,43 @@ export class Network {
       }
       return route;
     });
+  }
+
+  /** What made the version on display, as the engine tells it from the version before: when, what
+   * happened, `kind`, between the nodes `a` and `b`, the latency `before` and `after`, or how many
+   * links a satellite took along. `place` counts the versions of its microsecond, of which there are
+   * `of`. The launch, and a version whose predecessor is no longer kept, have no `kind`. */
+  change() {
+    const { cg, line, version } = this;
+    const time = line.timeOf(version);
+    const earlier = line.versionAt(time - 1);
+    const out = { time, place: version - earlier, of: line.versionAt(time) - earlier, kind: null };
+    const snapshot = line.open(version);
+    const parent = cg.call("parent", { snapshot, digest: false });
+    if (parent !== null) {
+      const diff = cg.call("diff", { old: parent.snapshot, new: snapshot });
+      const [failed] = diff.removed_nodes;
+      const [link] = [...diff.weight_changes, ...diff.added_edges, ...diff.removed_edges];
+      // Cities come first, as in the events.
+      const nodes = (failed === undefined ? link.slice(0, 2) : [failed, failed]).map((id) => this.numbers.get(id));
+      [out.a, out.b] = nodes[1] < this.net.satellites ? nodes : nodes.reverse();
+      if (failed !== undefined) [out.kind, out.links] = [FAILS, diff.removed_edges.length];
+      else if (diff.weight_changes.length) [out.kind, out.before, out.after] = [CHANGES, link[2], link[3]];
+      else if (diff.added_edges.length) [out.kind, out.after] = [APPEARS, link[2]];
+      else [out.kind, out.before] = [DISAPPEARS, link[2]];
+      cg.release([parent.snapshot]);
+    }
+    cg.release([snapshot]);
+    return out;
+  }
+
+  /** The versions around the one on display, `count` on each side: the number of the first one, when
+   * they were made and by what kind of change, 0 for the launch. */
+  around(count) {
+    const { line, version } = this;
+    const first = Math.max(line.first, version - count);
+    const changes = Array.from({ length: Math.min(line.last, version + count) - first + 1 }, (_, i) => line.stretch(first + i).log.change(first + i));
+    return { first, times: changes.map((c) => c?.time ?? 0), kinds: changes.map((c) => c?.kind ?? 0) };
   }
 
   /** Compares the table of every line with one computed from scratch: the number of nodes whose

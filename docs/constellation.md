@@ -15,11 +15,13 @@ Nothing is precomputed and nothing is sent anywhere. The page loads the
 - **Follow**: a shortest-path index moves to every version, in a few microseconds. Computing the
   routes of one version from scratch takes eighty to a hundred times as long; a switch makes the
   engine do that instead, and the network slows down in front of you.
-- **Look back**: the last five minutes stay open, about half a million versions. Dragging the
-  timeline opens any of them in a few milliseconds, routes included, and the network can be played
-  from there again.
+- **Look back**: the last five minutes stay open, about half a million versions, and each of them can
+  be opened. Dragging the timeline goes to a moment; from there, the buttons below it and the keys
+  `,` and `.` go from one version to the next, a cell stands for each of its neighbors, and a number
+  opens the version it names. The page says what made that version. All of this takes a few
+  milliseconds, routes included, and the network can be played from there again.
 - **What if**: a solar storm takes out one satellite after the other, or you take out the ones you
-  click. That happens on a branch, from now or from any moment you went back to. The network as it
+  click. That happens on a branch, from now or from any version you went back to. The network as it
   is goes on beside it, on the same orbital events.
 - **Check**: once a second, every route table is compared with one computed from scratch.
 
@@ -150,6 +152,14 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   older ones are freed. Memory stops growing after five minutes of network time.
 - **Rewinding** is [`as_of`](semantics.md#timestamps-and-time-travel) on the stretch that contains
   the moment, and a new index for the version it returns.
+- **Single versions.** The model computes times to the microsecond, and changes share one now and then:
+  the 102,568 versions of the first minute have 99,687 different times. A moment stands for the last
+  version of its microsecond. So the versions are numbered, from the launch, version 0, on, and the
+  worker writes down in 11 bytes what made each of them: when, which link, and its latency since then.
+  To open version *n*, it asks for the moment of that version and goes back from there with
+  [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
+  version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
+  others follow in its microsecond, the branch makes their changes next.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
@@ -194,8 +204,8 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the network
   on the WebAssembly engine without a browser. It compares the visible satellites with the definition
   of 25 degrees, the events with the closed form of the network, every link of many versions (new,
-  old, on branches and on branches of branches) with a replay of the events, the routes with a
-  separate Dijkstra, the recorded latencies with that Dijkstra version by version, the cities cut
+  old, on branches and on branches of branches) with a replay of the events, every version of the
+  first second and those that share a microsecond by number, the routes with a separate Dijkstra, the recorded latencies with that Dijkstra version by version, the cities cut
   off by an old table with a walk through the current links, the memory after 400,000 versions
   with its bound, and the measured time of a table from scratch with that of a simulated machine.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
@@ -204,9 +214,9 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   3,407 events, and the content digests of the graphs before and after them.
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
-  versions per second, the three modes, rewinding, the storm, the keyboard, a small screen,
-  reduced motion, a machine without a graphics card, a browser without WebGL, and that it asks no
-  other server for anything.
+  versions per second, the three modes, rewinding, single versions with the field, the buttons, the
+  keys and the cells, the storm, the keyboard, small screens, reduced motion, a machine without a
+  graphics card, a browser without WebGL, and that it asks no other server for anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.
