@@ -59,8 +59,11 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
   graphs. `Drop` unlinks uniquely owned ancestors and merged versions in a loop (a
   1,000,000-commit chain is dropped on a 256 KiB stack in `tests/stress.rs`, and so is a chain of
   merges in which every merge commit is owned only by the next one's record).
-- **IDs** are interned per lineage in an append-only table (copy-on-write chunk directory, lock-free
-  reads for algorithms).
+- **IDs** are interned per lineage in a table that every branch shares (copy-on-write chunk
+  directory, lock-free reads for algorithms). An operation of several steps that may still fail
+  holds claims on the IDs it interned. Success settles them; failure removes those that nobody
+  else claims or has interned for good, `O(k log k)` for `k` IDs, and their handles go to the next
+  new IDs. Other branches never wait for the operation or notice it.
 
 | Operation | Cost |
 |---|---|

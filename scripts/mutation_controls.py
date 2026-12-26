@@ -54,6 +54,7 @@ MSF = "crates/chronograph-core/src/msf.rs"
 DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
+SYMBOLS = "crates/chronograph-core/src/symbols.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
@@ -1022,6 +1023,22 @@ MUTATIONS = [
         "                f.follow(&version, i)?;\n            }\n",
         "stream::tests::advance_equals_one_request_per_commit_and_index",
         package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
+        "a failed transaction leaves the IDs it interned in the lineage",
+        GRAPH,
+        "            self.lineage.symbols.release(claims);\n",
+        "            self.lineage.symbols.keep(claims);\n",
+        "tests::a_failed_update_request_takes_back_every_id_it_interned",
+        target="lib",
+    ),
+    Mutation(
+        "the table of ID ranks keeps the place of an ID that was taken back",
+        SYMBOLS,
+        "            index.vacant.insert(h);\n            ranks.change(h);\n",
+        "            index.vacant.insert(h);\n",
+        "symbols::tests::rank_tables_follow_handles_that_change_their_identifier",
         target="lib",
     ),
 ]

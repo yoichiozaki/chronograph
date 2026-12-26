@@ -1,13 +1,19 @@
 //! Lineage-wide interning of external node identifiers.
 //!
-//! Every lineage (all versions descending from one root) owns one append-only symbol table.
-//! A handle, once assigned to an identifier, means that identifier in every version of the
-//! lineage, including siblings, so comparing handles within a lineage is comparing external
-//! IDs. Handles are never recycled. Identifiers introduced by dropped branches stay interned
-//! until the whole lineage is dropped; memory is bounded by the number of distinct IDs ever
-//! introduced in the lineage.
+//! Every lineage (all versions descending from one root) owns one symbol table. A handle, once
+//! assigned to an identifier, means that identifier in every version of the lineage, including
+//! siblings, so comparing handles within a lineage is comparing external IDs. Identifiers
+//! introduced by dropped branches stay interned until the whole lineage is dropped; memory is
+//! bounded by the number of distinct IDs that edits of the lineage ever introduced.
+//!
+//! Only an all-or-nothing edit that fails takes identifiers back. While a transaction runs, the
+//! ones it interned are *tentative*: it holds [`Claims`] on them. If it succeeds they stay, and
+//! they also stay once anybody else interned them outside a transaction. If it fails, an
+//! identifier that no other transaction claims leaves the table, and its handle goes to the next
+//! new one. No version can contain such a handle: versions take handles from `intern_many` only,
+//! and what the failed transaction built is gone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::error::{Error, Result};
@@ -31,13 +37,58 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Locks are taken in the order of the fields.
 #[derive(Default)]
 pub(crate) struct SymbolTable {
+    index: RwLock<Index>,
+    /// Locked for writing while a handle loses its identifier or gets another one, so that whoever
+    /// holds the lock sees the same names in the table and in the directory.
+    ranks: RwLock<RankCache>,
     /// Copy-on-write directory of fixed-size chunks; readers clone the `Arc` in `O(1)`.
     dir: RwLock<Arc<Vec<Chunk>>>,
-    index: RwLock<HashMap<Arc<str>, Handle>>,
-    /// Cached positions of handles in external-ID order (see [`SymbolTable::ranks`]).
-    ranks: RwLock<Option<Arc<[u32]>>>,
+}
+
+#[derive(Default)]
+struct Index {
+    handles: HashMap<Arc<str>, Handle>,
+    /// Every handle in use is below this one.
+    next: usize,
+    /// The handles below `next` that are not in use.
+    vacant: BTreeSet<Handle>,
+    /// Handles of tentative identifiers with the number of claims on them.
+    tentative: HashMap<Handle, usize>,
+}
+
+/// Cached positions of handles in external-ID order (see [`SymbolTable::ranks`]).
+#[derive(Default)]
+struct RankCache {
+    table: Option<Arc<[u32]>>,
+    /// The table is right for the handles below this one.
+    valid: usize,
+    /// How often handles lost their identifier or got another one.
+    changes: u64,
+}
+
+impl RankCache {
+    /// Notes that `h` changes its identifier.
+    fn change(&mut self, h: Handle) {
+        self.valid = self.valid.min(h as usize);
+        self.changes += 1;
+    }
+}
+
+/// The rank of a handle without an identifier.
+const UNRANKED: u32 = u32::MAX;
+
+/// What a running transaction interned: one entry per claim (see the module documentation).
+#[derive(Default)]
+pub(crate) struct Claims(Vec<Handle>);
+
+impl Claims {
+    /// Takes over the claims of a nested transaction that succeeded.
+    pub(crate) fn absorb(&mut self, nested: Claims) {
+        self.0.extend(nested.0);
+    }
 }
 
 /// Immutable, lock-free view of all handles interned when the view was taken.
@@ -48,18 +99,19 @@ pub(crate) struct NamesView {
 
 impl SymbolTable {
     pub(crate) fn lookup(&self, name: &str) -> Option<Handle> {
-        read(&self.index).get(name).copied()
+        read(&self.index).handles.get(name).copied()
     }
 
     /// [`SymbolTable::lookup`] for many names under one read lock. The names are resolved
     /// `&str`s, so no caller code runs while the lock is held.
     pub(crate) fn lookup_many(&self, names: &[&str]) -> Vec<Option<Handle>> {
-        let index = read(&self.index);
-        names.iter().map(|&n| index.get(n).copied()).collect()
+        let handles = &read(&self.index).handles;
+        names.iter().map(|&n| handles.get(n).copied()).collect()
     }
 
+    /// Number of interned identifiers.
     pub(crate) fn len(&self) -> usize {
-        read(&self.index).len()
+        read(&self.index).handles.len()
     }
 
     pub(crate) fn view(&self) -> NamesView {
@@ -69,59 +121,145 @@ impl SymbolTable {
     }
 
     /// Positions of handles in the UTF-8 byte order of their identifiers, for at least the
-    /// handles `0..needed` (which the caller's version was built from). Interning appends handles
-    /// but never changes the relative order of existing identifiers, so one table serves every
-    /// version whose handles it covers, including versions of sibling branches. The longest
-    /// table is cached per lineage. If it is too short, the result is `None` unless `compute` is
-    /// set: then it is extended to the handles below `needed`, in `O(needed + k log needed)` for
-    /// the `k` it lacks. Handles from `needed` on, which other branches interned, cost nothing.
+    /// handles `0..needed` (which the caller's version was built from). Interning never changes
+    /// the relative order of existing identifiers, so one table serves every version whose handles
+    /// it covers, including versions of sibling branches. The longest table is cached per lineage.
+    /// If it is too short, the result is `None` unless `compute` is set: then it is extended to
+    /// the handles below `needed`, in `O(needed + k log needed)` for the `k` it lacks. Handles
+    /// from `needed` on, which other branches interned, cost nothing.
     pub(crate) fn ranks(&self, needed: usize, compute: bool) -> Option<Arc<[u32]>> {
-        let cached = read(&self.ranks).clone();
-        if cached.as_ref().is_some_and(|r| r.len() >= needed) {
-            return cached;
-        }
-        if !compute {
-            return None;
-        }
+        let (table, valid, changes, names) = {
+            let cache = read(&self.ranks);
+            if cache.valid >= needed && cache.table.is_some() {
+                return cache.table.clone();
+            }
+            if !compute {
+                return None;
+            }
+            let table = cache.table.clone().unwrap_or_default();
+            (table, cache.valid, cache.changes, self.view())
+        };
         #[cfg(test)]
         crate::graph::work::add(&crate::graph::work::RANK_SLOTS, needed);
-        let ranks = extended_ranks(cached.as_deref().unwrap_or(&[]), needed, &self.view());
-        let mut cached = write(&self.ranks);
-        if cached.as_ref().is_none_or(|cur| cur.len() < ranks.len()) {
-            *cached = Some(ranks.clone());
+        let ranks = extended_ranks(&table[..valid], needed, &names);
+        // Other branches may use some of the handles below `needed`. If one of them has changed its
+        // identifier meanwhile, the table is right for the caller's version only.
+        let mut cache = write(&self.ranks);
+        if cache.changes == changes && cache.valid < needed {
+            cache.table = Some(ranks.clone());
+            cache.valid = needed;
         }
         Some(ranks)
     }
 
-    /// Interns all names (existing names keep their handle). Callers validate capacity first,
-    /// so the error path only guards against pathological growth. Each name is hashed once
-    /// when it is new; the chunk directory is grown at most once per chunk. The names are
-    /// resolved `&str`s, so no caller code runs while the index is locked.
-    pub(crate) fn intern_many(&self, names: &[&str]) -> Result<Vec<Handle>> {
+    /// Interns all names (existing names keep their handle); with `claims`, for a transaction that
+    /// may yet fail. Callers validate capacity first, so the error path only guards against
+    /// pathological growth. Each name is hashed once when it is new; the chunk directory is grown
+    /// at most once per chunk. The names are resolved `&str`s, so no caller code runs while the
+    /// index is locked.
+    pub(crate) fn intern_many(
+        &self,
+        names: &[&str],
+        mut claims: Option<&mut Claims>,
+    ) -> Result<Vec<Handle>> {
         let mut index = write(&self.index);
+        let index = &mut *index;
         let mut out = Vec::with_capacity(names.len());
+        let mut ranks = None;
         let mut dir: Option<Arc<Vec<Chunk>>> = None;
         for &name in names {
-            if let Some(&h) = index.get(name) {
+            if let Some(&h) = index.handles.get(name) {
+                if !index.tentative.is_empty() {
+                    index.intern_again(h, claims.as_deref_mut());
+                }
                 out.push(h);
                 continue;
             }
-            let n = index.len();
-            if n >= MAX_HANDLES {
+            if index.handles.len() >= MAX_HANDLES {
                 return Err(Error::CapacityExceeded);
             }
-            let chunk = n >> CHUNK_BITS;
+            let h = match index.vacant.pop_first() {
+                Some(h) => {
+                    let ranks = ranks.get_or_insert_with(|| write(&self.ranks));
+                    ranks.change(h);
+                    h
+                }
+                None => {
+                    index.next += 1;
+                    (index.next - 1) as Handle
+                }
+            };
+            let chunk = (h >> CHUNK_BITS) as usize;
             if dir.as_ref().is_none_or(|d| d.len() <= chunk) {
                 dir = Some(self.directory_covering(chunk));
             }
             let arc: Arc<str> = Arc::from(name);
             let slots = &dir.as_ref().expect("directory covers the chunk")[chunk];
-            let fresh = slots[n & (CHUNK - 1)].set(arc.clone()).is_ok();
+            let fresh = slots[h as usize & (CHUNK - 1)].set(arc.clone()).is_ok();
             debug_assert!(fresh, "handle published twice");
-            index.insert(arc, n as Handle);
-            out.push(n as Handle);
+            index.handles.insert(arc, h);
+            if let Some(claims) = &mut claims {
+                index.tentative.insert(h, 1);
+                claims.0.push(h);
+            }
+            out.push(h);
         }
         Ok(out)
+    }
+
+    /// Ends a successful transaction: its identifiers are interned for good.
+    pub(crate) fn keep(&self, claims: Claims) {
+        if claims.0.is_empty() {
+            return;
+        }
+        let index = &mut *write(&self.index);
+        for h in claims.0 {
+            index.tentative.remove(&h);
+        }
+        index.shrink();
+    }
+
+    /// Ends a failed transaction, of whose versions and working states none is left: takes back
+    /// the identifiers that only it interned. `O(k log k)` for `k` claims, plus a copy of every
+    /// chunk of the directory that holds one of them and that a view still uses.
+    pub(crate) fn release(&self, claims: Claims) {
+        if claims.0.is_empty() {
+            return;
+        }
+        let index = &mut *write(&self.index);
+        let mut ranks = write(&self.ranks);
+        let mut dir = write(&self.dir);
+        for h in claims.0 {
+            // Without an entry, someone else interned the identifier for good.
+            let Some(count) = index.tentative.get_mut(&h) else {
+                continue;
+            };
+            *count -= 1;
+            if *count > 0 {
+                continue;
+            }
+            index.tentative.remove(&h);
+            let slots = Arc::make_mut(&mut Arc::make_mut(&mut *dir)[(h >> CHUNK_BITS) as usize]);
+            let name = slots[h as usize & (CHUNK - 1)].take();
+            index
+                .handles
+                .remove(&*name.expect("a handle in use has an identifier"));
+            index.vacant.insert(h);
+            ranks.change(h);
+        }
+        while index
+            .vacant
+            .last()
+            .is_some_and(|&h| h as usize + 1 == index.next)
+        {
+            index.vacant.pop_last();
+            index.next -= 1;
+        }
+        let chunks = index.next.div_ceil(CHUNK);
+        if chunks < dir.len() {
+            Arc::make_mut(&mut *dir).truncate(chunks);
+        }
+        index.shrink();
     }
 
     /// The current chunk directory, grown (copy-on-write) to cover `chunk` if necessary.
@@ -145,15 +283,50 @@ impl SymbolTable {
     }
 }
 
-/// The rank table `ranks` with the handles `ranks.len()..needed` added in their places.
-fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]> {
-    let mut known: Vec<Handle> = vec![0; ranks.len()];
-    for (h, &rank) in ranks.iter().enumerate() {
-        known[rank as usize] = h as Handle;
+impl Index {
+    /// Notes that the identifier of `h`, perhaps a tentative one, was interned once more.
+    fn intern_again(&mut self, h: Handle, claims: Option<&mut Claims>) {
+        let Some(claims) = claims else {
+            // Outside a transaction: it stays, whatever becomes of those that claim it.
+            self.tentative.remove(&h);
+            return;
+        };
+        if let Some(count) = self.tentative.get_mut(&h) {
+            *count += 1;
+            claims.0.push(h);
+        }
     }
-    let mut added: Vec<Handle> = (ranks.len() as Handle..needed as Handle).collect();
+
+    /// Frees the memory of large maps that a transaction filled and left (almost) empty.
+    fn shrink(&mut self) {
+        fn spare<K, V>(map: &HashMap<K, V>) -> bool {
+            map.capacity() > 1024 && map.capacity() / 8 > map.len()
+        }
+        if spare(&self.tentative) {
+            self.tentative.shrink_to_fit();
+        }
+        if spare(&self.handles) {
+            self.handles.shrink_to_fit();
+        }
+    }
+}
+
+/// The rank table of the handles `0..needed`, given the ranks of the first of them.
+fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]> {
+    // The handles by rank. Ranks may have gaps, where a longer table was cut.
+    let ranked = ranks.iter().filter(|&&rank| rank != UNRANKED);
+    let mut known = vec![NO_HANDLE; ranked.max().map_or(0, |&rank| rank as usize + 1)];
+    for (h, &rank) in ranks.iter().enumerate() {
+        if rank != UNRANKED {
+            known[rank as usize] = h as Handle;
+        }
+    }
+    known.retain(|&h| h != NO_HANDLE);
+    let mut added: Vec<Handle> = (ranks.len() as Handle..needed as Handle)
+        .filter(|&h| names.is_named(h))
+        .collect();
     added.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
-    let mut out = vec![0u32; needed];
+    let mut out = vec![UNRANKED; needed];
     let mut rank = 0;
     let mut place = |h: Handle| {
         out[h as usize] = rank;
@@ -171,6 +344,13 @@ fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]>
 }
 
 impl NamesView {
+    /// Whether `h` had an identifier when the view was taken (or has got one since).
+    fn is_named(&self, h: Handle) -> bool {
+        self.dir
+            .get((h >> CHUNK_BITS) as usize)
+            .is_some_and(|slots| slots[h as usize & (CHUNK - 1)].get().is_some())
+    }
+
     /// External identifier of `h`. Every handle stored in a version was interned before the
     /// version existed, so views taken from that version always contain it.
     #[inline]
@@ -206,13 +386,13 @@ mod tests {
     #[test]
     fn interning_is_stable_and_views_are_snapshots() {
         let t = SymbolTable::default();
-        let hs = t.intern_many(&["b", "a", "b"]).unwrap();
+        let hs = t.intern_many(&["b", "a", "b"], None).unwrap();
         assert_eq!(hs, vec![0, 1, 0]);
         let view = t.view();
         assert_eq!(view.get(0), "b");
         let many: Vec<String> = (0..10_000).map(|i| format!("n{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let handles = t.intern_many(&many).unwrap();
+        let handles = t.intern_many(&many, None).unwrap();
         assert_eq!(handles[9_999], 10_001);
         let view2 = t.view();
         assert_eq!(view2.get(10_001), "n9999");
@@ -224,17 +404,98 @@ mod tests {
     }
 
     #[test]
+    fn released_identifiers_are_freed_and_their_handles_reused() {
+        let t = SymbolTable::default();
+        t.intern_many(&["a", "b"], None).unwrap();
+        // More than one chunk of identifiers, all of them tentative.
+        let many: Vec<String> = (0..2 * CHUNK).map(|i| format!("n{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut claims = Claims::default();
+        let handles = t.intern_many(&many, Some(&mut claims)).unwrap();
+        let old = t.view();
+        let name = Arc::downgrade(&old.arc(handles[CHUNK]));
+        t.release(claims);
+        assert_eq!((t.len(), t.lookup("n0"), t.lookup("b")), (2, None, Some(1)));
+        assert_eq!(t.view().dir.len(), 1);
+        // A view taken before keeps the names it covers; without it they are gone.
+        assert_eq!(old.get(handles[CHUNK]), many[CHUNK]);
+        drop(old);
+        assert!(name.upgrade().is_none());
+        // Holes are filled from the lowest handle on, then the table grows.
+        let mut claims = Claims::default();
+        t.intern_many(&["c", "d"], Some(&mut claims)).unwrap();
+        t.intern_many(&["e"], None).unwrap();
+        t.release(claims);
+        assert_eq!(
+            t.intern_many(&["x", "e", "y", "z"], None),
+            Ok(vec![2, 4, 3, 5])
+        );
+        assert_eq!(
+            ["x", "y", "e", "z"].map(|n| t.view().get(t.lookup(n).unwrap()).len()),
+            [1; 4]
+        );
+    }
+
+    #[test]
+    fn an_identifier_stays_while_a_claim_is_left_and_for_good_once_kept() {
+        let t = SymbolTable::default();
+        let claim = |names: &[&str]| {
+            let mut claims = Claims::default();
+            t.intern_many(names, Some(&mut claims)).unwrap();
+            claims
+        };
+        // Two transactions intern the same identifier; the last one to fail takes it back.
+        let (x, y) = (claim(&["both", "both"]), claim(&["both"]));
+        t.release(x);
+        assert_eq!(t.lookup("both"), Some(0));
+        t.release(y);
+        assert_eq!(t.lookup("both"), None);
+        // If one of them succeeds, or it is interned outside a transaction, it stays.
+        let (x, y) = (claim(&["kept"]), claim(&["kept"]));
+        t.keep(x);
+        t.release(y);
+        let z = claim(&["plain"]);
+        t.intern_many(&["plain"], None).unwrap();
+        t.release(z);
+        t.release(claim(&["kept", "plain"]));
+        assert_eq!(
+            (t.lookup("kept"), t.lookup("plain"), t.len()),
+            (Some(0), Some(1), 2)
+        );
+        assert!(read(&t.index).tentative.is_empty());
+    }
+
+    #[test]
+    fn rank_tables_follow_handles_that_change_their_identifier() {
+        let t = SymbolTable::default();
+        t.intern_many(&["m", "a"], None).unwrap();
+        let mut claims = Claims::default();
+        t.intern_many(&["b", "z"], Some(&mut claims)).unwrap();
+        t.intern_many(&["k"], None).unwrap();
+        assert_eq!(&t.ranks(5, true).unwrap()[..], &[3, 0, 1, 4, 2]);
+        t.release(claims);
+        // The table still holds for the first two handles, and no longer for the others.
+        assert!(t.ranks(2, false).is_some() && t.ranks(3, false).is_none());
+        let r = t.ranks(5, true).unwrap();
+        assert_eq!((r[0], r[1], r[4]), (2, 0, 1));
+        // Handles 2 and 3 get other names than those the first table ranked.
+        t.intern_many(&["zz", "0"], None).unwrap();
+        assert!(t.ranks(3, false).is_none());
+        assert_eq!(&t.ranks(5, true).unwrap()[..], &[3, 1, 4, 0, 2]);
+    }
+
+    #[test]
     fn ranks_follow_byte_order_and_are_cached_until_they_are_too_short() {
         let t = SymbolTable::default();
         assert!(t.ranks(0, false).is_none());
         // Interning order differs from byte order; "Z" < "a" < "aa" < "b" < "é" in UTF-8 bytes.
-        t.intern_many(&["b", "é", "a", "Z", "aa"]).unwrap();
+        t.intern_many(&["b", "é", "a", "Z", "aa"], None).unwrap();
         assert!(t.ranks(5, false).is_none());
         let r = t.ranks(5, true).unwrap();
         assert_eq!(&r[..], &[3, 4, 1, 0, 2]);
         let again = t.ranks(3, false).unwrap();
         assert!(Arc::ptr_eq(&r, &again), "a covering table is reused");
-        t.intern_many(&["ab"]).unwrap();
+        t.intern_many(&["ab"], None).unwrap();
         // The cached table still covers versions that use only the first five handles.
         assert!(Arc::ptr_eq(&t.ranks(5, false).unwrap(), &r));
         assert!(t.ranks(6, false).is_none());
@@ -256,7 +517,7 @@ mod tests {
             .collect();
         assert_ne!(names.len() % 101, 0);
         let t = SymbolTable::default();
-        t.intern_many(&names).unwrap();
+        t.intern_many(&names, None).unwrap();
         for needed in [1, 2, 7, 60, 61, 200, names.len()] {
             let mut order: Vec<usize> = (0..needed).collect();
             order.sort_by_key(|&h| names[h]);

@@ -20,7 +20,7 @@ use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::error::{AttrTarget, Error, Result};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
-use crate::symbols::{Handle, MAX_HANDLES, NamesView, SymbolTable};
+use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
     VersionMeta, is_descendant,
@@ -475,6 +475,8 @@ pub struct Graph {
     pub(crate) unlocked: bool,
     /// The version a merge brings in, recorded by the next commit (`VersionMeta::merged`).
     pub(crate) merging: Option<Arc<VersionMeta>>,
+    /// Inside a transaction, its claims on the IDs it interned.
+    claims: Option<Claims>,
 }
 
 impl fmt::Debug for Graph {
@@ -506,6 +508,7 @@ impl Graph {
             storage: StorageStats::default(),
             unlocked: false,
             merging: None,
+            claims: None,
         }
     }
 
@@ -617,19 +620,37 @@ impl Graph {
         self.lineage.symbols.view()
     }
 
-    /// Runs `f`; if it fails, the working state, pending changes and counters are restored to
-    /// what they were before (an all-or-nothing composite edit). The persistent graph state is
-    /// shared, not copied, and `f` records its changes into a fresh pending set that is merged
-    /// into the workspace's on success, so the cost is proportional to the keys `f` touches,
-    /// not to the pending changes accumulated before.
+    /// Runs `f`; if it fails, the working state, parent version, pending changes and counters are
+    /// restored to what they were before (an all-or-nothing composite edit), and the IDs that `f`
+    /// interned leave the lineage's symbol table unless another branch interned them too. The
+    /// persistent graph state is shared, not copied, and `f` records its changes into a fresh
+    /// pending set that is merged into the workspace's on success, so the cost is proportional to
+    /// the keys `f` touches, not to the pending changes accumulated before.
+    ///
+    /// Snapshots that `f` commits must not leave a failing `f`: they may hold IDs that are taken
+    /// back.
     pub(crate) fn transaction<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
-        let saved = (self.state.clone(), self.dirty, self.storage);
+        let saved = (
+            self.state.clone(),
+            self.parent.clone(),
+            self.dirty,
+            self.storage,
+        );
         let outer = self.pending.as_mut().map(std::mem::take);
+        let outer_claims = self.claims.replace(Claims::default());
         let out = f(self);
+        let claims = std::mem::replace(&mut self.claims, outer_claims).unwrap_or_default();
         if out.is_err() {
-            (self.state, self.dirty, self.storage) = saved;
+            (self.state, self.parent, self.dirty, self.storage) = saved;
             self.pending = outer;
-        } else if let Some(mut outer) = outer {
+            self.lineage.symbols.release(claims);
+            return out;
+        }
+        match &mut self.claims {
+            Some(outer) => outer.absorb(claims),
+            None => self.lineage.symbols.keep(claims),
+        }
+        if let Some(mut outer) = outer {
             let inner = self.pending.take().expect("edits keep the pending set");
             outer.absorb(inner);
             self.pending = Some(outer);
@@ -924,7 +945,8 @@ impl Graph {
         {
             return Err(Error::CapacityExceeded);
         }
-        let handles = self.lineage.symbols.intern_many(&ids)?;
+        let symbols = &self.lineage.symbols;
+        let handles = symbols.intern_many(&ids, self.claims.as_mut())?;
         // Slots a bottom-up build would cover: up to the largest new handle. Handles are
         // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
         // empty root after siblings interned many IDs); those are inserted by path copying.
@@ -1970,6 +1992,7 @@ impl Snapshot {
             storage: StorageStats::default(),
             unlocked: false,
             merging: None,
+            claims: None,
         };
         let mut cur = &self.inner.meta;
         while !Arc::ptr_eq(cur, target) {
@@ -2654,6 +2677,7 @@ impl Snapshot {
             storage: StorageStats::default(),
             unlocked: false,
             merging: None,
+            claims: None,
         }
     }
 

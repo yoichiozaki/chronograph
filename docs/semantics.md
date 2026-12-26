@@ -16,8 +16,9 @@ Rust equivalents. The error table at the end maps every core error to its Python
   behave like any unknown ID (membership tests return `False`, lookups raise `NodeNotFoundError`).
 - Nodes are never created implicitly: `add_edge` on a missing endpoint raises `NodeNotFoundError`.
 - Internally every lineage interns IDs to dense handles. A handle always denotes the same ID in
-  every version of the lineage (siblings included) and is never reused, so comparisons between
-  versions are comparisons of external IDs. Handles are not exposed.
+  every version of the lineage (siblings included), so comparisons between versions are
+  comparisons of external IDs. Handles are not exposed. A handle is given to another ID only if
+  no version ever had it: when the edit that interned its ID failed.
 
 ## Graphs, workspaces and snapshots
 
@@ -1092,7 +1093,10 @@ snapshot; there is no incremental index for them.
   storage pages they leave empty, which earlier versions keep only while they are alive.
 - An index keeps its snapshot. A workspace keeps its parent version's metadata.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
-  lineage is gone. A failed edit interns no ID.
+  lineage is gone. An edit that fails leaves no ID behind: single edits and batches are checked
+  before they intern anything, and an all-or-nothing operation of several steps (a SPARQL Update
+  request, a Cypher statement, loading a document, `amend`) takes the IDs of its first steps back
+  when a later one fails, except those that another branch interned meanwhile.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
   recursion). The library never compacts a history by itself: it grows until
   [`without_history`](#endless-histories-without_history) starts a new one.

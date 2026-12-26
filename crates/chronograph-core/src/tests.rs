@@ -1518,6 +1518,161 @@ fn transactions_merge_into_or_restore_the_pending_set() {
 }
 
 #[test]
+fn a_failed_transaction_takes_back_only_the_ids_that_nobody_else_interned() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let symbols = &base.inner.lineage.symbols;
+    let ids = |s: &Snapshot| s.nodes().iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let (mut w, mut sibling) = (base.branch(), base.branch());
+    w.add_node("pending").unwrap();
+    let failed = w.transaction(|g| {
+        g.add_nodes(["t1", "shared", "t2"])?;
+        sibling.add_nodes(["shared", "own"])?;
+        // A nested failure takes back its own IDs only.
+        let nested = g.transaction(|g| {
+            g.add_nodes(["t3", "t4"])?;
+            g.add_node("t1")
+        });
+        assert_eq!(nested, Err(Error::NodeExists("t1".into())));
+        assert_eq!(
+            (symbols.lookup("t3"), symbols.lookup("t1")),
+            (None, Some(3))
+        );
+        g.add_nodes(["t5"])?;
+        g.add_edges([("a", "t1", 1), ("a", "t5", 1), ("t2", "a", 1)])?;
+        g.add_node("a")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("a".into())));
+    // a, b, pending, shared and own are left.
+    assert_eq!(symbols.len(), 5);
+    assert!(
+        ["t1", "t2", "t3", "t4", "t5"]
+            .iter()
+            .all(|t| symbols.lookup(t).is_none())
+    );
+    // New IDs take the handles that became free; every version keeps its own names.
+    w.transaction(|g| g.add_nodes(["n1", "n2", "n3"])).unwrap();
+    w.add_edges([
+        ("a", "n3", 1),
+        ("a", "n1", 2),
+        ("a", "n2", 3),
+        ("a", "b", 4),
+    ])
+    .unwrap();
+    let (tip, other) = (w.commit("tip"), sibling.commit("sibling"));
+    assert_eq!(ids(&tip), ["a", "b", "n1", "n2", "n3", "pending"]);
+    assert_eq!(ids(&other), ["a", "b", "own", "shared"]);
+    assert_eq!(ids(&base), ["a", "b"]);
+    assert_eq!((symbols.len(), tip.state().bound), (8, 8));
+    let neighbors = |s: &Snapshot| s.neighbors("a").unwrap();
+    let compact = Snapshot::from_bytes(&tip.to_bytes()).unwrap();
+    assert_eq!(neighbors(&tip), neighbors(&compact));
+    assert_eq!(diff(&base, &tip).unwrap().added_nodes.len(), 4);
+}
+
+#[test]
+fn a_failed_update_request_takes_back_every_id_it_interned() {
+    let s = rdf::parse(
+        "<urn:a> <urn:p> <urn:b> .",
+        rdf::Format::NTriples,
+        &Default::default(),
+        "",
+    )
+    .unwrap();
+    let symbols = &s.inner.lineage.symbols;
+    let update = |g: &mut Graph, text: &str| sparql::update(g, text, &Default::default());
+    let pending = "INSERT DATA { <urn:b> <urn:p> <urn:early> . _:x <urn:p> <urn:b> }";
+    let mut twin = s.branch();
+    update(&mut twin, pending).unwrap();
+    let mut w = s.branch();
+    update(&mut w, pending).unwrap();
+    let interned = symbols.len();
+    // Many IDs, one of them a blank node whose label the workspace already uses.
+    let many: String = (0..3000)
+        .map(|i| format!("<urn:z{i}> <urn:p> <urn:b> ."))
+        .collect();
+    let request = format!(
+        "INSERT DATA {{ {many} _:x <urn:q> <urn:b> }} ;
+         INSERT {{ ?s <urn:r> <urn:later> }} WHERE {{ ?s <urn:q> ?o }} ;
+         DROP GRAPH <urn:missing>"
+    );
+    assert!(update(&mut w, &request).is_err());
+    assert_eq!(symbols.len(), interned);
+    // The pending changes are intact, and the next ID gets the handle it would have got.
+    update(&mut w, "INSERT DATA { <urn:b> <urn:p> <urn:c> }").unwrap();
+    let after = w.commit("");
+    assert_eq!(after.state().bound, interned + 1);
+    update(&mut twin, "INSERT DATA { <urn:b> <urn:p> <urn:c> }").unwrap();
+    assert_eq!(after.to_bytes(), twin.commit("").to_bytes());
+    assert_eq!(symbols.len(), interned + 1);
+    // Without the failing operation the request keeps its IDs.
+    let request = request.replace("DROP GRAPH", "DROP SILENT GRAPH");
+    update(&mut w, &request).unwrap();
+    assert!(symbols.lookup("urn:z2999").is_some() && symbols.lookup("urn:later").is_some());
+}
+
+/// Threads run transactions, half of which fail, on branches of one lineage and share many IDs.
+/// Every version has the content of a model, and the lineage holds the IDs of successes only.
+#[test]
+fn concurrent_transactions_keep_versions_intact_and_no_id_of_a_failure() {
+    use std::collections::BTreeSet;
+    let mut g = Graph::directed();
+    g.add_node("hub").unwrap();
+    let base = g.commit("base");
+    let work = |thread: u64| {
+        let mut rng = thread;
+        let mut w = base.branch();
+        let mut kept = BTreeSet::from(["hub".to_string()]);
+        for round in 0..150 {
+            let mut fresh = BTreeSet::new();
+            for _ in 0..1 + splitmix(&mut rng) % 12 {
+                let own = splitmix(&mut rng).is_multiple_of(3);
+                let i = splitmix(&mut rng) % 400;
+                fresh.insert(if own {
+                    format!("{i}-of-{thread}")
+                } else {
+                    format!("s{i}")
+                });
+            }
+            let fresh: Vec<String> = fresh.difference(&kept).cloned().collect();
+            let fails = splitmix(&mut rng).is_multiple_of(2);
+            let out = w.transaction(|g| {
+                g.add_nodes(&fresh)?;
+                g.add_edges(fresh.iter().map(|n| ("hub", n.as_str(), 1)))?;
+                if fails { g.add_node("hub") } else { Ok(()) }
+            });
+            assert_eq!(out.is_err(), fails);
+            if !fails {
+                kept.extend(fresh);
+            }
+            if round % 10 == 9 {
+                let s = w.commit("");
+                let nodes: Vec<Arc<str>> = kept.iter().map(|n| n.as_str().into()).collect();
+                assert_eq!(s.nodes(), nodes);
+                let hub: Vec<Arc<str>> = s
+                    .neighbors("hub")
+                    .unwrap()
+                    .into_iter()
+                    .map(|n| n.0)
+                    .collect();
+                assert!(hub.iter().eq(nodes.iter().filter(|n| &***n != "hub")));
+                assert!(algorithms::compressed_adjacency(&s).ids().iter().eq(&nodes));
+            }
+        }
+        kept
+    };
+    let kept: BTreeSet<String> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (1..=6).map(|t| scope.spawn(move || work(t))).collect();
+        let sets = threads.into_iter().map(|t| t.join().unwrap());
+        sets.flatten().collect()
+    });
+    let symbols = &base.inner.lineage.symbols;
+    assert_eq!(symbols.len(), kept.len());
+    assert!(kept.iter().all(|n| symbols.lookup(n).is_some()));
+}
+
+#[test]
 fn parallel_edge_reads_decode_and_sort_only_what_they_return() {
     use crate::graph::work::{RECORD_DECODES, SORTED_NODE_LISTS, take};
     let isolated: Vec<String> = (0..500).map(|i| format!("iso{i:03}")).collect();

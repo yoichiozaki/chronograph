@@ -354,6 +354,8 @@ mutant and requires its named test to fail:
 | an index of any version moves to a history started from another one | `only_an_index_of_the_cut_version_moves_on` (`tests/without_history.rs`) |
 | a new history keeps the old one alive (memory of an endless stream grows) | `tests::a_version_without_history_shares_the_graph_and_releases_the_past` (core unit) |
 | `advance` moves the indexes to the last version only | `stream::tests::advance_equals_one_request_per_commit_and_index` (wasm) |
+| a failed transaction leaves the IDs it interned in the lineage | `tests::a_failed_update_request_takes_back_every_id_it_interned` (core unit) |
+| the table of ID ranks keeps the place of an ID that was taken back | `symbols::tests::rank_tables_follow_handles_that_change_their_identifier` (core unit) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.
