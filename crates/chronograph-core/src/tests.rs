@@ -795,6 +795,7 @@ fn a_version_without_history_shares_the_graph_and_releases_the_past() {
     let tip = g.commit("tip");
     let cut = tip.without_history();
     assert!(cut.state().nodes.ptr_eq(&tip.state().nodes));
+    assert!(std::ptr::eq(cut.message(), tip.message()) && cut.message() == "tip");
     paths = paths.at(&tip).unwrap().at(&cut).unwrap();
     drop((root, tip, g));
     assert!(

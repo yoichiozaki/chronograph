@@ -2818,7 +2818,8 @@ impl StorageFootprint {
 fn history_bytes(meta: &VersionMeta) -> u64 {
     let id = meta.commit_id.get().map_or(0, |id| size_of_val(&**id));
     crate::pvec::arc_bytes::<VersionMeta>()
-        + (meta.delta.heap_bytes() + id + meta.message.len()) as u64
+        + (meta.delta.heap_bytes() + id) as u64
+        + meta.message.heap_bytes()
 }
 
 impl Snapshot {

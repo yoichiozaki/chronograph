@@ -188,6 +188,34 @@ impl CommitDelta {
     }
 }
 
+/// The text of a commit message, shared by the versions that have the same one. The empty message,
+/// which most commits of a stream have, takes no allocation.
+#[derive(Clone)]
+pub(crate) struct Message(Option<Arc<str>>);
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Message((!text.is_empty()).then(|| text.into()))
+    }
+}
+
+impl std::ops::Deref for Message {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+}
+
+impl Message {
+    /// Heap bytes of the text.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        self.0
+            .as_ref()
+            .map_or(0, |text| crate::pvec::arc_slice_bytes::<u8>(text.len()))
+    }
+}
+
 /// What every version keeps for as long as a descendant is alive. A stream of commits holds one
 /// of these per event, so fields that most commits do not use live behind a pointer.
 pub(crate) struct VersionMeta {
@@ -202,7 +230,7 @@ pub(crate) struct VersionMeta {
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
     pub(crate) continues: Option<NonZeroU64>,
-    pub(crate) message: Box<str>,
+    pub(crate) message: Message,
     pub(crate) delta: CommitDelta,
     /// Effective time: the timestamp of this commit (`stamped`) or of its nearest timestamped
     /// ancestor. Supplied by the caller, never read from a clock, and never decreasing from a
