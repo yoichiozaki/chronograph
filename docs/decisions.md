@@ -945,7 +945,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       and `CLEAR`, `DROP`, `ADD`, `MOVE` and `COPY` of a graph without triples fail unless
       `SILENT`. `LOAD` is refused unless `SILENT`: Chronograph does not fetch documents.
     - **Verification.** The W3C SPARQL 1.1 query and update tests are vendored under the W3C
-      3-clause BSD License (520 of 524 pass; the CSV results format is not written). rdflib's
+      3-clause BSD License (all 524 pass). rdflib's
       SPARQL engine is the oracle of generated queries and updates; it departs from the
       specification in more than a dozen places, which the generators avoid and a test pins.
     - **Rejected.** An existing engine (Oxigraph's `spareval`, Jena): dependencies of the

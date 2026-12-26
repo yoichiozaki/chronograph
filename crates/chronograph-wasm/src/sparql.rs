@@ -31,9 +31,9 @@ fn owned(s: Option<&str>) -> Option<String> {
     s.map(str::to_owned)
 }
 
-/// Runs `sparql_query`: the SPARQL 1.1 Query Results JSON Format for `SELECT` and `ASK`, the
-/// triples (node IDs) of `CONSTRUCT` and `DESCRIBE`, or with `"graph": "snapshot"` those triples
-/// as the root snapshot of a new lineage.
+/// Runs `sparql_query`: the SPARQL 1.1 Query Results JSON Format for `SELECT` and `ASK`, or with
+/// `"format"` the text of another results format; the triples (node IDs) of `CONSTRUCT` and
+/// `DESCRIBE`, or with `"graph": "snapshot"` those triples as the root snapshot of a new lineage.
 pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output, ApiError> {
     let text = a.str("query")?;
     let mut bindings = Vec::new();
@@ -59,6 +59,13 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
             )));
         }
     };
+    let format = a.str_or("format", "json")?;
+    if !["json", "csv", "tsv", "xml"].contains(&format) {
+        return Err(ApiError::request(format!(
+            "{} must be \"json\", \"csv\", \"tsv\" or \"xml\", not {format:?}",
+            a.field("format")
+        )));
+    }
     let message = a.str_or("message", "")?;
     let result = sparql::query(s, text, &options).map_err(|e| error(text, e))?;
     Ok(match &result {
@@ -84,6 +91,14 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
                 a.field("graph")
             )));
         }
+        _ if format != "json" => Output::Value(json::obj([(
+            "text",
+            Json::Str(match format {
+                "csv" => result.to_csv()?,
+                "tsv" => result.to_tsv()?,
+                _ => result.to_xml()?,
+            }),
+        )])),
         _ => Output::Value(
             json::parse(&result.to_json()?)
                 .map_err(|e| ApiError::request(format!("results JSON: {e}")))?,
@@ -193,6 +208,25 @@ mod tests {
             ),
         );
         assert_eq!(ask.to_text(), r#"{"head":{},"boolean":true}"#);
+        let query = r#""query":"SELECT ?s ?a { ?s <http://ex/age> ?a }""#;
+        for (format, start) in [
+            ("csv", "s,a\r\nhttp://ex/c,41\r\n"),
+            ("tsv", "?s\t?a\n<http://ex/c>\t41\n"),
+            (
+                "xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sparql ",
+            ),
+        ] {
+            let request =
+                format!(r#"{{"op":"sparql_query","snapshot":{h},{query},"format":"{format}"}}"#);
+            assert!(text(ok(&mut s, &request).at("text")).starts_with(start));
+        }
+        for bad in [
+            format!(r#"{{"op":"sparql_query","snapshot":{h},{query},"format":"yaml"}}"#),
+            format!(r#"{{"op":"sparql_query","snapshot":{h},"query":"ASK {{}}","format":"csv"}}"#),
+        ] {
+            err(&mut s, &bad);
+        }
         let construct = r#""query":"CONSTRUCT { ?y <http://ex/knownBy> ?x } WHERE { ?x <http://ex/knows> ?y }""#;
         let triples = ok(
             &mut s,

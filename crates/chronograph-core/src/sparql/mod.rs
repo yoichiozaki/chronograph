@@ -54,6 +54,7 @@ mod algebra;
 mod ast;
 mod eval;
 mod expr;
+mod formats;
 mod hash;
 mod numeric;
 mod parser;

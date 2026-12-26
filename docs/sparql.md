@@ -69,10 +69,11 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
 - for `SELECT`, `Solutions`: `variables` (without `?`) and `rows`, tuples of node IDs or `None`
   for an unbound variable. Iterating yields one `{variable: node ID}` dict per row (without the
   unbound ones); `column(variable)` is one column, `value()` the only value of a one-by-one
-  result, and `to_json()` the results in the JSON format. `rdf.term` and `rdf.value` decode node
+  result, and `to_json()`, `to_xml()`, `to_csv()` and `to_tsv()` write a
+  [results format](#results-formats). `rdf.term` and `rdf.value` decode node
   IDs (a literal's node ID is its canonical N-Triples form, an IRI is itself, a blank node is
   `_:label`);
-- for `ASK`, a `bool` (`sparql.to_json` writes it in the JSON format);
+- for `ASK`, a `bool` (`sparql.to_json` and `sparql.to_xml` write it);
 - for `CONSTRUCT` and `DESCRIBE`, `Triples`: the triples (`rdf.Triple` of node IDs), without
   duplicates, in the order they were produced. `to_snapshot(message)` makes them the root of a
   new lineage under the RDF mapping, and `serialize(format)` writes them as a document.
@@ -96,6 +97,25 @@ a snapshot that is not a directed multigraph; `InvalidValueError` for unsupporte
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
 the snapshot's edge keys, which is kept with the snapshot for the next queries.
+
+### Results formats
+
+| Format | Method | Holds |
+|---|---|---|
+| JSON | `to_json()`, `sparql.to_json(result)` | everything; also the answer of `ASK` |
+| XML | `to_xml()`, `sparql.to_xml(result)` | all but control characters, which XML 1.0 cannot write (`InvalidValueError`); also the answer of `ASK` |
+| TSV | `to_tsv()` | everything, in the syntax of Turtle: `<http://ex/a>`, `"chat"@fr`, `41` |
+| CSV | `to_csv()` | the text of the values only: an IRI looks like a string of the same characters, and an unbound variable like an empty string |
+
+```python
+people = rdf.parse("@prefix : <http://ex/> . :ann :age 41 ; :says 'hi, you'@en .", "turtle")
+said = sparql.query(people, "SELECT ?who ?age ?text { ?who <http://ex/age> ?age ; <http://ex/says> ?text }")
+assert said.to_csv() == 'who,age,text\r\nhttp://ex/ann,41,"hi, you"\r\n'
+assert said.to_tsv() == '?who\t?age\t?text\n<http://ex/ann>\t41\t"hi, you"@en\n'
+```
+
+CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
+with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not trust in one.
 
 ### Datasets
 
@@ -220,7 +240,7 @@ that needs it.
 | `FROM`, `FROM NAMED`, `GRAPH` | supported |
 | Functions: term tests and accessors, `sameTerm`, `IN`, comparisons, arithmetic, string functions, `ENCODE_FOR_URI`, `langMatches`, numeric, date and hash functions, `IRI`, `BNODE`, `STRDT`, `STRLANG`, `UUID`, `STRUUID`, `RAND`, `NOW`, `IF`, `COALESCE`, `BOUND`, XSD casts | supported |
 | `REGEX`, `REPLACE` | supported: XPath's `fn:matches` and `fn:replace` (see [regular expressions](#regular-expressions)) |
-| Results: typed rows, the JSON results format, triples and snapshots | supported; the XML, CSV and TSV results formats are not written |
+| Results: typed rows, the JSON, XML, CSV and TSV results formats, triples and snapshots | supported |
 | Update: every operation but `LOAD` | supported (see above) |
 | `SERVICE` (federation), `LOAD`, entailment regimes, the protocol | not supported |
 | SPARQL 1.2 syntax (triple terms and annotations in patterns, its new functions) | not supported; triple terms in the data are matched by variables |
@@ -232,7 +252,7 @@ use chronograph_core::sparql::{self, QueryOptions, Query, UpdateOptions};
 
 let result = sparql::query(&snapshot, "SELECT ?s { ?s ?p ?o }", &QueryOptions::default())?;
 let rows = result.solutions().unwrap(); // rows.get(i, "s") -> Option<&Term>
-let json = result.to_json()?; // SPARQL 1.1 Query Results JSON Format
+let json = result.to_json()?; // also to_xml, to_csv and to_tsv
 
 // A query parsed once can run on many snapshots, for example on every version of a history.
 let q = Query::parse("ASK { ?s <http://ex/p> ?o }", None)?;
@@ -245,8 +265,8 @@ let mut g = snapshot.branch();
 let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }", &UpdateOptions::default())?;
 ```
 
-`QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_dataset` and
-`to_snapshot`. See the
+`QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
+`to_tsv`, `to_dataset` and `to_snapshot`. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
 
 ## Conformance and verification
@@ -254,14 +274,13 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 The SPARQL 1.1 query and update tests of the W3C [rdf-tests](https://github.com/w3c/rdf-tests)
 repository (29 directories of `sparql/sparql11`) are vendored under
 `crates/chronograph-core/tests/data/w3c-sparql` with their license, and run by
-`crates/chronograph-core/tests/sparql_w3c.rs`: 520 of the 524 tests pass. They are 68 positive
+`crates/chronograph-core/tests/sparql_w3c.rs`: all 524 tests pass. They are 68 positive
 and 49 negative query syntax tests, 42 positive and 13 negative update syntax tests, 254 query
 evaluation tests (solutions compared as multisets up to blank node renaming, graphs by
 RDFC-1.0 isomorphism, order checked for `ORDER BY`), 94 update evaluation tests and 4 CSV
 results tests; the numbers of tests of every kind are pinned and were counted independently with
-rdflib. Every query and update evaluation test passes, `REGEX` and `REPLACE` included. The four
-CSV results tests are excluded, because the CSV results format is not written; the run fails if
-an excluded test starts passing.
+rdflib. The result of every query evaluation test is also written as XML, JSON and TSV and read
+back.
 
 The entailment, federation, protocol and service description suites were not vendored. These are
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
@@ -279,7 +298,7 @@ the test module lists them, the generators avoid them, and a test pins each one,
 rdflib shows up. Rust tests check that results do not depend on the history of a snapshot, an
 update model (random ground updates against a reference set of quads, with the content digest of
 the result), blank nodes and annotations in updates, atomicity, the regular-expression functions
-and the JSON format.
+and the results formats.
 
 ## Performance
 
