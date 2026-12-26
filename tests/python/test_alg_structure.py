@@ -17,6 +17,22 @@ from chronograph import algorithms as alg
 SEEDS = range(5)
 
 
+def integer_determinant(m: list[list[int]]) -> int:
+    """Bareiss's elimination, whose divisions have no remainder."""
+    n, sign, last = len(m), 1, 1
+    for p in range(n - 1):
+        if m[p][p] == 0:
+            swap = next((i for i in range(p + 1, n) if m[i][p]), None)
+            if swap is None:
+                return 0
+            m[p], m[swap], sign = m[swap], m[p], -sign
+        for i in range(p + 1, n):
+            for j in range(p + 1, n):
+                m[i][j] = (m[i][j] * m[p][p] - m[i][p] * m[p][j]) // last
+        last = m[p][p]
+    return sign * m[-1][-1]
+
+
 def random_dag(seed: int, n: int, m: int) -> tuple[cg.Snapshot, Any]:
     rng = random.Random(seed)
     nodes = names(n)
@@ -438,6 +454,41 @@ class Trees(OracleCase):
             self.assertAlmostEqual(alg.number_of_spanning_trees(s, root=root, weighted=True), weight_sum)
         with self.assertRaises(cg.InvalidValueError):
             alg.number_of_spanning_trees(cg.from_edges([("a", "b")]))
+
+    def test_weighted_spanning_tree_counts_do_not_depend_on_the_root(self) -> None:
+        # A path has one spanning tree, whose weight product a float estimate missed by a factor
+        # of 2,048 for some roots.
+        s = cg.from_edges([("0", "1", 1), ("1", "2", 2**63), ("1", "3", 2**64 - 1)], directed=False)
+        for root in (None, "0", "1", "2", "3"):
+            self.assertEqual(alg.number_of_spanning_trees(s, root=root, weighted=True), float(2**63 * (2**64 - 1)))
+        rng = random.Random(284)
+        for case in range(60):
+            directed = case % 2 == 0
+            n = rng.randint(2, 9)
+            weights = [1, 3, 2**31, 2**63 + 1, 2**64 - 1]
+            pairs = itertools.permutations(range(n), 2) if directed else itertools.combinations(range(n), 2)
+            edges = [(u, v, rng.choice(weights)) for u, v in pairs if rng.random() < 0.6]
+            s = cg.from_edges([(str(u), str(v), w) for u, v, w in edges], nodes=map(str, range(n)), directed=directed)
+            for r in range(n):
+                # Kirchhoff and Tutte: the determinant of the in-degree matrix minus the
+                # adjacency matrix without the root, by fraction-free elimination.
+                a = [[0] * n for _ in range(n)]
+                for u, v, w in edges:
+                    for x, y in [(u, v)] if directed else [(u, v), (v, u)]:
+                        a[y][y] += w
+                        a[x][y] -= w
+                rest = [i for i in range(n) if i != r]
+                m = [[a[i][j] for j in rest] for i in rest]
+                want = integer_determinant(m)
+                if want == 0:
+                    self.assertEqual(alg.number_of_spanning_trees(s, root=str(r), weighted=True), 0.0)
+                elif want < 2**1023:
+                    self.assertEqual(alg.number_of_spanning_trees(s, root=str(r), weighted=True), float(want))
+        k = cg.from_networkx(nx.relabel_nodes(nx.complete_graph(120), str))
+        self.assertEqual(alg.number_of_spanning_trees(k), float(120**118))
+        k = cg.from_networkx(nx.relabel_nodes(nx.complete_graph(150), str))
+        with self.assertRaises(cg.LimitExceededError):
+            alg.number_of_spanning_trees(k)
 
     def test_branchings(self) -> None:
         def total(edges: list[tuple[str, str, int]]) -> int:

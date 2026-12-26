@@ -310,7 +310,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `minimum_spanning_forest`, `maximum_spanning_forest` | Kruskal (unique by ID tie-breaking); the incremental index `spanning_forest` keeps the minimum one current across versions ([semantics](semantics.md#analytics-indexes)) | `O(m log m)` |
 | `is_tree`, `is_forest`, `is_arborescence`, `is_branching` | Counts and reachability | `O(n + m)` |
-| `number_of_spanning_trees` | Matrix-tree theorem: exactly 0 without a spanning tree (arborescence), else the exact Bareiss determinant in 128-bit integers, weighted or not, with a float estimate when that overflows (`LimitExceededError` beyond the float range) | `O(n^3)` |
+| `number_of_spanning_trees` | Matrix-tree theorem: exactly 0 without a spanning tree (arborescence), else the exact determinant, weighted or not, from its remainders modulo as many primes of 62 bits as an estimate without subtractions asks for, rounded to a float once (`LimitExceededError` beyond the float range) | `O(p n^3)` for `p` primes, at most 17 |
 | `minimum_spanning_arborescence`, `maximum_spanning_arborescence`, `maximum_branching` | Chu–Liu/Edmonds (iterative contraction) | `O(n m)` |
 | `steiner_tree` | Mehlhorn or Kou approximation | `O(m + n log n)` / `O(k (m + n log n))` |
 | `is_chordal`, `chordal_graph_cliques`, `chordal_graph_treewidth` | Maximum cardinality search and the Tarjan–Yannakakis test | `O(n + m log n)` |

@@ -753,7 +753,9 @@ plain!(
     maximum_spanning_forest
 );
 
-/// Number of spanning trees (Kirchhoff; arborescences rooted at ``root`` if directed).
+/// Number of spanning trees (Kirchhoff; arborescences rooted at ``root`` if directed), with
+/// ``weighted`` the sum of their weight products: the exact number, rounded to a float once.
+/// LimitExceededError if it is not a float.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, root = None, weighted = false))]
 fn number_of_spanning_trees(

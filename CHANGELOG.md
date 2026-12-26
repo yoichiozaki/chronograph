@@ -278,6 +278,8 @@ Versioned knowledge graphs, live queries and exact optimization
     round the small ones that decide to 0 (#281).
   - `time_window` compares ints and floats by value, as Python does; a contact at `2.0**53` was in the
     window that starts at `2**53 + 1`, apart from one at `2**53` (#282).
+  - `number_of_spanning_trees` is the exact count, rounded once, for every root and size; the
+    estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
   - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
     spanning forests and the choice of a parallel edge (#287).
   - `average_shortest_path_length` no longer fails for large sums of distances, and `wiener_index`

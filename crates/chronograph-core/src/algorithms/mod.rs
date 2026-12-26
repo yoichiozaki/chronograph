@@ -79,6 +79,7 @@ mod covers;
 mod cuts;
 mod cycles;
 mod dag;
+mod determinant;
 mod distance;
 mod feedback;
 mod flows;
