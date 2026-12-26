@@ -1,0 +1,715 @@
+"""Stopping native calls: Ctrl+C, and the timeouts and tokens of ``chronograph.cancellation``.
+
+The calls that these tests stop would take many seconds or minutes, so that a test cannot pass by
+waiting for their end. How soon they stop is only checked roughly, for busy machines;
+``scripts/bench_cancellation.py`` measures it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import pickle
+import random
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import chronograph as cg
+from chronograph import algorithms as alg
+from chronograph import generators, ontology, rdf, shacl, sparql
+
+SOON = 3.0
+"""Seconds within which a call that is asked to stop does so, however busy the machine is."""
+
+Call = Callable[[], object]
+
+
+def random_graph(nodes: int, edges: int, *, directed: bool = False, seed: int = 1) -> cg.Snapshot:
+    """A graph with random weights."""
+    rng = random.Random(seed)
+    shape = generators.gnm_random_graph(nodes, edges, seed=seed, directed=directed)
+    weighted = [(u, v, rng.randint(1, 100)) for u, v, _ in shape.edges()]
+    return cg.from_edges(weighted, directed=directed, nodes=shape.nodes())
+
+
+def triples(count: int) -> str:
+    """A chain of subclasses with an instance of the first, in N-Triples."""
+    ex, sub = "http://example.org/", "<http://www.w3.org/2000/01/rdf-schema#subClassOf>"
+    chain = (f"<{ex}C{i}> {sub} <{ex}C{i + 1}> .\n" for i in range(count))
+    return f"<{ex}x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{ex}C0> .\n" + "".join(chain)
+
+
+def long_calls() -> dict[str, Call]:
+    """One call of every family of functions, on inputs that take it a long time."""
+    path = generators.path_graph(30_000)
+    dense = generators.gnp_random_graph(300, 0.5, seed=1)
+    clique = generators.complete_graph(150)
+    sparse = random_graph(20_000, 80_000)
+    arcs = random_graph(20_000, 80_000, directed=True)
+    chain = generators.path_graph(5_000, directed=True)
+    reach = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z)."
+    everything = "SELECT (COUNT(*) AS ?n) WHERE { ?a ?p ?b . ?c ?q ?d . ?e ?r ?f }"
+    classes = rdf.parse(triples(3_000), "ntriples")
+    shapes = shacl.Shapes(
+        """
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        [] a sh:NodeShape ; sh:targetSubjectsOf rdfs:subClassOf ;
+            sh:property [ sh:path [ sh:oneOrMorePath rdfs:subClassOf ] ; sh:nodeKind sh:IRI ] .
+        """
+    )
+    rows = [([(i * j) % 97 + 1 for j in range(120)], "<=", 1000 + i) for i in range(120)]
+    return {
+        "centrality": lambda: alg.betweenness_centrality(path),
+        "all pairs": lambda: alg.wiener_index(sparse),
+        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(sparse),
+        "cliques": lambda: alg.find_cliques(dense),
+        "colors": lambda: alg.chromatic_number(dense),
+        "cycles": lambda: alg.simple_cycles(clique),
+        "isomorphisms": lambda: alg.all_isomorphisms(clique, clique),
+        "matching": lambda: alg.max_weight_matching(sparse),
+        "flows": lambda: alg.gomory_hu_tree(sparse),
+        "communities": lambda: alg.girvan_newman(sparse),
+        "layout": lambda: alg.spring_layout(sparse, iterations=10_000, threshold=0.0),
+        "spectrum": lambda: alg.laplacian_spectrum(random_graph(2_500, 10_000)),
+        "walks": lambda: alg.node2vec_walks(sparse, 200, walks_per_node=100, p=0.5),
+        "generator": lambda: generators.gnp_random_graph(30_000, 0.5),
+        "operator": lambda: alg.cartesian_product(sparse, sparse),
+        "temporal": lambda: cg.local_index(sparse, lambda s, node: len(alg.ego_graph(s, node, 2))),
+        "index": lambda: [cg.sssp(arcs, v, policy="dynamic") for v in arcs.nodes()],
+        "query": lambda: cg.query(clique, "MATCH (a), (b), (c), (d) RETURN count(*)"),
+        "standing query": lambda: cg.standing_query(clique, "MATCH (a)--(b)--(c)--(d)--(e) RETURN count(*)"),
+        "statement": lambda: cg.execute(clique.branch(), "MATCH (a), (b), (c), (d) SET a.x = d.x"),
+        "SPARQL query": lambda: sparql.query(classes, everything),
+        "SPARQL update": lambda: sparql.update(
+            classes.branch(), f"INSERT {{ ?a ?p ?n }} WHERE {{ ?a ?p ?b {{ {everything} }} }}"
+        ),
+        "Datalog": lambda: cg.datalog(chain, reach, max_facts=10**9, max_work=10**12),
+        "reasoner": lambda: ontology.reasoner(classes, "rdfs"),
+        "SHACL": lambda: shacl.validator(classes, shapes),
+        "linear program": lambda: alg.linear_program([1] * 120, rows, maximize=True, float_guidance=False),
+        "RDF document": lambda: [rdf.parse(triples(50_000), "turtle") for _ in range(100)],
+        "changes": lambda: [cg.diff_by_content(arcs, random_graph(20_000, 80_000, directed=True)) for _ in range(100)],
+    }
+
+
+class Timeouts(unittest.TestCase):
+    calls: dict[str, Call]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.calls = long_calls()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.calls = {}
+
+    def test_a_call_of_every_family_ends_when_its_time_is_up(self) -> None:
+        for family, call in self.calls.items():
+            with self.subTest(family=family):
+                begin = time.monotonic()
+                with self.assertRaises(cg.ComputationTimeoutError) as caught, cg.cancellation(timeout=0.1) as token:
+                    call()
+                self.assertLess(time.monotonic() - begin, 0.1 + SOON)
+                self.assertTrue(caught.exception.timed_out and token.timed_out and token.cancelled)
+
+    def test_one_token_stops_calls_in_any_number_of_threads(self) -> None:
+        token = cg.CancellationToken()
+        ends: dict[str, BaseException | None] = {}
+
+        def work(family: str) -> None:
+            try:
+                with cg.cancellation(token):
+                    self.calls[family]()
+                ends[family] = None
+            except BaseException as e:
+                ends[family] = e
+
+        families = ["centrality", "cliques", "flows", "layout", "query", "statement", "Datalog"]
+        threads = [threading.Thread(target=work, args=(family,)) for family in families]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.3)
+        self.assertEqual(ends, {})
+        begin = time.monotonic()
+        token.cancel()
+        for thread in threads:
+            thread.join()
+        self.assertLess(time.monotonic() - begin, SOON)
+        for family in families:
+            with self.subTest(family=family):
+                self.assertIs(type(ends[family]), cg.ComputationCancelledError)
+        self.assertEqual((token.cancelled, token.timed_out), (True, False))
+        # What starts under the token now does not run at all.
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            alg.density(generators.empty_graph(0))
+
+    def test_results_after_a_stopped_call_are_those_of_a_call_that_was_not(self) -> None:
+        """What a version computes once and keeps is stopped at many points and computed again."""
+        rng = random.Random(3)
+        reach = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z)."
+        functions: list[Callable[[cg.Snapshot], object]] = [
+            alg.closeness_centrality,
+            alg.connected_components,
+            lambda s: alg.max_weight_matching(alg.ego_graph(s, "0", 1)),
+            lambda s: alg.weisfeiler_lehman_graph_hash(s),
+            lambda s: alg.leiden_communities(s, seed=4),
+            lambda s: cg.triangles(s).triangles(),
+            lambda s: cg.sssp(s, "0").distances(),
+            lambda s: cg.pagerank(s).scores,
+            lambda s: cg.query(s, "MATCH (a)-[e]-(b) WHERE e.weight > 90 RETURN a, b ORDER BY a, b").rows,
+            lambda s: cg.datalog(alg.ego_graph(alg.to_directed(s), "0", 1), reach).facts("reach"),
+            lambda s: s.to_bytes(),
+        ]
+        expected = [f(random_graph(400, 1_600)) for f in functions]
+        stopped = 0
+        for _ in range(12):
+            version = random_graph(400, 1_600)
+            for f in rng.sample(functions, len(functions)):
+                for timeout in (0.0, rng.uniform(0.0, 0.001), rng.uniform(0.0, 0.01)):
+                    try:
+                        with cg.cancellation(timeout=timeout):
+                            f(version)
+                    except cg.ComputationTimeoutError:
+                        stopped += 1
+            self.assertEqual([f(version) for f in functions], expected)
+        self.assertGreater(stopped, 12 * len(functions))
+
+    def test_an_index_is_as_good_after_a_stopped_update(self) -> None:
+        base = random_graph(2_000, 8_000, directed=True)
+        workspace = base.branch()
+        for u, v, weight in base.edges()[::7]:
+            workspace.set_weight(u, v, 101 - weight)
+        target = workspace.commit("other weights")
+        expected = cg.sssp(target, "0").distances()
+        index = cg.sssp(base, "0", policy="dynamic")
+        before = index.distances()
+        rng = random.Random(5)
+        for _ in range(60):
+            try:
+                with cg.cancellation(timeout=rng.uniform(0.0, 0.004)):
+                    index.at(target)
+            except cg.ComputationTimeoutError:
+                pass
+        self.assertEqual(index.at(target).distances(), expected)
+        self.assertEqual(index.distances(), before)
+
+    def test_a_stopped_statement_is_undone(self) -> None:
+        base = rdf.parse(triples(200), "ntriples")
+        statements: dict[str, Callable[[cg.Graph], object]] = {
+            "Cypher": lambda g: cg.execute(g, "UNWIND range(1, 100000000) AS i CREATE (:New {i: i})"),
+            "SPARQL": lambda g: sparql.update(
+                g, "INSERT { ?a ?q ?f . ?c ?r ?b } WHERE { ?a ?p ?b . ?c ?q ?d . ?e ?r ?f }"
+            ),
+            "RDF": lambda g: rdf.append_into(g, triples(300_000).replace("#sub", "#other"), "ntriples"),
+        }
+        for language, statement in statements.items():
+            with self.subTest(language=language):
+                workspace, untouched = base.branch(), base.branch()
+                for g in (workspace, untouched):
+                    g.add_node("staged before")
+                begin = time.monotonic()
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.2):
+                    statement(workspace)
+                self.assertLess(time.monotonic() - begin, 0.2 + SOON)
+                self.assertEqual(workspace.node_count, untouched.node_count)
+                kept = workspace.commit("after", timestamp=1)
+                self.assertEqual(kept.to_bytes(), untouched.commit("after", timestamp=1).to_bytes())
+
+    def test_edits_and_commits_finish(self) -> None:
+        token = cg.CancellationToken()
+        g = cg.Graph()
+        with cg.cancellation(token):
+            token.cancel()
+            g.add_node("a")
+            g.add_nodes(["b", "c"])
+            g.add_edges([("a", "b", 1)])
+            version = g.commit("done")
+            with self.assertRaises(cg.ComputationCancelledError):
+                alg.density(version)
+        self.assertEqual((version.node_count, version.edge_count), (3, 1))
+        self.assertGreater(alg.density(version), 0)
+
+    def test_functions_written_in_python_are_never_cut_off(self) -> None:
+        """The library stops between its calls of them, and in the calls that they make."""
+        grid = generators.grid_2d_graph(40, 40)
+        source, target = grid.nodes()[0], grid.nodes()[-1]
+        begun: list[str] = []
+        ended: list[str] = []
+
+        def slow(node: str, _: str) -> int:
+            begun.append(node)
+            time.sleep(0.002)
+            ended.append(node)
+            return 0
+
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+            alg.astar_path(grid, source, target, slow)
+        self.assertEqual(begun, ended)
+        self.assertLess(len(begun), grid.node_count)
+
+        path = generators.path_graph(30_000)
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+            alg.astar_path(grid, source, target, lambda *_: len(alg.betweenness_centrality(path)))
+
+        def broken(node: str, _: str) -> int:
+            raise LookupError(node)
+
+        with self.assertRaises(LookupError), cg.cancellation(timeout=60):
+            alg.astar_path(grid, source, target, broken)
+
+    def test_a_repository_is_whole_after_stopped_operations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = cg.Repository(root / "origin")
+            g = cg.Graph()
+            versions = []
+            for i in range(30):
+                g.add_nodes(f"{i}-{j}" for j in range(300))
+                versions.append(g.commit(f"version {i}", timestamp=i))
+            for version in versions:
+                origin.store(version)
+            origin.update_ref("main", versions[-1].version_id and origin.store(versions[-1]))
+            rng = random.Random(9)
+            with origin.serve() as server:
+                remote = cg.RemoteRepository(server.url)
+                copies = 0
+                for i in range(12):
+                    copied = root / f"copy {i}"
+                    try:
+                        with cg.cancellation(timeout=rng.uniform(0.0, 0.2)):
+                            cg.Repository.clone_from(remote if i % 2 else origin, copied)
+                        copies += 1
+                    except cg.ComputationTimeoutError:
+                        pass
+                    if not copied.exists():
+                        continue
+                    # What is there is right, and the rest can be fetched.
+                    clone = cg.Repository(copied)
+                    clone.pull(remote, "main")
+                    self.assertEqual(clone.get_ref("main"), origin.get_ref("main"))
+                    self.assertEqual(clone.checkout("main").to_bytes(), versions[-1].to_bytes())
+                    clone.gc()
+                self.assertLess(copies, 12)
+            # A writer whose lock is held for good.
+            (origin.path / "refs" / "main.lock").write_text("somebody else")
+            patient = cg.Repository(origin.path, lock_timeout=60)
+            begin = time.monotonic()
+            with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+                patient.publish("main", versions[-1], base=origin.get_ref("main"))
+            self.assertLess(time.monotonic() - begin, 0.1 + SOON)
+
+
+class Blocks(unittest.TestCase):
+    """For which code a block holds, and for how long."""
+
+    long: Call
+    short: Call
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        path, small = generators.path_graph(30_000), generators.path_graph(10)
+        cls.long = staticmethod(lambda: alg.betweenness_centrality(path))
+        cls.short = staticmethod(lambda: alg.betweenness_centrality(small))
+
+    def stops(self, error: type[cg.ComputationCancelledError] = cg.ComputationTimeoutError) -> None:
+        """Checks that the block around the caller stops a call that takes long."""
+        with self.assertRaises(error) as caught:
+            self.long()
+        self.assertIs(type(caught.exception), error)
+
+    def test_blocks_nest(self) -> None:
+        with cg.cancellation(timeout=0.1) as outer:
+            with cg.cancellation(timeout=60) as inner:
+                self.stops()
+                # A block stops with those around it, but not the other way round.
+                self.assertTrue(inner.timed_out and outer.timed_out)
+        with cg.cancellation(timeout=60) as outer:
+            with cg.cancellation(timeout=0.05):
+                self.stops()
+            self.short()
+            with cg.cancellation() as inner:
+                inner.cancel()
+                self.stops(cg.ComputationCancelledError)
+            self.assertFalse(outer.cancelled)
+            self.short()
+        self.short()
+
+    def test_the_time_of_a_block_ends_with_it(self) -> None:
+        block = cg.cancellation(timeout=0.2)
+        with block as token:
+            self.short()
+        time.sleep(0.25)
+        self.assertFalse(token.cancelled)
+        with cg.cancellation(token):
+            self.short()
+        # Every entry counts from its own beginning, and gives a token of its own.
+        with block as another:
+            self.short()
+            with self.assertRaisesRegex(RuntimeError, "entered already"):
+                block.__enter__()
+            self.short()
+            self.stops()
+        self.assertTrue(another.timed_out)
+        self.assertFalse(token.cancelled)
+        token.cancel()
+        self.assertEqual((token.cancelled, token.timed_out), (True, False))
+        with self.assertRaises(ValueError), block:
+            raise ValueError("passes")
+        self.short()
+
+    def test_the_time_of_a_token_starts_when_it_is_made(self) -> None:
+        token = cg.CancellationToken(timeout=0.1)
+        with cg.cancellation(token, timeout=60):
+            self.stops()
+        with cg.cancellation(token):
+            self.stops()
+        self.assertEqual(repr(token), "<CancellationToken: timed out>")
+        # The token of a block and a token given to it are different switches.
+        given = cg.CancellationToken()
+        with cg.cancellation(given) as own:
+            own.cancel()
+            self.stops(cg.ComputationCancelledError)
+        self.assertEqual((own.cancelled, given.cancelled), (True, False))
+        with cg.cancellation(given) as own:
+            given.cancel()
+            self.assertTrue(own.cancelled)
+            self.stops(cg.ComputationCancelledError)
+
+    def test_a_block_holds_for_its_task_and_not_for_others(self) -> None:
+        async def limited() -> object:
+            with cg.cancellation(timeout=0.1):
+                await asyncio.sleep(0.01)
+                return await asyncio.to_thread(self.long)
+
+        async def meanwhile() -> object:
+            await asyncio.sleep(0.15)
+            return self.short()
+
+        async def both() -> tuple[object, object]:
+            first, second = await asyncio.gather(limited(), meanwhile(), return_exceptions=True)
+            return first, second
+
+        first, second = asyncio.run(both())
+        self.assertIs(type(first), cg.ComputationTimeoutError)
+        self.assertIsInstance(second, dict)
+
+    def test_a_task_that_outlives_the_block_it_was_started_in(self) -> None:
+        async def later(delay: float) -> object:
+            await asyncio.sleep(delay)
+            return self.short()
+
+        async def main() -> list[object]:
+            with cg.cancellation(timeout=0.1) as token:
+                tasks = [asyncio.create_task(later(delay)) for delay in (0.0, 0.2)]
+                await asyncio.sleep(0.02)
+            time.sleep(0.15)
+            results = [await task for task in tasks]
+            token.cancel()
+            return results
+
+        self.assertEqual(asyncio.run(main()), [self.short()] * 2)
+
+    def test_generators_can_leave_their_blocks_in_another_order(self) -> None:
+        def rows() -> Iterator[cg.CancellationToken]:
+            with cg.cancellation() as token:
+                yield token
+
+        first, second = rows(), rows()
+        a, b = next(first), next(second)
+        first.close()
+        a.cancel()
+        self.assertFalse(b.cancelled)
+        self.short()
+        b.cancel()
+        self.stops(cg.ComputationCancelledError)
+        second.close()
+        self.short()
+
+    def test_other_threads_need_a_block_of_their_own(self) -> None:
+        results: list[object] = []
+
+        def work() -> None:
+            try:
+                results.append(self.short())
+            except cg.ComputationCancelledError as e:
+                results.append(type(e))
+
+        with cg.cancellation() as token:
+            token.cancel()
+            thread = threading.Thread(target=work)
+            thread.start()
+            thread.join()
+        # (Unless the interpreter gives a new thread the context of the one that starts it.)
+        inherits = getattr(sys.flags, "thread_inherit_context", False)
+        self.assertEqual(results, [cg.ComputationCancelledError if inherits else self.short()])
+
+    def test_many_nested_blocks(self) -> None:
+        blocks = [cg.cancellation() for _ in range(2_000)]
+        tokens = [block.__enter__() for block in blocks]
+        self.short()
+        tokens[0].cancel()
+        self.assertTrue(tokens[-1].cancelled)
+        for block in reversed(blocks):
+            block.__exit__(None, None, None)
+        self.short()
+
+    def test_arguments(self) -> None:
+        for bad in (-1, -0.001, float("nan"), float("inf")):
+            with self.subTest(timeout=bad):
+                with self.assertRaises(cg.InvalidValueError):
+                    cg.cancellation(timeout=bad)
+                with self.assertRaises(cg.InvalidValueError):
+                    cg.CancellationToken(bad)
+        for wrong in ("1", True, [1]):
+            with self.subTest(timeout=wrong), self.assertRaises(TypeError):
+                cg.cancellation(timeout=wrong)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            cg.cancellation(2.0)  # type: ignore[arg-type]
+        with cg.cancellation(timeout=1e9):
+            self.short()
+        with cg.cancellation(timeout=0):
+            self.stops()
+
+    def test_errors_say_what_happened(self) -> None:
+        with self.assertRaises(cg.ComputationTimeoutError) as caught, cg.cancellation(timeout=0):
+            self.short()
+        timed_out = caught.exception
+        with self.assertRaises(cg.ComputationCancelledError) as other, cg.cancellation() as token:
+            token.cancel()
+            self.short()
+        cancelled = other.exception
+        self.assertIsInstance(timed_out, TimeoutError)
+        self.assertNotIsInstance(cancelled, TimeoutError)
+        for error, message in ((timed_out, "the computation timed out"), (cancelled, "the computation was cancelled")):
+            self.assertIsInstance(error, cg.ChronographError)
+            self.assertEqual(str(error), message)
+            for copied in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+                self.assertEqual((type(copied), copied.args), (type(error), error.args))
+                self.assertEqual(copied.timed_out, error is timed_out)
+
+
+INTERRUPTED = """
+import signal, sys, tempfile, threading, time
+
+import chronograph as cg
+from chronograph import algorithms as alg, generators
+
+
+def lateness(call, after=0.2):
+    '''How long after Ctrl+C `call` raises KeyboardInterrupt.'''
+    pressed = []
+
+    def press():
+        pressed.append(time.perf_counter())
+        signal.raise_signal(signal.SIGINT)
+
+    timer = threading.Timer(after, press)
+    timer.start()
+    try:
+        call()
+        while True:  # it was too fast
+            pass
+    except KeyboardInterrupt:
+        late = time.perf_counter() - pressed[0]
+    timer.join()
+    return late
+
+
+path = generators.path_graph(30_000)
+"""
+
+
+class Signals(unittest.TestCase):
+    """Ctrl+C, in processes of their own."""
+
+    def run_script(self, script: str) -> list[str]:
+        child = subprocess.run(
+            [sys.executable, "-X", "utf8", "-I", "-c", INTERRUPTED + textwrap.dedent(script)],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=300,
+            check=False,
+        )
+        self.assertEqual(child.returncode, 0, f"stdout: {child.stdout!r}\nstderr: {child.stderr}")
+        return child.stdout.splitlines()
+
+    def check_lateness(self, lines: list[str]) -> None:
+        self.assertGreater(len(lines), 0)
+        for line in lines:
+            name, late = line.split(": ")
+            with self.subTest(call=name):
+                self.assertLess(float(late), SOON)
+
+    def test_ctrl_c_ends_a_native_call(self) -> None:
+        lines = self.run_script(
+            """
+            g = cg.Graph()
+            clique = generators.complete_graph(150)
+            tokens = cg.CancellationToken()
+
+            def rows():
+                with cg.cancellation(timeout=600), cg.cancellation(tokens):
+                    alg.simple_cycles(clique)
+
+            calls = {
+                "a computation": lambda: alg.betweenness_centrality(path),
+                "a query": lambda: cg.query(clique, "MATCH (a), (b), (c), (d) RETURN count(*)"),
+                "a statement": lambda: cg.execute(g, "UNWIND range(1, 1000000000) AS i CREATE ()"),
+                "in blocks": rows,
+                "reading arguments": lambda: [g.add_nodes(["a"] * 1_000_000) for _ in range(1000) if g is None]
+                or [alg.is_partition(clique, [["0"] * 100_000] * 1000) for _ in range(1000)],
+                "building the result": lambda: [alg.non_edges(generators.empty_graph(1500)) for _ in range(1000)],
+                "a generator of the program": lambda: g.add_nodes(str(i) for i in iter(int, 1)),
+            }
+            for name, call in calls.items():
+                print(f"{name}: {lateness(call)}")
+            assert not g.has_uncommitted_edits and not tokens.cancelled
+            # The library works on.
+            assert alg.betweenness_centrality(generators.path_graph(3))["1"] == 1.0
+            """
+        )
+        self.assertEqual(len(lines), 7)
+        self.check_lateness(lines)
+
+    def test_ctrl_c_ends_waiting(self) -> None:
+        lines = self.run_script(
+            """
+            g = path.branch()
+            token, begun = cg.CancellationToken(), threading.Event()
+            ends = []
+
+            def statement():
+                try:
+                    with cg.cancellation(token):
+                        begun.set()
+                        cg.execute(g, "MATCH (a), (b), (c) SET a.x = 1")
+                except cg.ComputationCancelledError as e:
+                    ends.append(e)
+
+            # For a graph that another thread is changing.
+            worker = threading.Thread(target=statement)
+            worker.start()
+            begun.wait()
+            time.sleep(0.1)
+            print("a graph:", lateness(lambda: g.add_node("new")))
+            print("a graph (batch):", lateness(lambda: g.add_nodes(["new"])))
+            assert ends == []
+            token.cancel()
+            worker.join()
+            assert len(ends) == 1 and not g.has_uncommitted_edits
+            g.add_node("new")
+            with tempfile.TemporaryDirectory() as directory:
+                repo = cg.Repository(directory, lock_timeout=600)
+                small = generators.path_graph(3)
+                repo.publish("main", small, base=None)
+                lock = repo.path / "refs" / "main.lock"
+                lock.write_text("another writer")
+                print("a lock:", lateness(lambda: repo.publish("main", path, base=None)))
+                lock.unlink()
+                server = repo.serve()
+                print("a server:", lateness(server.wait))
+                server.stop()
+            """
+        )
+        self.assertEqual(len(lines), 4)
+        self.check_lateness(lines)
+
+    def test_a_signal_handler_can_use_the_library(self) -> None:
+        lines = self.run_script(
+            """
+            version = generators.path_graph(2_000)
+            g = version.branch()
+            answers = []
+
+            def handler(number, frame):
+                begin = time.perf_counter()
+                # The version that the computation reads, a block of its own, the graph in use.
+                answers.append(len(alg.connected_components(version)))
+                with cg.cancellation(timeout=0):
+                    try:
+                        alg.closeness_centrality(version)
+                    except cg.ComputationTimeoutError:
+                        answers.append("timed out")
+                try:
+                    answers.append(len(g))
+                except RuntimeError as e:
+                    answers.append("in use" in str(e))
+
+            signal.signal(signal.SIGINT, handler)
+
+            def during(call):
+                stop = threading.Event()
+
+                def press():
+                    while not stop.wait(0.1):
+                        signal.raise_signal(signal.SIGINT)
+
+                presser = threading.Thread(target=press)
+                presser.start()
+                try:
+                    return call()
+                finally:
+                    stop.set()
+                    presser.join()
+
+            expected = alg.betweenness_centrality(version)
+            seen = []
+            while not answers:
+                seen.append(during(lambda: alg.betweenness_centrality(generators.path_graph(2_000))))
+            assert all(scores == expected for scores in seen)
+            assert answers[:3] == [1, "timed out", 2_000], answers
+            answers.clear()
+            while True not in answers:
+                assert during(lambda: cg.execute(g, "MATCH (a), (b) WHERE a = b SET a.x = 1")).rows == []
+            assert set(answers) <= {1, "timed out", True, 2_000}, answers
+            print(len(g))
+
+            # Its exceptions end the computation.
+            def failing(number, frame):
+                raise LookupError("from the handler")
+
+            signal.signal(signal.SIGINT, failing)
+            try:
+                during(lambda: alg.betweenness_centrality(path))
+            except LookupError as e:
+                print(e)
+            """
+        )
+        self.assertEqual(lines, ["2000", "from the handler"])
+
+    def test_only_the_main_thread_handles_signals(self) -> None:
+        lines = self.run_script(
+            """
+            token = cg.CancellationToken()
+            ends = []
+
+            def work():
+                try:
+                    with cg.cancellation(token):
+                        alg.betweenness_centrality(path)
+                except BaseException as e:
+                    ends.append(type(e).__name__)
+
+            worker = threading.Thread(target=work)
+            worker.start()
+            print("waiting in Python:", lateness(lambda: time.sleep(60) if sys.platform != "win32" else [
+                time.sleep(0.01) for _ in range(6000)]))
+            assert worker.is_alive() and ends == []
+            token.cancel()
+            worker.join()
+            assert ends == ["ComputationCancelledError"]
+            """
+        )
+        self.check_lateness(lines)
+
+
+if __name__ == "__main__":
+    unittest.main()

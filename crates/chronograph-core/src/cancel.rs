@@ -66,7 +66,21 @@ mod watch;
 
 #[cfg(test)]
 pub(crate) use watch::fuse::run_until;
-pub(crate) use watch::{Aside, Ticker, check, inherit, poll_by};
+pub(crate) use watch::{Aside, Ticker, check, inherit, poll_by, watched};
+
+/// `thread::sleep` for a thread that a token may stop.
+pub(crate) fn sleep(time: Duration) {
+    /// A computation that waits looks at its tokens this often.
+    const PAUSE: Duration = Duration::from_millis(20);
+    if !watched() {
+        return std::thread::sleep(time);
+    }
+    let begin = Instant::now();
+    while let Some(left) = time.checked_sub(begin.elapsed()) {
+        std::thread::sleep(left.min(PAUSE));
+        check();
+    }
+}
 
 /// `items.sort_unstable()` with polls.
 pub(crate) fn sort<T: Ord>(items: &mut [T]) {

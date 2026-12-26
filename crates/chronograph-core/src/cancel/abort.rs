@@ -17,6 +17,11 @@ pub(crate) fn poll_by(_: usize) {}
 #[inline(always)]
 pub(crate) fn check() {}
 
+#[inline(always)]
+pub(crate) fn watched() -> bool {
+    false
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Ticker;
 

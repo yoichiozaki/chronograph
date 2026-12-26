@@ -22,7 +22,8 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList};
 
-use crate::{arg, exc, to_py_err};
+use crate::repo::seconds;
+use crate::{arg, to_py_err};
 
 /// How long a computation in the main thread goes on before it looks for signals (again).
 pub(crate) const PAUSE: Duration = Duration::from_millis(50);
@@ -266,17 +267,8 @@ impl Objects {
 
 /// A token that lasts `timeout` seconds, if that is given.
 fn token(timeout: Option<f64>) -> PyResult<CancelToken> {
-    let Some(seconds) = timeout else {
-        return Ok(CancelToken::new());
-    };
-    if seconds.is_nan() || seconds < 0.0 {
-        return Err(exc::InvalidValueError::new_err((format!(
-            "timeout must be a number of seconds >= 0, not {seconds}"
-        ),)));
-    }
-    // (What no duration can hold never comes to an end.)
-    Ok(Duration::try_from_secs_f64(seconds)
-        .map_or_else(|_| CancelToken::new(), CancelToken::with_timeout))
+    let timeout = timeout.map(|t| seconds("timeout", t, false)).transpose()?;
+    Ok(timeout.map_or_else(CancelToken::new, CancelToken::with_timeout))
 }
 
 /// A switch that stops native calls, by hand or when its time is up. ``with cancellation(token):``

@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
-use crate::cancel::{Compute, list};
+use crate::cancel::{self, Compute, list};
 use crate::{IntoPyResult, PyGraph, PySnapshot, arg, to_py_err, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
@@ -26,7 +26,7 @@ fn parse_opt(id: Option<&str>) -> PyResult<Option<core::CommitId>> {
 }
 
 /// A finite number of seconds >= 0 (> 0 if `positive`).
-fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Duration> {
+pub(crate) fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Duration> {
     Duration::try_from_secs_f64(seconds)
         .ok()
         .filter(|d| !(positive && d.is_zero()))
@@ -813,7 +813,8 @@ impl PyRepositoryServer {
     /// connections are closed and not waited for), and waits up to ``timeout`` seconds for the
     /// requests being executed to complete, with their replies, ref updates and lock files.
     /// Returns whether they all completed in time. A server stopped already (by ``stop()``,
-    /// which does not wait) returns True at once.
+    /// which does not wait) returns True at once. Ctrl+C ends the wait and leaves the server
+    /// stopped.
     #[pyo3(signature = (timeout = 30.0))]
     fn drain(
         &self,
@@ -821,15 +822,16 @@ impl PyRepositoryServer {
         #[pyo3(from_py_with = arg::timeout)] timeout: f64,
     ) -> PyResult<bool> {
         let timeout = seconds("timeout", timeout, false)?;
+        cancel::check(py)?;
         let server = self
             .server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        Ok(match server {
-            Some(server) => py.detach(move || server.drain(timeout)),
-            None => true,
-        })
+        match server {
+            Some(server) => py.compute(move || server.drain(timeout)),
+            None => Ok(true),
+        }
     }
 
     /// Blocks until the server is stopped (by another thread), or for at most ``timeout``
@@ -860,7 +862,7 @@ impl PyRepositoryServer {
                 None => Duration::from_millis(50),
             };
             py.detach(move || std::thread::sleep(pause));
-            py.check_signals()?;
+            cancel::check(py)?;
         }
     }
 

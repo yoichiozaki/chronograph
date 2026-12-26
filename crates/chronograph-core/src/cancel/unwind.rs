@@ -163,6 +163,11 @@ pub(crate) fn check() {
     poll_by(usize::MAX);
 }
 
+/// Whether a token may stop this thread, so that it must not wait for long.
+pub(crate) fn watched() -> bool {
+    in_use() && SCOPES.with_borrow(|scopes| !scopes.open.is_empty())
+}
+
 /// The polls of a tight loop, which counts them in a variable of its own instead of one of the
 /// thread. Loops one after the other share the count, however short they are.
 #[derive(Debug)]
