@@ -4,8 +4,9 @@
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
-``crates/chronograph-core/tests/without_history.rs``, the core crate's unit tests (storage,
-arithmetic, RDF, ontologies), or the WebAssembly crate's unit tests). The
+``crates/chronograph-core/tests/without_history.rs``, SPARQL in
+``crates/chronograph-core/tests/sparql.rs``, the core crate's unit tests (storage,
+arithmetic, RDF, SPARQL, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
 
@@ -86,6 +87,11 @@ STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
 SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
+SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
+SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
+SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
+SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
+SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
@@ -873,6 +879,87 @@ MUTATIONS = [
         "shacl_qualified_disjoint_values_exclude_sibling_shapes",
     ),
     Mutation(
+        "a SPARQL text may nest deeper than the stack is sure to hold",
+        SPARQL_PARSER,
+        "        if self.depth == MAX_NESTING {",
+        "        if self.depth == MAX_NESTING + 1 {",
+        "nesting_is_limited_to_128_levels",
+        target="sparql",
+    ),
+    Mutation(
+        "the first SPARQL query on a snapshot joins in another order than the next one",
+        SPARQL_STORE,
+        "        let index = self.index();\n        let pred = self.id(p);\n",
+        "        let Some(index) = self.snapshot.as_ref().and_then(|s| s.inner.sparql.get()) else {\n"
+        "            return 1;\n        };\n        let pred = self.id(p);\n",
+        "the_order_of_solutions_does_not_depend_on_earlier_queries",
+        target="sparql",
+    ),
+    Mutation(
+        "graphs of FROM share their blank nodes (a union instead of the RDF merge)",
+        SPARQL_STORE,
+        "        self.merge = (named.contains(&true) || !shared.is_empty()).then(|| Merge {",
+        "        self.merge = (false && !shared.is_empty()).then(|| Merge {",
+        "a_merge_does_not_share_blank_nodes",
+        target="sparql",
+    ),
+    Mutation(
+        "a subquery in EXISTS does not see the solution at hand",
+        SPARQL_ALGEBRA,
+        "        if !self.exists.is_empty() {\n            self.correlate(scope);",
+        "        if false && !self.exists.is_empty() {\n            self.correlate(scope);",
+        "exists_gives_its_solution_to_subqueries",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update renames blank nodes with attributes (the attributes are lost)",
+        SPARQL_CHANGE,
+        "            if carries {\n",
+        "            if false && carries {\n",
+        "blank_nodes_with_more_than_rdf_keep_their_labels",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update gives the triples around a new one the weight 1",
+        SPARQL_CHANGE,
+        "                if let Some(&weight) = weights.get(&edge) {",
+        "                if let Some(&weight) = weights.get(&edge).filter(|_| false) {",
+        "blank_nodes_with_more_than_rdf_keep_their_labels",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update removes a node with attributes together with its last triple",
+        SPARQL_CHANGE,
+        "lost.get(n) == Some(&degree) && g.state.node_attr_map(h).is_none()",
+        "lost.get(n) == Some(&degree)",
+        "an_update_changes_what_it_says_and_nothing_else",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update leaves the weight between two nodes as it was before their triples changed",
+        SPARQL_CHANGE,
+        "                if w != g.weight(s, o)? {",
+        "                if false && w != g.weight(s, o)? {",
+        "an_update_changes_what_it_says_and_nothing_else",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update leaves a gap in the numbers of equal blank node structures",
+        SPARQL_CHANGE,
+        "            if family.components.len() < family.free.len() {",
+        "            if false && family.components.len() < family.free.len() {",
+        "random_updates_equal_loading_the_resulting_dataset",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update finds the blank nodes in triple terms and names of graphs of an older version",
+        SPARQL_PLACES,
+        "        places.move_to(src);\n",
+        "        if src.state.places.is_none() {\n            places.move_to(src);\n        }\n",
+        "sparql::places::tests::a_moved_index_equals_a_new_one",
+        target="lib",
+    ),
+    Mutation(
         "regular expressions let $ match before a final newline (Perl rather than XPath)",
         REGEX_VM,
         "Look::EndText => pos == b.len(),",
@@ -1077,6 +1164,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         env=env,
         parse=verify.cargo_test_counts,
     )
+    base_sparql = runner.run(
+        "baseline: SPARQL tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "sparql"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
     base_lib = runner.run(
         "baseline: core unit tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
@@ -1142,6 +1236,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline_wasm"] = base_wasm.status
     runner.extra["baseline_remote"] = base_remote.status
     runner.extra["baseline_history"] = base_history.status
+    runner.extra["baseline_sparql"] = base_sparql.status
     runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 
