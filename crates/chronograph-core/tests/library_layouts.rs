@@ -1,8 +1,9 @@
 //! Layouts of the algorithm library: force inputs, degenerate parameters and shell selection.
 
-use chronograph_core::algorithms::generators::{empty_graph, path_graph};
+use chronograph_core::algorithms::generators::{cycle_graph, empty_graph, path_graph, star_graph};
 use chronograph_core::algorithms::{
-    Point, random_layout, shell_layout, spiral_layout, spring_layout,
+    NodeMap, Point, bipartite_layout, circular_layout, kamada_kawai_layout, multipartite_layout,
+    random_layout, shell_layout, spectral_layout, spiral_layout, spring_layout,
 };
 use chronograph_core::{Error, Graph, Snapshot};
 
@@ -108,7 +109,7 @@ fn spring_layout_pulls_each_node_along_its_own_arcs() {
     }
 }
 
-fn finite(layout: &std::collections::BTreeMap<std::sync::Arc<str>, Point>) -> bool {
+fn finite(layout: &NodeMap<Point>) -> bool {
     layout.values().all(|p| p.0.is_finite() && p.1.is_finite())
 }
 
@@ -208,4 +209,114 @@ fn shell_layout_resolves_shells_on_tiny_graphs() {
         layout.into_iter().collect::<Vec<_>>(),
         [("0".into(), (2.0, 3.0))]
     );
+}
+
+type Layout = fn(&Snapshot, f64, Point) -> Result<NodeMap<Point>, Error>;
+
+/// Every layout with a scale, as a function of the scale and the center.
+const SCALED: [(&str, Layout); 8] = [
+    ("circular", circular_layout),
+    ("shell", |s, scale, center| {
+        shell_layout(s, None, scale, center, None)
+    }),
+    ("spring", |s, scale, center| {
+        spring_layout(s, None, 5, 1e-4, false, scale, center, 0)
+    }),
+    ("kamada_kawai", |s, scale, center| {
+        kamada_kawai_layout(s, 5, false, scale, center)
+    }),
+    ("spectral", |s, scale, center| {
+        spectral_layout(s, false, scale, center)
+    }),
+    ("bipartite", |s, scale, center| {
+        let ids = s.nodes();
+        let top: Vec<&str> = ids.iter().take(1).map(|v| &**v).collect();
+        bipartite_layout(s, &top, false, scale, center, 4.0 / 3.0)
+    }),
+    ("multipartite", |s, scale, center| {
+        let ids = s.nodes();
+        let layers: Vec<(i64, Vec<&str>)> = (0..).zip(ids.iter().map(|v| vec![&**v])).collect();
+        multipartite_layout(s, &layers, false, scale, center)
+    }),
+    ("spiral", |s, scale, center| {
+        spiral_layout(s, scale, center, 0.35, false)
+    }),
+];
+
+/// `scale / limit` once overflowed before it multiplied anything: a scale of `1e308` put nodes at
+/// infinity and made NaN of every coordinate 0.
+#[test]
+fn layouts_reach_every_finite_scale() {
+    let pair = path_graph(2, false).unwrap();
+    let line = spectral_layout(&pair, false, 1e308, (0.0, 0.0)).unwrap();
+    assert_eq!(line["0"], (-1e308, 0.0));
+    assert_eq!(line["1"], (1e308, 0.0));
+    let graphs = [
+        pair,
+        path_graph(5, false).unwrap(),
+        cycle_graph(3, false).unwrap(),
+        star_graph(6).unwrap(),
+    ];
+    for s in &graphs {
+        for (name, layout) in SCALED {
+            let unit = layout(s, 1.0, (0.0, 0.0)).unwrap();
+            for scale in [0.0, 5e-324, 1e-300, 2.0, 1e300, 1e308, f64::MAX, -f64::MAX] {
+                let scaled = layout(s, scale, (0.0, 0.0)).unwrap();
+                for ((v, p), (_, q)) in unit.iter().zip(&scaled) {
+                    for (p, q) in [(p.0, q.0), (p.1, q.1)] {
+                        let slack = f64::max(4e-16 * scale.abs(), 5e-324);
+                        assert!(
+                            (p * scale - q).abs() <= slack,
+                            "{name} {scale} {v}: {p} {q}"
+                        );
+                    }
+                }
+                // Around another center, unless that is beyond the floating-point range.
+                let moved = layout(s, scale, (f64::MAX, -1.0));
+                if scale.abs() < 1e290 {
+                    assert!(moved.unwrap().values().all(|p| p.0 == f64::MAX));
+                } else if scaled.values().any(|p| p.0 >= 1e300) {
+                    assert!(
+                        matches!(moved, Err(Error::InvalidArgument(_))),
+                        "{name} {scale}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Parameters that are not finite once gave NaN coordinates, or an error about another parameter.
+#[test]
+fn layouts_reject_parameters_that_are_not_finite() {
+    let names = |result: Result<NodeMap<Point>, Error>, parameter: &str, what: &str| match result {
+        Err(Error::InvalidArgument(message)) => {
+            assert!(message.starts_with(parameter), "{what}: {message}");
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    let origin = (0.0, 0.0);
+    for n in 0..4 {
+        let s = empty_graph(n, false).unwrap();
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (name, layout) in SCALED {
+                names(layout(&s, x, origin), "scale", name);
+                names(layout(&s, 1.0, (x, 0.0)), "center", name);
+                names(layout(&s, 1.0, (0.0, x)), "center", name);
+            }
+            names(random_layout(&s, (x, 0.0), 0), "center", "random");
+            names(random_layout(&s, (0.0, x), 0), "center", "random");
+            let turned = shell_layout(&s, None, 1.0, origin, Some(x));
+            names(turned, "rotate", "shell");
+            let wide = bipartite_layout(&s, &[], false, 1.0, origin, x);
+            names(wide, "aspect_ratio", "bipartite");
+            names(
+                spiral_layout(&s, 1.0, origin, x, false),
+                "resolution",
+                "spiral",
+            );
+        }
+        let still = spring_layout(&s, None, 5, f64::NAN, false, 1.0, origin, 0);
+        names(still, "threshold", "spring");
+    }
 }

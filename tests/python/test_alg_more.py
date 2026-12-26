@@ -6,7 +6,9 @@ from __future__ import annotations
 import itertools
 import math
 import random
+import sys
 import unittest
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import chronograph as cg
@@ -776,6 +778,43 @@ class LayoutTests(unittest.TestCase):
             alg.bipartite_layout(gen.path_graph(3), ["0"], align="diagonal")  # type: ignore[arg-type]
         with self.assertRaises(cg.InvalidValueError):
             alg.multipartite_layout(gen.path_graph(3), {0: ["0"], 1: ["0"]})
+
+    def test_layouts_are_finite_or_an_error(self) -> None:
+        s = gen.path_graph(4)
+        scaled: list[Callable[..., dict[str, tuple[float, float]]]] = [
+            alg.circular_layout,
+            alg.shell_layout,
+            alg.spring_layout,
+            alg.kamada_kawai_layout,
+            alg.spectral_layout,
+            alg.spiral_layout,
+            lambda s, **kw: alg.bipartite_layout(s, ["0", "1"], **kw),
+            lambda s, **kw: alg.multipartite_layout(s, {0: ["0", "1"], 1: ["2", "3"]}, **kw),
+        ]
+        for layout in scaled:
+            for scale in (1e308, sys.float_info.max):
+                coordinates = [c for p in layout(s, scale=scale).values() for c in p]
+                self.assertTrue(all(math.isfinite(c) for c in coordinates))
+                self.assertAlmostEqual(max(abs(c) for c in coordinates) / scale, 1.0)
+        pair = alg.spectral_layout(gen.path_graph(2), scale=1e308)
+        self.assertEqual(pair, {"0": (-1e308, 0.0), "1": (1e308, 0.0)})
+        with self.assertRaisesRegex(cg.InvalidValueError, "beyond the floating-point range"):
+            alg.circular_layout(s, scale=1e308, center=(1e308, 0.0))
+        for bad in (math.nan, math.inf, -math.inf):
+            for layout in scaled:
+                with self.assertRaisesRegex(cg.InvalidValueError, "scale must be finite"):
+                    layout(s, scale=bad)
+                for center in ((bad, 0.0), (0.0, bad)):
+                    with self.assertRaisesRegex(cg.InvalidValueError, "center must be finite"):
+                        layout(s, center=center)
+            others: list[tuple[Callable[..., object], dict[str, object]]] = [
+                (alg.random_layout, {"center": (0.0, bad)}),
+                (alg.shell_layout, {"rotate": bad}),
+                (alg.bipartite_layout, {"nodes": ["0"], "aspect_ratio": bad}),
+            ]
+            for other, parameters in others:
+                with self.assertRaises(cg.InvalidValueError):
+                    other(s, **parameters)
 
     def test_force_directed_layouts_separate_communities(self) -> None:
         g = cg.Graph(directed=False)

@@ -399,12 +399,14 @@ finite: it multiplies the product of two shares of the total degree, which is at
 | `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n m + iterations · n^2)` |
 | `spectral_layout` | Second and third Laplacian eigenvectors | `O(n^3)` |
 
-Parameters that cannot give finite coordinates raise `InvalidValueError` whatever the graph: a
-`k` of `spring_layout` that is not positive and finite or makes the forces overflow, and a
-non-finite `resolution` of `spiral_layout` (with `equidistant`, also one so close to 0 that the
-first angle `resolution + 2 / resolution` overflows). Likewise `shell_layout` checks the IDs of
-its shells and places only listed nodes on graphs of at most one node too, where NetworkX
-ignores the shells.
+Every coordinate returned is a finite number, up to the largest finite `scale`. Parameters that
+cannot give one raise `InvalidValueError`. Whatever the graph, these are a `scale`, `center`,
+`rotate`, `aspect_ratio`, `resolution` or `k` that is not finite, a `k` that is not positive, a
+`NaN` as `threshold`, and with `equidistant` a `resolution` so close to 0 that the spiral's first
+angle `resolution + 2 / resolution` overflows. Depending on the graph, they are a `k` that makes
+the forces of `spring_layout` overflow, and a `scale` and `center` that together put a node beyond
+the floating-point range. Likewise `shell_layout` checks the IDs of its shells and places only
+listed nodes on graphs of at most one node too, where NetworkX ignores the shells.
 
 ## Operators and rewiring
 
