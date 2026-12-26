@@ -92,6 +92,7 @@
 mod compile;
 mod edb;
 mod eval;
+mod forecast;
 mod syntax;
 mod term;
 pub(crate) mod tree;
@@ -107,6 +108,7 @@ use crate::version::{VersionId, descendant_path};
 
 use compile::{Program, RelId};
 use eval::{Counters, Env, Limits, RawKind, Stop, Store};
+use forecast::{Evaluation, Forecast};
 
 pub use term::Term;
 
@@ -188,7 +190,7 @@ pub struct DatalogStats {
     /// Semi-naive rounds of the recursive strata.
     pub iterations: u64,
     /// Work units: tuples read by scans, probes of negated atoms and aggregate groups, and facts
-    /// written. Budgets and `max_work` count these.
+    /// written. `max_work` counts these.
     pub work: u64,
     /// Storage nodes (of the relations and of the value dictionary) an update copied from the
     /// previous version or allocated; every other node is shared with it. 0 for builds and
@@ -269,8 +271,8 @@ struct Inner {
     options: DatalogOptions,
     store: Store,
     stats: DatalogStats,
-    /// Work of the last full evaluation in this index's history (the update budget is half of it).
-    fresh_work: u64,
+    /// The last full evaluation in this index's history.
+    full: Evaluation,
 }
 
 /// Immutable materialization of a Datalog program on one version. Cloning is `O(1)`.
@@ -290,9 +292,6 @@ impl fmt::Debug for Datalog {
     }
 }
 
-/// Updates rebuild once their work exceeds half the work of the last full evaluation, or this much.
-const MIN_BUDGET: u64 = 4096;
-
 fn fresh(
     prog: &Program,
     snapshot: &Snapshot,
@@ -304,7 +303,7 @@ fn fresh(
         limits: Limits {
             max_facts: options.max_facts,
             max_work: options.max_work,
-            budget: u64::MAX,
+            forecast: None,
         },
         c: &mut c,
     };
@@ -312,7 +311,7 @@ fn fresh(
         Ok(store) => Ok((store, c)),
         Err(Stop::Fail(e)) => Err(e),
         Err(Stop::Full) => Err(eval::too_many_values()),
-        Err(Stop::Budget) => unreachable!("full evaluations have no budget"),
+        Err(Stop::Rebuild(_)) => unreachable!("a full evaluation is no update"),
     }
 }
 
@@ -351,6 +350,7 @@ impl Datalog {
         let (store, c) = fresh(&program, snapshot, options)?;
         let mut stats = DatalogStats::new(UpdateMode::Build);
         stats.add(&c);
+        let full = store.full(&program, c.work);
         Ok(Datalog {
             inner: Arc::new(Inner {
                 program,
@@ -358,7 +358,7 @@ impl Datalog {
                 options,
                 store,
                 stats,
-                fresh_work: c.work,
+                full,
             }),
         })
     }
@@ -370,6 +370,7 @@ impl Datalog {
         stats.reason = Some(reason);
         stats.add(&c);
         stats.copied_blocks = 0;
+        let full = store.full(&inner.program, c.work);
         Ok(Datalog {
             inner: Arc::new(Inner {
                 program: inner.program.clone(),
@@ -377,7 +378,7 @@ impl Datalog {
                 options: inner.options,
                 store,
                 stats,
-                fresh_work: c.work,
+                full,
             }),
         })
     }
@@ -394,8 +395,12 @@ impl Datalog {
     ///   ones, recomputed groups for aggregates, with negation and aggregates read in the
     ///   previous and target versions.
     ///
-    /// An update whose work exceeds half the work of the last full evaluation in this index's
-    /// history (at least 4096 units) or `max_work` stops and rebuilds with the reason.
+    /// An update stops and rebuilds with the reason when the facts it loses cost it more than a
+    /// full evaluation: when most of the snapshot facts change, or when so many derived facts lose
+    /// a derivation, or are expected to by what the first of them have brought, that checking them
+    /// all takes longer than deriving the facts that stay. The facts it gains are no reason to
+    /// stop, since a full evaluation derives them as well. Costs are estimated from counters, not
+    /// from clocks. An update whose work exceeds `max_work` rebuilds too.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
@@ -427,14 +432,20 @@ impl Datalog {
                 return self.rebuild(target, stats, reason);
             }
         }
-        let budget = (inner.fresh_work / 2).max(MIN_BUDGET);
+        let forecast = Forecast {
+            full: inner.full,
+            facts: inner.store.facts(),
+        };
+        if let Some(reason) = forecast.too_many(deleted.len() as u64, inserted.len() as u64) {
+            return self.rebuild(target, stats, reason);
+        }
         let mut c = Counters::default();
         let mut env = Env {
             prog,
             limits: Limits {
                 max_facts: inner.options.max_facts,
                 max_work: inner.options.max_work,
-                budget: budget.min(inner.options.max_work),
+                forecast: Some(forecast),
             },
             c: &mut c,
         };
@@ -449,23 +460,12 @@ impl Datalog {
                         options: inner.options,
                         store,
                         stats,
-                        fresh_work: inner.fresh_work,
+                        full: inner.full,
                     }),
                 })
             }
-            Err(Stop::Budget) => {
+            Err(Stop::Rebuild(reason)) => {
                 stats.add(&c);
-                let reason = if budget <= inner.options.max_work {
-                    format!(
-                        "the update's work exceeded its budget of {budget} units (half the work of \
-                         the last full evaluation, at least {MIN_BUDGET})"
-                    )
-                } else {
-                    format!(
-                        "the update's work exceeded max_work ({})",
-                        inner.options.max_work
-                    )
-                };
                 self.rebuild(target, stats, reason)
             }
             Err(Stop::Full) => {
@@ -488,7 +488,7 @@ impl Datalog {
                 options: inner.options.with_policy(policy),
                 store: inner.store.clone(),
                 stats: inner.stats.clone(),
-                fresh_work: inner.fresh_work,
+                full: inner.full,
             }),
         }
     }
