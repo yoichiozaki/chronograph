@@ -27,23 +27,45 @@ decreases, or when you want the strictly per-commit 0.1 behaviour. Both always r
 distances.
 
 **Is the incremental result always identical to a fresh build?** For the persistent indexes, yes:
-distances, components, counts, core numbers, flows and dominator trees always equal a fresh build
-(`pagerank_index` instead stays within its stated error bound of the exact scores). When several
-shortest paths have the same cost, an incremental update may keep a different (valid) witness than
-a fresh build. The same sequence of versions always produces the same witnesses, on every platform.
+distances, components, counts, core numbers, flows, forests and dominator trees always equal a
+fresh build (`pagerank_index` instead stays within its stated error bound of the exact scores).
+When several shortest paths have the same cost, an incremental update may keep a different (valid)
+witness than a fresh build. The same sequence of versions always produces the same witnesses, on
+every platform.
 
 **Which analytics are incremental, and which are batch computations?** Shortest paths,
-connectivity, strong components, triangles, core numbers, maximum flow and dominator trees are
-persistent indexes that move to descendant versions with `at()`; their results always equal a
-fresh build. `pagerank_index` keeps PageRank within a guaranteed L1 error bound (`tolerance`) of
-the exact scores, and `local_index` keeps any node-local function current by recomputing it only
-near the changes; both move to any version of the lineage
+connectivity, strong components, triangles, core numbers, maximum flow, minimum spanning forests and
+dominator trees are persistent indexes that move to descendant versions with `at()`; so are
+[Datalog](datalog.md) programs, [reasoners](ontology.md), [SHACL validators](shacl.md) and
+[standing queries](standing-queries.md). Their results always equal a fresh build. `pagerank_index`
+keeps PageRank within a guaranteed L1 error bound (`tolerance`) of the exact scores, and
+`local_index` keeps any node-local function current by recomputing it only near the changes; both
+move to any version of the lineage
 ([incremental measures](semantics.md#incremental-pagerank-and-local-measures)). Bridges,
-articulation points, spanning forests, topological orders, the static `dominator_tree` and
-`pagerank`, label propagation and the rest of the algorithm library are computed per snapshot
-(deterministic, but recomputed for each version). Exact incremental PageRank and incremental
-community detection are not offered: the known dynamic algorithms are approximate or
-order-dependent; see the [research survey](research.md).
+articulation points, maximum spanning forests, topological orders, the static
+`minimum_spanning_forest`, `dominator_tree` and `pagerank`, label propagation and the rest of the
+algorithm library are computed per snapshot (deterministic, but recomputed for each version). Exact
+incremental PageRank and incremental community detection are not offered: the known dynamic
+algorithms are approximate or order-dependent; see the [research survey](research.md).
+
+So `minimum_spanning_forest` computes the forest of one version, and the index `spanning_forest`
+keeps the same forest current from version to version. Its default policy rebuilds after any
+removal or higher weight; `policy="dynamic"` repairs the forest instead, and rebuilds with a reason
+when an update exceeds its [work budget](semantics.md#work-budgets)
+([rules](semantics.md#analytics-indexes)).
+
+```python
+import chronograph as cg
+
+roads = cg.from_edges([("a", "b", 5), ("a", "c", 9), ("b", "c", 4)], directed=False)
+forest = cg.spanning_forest(roads, policy="dynamic")
+plan = roads.branch()
+plan.set_weight("a", "c", 1)                      # an edge outside the forest gets cheaper
+cheaper = plan.commit("widen a-c")
+moved = forest.at(cheaper)
+assert moved.mode == "incremental"
+assert moved.edges() == cg.minimum_spanning_forest(cheaper) == [("a", "c", 1), ("b", "c", 4)]
+```
 
 **Why does `stats["reason"]` mention a budget?** Each incremental update counts the adjacency
 entries it examines. When that work would cost more than a fresh build — for example an insertion
@@ -61,7 +83,8 @@ reports a rebuild with that reason.
 
 **Can I move an index to a sibling or an ancestor?** It depends on the index. The persistent
 indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
-`dominators`) move only to the same version or a descendant; a sibling or an ancestor raises
+`spanning_forest`, `dominators`, `datalog`, `standing_query`, `ontology.reasoner`,
+`shacl.validator`) move only to the same version or a descendant; a sibling or an ancestor raises
 `LineageError`. Keep the index of the common ancestor (`common_ancestor(a, b)` tells you which
 version that is) and call `at()` from there, or build a new index. `pagerank_index` and
 `local_index` move to any version of the same lineage, siblings and ancestors included. To bring a
