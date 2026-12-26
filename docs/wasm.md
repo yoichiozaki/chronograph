@@ -36,7 +36,7 @@ v3.rows; // [["2"]]; v3.snapshot is the new version, v3.counters what changed
 rustup target add wasm32-unknown-unknown
 cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
 # -> target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
-node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the Playground's value handling
+node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the logic of the pages that use it
 ```
 
 The `wasm` profile is the release profile without debug information, with symbols stripped and
@@ -172,15 +172,15 @@ digest, as the content is the same.
 | `parent` | `snapshot` | the parent version, or `null` |
 | `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
 | `info` | `snapshot` | the summary without `snapshot` |
-| `content` | `snapshot` | `{directed, multigraph, nodes: [{id, attrs}], edges: [{u, v, weight, attrs}], parallel}` (`parallel` for multigraphs: `[{u, v, key, weight, attrs}]`) |
+| `content` | `snapshot`, `typed` (false) | `{directed, multigraph, nodes: [{id, attrs}], edges: [{u, v, weight, attrs}], parallel}` (`parallel` for multigraphs: `[{u, v, key, weight, attrs}]`); with `typed`, integral floats as in [change sets](#operations) |
 | `history` | `snapshot` | `[{version, timestamp, message}]`, root first |
 | `node_history` | `snapshot`, `id` | `[{version, before, after}]` presence changes |
 | `edge_history` | `snapshot`, `u`, `v` | `[{version, before, after}]` weights (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
 | `common_ancestor` | `a`, `b` | version ID |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
-| `query` | `snapshot`, `query`, `params` ({}) | `{columns, rows}` ([query language](query.md)) |
-| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp` | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
+| `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, rows}` ([query language](query.md)) |
+| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true) | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, stats}` (below) |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
@@ -275,8 +275,10 @@ old, new]], node_attr_changes: [[node, key, old, new]], edge_attr_changes: [[u, 
 new]]}`, with `null` for "not set"; missing lists are empty. A change set replays exactly: its
 integral float values (at any depth) are `$float` tags, which the wrapper returns as `Float64`
 objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
-never becomes the integer `1`. Conflict details (`base`, `ours`, `theirs`) use the same form;
-everywhere else integral floats are plain numbers.
+never becomes the integer `1`. Conflict details (`base`, `ours`, `theirs`) use the same form, and
+so do the attributes of `content` and the rows of `query` and `execute` when the request says
+`"typed": true`: use it when you send attributes back, for example with `set_parallel_edge`, or
+show their type. Everywhere else integral floats are plain numbers.
 
 ## Algorithms and generators
 

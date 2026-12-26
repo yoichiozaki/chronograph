@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
-import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
+import { compareValues, edgeKey, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -85,6 +85,45 @@ check("staged values display exactly", () => {
     '{"count": 9007199254740993, "f": 1.0, "l": [2.5, -0.0, "x"]}');
   assert.equal(formatValue(new Float64(1e21)), "1e+21");
   assert.equal(formatValue([NaN, Infinity, -Infinity, null, true]), "[NaN, Infinity, -Infinity, null, true]");
+});
+
+check("results show every value as it is", () => {
+  // As a snapshot from Python or Rust brings them: through its bytes.
+  const attrs = { pos: Infinity, neg: -Infinity, m0: -0, zero: float(0), one: float(1), int: 1, big: 2n ** 60n, nan: NaN, odd: Float64.fromBits("0xfff8000000000001"), list: [-Infinity, [null, -0, float(2)]] };
+  const made = cg.create({ edits: [{ op: "add_node", id: "a", attrs }] });
+  const { snapshot } = cg.call("from_bytes", cg.call("to_bytes", { snapshot: made.snapshot }));
+  const exact = '{"big": 1152921504606846976, "int": 1, "list": [-Infinity, [null, -0.0, 2.0]], "m0": -0.0, "nan": NaN, "neg": -Infinity, "odd": NaN(0xfff8000000000001), "one": 1.0, "pos": Infinity, "zero": 0.0}';
+  assert.equal(formatValue(cg.call("content", { snapshot, typed: true }).nodes[0].attrs), exact);
+  const query = "MATCH (n) RETURN n.pos, n.neg, n.m0, n.unknown, n.one, n.int, n.odd, n.list, properties(n)";
+  const { rows } = cg.call("query", { snapshot, query, typed: true });
+  assert.deepEqual(rows[0].map(formatCell), ["Infinity", "-Infinity", "-0.0", "null", "1.0", "1", "NaN(0xfff8000000000001)", "[-Infinity, [null, -0.0, 2.0]]", exact]);
+  cg.release([made.snapshot, snapshot]);
+  // A string never looks like another value, nor like another string.
+  const values = [null, "null", true, "true", 42, "42", "-1", -1, NaN, "NaN", Infinity, "Infinity", "-Infinity", [], "[]", {}, "{}", float(1), "1.0", 1, "", " ", "x", " x ", '"x"', "A\nB", "AB", "A\\nB", "\u00e9", "e\u0301", "a b", "a  b", "a\u00a0b", "a\u200bb", "1:5", "1e5", 100000];
+  const texts = values.map(formatCell);
+  assert.equal(new Set(texts).size, values.length, texts.join(" | "));
+  assert.deepEqual([formatCell("Shin-Osaka"), formatCell("New York"), formatCell("1:5")], ["Shin-Osaka", "New York", "1:5"]);
+});
+
+check("long results break into lines and are cut with a note", () => {
+  const result = { status: "optimal", value: "2/1", flows: [[["Tokyo", "Shinagawa", "1/1"], ["Shinagawa", "Shin-Yokohama", "1/2"]], []], bounds: [-Infinity, -0, 2n ** 70n, float(3)], none: {} };
+  const text = formatPretty(result);
+  assert.equal(text, `{
+  "status": "optimal",
+  "value": "2/1",
+  "flows": [
+    [["Tokyo", "Shinagawa", "1/1"], ["Shinagawa", "Shin-Yokohama", "1/2"]],
+    []
+  ],
+  "bounds": [-Infinity, -0.0, 1180591620717411303424, 3.0],
+  "none": {}
+}`);
+  assert.equal(formatPretty([1, 2]), "[1, 2]");
+  const flows = parseJson(text.replace(/^ {2}"bounds.*\n/m, "")).flows;
+  assert.deepEqual(flows, result.flows);
+  assert.equal(truncate("abcdef", 6), "abcdef");
+  assert.equal(truncate("abcdef", 4), "abcd… (2 more characters)");
+  assert.equal(truncate("abc\u{1f600}d", 4), "abc… (3 more characters)", "no half characters");
 });
 
 check("exact distances label, sort and scale without rounding", () => {

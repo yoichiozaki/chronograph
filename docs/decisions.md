@@ -1293,3 +1293,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **A NaN keeps its bits** in a `Float64` object, the wrapper's form for what a JavaScript number
       cannot hold. Rejected: one NaN for all (the snapshot format and the digests of Python and Rust
       tell them apart, so a change set would not replay).
+    - **`typed` is an option of the request.** The engine tells `1.0` from `1`, JavaScript does not.
+      Results stay plain numbers, with which programs compute; whoever sends attributes back or shows
+      their type asks for it. Rejected: typed results for all (every caller would have to unwrap them).

@@ -13,8 +13,8 @@ use chronograph_core::{
 
 use crate::args::{Args, What};
 use crate::convert::{
-    ApiError, attrs_json, base64_decode, base64_encode, diff_json, float, int, read_attrs,
-    read_diff, read_int, read_params, uint, value_json,
+    ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
+    read_attrs, read_diff, read_int, read_params, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
 use crate::{datalog, library, ontology, stream};
@@ -194,14 +194,24 @@ fn summary(handle: u64, s: &Snapshot, digest: Json) -> Json {
     Json::Obj(entries)
 }
 
-fn content(s: &Snapshot) -> Result<Json, ApiError> {
+/// How a request wants attribute values: plain, or with `"typed": true` as in change sets, where
+/// JavaScript can tell an integral float from an integer.
+fn values(a: &Args) -> Result<WriteValue, ApiError> {
+    Ok(if a.bool_or("typed", false)? {
+        typed_value_json
+    } else {
+        value_json
+    })
+}
+
+fn content(s: &Snapshot, write: WriteValue) -> Result<Json, ApiError> {
     let nodes = s
         .nodes_with_attrs()
         .into_iter()
         .map(|(id, attrs)| {
             obj([
                 ("id", Json::Str(id.to_string())),
-                ("attrs", attrs_json(&attrs)),
+                ("attrs", map_json(&attrs, write)),
             ])
         })
         .collect();
@@ -213,7 +223,7 @@ fn content(s: &Snapshot) -> Result<Json, ApiError> {
                 ("u", Json::Str(u.to_string())),
                 ("v", Json::Str(v.to_string())),
                 ("weight", uint(u128::from(w))),
-                ("attrs", attrs_json(&attrs)),
+                ("attrs", map_json(&attrs, write)),
             ])
         })
         .collect();
@@ -233,7 +243,7 @@ fn content(s: &Snapshot) -> Result<Json, ApiError> {
                     ("v", Json::Str(e.v.to_string())),
                     ("key", Json::Str(e.key.to_string())),
                     ("weight", uint(u128::from(e.weight))),
-                    ("attrs", attrs_json(&e.attrs)),
+                    ("attrs", map_json(&e.attrs, write)),
                 ])
             })
             .collect();
@@ -470,10 +480,14 @@ fn index_summary(handle: u64, index: &Index) -> Json {
 }
 
 /// The `columns` and `rows` entries of a query result.
-pub(crate) fn table(columns: Vec<String>, rows: &[Vec<Value>]) -> Vec<(String, Json)> {
+pub(crate) fn table(
+    columns: Vec<String>,
+    rows: &[Vec<Value>],
+    write: WriteValue,
+) -> Vec<(String, Json)> {
     let rows = rows
         .iter()
-        .map(|row| Json::Arr(row.iter().map(value_json).collect()))
+        .map(|row| Json::Arr(row.iter().map(write).collect()))
         .collect();
     vec![
         (
@@ -799,7 +813,7 @@ impl Session {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(Json::Obj(info(&s, digest(&s))))
             }
-            "content" => Out::Value(content(&self.snapshot(a, "snapshot")?)?),
+            "content" => Out::Value(content(&self.snapshot(a, "snapshot")?, values(a)?)?),
             "history" => {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(Json::Arr(
@@ -870,8 +884,9 @@ impl Session {
                     .map(read_params)
                     .transpose()?
                     .unwrap_or_default();
+                let write = values(a)?;
                 let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
-                Out::Value(Json::Obj(table(result.columns, &result.rows)))
+                Out::Value(Json::Obj(table(result.columns, &result.rows, write)))
             }
             "execute" => {
                 let parent = self.snapshot(a, "parent")?;
@@ -883,6 +898,7 @@ impl Session {
                     .map(read_params)
                     .transpose()?
                     .unwrap_or_default();
+                let write = values(a)?;
                 let result = execute(&mut g, text, &params).map_err(|e| query_error(text, e))?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 let unchanged = !g.has_uncommitted_edits();
@@ -898,7 +914,7 @@ impl Session {
                     ("labels_removed", c.labels_removed),
                 ]
                 .map(|(k, n)| (k, uint(u128::from(n))));
-                let mut extra = table(result.columns, &result.rows);
+                let mut extra = table(result.columns, &result.rows, write);
                 extra.push(("counters".to_string(), obj(counters)));
                 Out::Executed(child, unchanged.then_some(parent), extra)
             }

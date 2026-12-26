@@ -222,6 +222,8 @@ Versioned knowledge graphs, live queries and exact optimization
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
+- WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
+  back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
 
 ### Changed
 
@@ -282,6 +284,9 @@ Versioned knowledge graphs, live queries and exact optimization
   Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
   (#373).
   A NaN keeps its sign and payload through the wrapper, as a `Float64` with `bits` (#372).
+- **Playground.**
+  Results show every value as it is, where infinities, `-0.0` and `1.0` had become `null`, `0` and
+  `1` (#404).
 
 ## 0.4.0 — unreleased
 

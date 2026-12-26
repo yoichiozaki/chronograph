@@ -66,7 +66,7 @@ pub(crate) fn summary(handle: u64, q: &StandingQuery) -> Json {
 /// `index_read` on a standing query: its result, `{columns, rows}` like `query`.
 pub(crate) fn read(q: &StandingQuery) -> Json {
     let result = q.result();
-    Json::Obj(table(result.columns, &result.rows))
+    Json::Obj(table(result.columns, &result.rows, value_json))
 }
 
 fn rows(rows: &[Vec<Value>]) -> Json {

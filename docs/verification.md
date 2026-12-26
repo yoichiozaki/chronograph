@@ -105,8 +105,9 @@ job `wasm` (see [below](#continuous-integration)) or by hand, with the `wasm32-u
 Rust target and Node.js installed. The same job runs the playback logic of the
 [Resilience Lab](resilience-lab.md) page (`tests/site/resilience_lab.mjs`) on a small report, and the
 network of [Constellation](constellation.md) on the engine (`tests/site/constellation.mjs`). The
-headless browser checks of the documentation pages (`tests/site/docs_browser.mjs`) and of the three demos
-on a built site (`tests/site/ontology_studio_browser.mjs`,
+headless browser checks of the documentation pages (`tests/site/docs_browser.mjs`), of the Playground
+(`tests/site/playground_browser.mjs`) and of the three demos on a built site
+(`tests/site/ontology_studio_browser.mjs`,
 `tests/site/resilience_lab_browser.mjs` and `tests/site/constellation_browser.mjs`, with the harness
 they share in `tests/site/browser.mjs`) need a Chrome, Edge or Chromium. The Pages workflow runs them on the site
 of every pull request and on the one it is about to deploy, with the runner's Chrome (`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing
@@ -123,6 +124,7 @@ node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_
 node tests/site/resilience_lab.mjs                       # or with a report: ... build/site/demo/resilience/data.json
 node tests/site/constellation.mjs
 node tests/site/docs_browser.mjs build/site              # after scripts/build_site.py
+node tests/site/playground_browser.mjs build/site
 node tests/site/ontology_studio_browser.mjs build/site
 node tests/site/resilience_lab_browser.mjs build/site
 node tests/site/constellation_browser.mjs build/site

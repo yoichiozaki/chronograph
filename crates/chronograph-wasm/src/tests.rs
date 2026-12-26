@@ -413,13 +413,53 @@ fn change_sets_and_conflicts_tag_integral_floats() {
         let target = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{b}}}"#));
         assert_eq!(replayed.at("digest"), target.at("digest"), "{op}");
     }
-    // Content keeps plain numbers.
+    // Content and query results keep plain numbers, unless they are asked for typed ones.
     let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{b}}}"#));
     assert!(
         content.to_text().contains(r#""x":1.0"#),
         "{}",
         content.to_text()
     );
+    let typed = ok(
+        &mut s,
+        &format!(r#"{{"op":"content","snapshot":{b},"typed":true}}"#),
+    );
+    let attrs = format!(
+        r#""attrs":{{"i":1,"n":{{"list":[{one},1,1.5],"map":{{"$map":{{"$int":{one}}}}}}},"x":{one}}}"#
+    );
+    assert!(typed.to_text().contains(&attrs), "{}", typed.to_text());
+    let query = r#""query":"MATCH (n) RETURN n.x, n.i, n.n.list, 0.5""#;
+    for (op, handle, flag, row) in [
+        (
+            "query",
+            "snapshot",
+            "",
+            "[[1.0,1,[1.0,1,1.5],0.5]]".to_string(),
+        ),
+        (
+            "query",
+            "snapshot",
+            r#","typed":true"#,
+            format!("[[{one},1,[{one},1,1.5],0.5]]"),
+        ),
+        (
+            "execute",
+            "parent",
+            r#","typed":true"#,
+            format!("[[{one},1,[{one},1,1.5],0.5]]"),
+        ),
+    ] {
+        let result = ok(
+            &mut s,
+            &format!(r#"{{"op":"{op}","{handle}":{b},{query}{flag}}}"#),
+        );
+        assert_eq!(result.at("rows").to_text(), row, "{op}{flag}");
+    }
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"content","snapshot":{b},"typed":1}}"#),
+    );
+    assert_eq!(name(&e), "RequestError");
     // Conflict details carry the same typed values.
     let set = |parent: i128, x: f64| {
         format!(

@@ -2,7 +2,7 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
-import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
+import { compareValues, edgeKey, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -59,11 +59,6 @@ function svg(tag, attrs = {}, parent) {
   return e;
 }
 
-function show(value, limit = 4000) {
-  const text = JSON.stringify(value, (_, v) => (typeof v === "bigint" ? `${v}n` : Number.isNaN(v) ? "NaN" : v), 2);
-  return text.length > limit ? `${text.slice(0, limit)}\n… (${text.length - limit} more characters)` : text;
-}
-
 const fmt = formatNumber;
 
 function describe(e) {
@@ -97,8 +92,9 @@ function remember(summary, extra = {}) {
   return rec;
 }
 
+/** The nodes and edges of a version; attribute values with their type (Float64 for 1.0). */
 function content(rec) {
-  if (!S.cache.has(rec.snapshot)) S.cache.set(rec.snapshot, cg.content(rec.snapshot));
+  if (!S.cache.has(rec.snapshot)) S.cache.set(rec.snapshot, cg.call("content", { snapshot: rec.snapshot, typed: true }));
   return S.cache.get(rec.snapshot);
 }
 
@@ -1046,7 +1042,7 @@ function runQuery() {
   const text = $("query-text").value;
   try {
     const t0 = performance.now();
-    const result = cg.query(rec.snapshot, text, params);
+    const result = cg.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
     const ms = performance.now() - t0;
     const data = content(rec);
     const ids = new Set(data.nodes.map((n) => n.id));
@@ -1063,10 +1059,11 @@ function runQuery() {
     const panel = $("query-result");
     panel.dataset.version = rec.version;
     panel.classList.remove("stale");
+    const shown = result.rows.slice(0, 500);
     panel.replaceChildren(
-      h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms`),
+      h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
-        h("tbody", {}, result.rows.slice(0, 500).map((row) => h("tr", {}, row.map((v) => h("td", {}, typeof v === "string" ? v : show(v, 200))))))),
+        h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),
     );
   } catch (e) {
     showError("query-error", e);
@@ -1228,7 +1225,7 @@ function runAlgorithm() {
         const pairs = [...(result.scores ?? result)].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
         out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(v)))))));
       }
-      out.push(h("pre", {}, show(result)));
+      out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
     }
     const panel = $("algorithm-result");
     panel.dataset.version = rec.version;

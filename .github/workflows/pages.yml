@@ -55,11 +55,12 @@ jobs:
         run: node tests/site/resilience_lab.mjs build/site/demo/resilience/data.json
       - name: Constellation's network on the engine, against independent computations
         run: node tests/site/constellation.mjs
-      - name: The documentation and the demos in a headless browser (offline, widths, search, playback, keyboard, names)
+      - name: The documentation, the Playground and the demos in a headless browser (offline, widths, search, playback, keyboard, names)
         env:
           CHRONOGRAPH_REQUIRE_BROWSER: "1"
         run: |
           node tests/site/docs_browser.mjs build/site
+          node tests/site/playground_browser.mjs build/site
           node tests/site/resilience_lab_browser.mjs build/site
           node tests/site/ontology_studio_browser.mjs build/site
           node tests/site/constellation_browser.mjs build/site

@@ -614,6 +614,19 @@ check("two different standing queries have no changes between them", () => {
   cg.release([], made);
 });
 
+check("typed results tell integral floats from integers", () => {
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a", attrs: { one: 1, float: float(1), half: 0.5, list: [float(2), [2]] } }] });
+  const typed = { one: 1, float: float(1), half: 0.5, list: [float(2), [2]] };
+  const plain = { one: 1, float: 1, half: 0.5, list: [2, [2]] };
+  assert.deepEqual([cg.content(snapshot), cg.call("content", { snapshot, typed: true })].map((c) => c.nodes[0].attrs), [plain, typed]);
+  const query = "MATCH (n) RETURN n.float, n.one, n.list, properties(n)";
+  assert.deepEqual([cg.query(snapshot, query), cg.call("query", { snapshot, query, typed: true })].map((r) => r.rows[0]), [[1, 1, [2, [2]], plain], [float(1), 1, [float(2), [2]], typed]]);
+  // What is read that way can be sent back: the content stays the same.
+  const again = cg.commit(snapshot, Object.entries(typed).map(([key, value]) => ({ op: "set_node_attr", id: "a", key, value })));
+  assert.deepEqual(cg.diff(snapshot, again.snapshot).node_attr_changes, []);
+  cg.release([snapshot, again.snapshot]);
+});
+
 check("a rejected request changes nothing that a later one could see or pay for", () => {
   const node = (id) => ({ op: "add_node", id });
   const names = Array.from({ length: 1200 }, (_, i) => String(i));
