@@ -570,7 +570,8 @@ fresh build's and are not exposed.
   of) the same node from a node closer to the root, a local repair (`stats["tree_repairs"]`).
   Only when no such arc exists, and in components without a certificate (those merged by
   insertions, or whose certificate needed this fallback before), a bounded bidirectional search
-  looks for a bypass, and the component is recomputed locally if none exists. The index rebuilds
+  looks for a bypass, always on the side that has read less, and the component is recomputed
+  locally if none exists. The index rebuilds
   with a reason when the ordered searches of inserted arcs or the repairs and bypass searches of
   one update exceed their [work budget](#work-budgets), when the recomputed components hold more
   than half of the target version's nodes (live nodes, whatever IDs other branches or removed

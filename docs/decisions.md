@@ -1600,8 +1600,11 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       start can need more phases than a build, so no threshold would mean anything).
     - **From the cheaper end of a removed edge (#295).** The search for another connection expands one
       node at a time, on the side that will have read less. Removing the only edge to a small part
-      costs at most twice that part. Rejected: the smaller frontier (a hub and a leaf both start as a
-      frontier of one node); one entry from each side in turn (the same bound with more state).
+      costs at most twice that part. The strong components index shares this search. It first tries to
+      repair its certificate, which it would lose otherwise, but stops at half of the budget, because
+      only the search can avoid the list of a hub. Rejected: the smaller frontier (a hub and a leaf
+      both start as a frontier of one node); one entry from each side in turn (the same bound with
+      more state).
     - **No public persistent map for extensions (#291).** The example histogram copies one entry per
       distinct degree when a degree changes. The guide says so, and how to split a larger state. A
       public map would be an interface to keep for good, for one example of at most `2√m + 1` entries.

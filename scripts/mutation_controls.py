@@ -206,6 +206,14 @@ MUTATIONS = [
         "dynamic_connectivity_detects_a_disconnecting_removal",
     ),
     Mutation(
+        "a search around a removed edge starts at its first end, however long its list is",
+        CONN,
+        "        let next = usize::from(after[1] < after[0]);",
+        "        let next = usize::from(false && after[1] < after[0]);",
+        "a_removal_costs_the_same_whatever_other_branches_interned",
+        target="dynamic_connectivity",
+    ),
+    Mutation(
         "merge drops edges left dangling by a removed node (no node-in-use check)",
         MERGE,
         "            if !remaining.is_empty() {",

@@ -243,6 +243,40 @@ fn searches_count_only_the_entries_they_examine() {
 }
 
 #[test]
+fn bypasses_are_searched_from_the_cheaper_end() {
+    // A hub with arcs to and from 3,000 leaves, one of which has arcs to and from z as well. When
+    // the hub's arc to it goes, the search reads the one arc into the leaf and the first of the
+    // two into z, which comes from the hub, instead of the hub's 3,000 arcs: they exceed the
+    // budget of (3,002 + 6,003) / 4 = 2,251 entries.
+    let leaves: Vec<String> = (1..3_000).map(|i| format!("x{i:04}")).collect();
+    // The build starts at the node that a dropped branch interned first, so either the leaf has
+    // lost its parent in the certificate, or the hub. The first attempt is to find another one:
+    // the leaf has one candidate, and the hub's list may use half of the budget.
+    for (order, repair) in [(["hub", "leaf"], 1), (["leaf", "hub"], 2_251 / 2)] {
+        let root = Graph::directed().commit("root");
+        root.branch().add_nodes(order).unwrap();
+        let mut g = root.branch();
+        g.add_nodes(["hub", "leaf", "z"]).unwrap();
+        g.add_nodes(&leaves).unwrap();
+        let spokes = leaves.iter().map(|x| ("hub", x.as_str()));
+        for (u, v) in spokes.chain([("hub", "leaf"), ("hub", "z"), ("leaf", "z")]) {
+            g.add_edges([(u, v, 1), (v, u, 1)]).unwrap();
+        }
+        let index = StrongComponents::build_with(&g.commit("star"), UpdatePolicy::Dynamic).unwrap();
+        g.remove_edge("hub", "leaf").unwrap();
+        let moved = index.at(&g.commit("cut")).unwrap();
+        let s = moved.stats();
+        assert_eq!(
+            (s.mode, s.verified_removals, s.tree_repairs),
+            (UpdateMode::Incremental, 1, 0),
+            "{order:?}: {s:?}"
+        );
+        assert_eq!(s.scanned_edges, repair + 2, "{order:?}: {s:?}");
+        assert_eq!(moved.component_count(), 1);
+    }
+}
+
+#[test]
 fn the_half_graph_rule_counts_live_nodes_only() {
     // The only cycle a ⇄ b is split: it holds both nodes, more than half of the graph. IDs
     // interned by a discarded sibling, or left behind by removed nodes, enlarge the handle

@@ -292,6 +292,7 @@ mutant and requires its named test to fail:
 | the dense switch counts distinct labels instead of writes | `dense_switch_counts_repeated_writes` |
 | a densified update forgets invalidated labels restored unchanged | `densified_update_counts_labels_restored_unchanged` |
 | dynamic connectivity trusts every removal (no reconnection search) | `dynamic_connectivity_detects_a_disconnecting_removal` |
+| a search around a removed edge starts at its first end, however long its list is | `a_removal_costs_the_same_whatever_other_branches_interned` |
 | merge drops edges left dangling by a removed node | `merge_detects_edges_left_dangling_by_a_removed_node` |
 | merge treats changes already present as conflicts | `merge_accepts_changes_already_present` |
 | cycle-closing insertion never merges strong components | `strong_components_merge_on_cycle_closing_insertions` |
