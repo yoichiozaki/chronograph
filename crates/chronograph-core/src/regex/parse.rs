@@ -62,16 +62,18 @@ pub(super) const MAX_NESTING: usize = 128;
 pub(super) type SyntaxError = (String, usize);
 
 /// Removes the white space of the `x` flag: `#x9`, `#xA`, `#xD` and `#x20` outside character
-/// class expressions.
-fn strip_white_space(pattern: &[char]) -> Vec<char> {
+/// class expressions. Returns the characters left and where in `pattern` each of them was.
+fn strip_white_space(pattern: &[char]) -> (Vec<char>, Vec<usize>) {
     let mut out = Vec::with_capacity(pattern.len());
+    let mut places = Vec::with_capacity(pattern.len());
     let mut depth = 0usize;
     let mut escaped = false;
-    for &c in pattern {
+    for (i, &c) in pattern.iter().enumerate() {
         if depth == 0 && matches!(c, '\t' | '\n' | '\r' | ' ') {
             continue;
         }
         out.push(c);
+        places.push(i);
         if escaped {
             escaped = false;
             continue;
@@ -83,7 +85,7 @@ fn strip_white_space(pattern: &[char]) -> Vec<char> {
             _ => {}
         }
     }
-    out
+    (out, places)
 }
 
 struct Parser {
@@ -103,10 +105,12 @@ struct Parser {
 /// capturing groups.
 pub(super) fn parse(pattern: &str, flags: Flags) -> Result<(Code, usize), SyntaxError> {
     let raw: Vec<char> = pattern.chars().collect();
-    let chars = if flags.extended && !flags.literal {
-        strip_white_space(&raw)
+    let end = raw.len();
+    let (chars, places) = if flags.extended && !flags.literal {
+        let (chars, places) = strip_white_space(&raw);
+        (chars, Some(places))
     } else {
-        raw
+        (raw, None)
     };
     let mut p = Parser {
         chars,
@@ -118,11 +122,18 @@ pub(super) fn parse(pattern: &str, flags: Flags) -> Result<(Code, usize), Syntax
         escapes: HashMap::new(),
     };
     let code = if flags.literal {
-        p.plain_string()?
+        p.plain_string()
     } else {
-        p.expression()?
+        p.expression()
     };
-    Ok((code, p.groups))
+    match code {
+        Ok(code) => Ok((code, p.groups)),
+        // The error names a character of the pattern as it is written.
+        Err((message, at)) => Err((
+            message,
+            places.map_or(at, |places| places.get(at).copied().unwrap_or(end)),
+        )),
+    }
 }
 
 /// The set a literal character matches: itself, and its case variants with the `i` flag.

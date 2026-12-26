@@ -167,7 +167,38 @@ fn invalid_patterns_are_rejected_with_positions() {
         let e = rejected(pattern, flags);
         assert!(e.contains(needle), "{pattern:?}: {e}");
     }
-    assert!(rejected("ab(c", "").contains("at character 4"));
+}
+
+#[test]
+fn errors_name_a_character_of_the_pattern_as_written() {
+    // `▸` marks the character (or the end of the pattern).
+    let deep = format!("{}▸(", "( ".repeat(128));
+    for (marked, flags, message) in [
+        ("ab(c▸", "", "unbalanced '('"),
+        ("ab▸)", "", "unbalanced ')'"),
+        ("ab▸)", "x", "unbalanced ')'"),
+        ("a   b ▸)", "x", "unbalanced ')'"),
+        ("a [b ] ▸)", "x", "unbalanced ')'"),
+        ("\t𝒳\r\n [ \t^] \n ▸)", "x", "unbalanced ')'"),
+        ("\t𝒳 [ \t^] ▸)", "", "unbalanced ')'"),
+        (" a * ▸* ", "x", "nothing to repeat"),
+        ("( a  ▸", "x", "unbalanced '('"),
+        (" ▸[ a", "x", "unterminated character class"),
+        (" [ é ▸z-a]", "x", "out of order"),
+        ("a ▸{ 2 , 1 }", "x", "below its minimum"),
+        ("a { ▸1001 }", "x", "at most 1000"),
+        ("( a ) ▸\\ 1", "x", "back-references"),
+        ("a \\p{ ▸Foo }", "x", "unknown character property \"Foo\""),
+        (deep.as_str(), "x", "nested more than 128 levels deep"),
+    ] {
+        let pattern = marked.replace('▸', "");
+        let at = marked.chars().position(|c| c == '▸').unwrap();
+        let e = rejected(&pattern, flags);
+        assert!(
+            e.contains(message) && e.contains(&format!("{pattern:?} at character {at}: ")),
+            "{marked:?}: {e}"
+        );
+    }
 }
 
 #[test]

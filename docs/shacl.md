@@ -239,7 +239,8 @@ start leftmost, alternatives and quantifiers are preferred as a backtracking eng
 with one exception: an iteration of an unbounded loop never starts where the previous one started,
 so when a loop's body can match the empty string the extent of a match and its groups can differ
 from Perl-style engines (whether a pattern matches, and where, cannot). Syntax errors raise
-`InvalidValueError` with the character position.
+`InvalidValueError` with the position of the character, counted from 0 in the pattern as it is
+written (also with the `x` flag, which ignores its white space).
 
 ## Conformance and verification
 

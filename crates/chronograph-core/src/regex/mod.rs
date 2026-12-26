@@ -24,7 +24,8 @@
 //!
 //! Back-references (`\1`) are rejected: they would make matching exponential, and XML Schema
 //! has none. Other syntax errors (unbalanced parentheses, a quantifier without an atom, an
-//! unescaped `{`, `}` or `]`, an unknown property) are reported with the character position.
+//! unescaped `{`, `}` or `]`, an unknown property) are reported with the position, counted in
+//! characters of the pattern as it is written (also with the `x` flag).
 //!
 //! Exceeding a limit is a syntax error too, so that a pattern from an untrusted source is safe
 //! to compile: groups and class subtractions nest at most 128 levels deep, together, and a pattern
