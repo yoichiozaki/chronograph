@@ -6,8 +6,11 @@ gives headings no anchors, so every link here is absolute; scripts/verify.py che
 Versioned graphs for "what if" questions, as a typed Python package on a Rust core. Build a weighted
 graph, freeze immutable versions, branch from any of them in constant time, compare and merge them, and
 keep answers up to date from version to version: shortest paths, components, flows, rules, ontology
-reasoning, standing queries. Every exact incremental answer equals a fresh computation on the same
-version, and no answer depends on hash order or threads.
+reasoning, standing queries. Every exact incremental answer, such as a distance, a component or the rows of
+a query, equals a fresh computation on the same version. The path itself may be
+[another one of the same cost](https://yoichiozaki.github.io/chronograph/docs/semantics.html#advancing-an-index-attarget-and-update-policies)
+where there are several, and PageRank stays within its error bound. No answer depends on hash order or
+threads.
 
 [![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](https://yoichiozaki.github.io/chronograph/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
 
