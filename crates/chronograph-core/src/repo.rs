@@ -1199,7 +1199,9 @@ impl Repository {
     /// that this handle loads).
     ///
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the tip's history holds no commit of `snapshot`'s.
+    /// the tip's history holds no commit of `snapshot`'s; `RefConflict` with `expected: base` and
+    /// `actual: None` if the ref no longer exists, because there is no tip to replay on and
+    /// creating the ref again would undo its deletion (publish with `base` `None` to do that).
     pub fn publish(
         &self,
         name: &str,
@@ -1225,7 +1227,14 @@ impl Repository {
                     // tip that its writer may have withdrawn since.
                     snap = match expected {
                         Some(tip) => self.replay_on(tip, snapshot, base)?,
-                        None => snapshot.clone(),
+                        None if base.is_none() => snapshot.clone(),
+                        None => {
+                            return Err(Error::RefConflict {
+                                name,
+                                expected: base.map(|c| c.to_string()),
+                                actual,
+                            });
+                        }
                     };
                     last = Some(Error::RefConflict {
                         name,
@@ -1897,6 +1906,21 @@ mod tests {
             published(Some(&base), &[Some(&root)]).unwrap(),
             ["root", "mine"]
         );
+        // A deleted ref stays deleted, whichever race the deletion wins.
+        for moves in [&[None][..], &[Some(&theirs), None]] {
+            match published(Some(&base), moves) {
+                Err(Error::RefConflict {
+                    name,
+                    expected,
+                    actual: None,
+                }) => assert_eq!(
+                    (name.as_str(), expected),
+                    ("main", Some(base.commit_id().to_string()))
+                ),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(repo.get_ref("main").unwrap(), None);
+        }
         // A publish that creates the ref does so after another writer's was deleted, without
         // the commits of the deleted one.
         assert_eq!(

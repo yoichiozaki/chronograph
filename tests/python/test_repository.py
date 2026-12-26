@@ -436,6 +436,30 @@ class Publish(RepoTest):
                 self.assertTrue(same_content(cg.Repository(repo.path).checkout("main"), merged))
                 repo.update_ref("main", removed.commit_id, expected=merged.commit_id)
 
+    def test_a_publish_does_not_undo_the_deletion_of_its_ref(self) -> None:
+        repo = self.repo()
+        other = cg.Repository(repo.path)
+        base = repo.publish("staging", cg.from_edges([("a", "b")]), base=None)
+        late = base.branch()
+        late.add_node("c")
+        in_flight = late.commit("in flight")
+        other.update_ref("staging", None, expected=base.commit_id)
+        with self.assertRaises(cg.RefConflictError) as caught:
+            repo.publish("staging", in_flight, base=base.commit_id)
+        err = caught.exception
+        self.assertEqual((err.name, err.expected, err.actual), ("staging", base.commit_id, None))
+        self.assertEqual(repo.refs(), {})
+        # The same while a transaction is open.
+        repo.update_ref("staging", base.commit_id, expected=None)
+        with self.assertRaises(cg.RefConflictError) as caught, repo.transaction("staging") as g:
+            g.add_node("c")
+            other.update_ref("staging", None, expected=base.commit_id)
+        self.assertEqual((caught.exception.expected, caught.exception.actual), (base.commit_id, None))
+        self.assertEqual(repo.refs(), {})
+        # Creating the ref again is a decision of its own.
+        self.assertEqual(repo.publish("staging", in_flight, base=None).commit_id, in_flight.commit_id)
+        self.assertEqual(repo.refs(), {"staging": in_flight.commit_id})
+
     def test_concurrent_threads_lose_no_publish(self) -> None:
         repo = self.repo()
         g = cg.Graph(directed=False)

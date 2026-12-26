@@ -850,7 +850,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   remote tip, say), those after the newest commit that both histories hold. They are compared by
   **commit ID**: nothing that `base` or the tip holds is ever replayed, so what other writers took
   back stays taken back, whichever version of the base the snapshot was built from. A tip that
-  shares no commit with the snapshot raises `LineageError`.
+  shares no commit with the snapshot raises `LineageError`. If the ref was **deleted**, there is no
+  tip to replay on: `publish` raises `RefConflictError` with the `base` given as `.expected` and
+  `.actual` `None`, and the ref stays deleted until someone publishes with `base=None`.
 - `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next
   version built from the tip (`None` if the ref does not exist; returning the tip itself writes
   nothing), and if the ref moved meanwhile `edit` runs again on the new tip. Every update sees all

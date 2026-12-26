@@ -285,7 +285,8 @@ impl PyRepository {
     /// replayed on the new tip (see ``rebase``) and the update is retried, so no update is lost:
     /// concurrent changes combine like ``merge`` (identical changes agree, different changes to
     /// the same element raise ReplayConflictError). Commits the tip already has are recognized
-    /// by their IDs and not replayed.
+    /// by their IDs and not replayed. If the ref was deleted meanwhile, RefConflictError
+    /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
     /// Use ``update`` for read-modify-write. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base))]
     fn publish(
