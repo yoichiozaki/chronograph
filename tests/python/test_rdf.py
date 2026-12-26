@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import hashlib
 import logging
 import pathlib
 import pickle
@@ -15,7 +16,7 @@ import unittest
 from typing import Any
 
 import chronograph as cg
-from chronograph import rdf
+from chronograph import rdf, sparql
 
 try:
     import rdflib
@@ -210,6 +211,25 @@ class Mapping(unittest.TestCase):
         text = rdf.serialize(s, "turtle", prefixes={"": EX})
         self.assertIn(":flu :causedBy :virus {| ", text)
         self.assertEqual(rdf.parse(text, "turtle").content_digest(), s.content_digest())
+
+    def test_reifiers_are_new_blank_nodes(self) -> None:
+        # The reifier's label is `r` and 32 digits of the hash of the triple; here another blank
+        # node, which occurs only inside a triple term, has that label already.
+        s, p, o = EX + "s", EX + "p", EX + "o"
+        label = "_:r" + hashlib.sha256(f"<{s}> <{p}> <{o}> .\n".encode()).hexdigest()[:32]
+        term = f"<<( {label} <{p}> <{o}> )>>"
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes([s, o, term])
+        g.add_parallel_edge(s, o, key=p, attrs={"k": "v"})
+        g.add_parallel_edge(s, term, key=p)
+        snapshot = g.commit()
+        text = rdf.serialize(snapshot, "nquads")
+        self.assertIn(f"\n{label}x1 <{rdf.RDF}reifies>", text)
+        back = rdf.parse(text, "nquads")
+        self.assertEqual(back.parallel_edge_count, 2)
+        self.assertEqual(back.parallel_edge(s, o, p), (1, {"k": "v"}))
+        reifiers = sparql.query(snapshot, f"SELECT ?r {{ ?r <{rdf.RDF}reifies> ?t }}")
+        self.assertEqual(reifiers.rows, ((f"{label}x1",),))
 
     def test_snapshots_of_the_graph_api_round_trip(self) -> None:
         label = rdf.literal("x", language="en")

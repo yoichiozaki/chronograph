@@ -693,6 +693,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "the reifier of an annotation gets the label of a blank node inside a triple term",
+        RDF_MAPPING,
+        "        mark_blanks(&term, &mut labels);",
+        "        if term.is_resource() {\n            mark_blanks(&term, &mut labels);\n        }",
+        "rdf::tests::reifier_labels_avoid_blank_nodes_inside_triple_terms",
+        target="lib",
+    ),
+    Mutation(
         "a re-import keeps the triples a release dropped between nodes that stay",
         RDF_MAPPING,
         "removed_records.push((u, v, k.clone()));",

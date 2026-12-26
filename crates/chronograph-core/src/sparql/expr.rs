@@ -792,12 +792,12 @@ impl Eval<'_> {
         )
     }
 
-    /// A fresh blank node label that no node of the store uses.
+    /// A fresh blank node label that nothing in the store uses.
     pub(crate) fn fresh_blank(&mut self) -> Arc<str> {
         loop {
             self.bnodes += 1;
             let label = format!("sparql{}", self.bnodes);
-            if self.store.find_term(&format!("_:{label}")).is_none() {
+            if !self.store.uses_label(&label) {
                 return label.into();
             }
         }

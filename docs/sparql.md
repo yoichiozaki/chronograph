@@ -130,8 +130,9 @@ graphs.
 An annotation stored as edge attributes (`:a :p :b {| :since 2019 |}` in Turtle) is queried as
 the reifier triples `rdf.serialize` writes for it: `?r rdf:reifies ?t ; :since ?year`, with `?t`
 the triple term `<<( :a :p :b )>>` and `?r` a blank node with the same label as in the
-serialization. `CONSTRUCT` results that contain such triples fold back into annotations when
-they become a snapshot.
+serialization. That label, like those of `BNODE()` and of templates, is used by no blank node of
+the data, inside triple terms and as names of graphs included. `CONSTRUCT` results that contain
+such triples fold back into annotations when they become a snapshot.
 
 ### Order and determinism
 
@@ -314,6 +315,7 @@ and the results formats.
 On a generated dataset of 1,090,000 triples (200,000 entities) in one snapshot, selective stars
 take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0.77 s, a
 closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
-first query that reads a predicate alone builds an index of the snapshot's edge keys (0.18 s here),
-which later queries on the same version reuse. An update that creates blank nodes re-derives the
-mapping of the whole workspace (5.6 s here). See [the measurements](performance.md#sparql-05).
+first query that reads a predicate alone or creates blank nodes (whose labels must occur nowhere in
+the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
+same version reuse. An update that creates blank nodes re-derives the mapping of the whole
+workspace (5.6 s here). See [the measurements](performance.md#sparql-05).

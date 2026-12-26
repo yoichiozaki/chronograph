@@ -443,6 +443,85 @@ fn snapshots_built_with_the_graph_api_round_trip() {
     assert_round_trips(&back);
 }
 
+/// A workspace with these triples of the graph `graph`, whose first one has the attribute
+/// `k = "v"`. Terms are node IDs.
+fn annotated_first(triples: &[(&str, &str, &str)], graph: Option<&str>) -> Snapshot {
+    let mut g = multigraph();
+    for (i, (s, p, o)) in triples.iter().enumerate() {
+        for n in [s, o] {
+            if !g.has_node(n) {
+                g.add_node(n).unwrap();
+            }
+        }
+        let key = graph.map_or(p.to_string(), |g| format!("{p} {g}"));
+        let attrs = (i == 0).then(|| ("k", Value::from("v")));
+        g.add_parallel_edge(s, o, Some(&key), 1, attrs).unwrap();
+    }
+    g.commit("")
+}
+
+#[test]
+fn reifier_labels_are_new_wherever_blank_nodes_occur() {
+    let reifies = format!("<{RDF_REIFIES}>");
+    let note = |graph: &str| {
+        format!(
+            "_:new {reifies} <<( <urn:s> <urn:p> <urn:o> )>>{graph} .\n\
+             _:new <{ATTRIBUTE_NAMESPACE}k> \"v\"{graph} .\n"
+        )
+    };
+    let first = ("urn:s", "urn:p", "urn:o");
+    // The label of the reifier when nothing is in its way.
+    let label = |graph: Option<&str>| {
+        let s = annotated_first(&[first], graph);
+        let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new()).unwrap();
+        let line = nq.lines().find(|l| l.contains(&reifies)).unwrap();
+        line.split(' ').next().unwrap().to_string()
+    };
+    let plain = label(None);
+    assert!(plain.starts_with("_:r") && plain.len() == 35, "{plain}");
+    for (object, expected) in [
+        (format!("<<( {plain} <urn:q> <urn:z> )>>"), "x1"),
+        (
+            format!("<<( <urn:z> <urn:q> <<( <urn:z> <urn:q> {plain} )>> )>>"),
+            "x1",
+        ),
+        (format!("<<( {plain}x1 <urn:q> {plain} )>>"), "x2"),
+        (format!("<<( {plain}x1 <urn:q> <urn:z> )>>"), ""),
+        (plain.clone(), "x1"),
+    ] {
+        let s = annotated_first(&[first, ("urn:s", "urn:has", &object)], None);
+        let d = rdf::to_dataset(&s).unwrap();
+        let nq = d.to_nquads();
+        assert!(nq.contains(&format!("{plain}{expected} {reifies}")), "{nq}");
+        let doc = format!(
+            "<urn:s> <urn:p> <urn:o> .\n<urn:s> <urn:has> {object} .\n{}",
+            note("")
+        );
+        let wanted = rdf::parse_dataset(&doc, Format::NQuads, None).unwrap();
+        assert!(iso(&d, &wanted), "{nq}");
+        // The annotation folds back into the attribute.
+        let back = parse(&nq, Format::NQuads);
+        assert_eq!(back.parallel_edge_count().unwrap(), 2);
+        let attrs = attrs_of(&back, "urn:s", "urn:o", "urn:p");
+        assert_eq!(attrs, BTreeMap::from([("k".into(), Value::from("v"))]));
+        assert_round_trips(&back);
+    }
+    // The name of a graph is a blank node too, without being a node.
+    let named = label(Some("_:g"));
+    let other = annotated_first(&[first], Some("_:g"));
+    let mut g = other.branch();
+    g.add_parallel_edge(
+        "urn:s",
+        "urn:o",
+        Some(&format!("urn:p {named}")),
+        1,
+        Vec::<(&str, Value)>::new(),
+    )
+    .unwrap();
+    let nq = rdf::to_dataset(&g.commit("")).unwrap().to_nquads();
+    assert!(nq.contains(&format!("{named}x1 {reifies}")), "{nq}");
+}
+
 #[test]
 fn isomorphic_documents_give_equal_snapshots() {
     let a = ttl(r#":x :p [ :q "1" ; :r ( :e [ :f :g ] ) ] ; :s _:k . _:k :t _:k ."#);

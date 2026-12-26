@@ -123,7 +123,8 @@ percent-encoded there, so `attr:with%20space` is the key `with space`). Attribut
 So every literal comes back exactly as it was: `"0.9e0"^^xsd:double` and `1.50` keep their
 lexical forms as value objects. When a snapshot is written, edge attributes become annotations
 again (with reifier labels `r` and 32 hexadecimal digits derived from the triple, so writing is
-deterministic), and the rules above apply in reverse: a key is an absolute IRI or a name for the
+deterministic, and `x` and a number if another blank node has that label, wherever it occurs), and
+the rules above apply in reverse: a key is an absolute IRI or a name for the
 attribute namespace, and a value must be one of the forms in the table. Lists, other maps, NaN
 payloads and values that are not in normal form are rejected, and so is the key `rdf:reifies`,
 which links the reifier to the triple: to say something else with it, add a reifier with its

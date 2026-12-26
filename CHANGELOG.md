@@ -286,7 +286,9 @@ Versioned knowledge graphs, live queries and exact optimization
   every blank node label of a document: `[]` could take the label `_:g0` before the document used it,
   and the node that the document called `_:g0` got another one. An edge attribute with the key
   `rdf:reifies` is refused with the reason: it was written, but read back as separate triples, also by
-  an unrelated SPARQL update.
+  an unrelated SPARQL update. Generated blank nodes (the reifiers of annotations, `BNODE()`, SPARQL
+  templates and SHACL reports) never take the label of a blank node that occurs only inside a triple
+  term or as the name of a graph, which made two nodes one.
 
 ## 0.4.0 — unreleased
 

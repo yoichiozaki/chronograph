@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use chronograph_core::rdf::{self, Format, ParseOptions};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
-use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy};
+use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value};
 
 const EX: &str = "http://example.org/";
 const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -692,6 +692,23 @@ fn results_carry_paths_severities_and_messages() {
     assert_eq!(
         view.quads_with_predicate(&sh("conforms"))[0].object(),
         "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+    );
+    // Its blank nodes are none of those in the values, also when a triple term mentions them.
+    let report = |label: &str| {
+        let value = format!("<<( <{EX}b> <{EX}q> _:{label} )>>");
+        let plain = Vec::<(&str, Value)>::new();
+        let mut g = Graph::new_multi(true);
+        g.add_nodes([ex("a"), value.clone()]).unwrap();
+        g.add_parallel_edge(&ex("a"), &value, Some(&ex("q")), 1, plain)
+            .unwrap();
+        let v = Validator::build(&g.commit(""), &s).unwrap();
+        v.report().to_dataset().unwrap()
+    };
+    assert!(report("other").to_nquads().contains("_:result2 "));
+    assert!(
+        report("result2")
+            .is_isomorphic(&report("other"), &Default::default())
+            .unwrap()
     );
 }
 

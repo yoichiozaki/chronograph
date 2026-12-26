@@ -314,6 +314,7 @@ mutant and requires its named test to fail:
 | isomorphic blank node components get the same stable labels (and merge) | `rdf::tests::isomorphic_blank_node_components_stay_apart` (core unit) |
 | an annotation property with two values is folded into one attribute (a value is lost) | `rdf::tests::annotations_that_would_lose_values_stay_triples` (core unit) |
 | an attribute with the key `rdf:reifies` is written, and read back as triples | `rdf::tests::attributes_that_would_not_fold_back_are_rejected` (core unit) |
+| the reifier of an annotation gets the label of a blank node inside a triple term | `rdf::tests::reifier_labels_avoid_blank_nodes_inside_triple_terms` (core unit) |
 | a re-import keeps the triples a release dropped between nodes that stay | `rdf::tests::reimports_remove_dropped_triples_between_kept_nodes` (core unit) |
 | carriage returns in literals are written unescaped | `rdf::tests::control_characters_round_trip_through_every_format` (core unit) |
 | language tags keep the case they were written in (one literal, two nodes) | `rdf::tests::language_tags_are_case_insensitive` (core unit) |

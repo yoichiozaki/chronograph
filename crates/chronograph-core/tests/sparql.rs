@@ -103,6 +103,75 @@ fn annotations_are_queried_as_their_reifier_triples() {
 }
 
 #[test]
+fn generated_blank_nodes_are_new() {
+    // Blank nodes that are no nodes of the snapshot, with the labels that queries, updates and
+    // annotations give to new ones.
+    let a = "<http://example.org/a>";
+    let p = "<http://example.org/p>";
+    let annotated = parse(&format!("{a} {p} {a} {{| {p} 1 |}} ."), Format::Turtle);
+    let nq = rdf::serialize(&annotated, Format::NTriples, &Default::default()).unwrap();
+    let reifier = nq
+        .lines()
+        .find(|l| l.contains(reifies()))
+        .map(|l| l[2..].split(' ').next().unwrap())
+        .unwrap();
+    for label in ["sparql1", "u1", reifier] {
+        let hidden = format!("<<( {a} {p} _:{label} )>>");
+        let mut g = annotated.branch();
+        g.add_node(&hidden).unwrap();
+        let plain = || Vec::<(&str, Value)>::new();
+        let (id, key) = (&a[1..a.len() - 1], &p[1..p.len() - 1]);
+        g.add_parallel_edge(id, &hidden, Some(key), 1, plain())
+            .unwrap();
+        let named = format!("{key} _:{label}");
+        g.add_parallel_edge(id, id, Some(&named), 1, plain())
+            .unwrap();
+        let s = g.commit("hidden labels");
+        let quads = rdf::to_dataset(&s).unwrap();
+        // The reifier is new.
+        let q = format!("SELECT ?r {{ ?r {} ?t }}", reifies());
+        let rows = select(&s, &q);
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0][0], format!("_:{label}"));
+        assert!(quads.to_nquads().contains(&format!("{} ", rows[0][0])));
+        // So are the blank nodes of expressions, also when the graph name comes later.
+        let rows = select(
+            &s,
+            "SELECT ?b ?g { BIND(BNODE() AS ?b) GRAPH ?g { ?s ?p ?o } }",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0][0], rows[0][1]);
+        // And those of templates.
+        let r = sparql::query(
+            &s,
+            &format!("CONSTRUCT {{ [] {p} ?t }} WHERE {{ {a} {p} ?t FILTER(!ISIRI(?t)) }}"),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        let expected = format!("_:new {p} <<( {a} {p} _:old )>> .");
+        let expected = rdf::parse_dataset(&expected, Format::NQuads, None).unwrap();
+        let got = r.to_dataset().unwrap();
+        assert!(got.is_isomorphic(&expected, &Default::default()).unwrap());
+        for update in [
+            format!("INSERT DATA {{ [] {p} 2 }}"),
+            format!("INSERT {{ [] {p} 2 }} WHERE {{ {a} {p} {a} }}"),
+        ] {
+            let mut g = s.branch();
+            sparql::update(&mut g, &update, &UpdateOptions::default()).unwrap();
+            let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+            let expected = format!("{}_:new {p} {two} .\n", quads.to_nquads());
+            let expected = rdf::parse_dataset(&expected, Format::NQuads, None).unwrap();
+            let got = rdf::to_dataset(&g.commit("inserted")).unwrap();
+            assert!(
+                got.is_isomorphic(&expected, &Default::default()).unwrap(),
+                "{update}: {}",
+                got.to_nquads()
+            );
+        }
+    }
+}
+
+#[test]
 fn named_graphs_are_edge_keys() {
     let s = parse(
         "PREFIX : <http://example.org/>

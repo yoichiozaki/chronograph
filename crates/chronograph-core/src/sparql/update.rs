@@ -296,7 +296,7 @@ fn fresh_label(store: &Store, fresh: &mut u64) -> Arc<str> {
     loop {
         *fresh += 1;
         let label = format!("u{fresh}");
-        if store.find_term(&format!("_:{label}")).is_none() {
+        if !store.uses_label(&label) {
             return label.into();
         }
     }

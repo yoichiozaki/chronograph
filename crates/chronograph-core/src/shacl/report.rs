@@ -1,16 +1,18 @@
 //! The validation report as an RDF graph (`sh:ValidationReport`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::ValidationResult;
 use super::path::Path;
 use super::vocab::*;
 use crate::error::Result;
+use crate::rdf::mapping::mark_blanks;
 use crate::rdf::{Dataset, Iri, Literal, Quad, RDF_FIRST, RDF_NIL, RDF_REST, RDF_TYPE, Term, xsd};
 
 struct Writer {
     quads: Vec<Quad>,
-    used: HashSet<String>,
+    used: HashSet<Arc<str>>,
     next: usize,
 }
 
@@ -19,8 +21,7 @@ impl Writer {
         loop {
             self.next += 1;
             let label = format!("{prefix}{}", self.next);
-            if !self.used.contains(&label) {
-                self.used.insert(label.clone());
+            if !self.used.contains(&*label) {
                 return Term::blank(&label).expect("a valid label");
             }
         }
@@ -72,13 +73,10 @@ fn term(id: &str) -> Result<Term> {
     Term::from_node_id(id)
 }
 
-fn blank_label(id: &str) -> Option<&str> {
-    id.strip_prefix("_:")
-}
-
 /// The quads of the report graph: `_:report a sh:ValidationReport ; sh:conforms ... ;
 /// sh:result ...`, one blank node per result with its path structure, in the order of
-/// `results`. Generated blank node labels avoid the labels the results use.
+/// `results`. Generated blank node labels avoid the labels the results use, also inside triple
+/// terms.
 pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<Quad>> {
     let mut used = HashSet::new();
     for r in results {
@@ -86,9 +84,7 @@ pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<
             .into_iter()
             .flatten()
         {
-            if let Some(label) = blank_label(id) {
-                used.insert(label.to_string());
-            }
+            mark_blanks(&term(id)?, &mut used);
         }
     }
     let mut w = Writer {

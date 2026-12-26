@@ -98,6 +98,27 @@ fn attributes_that_would_not_fold_back_are_rejected() {
 }
 
 #[test]
+fn reifier_labels_avoid_blank_nodes_inside_triple_terms() {
+    let (a, b, p) = ("http://ex/a", "http://ex/b", "http://ex/p");
+    let mut g = Graph::new_multi(true);
+    g.add_nodes([a, b]).unwrap();
+    g.add_parallel_edge(a, b, Some(p), 1, [("k", crate::Value::from("v"))])
+        .unwrap();
+    let nq = to_dataset(&g.commit("")).unwrap().to_nquads();
+    let reifier = nq.lines().last().unwrap().split(' ').next().unwrap();
+    // The only mention of another blank node with this label.
+    let term = format!("<<( {reifier} <{p}> <{b}> )>>");
+    g.add_node(&term).unwrap();
+    g.add_parallel_edge(a, &term, Some(p), 1, None::<(&str, crate::Value)>)
+        .unwrap();
+    let nq = to_dataset(&g.commit("")).unwrap().to_nquads();
+    assert!(
+        nq.contains(&format!("\n{reifier}x1 <{RDF_REIFIES}> ")),
+        "{nq}"
+    );
+}
+
+#[test]
 fn reimports_remove_dropped_triples_between_kept_nodes() {
     let v1 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n<http://ex/s> <http://ex/q> <http://ex/o> .\n";
     let v2 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n";
