@@ -15,7 +15,6 @@
 }
 
 main.lab { max-width: 1480px; padding-top: .7rem; }
-.top nav a[aria-current="page"] { font-weight: 700; text-decoration: underline; text-underline-offset: 4px; }
 
 /* hero */
 .hero h1 { margin: 0 0 .15rem; font-size: 1.6rem; letter-spacing: -.01em; }

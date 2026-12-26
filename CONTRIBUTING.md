@@ -26,12 +26,14 @@ that script after changing `Cargo.lock`.
 
 1. Write a failing test first (Rust tests in `crates/*/tests`, Python tests in `tests/python`).
 2. Make the smallest change that passes; keep semantics explicit and documented in
-   `docs/semantics.md` (and the [Python API reference](docs/python-api.md) for API changes).
+   `docs/semantics.md` (and the [Python guide](docs/python-api.md) for API changes).
 3. Run `python scripts/verify.py --profile quick` (fmt, clippy `-D warnings`, tests, Python lint).
 4. For changes to storage, algorithms or bindings also run `--profile full` and `--profile dist`
    (`--pythons 3.11,3.15t` narrows the interpreters for a faster local run).
 5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
-   `mypy.stubtest` and `mypy --strict` over the tests and examples).
+   `mypy.stubtest` and `mypy --strict` over the tests and examples). The API reference on the
+   documentation site is made from the stubs and the doc comments of the bindings
+   (`scripts/api_reference.py`), so every public function needs both.
 6. Update `CHANGELOG.md` and, if behaviour or evidence changes, `STATUS.md`.
 
 A quick local loop for the Python package (`--reinstall --no-cache`: uv would otherwise install
@@ -59,3 +61,4 @@ build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
   `node scripts/icons.mjs` (needs a Chromium-family browser), which makes the pictures for home
   screens, for cards of shared links and for browsers without SVG icons.
 - Keep pull requests focused; CI must be green on all matrix entries.
+- What is left to do before the first release is on the [release checklist](docs/release-checklist.md).

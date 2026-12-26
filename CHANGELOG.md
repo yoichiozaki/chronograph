@@ -210,6 +210,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **An icon** ([`site/assets/icon.svg`](site/assets/icon.svg); [decision 77](docs/decisions.md)):
   a stopwatch that is a graph. It stands in the README, on every page of the documentation site
   and the Rust API, in browser tabs and on home screens, and on the card that shared links show.
+- **Documentation site**: a header of one line instead of thirty links, the pages by subject and the
+  sections of the current one beside the text, a search that works offline, and an **API reference** of
+  the Python package: every public name with its signature, types, defaults, description and, for the
+  algorithms, method and cost. Pages fit phones; links to sections land below the header.
 - **Pull requests build the site** and check its pages in a browser, as every deployment does.
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All

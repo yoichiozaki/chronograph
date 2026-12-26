@@ -8,7 +8,10 @@ seeded random graphs. Where the [incremental indexes](algorithms.md) keep a few 
 across versions, this library answers any question about one version: every call recomputes from
 the snapshot, which never changes. On 22 functions measured against NetworkX 3.7 on the same
 graphs it returned the same results 3.1–152× faster
-([performance](performance.md#algorithm-library-against-networkx-03)).
+([performance](performance.md#algorithm-library-against-networkx-03)). The parameters, defaults and
+return types are in the API reference of
+[algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html) and
+[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html).
 
 ```python
 import chronograph as cg

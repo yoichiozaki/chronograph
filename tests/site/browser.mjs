@@ -29,7 +29,7 @@ const TYPES = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
 };
-const KEYS = { " ": 32, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, End: 35, Enter: 13, Home: 36, PageDown: 34, PageUp: 33, Tab: 9 };
+const KEYS = { " ": 32, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, End: 35, Enter: 13, Escape: 27, Home: 36, PageDown: 34, PageUp: 33, Tab: 9 };
 
 function browserPath() {
   const candidates = [
@@ -156,7 +156,7 @@ const AUDIT = `(() => {
  *   what is checked, the built site's directory, the files it must contain, the window size and
  *   further command-line flags of the browser
  * @param {(t: object) => Promise<void>} body the checks: `t.open(path)`, `t.evaluate(js)`,
- *   `t.until(js, label)`, `t.key(name)`, `t.mouse(type, x, y)`, `t.touch(type, ...[x, y])`,
+ *   `t.until(js, label)`, `t.key(name)`, `t.text(characters)`, `t.mouse(type, x, y)`, `t.touch(type, ...[x, y])`,
  *   `t.check(label, ok, detail)`, `t.audit(label)`,
  *   `t.emulate({size, scale, features})`, `t.before(js)` (runs before the scripts of every page
  *   opened later, until the function it returns is called), `t.shot(file)`, `t.sleep(ms)`,
@@ -240,7 +240,15 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
       throw new Error(`timed out waiting for ${label}`);
     };
     const key = async (k) => {
-      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: k, code: k === " " ? "Space" : k, windowsVirtualKeyCode: KEYS[k] });
+      // Links and summaries follow Enter only when it carries its character.
+      const more = k === "Enter" ? { text: "\r" } : {};
+      for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key: k, code: k === " " ? "Space" : k, windowsVirtualKeyCode: KEYS[k], ...(type === "keyDown" ? more : {}) });
+    };
+    const text = async (characters) => {
+      for (const c of characters) {
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: c });
+      }
     };
     const audit = async (label) => {
       const found = await evaluate(AUDIT);
@@ -258,7 +266,7 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     };
     const mouse = (type, x, y, more = {}) => cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...more });
     const touch = (type, ...points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y]) => ({ x, y })) });
-    await body({ open, evaluate, until, key, mouse, touch, check, audit, emulate, before, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
+    await body({ open, evaluate, until, key, text, mouse, touch, check, audit, emulate, before, shot, sleep, requests, note: (text) => console.log(`# ${text}`) });
     check("no request left the local server (works offline)", offsite.length === 0, offsite.join(", "));
     check("no request failed", failed.length + missing.length === 0, [...failed, ...missing.map((path) => `404 ${path}`)].join(", "));
     check("no script error", errors.length === 0, errors.join(" | "));

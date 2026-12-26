@@ -2,7 +2,8 @@
 
 This document is the behavioural contract of Chronograph 0.5. The Rust crate
 (`chronograph-core`) and the Python package (`chronograph`) implement the same semantics. Python
-names are used below; the [Python API reference](python-api.md) lists every member and the
+names are used below; the [Python guide](python-api.md) describes the members, the
+[API reference](https://yoichiozaki.github.io/chronograph/docs/reference/chronograph.html) has every signature and the
 [Rust API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) the
 Rust equivalents. The error table at the end maps every core error to its Python exception.
 
