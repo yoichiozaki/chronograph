@@ -7,6 +7,7 @@
 // and the semantic conflict, SPARQL, the export and the history. It audits accessible names.
 
 import { browserChecks } from "./browser.mjs";
+import { OVERFLOW } from "./overflow.mjs";
 
 const page = { name: "studio", site: process.argv[2] ?? "build/site", needs: ["demo/ontology/index.html", "playground/chronograph.wasm"] };
 await browserChecks(page, async (t) => {
@@ -36,6 +37,16 @@ await browserChecks(page, async (t) => {
     await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = [...s.options].findIndex((o) => o.text.startsWith("Update")); s.dispatchEvent(new Event("change")); })()`);
     await fill("query-text", text);
     await click("run-update");
+  };
+  /** What is wider than the screen of a phone, collected from the views as they are worked through. */
+  const wide = [];
+  const narrow = async (what) => {
+    for (const width of [320, 360, 390]) {
+      await t.emulate({ size: [width, 740] });
+      const { page, out } = await evaluate(OVERFLOW);
+      if (page > 0 || out.length) wide.push(`${what} at ${width}: ${page} pixels, ${out.join(", ")}`);
+    }
+    await t.emulate({});
   };
   const cells = (table) => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${table} tbody tr`)})].map((row) => [...row.children].map((cell) => cell.textContent))`);
 
@@ -160,6 +171,8 @@ await browserChecks(page, async (t) => {
   await show("repair");
   await click("compute-repair");
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
+  await evaluate(`document.querySelectorAll("#repair details").forEach((d) => { d.open = true; })`);
+  await narrow("the repair with its derivations");
   await click("apply-repair");
   check("applying the repair commits, and the reasoner follows incrementally", /reasoner incremental/.test(await status()), await status());
   check("when the last control of a task is done with, the heading has the focus", (await focus()) === "H2 Repair", await focus());
@@ -176,6 +189,7 @@ await browserChecks(page, async (t) => {
   await evaluate(`document.getElementById("merge-from").value = "bob"; document.getElementById("merge-into").value = "main"`);
   await click("merge");
   check("bob's merge reports a conflict", /conflict/.test(await status()) && (await evaluate(`document.querySelectorAll("#curators tbody input[type=radio]").length`)) >= 2, await status());
+  await narrow("a merge conflict");
   await click("resolve");
   check("resolving merges", /Merge bob into main/.test(await status()), await status());
   check("the reasoner shows the semantic conflict of the merge", (await evaluate(`document.querySelector("#curators").textContent.includes("unsatisfiable")`)) === true);
@@ -224,6 +238,7 @@ await browserChecks(page, async (t) => {
     await click("run-query");
     await click("explain-0");
     check("a Datalog answer explains its facts", (await evaluate(`document.querySelectorAll("#query .why li").length`)) > 1 && (await handles()) !== idle, await alert());
+    if (!i) await narrow("an explained Datalog answer");
     if (i) await language("cypher");
     else await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = 1; s.dispatchEvent(new Event("change")); })()`);
     check(`${i ? "another language" : "another example"} lets go of it`, (await handles()) === idle, await handles());
@@ -264,5 +279,28 @@ await browserChecks(page, async (t) => {
     const nameless = await evaluate(`[...document.querySelectorAll("#${view} :is(button, input, select, textarea)")].filter((e) => !e.id).map((e) => e.textContent || e.name)`);
     check(`every control of ${view} can be found again`, nameless.length === 0, nameless.join(", "));
   }
+
+  // The width of a phone: whatever a view shows, the page does not scroll sideways, but wide tables do.
+  await click("diff");
+  await choose("version", await evaluate(`studio.order.find((v) => studio.record(v).reasoner.unsatisfiable > 0)`));
+  await show("reasoning");
+  while (await evaluate(`(() => { const b = document.querySelector("#reasoning button[aria-expanded=false]"); b?.click(); return Boolean(b); })()`));
+  check("the reasoner explains everything it finds wrong", (await evaluate(`document.querySelectorAll("#reasoning .wide > .why").length`)) > 2);
+  for (const view of views) {
+    await show(view);
+    await narrow(view);
+  }
+  check("no view is wider than a phone", wide.length === 0, wide.join("; "));
+  await show("sources");
+  const frame = () => evaluate(`(() => { const f = [...document.querySelectorAll("#sources .wide")].find((e) => e.textContent.startsWith("ShapeTargets")); return { stop: f?.tabIndex, role: f?.getAttribute("role") ?? null, name: f?.getAttribute("aria-label") ?? null, left: f?.scrollLeft }; })()`);
+  await t.sleep(100);
+  const roomy = await frame();
+  await t.emulate({ size: [360, 740] });
+  await t.sleep(100);
+  await evaluate(`document.querySelector("#sources [role=region]")?.focus()`);
+  const cramped = await frame();
+  await key("ArrowRight");
+  await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
+  check("a table wider than the screen is a stop for Tab that the arrow keys scroll", JSON.stringify([roomy, cramped]) === JSON.stringify([{ stop: -1, role: null, name: null, left: 0 }, { stop: 0, role: "region", name: "SHACL shapes", left: 0 }]), JSON.stringify([roomy, cramped]));
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
 });

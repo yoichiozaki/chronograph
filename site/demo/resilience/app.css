@@ -14,7 +14,9 @@
   }
 }
 
-main.lab { max-width: 1480px; padding-top: .7rem; }
+/* --below: the height of the page header with a gap, for what sticks below it; on a phone it scrolls away */
+main.lab { max-width: 1480px; padding-top: .7rem; --below: 4.2rem; }
+@media (max-width: 760px) { main.lab { --below: .4rem; } }
 
 /* hero */
 .hero h1 { margin: 0 0 .15rem; font-size: 1.6rem; letter-spacing: -.01em; }
@@ -33,14 +35,14 @@ main.lab { max-width: 1480px; padding-top: .7rem; }
 
 /* workspace */
 .workspace { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(360px, 1fr); gap: 1rem; align-items: start; }
-.map-wrap { position: sticky; top: 4.2rem; margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.map-wrap { position: sticky; top: var(--below); margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 /* the whole map fits below the header, the introduction and the tabs */
 .map-wrap { --map-height: clamp(400px, calc(100vh - 18.4rem), 860px); }
 #map { display: block; width: 100%; height: var(--map-height); touch-action: none; cursor: grab; user-select: none; }
 #map.dragging { cursor: grabbing; }
 /* the goods and the hazards on the move, drawn over the map */
 #stage { position: absolute; left: 0; top: 0; width: 100%; height: var(--map-height); pointer-events: none; }
-.side { min-width: 0; }
+.column { min-width: 0; }
 .caption { position: absolute; left: .5rem; top: .5rem; max-width: min(20.5rem, calc(100% - 4.2rem)); padding: .2rem .5rem .35rem; border-radius: 10px;
   background: color-mix(in srgb, var(--panel) 72%, transparent); pointer-events: none; }
 .caption b { display: block; font-size: 1.7rem; line-height: 1.15; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
@@ -50,7 +52,6 @@ main.lab { max-width: 1480px; padding-top: .7rem; }
   .map-wrap { position: relative; top: 0; --map-height: clamp(320px, 56vh, 620px); }
 }
 @media (max-width: 640px) {
-  .top { position: static; }
   .facts { flex-wrap: nowrap; overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
   .tabs { scrollbar-width: none; }
   .caption b { font-size: 1.35rem; }
@@ -59,7 +60,7 @@ main.lab { max-width: 1480px; padding-top: .7rem; }
 }
 
 /* playback */
-.transport { position: sticky; top: 4.2rem; z-index: 6; margin-bottom: .8rem; padding: .6rem .8rem .5rem; background: var(--panel);
+.transport { position: sticky; top: var(--below); z-index: 6; margin-bottom: .8rem; padding: .6rem .8rem .5rem; background: var(--panel);
   border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 6px 16px rgb(0 0 0 / .07); }
 .transport[hidden], .caption[hidden], .switch[hidden] { display: none; }
 .controls { display: flex; align-items: center; gap: .6rem; }
@@ -123,7 +124,7 @@ main.lab { max-width: 1480px; padding-top: .7rem; }
   color: var(--text); font-size: 1.05rem; cursor: pointer; line-height: 1; }
 .legend { display: flex; flex-wrap: wrap; gap: .15rem 1rem; min-height: 2rem; box-sizing: border-box; padding: .4rem .8rem; border-top: 1px solid var(--line);
   font-size: .76rem; color: var(--muted); }
-.legend span { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
+.legend span { display: inline-flex; align-items: center; gap: .35rem; }
 .legend i { display: inline-block; width: 18px; height: 0; border-top: 3px solid currentColor; }
 .legend i.dot { width: 9px; height: 9px; border: 0; border-radius: 50%; background: currentColor; }
 .legend i.area { width: 14px; height: 10px; border: 1px dashed currentColor; background: color-mix(in srgb, currentColor 22%, transparent); }
@@ -210,6 +211,8 @@ main.lab { max-width: 1480px; padding-top: .7rem; }
 .chip.conflict { background: color-mix(in srgb, var(--conflict) 24%, transparent); }
 .chip.over { background: color-mix(in srgb, var(--warn) 22%, transparent); }
 .panel table { display: table; width: 100%; font-size: .84rem; margin: .4rem 0; }
+/* frames of tables (../frames.js); positioned, so that they also hold the hidden labels (.sr) in the cells */
+.wide { position: relative; overflow-x: auto; }
 .panel td, .panel th { padding: .28rem .45rem; }
 .panel td.num, .panel th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .panel tr.clickable { cursor: pointer; }
@@ -317,4 +320,5 @@ main.lab { max-width: 1480px; padding-top: .7rem; }
   background: var(--panel); color: var(--accent); cursor: pointer; }
 .mini:hover { border-color: var(--accent); }
 .legend b.glyph { font-weight: 800; }
+.lab code { overflow-wrap: anywhere; }
 .foot code { font-size: .8rem; }

@@ -11,6 +11,7 @@
 // tests/site/constellation.mjs checks the results themselves, against independent computations.
 
 import { browserChecks } from "./browser.mjs";
+import { OVERFLOW } from "./overflow.mjs";
 
 const PAGE = "demo/constellation/index.html";
 const text = (id) => `document.getElementById("${id}").textContent`;
@@ -159,8 +160,14 @@ await browserChecks(
     await t.emulate({ size: [360, 780], scale: 2 });
     await t.sleep(400);
     check("a small screen shows the counter at once, a large one only in the panel", !beside && (await evaluate(pulse)));
-    const wide = await evaluate(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
-    check("nothing sticks out on a small screen", wide <= 0, `${wide} px`);
+    const wide = [];
+    for (const width of [320, 360, 390]) {
+      await t.emulate({ size: [width, 780], scale: 2 });
+      await t.sleep(200);
+      const { page, out } = await evaluate(OVERFLOW);
+      if (page > 0 || out.length) wide.push(`at ${width}: ${page} pixels, ${out.join(", ")}`);
+    }
+    check("nothing sticks out on a small screen", wide.length === 0, wide.join("; "));
     await t.audit("and everything still has a name there");
 
     // Reduced motion: nothing moves until somebody presses play.

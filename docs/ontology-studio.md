@@ -120,7 +120,7 @@ seeds 1–3 too), never against numbers copied from a run.
 
 ## How it works
 
-The application is three files next to its data:
+The application is a few files next to its data:
 
 - [`studio.js`](../site/demo/ontology/studio.js) holds the logic and no DOM code, so that
   `tests/wasm/ontology_studio.mjs` runs it under Node.js against the real module. It talks to the
@@ -129,7 +129,8 @@ The application is three files next to its data:
   from timing an engine call.
 - [`app.js`](../site/demo/ontology/app.js) renders the views and wires the controls;
   [`index.html`](../site/demo/ontology/index.html) and `app.css` give the page its structure and
-  the site's look.
+  the site's look. The frames of wide tables come from [`frames.js`](../site/demo/frames.js), which
+  the Resilience Lab uses too.
 
 **One lineage, three indexes.** The clinic's ontology is the root of the curated lineage, the case
 reports are its first commit (`rdf_commit` replaces the content with a document and records only
@@ -222,9 +223,13 @@ an alert. The page keeps the site's colours in light and dark mode, and focus is
 control. An action draws its view anew, and the focus stays with the control that was used, or goes to
 what takes its place: the next row of a list, the next step of a curator, or else the heading of
 the view. Every control has an ID for that. The fields above a long list only fill the list, so
-the caret and an unfinished input method stay too. The headless check walks the tabs with the
-keyboard, uses the controls of every view and looks where the focus is, and audits every view for
-unnamed buttons, unlabelled fields, duplicate IDs and unnamed images.
+the caret and an unfinished input method stay too. On a phone every view fits the screen: the pickers
+are no wider than their line, explanations wrap, and a wide table scrolls sideways in a frame of its
+own instead of taking the page along. Such a frame is a stop for Tab, named after its table, where
+the arrow keys scroll it, unless the table has controls that Tab reaches anyway. The headless check
+walks the tabs with the keyboard, uses the controls of every view and looks where the focus is, looks
+for anything wider than a screen of 320, 360 and 390 pixels, and audits every view for unnamed
+buttons, unlabelled fields, duplicate IDs and unnamed images.
 
 ## Tests
 

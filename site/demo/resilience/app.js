@@ -1,6 +1,7 @@
 // Resilience Lab viewer: renders data.json (written by examples/resilience_lab) as an interactive
 // map and panels, and plays its replays (timeline.js, player.js). No dependencies; every number
 // shown comes from the report.
+import { watchFrames } from "../frames.js";
 import { Player } from "./player.js";
 import * as T from "./timeline.js";
 
@@ -170,6 +171,7 @@ import * as T from "./timeline.js";
   function renew(render, options) {
     const focused = panel.contains(document.activeElement) ? document.activeElement : null;
     render();
+    watchFrames(panel);
     if (!focused || panel.contains(focused)) return;
     const address = focused.id ? `#${CSS.escape(focused.id)}` : Object.entries(focused.dataset).map(([k, v]) => `[data-${k}="${CSS.escape(v)}"]`).join("");
     const next = (address && panel.querySelector(address)) || panel.querySelector("h2");
@@ -586,7 +588,8 @@ import * as T from "./timeline.js";
         <div class="stat"><b>${fmt(l.critical[1], 2)}</b><span>expected shortfall attributed</span></div>
       </div>
       <p class="muted small">Capacity history from <code>Snapshot.edge_history</code> along the main line:</p>
-      <table><thead><tr><th>Version</th><th>ID</th><th class="num">Capacity</th></tr></thead><tbody>${hist || '<tr><td colspan="3" class="muted">never changed</td></tr>'}</tbody></table></div>`;
+      <div class="wide"><table><thead><tr><th>Version</th><th>ID</th><th class="num">Capacity</th></tr></thead><tbody>${hist || '<tr><td colspan="3" class="muted">never changed</td></tr>'}</tbody></table></div></div>`;
+    watchFrames(box);
     $("lane-close").addEventListener("click", () => {
       l.el.classList.remove("selected");
       S.lane = null;
@@ -721,8 +724,8 @@ import * as T from "./timeline.js";
 
   // The figures that change while time passes, on both networks.
   function liveTable(rows) {
-    return `<table class="live"><thead><tr><th></th><th class="num" data-column="now">Today's network</th><th class="num" data-column="plan">With the plan</th></tr></thead><tbody>
-      ${rows.map(([key, label, unit]) => `<tr><th scope="row">${label} <span class="muted">${unit}</span></th><td class="num" data-live="now.${key}"></td><td class="num" data-live="plan.${key}"></td></tr>`).join("")}</tbody></table>`;
+    return `<div class="wide"><table class="live"><thead><tr><th></th><th class="num" data-column="now">Today's network</th><th class="num" data-column="plan">With the plan</th></tr></thead><tbody>
+      ${rows.map(([key, label, unit]) => `<tr><th scope="row">${label} <span class="muted">${unit}</span></th><td class="num" data-live="now.${key}"></td><td class="num" data-live="plan.${key}"></td></tr>`).join("")}</tbody></table></div>`;
   }
 
   function showLive(where) {
@@ -889,16 +892,16 @@ import * as T from "./timeline.js";
         <p class="muted small">Lanes in <em>every</em> minimum cut when an event leaves capacity short (cut-off demand excluded): the minimal cut (closest to the plants) and the maximal one (closest to the customers, found on a reversed copy of the capacity layer) both contain them, so more capacity on any of them delivers more.
           The shortfall is split evenly over them. ${cutInfo.shortfall_events === cutInfo.unique ? `The minimum cut was unique in all ${fmt(cutInfo.shortfall_events)} events with a shortfall.` : `The minimum cut was unique in ${fmt(cutInfo.unique)} of ${fmt(cutInfo.shortfall_events)} events with a shortfall.`}
           ${cutInfo.unattributed ? `${fmt(cutInfo.unattributed, 2)} pallets/day per event stay unattributed: no lane lies in every minimum cut of those events (production rather than lane capacity was short, or bottlenecks lay in series).` : ""} Click a lane for its history.</p>
-        <table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
         ${top.map((l) => `<tr class="clickable" data-lane="${l.i}"><td>${esc(laneName(l.u, l.v))} <span class="muted small">${esc(kindLabel(l.kind))}</span></td>
           <td class="num">${fmt(l.capacity)}</td><td class="num">${fmt(l.critical[0])}</td>
           <td class="bar-cell"><i style="width:${(l.critical[1] / maxC) * 100}%"></i><span>${fmt(l.critical[1], 2)}</span></td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>Where customers get cut off</h3>
         <p class="muted small">Expected demand per event with no route from any plant, by prefecture (the map's bubbles).</p>
-        <table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table>
+        <div class="wide"><table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table></div>
       </div>
       <div class="box">
         <h3>Single points of failure</h3>
@@ -960,10 +963,10 @@ import * as T from "./timeline.js";
   // Rows of two bars (before and after) with a label; values share one scale.
   function pairBars(rows, unit) {
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.before, r.after]));
-    return `<table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
+    return `<div class="wide"><table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
       ${rows.map((r) => `<tr><td>${r.label}</td><td class="num">${fmt(r.before)}</td><td class="num">${fmt(r.after)}</td>
         <td class="pair" aria-hidden="true"><i style="width:${(r.before / max) * 100}%"></i><i class="after" style="width:${(r.after / max) * 100}%"></i></td></tr>`).join("")}
-    </tbody></table>`;
+    </tbody></table></div>`;
   }
 
   function renderAnnual() {
@@ -1005,9 +1008,9 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Return levels</h3>
         <p class="muted small">Lost pallet-days of one event exceeded on average once in the given number of years. Beyond the rarest sampled events the levels stop growing (the largest sampled loss is ${fmt(maxSampled)}): the sample cannot show rarer losses.</p>
-        <table><thead><tr><th>Return period</th><th class="num">now</th><th class="num">with the plan</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Return period</th><th class="num">now</th><th class="num">with the plan</th></tr></thead><tbody>
           ${periods.map((t) => `<tr><td>${fmt(t)} years</td><td class="num">${fmt(B.return_levels[t])}</td><td class="num">${fmt(F.return_levels[t])}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>Where the annual loss comes from</h3>
@@ -1023,9 +1026,9 @@ import * as T from "./timeline.js";
         <h3>Illustrative annual rates</h3>
         <p class="muted small">Events per year of each kind and area. The sampler draws magnitudes with a flat Gutenberg–Richter slope (b ≈ ${fmt(A.b_value.sampler, 2)}) to see strong earthquakes often; the annual model weights each earthquake back to b = ${fmt(A.b_value.annual, 1)}.
           “Share” is the area's probability among the sampler's events.</p>
-        <table><thead><tr><th>Hazard</th><th>Area</th><th class="num">per year</th><th class="num">share</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Hazard</th><th>Area</th><th class="num">per year</th><th class="num">share</th></tr></thead><tbody>
           ${rateRows.map((r) => `<tr><td>${KIND_LABEL[r.kind]}</td><td>${esc(r.area === "Japan" ? "all of Japan (sampled tracks)" : r.area)}</td><td class="num">${fmt(r.rate, 2)}</td><td class="num">${pct(r.generator_share, 2)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>`;
 
     map.reset();
@@ -1193,7 +1196,7 @@ import * as T from "./timeline.js";
         <h3>Recovery</h3>
         <p class="muted small">Each checkpoint is a branch of the one before with the repairs completed since; the flow and path indexes follow the chain with <code>at()</code>. Fully repaired on day ${fmt(det.recovery.at(-1)[0])}.</p>
         ${recoveryChart(det.recovery)}
-        <table><thead><tr><th>Index</th><th>Update</th><th>Work</th></tr></thead><tbody>${rows}</tbody></table>`;
+        <div class="wide"><table><thead><tr><th>Index</th><th>Update</th><th>Work</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     $("event-detail").innerHTML = `<div class="box">
       <h2><span class="chip ${e.kind}">${KIND_LABEL[e.kind]}</span> ${esc(e.label)}</h2>
@@ -1215,6 +1218,7 @@ import * as T from "./timeline.js";
       ${e.isoPoints.length ? `<p class="small"><b>${fmt(e.isoPoints.length)} delivery points cut off</b>: ${Object.entries(isoByPref).sort((a, b) => b[1] - a[1]).map(([p, d]) => `${esc(p)} ${fmt(d)}`).join(", ")} pallets/day.</p>` : ""}
       ${under}</div>`;
     wireLaneLinks($("event-detail"));
+    watchFrames($("event-detail"));
     $("zoom-event").addEventListener("click", () => map.fly(sceneOf(e)));
     player.load(eventTimeline(id), { play: true });
     map.fly(sceneOf(e));
@@ -1266,7 +1270,7 @@ import * as T from "./timeline.js";
       ];
       const shown = [...sitesChanged, ...rows];
       changes = `<h3>Change set <span class="muted small">(<code>diff</code> of both layers, ${fmt(q.changes.rows.length)} ${q.changes.rows.length === 1 ? "row" : "rows"})</span></h3>
-        <table><tbody>${shown.slice(0, 14).join("")}${shown.length > 14 ? `<tr><td colspan="2" class="muted">… and ${fmt(shown.length - 14)} more</td></tr>` : ""}</tbody></table>`;
+        <div class="wide"><table><tbody>${shown.slice(0, 14).join("")}${shown.length > 14 ? `<tr><td colspan="2" class="muted">… and ${fmt(shown.length - 14)} more</td></tr>` : ""}</tbody></table></div>`;
     }
     panel.innerHTML = `
       <div class="box">
@@ -1276,7 +1280,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h2>${esc(q.label)} — ${esc(q.note)}</h2>
         <p class="muted small">Version <code>${esc(q.version_id)}</code> (capacity) · <code>${esc(q.time_version_id)}</code> (time)</p>
-        <table><thead><tr><th>Measure</th><th class="num">${prev ? esc(prev.label) : ""}</th><th class="num">${esc(q.label)}</th><th class="num">Δ</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Measure</th><th class="num">${prev ? esc(prev.label) : ""}</th><th class="num">${esc(q.label)}</th><th class="num">Δ</th></tr></thead><tbody>
           ${metric("Expected unserved", r0?.expected_unserved, r1.expected_unserved, 1)}
           ${metric("95th percentile", r0?.p95_unserved, r1.p95_unserved)}
           ${metric("Worst event", r0?.max_unserved, r1.max_unserved)}
@@ -1285,7 +1289,7 @@ import * as T from "./timeline.js";
           ${metric("Mean lead time, intact (min)", k0?.lead_mean, k1.lead_mean, 1)}
           ${metric("Served within a day, intact", k0 ? k0.within_day * 100 : null, k1.within_day * 100, 2, "higher", "%")}
           ${metric("Demand (pallets/day)", k0?.demand, k1.demand, 0, "none")}
-        </tbody></table>
+        </tbody></table></div>
         ${changes || `<p class="small">The generated network: ${fmt(D.network.sites)} sites in the current version.</p>`}
       </div>`;
     wireLaneLinks(panel);
@@ -1349,7 +1353,7 @@ import * as T from "./timeline.js";
             .map((c) => `<tr><td>${c.lane[0] === "SRC" ? `production at ${esc(siteName(c.lane[1]))}` : esc(laneName(c.lane[0], c.lane[1]))}</td><td class="num">${c.base == null ? "none" : fmt(c.base)}</td><td class="num">${fmt(c.ours)}</td><td class="num">${fmt(c.theirs)}</td></tr>`)
             .join("");
           return `<li class="conflict"><span class="chip conflict">round ${s.round} · conflict</span> <b>${esc(p.name)}</b> cannot be merged: the plan already changed the same ${s.conflicts.length === 1 ? "value" : "values"} differently.
-            <table><thead><tr><th>Lane</th><th class="num">base</th><th class="num">plan</th><th class="num">project</th></tr></thead><tbody>${rows}</tbody></table></li>`;
+            <div class="wide"><table><thead><tr><th>Lane</th><th class="num">base</th><th class="num">plan</th><th class="num">project</th></tr></thead><tbody>${rows}</tbody></table></div></li>`;
         }
         return `<li class="over"><span class="chip over">round ${s.round} · over budget</span> <b>${esc(p.name)}</b> needs ¥${p.cost}B, ¥${s.budget_left}B left</li>`;
       })
@@ -1388,7 +1392,7 @@ import * as T from "./timeline.js";
         <h3>How good is the greedy portfolio?</h3>
         <p class="muted small">A branch-and-bound search over every portfolio within the budget (conflicting pairs excluded by their merges) finds the lowest EAL on the planning sample.
           Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.</p>
-        <table><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Best EAL</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th></th></tr></thead><tbody>${exactRows}</tbody></table>
+        <div class="wide"><table><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Best EAL</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th></th></tr></thead><tbody>${exactRows}</tbody></table></div>
         ${sameSet(full.best.portfolio, full.greedy.portfolio) ? `<p class="small">At ¥${fmt(full.budget)}B the greedy portfolio is the best one.</p>` : `<p class="small">At ¥${fmt(full.budget)}B the best portfolio (¥${fmt(full.best.spent)}B) is <b>${names(full.best.portfolio)}</b>, against the greedy <b>${names(full.greedy.portfolio)}</b> (¥${fmt(full.greedy.spent)}B).</p>`}
         <p class="small">The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${fmt(P.lazy.trials)} merged plans after the standalone ones instead of ${fmt(P.greedy_trials)}, and ${P.lazy.same ? "chose the same portfolio" : `chose ${names(P.lazy.portfolio)} (EAL ${fmt(P.lazy.eal)})`}.
           Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.</p>
@@ -1400,9 +1404,9 @@ import * as T from "./timeline.js";
         <h3>Candidate projects on their own</h3>
         <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps (rare ones included);
           states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map.</p>
-        <table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
           ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td>${esc(p.name)}</td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-project]")) {
       tr.addEventListener("mouseenter", () => highlightProject(tr.dataset.project));
@@ -1482,11 +1486,11 @@ import * as T from "./timeline.js";
   // Rows of two bars (one commodity, product families) on one scale, with the gap.
   function familyBars(rows) {
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.single, r.multi]));
-    return `<table><thead><tr><th>Event</th><th class="num">one commodity</th><th class="num">families</th><th class="num">gap</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
+    return `<div class="wide"><table><thead><tr><th>Event</th><th class="num">one commodity</th><th class="num">families</th><th class="num">gap</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
       ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td>${r.label}</td><td class="num">${fmt(r.single)}</td><td class="num">${fmt(r.multi, r.multi % 1 ? 1 : 0)}</td>
         <td class="num">${r.multi > r.single ? signed(r.multi - r.single, (r.multi - r.single) % 1 ? 1 : 0) : "="}</td>
         <td class="pair" aria-hidden="true"><i style="width:${(r.single / max) * 100}%"></i><i class="multi" style="width:${(r.multi / max) * 100}%"></i></td></tr>`).join("")}
-    </tbody></table>`;
+    </tbody></table></div>`;
   }
 
   function renderFamilies() {
@@ -1513,9 +1517,9 @@ import * as T from "./timeline.js";
         <p class="muted small">The other tabs use one commodity: any plant can serve any customer. Here each plant makes one of three product families, every delivery point needs each family in proportion to its national share,
           and the families share the lanes' capacity. The largest deliverable demand is then a maximum multicommodity flow — a linear program, solved exactly (rational arithmetic) by
           <code>multicommodity_flow</code> with column generation and a certificate checked before it is returned. Merging the families gives exactly the single-commodity network, so they can never deliver more; the gap is what one commodity misses. ${intact}</p>
-        <table><thead><tr><th>Family</th><th>Plants</th><th class="num">Share</th><th class="num">Demand</th><th class="num">Production</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Family</th><th>Plants</th><th class="num">Share</th><th class="num">Demand</th><th class="num">Production</th></tr></thead><tbody>
         ${F.families.map((f) => `<tr><td>${esc(f.name)}</td><td>${f.plants.map(esc).join(", ")}</td><td class="num">${pct(f.share, 0)}</td><td class="num">${fmt(f.demand)}</td><td class="num">${fmt(f.production)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
         <p class="muted small">Shares are the plants' shares of production, so each family has about the network's production headroom. ${F.mixed_nodes.length ? `Production outside these plants (${F.mixed_nodes.map((n) => esc(siteName(n))).join(", ")}) holds every family in proportion to its share.` : ""}</p>
         <div class="stats">
           ${stat(fmt(s.events), "reference events", "the worst ones and the worst of each kind")}
@@ -1532,19 +1536,19 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Which family falls short</h3>
         <p class="muted small">The events with the largest gaps, by family (unserved pallets/day under families).</p>
-        <table><thead><tr><th>Event</th>${F.families.map((f) => `<th class="num">${esc(f.name)}</th>`).join("")}<th class="num">one commodity</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Event</th>${F.families.map((f) => `<th class="num">${esc(f.name)}</th>`).join("")}<th class="num">one commodity</th></tr></thead><tbody>
         ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td>${label(r.id)}</td>${F.families.map((f) => `<td class="num">${fmt(r.families[f.id], r.families[f.id] % 1 ? 1 : 0)}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>Lanes the families make critical</h3>
         <p class="muted small">Lanes with a positive price in a family flow's certificate are saturated in <em>every</em> maximum flow of the families, and one more pallet per day of capacity there can raise the total by at most its price.
           ${onlyFamilies.length ? `${fmt(onlyFamilies.length)} of them are priced in more reference events than the single-commodity model finds them in every minimum cut.` : ""}
           ${F.priced_local ? `${fmt(F.priced_local)} last-mile links were priced too (not listed).` : ""}</p>
-        <table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Families: priced in</th><th class="num">One commodity: in every minimum cut</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Families: priced in</th><th class="num">One commodity: in every minimum cut</th></tr></thead><tbody>
         ${priced.slice(0, 14).map((p) => `<tr class="clickable" data-lane="${p.l.i}"><td>${esc(laneName(p.l.u, p.l.v))} <span class="muted small">${esc(kindLabel(p.l.kind))}</span></td>
           <td class="num">${fmt(p.l.capacity)}</td><td class="num">${fmt(p.n)}</td><td class="num">${fmt(p.single)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>With the investment plan</h3>
@@ -1613,7 +1617,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Incremental update vs recomputation</h3>
         <p class="muted small">Median microseconds. “All” covers every incremental evaluation; the paired columns are the ${fmt(E.checked)} evaluations that were also recomputed from scratch on the same snapshots — every recomputation matched (the run aborts otherwise).</p>
-        <table><thead><tr><th>Part</th><th class="num">All</th><th class="num">Paired</th><th class="num">Scratch</th><th class="num">Speed-up</th></tr></thead><tbody>${partRows}</tbody></table>
+        <div class="wide"><table><thead><tr><th>Part</th><th class="num">All</th><th class="num">Paired</th><th class="num">Scratch</th><th class="num">Speed-up</th></tr></thead><tbody>${partRows}</tbody></table></div>
         <p class="small muted">Applying an event (branch, edits, commit of both layers): ${fmt(E.apply_us_median, 1)} µs median. 95th percentile of an incremental evaluation: ${fmt(E.incremental_us_p95, 1)} µs. Flow repairs reused the previous minimum cut ${fmt(E.reused_cut)} times; shortest paths relabelled ${fmt(E.changed_labels)} nodes in total.</p>
       </div>
       <div class="box"><h3>How the indexes updated</h3>${modes}
@@ -1640,7 +1644,7 @@ import * as T from "./timeline.js";
         <p class="small">The network of every day is found again with <code>as_of(day)</code>, the next one is reached with <code>apply_diff</code>, and both indexes follow with <code>at()</code>: ${fmt(played.modes.incremental || 0)} incremental, ${fmt(played.modes.rebuild || 0)} rebuilt.
           The goods come from <code>min_cost_flow</code> on every state, which leaves exactly the demand undelivered that <code>max_flow</code> reports.</p></div>
       <div class="box"><h3>Where the time went</h3>
-        <table><tbody>${stages.map(([n, s]) => `<tr><td>${esc(n)}</td><td class="bar-cell" style="width:45%"><i style="width:${(s / smax) * 100}%;background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span>${fmt(s, 2)} s</span></td></tr>`).join("")}</tbody></table>
+        <div class="wide"><table><tbody>${stages.map(([n, s]) => `<tr><td>${esc(n)}</td><td class="bar-cell" style="width:45%"><i style="width:${(s / smax) * 100}%;background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span>${fmt(s, 2)} s</span></td></tr>`).join("")}</tbody></table></div>
       </div>
       <div class="box"><h3>Run it yourself</h3>
         <pre><code>git clone https://github.com/yoichiozaki/chronograph &amp;&amp; cd chronograph

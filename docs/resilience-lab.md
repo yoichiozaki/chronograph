@@ -61,8 +61,10 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
   of the page go with it. A filter keeps the focus while the list below it changes, a link to another
   view leads to its heading, and the box of a lane gives the focus back when it is closed.
 - **Less motion.** Nothing moves while the replay is paused. If the system asks for reduced
-  motion, no replay starts by itself and the dots stand still. On a small screen a replay waits
-  until the map is in view.
+  motion, no replay starts by itself and the dots stand still.
+- **Small screens.** On a phone the playback and the panel follow below the map, and a replay waits
+  until the map is in view. The page never scrolls sideways; a wide table does, in a frame of its own
+  that Tab reaches and the arrow keys scroll.
 
 The page only plays back what the report contains. The choreography within a strike is its own:
 the model applies an event as one commit, while the page breaks the lanes in the order in which
@@ -481,8 +483,9 @@ replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `timeline.js` turns the report into timelines, states and captions, `player.js` moves the time, the
-goods and the hazards, and `app.js` draws the map and the panels. To look at a report of your own,
-put it next to the page as `data.json` and serve the site. The tests:
+goods and the hazards, `app.js` draws the map and the panels, and `../frames.js` keeps wide tables in
+frames. To look at a report of your own, put it next to the page as `data.json` and serve the site.
+The tests:
 
 ```bash
 node tests/site/resilience_lab.mjs                                             # the playback logic

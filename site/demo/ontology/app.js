@@ -5,6 +5,7 @@
 
 import { ChronographError, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
+import { FRAMES, watchFrames } from "../frames.js";
 import { curie, EQUIVALENT_CLASS, exactText, literalTag, MAIN, numeric, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
@@ -83,6 +84,9 @@ const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, value), h(
  * of a list also name the list (`data-list`). Not every browser gives a clicked button the focus. */
 const button = (label, onclick, props = {}) =>
   h("button", { type: "button", class: "act", onclick: (e) => (e.currentTarget.focus(), onclick(e)), ...props }, label);
+
+/** A table or a derivation in a frame of its own (frames.js); long tables have a `.scroll` frame. */
+const wide = (content) => h("div", { class: "wide" }, content);
 
 function table(caption, head, rows, numericCols = []) {
   return h(
@@ -223,7 +227,7 @@ function derivation(steps, datalog = false) {
       s.premises?.length ? h("ol", { class: "why" }, s.premises.map(item)) : null,
     );
   };
-  return h("ol", { class: "why", "aria-label": "Derivation" }, item(0));
+  return wide(h("ol", { class: "why", "aria-label": "Derivation" }, item(0)));
 }
 
 function explainToggle(key, label, fn) {
@@ -359,7 +363,7 @@ function renderSources(panel) {
         "div",
         { class: "box" },
         h("h3", {}, "SHACL shapes"),
-        table(null, ["Shape", "Targets", "Property shapes", "Severity"], shapes.map((s) => [curie(s.shape, studio.prefixes), s.targets.map((t) => curie(t, studio.prefixes)).join(", ") || "referenced", fmt(s.properties), s.severity ? curie(s.severity, studio.prefixes) : "sh:Violation"]), [2]),
+        wide(table(null, ["Shape", "Targets", "Property shapes", "Severity"], shapes.map((s) => [curie(s.shape, studio.prefixes), s.targets.map((t) => curie(t, studio.prefixes)).join(", ") || "referenced", fmt(s.properties), s.severity ? curie(s.severity, studio.prefixes) : "sh:Violation"]), [2])),
         h("p", { class: "small" }, "A diagnosis must lead to the clinic's Disease or Injury, and a site to its Anatomical entity, through subclass links and the alignment's equivalences in either direction. ", h("a", { href: `data/${studio.m.files.shapes}` }, studio.m.files.shapes)),
       ),
     ),
@@ -367,7 +371,7 @@ function renderSources(panel) {
       "div",
       { class: "box" },
       h("h3", {}, "Engine timings in this tab"),
-      table(null, ["Step", "Time"], studio.timings.map((t) => [t.step, ms(t.ms)]), [1]),
+      wide(table(null, ["Step", "Time"], studio.timings.map((t) => [t.step, ms(t.ms)]), [1])),
       h("p", { class: "small muted" }, "Measured around each engine call with performance.now(). The manifest of the data, with the reference alignment and the injected errors: ", h("a", { href: "data/bundle.json" }, "bundle.json"), "."),
     ),
   );
@@ -463,6 +467,7 @@ function longList(rows, passes, draw, noun = "rows") {
     const visible = rows.filter(passes);
     list.count.textContent = `${fmt(visible.length)} of ${fmt(rows.length)} ${noun}`;
     list.frame.replaceChildren(draw(visible));
+    watchFrames(list.frame);
   };
   list.fill();
   return list;
@@ -470,7 +475,7 @@ function longList(rows, passes, draw, noun = "rows") {
 // ---------------------------------------------------------------- reasoning
 
 function statsTable(stats, keys) {
-  return table(null, ["Counter", "Value"], keys.filter((k) => k in stats).map((k) => [k.replaceAll("_", " "), stats[k] === null ? "–" : fmt(stats[k])]), [1]);
+  return wide(table(null, ["Counter", "Value"], keys.filter((k) => k in stats).map((k) => [k.replaceAll("_", " "), stats[k] === null ? "–" : fmt(stats[k])]), [1]));
 }
 
 function modeLine(index, time) {
@@ -560,7 +565,7 @@ function renderRepair(panel) {
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
-          ? table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2])
+          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2]))
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
         removed.length
           ? button(`Apply: commit the removals on ${S.branch}`, () => act(() => {
@@ -725,7 +730,7 @@ function renderCurators(panel) {
       merge?.conflicts ? conflictView(merge) : null,
       merge?.record ? mergeResult(merge.record) : null,
     ),
-    h("div", { class: "box" }, h("h3", {}, "Branches"), table(null, ["Branch", "Head", "Last commit", "Correspondences", "Unsatisfiable", "Violations", ""], branchRows(), [3, 4, 5])),
+    h("div", { class: "box" }, h("h3", {}, "Branches"), wide(table(null, ["Branch", "Head", "Last commit", "Correspondences", "Unsatisfiable", "Violations", ""], branchRows(), [3, 4, 5]))),
     undoBox(),
   ];
   panel.replaceChildren(...children);
@@ -749,7 +754,7 @@ function conflictView(merge) {
     "div",
     {},
     h("p", {}, `The three-way merge of ${merge.from} (${merge.theirs.version}) into ${merge.into} (${merge.ours.version}) found ${plural(merge.conflicts.length, "conflict")}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
-    h("table", {},
+    wide(h("table", {},
       h("caption", {}, "Conflicts"),
       h("thead", {}, h("tr", {}, ["Element", "Base", merge.into, merge.from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
       h("tbody", {}, merge.conflicts.map((c, i) => h("tr", {},
@@ -760,7 +765,7 @@ function conflictView(merge) {
         h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
           ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
       ))),
-    ),
+    )),
     button("Resolve and merge", () => act(() => {
       const out = studio.resolve(merge.into, merge.from, merge.conflicts, merge.choices);
       S.merge = { into: merge.into, from: merge.from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
@@ -923,7 +928,7 @@ function watchFeed(w) {
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
       : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
-      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, f), ms(f.ms)]), [5])
+      ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, f), ms(f.ms)]), [5]))
       : null,
   );
 }
@@ -1055,12 +1060,13 @@ function focusIn(panel) {
   const e = document.activeElement;
   if (e === panel || !panel.contains(e)) return null;
   const { list } = e.dataset;
+  const frame = e.closest(FRAMES);
   return {
     id: e.id,
     list,
     place: list ? [...panel.querySelectorAll(`[data-list="${list}"]`)].indexOf(e) : -1,
     marked: e.matches("textarea, input[type=search]") ? [e.selectionStart, e.selectionEnd] : null,
-    scrolled: e.closest(".scroll")?.scrollTop,
+    scrolled: frame ? [frame.scrollLeft, frame.scrollTop] : null,
   };
 }
 
@@ -1071,8 +1077,7 @@ function refocus(panel, { id, list, place, marked, scrolled }) {
   const same = id ? usable(panel.querySelector(`#${CSS.escape(id)}`)) : null;
   const others = list ? [...panel.querySelectorAll(`[data-list="${list}"]`)].filter(usable) : [];
   const next = same ?? others[Math.min(place, others.length - 1)] ?? panel.querySelector("h2");
-  const frame = next.closest(".scroll");
-  if (frame && scrolled !== undefined) frame.scrollTop = scrolled;
+  if (scrolled) next.closest(FRAMES)?.scrollTo(...scrolled);
   next.focus();
   if (same && marked) same.setSelectionRange(...marked);
 }
@@ -1085,6 +1090,7 @@ function render() {
   const panel = $(S.view);
   const focused = focusIn(panel);
   RENDER[S.view](panel);
+  watchFrames(panel);
   if (focused) refocus(panel, focused);
 }
 

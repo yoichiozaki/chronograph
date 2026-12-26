@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { browserChecks } from "./browser.mjs";
+import { OVERFLOW } from "./overflow.mjs";
 
 const site = process.argv[2] ?? "build/site";
 const page = { name: "lab", site, needs: ["demo/resilience/index.html", "demo/resilience/data.json"], size: [1440, 900] };
@@ -42,6 +43,8 @@ await browserChecks(page, async (t) => {
   await load("");
   const [typhoon] = report.replay.featured, storm = byId.get(typhoon);
   check("the lab opens on the replay of a typhoon", (await text("#panel h2")) === storm[column.label] && (await text("#tabs [aria-selected=true]")) === "Replay");
+  const places = await evaluate(`[".map-wrap", "#transport", "#panel"].map((s) => { const e = document.querySelector(s), r = e.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), frame: getComputedStyle(e.parentElement).overflowY }; })`);
+  check("the map is on the left, the playback and the panel beside it", places[0].right < places[1].left && places[0].top === places[1].top && places[1].left === places[2].left && places[1].top < places[2].top && places.every((p) => p.frame === "visible"), JSON.stringify(places));
   await until("window.lab.player.clock > 0.3", "the playback to start");
   const first = await canvas();
   await t.sleep(300);
@@ -248,12 +251,37 @@ await browserChecks(page, async (t) => {
   await t.sleep(200);
   check("and the goods stand still even while time passes", (await player("playing")) && (await canvas()).hash === still);
 
-  // A small screen: nothing overflows, and the replay waits until the map is in view.
+  // A small screen: whatever a view shows, the page does not scroll sideways, but wide tables do; the
+  // labels of the time axis have room.
+  const wide = [], crowded = [];
+  for (const hash of [`replay/${report.replay.years.at(-1).id}`, `events/${typhoon}`, "risk", "annual", "history", "plan", `plan/${report.plan.projects[0].id}`, "families", "engine"]) {
+    await load(hash, { size: [360, 740], features: { "prefers-reduced-motion": "reduce" } });
+    if (hash === "risk") await press("#panel a[data-lane]");
+    for (const width of [320, 360, 390]) {
+      await t.emulate({ size: [width, 740], features: { "prefers-reduced-motion": "reduce" } });
+      await t.sleep(100);
+      const { page, out } = await evaluate(OVERFLOW);
+      if (page > 0 || out.length) wide.push(`${hash} at ${width}: ${page} pixels, ${out.join(", ")}`);
+      const touching = await evaluate(`(() => { const boxes = [...document.querySelectorAll("#strip text")].map((e) => [e.textContent, e.getBoundingClientRect()]).filter(([, r]) => r.width); return boxes.flatMap(([a, p], i) => boxes.slice(i + 1).filter(([, q]) => p.left < q.right && q.left < p.right && p.top < q.bottom && q.top < p.bottom).map(([b]) => a + " and " + b)); })()`);
+      if (touching.length) crowded.push(`${hash} at ${width}: ${touching.join(", ")}`);
+    }
+  }
+  check("no view is wider than a phone", wide.length === 0, wide.join("; "));
+  check("the labels of the time axis do not touch", crowded.length === 0, crowded.join("; "));
+  await t.emulate({ size: [360, 740], features: { "prefers-reduced-motion": "reduce" } });
+  await press("#tab-families");
+  await t.sleep(100);
+  await evaluate(`document.querySelector("#panel .wide[tabindex]")?.focus()`);
+  const stop = await evaluate(`({ role: document.activeElement.getAttribute("role"), name: document.activeElement.getAttribute("aria-label") })`);
+  await key("ArrowRight");
+  await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
+  check("a table wider than the screen is a stop for Tab that the arrow keys scroll", stop.role === "region" && stop.name.length > 5, JSON.stringify(stop));
+
+  // The replay waits until the map is in view.
   await load("replay/typhoon", { size: [390, 600] });
   await evaluate("scrollTo(0, 0)");
   await t.sleep(400);
-  const waiting = { clock: await player("clock"), playing: await player("playing"), overflow: await evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") };
-  check("a small screen has no sideways scrolling", waiting.overflow <= 0, String(waiting.overflow));
+  const waiting = { clock: await player("clock"), playing: await player("playing") };
   check("the replay waits for the map to be seen", !waiting.playing && waiting.clock === 0, JSON.stringify(waiting));
   await evaluate(`document.getElementById("stage").scrollIntoView({ block: "center" })`);
   await until("window.lab.player.playing", "the replay to start in view", 5000);

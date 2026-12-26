@@ -281,12 +281,16 @@ Versioned knowledge graphs, live queries and exact optimization
   keep their language, direction and datatype on display and numbers all their digits, where
   `"test"@en` and `"test"@ja` looked the same and 0.0001 like zero; *Exact values* shows an answer in
   full (#414). A control that is used keeps the focus when its view is drawn anew, or hands it to
-  what takes its place, so every task can be done from the keyboard (#418).
+  what takes its place, so every task can be done from the keyboard (#418). On a phone every view fits
+  the screen: the pickers are no wider than their line, explanations wrap, and wide tables scroll in
+  frames of their own instead of taking the page along (#383).
 - **Resilience Lab.** The 2,000 rows of the Events view are one stop for Tab instead of 2,000, and the
   arrow keys start from the row that has the focus (#399). Filters, links between views and the box
   of a lane no longer drop the focus (#418). A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
-  that nobody could build, or tracebacks (#393).
+  that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
+  where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
+  run into each other there (#383).
 
 ## 0.4.0 — unreleased
 
