@@ -7,8 +7,9 @@
 //! `base_index.at(target)` (C, dynamic policy) back to back, alternating which runs first.
 //! Outside the timed blocks every C result is compared with the B result on the same version
 //! (component partition, triangle counts per node, core numbers, flow value and minimal cut,
-//! forest edges, dominator tree); any difference aborts the run. The dominator tree's root is the
-//! workload's source vertex.
+//! forest edges, dominator tree); any difference aborts the run, and the document says `verified` only
+//! if every scenario, at least one, was compared. The dominator tree's root is the workload's source
+//! vertex.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -244,6 +245,7 @@ pub fn run(
     let base_index = Built::build(index, &base, &source, &sink);
     let first_index_ns = ns(t);
     let siblings = scenarios.unwrap_or(profile.siblings);
+    let (mut measured, mut compared) = (0, 0);
     let mut cohorts = Vec::new();
     for cohort in workload::CONN_COHORTS {
         let plan = workload::conn_plan(generator, &graph, cohort, siblings, profile.edits, seed);
@@ -280,7 +282,9 @@ pub fn run(
                     want == got,
                     "{index}/{workload_name}/{cohort} scenario {i}: incremental result differs"
                 );
+                compared += 1;
             }
+            measured += 1;
             let (mode, reason, scanned) = incremental.info();
             let mut record = json!({
                 "b_ns": b_ns, "c_ns": c_ns, "mode": mode, "reason": reason,
@@ -301,7 +305,8 @@ pub fn run(
         "profile": profile.name, "workload": workload_name, "index": index, "rep": rep,
         "seed": seed, "directed": directed, "vertices": graph.n, "edges": graph.edges.len(),
         "requested_edges": profile.edges,
-        "edits_per_scenario": profile.edits, "policy": "dynamic", "verified": verify,
+        "edits_per_scenario": profile.edits, "policy": "dynamic",
+        "verified": measured > 0 && compared == measured,
         "generation_ns": generation_ns, "ingest_ns": ingest_ns, "first_index_ns": first_index_ns,
         "chronograph_core": chronograph_core::VERSION,
         "cohorts": cohorts,
