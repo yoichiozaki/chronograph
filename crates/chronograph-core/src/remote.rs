@@ -5,7 +5,9 @@
 //!
 //! # Protocol
 //!
-//! HTTP/1.1, one request per connection, bodies with `Content-Length`:
+//! HTTP/1.1, one request per connection. The bodies of requests and of the server's answers have a
+//! `Content-Length` (clients also take chunked answers and ones that end with the connection,
+//! because a proxy may turn one into the other):
 //!
 //! | Request | Response |
 //! |---|---|
@@ -34,7 +36,9 @@
 //! checks the token, the path and the declared size before it reads a body (uploads of 1 MiB or
 //! more wait for `100 Continue`), and accepts at most 64 connections at a time (`503`; clients
 //! retry it, and connections that break before the response is complete, up to five attempts), 16 KiB of request headers sent within 30 seconds, bodies of 4 GiB for
-//! uploads, 4096 IDs for the lists and 1 KiB otherwise; it drops connections idle for 60
+//! uploads, 4096 IDs for the lists and 1 KiB otherwise. Both sides give up on a peer that stalls:
+//! the server waits 60 seconds for data in all, the client its timeout, and every KiB moved earns
+//! one second of the waiting time back, so moving `n` KiB takes at most the waiting time and `n`
 //! seconds. There is no TLS: serve on a trusted network, or behind a TLS-terminating proxy or an
 //! SSH tunnel (the client accepts a path prefix for proxies that route by path).
 //!
@@ -81,8 +85,15 @@ const MAX_LINE: usize = 8 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 /// Connections served at the same time; further ones get `503`.
 const MAX_CONNECTIONS: usize = 64;
-/// Socket read and write timeout of the server.
-const SERVER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the server waits for a client that stalls while it sends a body or takes a reply (see
+/// [`Paced`]).
+const SERVER_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(60)
+};
+/// Bytes per second that the other side of a connection must keep up (see [`Paced`]).
+const MIN_RATE: u32 = 1024;
 /// Time a client has to send the request line and headers.
 const HEAD_DEADLINE: Duration = Duration::from_secs(30);
 /// After a reply sent before the request was read completely, the server reads (and discards)
@@ -94,6 +105,13 @@ const LINGER_BYTES: usize = 1 << 20;
 const EXPECT_THRESHOLD: usize = 1 << 20;
 /// How long a client waits for the server's go-ahead before sending the body anyway.
 const EXPECT_WAIT: Duration = Duration::from_secs(1);
+/// Interim (`1xx`) responses a client skips before the final one.
+const MAX_INTERIM: usize = 4;
+/// Largest body a client reads of a reply that holds commit IDs or presence flags, of the list of
+/// refs, and of an error (whose kind and fields come first; the rest is not read).
+const MAX_ID_REPLY: u64 = 1 << 20;
+const MAX_REF_LIST: u64 = 1 << 28;
+const MAX_ERROR_REPLY: u64 = 1 << 16;
 /// Attempts of a request that the server turned away as busy, or whose connection broke before
 /// the response was complete, with doubling pauses from 50 ms.
 const RETRY_ATTEMPTS: u32 = 5;
@@ -153,6 +171,106 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A connection that gives up on a peer that stalls. A timeout for each read or write alone would
+/// let a peer that moves one byte at a time keep its partner busy without end. So a waiting time
+/// is granted for all of them together, and every [`MIN_RATE`] bytes moved earn a second of it
+/// back: moving `n` bytes takes at most the waiting time and `n / MIN_RATE` seconds.
+struct Paced<'a> {
+    stream: &'a TcpStream,
+    /// The waiting time granted, which what is left never exceeds.
+    wait: Duration,
+    /// Whether bytes earn time; without it, everything has to be over within `wait`.
+    earns: bool,
+    /// When the peer is given up (`None`: later than an `Instant` can tell).
+    deadline: Option<Instant>,
+}
+
+impl<'a> Paced<'a> {
+    fn new(stream: &'a TcpStream, wait: Duration) -> Paced<'a> {
+        let mut paced = Paced {
+            stream,
+            wait,
+            earns: true,
+            deadline: None,
+        };
+        paced.grant(wait, true);
+        paced
+    }
+
+    /// Grants a new waiting time from now on.
+    fn grant(&mut self, wait: Duration, earns: bool) {
+        self.wait = wait;
+        self.earns = earns;
+        self.deadline = Instant::now().checked_add(wait);
+    }
+
+    /// How long the next read or write may take.
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.deadline.map_or(self.wait, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        if left.is_zero() {
+            Err(too_slow())
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn moved(&mut self, bytes: usize) {
+        if self.earns {
+            let earned = Duration::from_secs(bytes as u64) / MIN_RATE;
+            let full = Instant::now().checked_add(self.wait);
+            self.deadline = self
+                .deadline
+                .and_then(|deadline| deadline.checked_add(earned))
+                .zip(full)
+                .map(|(deadline, full)| deadline.min(full));
+        }
+    }
+}
+
+fn too_slow() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out: the other side stalls or is too slow",
+    )
+}
+
+/// Platforms report an expired socket timeout in two ways.
+fn in_time(result: io::Result<usize>) -> io::Result<usize> {
+    result.map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => too_slow(),
+        _ => e,
+    })
+}
+
+impl Read for Paced<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        let mut stream = self.stream;
+        let bytes = in_time(stream.read(buf))?;
+        self.moved(bytes);
+        Ok(bytes)
+    }
+}
+
+impl Write for Paced<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self.left()?;
+        self.stream.set_write_timeout(Some(left))?;
+        // Not more at once than the slowest peer allowed takes in the time left.
+        let most = left.as_secs().clamp(1, 64) as usize * MIN_RATE as usize;
+        let mut stream = self.stream;
+        let bytes = in_time(stream.write(&buf[..buf.len().min(most)]))?;
+        self.moved(bytes);
+        Ok(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Reads one CRLF- (or LF-) terminated line of at most `limit` bytes, without the terminator.
 /// `UnexpectedEof` if the connection closes before the end of the line (so that a request whose
 /// response breaks off mid-line is retried), `InvalidData` for a longer line.
@@ -188,10 +306,70 @@ fn read_body(reader: &mut impl Read, len: u64) -> io::Result<Vec<u8>> {
     if body.len() as u64 != len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "body shorter than Content-Length",
+            "connection closed in the middle of a body",
         ));
     }
     Ok(body)
+}
+
+/// How a response marks the end of its body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Framing {
+    Length(u64),
+    Chunked,
+    /// By closing the connection.
+    Close,
+}
+
+/// Reads a response body of at most `limit` bytes. `false` if it is longer; then the bytes are its
+/// beginning, and the rest is not read.
+fn read_framed(
+    reader: &mut impl BufRead,
+    framing: Framing,
+    limit: u64,
+) -> io::Result<(Vec<u8>, bool)> {
+    match framing {
+        Framing::Length(len) => Ok((read_body(reader, len.min(limit))?, len <= limit)),
+        Framing::Chunked => read_chunked(reader, limit),
+        Framing::Close => {
+            let mut body = Vec::new();
+            reader.take(limit + 1).read_to_end(&mut body)?;
+            let whole = body.len() as u64 <= limit;
+            Ok((body, whole))
+        }
+    }
+}
+
+/// Reads a body in the `chunked` transfer coding (RFC 9112, section 7.1), which servers and
+/// proxies may use in any answer to an HTTP/1.1 request, with its trailers; see [`read_framed`].
+fn read_chunked(reader: &mut impl BufRead, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed chunked body");
+    let mut body = Vec::new();
+    let mut framing = 0;
+    loop {
+        let line = read_line(reader, MAX_LINE)?;
+        // Sizes and extensions may not outweigh the data without end.
+        framing += line.len() + 2;
+        if framing > MAX_HEADERS + 8 * body.len() {
+            return Err(bad());
+        }
+        let size = line.split(';').next().unwrap_or("").trim();
+        if size.is_empty() || size.len() > 16 || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        let size = u64::from_str_radix(size, 16).map_err(|_| bad())?;
+        if size == 0 {
+            skip_headers(reader)?;
+            return Ok((body, true));
+        }
+        if size > limit - body.len() as u64 {
+            return Ok((body, false));
+        }
+        body.append(&mut read_body(reader, size)?);
+        if !read_line(reader, 2)?.is_empty() {
+            return Err(bad());
+        }
+    }
 }
 
 fn parse_length(value: &str) -> Option<u64> {
@@ -202,13 +380,14 @@ fn parse_length(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-/// Whether a status line is that of an interim (`1xx`) response.
+/// Whether a status line is that of an interim (`1xx`) response, which another one follows. `101`
+/// is none: what follows it is another protocol, which no client here asks for.
 fn is_interim(status_line: &str) -> bool {
     let mut parts = status_line.split_whitespace();
     parts.next().is_some_and(|v| v.starts_with("HTTP/1."))
         && parts
             .next()
-            .is_some_and(|code| code.len() == 3 && code.starts_with('1'))
+            .is_some_and(|code| code.len() == 3 && code.starts_with('1') && code != "101")
 }
 
 /// Reads header lines up to the blank line that ends them.
@@ -355,7 +534,10 @@ impl RemoteRepository {
         Ok(self)
     }
 
-    /// Connection, read and write timeout of every request (default 30 seconds).
+    /// How long a request waits for the server (default 30 seconds): to accept the connection, and
+    /// then for data. A server that sends or takes a little now and then does not extend the time
+    /// without end: only every KiB moved earns a second of it back, so a request that moves `n`
+    /// KiB fails after the timeout and `n` seconds at the latest.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -375,11 +557,7 @@ impl RemoteRepository {
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, self.timeout) {
                 Ok(stream) => {
-                    stream
-                        .set_read_timeout(Some(self.timeout))
-                        .and_then(|()| stream.set_write_timeout(Some(self.timeout)))
-                        .and_then(|()| stream.set_nodelay(true))
-                        .map_err(|e| io_err(&url, e))?;
+                    stream.set_nodelay(true).map_err(|e| io_err(&url, e))?;
                     return Ok(stream);
                 }
                 Err(e) => last = e,
@@ -388,15 +566,16 @@ impl RemoteRepository {
         Err(io_err(&url, last))
     }
 
-    /// Sends one request and returns the status and body. Every request of the protocol is
+    /// Sends one request and returns the status and body (of at most `limit` bytes if the request
+    /// succeeds). Every request of the protocol is
     /// idempotent, so it is sent again (with doubling pauses) while the server reports that it
     /// is busy or the connection breaks before the response is complete.
-    fn request(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    fn request(&self, method: &str, path: &str, body: &[u8], limit: u64) -> Result<(u16, Vec<u8>)> {
         let mut pause = Duration::from_millis(50);
         let mut attempt = 1;
         loop {
             let last = attempt == RETRY_ATTEMPTS;
-            match self.request_once(method, path, body) {
+            match self.request_once(method, path, body, limit) {
                 Ok((503, reply)) if reply.starts_with(b"Busy") && !last => {}
                 Ok(done) => return Ok(done),
                 Err(Failure::Broken(_)) if !last => {}
@@ -413,6 +592,7 @@ impl RemoteRepository {
         method: &str,
         path: &str,
         body: &[u8],
+        limit: u64,
     ) -> std::result::Result<(u16, Vec<u8>), Failure> {
         let url = self.url();
         let expect = body.len() >= EXPECT_THRESHOLD;
@@ -430,20 +610,20 @@ impl RemoteRepository {
         }
         head.push_str("\r\n");
         let stream = self.connect()?;
-        let mut writer = &stream;
         // Small requests leave in one write; large ones wait for the server's go-ahead.
         let mut message = head.into_bytes();
         if !expect {
             message.extend_from_slice(body);
         }
-        let mut written = writer.write_all(&message).and_then(|()| writer.flush());
-        let mut reader = BufReader::new(&stream);
+        let mut written = Paced::new(&stream, self.timeout).write_all(&message);
+        let mut reader = BufReader::new(Paced::new(&stream, self.timeout));
         // A final response that arrived instead of `100 Continue`.
         let mut early = None;
         if written.is_ok() && expect {
             early = self.await_continue(&stream, &mut reader)?;
             if early.is_none() {
-                written = writer.write_all(body).and_then(|()| writer.flush());
+                written = Paced::new(&stream, self.timeout).write_all(body);
+                reader.get_mut().grant(self.timeout, true);
             }
         }
         // A server may answer and close before it has read the whole request (a wrong token, a
@@ -453,7 +633,7 @@ impl RemoteRepository {
             None => read_line(&mut reader, MAX_LINE)
                 .map_err(|e| Failure::io(&url, written.err().unwrap_or(e)))?,
         };
-        self.read_response(&mut reader, method, first)
+        self.read_response(&mut reader, method, first, limit)
     }
 
     /// After `Expect: 100-continue`: waits up to [`EXPECT_WAIT`] for the server. Returns `None`
@@ -462,7 +642,7 @@ impl RemoteRepository {
     fn await_continue(
         &self,
         stream: &TcpStream,
-        reader: &mut BufReader<&TcpStream>,
+        reader: &mut BufReader<Paced<'_>>,
     ) -> std::result::Result<Option<String>, Failure> {
         let url = self.url();
         if !readable_within(stream, EXPECT_WAIT).map_err(|e| Failure::io(&url, e))? {
@@ -476,13 +656,14 @@ impl RemoteRepository {
         Ok(None)
     }
 
-    /// Reads the rest of a response whose first status line is `first` (skipping interim `1xx`
-    /// responses) and returns the status and body.
+    /// Reads the rest of a response whose first status line is `first` (skipping up to
+    /// [`MAX_INTERIM`] interim `1xx` responses) and returns the status and body.
     fn read_response(
         &self,
-        reader: &mut BufReader<&TcpStream>,
+        reader: &mut BufReader<Paced<'_>>,
         method: &str,
         first: String,
+        limit: u64,
     ) -> std::result::Result<(u16, Vec<u8>), Failure> {
         let url = self.url();
         let bad = |why: &str| {
@@ -493,18 +674,27 @@ impl RemoteRepository {
         };
         let broken = |e: io::Error| Failure::io(&url, e);
         let mut status_line = first;
+        let mut interim = 0;
         while is_interim(&status_line) {
+            interim += 1;
+            if interim > MAX_INTERIM {
+                return Err(bad("too many interim responses"));
+            }
             skip_headers(reader).map_err(broken)?;
             status_line = read_line(reader, MAX_LINE).map_err(broken)?;
         }
         let mut parts = status_line.split_whitespace();
-        let status = match (parts.next(), parts.next()) {
-            (Some(v), Some(code)) if v.starts_with("HTTP/1.") => {
-                code.parse::<u16>().map_err(|_| bad("status code"))?
-            }
+        let (version, status) = match (parts.next(), parts.next()) {
+            (Some(v), Some(code)) if v.starts_with("HTTP/1.") => (v, code),
             _ => return Err(bad("status line")),
         };
+        let status = Some(status)
+            .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|code| code.parse::<u16>().ok())
+            .filter(|code| (200..600).contains(code))
+            .ok_or_else(|| bad("status code"))?;
         let mut length = None;
+        let mut chunked = false;
         let mut total = 0;
         loop {
             let line = read_line(reader, MAX_LINE).map_err(broken)?;
@@ -515,25 +705,43 @@ impl RemoteRepository {
             if line.is_empty() {
                 break;
             }
-            if let Some((name, value)) = line.split_once(':')
-                && name.trim().eq_ignore_ascii_case("content-length")
-            {
-                length = Some(parse_length(value).ok_or_else(|| bad("Content-Length"))?);
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let len = parse_length(value).ok_or_else(|| bad("Content-Length"))?;
+                if length.is_some_and(|l| l != len) {
+                    return Err(bad("conflicting Content-Length headers"));
+                }
+                length = Some(len);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                let known = value.trim().eq_ignore_ascii_case("chunked");
+                if chunked || !known || version == "HTTP/1.0" {
+                    return Err(bad("unsupported transfer encoding"));
+                }
+                chunked = true;
             }
         }
-        let body = match (method, length) {
-            ("HEAD", _) => Vec::new(),
-            (_, Some(len)) if len <= MAX_BODY => read_body(reader, len).map_err(broken)?,
-            (_, Some(_)) => return Err(bad("body too large")),
-            (_, None) => {
-                let mut body = Vec::new();
-                reader
-                    .take(MAX_BODY)
-                    .read_to_end(&mut body)
-                    .map_err(broken)?;
-                body
-            }
+        let framing = match (chunked, length) {
+            // Whoever sent this and whoever reads it could disagree about where it ends.
+            (true, Some(_)) => return Err(bad("both Content-Length and Transfer-Encoding")),
+            _ if method == "HEAD" || matches!(status, 204 | 304) => Framing::Length(0),
+            (true, None) => Framing::Chunked,
+            (false, Some(len)) => Framing::Length(len),
+            (false, None) => Framing::Close,
         };
+        if status >= 300 {
+            let (body, _) = read_framed(reader, framing, MAX_ERROR_REPLY).map_err(broken)?;
+            return Ok((status, body));
+        }
+        let (body, whole) = match framing {
+            Framing::Length(len) if len > limit => (Vec::new(), false),
+            _ => read_framed(reader, framing, limit).map_err(broken)?,
+        };
+        if !whole {
+            return Err(bad("body too large"));
+        }
         Ok((status, body))
     }
 
@@ -578,8 +786,15 @@ impl RemoteRepository {
         }
     }
 
-    fn expect(&self, method: &str, path: &str, body: &[u8], ok: &[u16]) -> Result<Vec<u8>> {
-        let (status, body) = self.request(method, path, body)?;
+    fn expect(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        ok: &[u16],
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        let (status, body) = self.request(method, path, body, limit)?;
         if ok.contains(&status) {
             Ok(body)
         } else {
@@ -688,7 +903,8 @@ impl Remote for RemoteRepository {
         limit: usize,
     ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
         let limit = limit.clamp(1, MAX_BATCH);
-        let body = self.expect("GET", &format!("/chain/{id}/{limit}"), &[], &[200])?;
+        let path = format!("/chain/{id}/{limit}");
+        let body = self.expect("GET", &path, &[], &[200], MAX_ID_REPLY)?;
         let malformed = || self.unexpected("malformed history listing");
         let text = String::from_utf8(body).map_err(|_| malformed())?;
         let mut chain = Vec::new();
@@ -708,7 +924,8 @@ impl Remote for RemoteRepository {
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>> {
         let mut out = Vec::with_capacity(ids.len());
         for part in ids.chunks(MAX_BATCH) {
-            let body = self.expect("POST", "/objects/has", &id_lines(part), &[200])?;
+            let ids = id_lines(part);
+            let body = self.expect("POST", "/objects/has", &ids, &[200], MAX_ID_REPLY)?;
             let flags = body.trim_ascii();
             if flags.len() != part.len() || !flags.iter().all(|b| matches!(b, b'0' | b'1')) {
                 return Err(self.unexpected("malformed presence answer"));
@@ -723,7 +940,8 @@ impl Remote for RemoteRepository {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let body = self.expect("POST", "/objects/batch", &id_lines(ids), &[200])?;
+        let list = id_lines(ids);
+        let body = self.expect("POST", "/objects/batch", &list, &[200], MAX_BODY)?;
         let objects: Vec<Vec<u8>> = frames(&body, false)
             .map_err(|e| match e {
                 Error::InvalidFormat(why) => self.unexpected(&why),
@@ -754,7 +972,7 @@ impl Remote for RemoteRepository {
                 put_frame(&mut body, Some(*id), bytes);
                 count += 1;
             }
-            self.expect("POST", "/objects", &body, &[200, 201])?;
+            self.expect("POST", "/objects", &body, &[200, 201], MAX_ID_REPLY)?;
             rest = &rest[count..];
         }
         Ok(())
@@ -762,7 +980,7 @@ impl Remote for RemoteRepository {
 
     fn remote_ref(&self, name: &str) -> Result<Option<CommitId>> {
         check_ref_name(name)?;
-        let (status, body) = self.request("GET", &format!("/refs/{name}"), &[])?;
+        let (status, body) = self.request("GET", &format!("/refs/{name}"), &[], MAX_ID_REPLY)?;
         match status {
             200 => self.reply_id(&body).map(Some),
             404 if body.starts_with(b"RefNotFound") => Ok(None),
@@ -771,7 +989,7 @@ impl Remote for RemoteRepository {
     }
 
     fn remote_refs(&self) -> Result<Vec<(String, CommitId)>> {
-        let body = self.expect("GET", "/refs", &[], &[200])?;
+        let body = self.expect("GET", "/refs", &[], &[200], MAX_REF_LIST)?;
         let text =
             String::from_utf8(body).map_err(|_| self.unexpected("the ref list is not UTF-8"))?;
         text.lines()
@@ -792,6 +1010,7 @@ impl Remote for RemoteRepository {
             &format!("/refs/{name}"),
             id.to_string().as_bytes(),
             &[200],
+            MAX_ID_REPLY,
         )?;
         self.reply_id(&body)
     }
@@ -1040,11 +1259,11 @@ fn accept(listener: TcpListener, shared: Arc<Shared>) {
 /// client has already sent (so that closing does not reset the connection before it reads the
 /// reply), then closes.
 fn refuse_busy(stream: &TcpStream) {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let _ = respond(
         stream,
         "GET",
         Reply::text(503, "Busy\ntoo many connections"),
+        Duration::from_secs(1),
     );
     let _ = stream.shutdown(Shutdown::Write);
     if stream.set_nonblocking(true).is_ok() {
@@ -1090,30 +1309,6 @@ impl Action {
             Action::HasObjects | Action::ReadObjects => 65 * MAX_BATCH as u64,
             _ => MAX_SMALL_BODY,
         }
-    }
-}
-
-/// Reads from the connection, giving up once `deadline` (if any) has passed.
-struct DeadlineReader<'a> {
-    stream: &'a TcpStream,
-    deadline: Option<Instant>,
-}
-
-impl Read for DeadlineReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let timeout = match self.deadline {
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
-                }
-                left.min(SERVER_TIMEOUT)
-            }
-            None => SERVER_TIMEOUT,
-        };
-        self.stream.set_read_timeout(Some(timeout))?;
-        let mut stream = self.stream;
-        stream.read(buf)
     }
 }
 
@@ -1200,7 +1395,8 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn respond(mut stream: &TcpStream, method: &str, reply: Reply) -> io::Result<()> {
+/// Sends `reply` to a client that takes it without stalling for longer than `wait`.
+fn respond(stream: &TcpStream, method: &str, reply: Reply, wait: Duration) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
         reply.status,
@@ -1218,21 +1414,17 @@ fn respond(mut stream: &TcpStream, method: &str, reply: Reply) -> io::Result<()>
     if method != "HEAD" {
         message.extend_from_slice(&reply.body);
     }
-    stream.write_all(&message)?;
-    stream.flush()
+    Paced::new(stream, wait).write_all(&message)
 }
 
 fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(SERVER_TIMEOUT));
-    let mut reader = BufReader::new(DeadlineReader {
-        stream,
-        deadline: Some(Instant::now() + HEAD_DEADLINE),
-    });
+    let mut reader = BufReader::new(Paced::new(stream, HEAD_DEADLINE));
+    reader.get_mut().grant(HEAD_DEADLINE, false);
     let (method, reply, read_all) = handle(stream, &mut reader, shared, id);
-    let _ = respond(stream, &method, reply);
+    let _ = respond(stream, &method, reply, SERVER_TIMEOUT);
     if !read_all {
-        reader.get_mut().deadline = Some(Instant::now() + LINGER_TIME);
+        reader.get_mut().grant(LINGER_TIME, false);
         linger(stream, &mut reader);
     }
 }
@@ -1241,7 +1433,7 @@ fn serve_connection(stream: &TcpStream, shared: &Shared, id: u64) {
 /// request was read. The token, the path and the body size are checked before the body is read.
 fn handle(
     stream: &TcpStream,
-    reader: &mut BufReader<DeadlineReader<'_>>,
+    reader: &mut BufReader<Paced<'_>>,
     shared: &Shared,
     id: u64,
 ) -> (String, Reply, bool) {
@@ -1249,7 +1441,6 @@ fn handle(
         Ok(head) => head,
         Err(reply) => return ("GET".into(), reply, false),
     };
-    reader.get_mut().deadline = None;
     let method = head.method.clone();
     let rest_read = head.length == 0;
     if let Some(token) = &shared.token {
@@ -1270,15 +1461,15 @@ fn handle(
         return (method, reply, false);
     }
     if head.expect_continue && head.length > 0 {
-        let mut writer = stream;
-        if writer
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .and_then(|()| writer.flush())
+        let go_ahead = b"HTTP/1.1 100 Continue\r\n\r\n";
+        if Paced::new(stream, SERVER_TIMEOUT)
+            .write_all(go_ahead)
             .is_err()
         {
             return (method, Reply::bad_request("connection failed"), false);
         }
     }
+    reader.get_mut().grant(SERVER_TIMEOUT, true);
     let body = match read_body(reader, head.length) {
         Ok(body) => body,
         Err(_) => return (method, Reply::bad_request("incomplete body"), false),
@@ -1566,6 +1757,48 @@ mod tests {
         assert!(same_secret(b"abc", b"abc"));
         assert!(!same_secret(b"abc", b"abd"));
         assert!(!same_secret(b"abc", b"abcd"));
+    }
+
+    /// The server's side of the same rule (its waiting time is 0.5 s in these tests).
+    #[test]
+    fn clients_that_stall_are_given_up() {
+        let dir = std::env::temp_dir().join(format!("chronograph-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = Repository::init(&dir).unwrap();
+        // An object that fills every buffer between the server and a client that does not read.
+        let mut g = crate::Graph::directed();
+        g.add_node(&"x".repeat(32 << 20)).unwrap();
+        let id = repo.store(&g.commit("big")).unwrap();
+        let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
+        let begun = Instant::now();
+        // A body that never arrives completely, one byte at a time.
+        let mut slow = TcpStream::connect(server.local_addr()).unwrap();
+        slow.write_all(b"POST /objects/has HTTP/1.1\r\nContent-Length: 100000\r\n\r\n")
+            .unwrap();
+        let mut sender = slow.try_clone().unwrap();
+        let sending = thread::spawn(move || {
+            while sender.write_all(b"a").is_ok() && begun.elapsed() < Duration::from_secs(30) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let mut answer = [0u8; 12];
+        slow.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 400");
+        drop(slow);
+        // A reply that is never read.
+        let mut deaf = TcpStream::connect(server.local_addr()).unwrap();
+        deaf.write_all(format!("GET /objects/{id} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        while !server.shared.connections().open.is_empty() {
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(20));
+        }
+        sending.join().unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        drop(deaf);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

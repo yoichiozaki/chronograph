@@ -491,7 +491,9 @@ pub(crate) fn _open_repository(
 /// ``fetch``, ``pull`` and ``clone_from`` like a local Repository. ``url`` is
 /// ``http://host[:port][/prefix]`` (port 80 by default, IPv6 hosts in brackets; no ``https``:
 /// put a TLS-terminating proxy or an SSH tunnel in front of the server). ``token`` is sent with
-/// every request; ``timeout`` (seconds) bounds connecting and every read and write. Network
+/// every request; ``timeout`` (seconds) is how long a request waits for the server, all pauses
+/// together (every KiB moved earns a second of it back, so large transfers may take longer, but
+/// a server that sends a byte now and then cannot hold a client). Network
 /// failures, a wrong token and unexpected replies raise RepositoryError; the errors the server
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
 /// does not connect. Pickles with its URL, token and timeout.
@@ -527,7 +529,7 @@ impl PyRemoteRepository {
         self.inner.url()
     }
 
-    /// Seconds allowed for connecting and for every read and write.
+    /// Seconds a request waits for the server (see the class documentation).
     #[getter]
     fn timeout(&self) -> f64 {
         self.timeout

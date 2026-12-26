@@ -284,7 +284,10 @@ Versioned knowledge graphs, live queries and exact optimization
   `SnapshotFormatError` instead of keeping `fetch`, `clone_from`, `is_ancestor`, `push` or a
   server busy forever, and one transfer copies at most 2²⁴ commits (#427). `RemoteRepository`
   rejects URLs whose host holds control characters, spaces, a query or a fragment, which it used
-  to put into the `Host` header (#448).
+  to put into the `Host` header (#448). Its `timeout` holds for a request as a whole, except for
+  one second per KiB moved, so a server that keeps sending interim responses or single bytes can
+  no longer hold it; chunked answers are decoded, and conflicting lengths and oversized answers
+  are errors. A server gives up on clients that stall by the same rule (#426).
 
 ## 0.4.0 — unreleased
 

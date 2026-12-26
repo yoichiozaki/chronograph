@@ -203,8 +203,9 @@ does not hold a commit ID is reported the same way.
 ### Replication protocol
 
 `Repository.serve` (Rust: `RepositoryServer`) speaks HTTP/1.1 to `RemoteRepository` clients, one
-request per connection (`Connection: close`). Bodies carry a `Content-Length`; transfer encodings
-are refused (`501`). Commit IDs are 64 lowercase hex digits; *ID lists* are IDs one per line.
+request per connection (`Connection: close`). Requests and the server's answers carry a
+`Content-Length`; transfer encodings of requests are refused (`501`). Commit IDs are 64 lowercase
+hex digits; *ID lists* are IDs one per line.
 
 | Request | Body | Response |
 |---|---|---|
@@ -271,8 +272,21 @@ part of that total. Longer lines or headers get `400` `BadRequest`. The server t
 token, the path and the declared body size (1 KiB for ref updates, 4096 IDs for lists, 4 GiB
 for uploads), and answers `100 Continue` to `Expect: 100-continue` before it reads a body.
 Clients send `Expect: 100-continue` with uploads of 1 MiB or more and send the body after
-`100 Continue`, or after one second without an answer. Clients accept response lines of up to
-8 KiB and response headers of up to 16 KiB.
+`100 Continue`, or after one second without an answer.
+
+**What a client accepts.** Response lines of up to 8 KiB and response headers of up to 16 KiB; at
+most four interim (`1xx`) responses before the final one, and no `101`. The body ends as RFC 9112
+says: by one `Content-Length` (several that differ are an error), by the `chunked` transfer coding,
+which a proxy may use, or with the connection; both of the first two together, any other transfer
+coding and one in an HTTP/1.0 response are errors. Replies that hold commit IDs or presence flags
+may have at most 1 MiB, the list of refs 256 MiB and object batches 4 GiB; of an error at most
+64 KiB are read. A longer reply is an error, never cut off.
+
+**Peers that stall.** A server grants a client 60 seconds of waiting time for a body, and as much
+again to take the reply; a client grants its timeout to a server for each direction. The time
+covers all reads or writes together, and every KiB moved earns one second of it back, so whoever
+moves `n` KiB is given up after the waiting time and `n` seconds at the latest, also if it sends a
+byte now and then.
 
 ## Content digest
 

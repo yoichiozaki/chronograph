@@ -887,6 +887,231 @@ fn clients_retry_connections_that_break() {
     assert_eq!(done.join().unwrap().len(), 1);
 }
 
+/// Answers `connections` requests with `bytes` each and closes the connections.
+fn answer(connections: usize, bytes: String) -> RemoteRepository {
+    let (url, _) = mock(connections, move |_, s| {
+        let head = head_of(s);
+        let _ = s.write_all(bytes.as_bytes());
+        head
+    });
+    RemoteRepository::new(&url).unwrap()
+}
+
+#[test]
+fn responses_are_framed_strictly() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let refs = format!("main {id}\n");
+    let n = refs.len();
+    let (a, b) = refs.split_at(11);
+    let (la, lb) = (a.len(), b.len());
+    let ok = |headers: &str, body: &str| format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+    let chunked = |body: &str| ok("Transfer-Encoding: chunked\r\n", body);
+    let plain = ok(&format!("Content-Length: {n}\r\n"), &refs);
+    let hint = "HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\n";
+    for text in [
+        plain.clone(),
+        ok(
+            &format!("Content-Length: {n}\r\ncontent-length:{n}\r\n"),
+            &refs,
+        ),
+        // Until the connection closes, as HTTP/1.0 servers do.
+        format!("HTTP/1.0 200 OK\r\n\r\n{refs}"),
+        // Chunks, as proxies send them, with extensions and trailers.
+        chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n\r\n")),
+        chunked(&format!(
+            "{la:X};a=\"b\"\r\n{a}\r\n00{lb:x}\r\n{b}\r\n000\r\nX: y\r\n\r\n"
+        )),
+        format!("{}{plain}", hint.repeat(4)),
+    ] {
+        let found = answer(1, text.clone()).remote_refs();
+        assert_eq!(found.unwrap(), [("main".to_string(), id)], "{text}");
+    }
+    let huge = format!("Content-Length: {}\r\n", 1u64 << 32);
+    for (text, why) in [
+        (
+            ok(
+                &format!("Content-Length: 999\r\nContent-Length: {n}\r\n"),
+                &refs,
+            ),
+            "conflicting Content-Length",
+        ),
+        (ok("Content-Length: 70, 70\r\n", &refs), "Content-Length"),
+        (
+            ok(
+                &format!("Transfer-Encoding: chunked\r\nContent-Length: {n}\r\n"),
+                &refs,
+            ),
+            "both Content-Length and Transfer-Encoding",
+        ),
+        (
+            ok("Transfer-Encoding: gzip, chunked\r\n", &refs),
+            "unsupported transfer encoding",
+        ),
+        (
+            chunked("0\r\n\r\n").replace("HTTP/1.1", "HTTP/1.0"),
+            "unsupported transfer encoding",
+        ),
+        (chunked("\r\n"), "malformed chunked body"),
+        (chunked("zz\r\n"), "malformed chunked body"),
+        (
+            chunked("+5\r\nhello\r\n0\r\n\r\n"),
+            "malformed chunked body",
+        ),
+        (
+            chunked("5\r\nhello world\r\n0\r\n\r\n"),
+            // The line after the data should be empty.
+            "line too long",
+        ),
+        (
+            chunked(&format!("1;{}\r\na\r\n", "x".repeat(8000)).repeat(4)),
+            "malformed chunked body",
+        ),
+        (chunked("ffffffffffffffff\r\n"), "body too large"),
+        (ok(&huge, ""), "body too large"),
+        (
+            format!("{}{plain}", hint.repeat(5)),
+            "too many interim responses",
+        ),
+        ("HTTP/1.1 2000 OK\r\n\r\n".into(), "status code"),
+        (
+            "HTTP/1.1 101 Switching Protocols\r\n\r\n".into(),
+            "status code",
+        ),
+    ] {
+        // One connection: none of this is worth another attempt.
+        let failed = answer(1, text.clone()).remote_refs();
+        assert!(
+            matches!(&failed, Err(Error::Io { message, .. }) if message.contains(why)),
+            "{why}: {failed:?}"
+        );
+    }
+    // A body that breaks off is a broken connection, which is tried again.
+    for cut in [n / 2, n + 1] {
+        let whole = chunked(&format!("{n:x}\r\n{refs}\r\n0\r\n\r\n"));
+        let head = whole.len() - n - 2 - 5;
+        let (url, done) = mock(2, move |i, s| {
+            head_of(s);
+            let end = if i == 0 { head + cut } else { whole.len() };
+            s.write_all(&whole.as_bytes()[..end]).unwrap();
+            String::new()
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        assert_eq!(remote.remote_refs().unwrap().len(), 1);
+        assert_eq!(done.join().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn bodies_without_a_length_are_bounded() {
+    let limit = 1 << 20;
+    for (length, why) in [
+        (limit, "unexpected response"),
+        (limit + 1, "body too large"),
+    ] {
+        let page = "a".repeat(length);
+        let failed = answer(1, format!("HTTP/1.1 200 OK\r\n\r\n{page}")).remote_ref("main");
+        assert!(
+            matches!(&failed, Err(Error::Io { message, .. }) if message.contains(why)),
+            "{length}"
+        );
+    }
+    // Of an error only the beginning counts, however long it is.
+    let page = format!("NotFastForward\nmain\na\nb\n{}", "x".repeat(limit));
+    let failed = answer(1, format!("HTTP/1.1 409 Conflict\r\n\r\n{page}")).remote_refs();
+    assert!(matches!(failed, Err(Error::NotFastForward { .. })));
+}
+
+#[test]
+fn servers_that_stall_are_given_up() {
+    use std::time::{Duration, Instant};
+    // What the server sends at once, and then again and again.
+    for (start, drip, why) in [
+        ("", "", "timed out"),
+        (
+            "",
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "too many interim responses",
+        ),
+        ("HTTP/1.1 ", "2", "timed out"),
+        ("HTTP/1.1 200 OK\r\nX: ", "a", "timed out"),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n",
+            "a",
+            "timed out",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "1\r\na\r\n",
+            "timed out",
+        ),
+        ("HTTP/1.1 500 Oops\r\n\r\n", "a", "timed out"),
+    ] {
+        let (url, done) = mock(1, move |_, s| {
+            head_of(s);
+            s.write_all(start.as_bytes()).unwrap();
+            let begun = Instant::now();
+            while begun.elapsed() < Duration::from_secs(30) {
+                if s.write_all(drip.as_bytes()).is_err() || (drip.is_empty() && closed(s)) {
+                    return "given up".into();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            String::new()
+        });
+        let remote = RemoteRepository::new(&url)
+            .unwrap()
+            .with_timeout(Duration::from_millis(300));
+        let begun = Instant::now();
+        let failed = remote.remote_refs();
+        assert!(
+            matches!(&failed, Err(Error::Io { message, .. }) if message.contains(why)),
+            "{start:?} {drip:?}: {failed:?}"
+        );
+        assert!(begun.elapsed() < Duration::from_secs(10), "{start:?}");
+        assert_eq!(done.join().unwrap(), ["given up"]);
+    }
+    // A server that does not take the body of a request.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        std::thread::sleep(Duration::from_secs(2));
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url)
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let failed = remote.remote_write(&[(id, vec![0; 32 << 20])]);
+    assert!(
+        matches!(&failed, Err(Error::Io { message, .. }) if message.contains("timed out")),
+        "{failed:?}"
+    );
+    done.join().unwrap();
+    // A server that is only slow may take longer than the timeout: three seconds here.
+    let (url, done) = mock(1, |_, s| {
+        head_of(s);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 120000\r\n\r\n")
+            .unwrap();
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(50));
+            s.write_all(&[b'\n'; 2000]).unwrap();
+        }
+        String::new()
+    });
+    let remote = RemoteRepository::new(&url)
+        .unwrap()
+        .with_timeout(Duration::from_secs(2));
+    assert_eq!(remote.remote_refs().unwrap(), []);
+    done.join().unwrap();
+}
+
+/// Whether the other side closed the connection.
+fn closed(stream: &mut TcpStream) -> bool {
+    stream.set_nonblocking(true).unwrap();
+    let read = stream.read(&mut [0; 1]);
+    stream.set_nonblocking(false).unwrap();
+    !matches!(read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 #[test]
 fn unexpected_successful_replies_are_transport_errors() {
     let id = CommitId::from_str(&"ab".repeat(32)).unwrap();

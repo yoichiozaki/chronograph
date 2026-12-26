@@ -24,17 +24,20 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   can write to a repository directory can move its refs; commit objects are checked against
   their content-addressed IDs whenever they are read in full.
 - Network access is explicit and opt-in ([replication](docs/semantics.md#replication-over-http),
-  [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the
-  `http://` URL it is given when it is used. `Repository.serve` (Rust:
-  `RepositoryServer::start`) and `python -m chronograph serve` listen on the given address
-  (default `127.0.0.1`, local connections only) and serve connections on threads; nothing starts
-  other processes. The protocol is plain HTTP without TLS: require a token (it travels in
-  `Authorization: Bearer`, is compared in constant time and never appears in `repr` or logs),
-  and across untrusted networks keep the default host and reach the server through an SSH tunnel
-  or a TLS-terminating reverse proxy. The server checks the token, the path and the declared size
-  before it reads a body, bounds connections, header size and time, list lengths and upload
-  sizes, and checks every received object against its ID and its parent's presence before it
-  stores it; refs move only by fast-forward.
+  [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the `http://`
+  URL it is given when it is used. `Repository.serve` (Rust: `RepositoryServer::start`) and
+  `python -m chronograph serve` listen on the given address (default `127.0.0.1`, local connections
+  only) and serve connections on threads; nothing starts other processes. The protocol is plain
+  HTTP without TLS: require a token (it travels in `Authorization: Bearer`, is compared in constant
+  time and never appears in `repr` or logs), and across untrusted networks keep the default host
+  and reach the server through an SSH tunnel or a TLS-terminating reverse proxy. The server checks
+  the token, the path and the declared size before it reads a body, bounds connections, header size
+  and time, list lengths and upload sizes, gives up on clients that stall, and checks every
+  received object against its ID and its parent's presence before it stores it; refs move only by
+  fast-forward. A client does not trust the server either: it checks every object against its ID
+  and against the history listed, bounds the size of every answer and the time it waits for it, and
+  rejects histories that lead round in circles or never end. What it cannot check is which commit a
+  ref names: whoever can answer for the server decides that.
 - **Untrusted serialized data.** `Snapshot.from_bytes` / `load` validate every field (magic,
   version, flags, CRC-32, minimal varints, ordering, ranges, UTF-8) before building anything,
   bound every declared count by the remaining input before allocating, and never panic on

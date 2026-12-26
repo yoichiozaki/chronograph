@@ -930,7 +930,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   of a `Repository`. `refs()` and `get_ref(name)` read the remote refs. Network failures, a wrong
   token and unexpected replies raise `RepositoryError`; errors the server reports
   (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
-  arrive as themselves. `timeout` bounds connecting and every read and write.
+  arrive as themselves. `timeout` is how long a request waits for the server: to connect, and then
+  for all pauses together. Every KiB moved earns one second of it back, so a large transfer may
+  take longer than the timeout, but a server that sends a byte (or an interim response) now and
+  then cannot hold a client. Answers may be chunked, as proxies do; contradictory lengths,
+  oversized answers and unknown transfer codings raise `RepositoryError` ([what a client
+  accepts](format.md#replication-protocol)).
 - The server checks every object it receives exactly like a local repository (its content must
   hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
   under the same lock files as local writers, so local processes and remote clients can write to
@@ -951,11 +956,11 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can
   make it hold: at most 64 connections at a time (further ones get `503`; clients retry it, and
-  connections that break before the response is complete, up to five attempts with doubling
-  pauses, which is safe because every request of the protocol is idempotent),
-  16 KiB of headers sent within 30 seconds, 4096 IDs per list, 4 GiB per upload, and connections
-  idle for 60 seconds are dropped; it checks the token, the path and the declared size before it
-  reads a body.
+  connections that break before the response is complete, up to five attempts with doubling pauses,
+  which is safe because every request of the protocol is idempotent), 16 KiB of headers sent within
+  30 seconds, 4096 IDs per list, 4 GiB per upload, and connections that stall for 60 seconds, or
+  stay below 1 KiB per second after that, are dropped; it checks the token, the path and the
+  declared size before it reads a body.
 - Replication copies histories between machines; it does not shard one graph: every repository
   holds whole histories, and every snapshot is computed on one machine.
 

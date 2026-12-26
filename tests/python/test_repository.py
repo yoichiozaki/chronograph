@@ -10,6 +10,7 @@ import os
 import pathlib
 import pickle
 import random
+import socket
 import struct
 import subprocess
 import sys
@@ -868,6 +869,46 @@ class RemoteReplication(RepoTest):
             finally:
                 page.shutdown()
                 thread.join()
+
+    def test_hostile_and_chunked_answers(self) -> None:
+        commit = "ab" * 32
+        body = f"main {commit}\n"
+        halves = [body[:20], body[20:]]
+        chunks = "".join(f"{len(h):x}\r\n{h}\r\n" for h in halves) + "0\r\n\r\n"
+        # What the server sends at once and what it repeats every 20 ms; the refs or the error.
+        cases: list[tuple[str, str, str | None]] = [
+            (f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}", "", None),
+            (f"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Length: {len(body)}\r\n\r\n{body}", "", "conflicting"),
+            ("", "HTTP/1.1 100 Continue\r\n\r\n", "too many interim responses"),
+            ("HTTP/1.1 200 OK\r\n", "X", "timed out"),
+        ]
+        for start, drip, error in cases:
+            with self.subTest(start=start, drip=drip), socket.create_server(("127.0.0.1", 0)) as listener:
+
+                def serve(listener: socket.socket = listener, start: str = start, drip: str = drip) -> None:
+                    connection, _ = listener.accept()
+                    with connection:
+                        connection.recv(65536)
+                        connection.sendall(start.encode())
+                        try:
+                            while drip:
+                                connection.sendall(drip.encode())
+                                time.sleep(0.02)
+                        except OSError:
+                            pass  # the client gave up
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                remote = cg.RemoteRepository(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=0.5)
+                started = time.monotonic()
+                if error is None:
+                    self.assertEqual(remote.refs(), {"main": commit})
+                else:
+                    with self.assertRaisesRegex(cg.RepositoryError, error):
+                        remote.refs()
+                self.assertLess(time.monotonic() - started, 15)
+                thread.join(timeout=30)
+                self.assertFalse(thread.is_alive())
 
     def test_arguments_are_validated(self) -> None:
         repo = self.repo()
