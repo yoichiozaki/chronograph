@@ -1853,9 +1853,10 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `without_history` has no record, also when it takes over the content of a merge.
     - **A page of a listing goes on from several commits at once**, the nearest first. After a merge
       a history has several open ends, and one request for each would mean one request per merge. In
-      a simulation of 200,000 commits with up to 2,000 parallel lines this took 56 to 116 pages,
-      against 55 for a single line. The server keeps nothing between requests, so pages can overlap;
-      a client bounds how much.
+      simulated histories of about 200,000 commits this took 56 pages for a single line, up to 78
+      with feature branches, two lines that keep merging each other or 200 parallel lines, 184 with
+      5,000 parallel lines, and 2,550 where 50,000 branches were still open at the end. The server
+      keeps nothing between requests, so pages can overlap; a client bounds how much.
     - **Clients say which objects they read**, and a server lists the parents alone to those that do
       not say it. Without merges, old and new programs understand each other in both directions; the
       object of a merge ends the exchange with an error about its format.
