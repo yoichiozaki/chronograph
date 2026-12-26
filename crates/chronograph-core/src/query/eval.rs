@@ -8,8 +8,8 @@ use super::exec::{Program, Row};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Quantifier};
 use super::value::{
-    Key, Slots, V, attrs_map, bool_or_null, cmp_with, combined, decides, equal, err, float_to_int,
-    has_label, labels, mean, negated, related, sum, truth,
+    Key, Slots, V, attrs_map, bool_or_null, cmp_with, combined, decides, decimal_to_int, equal,
+    err, float_to_int, has_label, labels, mean, negated, related, sum, truth,
 };
 use super::view::GraphView;
 use crate::attrs::Value;
@@ -787,16 +787,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             "tointeger" => match x {
                 V::Int(_) => x.clone(),
                 V::Float(f) => float_to_int(*f).map_or(V::Null, V::Int),
-                V::Str(s) => s.trim().parse::<i64>().map_or_else(
-                    |_| {
-                        s.trim()
-                            .parse::<f64>()
-                            .ok()
-                            .and_then(float_to_int)
-                            .map_or(V::Null, V::Int)
-                    },
-                    V::Int,
-                ),
+                V::Str(s) => decimal_to_int(s.trim()).map_or(V::Null, V::Int),
                 V::Bool(b) => V::Int(i64::from(*b)),
                 _ => V::Null,
             },

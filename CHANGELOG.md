@@ -279,6 +279,9 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - `toInteger` truncates the decimal digits of a string. Strings with a decimal point, an
+    exponent or more than 64 bits went through a float: `toInteger('9007199254740993.0')` was one
+    less, `'9223372036854775807.0'` gave `null` and `'-9223372036854775809'` a number.
   - `avg` is the float nearest to the exact mean. Three values of the size of the largest float
     overflowed to an infinity, and rounding could change the last digits.
   - An aggregate in `ORDER BY` reads the rows before the projection, in `query` as in standing

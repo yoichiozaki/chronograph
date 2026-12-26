@@ -206,7 +206,7 @@ other function raises `InvalidValueError` for an argument of a type it does not 
 
 | Conversion | Converts | Returns `null` for | Raises for |
 |---|---|---|---|
-| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`) whose integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships | nothing |
+| `toInteger(x)` | integers; floats, truncated toward zero, and numeric strings (`' 42 '`, `'4.7'`, `'1e3'`), truncated on their decimal digits without rounding, if the integer part fits in 64 bits; `true` and `false` to 1 and 0 | `null`, NaN, infinities, floats and strings out of range or not numeric, lists, maps, nodes, relationships | nothing |
 | `toFloat(x)` | integers (to the nearest float), floats, numeric strings (`' 2.5 '`, `'nan'`, `'inf'`) | `null`, booleans, other strings, lists, maps, nodes, relationships | nothing |
 | `toString(x)` | strings, integers, floats (`'1.0'`, `'1e20'`, `'NaN'`), booleans, nodes (their ID) | `null` | lists, maps, relationships |
 | `toLower(x)`, `toUpper(x)`, `trim(x)` | strings | `null` | every other type |

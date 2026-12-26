@@ -5,7 +5,9 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chronograph_core::{Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query};
+use chronograph_core::{
+    BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
+};
 use common::Rng;
 
 fn run(s: &Snapshot, text: &str) -> QueryResult {
@@ -955,6 +957,123 @@ fn inequalities_with_nan_are_false() {
         run(&snap, "MATCH (n) WHERE NOT (n.x < 3) RETURN n").rows,
         [vec![s("a")], vec![s("c")]]
     );
+}
+
+/// `toInteger` truncates the decimal number that a string writes, against arithmetic on `BigInt`;
+/// what counts as a number is what does for a float.
+#[test]
+fn decimal_strings_convert_to_integers_exactly() {
+    let snap = Graph::directed().commit("");
+    let convert = |texts: &[String]| -> Vec<Value> {
+        let xs = Value::from(texts.iter().map(|t| s(t)).collect::<Vec<_>>());
+        let r = with(&snap, "UNWIND $xs AS x RETURN toInteger(x)", &[("xs", xs)]);
+        r.rows.into_iter().map(|row| row[0].clone()).collect()
+    };
+    let int = |i: Option<i64>| i.map_or(Value::Null, Value::Int);
+    let table = [
+        ("-9223372036854775809", None),
+        ("9223372036854775807.0", Some(i64::MAX)),
+        ("9007199254740993.0", Some(9_007_199_254_740_993)),
+        ("1.99999999999999999", Some(1)),
+        ("-0.99999999999999999999", Some(0)),
+        ("9223372036854775807", Some(i64::MAX)),
+        ("9223372036854775807.9999", Some(i64::MAX)),
+        ("9223372036854775808", None),
+        ("+9223372036854775807", Some(i64::MAX)),
+        ("-9223372036854775808", Some(i64::MIN)),
+        ("-9223372036854775808.9", Some(i64::MIN)),
+        ("-9223372036854775809.0", None),
+        ("9.223372036854775807e18", Some(i64::MAX)),
+        ("0.00009223372036854775807E+23", Some(i64::MAX)),
+        ("-922337203685477580800000e-5", Some(i64::MIN)),
+        ("9.223372036854775808e18", None),
+        (" 42 ", Some(42)),
+        ("1e3", Some(1000)),
+        (".5e1", Some(5)),
+        ("5.", Some(5)),
+        ("-0", Some(0)),
+        ("0e99999999999999999999", Some(0)),
+        ("1e99999999999999999999", None),
+        ("1e-99999999999999999999", Some(0)),
+        ("inf", None),
+        ("-infinity", None),
+        ("NaN", None),
+        ("", None),
+        (".", None),
+        ("1e", None),
+        ("e5", None),
+        ("1.2.3", None),
+        ("0x10", None),
+        ("1_000", None),
+        ("١", None),
+    ];
+    let texts: Vec<String> = table.iter().map(|(t, _)| t.to_string()).collect();
+    for ((text, want), got) in table.iter().zip(convert(&texts)) {
+        assert_eq!(got, int(*want), "{text:?}");
+    }
+    let mut rng = Rng::new(331);
+    let digits = |rng: &mut Rng, n: u64| -> String {
+        (0..rng.below(n + 1))
+            .map(|_| char::from(b'0' + rng.below(10) as u8))
+            .collect()
+    };
+    let ten = |k: usize| format!("1{}", "0".repeat(k)).parse::<BigInt>().unwrap();
+    let (mut texts, mut expected) = (Vec::new(), Vec::new());
+    for _ in 0..4_000 {
+        // Random digits, or those of a number near a limit, with the point and the exponent
+        // moved against each other.
+        let (sign, mut all) = if rng.below(2) == 0 {
+            (*rng.pick(&["", "-", "+"]), digits(&mut rng, 24))
+        } else {
+            let near = i128::from(i64::MAX) + 3 - i128::from(rng.below(6));
+            (
+                *rng.pick(&["", "-"]),
+                format!("{near}{}", digits(&mut rng, 4)),
+            )
+        };
+        if all.is_empty() {
+            all.push('7');
+        }
+        let point = rng.below(all.len() as u64 + 1) as usize;
+        let near = 19 - point as i64;
+        let exponent = match rng.below(3) {
+            0 => 0,
+            1 => near + rng.below(3) as i64 - 1,
+            _ => rng.below(60) as i64 - 30,
+        };
+        let mut text = format!("{sign}{}", &all[..point]);
+        if point < all.len() || rng.below(2) == 0 {
+            text += &format!(".{}", &all[point..]);
+        }
+        if exponent != 0 {
+            text += &format!("{}{exponent}", rng.pick(&["e", "E"]));
+        }
+        let value: BigInt = all.parse().unwrap();
+        let shift = exponent - (all.len() - point) as i64;
+        let value = if shift >= 0 {
+            &value * &ten(shift as usize)
+        } else {
+            value
+                .div_rem(&ten(shift.unsigned_abs() as usize))
+                .unwrap()
+                .0
+        };
+        expected.push(int(if sign == "-" { -value } else { value }.to_i64()));
+        texts.push(text);
+    }
+    // Short texts of any characters, which a float converts exactly.
+    for _ in 0..4_000 {
+        let text: String = (0..rng.below(8))
+            .map(|_| *rng.pick(&['0', '1', '5', '9', '+', '-', '.', 'e', 'E', ' ']))
+            .collect();
+        let float = text.trim().parse::<f64>().ok();
+        expected.push(int(float.filter(|x| x.abs() < 9.2e18).map(|x| x as i64)));
+        texts.push(text);
+    }
+    assert!(expected.iter().filter(|v| !v.is_null()).count() > 3_000);
+    for ((text, want), got) in texts.iter().zip(&expected).zip(convert(&texts)) {
+        assert_eq!(got, *want, "{text:?}");
+    }
 }
 
 #[test]

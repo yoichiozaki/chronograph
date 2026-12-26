@@ -156,6 +156,56 @@ pub(crate) fn float_to_int(f: f64) -> Option<i64> {
         .then(|| f.trunc() as i64)
 }
 
+/// The integer part of the decimal number `s`, computed on its digits, if it is an `i64`; `None`
+/// also for text that is not a number. The syntax is that of `f64`: a sign, digits with a decimal
+/// point among, before or after them, and an exponent.
+pub(crate) fn decimal_to_int(s: &str) -> Option<i64> {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let sign = |s: &'_ str| match s.as_bytes().first() {
+        Some(b'-') => (true, 1),
+        Some(b'+') => (false, 1),
+        _ => (false, 0),
+    };
+    let (negative, skip) = sign(s);
+    let s = &s[skip..];
+    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+        None => (s, 0),
+        Some((mantissa, e)) => {
+            let (down, skip) = sign(e);
+            let e = &e[skip..];
+            if e.is_empty() || !digits(e) {
+                return None;
+            }
+            // Far outside the range of any mantissa, the value of the exponent does not matter.
+            let e = e.parse::<i64>().unwrap_or(i64::MAX);
+            (mantissa, if down { -e } else { e })
+        }
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.len() + fraction.len() == 0 || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let all = || whole.bytes().chain(fraction.bytes());
+    let Some(first) = all().position(|b| b != b'0') else {
+        return Some(0);
+    };
+    // The digits from the first that is not 0 up to the decimal point, wherever the exponent
+    // puts it.
+    let count = (whole.len() as i64 - first as i64).saturating_add(exponent);
+    if count > 19 {
+        return None;
+    }
+    let taken = all().skip(first).chain(std::iter::repeat(b'0'));
+    let magnitude = taken
+        .take(count.max(0) as usize)
+        .fold(0u64, |n, b| n * 10 + u64::from(b - b'0'));
+    if negative {
+        0i64.checked_sub_unsigned(magnitude)
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
 /// The sum of `values`, all numbers. Integers are added exactly (an i128 holds any realistic
 /// number of i64 values), floats on their own, so that integer cancellation is never lost to
 /// rounding.

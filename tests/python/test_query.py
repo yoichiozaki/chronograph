@@ -8,6 +8,7 @@ import random
 import statistics
 import sys
 import unittest
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -157,6 +158,18 @@ class Semantics(unittest.TestCase):
         s = g.commit()
         self.assertEqual(cg.query(s, "MATCH (n) RETURN count(DISTINCT n.x)").value(), 3)
         self.assertEqual(cg.query(s, "MATCH (n) RETURN n ORDER BY n.x DESC").column("n"), ["c", "b", "a"])
+
+    def test_decimal_strings_convert_to_integers_exactly(self) -> None:
+        texts = ["9007199254740993.0", "1.99999999999999999", "-1.99999999999999999", "0.1e1", "123456789012.5e6"]
+        for limit in (2**63, -(2**63)):
+            for x in range(limit - 2, limit + 3):
+                sign, digits = ("-" if x < 0 else ""), str(abs(x))
+                texts += [str(x), f"{x}.0", f"{x}.9", f"{sign}{digits[0]}.{digits[1:]}e18", f"{x}000E-3"]
+        rows = self.rows("UNWIND $xs AS x RETURN x, toInteger(x)", {"xs": texts})
+        for text, got in rows:
+            exact = int(Decimal(text))
+            with self.subTest(text=text):
+                self.assertEqual(got, exact if -(2**63) <= exact < 2**63 else None)
 
     def test_predicates_bind_tighter_than_comparisons(self) -> None:
         texts = [
