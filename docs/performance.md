@@ -2940,10 +2940,17 @@ machine, so the times are indicative. The raw output is under the ignored
 `node scripts/bench_constellation.mjs` runs its logic (`site/demo/constellation/network.js`) with the
 WebAssembly module (`--profile wasm`), 5 times with a fresh instance. Each repetition runs the
 network for 20 s of its time to warm up, then for 60 s flat out. The `advance` rows feed 20,000
-events to the engine alone, 1,000 per request. Outside the timed blocks every table is compared with
-one computed from scratch. Windows 11, Intel Core i7-12700K on its performance cores
+events to the engine alone, 1,000 per request. Windows 11, Intel Core i7-12700K on its performance cores
 (`start /high /affinity FFFF`), Node.js 26.15.1, Rust 1.100.1, 2026-12-25. The raw output is under
 the ignored `build/bench-constellation/`.
+
+Outside the timed blocks the script compares 80 of the tables that it timed, before they are released,
+with Dijkstra's algorithm in JavaScript on the links that the orbits give for the moment: the first
+table, the last ones of the run flat out, of each `advance` row, of the row with requests of its own and
+of the row computed anew, those of the 60 versions of the past, whose time and links it compares as well,
+and the last one of the network. The tables in between are not compared here. On the day of the figures
+below it compared fewer: those of the `advance` rows and the network's newest one. A repetition with all
+80 comparisons on 2026-12-26 found no difference.
 
 | Figure | Median of 5 | Range |
 |---|---:|---:|

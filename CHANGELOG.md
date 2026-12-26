@@ -288,7 +288,9 @@ Versioned knowledge graphs, live queries and exact optimization
   `chronograph-bench storage --edits 1` applies one edit in the `mixed` cohort, not two, and the
   command refuses settings that measure nothing (`--scenarios 0`) or something else than was asked for
   (another method, cohorts of the other kind, flags that it ignores). The benchmarks of the demos refuse
-  counts and durations of zero, and replace a report only with a complete one.
+  counts and durations of zero, and replace a report only with a complete one; that of Constellation
+  compares the tables that it timed, those of the versions of the past included, with an independent
+  computation, where it had compared others computed in their place.
 
 ## 0.4.0 — unreleased
 

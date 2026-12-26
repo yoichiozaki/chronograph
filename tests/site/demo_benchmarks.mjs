@@ -1,16 +1,22 @@
 // Tests of the demos' benchmarks (scripts/bench_constellation.mjs, scripts/bench_ontology_studio.mjs):
-// a command line that asks for nothing and a repetition that measured nothing end them without a report.
+// a command line that asks for nothing, a repetition that measured nothing and a wrong result end them
+// without a report, the tables that Constellation timed are among those compared, and the comparisons are
+// not part of the timings.
 //   node tests/site/demo_benchmarks.mjs [path/to/chronograph_wasm.wasm]
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { load } from "../../site/playground/chronograph.js";
+import { Network } from "../../site/demo/constellation/network.js";
+import { PRECISION, STEP } from "../../site/demo/constellation/orbits.js";
 import * as constellation from "../../scripts/bench_constellation.mjs";
 import * as studio from "../../scripts/bench_ontology_studio.mjs";
 import { UsageError } from "../../scripts/demo_bench.mjs";
 
 const wasm = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
+const module = await WebAssembly.compile(await readFile(wasm));
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const out = `${root}build/test-demo-benchmarks`;
 let checks = 0;
@@ -19,6 +25,17 @@ const check = async (label, fn) => {
   checks += 1;
   console.log(`ok - benchmarks of the demos: ${label}`);
 };
+
+/** An engine whose answers pass through `change(op, fields, answer)`, which may return another. */
+async function engine(change = () => undefined) {
+  const cg = await load(module);
+  const call = cg.call.bind(cg);
+  cg.call = (op, fields = {}) => {
+    const answer = call(op, fields);
+    return change(op, fields, answer, call) ?? answer;
+  };
+  return cg;
+}
 
 /** Runs `fn` with an earlier report in the output directory, and nothing on the console. Returns what is
  * in the directory then, by name. */
@@ -62,7 +79,7 @@ await check("a command line without work is refused, and an earlier report stays
 });
 
 await check("a repetition that measured nothing, or failed, leaves the earlier report", async () => {
-  const good = { figures: { "the network flat out, versions per second": 1, b: 2.5 } };
+  const good = { figures: { "the network flat out, versions per second": 1, b: 2.5 }, compared: 3 };
   for (const { main } of [constellation, studio]) {
     for (const last of [0, -1, NaN, Infinity, undefined]) {
       const results = [good, good, { ...good, figures: { ...good.figures, b: last } }];
@@ -74,18 +91,110 @@ await check("a repetition that measured nothing, or failed, leaves the earlier r
   }
   const reports = await withReport(() => constellation.main(["--repetitions", "2", "--seconds", "1.5", "--wasm", wasm, "--out", out], () => good));
   assert.deepEqual(Object.keys(reports), ["runs.json"]);
-  const { seconds, runs } = JSON.parse(reports["runs.json"]);
-  assert.deepEqual({ seconds, runs }, { seconds: 1.5, runs: [good.figures, good.figures] });
+  const { seconds, compared, runs } = JSON.parse(reports["runs.json"]);
+  assert.deepEqual({ seconds, compared, runs }, { seconds: 1.5, compared: 3, runs: [good.figures, good.figures] });
   const { "runs.json": kept, ...other } = await withReport(() => studio.main(["--repetitions", "2", "--wasm", wasm, "--out", out], () => good));
   assert.equal(kept, "earlier\n");
   assert.deepEqual(Object.values(other).map((text) => JSON.parse(text).runs.length), [2]);
 });
 
+// ---------------------------------------------------------------- Constellation
+
+const WORK = { warmup: 0.3, seconds: 0.3, events: 400, tables: [0, 2], anew: 0.01, past: 11, moments: 4 };
+/** The first table, the flat-out run, two tables that follow, one with requests of its own, those computed
+ * anew, four moments and the end. */
+const TABLES = 11;
+const wholeTable = (op, fields) => op === "index_read" && fields.node === undefined;
+
+await check("Constellation compares the tables that it timed, before they are released", async () => {
+  const [read, moved, opened] = [new Set(), new Set(), new Set()];
+  const modes = ["follow"];
+  const cg = await engine((op, fields, answer) => {
+    if (wholeTable(op, fields)) read.add(fields.index);
+    if (op === "index_at") moved.add(fields.index);
+    if (op === "advance") for (const index of fields.indexes) moved.add(index);
+    if (op === "as_of") opened.add(answer.snapshot);
+    // One that no other follows is the last of its phase, or that of a version of the past.
+    if (op !== "release" || modes.at(-1) === "recompute") return;
+    for (const index of fields.indexes) assert.ok(read.has(index) || moved.has(index), "a table is released unread");
+  });
+  const { setMode } = Network.prototype;
+  Network.prototype.setMode = function (mode) {
+    assert.ok(read.has(this.main.table), `the table before the mode ${mode} is unread`);
+    setMode.call(this, mode);
+    modes.push(mode);
+  };
+  let result;
+  try {
+    result = constellation.measure(cg, WORK);
+  } finally {
+    Network.prototype.setMode = setMode;
+  }
+  assert.deepEqual(modes, ["follow", "recompute", "follow"]);
+  assert.deepEqual([result.compared, read.size, opened.size], [TABLES, TABLES, WORK.moments]);
+  for (const [name, value] of Object.entries(result.figures)) assert.ok(Number.isFinite(value) && value > 0, name);
+});
+
+await check("a wrong latency or route in any of these tables ends Constellation's run", async () => {
+  for (let k = 0; k < TABLES; k++) {
+    let reads = 0;
+    const cg = await engine((op, fields, answer) => {
+      if (!wholeTable(op, fields) || reads++ !== k) return;
+      const i = 1234 + k;
+      if (k % 2) answer.distances[i][1] += PRECISION;
+      else answer.tree[i][1] = answer.tree[i + 1][0];
+    });
+    assert.throws(() => constellation.measure(cg, WORK), k % 2 ? / at \d+ µs from .* instead of \d+ µs$/ : /: the route of /, `table ${k}`);
+  }
+});
+
+await check("a wrong version of the past, or the table of another one, ends Constellation's run", async () => {
+  // As the engine would answer if it opened the version of a moment before.
+  const early = await engine((op, fields, answer, call) => {
+    if (op === "as_of") return call(op, { ...fields, time: Math.max(0, fields.time - STEP) });
+  });
+  assert.throws(() => constellation.measure(early, WORK), /^Error: the version of the past at \d+ µs: the version of \d+ µs instead of \d+ µs$/);
+  // The version is right, the table that of the newest one.
+  let opened = -1;
+  let head;
+  const other = await engine((op, fields, answer, call) => {
+    if (op === "advance") head = answer.snapshot;
+    if (op === "as_of") opened = answer.snapshot;
+    if (op === "index" && fields.snapshot === opened) return call(op, { ...fields, snapshot: head });
+  });
+  assert.throws(() => constellation.measure(other, WORK), /^Error: the version of the past at \d+ µs: /);
+  // A lost event: the tables fit the versions, which are not those of the network.
+  let requests = 0;
+  const lossy = await load(module);
+  const call = lossy.call.bind(lossy);
+  lossy.call = (op, fields) => {
+    if (op !== "advance" || ++requests !== 3) return call(op, fields);
+    const commits = fields.commits.with(7, { ...fields.commits[7], edits: [] });
+    return call(op, { ...fields, commits });
+  };
+  assert.throws(() => constellation.measure(lossy, WORK), /^Error: the network flat out: other links than at that moment$/);
+});
+
+// ---------------------------------------------------------------- the clock
+
+await check("comparing the results is not part of any figure", async () => {
+  // A clock that only the engine's operations move. Those that compare results take long in one of two
+  // runs, whose figures are the same all the same.
+  const figures = [];
+  for (const cost of [1, 1e6]) {
+    let time = 0;
+    const cg = await engine((op, fields) => void (time += ["info", "content"].includes(op) || wholeTable(op, fields) ? cost : 1));
+    figures.push(constellation.measure(cg, WORK, () => time).figures);
+  }
+  assert.deepEqual(figures[0], figures[1]);
+});
+
 await check("a run of the scripts writes what it measured", async () => {
-  const work = { warmup: 0.3, seconds: 0.3, events: 400, tables: [0, 2], anew: 0.01, past: 11, moments: 4 };
-  const small = (cg) => constellation.measure(cg, work);
+  const small = (cg) => constellation.measure(cg, WORK);
   const { "runs.json": text } = await withReport(() => constellation.main(["--repetitions", "1", "--wasm", wasm, "--out", out], small));
-  assert.ok(JSON.parse(text).runs[0]["the network flat out, versions per second"] > 100);
+  const { compared, runs } = JSON.parse(text);
+  assert.equal(compared, TABLES);
+  assert.ok(runs[0]["the network flat out, versions per second"] > 100);
 });
 
 await rm(out, { recursive: true, force: true });
