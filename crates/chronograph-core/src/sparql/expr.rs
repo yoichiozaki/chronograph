@@ -1257,7 +1257,8 @@ impl Eval<'_> {
                     let s = collapse(&l.lex);
                     let parsed = match dt {
                         xsd::DECIMAL | xsd::INTEGER => Dec::parse(s).map(Num::Dec),
-                        _ => Num::parse(s, xsd::DOUBLE),
+                        // Not through a double, which would round twice.
+                        _ => Num::parse(s, dt),
                     };
                     match parsed {
                         Some(n) if dt != xsd::INTEGER || Num::parse(s, xsd::INTEGER).is_some() => n,

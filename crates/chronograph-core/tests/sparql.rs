@@ -1277,6 +1277,49 @@ fn value(s: &Snapshot, expression: &str) -> String {
 }
 
 #[test]
+fn a_string_casts_to_the_number_it_denotes() {
+    let s = parse("", Format::Turtle);
+    // On either side of the middle between two floats (1 and 1 + 2^-23, and around it for
+    // others), where a double in between would decide the other way; subnormals and limits.
+    for text in [
+        "1.00000005960464478",
+        "-1.00000005960464478",
+        "1.00000005960464477",
+        "1.000000059604644775390625",
+        "7.038531e-26",
+        "7.006492321624086e-46",
+        "3.4028235677973366e38",
+        "1e-60",
+        "INF",
+        "16777217",
+    ] {
+        for number in ["float", "double"] {
+            let cast = value(&s, &format!("xsd:{number}('{text}')"));
+            let same = value(
+                &s,
+                &format!("xsd:{number}('{text}') = '{text}'^^xsd:{number}"),
+            );
+            assert_eq!(same, "\"true\"^^<boolean>", "{text} is {cast}");
+            assert!(cast.ends_with(&format!("^^<{number}>")), "{cast}");
+        }
+    }
+    assert_eq!(
+        value(&s, "xsd:float(' 1.00000005960464478 ')"),
+        "\"1.0000001E0\"^^<float>"
+    );
+    // Numbers cast by value: a double, an exact decimal and an integer.
+    assert_eq!(
+        value(&s, "xsd:float(1.00000005960464478e0)"),
+        "\"1.0E0\"^^<float>"
+    );
+    assert_eq!(
+        value(&s, "xsd:float(1.00000005960464478)"),
+        "\"1.0000001E0\"^^<float>"
+    );
+    assert_eq!(value(&s, "xsd:float(16777217)"), "\"1.6777216E7\"^^<float>");
+}
+
+#[test]
 fn the_average_of_no_values_is_zero() {
     let s = parse(
         "PREFIX : <http://example.org/> :a a :Sensor ; :v 1, 2.0 . :b a :Sensor .",

@@ -304,6 +304,8 @@ Versioned knowledge graphs, live queries and exact optimization
     order a join came from an index only if an earlier query had built it.
   - `AVG` over a group in which the variable is never bound is 0, as over an empty one; it was
     unbound.
+  - `xsd:float("1.00000005960464478")` is the same number as the literal of that text; the cast
+    went through `xsd:double` and rounded twice.
   - `ROUND` of an `xsd:double` or `xsd:float` is the nearest whole number: it added a half first,
     which changed odd integers above 2⁵² and rounded 0.49999999999999994 up, and it keeps the
     sign of negative zero.
