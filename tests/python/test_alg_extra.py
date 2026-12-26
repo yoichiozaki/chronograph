@@ -697,6 +697,27 @@ class SpectralTests(unittest.TestCase):
         self.assertEqual(alg.laplacian_spectrum(bridge, weighted=True)[:2], [0.0, 0.0])
         self.assertEqual(alg.spectral_ordering(bridge, weighted=True), ["a", "b", "c", "d"])
 
+    def test_closed_walk_counts_beyond_the_float_range(self) -> None:
+        # The largest eigenvalue of a clique is n - 1, and exp(711) exceeds the largest float,
+        # but the 712 centralities that share it do not.
+        def clique(n: int) -> cg.Snapshot:
+            g = cg.Graph(directed=False)
+            ids = [f"n{i:03}" for i in range(n)]
+            g.add_nodes([*ids, "alone"])
+            g.add_edges([(u, v, 1) for u, v in itertools.combinations(ids, 2)])
+            return g.commit("clique")
+
+        s = clique(712)
+        got = alg.subgraph_centrality(s)
+        self.assertEqual(got["alone"], 1.0)
+        want = math.exp(700) / 712 * math.exp(11)
+        for v in ("n000", "n711"):
+            self.assertAlmostEqual(got[v] / want, 1.0, places=9)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.estrada_index(s)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.subgraph_centrality(clique(720))
+
     def test_errors(self) -> None:
         disconnected = gen.empty_graph(3)
         with self.assertRaises(cg.NotConnectedError):

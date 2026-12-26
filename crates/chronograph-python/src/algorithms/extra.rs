@@ -464,11 +464,12 @@ macro_rules! unit_adjacency {
 }
 
 unit_adjacency!(
-    /// Subgraph centrality ``{node: exp(A)[node][node]}``.
+    /// Subgraph centrality ``{node: exp(A)[node][node]}``; LimitExceededError if a value is not
+    /// a float.
     subgraph_centrality
 );
 unit_adjacency!(
-    /// Estrada index: the trace of ``exp(A)``.
+    /// Estrada index: the trace of ``exp(A)``; LimitExceededError if it is not a float.
     estrada_index
 );
 unit_adjacency!(

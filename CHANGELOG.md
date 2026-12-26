@@ -292,6 +292,8 @@ Versioned knowledge graphs, live queries and exact optimization
     only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
     other measures that divide by a product of two counts are right beyond 65,536 nodes or
     neighbors (#313).
+  - `subgraph_centrality` and `estrada_index` raise `LimitExceededError` where they returned NaN
+    or infinity, and are finite for every graph whose values are floats (#453).
 - **The same bits on every platform** (#415): the algorithms compute exponentials, logarithms, cube
   roots, sines and cosines themselves, so their floating-point results, and the orders and random
   choices that depend on them, no longer differ between Windows, Linux, macOS and WebAssembly. In

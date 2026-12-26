@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use chronograph_core::algorithms::{
     NodeMap, algebraic_connectivity, communicability, communicability_betweenness_centrality,
-    effective_graph_resistance, fiedler_vector, kemeny_constant, laplacian_spectrum,
-    resistance_distance, spectral_layout, spectral_ordering,
+    effective_graph_resistance, estrada_index, fiedler_vector, kemeny_constant, laplacian_spectrum,
+    resistance_distance, spectral_layout, spectral_ordering, subgraph_centrality,
 };
 use chronograph_core::{Error, Graph, Rational, Snapshot};
 
@@ -861,4 +861,32 @@ fn spectral_layout_separates_components() {
         "{y:?}"
     );
     assert!([0, 2, 3].iter().all(|&i| y[i].abs() < 1e-14), "{y:?}");
+}
+
+/// The diagonal of `exp(A)` and its sum, against the plain Taylor series, whose terms are
+/// nonnegative.
+#[test]
+fn subgraph_centrality_is_the_diagonal_of_the_exponential() {
+    let mut rng = Rng::new(453);
+    for round in 0..12 {
+        let n = 1 + round * 2;
+        let mut edges = Vec::new();
+        let mut a = vec![vec![0.0; n]; n];
+        for u in 0..n {
+            for v in u..n {
+                if rng.below(n as u64) < 3 {
+                    edges.push((u, v, 9));
+                    (a[u][v], a[v][u]) = (1.0, 1.0);
+                }
+            }
+        }
+        let s = weighted(n, &edges);
+        let want = taylor_exp(&a);
+        let got = coordinates(&subgraph_centrality(&s).unwrap());
+        for i in 0..n {
+            assert_close(got[i], want[i][i], 1e-12);
+        }
+        let trace: f64 = (0..n).map(|i| want[i][i]).sum();
+        assert_close(estrada_index(&s).unwrap(), trace, 1e-12);
+    }
 }

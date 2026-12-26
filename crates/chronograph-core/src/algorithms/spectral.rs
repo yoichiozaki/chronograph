@@ -20,16 +20,15 @@ use std::sync::Arc;
 use super::components::weak_components;
 use super::frozen::Frozen;
 use super::laplacian::{Modes, modes};
-use super::portable::{hypot, times_pow2};
+use super::portable::{dot, hypot, times_pow2};
 use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
-/// Eigenvalues (ascending) and eigenvectors (column `i` of the returned row-major `n x n`
-/// matrix belongs to eigenvalue `i`) of a symmetric matrix given in row-major order.
-pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+/// Eigenvalues (ascending) of a symmetric matrix given in row-major order.
+fn symmetric_eigenvalues(a: &[f64], n: usize) -> Vec<f64> {
     if n == 0 {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut v = a.to_vec();
     let mut d = vec![0.0f64; n];
@@ -99,33 +98,9 @@ pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         }
         d[i] = h;
     }
-    for i in 0..n - 1 {
-        v[idx(n - 1, i)] = v[idx(i, i)];
-        v[idx(i, i)] = 1.0;
-        let h = d[i + 1];
-        if h != 0.0 {
-            for k in 0..=i {
-                d[k] = v[idx(k, i + 1)] / h;
-            }
-            for j in 0..=i {
-                let mut g = 0.0;
-                for k in 0..=i {
-                    g += v[idx(k, i + 1)] * v[idx(k, j)];
-                }
-                for k in 0..=i {
-                    v[idx(k, j)] -= g * d[k];
-                }
-            }
-        }
-        for k in 0..=i {
-            v[idx(k, i + 1)] = 0.0;
-        }
+    for (i, x) in d.iter_mut().enumerate() {
+        *x = v[idx(i, i)];
     }
-    for j in 0..n {
-        d[j] = v[idx(n - 1, j)];
-        v[idx(n - 1, j)] = 0.0;
-    }
-    v[idx(n - 1, n - 1)] = 1.0;
     e[0] = 0.0;
     // Symmetric tridiagonal QL algorithm (tql2).
     for i in 1..n {
@@ -181,11 +156,6 @@ pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                     c = p / r;
                     p = c * d[i] - s * g;
                     d[i + 1] = h + s * (c * g + s * d[i]);
-                    for k in 0..n {
-                        h = v[idx(k, i + 1)];
-                        v[idx(k, i + 1)] = s * v[idx(k, i)] + c * h;
-                        v[idx(k, i)] = c * v[idx(k, i)] - s * h;
-                    }
                 }
                 p = -s * s2 * c3 * el1 * e[l] / dl1;
                 e[l] = s * p;
@@ -198,25 +168,8 @@ pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         d[l] += f;
         e[l] = 0.0;
     }
-    // Sort ascending with eigenvectors.
-    for i in 0..n.saturating_sub(1) {
-        let mut k = i;
-        let mut p = d[i];
-        for (j, &x) in d.iter().enumerate().skip(i + 1) {
-            if x < p {
-                k = j;
-                p = x;
-            }
-        }
-        if k != i {
-            d[k] = d[i];
-            d[i] = p;
-            for j in 0..n {
-                v.swap(idx(j, i), idx(j, k));
-            }
-        }
-    }
-    (d, v)
+    d.sort_by(f64::total_cmp);
+    d
 }
 
 fn weight(weighted: bool, w: u64) -> f64 {
@@ -337,7 +290,7 @@ pub fn laplacian_spectrum(
 pub fn adjacency_spectrum(snapshot: &Snapshot, weighted: bool) -> Result<Vec<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(symmetric_eigen(&adjacency(&g, weighted), g.n()).0)
+    Ok(symmetric_eigenvalues(&adjacency(&g, weighted), g.n()))
 }
 
 /// Algebraic connectivity: the second smallest Laplacian eigenvalue, with a small relative error.
@@ -413,29 +366,45 @@ pub fn spectral_ordering(
     Ok(to_ids(&g, order))
 }
 
-/// Eigen-decomposition of the unweighted adjacency matrix with self-loops as 1 (as NetworkX's
-/// communicability measures use it).
-fn unit_adjacency_eigen(g: &Frozen) -> (Vec<f64>, Vec<f64>) {
-    symmetric_eigen(&adjacency(g, false), g.n())
+/// The diagonal of `exp(A)` for the unweighted adjacency matrix with self-loops as 1 (as
+/// NetworkX's communicability measures use it), infinite where it exceeds the largest `f64`.
+fn closed_walks(g: &Frozen) -> Vec<f64> {
+    let mut out = vec![0.0; g.n()];
+    // Component by component: the walks of a dense one do not drown those of the others.
+    for nodes in weak_components(g) {
+        // exp(A) is the square of the symmetric exp(A / 2), so its diagonal sums the squares of
+        // the rows.
+        let (half, e) = nonnegative_expm_root(&adjacency_among(g, &nodes, false), nodes.len(), 1);
+        for (row, &v) in half.chunks_exact(nodes.len()).zip(&nodes) {
+            out[v] = times_pow2(dot(row, row), 2 * e);
+        }
+    }
+    out
 }
 
-/// Subgraph centrality (Estrada): `sum_j v_j(i)^2 exp(lambda_j)` over the adjacency
-/// eigenpairs, the weighted count of closed walks through each node.
+/// Subgraph centrality (Estrada): the diagonal of `exp(A)`, the weighted count of closed walks
+/// through each node (`A` as for [`communicability`], and computed as there). `Overflow` if a
+/// value exceeds the largest `f64`, which takes an adjacency eigenvalue above about 709.
 pub fn subgraph_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let n = g.n();
-    let (vals, vecs) = unit_adjacency_eigen(&g);
-    let expw: Vec<f64> = vals.iter().map(|x| x.exp()).collect();
-    Ok(to_map(
-        &g,
-        (0..n).map(|i| (i, (0..n).map(|j| vecs[i * n + j].powi(2) * expw[j]).sum())),
-    ))
+    let walks = closed_walks(&g);
+    if walks.iter().any(|x| x.is_infinite()) {
+        return Err(Error::Overflow("subgraph centrality"));
+    }
+    Ok(to_map(&g, walks.into_iter().enumerate()))
 }
 
-/// Estrada index: `sum exp(lambda)` over the adjacency eigenvalues.
+/// Estrada index: `sum exp(lambda)` over the adjacency eigenvalues, which is the sum of the
+/// [`subgraph_centrality`] of all nodes. `Overflow` if it exceeds the largest `f64`.
 pub fn estrada_index(snapshot: &Snapshot) -> Result<f64> {
-    Ok(subgraph_centrality(snapshot)?.values().sum())
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    let total = closed_walks(&g).iter().fold(0.0, |sum, x| sum + x);
+    if total.is_infinite() {
+        return Err(Error::Overflow("Estrada index"));
+    }
+    Ok(total)
 }
 
 /// `exp(A)` of a nonnegative symmetric `k x k` matrix (row-major) whose positive entries are at
@@ -453,6 +422,11 @@ pub fn estrada_index(snapshot: &Snapshot) -> Result<f64> {
 /// the squarings multiply the rounding errors by at most `N`. Entries smaller than about
 /// `2^-1000` times the largest one underflow. `O(m k nnz + s k^3)` time.
 pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> (Vec<f64>, i64) {
+    nonnegative_expm_root(a, k, 0)
+}
+
+/// [`nonnegative_expm`] without its last `halvings` squarings (at most 5): `exp(A / 2^halvings)`.
+fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) {
     if k == 0 {
         return (Vec::new(), 0);
     }
@@ -490,47 +464,46 @@ pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> (Vec<f64>, i64) {
         m += 1;
         next_factorial *= (m + 1) as f64;
     }
-    // Horner: H = I + (A / N) H / j for j = m, ..., 1, starting from H = I.
+    // Horner: H = I + (A / N) H / j for j = m, ..., 1, starting from H = I. Every H is a
+    // polynomial in A and symmetric, so half of it is computed.
     let mut h = vec![0.0; k * k];
     for p in 0..k {
         h[p * k + p] = 1.0;
     }
     let mut next = vec![0.0; k * k];
     for j in (1..=m).rev() {
-        next.iter_mut().for_each(|x| *x = 0.0);
         for p in 0..k {
-            let out = &mut next[p * k..(p + 1) * k];
+            let (above, row) = next.split_at_mut(p * k);
+            for q in 0..p {
+                row[q] = above[q * k + p];
+            }
+            let out = &mut row[p..k];
+            out.fill(0.0);
             for &(x, w) in &rows[p] {
                 let f = w * scale / j as f64;
-                for (o, &y) in out.iter_mut().zip(&h[x * k..(x + 1) * k]) {
+                for (o, &y) in out.iter_mut().zip(&h[x * k + p..(x + 1) * k]) {
                     *o += f * y;
                 }
             }
-            out[p] += 1.0;
+            out[0] += 1.0;
         }
         std::mem::swap(&mut h, &mut next);
     }
-    for p in 0..k {
-        for q in p + 1..k {
-            let x = 0.5 * (h[p * k + q] + h[q * k + p]);
-            h[p * k + q] = x;
-            h[q * k + p] = x;
-        }
-    }
     let mut e = 0i64;
-    for _ in 0..s {
-        // H is symmetric, so (H^2)[p][q] is the dot product of rows p and q.
+    for _ in i64::from(halvings)..s {
+        // (H^2)[p][q] is the dot product of rows p and q, for a few rows q at a time that stay in
+        // the cache.
+        const ROWS: usize = 32;
         let mut largest = 0.0f64;
-        for p in 0..k {
-            for q in p..k {
-                let x: f64 = h[p * k..(p + 1) * k]
-                    .iter()
-                    .zip(&h[q * k..(q + 1) * k])
-                    .map(|(a, b)| a * b)
-                    .sum();
-                next[p * k + q] = x;
-                next[q * k + p] = x;
-                largest = largest.max(x);
+        for start in (0..k).step_by(ROWS) {
+            let end = k.min(start + ROWS);
+            for p in 0..end {
+                for q in p.max(start)..end {
+                    let x = dot(&h[p * k..(p + 1) * k], &h[q * k..(q + 1) * k]);
+                    next[p * k + q] = x;
+                    next[q * k + p] = x;
+                    largest = largest.max(x);
+                }
             }
         }
         // Scale by the power of two that puts the largest entry into [1/2, 1).

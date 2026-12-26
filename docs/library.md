@@ -266,7 +266,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `pagerank` | LDBC Graphalytics PageRank (returns `PageRankResult`) | `O(iterations · m)` |
 | `personalized_pagerank` | NetworkX's `pagerank` (personalization, `nstart`, dangling vectors, weights), same iteration order | `O(iterations · m)` |
 | `laplacian_centrality`, `voterank` | Laplacian energy drop; VoteRank spreaders | `O(Σ d(v)^2)`, `O(k m)` |
-| `subgraph_centrality`, `estrada_index` | Matrix exponential of the adjacency from a dense eigen-decomposition | `O(n^3)` |
+| `subgraph_centrality`, `estrada_index` | Diagonal of the matrix exponential of the adjacency, component by component as for `communicability`, and its sum (`LimitExceededError` beyond the floating-point range, which takes an eigenvalue above about 709) | `O(n^3 log n)` |
 | `communicability`, `communicability_betweenness_centrality` | Matrix exponential of the adjacency by a Taylor polynomial and repeated squaring, adding only nonnegative terms, so even the tiny values between distant nodes keep a small relative error (`LimitExceededError` beyond the floating-point range) | `O(n^3 log n)`; communicability betweenness `O(n^4 log n)` per component |
 
 ## Clustering, link prediction and statistics
