@@ -588,6 +588,8 @@ class WithoutRdflib(unittest.TestCase):
                 rdf.to_rdflib(s)
             with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):
                 rdf.to_rdflib(workspace)
+            with self.assertRaisesRegex(TypeError, "^dataset must be a bool, not str$"):
+                rdf.to_rdflib(s, dataset="false")  # type: ignore[call-overload]
             with self.assertRaisesRegex(TypeError, "^graph must be an rdflib Graph or Dataset, not Snapshot$"):
                 rdf.from_rdflib(s)  # type: ignore[arg-type]
 
@@ -700,6 +702,21 @@ class AgainstRdflib(unittest.TestCase):
                 self.assertIs(type(named), rdflib.Dataset)
                 self.assert_isomorphic(_as_graph(named), _as_graph(dataset), "to_rdflib")
                 self.assertEqual(rdf.from_rdflib(named).content_digest(), snapshot.content_digest())
+
+    def test_only_a_bool_asks_for_a_dataset(self) -> None:
+        plain, named = (rdf.parse(f'<{EX}a> <{EX}p> "v" {name}.', "nq") for name in ("", f"<{EX}g> "))
+        others: list[Any] = ["false", "", 1, 0, [], {}, None]
+        for wrong in others:
+            for s in (plain, named):
+                with (
+                    self.subTest(wrong=wrong, named=s is named),
+                    self.assertRaisesRegex(TypeError, f"^dataset must be a bool, not {type(wrong).__name__}$"),
+                ):
+                    rdf.to_rdflib(s, dataset=wrong)
+        self.assertIs(type(rdf.to_rdflib(plain, dataset=False)), rdflib.Graph)
+        self.assertEqual(rdf.quads(rdf.from_rdflib(rdf.to_rdflib(named, dataset=True))), rdf.quads(named))
+        with self.assertRaisesRegex(cg.InvalidValueError, "pass dataset=True$"):
+            rdf.to_rdflib(named, dataset=False)
 
     def test_terms_cross_as_they_are(self) -> None:
         a, p = f"{EX}a", f"{EX}p"

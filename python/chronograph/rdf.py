@@ -362,6 +362,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
     attributes of their edges) need, and an ``xsd:token`` or ``xsd:normalizedString`` with white
     space that it would replace."""
     _interop._require_snapshot(snapshot)
+    dataset = _interop._switch("dataset", dataset)
     try:
         import rdflib
     except ImportError as exc:

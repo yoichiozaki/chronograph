@@ -433,6 +433,10 @@ class NetworkX(unittest.TestCase):
                     unused: Any = np.int64(-1)
                     self.assertEqual(cg.from_networkx(kind(), weight=weight, default_weight=unused).edge_count, 0)
 
+        flag: Any = np.bool_(True)  # as the native functions take one
+        s = cg.from_networkx(nx.DiGraph([("a", "b", {"fare": 3})]), attributes=flag)
+        self.assertEqual(s.edge_attrs("a", "b"), {"fare": 3})
+
     def test_node_id_results_keep_their_identity(self) -> None:
         labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}
         for graph in (nx.Graph(), nx.MultiDiGraph()):

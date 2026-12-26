@@ -89,6 +89,12 @@ def parameters(signature: str) -> tuple[Parameter, ...]:
     return tuple(out)
 
 
+def written_out(annotation: ast.expr) -> str:
+    """``annotation`` and the types that the aliases in it stand for."""
+    names = {node.id for node in ast.walk(annotation) if isinstance(node, ast.Name)}
+    return " | ".join([ast.unparse(annotation), *(written_out(ALIASES[name]) for name in sorted(names & {*ALIASES}))])
+
+
 def module(name: str) -> ModuleType:
     return importlib.import_module("chronograph" if name == "chronograph" else f"chronograph.{name}")
 
@@ -366,6 +372,41 @@ class Arguments(unittest.TestCase):
                         run()
         self.assertGreater(len(found), 60)
 
+    def test_only_a_bool_is_a_switch_and_only_a_str_is_a_text(self) -> None:
+        """The truth of another value says nothing about what was meant (``"false"`` is true), and a
+        name that is no ``str`` names nothing that a graph can have."""
+        found: dict[str, set[tuple[str, str]]] = {"bool": set(), "str": set()}
+        mistakes: dict[str, list[Any]] = {
+            "bool": ["false", 1, 0, 0.0, [], {}, None],
+            "str": [123, 1.5, b"a", ("a",), None],
+        }
+        every = [call for call in calls() if call.owner not in RESULTS]
+        # The overloads of a function together: what one of them takes is not wrong for another.
+        taken: dict[tuple[str, str], str] = {}
+        for call in every:
+            for parameter in call.parameters:
+                place = (call.label, parameter.name)
+                taken[place] = f"{taken.get(place, '')} | {written_out(parameter.annotation)}"
+        for call in every:
+            for parameter in call.parameters:
+                place = (call.label, parameter.name)
+                types = taken[place]
+                for leaf, values in mistakes.items():
+                    for value in values:
+                        if (
+                            (value is None and "None" in types)
+                            or (isinstance(value, bytes) and "bytes" in types)
+                            or (isinstance(value, tuple) and "Iterable[str" in types)
+                        ):
+                            continue
+                        for _, run in self.wrong(leaf, [value], call, parameter):
+                            found[leaf].add(place)
+                            error = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            with self.subTest(call.label, parameter=parameter.name, wrong=value):
+                                self.assertRaises(error, run)
+        self.assertGreater(len(found["bool"]), 80)
+        self.assertGreater(len(found["str"]), 400)
+
     def test_errors_of_numbers_name_the_argument(self) -> None:
         s, zoo = self.snapshot, self.objects["Validator"].snapshot
         repository: cg.Repository = self.objects["Repository"]
@@ -476,6 +517,12 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
 }
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""
+REFUSED_FIRST = {
+    *((f, name) for f in ("rdf.canonicalize", "shacl.Shapes") for name in ("format", "base")),  # with a snapshot
+    *(("rdf.literal", name) for name in ("datatype", "language")),  # with a value that is no str
+    ("rdf.edge_key", "graph"),  # with a predicate that is no IRI
+}
+"""The parameters that do not go with the other arguments of the sweeps, which is said first."""
 VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""
 SIMPLE: dict[str, Any] = {
