@@ -9,6 +9,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 import { ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
@@ -515,13 +516,48 @@ check("create() reports unknown options instead of ignoring them", () => {
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
     assert.throws(() => cg.create(options), (e) => e.name === "RequestError" && e.message.startsWith("unknown field request."), JSON.stringify(options));
   }
-  assert.equal(cg.call("handles").snapshots, before, "a rejected create allocates nothing");
   assert.throws(() => cg.call("create", { op: "commit" }), TypeError);
+  assert.throws(() => cg.call("create", new Map([["op", "commit"]])), TypeError);
+  // Options in a container that cannot hold them would otherwise be lost without a word.
+  const { snapshot: s } = cg.create();
+  for (const options of [false, true, 42, 5n, "directed", null, [], [["directed", false]], Symbol("x"), () => {}, new Set(["directed"]), new Date(0), new (class { directed = false; })()]) {
+    assert.throws(() => cg.create(options), TypeError);
+    assert.throws(() => cg.call("info", options), TypeError);
+  }
+  assert.throws(() => cg.create(new Map([[1, false]])), TypeError);
+  assert.equal(cg.call("handles").snapshots, before + 1, "a rejected create allocates nothing");
+  cg.release([s]);
+  const edits = [{ op: "add_node", id: "a" }];
+  for (const options of [new Map([["directed", false], ["edits", edits]]), Object.assign(Object.create(null), { directed: false, edits }), runInNewContext("({ directed: false, edits: [{ op: 'add_node', id: 'a' }] })")]) {
+    const made = cg.create(options);
+    assert.deepEqual([made.directed, made.nodes], [false, 1]);
+    cg.release([made.snapshot]);
+  }
   const plain = cg.create();
   assert.deepEqual([plain.directed, plain.multigraph, plain.message, plain.nodes, plain.timestamp], [true, false, "", 0, null]);
   const full = cg.create({ directed: false, multigraph: true, message: "m", timestamp: 5, edits: [{ op: "add_node", id: "a" }], unused: undefined });
   assert.deepEqual([full.directed, full.multigraph, full.message, full.nodes, full.timestamp], [false, true, "m", 1, 5]);
   cg.release([plain.snapshot, full.snapshot]);
+});
+
+check("values without an exact form are refused, not emptied", () => {
+  for (const value of [new Set([1, 2]), new Date(0), /abc/, new Uint8Array([1]), new WeakMap(), new Error("x"), Promise.resolve(1), Object(1), Object("ab"), new URL("http://a"), new (class A { x = 1; })()]) {
+    for (const holder of [value, [value], { a: value }, { a: [{ b: value }] }, new Map([["a", value]])]) assert.throws(() => encode(holder), TypeError);
+    assert.throws(() => cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value }]), TypeError);
+  }
+  for (const value of [Symbol("x"), () => {}]) assert.throws(() => encode({ a: value }), TypeError);
+  assert.deepEqual(encode([undefined, { a: undefined, b: null }]), [null, { b: null }]);
+  assert.deepEqual(encode(runInNewContext("({ a: [1, { b: 2 }] })")), { a: [1, { b: 2 }] });
+});
+
+check("two different standing queries have no changes between them", () => {
+  const index = (query, params) => cg.call("index", { snapshot: base.snapshot, kind: "standing_query", query, params }).index;
+  const made = [index("MATCH (n) RETURN n"), index("MATCH (n) RETURN id(n)"), index("MATCH (n) WHERE id(n) > $x RETURN n", { x: "a" }), index("MATCH (n) WHERE id(n) > $x RETURN n", { x: "b" })];
+  for (const [i, j] of [[0, 1], [2, 3]]) {
+    assert.throws(() => cg.call("standing_changes", { index: made[i], other: made[j] }), (e) => e.name === "IndexMismatchError" && e.kind === "InvalidValue");
+  }
+  assert.deepEqual(cg.call("standing_changes", { index: made[2], other: made[2] }).added, []);
+  cg.release([], made);
 });
 
 check("malformed requests never break the instance", () => {

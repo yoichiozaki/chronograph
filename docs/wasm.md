@@ -43,7 +43,9 @@ The `wasm` profile is the release profile without debug information, with symbol
 whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
 is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
 or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
-one request (`fields` must not contain `op`). Shorthands: `version()`, `create({...})` (the options
+one request. `fields` is a plain object or a `Map` with string keys, without `op`; anything else
+(`null`, an array, a number, …) is a `TypeError`, and the engine never sees the request.
+Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
 `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `execute(parent, text,
@@ -93,7 +95,10 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
 The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
-change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. JavaScript has
+change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. Objects are
+plain objects, `Map`s with string keys and arrays; the wrapper refuses everything else (a `Set`, a
+`Date`, a typed array, an instance of a class) with a `TypeError` instead of sending it without its
+content. JavaScript has
 one number type, so integral numbers are sent as integers: wrap a value with `float(x)` to store
 an attribute as the float `x.0`. An integral number outside the safe range is sent as `$int` with
 the exact integer it holds (never its shortest decimal form, which names a different integer);
@@ -188,7 +193,7 @@ digest, as the content is the same.
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query` |
-| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
+| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
 | `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |

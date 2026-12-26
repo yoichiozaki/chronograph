@@ -274,6 +274,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **WebAssembly: values cross exactly or not at all.**
   Exact linear programs and flows take `$float` tags, the form in which the JavaScript wrapper sends
   `-0` and `float(x)` (#440).
+  The wrapper refuses what it cannot send, like a `Set` or a `Date`, which arrived as `{}`, and
+  `standing_changes` between two different queries is an `IndexMismatchError`, as in Python (#445).
+  Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
+  (#373).
 
 ## 0.4.0 — unreleased
 
