@@ -133,6 +133,7 @@ enum Trouble {
     NegativeWeight(i64),
     IntegerTooLarge,
     NotUtf8,
+    NullKey,
     RepeatedKey(String),
     /// The dictionary has no such entry.
     NoEntry,
@@ -180,7 +181,7 @@ impl Column {
                 let mut map = Attrs::new();
                 let (from, to) = ranges[row];
                 for i in from..to {
-                    let key = keys.text(i)?.unwrap_or_default();
+                    let key = keys.text(i)?.ok_or(Trouble::NullKey)?;
                     if map.insert(key.into(), item(items, i)?).is_some() {
                         return Err(Trouble::RepeatedKey(key.to_owned()));
                     }
@@ -562,6 +563,10 @@ impl Refusal {
             ),)),
             Trouble::NotUtf8 => {
                 exc::InvalidValueError::new_err((format!("{cell}: the string is not UTF-8"),))
+            }
+            Trouble::NullKey => {
+                let message = format!("{cell}: the map has an entry without a key");
+                exc::InvalidValueError::new_err((message,))
             }
             Trouble::RepeatedKey(key) => {
                 let message = format!("{cell}: the map has two entries {}", quoted(&key));

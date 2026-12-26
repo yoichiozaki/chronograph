@@ -581,6 +581,25 @@ class Import(ArrowCase):
         turned = table.take([2, 0, 1]).select(["x", "weight", "target", "source"])
         self.assertEqual(cg.from_arrow(table).content_digest(), cg.from_arrow(turned).content_digest())
 
+    def test_a_map_entry_without_a_key_is_an_error(self) -> None:
+        # PyArrow refuses to make one, but another library may pass one on.
+        offsets = struct.pack("=3i", 0, 1, 2)
+        keys = _native._ArrowColumn("string", 2, 0, [b"\1", offsets, b"kl"])  # the second is null
+        values = _native._ArrowColumn("string", 2, 0, [None, offsets, b"vw"])
+        node = _native._ArrowColumn("string", 1, 0, [None, offsets[:8], b"a"])
+
+        def attrs_with(entries: int) -> Any:
+            column = _native._ArrowColumn("map", 1, 0, [None, struct.pack("=2i", 0, entries)], [keys, values])
+            graph = cg.Graph()
+            _native._arrow_add_nodes(graph, 5, ["id", "x"], [(1, [node, column])])
+            return graph.node_attrs("a")
+
+        self.assertEqual(attrs_with(1), {"x": {"k": "v"}})
+        with self.assertRaisesRegex(
+            cg.InvalidValueError, "^row 5 of the nodes, column 'x': .* an entry without a key$"
+        ):
+            attrs_with(2)
+
     def test_broken_buffers_are_errors_and_no_crashes(self) -> None:
         # What PyArrow hands over is trusted no further than its memory reaches.
         rng = random.Random(7)

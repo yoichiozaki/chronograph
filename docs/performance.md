@@ -3057,6 +3057,39 @@ ignored `build/bench-revert/`.
   history's tip took 0.75 ms against 0.40 ms, because it now also frees the 4,000 side commits,
   which the base freed earlier with their snapshots.
 
+## Tables and rdflib graphs (0.5)
+
+`scripts/bench_interop.py` does the same task in several ways. The edges are 1,000,000 random ones
+between 100,000 nodes in a PyArrow table with `source`, `target` and `weight`, once as they are and once
+with three more columns (one of three strings, an integer and a float), which become attributes. *The
+rows of the table* are the tuples that `to_pylist()` of every column gives, made within the measured
+time; *a list of tuples* exists before. The triples are an rdflib `Graph` of 200,000 random ones, a tenth
+of them with blank nodes. Before anything is timed, all ways of a task must give the same content digest or
+the same columns. Medians and ranges of 5 repetitions in changing order, in one process, with the garbage
+collector off inside the timed calls. Windows 11, Intel Core i7-12700K, CPython 3.13.2, PyArrow 26.0.1, rdflib 7.6.0,
+2026-12-26; other builds kept the machine busy, so the times are indicative and the ratios mean more. The raw output is
+under the ignored `build/bench/`.
+
+| Task | Way | ms (range) | Compared with the first |
+|---|---|---:|---:|
+| edges in | `from_arrow(table)` | 1,676 (1,485–1,860) |  |
+|  | `from_edges` with the rows of the table | 3,302 (3,109–3,566) | 2.0× |
+|  | `from_edges` with a list of tuples | 2,767 (2,590–2,883) | 1.7× |
+| edges in, 3 attributes | `from_arrow(table)` | 5,448 (3,531–5,813) |  |
+|  | `from_edges` with the rows of the table | 11,180 (7,288–18,860) | 2.1× |
+|  | `from_edges` with a list of tuples | 9,522 (5,568–9,996) | 1.7× |
+| parallel edges in, 3 attributes | `from_arrow(table)` | 3,649 (3,319–4,329) |  |
+|  | `from_edges` with the rows of the table | 6,924 (6,592–7,906) | 1.9× |
+|  | `from_edges` with a list of tuples | 5,914 (4,992–6,163) | 1.6× |
+| edges out | `to_arrow(snapshot)` | 251 (230–426) |  |
+|  | a table of the rows of `edges()` | 609 (477–956) | 2.4× |
+| edges out, 3 attributes | `to_arrow(snapshot)` | 1,058 (1,008–1,508) |  |
+|  | a table of the rows of `edges()` | 1,917 (1,716–2,178) | 1.8× |
+| triples in | `rdf.from_rdflib(graph)` | 1,690 (1,583–2,315) |  |
+|  | `rdf.parse` of the N-Triples that rdflib writes | 2,246 (1,898–3,089) | 1.3× |
+| triples out | `rdf.to_rdflib(snapshot)` | 2,494 (2,025–4,091) |  |
+|  | rdflib parsing `rdf.serialize(snapshot)` | 4,615 (3,944–7,540) | 1.9× |
+
 ## Reproduce
 
 ```bash
@@ -3110,6 +3143,8 @@ cargo run --release --locked -p chronograph-core --example ontology_bench       
 python scripts/alignment_eval.py              # OAEI tracks; needs the installed package and rdflib, downloads 0.4 MB
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
+# Arrow tables against tuples, rdflib graphs against text (installed wheel, pyarrow and rdflib in the same environment):
+python scripts/bench_interop.py --edges 1000000 --triples 200000 --reps 5
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:
 target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sparql-bench.json
 # Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:

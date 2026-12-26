@@ -979,8 +979,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - NetworkX and PyArrow are optional and imported only by the functions that need them.
 - RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
   directed multigraphs (every triple a parallel edge keyed by its predicate), converts graphs of
-  rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping. `chronograph.sparql` queries such snapshots
-  and updates such workspaces with SPARQL 1.1, atomically; see [SPARQL](sparql.md).
+  rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping.
+  `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
+  atomically; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
   `Reasoner` is a Datalog index with the same `at(target)` rules), aligns and repairs ontologies
   and integrates them with provenance; see [Ontologies](ontology.md).
@@ -1012,10 +1013,10 @@ that order. What a cell means depends on its column:
 | `null` | not set |
 | dates, times, durations, decimals, binary data, unions, run-end encoded and extension types, maps with other keys, structs with two fields of one name, and what is nested deeper than attribute values (32 levels, 30 for parallel edges) | `TypeError`, also inside lists and structs |
 
-- Types are checked before the first row is read, so a mistake costs a stream nothing. Columns of
-  strings or integers can be dictionary-encoded or, without any value, of type `null`. Floats are no
-  weights even if they are whole: pandas makes floats of integers where a value is missing, unless
-  the column has its type `Int64`.
+- The types of both tables are checked before the first row is read. Columns of strings or integers can
+  be dictionary-encoded or, without any value, of type `null`. Floats are no weights even if they are
+  whole: pandas makes floats of integers where a value is missing, unless the column has its type
+  `Int64`.
 - A field of a struct that has no value is left out of the `dict` rather than kept as `None`: tables fill
   up all fields that any row has, so the values of one row would otherwise change when another row
   brings a new field.
