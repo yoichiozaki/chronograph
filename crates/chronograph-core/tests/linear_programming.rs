@@ -70,6 +70,35 @@ fn beale_example_terminates() {
     }
 }
 
+/// `bland_pivots` counts the pivots that Bland's rule selected. It once counted by the step just
+/// made: the 25th degenerate pivot, which Dantzig's rule had selected, and not the pivot that ends
+/// the run.
+#[test]
+fn bland_pivots_count_the_rule_that_selected_the_pivot() {
+    // maximize the sum of the variables, each at most `rhs[j]` by a row of its own: one pivot per
+    // variable in index order, of length `rhs[j]`.
+    let stats = |rhs: &[i64]| {
+        let mut lp = LinearProgram::maximize();
+        for &b in rhs {
+            let x = lp.add_variable(r(1), Some(r(0)), None).unwrap();
+            lp.add_constraint([(x, r(1))], Relation::LessEqual, r(b))
+                .unwrap();
+        }
+        let s = lp
+            .solve_with(LpOptions::new().with_float_guidance(false))
+            .unwrap();
+        assert_eq!(s.objective(), Some(&r(rhs.iter().sum())));
+        (s.stats().exact_pivots, s.stats().bland_pivots)
+    };
+    for (n, bland) in [(24, 0), (25, 0), (26, 1), (40, 15)] {
+        assert_eq!(stats(&vec![0; n]), (n as u64, bland));
+    }
+    // Five more degenerate pivots and the one that moves the objective; then Dantzig's rule again.
+    let mut rhs = vec![0; 30];
+    rhs.extend([1, 1, 1]);
+    assert_eq!(stats(&rhs), (33, 6));
+}
+
 #[test]
 fn infeasible_programs_come_with_farkas_multipliers() {
     let mut lp = LinearProgram::minimize();

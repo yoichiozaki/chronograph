@@ -100,9 +100,10 @@ problems* (2007), the idea behind QSopt_ex:
 4. Otherwise the exact simplex continues from that basis: a composite phase 1 (Wolfe's) and
    then phase 2, with Dantzig's rule and ties broken by the smallest index. After 25
    consecutive degenerate pivots it switches to Bland's rule until the objective moves again,
-   so it terminates on every input. Beale's classic example cycles under Dantzig's rule alone,
-   and a [mutation control](verification.md#mutation-controls) checks that the switch is
-   there. A singular basis is repaired by swapping in logical variables.
+   so it terminates on every input (`bland_pivots` counts the exact pivots that this rule
+   selected). Beale's classic example cycles under Dantzig's rule alone, and a
+   [mutation control](verification.md#mutation-controls) checks that the switch is there. A
+   singular basis is repaired by swapping in logical variables.
 5. The certificate is built from the final basis and checked.
 
 `float_guidance=False` skips step 2 and runs the exact simplex from the logical basis. The

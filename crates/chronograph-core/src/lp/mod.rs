@@ -166,7 +166,8 @@ pub struct LpStats {
     pub float_pivots: u64,
     /// Pivots of the exact simplex (0 when the floating-point basis was exactly optimal).
     pub exact_pivots: u64,
-    /// Exact pivots made under Bland's rule (after a run of degenerate pivots).
+    /// Exact pivots that Bland's rule selected (it takes over after 25 degenerate pivots in a row,
+    /// until the objective moves again).
     pub bland_pivots: u64,
     /// Basis factorizations, both engines.
     pub factorizations: u64,

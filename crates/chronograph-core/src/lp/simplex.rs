@@ -555,6 +555,10 @@ impl<'a, T: Num> Simplex<'a, T> {
 
     fn pivot(&mut self, q: usize, dir: i8, alpha: &[T], t: &T, leave: Option<(usize, bool)>) {
         self.work.pivots += 1;
+        // The rule that selected this pivot; the step below decides the rule of the next one.
+        if self.bland {
+            self.work.bland += 1;
+        }
         let degenerate = if T::EXACT {
             t.is_zero()
         } else {
@@ -569,9 +573,6 @@ impl<'a, T: Num> Simplex<'a, T> {
         } else {
             self.degenerate_run = 0;
             self.bland = false;
-        }
-        if self.bland {
-            self.work.bland += 1;
         }
         if !t.is_zero() {
             let step = if dir > 0 { t.clone() } else { t.neg() };
