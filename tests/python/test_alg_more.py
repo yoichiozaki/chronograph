@@ -7,6 +7,7 @@ import itertools
 import math
 import random
 import unittest
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 import chronograph as cg
@@ -545,6 +546,29 @@ class MiscTests(OracleCase):
             alg.linear_sum_assignment([[1.0, 2.0], [3.0]])
         with self.assertRaises(cg.InvalidValueError):
             alg.linear_sum_assignment([[math.inf]])
+
+    def test_linear_sum_assignment_compares_totals_exactly(self) -> None:
+        # Costs were scaled down by a common factor, which rounded the small ones to 0.
+        self.assertEqual(alg.linear_sum_assignment([[1e-30, 0.0, 1e308]]), ([0], [1]))
+        self.assertEqual(alg.linear_sum_assignment([[-1e-30, 0.0, -1e308]], maximize=True), ([0], [1]))
+        rng = random.Random(281)
+        pool = [m * 2.0**e for e in (-1060, -500, -30, 0, 30, 500, 1020) for m in (-3, -1, 1, 2, 3)] + [0.0]
+        for case in range(150):
+            rows, cols = rng.randint(1, 4), rng.randint(1, 5)
+            few = rng.sample(pool, 4)
+            cost = [[rng.choice(few) + rng.choice([0.0, 1.0]) for _ in range(cols)] for _ in range(rows)]
+            exact = [[Fraction(x) for x in row] for row in cost]
+            for maximize in (False, True):
+                with self.subTest(case=case, maximize=maximize):
+                    r, c = alg.linear_sum_assignment(cost, maximize=maximize)
+                    self.assertEqual((len(set(r)), len(set(c))), (min(rows, cols), min(rows, cols)))
+                    short, long = sorted((rows, cols))
+                    totals = (
+                        sum(exact[i][j] if rows <= cols else exact[j][i] for i, j in enumerate(p))
+                        for p in itertools.permutations(range(long), short)
+                    )
+                    best = max(totals) if maximize else min(totals)
+                    self.assertEqual(sum(exact[i][j] for i, j in zip(r, c, strict=True)), best)
 
     def test_neighborhood_function(self) -> None:
         for directed in (False, True):

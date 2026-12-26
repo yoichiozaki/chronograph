@@ -327,7 +327,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `is_bipartite`, `bipartite_color`, `is_bipartite_node_set`, `bipartite_sets`, `bipartite_density` | Two-coloring | `O(n + m)` |
 | `bipartite_projected_graph` | Shared neighbors counted per node of `nodes` (a new snapshot) | `O(Σ d(x)^2 + p log p)` over the other side's nodes `x`, for `p` projected edges (a star projects to a clique) |
 | `hopcroft_karp_matching`, `bipartite_vertex_cover`, `minimum_weight_full_matching` | Hopcroft–Karp; König's theorem; successive shortest paths with potentials | `O(m √n)`; `O(n m log n)` |
-| `linear_sum_assignment` | Hungarian algorithm on a cost matrix (SciPy's interface) | `O(r^2 c)` |
+| `linear_sum_assignment` | Hungarian algorithm on a matrix of floats (SciPy's interface). Totals are compared exactly, as integers that count the lowest bit of any cost, so small costs next to large ones decide as they should; SciPy adds floats | `O(r^2 c)` |
 | `maximal_independent_set`, `maximum_independent_set`, `minimum_vertex_cover`, `approximate_vertex_cover`, `is_vertex_cover`, `is_independent_set` | Seeded greedy; exact via the complement's maximum clique; local-ratio 2-approximation | exact: exponential |
 | `dominating_set`, `approximate_dominating_set`, `is_dominating_set` | Greedy; NetworkX 3.7's greedy set cover | `O(n m)` |
 

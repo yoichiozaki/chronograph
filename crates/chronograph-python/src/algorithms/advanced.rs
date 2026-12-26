@@ -708,7 +708,8 @@ fn max_weight_clique<'py>(
     .to_py(py)
 }
 
-/// ``(row_ind, col_ind)`` of an optimal assignment for a cost matrix (SciPy semantics).
+/// ``(row_ind, col_ind)`` of an optimal assignment for a cost matrix (SciPy semantics). Total
+/// costs are compared exactly, whatever the magnitudes of the costs.
 #[pyfunction]
 #[pyo3(signature = (cost, *, maximize = false))]
 fn linear_sum_assignment<'py>(py: Python<'py>, cost: Vec<Vec<f64>>, maximize: bool) -> Out<'py> {
