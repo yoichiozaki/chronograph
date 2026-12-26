@@ -1779,8 +1779,8 @@ impl Repository {
     /// Its own commits are those after `base` on the line of parents that leads to `snapshot`, as
     /// far as the tip's history does not hold them; if `snapshot` does not descend from `base` (a
     /// merge into another branch, say), those after the newest one that the tip's history holds.
-    /// A merge among them still records what it merged. If `snapshot` holds the tip already,
-    /// because its writer has merged it, there is nothing to replay. Commits are compared by their
+    /// A merge among them is made again and still records what it merged. If `snapshot` holds the tip
+    /// already, because its writer has merged it, there is nothing to replay. Commits are compared by their
     /// IDs, so it does not matter which in-memory version of a commit `snapshot` was built from.
     /// Returns the published version (`snapshot` itself, or its replay on the version of the tip
     /// that this handle loads).

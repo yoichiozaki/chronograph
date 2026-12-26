@@ -642,3 +642,136 @@ fn merges_equal_their_definition() {
     );
     assert!(unexplained * 100 < merges, "{counts:?}");
 }
+
+/// What two branches do in every round, besides a commit of each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Habit {
+    /// `main` merges `dev`.
+    OneWay,
+    /// So does `dev` afterwards with `main`.
+    InTurn,
+    /// Both at the same time: neither merge contains the other one.
+    Crossed,
+    /// `main` merges `dev`, and both merge a third branch.
+    Shared,
+}
+
+/// Two branches after `n` rounds, with a commit each since then.
+fn rounds(habit: Habit, n: i64) -> [Snapshot; 2] {
+    let commit = |on: &Snapshot, node: &str, i: i64| {
+        let mut w = on.branch();
+        w.set_node_attr(node, "k", i).unwrap();
+        w.commit("commit")
+    };
+    let mut g = Graph::directed();
+    g.add_nodes(["main", "dev", "fixes"]).unwrap();
+    let root = g.commit("root");
+    let (mut main, mut dev, mut fixes) = (root.clone(), root.clone(), root);
+    for i in 1..=n {
+        main = commit(&main, "main", i);
+        dev = commit(&dev, "dev", i);
+        let merged = merge(&main, &dev, "dev into main").unwrap();
+        match habit {
+            Habit::OneWay => {}
+            Habit::InTurn => dev = merge(&dev, &merged, "main into dev").unwrap(),
+            Habit::Crossed => dev = merge(&dev, &main, "main into dev").unwrap(),
+            Habit::Shared => {
+                fixes = commit(&fixes, "fixes", i);
+                dev = merge(&dev, &fixes, "fixes into dev").unwrap();
+            }
+        }
+        main = match habit {
+            Habit::Shared => merge(&merged, &fixes, "fixes into main").unwrap(),
+            _ => merged,
+        };
+    }
+    [commit(&main, "main", -1), commit(&dev, "dev", -1)]
+}
+
+/// The versions visited and links followed since the last call.
+fn taken() -> usize {
+    let counters = [
+        &VERSIONS_SEARCHED,
+        &work::LINKS_FOLLOWED,
+        &work::PATH_ENTRIES,
+    ];
+    counters.into_iter().map(work::take).sum()
+}
+
+#[test]
+fn a_merge_takes_the_same_work_after_any_number_of_merges() {
+    let work = |[main, dev]: [Snapshot; 2]| {
+        taken();
+        let merged = merge(&main, &dev, "merge").unwrap();
+        let work = taken();
+        let values = ["main", "dev"].map(|node| merged.node_attr(node, "k").unwrap());
+        assert_eq!(values, [Some(Value::Int(-1)), Some(Value::Int(-1))]);
+        work
+    };
+    // From a repository, a merge has to be known as one again.
+    let reload = |versions: [Snapshot; 2]| {
+        let dir = TempDir::new();
+        let repo = Repository::init(dir.0.join("repo")).unwrap();
+        let ids = versions.map(|v| repo.store(&v).unwrap());
+        let repo = Repository::open(repo.path()).unwrap();
+        ids.map(|id| repo.load(id).unwrap())
+    };
+    for habit in [Habit::OneWay, Habit::InTurn, Habit::Crossed, Habit::Shared] {
+        let [few, many] = [40, 400].map(|n| work(rounds(habit, n)));
+        let loaded = work(reload(rounds(habit, 40)));
+        let all = [few, many, loaded];
+        assert!(
+            few == many && loaded < few + 5 && few < 250,
+            "{habit:?}: {all:?}"
+        );
+    }
+}
+
+/// In every round, `main` changes an element, `dev` changes it and changes it back, and both merge each
+/// other. That `dev` has the old value can only be seen through all rounds before.
+#[test]
+fn the_search_for_a_base_ends_after_some_rounds() {
+    let small = std::thread::Builder::new().stack_size(512 << 10);
+    let search = small.spawn(|| {
+        let commit = |on: &Snapshot, value: i64| {
+            let mut w = on.branch();
+            w.set_node_attr("a", "k", value).unwrap();
+            w.commit("commit")
+        };
+        let mut g = Graph::directed();
+        g.add_node("a").unwrap();
+        g.set_node_attr("a", "k", 0).unwrap();
+        let root = g.commit("root");
+        let (mut main, mut dev) = (root.clone(), root);
+        for round in 1.. {
+            main = commit(&main, round);
+            dev = commit(&commit(&dev, -1), round - 1);
+            let merged = [merge(&main, &dev, ""), merge(&dev, &main, "")];
+            let [Ok(ours), Ok(theirs)] = merged else {
+                return (round, merged.map(|m| m.unwrap_err()));
+            };
+            assert_eq!(content(&ours), content(&theirs));
+            assert_eq!(ours.node_attr("a", "k").unwrap(), Some(Value::Int(round)));
+            (main, dev) = (ours, theirs);
+        }
+        unreachable!("the merges above end with a conflict")
+    });
+    let (round, errors) = search.unwrap().join().unwrap();
+    let limit = super::MAX_PAIRS as i64;
+    assert!((limit..limit + 5).contains(&round), "{round}");
+    // Then it is a conflict, from a value that neither side has.
+    for error in errors {
+        let Error::MergeConflict(conflicts) = error else {
+            panic!("{error}");
+        };
+        let [
+            Conflict::Attribute {
+                base, ours, theirs, ..
+            },
+        ] = &conflicts[..]
+        else {
+            panic!("{conflicts:?}");
+        };
+        assert!(base != ours && base != theirs && ours != theirs);
+    }
+}

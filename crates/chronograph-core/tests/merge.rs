@@ -5,7 +5,7 @@ mod common;
 
 use chronograph_core::{
     Conflict, Error, Graph, GraphDiff, Snapshot, common_ancestor, diff, diff_since_common_ancestor,
-    merge,
+    merge, merge_bases, merge_changes, revert,
 };
 use common::{Model, Rng, content, model_content, three_way};
 
@@ -265,6 +265,121 @@ fn ancestors_descendants_and_repeated_application() {
         merge(&base, &Graph::directed().commit(""), "").unwrap_err(),
         Error::UnrelatedLineage
     );
+}
+
+fn conflict(base: Option<u64>, ours: Option<u64>, theirs: Option<u64>) -> Vec<Conflict> {
+    vec![Conflict::Edge {
+        u: "a".into(),
+        v: "b".into(),
+        base,
+        ours,
+        theirs,
+    }]
+}
+
+/// `on` with another weight of the edge from `a` to `b`.
+fn weigh(on: &Snapshot, weight: u64) -> Snapshot {
+    let mut w = on.branch();
+    w.set_weight("a", "b", weight).unwrap();
+    w.commit(&format!("weight {weight}"))
+}
+
+#[test]
+fn a_branch_merged_again_brings_only_what_is_new() {
+    let root = base(); // the edge from `a` to `b` has the weight 1
+    let first = weigh(&root, 2);
+    let mut ours = root.branch();
+    ours.add_node("mine").unwrap();
+    let merged = merge(&ours.commit("ours"), &first, "merge the first part").unwrap();
+    assert_eq!(merge_bases(&merged, &first), Ok(vec![first.version_id()]));
+
+    // Undone since: that stays, and the rest comes.
+    let undone = revert(&merged, first.version_id(), "not this").unwrap();
+    let mut theirs = first.branch();
+    theirs.add_node("later").unwrap();
+    let second = theirs.commit("second part");
+    let changes = merge_changes(&undone, &second).unwrap();
+    assert_eq!(
+        (&changes.added_nodes[..], changes.len()),
+        (&["later".into()][..], 1)
+    );
+    let again = merge(&undone, &second, "merge the second part").unwrap();
+    assert_eq!(again.weight("a", "b"), Ok(1));
+    assert!(again.has_node("later"));
+    assert_eq!(diff(&undone, &again), Ok(changes));
+    // To have it after all, the undoing is undone.
+    let after_all = revert(&again, undone.version_id(), "this after all").unwrap();
+    assert_eq!(after_all.weight("a", "b"), Ok(2));
+
+    // Changed by the branch alone since: that is no conflict. It is one if `ours` has undone it.
+    let third = weigh(&second, 3);
+    let latest = merge(&merged, &third, "merge the third part").unwrap();
+    assert_eq!(latest.weight("a", "b"), Ok(3));
+    let error = merge(&undone, &third, "").unwrap_err();
+    assert_eq!(conflicts(error), conflict(Some(2), Some(1), Some(3)));
+
+    // The functions that follow the parents are what they were.
+    assert_eq!(common_ancestor(&merged, &third), Ok(root.version_id()));
+    let since = diff_since_common_ancestor(&merged, &third).unwrap();
+    assert_eq!(since.weight_changes, [("a".into(), "b".into(), 1, 3)]);
+}
+
+#[test]
+fn branches_that_merged_each_other_start_from_the_latest_change() {
+    let root = base();
+    let mut other = root.branch();
+    other.add_node("x").unwrap();
+    let (left, right) = (weigh(&root, 2), other.commit("another change"));
+    // Neither of these contains the other one.
+    let ours = merge(&left, &right, "right into left").unwrap();
+    let theirs = merge(&right, &left, "left into right").unwrap();
+    assert_eq!(content(&ours), content(&theirs));
+    let bases = vec![right.version_id(), left.version_id()];
+    assert_eq!(merge_bases(&ours, &theirs), Ok(bases));
+    assert!(merge_changes(&ours, &theirs).unwrap().is_empty());
+
+    // The weight comes from `left`; `right` has an older one, which does not count.
+    let weight = |a: &Snapshot, b: &Snapshot| merge(a, b, "").and_then(|m| m.weight("a", "b"));
+    assert_eq!(weight(&weigh(&ours, 3), &theirs), Ok(3));
+    assert_eq!(weight(&ours, &weigh(&theirs, 3)), Ok(3));
+    // Undoing the change is a change, too, although `right` has this value.
+    let undone = revert(&ours, left.version_id(), "").unwrap();
+    assert_eq!(weight(&undone, &theirs), Ok(1));
+    let error = merge(&undone, &weigh(&theirs, 3), "").unwrap_err();
+    assert_eq!(conflicts(error), conflict(Some(2), Some(1), Some(3)));
+
+    // Both have changed it, and each branch takes the weight of the other one: there is none that
+    // they started from. The conflict names the last one that they had in common.
+    let (left, right) = (weigh(&ours, 5), weigh(&theirs, 7));
+    let ours = merge(&weigh(&left, 7), &right, "right into left").unwrap();
+    let theirs = merge(&weigh(&right, 5), &left, "left into right").unwrap();
+    let error = merge(&ours, &theirs, "").unwrap_err();
+    assert_eq!(conflicts(error), conflict(Some(2), Some(7), Some(5)));
+    let changes = merge_changes(&ours, &theirs).unwrap();
+    assert_eq!(changes.weight_changes, [("a".into(), "b".into(), 2, 5)]);
+    let error = ours.branch().apply_diff(&changes).unwrap_err();
+    assert_eq!(conflicts(error), conflict(Some(2), Some(7), Some(5)));
+    // With the same weight on both sides, they merge again.
+    assert_eq!(weight(&weigh(&ours, 5), &theirs), Ok(5));
+}
+
+#[test]
+fn merge_bases_of_versions_that_are_one_line_or_unrelated() {
+    let root = base();
+    let child = weigh(&root, 2);
+    for (a, b) in [(&root, &child), (&child, &root), (&root, &root)] {
+        assert_eq!(merge_bases(a, b), Ok(vec![root.version_id()]));
+    }
+    assert_eq!(merge_changes(&root, &child), diff(&root, &child));
+    assert_eq!(merge_changes(&child, &root), Ok(GraphDiff::default()));
+    let strangers = [Graph::directed().commit(""), root.without_history()];
+    for stranger in &strangers {
+        assert_eq!(merge_bases(&child, stranger), Err(Error::UnrelatedLineage));
+        assert_eq!(
+            merge_changes(&child, stranger),
+            Err(Error::UnrelatedLineage)
+        );
+    }
 }
 
 #[test]

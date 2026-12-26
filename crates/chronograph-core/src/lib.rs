@@ -11,7 +11,8 @@
 //!   branched in `O(1)`. Lineage queries: [`Snapshot::history`], [`Snapshot::is_ancestor_of`],
 //!   [`common_ancestor`].
 //! * **Changes**: [`diff`] (net structural difference of any two versions),
-//!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`].
+//!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`],
+//!   [`merge_changes`] (what a merge would change).
 //! * **Incremental indexes**: [`ShortestPaths`] (single source, or single target with
 //!   [`Direction::Reverse`]) and [`Components`] (undirected or weak connectivity) move to
 //!   descendant versions with `at()`. [`UpdatePolicy::Conservative`] (default) repairs

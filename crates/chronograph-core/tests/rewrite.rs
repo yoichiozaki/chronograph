@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chronograph_core::{
-    Conflict, Error, Graph, GraphDiff, Snapshot, Value, amend, diff, merge, merge_at, rebase,
-    revert,
+    Conflict, Error, Graph, GraphDiff, Snapshot, Value, amend, diff, merge, merge_at, merge_bases,
+    rebase, revert,
 };
 use common::Rng;
 use proptest::prelude::*;
@@ -164,6 +164,106 @@ fn rebase_replays_commits_in_order() {
         rebase(&f3, &unrelated).unwrap_err(),
         Error::UnrelatedLineage
     );
+}
+
+/// `on` with the value `k` of one of the nodes a, b, c and d.
+fn set(on: &Snapshot, node: &str, value: i64) -> Snapshot {
+    let mut w = on.branch();
+    w.set_node_attr(node, "k", value).unwrap();
+    w.commit(&format!("{node} = {value}"))
+}
+
+fn values(s: &Snapshot) -> [Option<i64>; 4] {
+    ["a", "b", "c", "d"].map(|node| match s.node_attr(node, "k").unwrap() {
+        Some(Value::Int(value)) => Some(value),
+        None => None,
+        other => panic!("{other:?}"),
+    })
+}
+
+fn messages(s: &Snapshot) -> Vec<String> {
+    s.timeline().iter().map(|e| e.2.to_string()).collect()
+}
+
+#[test]
+fn rebase_leaves_out_what_the_new_base_has_merged() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    let root = g.commit("root");
+    let first = set(&root, "a", 1);
+    let second = set(&first, "b", 1);
+    let main = merge(&set(&root, "c", 1), &first, "merge the first part").unwrap();
+    let undone = revert(&main, first.version_id(), "not this").unwrap();
+    // The first part has been undone since, and stays so.
+    let moved = rebase(&second, &undone).unwrap();
+    assert_eq!(moved.parent_id(), Some(undone.version_id()));
+    assert_eq!(moved.message(), "b = 1");
+    assert_eq!(values(&moved), [None, Some(1), Some(1), None]);
+    // Nothing is left if all of it has been merged.
+    let all = merge(&main, &second, "merge the rest").unwrap();
+    assert!(rebase(&second, &all).unwrap().same_version(&all));
+}
+
+#[test]
+fn rebase_and_amend_make_merges_again() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    let root = g.commit("root");
+    let old = set(&root, "c", 1);
+    let new = set(&old, "c", 2);
+    let merged = merge(&set(&root, "a", 1), &old, "merge the old base").unwrap();
+    let feature = set(&merged, "b", 1);
+    // The new base has the change of the merge already, and a later one of the same value.
+    let moved = rebase(&feature, &new).unwrap();
+    let expected = [
+        "root",
+        "c = 1",
+        "c = 2",
+        "a = 1",
+        "merge the old base",
+        "b = 1",
+    ];
+    assert_eq!(messages(&moved), expected);
+    assert_eq!(values(&moved), [Some(1), Some(1), Some(2), None]);
+    // On a base without it, the merge brings what it brought, and what it merged stays known.
+    let moved = rebase(&feature, &set(&root, "d", 1)).unwrap();
+    assert_eq!(values(&moved), [Some(1), Some(1), Some(1), Some(1)]);
+    assert_eq!(merge_bases(&moved, &new), Ok(vec![old.version_id()]));
+
+    // The branch that is replayed has been merged itself before: its first commit is known to the
+    // merged version, although the new base has only a copy of it.
+    let first = set(&root, "a", 1);
+    let main = merge(&old, &first, "merge the first part").unwrap();
+    let feature = merge(&set(&first, "a", 2), &main, "merge main").unwrap();
+    let moved = rebase(&feature, &set(&root, "d", 1)).unwrap();
+    assert_eq!(values(&moved), [Some(2), None, Some(1), Some(1)]);
+
+    // A correction of what both sides of a merge began with.
+    let start = set(&root, "a", 1);
+    let side = set(&start, "b", 1);
+    let merged = merge(&set(&start, "c", 1), &side, "merge the side").unwrap();
+    let wrong = (
+        "a".into(),
+        "k".into(),
+        Some(Value::Int(1)),
+        Some(Value::Int(5)),
+    );
+    let correction = GraphDiff {
+        node_attr_changes: vec![wrong],
+        ..GraphDiff::default()
+    };
+    let fixed = amend(
+        &set(&merged, "d", 1),
+        start.version_id(),
+        &correction,
+        "fix",
+    )
+    .unwrap();
+    let expected = ["root", "a = 1", "fix", "c = 1", "merge the side", "d = 1"];
+    assert_eq!(messages(&fixed), expected);
+    assert_eq!(values(&fixed), [Some(5), Some(1), Some(1), Some(1)]);
+    let later = merge(&fixed, &set(&side, "b", 2), "merge the side again").unwrap();
+    assert_eq!(values(&later), [Some(5), Some(2), Some(1), Some(1)]);
 }
 
 #[test]

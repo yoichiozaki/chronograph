@@ -13,11 +13,15 @@ use crate::graph::{Graph, Merging, Snapshot};
 use crate::merge::merge_with;
 use crate::version::{VersionId, VersionMeta, contained, line_beyond};
 
-/// Replays the commits made on `snapshot` since its lowest common ancestor with `onto` on top of
-/// `onto`, oldest first. Each commit's own changes are applied with the three-way rule of
-/// [`crate::Graph::apply_diff`] and committed with its original message and timestamp; a
-/// replayed merge commit records the version the original merged (see [`revert`]). Returns
-/// the new tip, or `onto` itself when there is nothing to replay. [`Error::ReplayConflict`]
+/// Replays the commits of `snapshot` that `onto` does not contain on top of `onto`, oldest first:
+/// those after the lowest common ancestor of the two, without the ones that `onto` has got through a
+/// merge. Each commit's own changes are applied with the three-way rule of
+/// [`crate::Graph::apply_diff`] and committed with its original message and timestamp. A merge is
+/// made again, with the version that the original merged: it brings what neither the original nor
+/// the new history had of that version before ([`crate::merge()`]). A merge from a repository whose
+/// content is not what a merge gives keeps its own changes, like any other commit.
+///
+/// Returns the new tip, or `onto` itself when there is nothing to replay. [`Error::ReplayConflict`]
 /// names the first commit that does not apply; `InvalidArgument` if a replayed timestamp would be
 /// earlier than the time of the version it now follows; `UnrelatedLineage` across lineages.
 ///

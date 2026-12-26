@@ -91,6 +91,9 @@ trait Kind {
     fn compare(a: &Self::Value, b: &Self::Value) -> Ordering;
 }
 
+/// One element with its value before a change and after it.
+type Net<K> = (<K as Kind>::Key, <K as Kind>::Value, <K as Kind>::Value);
+
 struct Nodes;
 struct Weights;
 struct NodeAttrs;
@@ -245,7 +248,7 @@ impl Incoming {
 
     /// The same without the changes that `ours` has already.
     pub(crate) fn beyond(mut self, ours: &Snapshot) -> Self {
-        fn retain<K: Kind>(ours: &Snapshot, nets: &mut Vec<(K::Key, K::Value, K::Value)>) {
+        fn retain<K: Kind>(ours: &Snapshot, nets: &mut Vec<Net<K>>) {
             let names = ours.names();
             nets.retain(|(key, _, after)| K::value(ours, &names, key) != *after);
         }
@@ -334,12 +337,10 @@ pub(crate) fn incoming(
 
 /// What changes of the records of a multigraph `ours` make of its projected edges: the weight of a
 /// pair is the smallest one of its parallel edges.
-fn projected(
-    ours: &Snapshot,
-    records: &[(<EdgeAttrs as Kind>::Key, Option<Value>, Option<Value>)],
-) -> Vec<((Handle, Handle), Option<u64>, Option<u64>)> {
+fn projected(ours: &Snapshot, records: &[Net<EdgeAttrs>]) -> Vec<Net<Weights>> {
+    type Parallel<'k> = HashMap<&'k str, [Option<u64>; 2]>;
     let weight = |record: &Value| decode_record(record).map(|(weight, _)| weight);
-    let mut pairs: HashMap<(Handle, Handle), HashMap<&str, [Option<u64>; 2]>> = HashMap::new();
+    let mut pairs: HashMap<(Handle, Handle), Parallel<'_>> = HashMap::new();
     for ((pair, key), before, after) in records {
         let weights = [before, after].map(|record| record.as_ref().and_then(weight));
         pairs.entry(*pair).or_default().insert(key, weights);
@@ -606,7 +607,7 @@ impl<'a> ByElement<'a> {
 
     /// The elements in which the sides can differ although `ours` has not changed them, with their
     /// values there and in `theirs`.
-    fn differing<K: Kind>(&self) -> Vec<(K::Key, K::Value, K::Value)> {
+    fn differing<K: Kind>(&self) -> Vec<Net<K>> {
         if let Some([to_ours, to_theirs]) = &self.ways {
             return resolve_sides(K::composed(to_ours), K::composed(to_theirs));
         }
@@ -624,7 +625,7 @@ impl<'a> ByElement<'a> {
 
     /// The elements that the merge changes in `ours`, or cannot decide: `(element, base, value in
     /// theirs)`.
-    fn settle<K: Kind>(&mut self) -> Vec<(K::Key, K::Value, K::Value)> {
+    fn settle<K: Kind>(&mut self) -> Vec<Net<K>> {
         let mut changes = Vec::new();
         for (key, now, after) in self.differing::<K>() {
             if let Some(base) = self.base_of_change::<K>(&key, &now, &after) {
