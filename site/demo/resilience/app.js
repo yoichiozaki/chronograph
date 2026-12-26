@@ -549,7 +549,7 @@ import * as T from "./timeline.js";
   }
 
   function laneTip(l) {
-    const crit = l.critical[0] ? `<br>in every minimum cut of ${fmt(l.critical[0])} events` : "";
+    const crit = l.critical[0] ? `<br>in every minimum cut of ${T.plural(l.critical[0], "event")}` : "";
     const cap = l.present ? `${fmt(l.capacity)} pallets/day · ${fmt(l.minutes)} min` : "not in the current network";
     return `<b>${esc(laneName(l.u, l.v))}</b><br>${esc(kindLabel(l.kind))} · ${cap}${crit}<br><span style="opacity:.75">click for history</span>`;
   }
@@ -617,7 +617,7 @@ import * as T from "./timeline.js";
         const v = s.values[i];
         const h = v ? Math.max(1.5, Math.sqrt(v / max) * H) : 0;
         const x = 8 + i * bw + j * w;
-        out += `<rect class="bar ${s.cls || ""}" x="${x}" y="${H + top - h}" width="${w - 1}" height="${h}"><title>${esc(s.name)}: ${fmt(v)} events (${labels[i]})</title></rect>`;
+        out += `<rect class="bar ${s.cls || ""}" x="${x}" y="${H + top - h}" width="${w - 1}" height="${h}"><title>${esc(s.name)}: ${T.plural(v, "event")} (${labels[i]})</title></rect>`;
         out += `<text class="val" x="${x + w / 2}" y="${H + top - h - 3}" text-anchor="middle">${v ? fmt(v) : ""}</text>`;
       });
       out += `<text x="${8 + i * bw + (bw - 8) / 2}" y="${H + top + 14}" text-anchor="middle">${esc(labels[i])}</text>`;
@@ -1189,9 +1189,9 @@ import * as T from "./timeline.js";
       under = `<h3>Under the hood</h3>
         <p class="small">Branch <code>${esc(det.version_id)}</code> of version <code>${esc(det.parent_version_id)}</code>
           (time layer <code>${esc(det.time_version_id)}</code>), content digest <code>${esc(det.content_digest)}…</code>.
-          <code>Paths.diff</code> reported ${fmt(det.changed_distances)} changed distances, ${fmt(det.slower_points)} of them delivery points
+          <code>Paths.diff</code> reported ${T.plural(det.changed_distances, "changed distance")}, ${fmt(det.slower_points)} of them delivery points
           that became slower; the time layer split into ${fmt(det.fragments)} fragment${det.fragments === 1 ? "" : "s"}.</p>
-        ${det.bottlenecks.length || det.bottleneck_local ? `<p class="small"><b>Lanes in every minimum cut</b> (trunk and depot lanes): ${names(det.bottlenecks) || "none"}${det.bottleneck_local ? ` and ${fmt(det.bottleneck_local)} last-mile lanes` : ""}.
+        ${det.bottlenecks.length || det.bottleneck_local ? `<p class="small"><b>Lanes in every minimum cut</b> (trunk and depot lanes): ${names(det.bottlenecks) || "none"}${det.bottleneck_local ? ` and ${T.plural(det.bottleneck_local, "last-mile lane")}` : ""}.
           ${det.cut_unique ? "The minimum cut is unique." : `The minimum cut is not unique${det.other_cut_lanes.length ? `; these lanes lie in some minimum cut but not in all: ${names(det.other_cut_lanes)}` : ""}.`}</p>` : ""}
         <h3>Recovery</h3>
         <p class="muted small">Each checkpoint is a branch of the one before with the repairs completed since; the flow and path indexes follow the chain with <code>at()</code>. Fully repaired on day ${fmt(det.recovery.at(-1)[0])}.</p>
@@ -1213,9 +1213,9 @@ import * as T from "./timeline.js";
         ${stat(fmt(e.lost), "lost pallet-days", e.shortDays ? `short for ${fmt(e.shortDays)} day${e.shortDays === 1 ? "" : "s"}` : "")}
         ${stat(fmt(e.lostAfter), "lost after the plan", signed(e.lostAfter - e.lost))}
       </div>
-      <p class="small"><b>${fmt(failedTrunk.length)} trunk lanes failed</b>${failedTrunk.length ? `: ${names(failedTrunk)}` : ""}${degradedTrunk.length ? `; <b>${fmt(degradedTrunk.length)} degraded</b>: ${names(degradedTrunk)}` : ""}.
-        Local network: ${fmt(failedLocal)} lanes failed, ${fmt(degradedLocal)} degraded${e.outages.length ? `; <b>${fmt(e.outages.length)} sites down</b>: ${e.outages.map((i) => esc(siteName(sites[i].id))).join(", ")}` : ""}.</p>
-      ${e.isoPoints.length ? `<p class="small"><b>${fmt(e.isoPoints.length)} delivery points cut off</b>: ${Object.entries(isoByPref).sort((a, b) => b[1] - a[1]).map(([p, d]) => `${esc(p)} ${fmt(d)}`).join(", ")} pallets/day.</p>` : ""}
+      <p class="small"><b>${T.plural(failedTrunk.length, "trunk lane")} failed</b>${failedTrunk.length ? `: ${names(failedTrunk)}` : ""}${degradedTrunk.length ? `; <b>${fmt(degradedTrunk.length)} degraded</b>: ${names(degradedTrunk)}` : ""}.
+        Local network: ${T.plural(failedLocal, "lane")} failed, ${fmt(degradedLocal)} degraded${e.outages.length ? `; <b>${T.plural(e.outages.length, "site")} down</b>: ${e.outages.map((i) => esc(siteName(sites[i].id))).join(", ")}` : ""}.</p>
+      ${e.isoPoints.length ? `<p class="small"><b>${T.plural(e.isoPoints.length, "delivery point")} cut off</b>: ${Object.entries(isoByPref).sort((a, b) => b[1] - a[1]).map(([p, d]) => `${esc(p)} ${fmt(d)}`).join(", ")} pallets/day.</p>` : ""}
       ${under}</div>`;
     wireLaneLinks($("event-detail"));
     watchFrames($("event-detail"));
@@ -1262,7 +1262,7 @@ import * as T from "./timeline.js";
       }
       if (demandRows.length) {
         const a = demandRows.reduce((s, r) => s + (r[3] || 0), 0), b = demandRows.reduce((s, r) => s + (r[4] || 0), 0);
-        rows.push(`<tr><td>demand of ${fmt(demandRows.length)} delivery points</td><td>${fmt(a)} → ${fmt(b)} pallets/day</td></tr>`);
+        rows.push(`<tr><td>demand of ${T.plural(demandRows.length, "delivery point")}</td><td>${fmt(a)} → ${fmt(b)} pallets/day</td></tr>`);
       }
       const sitesChanged = [
         ...q.changes.added_sites.map((s) => `<tr><td>${esc(siteName(s))}</td><td>+ site</td></tr>`),
@@ -1525,7 +1525,7 @@ import * as T from "./timeline.js";
           ${stat(fmt(s.events), "reference events", "the worst ones and the worst of each kind")}
           ${stat(`${fmt(s.mean_single, 1)} → ${fmt(s.mean_multi, 1)}`, "mean unserved", "one commodity → families, pallets/day")}
           ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt(s.max_gap, s.max_gap % 1 ? 1 : 0)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
-          ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${fmt(s.worse_after)} events still worse`)}
+          ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${T.plural(s.worse_after, "event")} still worse`)}
         </div>
       </div>
       <div class="box">

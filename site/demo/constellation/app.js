@@ -511,7 +511,7 @@ function drawNumbers() {
   write($("memory"), `${Math.round(frame.memory / 1e6)}\u00a0MB`);
   $("checked").classList.toggle("wrong", stats.wrong > 0);
   if (stats.wrong) write($("checked"), `${number.format(stats.wrong)} latencies differ from a fresh computation.`);
-  else write($("checked"), stats.checks && mode !== "refresh" ? `Compared ${number.format(stats.checks)} times with a fresh computation: no difference.` : "");
+  else write($("checked"), stats.checks && mode !== "refresh" ? `Compared ${stats.checks === 1 ? "once" : `${number.format(stats.checks)} times`} with a fresh computation: no difference.` : "");
 
   const pace = frame.achieved >= 9.95 ? frame.achieved.toFixed(0) : frame.achieved.toFixed(1);
   const full = frame.speed >= 1000;
@@ -531,8 +531,8 @@ function drawNumbers() {
     write($("mode-note"), "Just as exact, but every change takes ", cost ?? "as long as a table from scratch", ". The network runs at ", strong(`${pace}×`), slow ? ` instead of ${frame.speed}×.` : ".");
   } else {
     const { cut, share } = frame.outage;
-    const [are, until] = frame.live ? [" are cut off now, ", " on average."] : [" were cut off at this moment, ", " on average until then."];
-    write($("mode-note"), "Until the next refresh, links on its routes disappear. ", strong(`${cut} of ${earth.cities.length - 1} cities`), are, strong(`${(100 * share).toFixed(0)}%`), until);
+    const [be, until] = frame.live ? [cut === 1 ? "is" : "are", " on average."] : [cut === 1 ? "was" : "were", " on average until then."];
+    write($("mode-note"), "Until the next refresh, links on its routes disappear. ", strong(`${cut} of ${earth.cities.length - 1} cities`), ` ${be} cut off ${frame.live ? "now" : "at this moment"}, `, strong(`${(100 * share).toFixed(0)}%`), until);
   }
 
   for (const element of all("[data-source]")) write(element, nameOf(frame.source));

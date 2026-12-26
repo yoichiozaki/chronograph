@@ -227,6 +227,13 @@ await browserChecks(page, async (t) => {
   await key("ArrowRight");
   check("its rounds build one project at a time", (await text("#clock")) === "Round 1" && (await built()) === 1 && (await evaluate(`document.querySelectorAll("#map .lane.chosen:not(.hit)").length`)) > 0);
 
+  // One of something is not called several.
+  const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);
+  const single = report.events.rows.find((row) => row[column.failed].filter(trunk).length === 1);
+  await press("#tab-events");
+  await press(`[data-event="${single[column.id]}"]`);
+  check("a single lane that fails is one lane", /\b1 trunk lane failed: /.test(await text("#event-detail")), (await text("#event-detail")).match(/\S+ trunk lanes? failed/)?.[0]);
+
   // Views without a time axis have no transport and an empty canvas.
   for (const tab of ["risk", "annual", "families", "engine"]) {
     await press(`#tab-${tab}`);

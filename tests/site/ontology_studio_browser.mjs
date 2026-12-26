@@ -142,6 +142,7 @@ await browserChecks(page, async (t) => {
   await click("run-query");
   check("a query compares a large parameter exactly", JSON.stringify(await cells("#query")) === '[["true","true"]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
   await click("watch");
+  check("a watched query of one row has one row", (await status()).startsWith("Watching 1 row on main: "), await status());
   check("so does a watched query", (await evaluate(`JSON.stringify(studio.cg.call("index_read", { index: studio.watch.index.index }).rows)`)) === "[[true,true]]", await alert());
   await click("watch");
   await fill("query-params", "[9007199254740993]");

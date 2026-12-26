@@ -55,10 +55,18 @@ await browserChecks(
       return last;
     };
     await t.emulate({ size: [1440, 900] });
+    const listened = await t.before(`addEventListener("DOMContentLoaded", () => {
+      const line = document.getElementById("checked");
+      window.checked = [];
+      new MutationObserver(() => window.checked.push(line.textContent)).observe(line, { childList: true });
+    });`);
     await t.open(PAGE);
     await until(RUNNING, "the engine");
     await until(`${count("versions")} > 60000`, "sixty thousand versions", 120000);
-    await until(`/^Compared [1-9]/.test(${text("checked")})`, "a comparison with a fresh computation");
+    await until(`/^Compared [1-9]/.test(${text("checked")})`, "comparisons with fresh computations");
+    await listened();
+    const [one, two] = await evaluate(`window.checked`);
+    check("the first comparison is one, the next ones are counted", one === "Compared once with a fresh computation: no difference." && /^Compared [2-9]\d* times with a fresh computation: no difference\.$/.test(two), `${one} ${two}`);
     const [rate, each, scratch] = [await number("rate"), parseFloat(await evaluate(text("per-version"))), parseFloat((await evaluate(text("from-scratch"))).replace(",", ""))];
     t.note(`${rate} versions per second, ${each} µs per version, ${scratch} µs from scratch, ${await evaluate(text("pace"))}`);
     check("it starts by itself and commits thousands of versions per second", rate > 2000, `${rate}`);
@@ -263,6 +271,12 @@ await browserChecks(
     await t.sleep(300);
     const home = await outage();
     check("going back to the start, nobody is cut off by the table", home.note.endsWith("0 of 119 cities were cut off at this moment, 0% on average until then.") && home.routes === launched.routes && !home.routes.includes("cut off"), JSON.stringify([launched, home]));
+    // The first link to go cuts off one city, in version 690.
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "690"; f.dispatchEvent(new Event("change")); })()`);
+    await until(`${text("mode-note")}.includes(" 1 of 119 ")`, "version 690").catch(() => {});
+    const single = await outage();
+    check("one city is cut off, not more", single.note.endsWith("1 of 119 cities was cut off at this moment, 0% on average until then."), JSON.stringify(single));
+    await evaluate(`document.getElementById("strip").focus()`);
     await t.key("End");
     await until(`document.getElementById("live").disabled`, "the newest version");
     await t.sleep(300);

@@ -860,7 +860,7 @@ function renderQuery(panel) {
             const example = examples[q.example];
             const out = studio.update("sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
             studio.forget();
-            return `${committed(out)} · ${out.update.operations} operation(s), ${out.update.deleted} quads deleted, ${out.update.inserted} inserted in ${ms(out.update.ms)}`;
+            return `${committed(out)} · ${plural(out.update.operations, "operation")}, ${plural(out.update.deleted, "quad")} deleted, ${fmt(out.update.inserted)} inserted in ${ms(out.update.ms)}`;
           }), { class: "act primary", id: "run-update" })
           : button(`Run on version ${rec.version}`, () => act(() => {
             const { text, params } = typed();
@@ -874,7 +874,7 @@ function renderQuery(panel) {
             : button(`Watch on ${S.branch}`, () => act(() => {
               const { text, params } = typed();
               const w = studio.startWatch(S.branch, text, params);
-              return `Watching ${w.index.rows} rows on ${S.branch}: every later commit there moves the standing query.`;
+              return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
             }), { id: "watch" })
           : null,
       ),
