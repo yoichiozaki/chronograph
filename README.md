@@ -272,7 +272,7 @@ What remains deliberately limited:
   exceeds its [work budget](docs/semantics.md#work-budgets) rebuilds, with the reason recorded.
 - **Query languages.** Cypher covers the clauses listed in the [query language](docs/query.md)
   (no named paths, `CALL` or temporal types, and no property indexes, so `MERGE` scans the graph);
-  SPARQL 1.1 has no `SERVICE`, entailment regimes or CSV/TSV/XML results (reason with
+  SPARQL 1.1 has no `SERVICE`, `LOAD` or entailment regimes (reason with
   [`chronograph.ontology`](docs/ontology.md) and query its `materialize()` snapshot). OWL
   reasoning is the rule-based OWL 2 RL profile, not OWL 2 DL.
 - **GPU kernels** cover breadth-first levels, shortest paths, components and PageRank (in `f32`),
@@ -307,6 +307,7 @@ at your option. Unless you explicitly state otherwise, any contribution intentio
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as
 above, without any additional terms or conditions.
 
-The wheels also contain Rust code from the standard library, PyO3 and three small crates, all
-available under MIT OR Apache-2.0; their notices are in
-[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which every wheel and sdist carries.
+The wheels also contain Rust code from the standard library, PyO3 and a few small crates, all
+available under MIT OR Apache-2.0, and tables made from the Unicode Character Database, under the
+Unicode License v3; their notices are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), which
+every wheel and sdist carries.

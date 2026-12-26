@@ -89,6 +89,24 @@ class Documentation(unittest.TestCase):
             checked += 1
         self.assertGreater(checked, 80)
 
+    def test_the_error_tables_have_every_error(self) -> None:
+        import chronograph as cg
+
+        def table(page: str) -> str:
+            text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+            return text.split("\n## Errors\n")[1].split("\n## ")[0]
+
+        source = (ROOT / "crates" / "chronograph-core" / "src" / "error.rs").read_text(encoding="utf-8")
+        body = source.split("pub enum Error {\n")[1].split("\n}\n")[0]
+        variants = re.findall(r"^    (\w+)[,({ ]", body, re.MULTILINE)
+        self.assertGreater(len(variants), 40)
+        self.assertEqual([v for v in variants if not re.search(rf"`{v}\b", table("semantics.md"))], [])
+        members = {name: getattr(cg, name) for name in cg.__all__}
+        errors = [n for n, member in members.items() if isinstance(member, type) and issubclass(member, Exception)]
+        self.assertGreater(len(errors), 30)
+        for page in ("semantics.md", "python-api.md"):
+            self.assertEqual([name for name in errors if f"{name}`" not in table(page)], [], page)
+
     def test_faq_says_where_every_index_can_move(self) -> None:
         # The FAQ lists the factories whose indexes move to descendants only, and those whose indexes
         # move everywhere. Here every public class with `at` has its factory, and is tried.

@@ -15,12 +15,10 @@ import random
 import threading
 import unittest
 from collections.abc import Callable
-from typing import TYPE_CHECKING, assert_type
+from typing import assert_type
 
 import chronograph as cg
-
-if TYPE_CHECKING:
-    from chronograph._native import DatalogStep
+from chronograph.typing import DatalogStep
 
 try:
     import networkx as nx

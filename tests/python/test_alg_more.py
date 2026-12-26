@@ -7,15 +7,13 @@ import itertools
 import math
 import random
 import unittest
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import chronograph as cg
 from _oracle import OracleCase, build, connected_pair, needs_networkx, nx, random_pair
 from chronograph import algorithms as alg
 from chronograph import generators as gen
-
-if TYPE_CHECKING:
-    from chronograph._native import TspMethod
+from chronograph.typing import TspMethod
 
 
 def nx_of(s: cg.Snapshot) -> Any:

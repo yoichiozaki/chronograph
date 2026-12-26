@@ -4,7 +4,8 @@
 import chronograph as cg
 ```
 
-Everything below is importable from `chronograph`. Type information ships with the package
+Everything below is importable from `chronograph`, and names for annotations from
+`chronograph.typing` ([typing](#typing)). Type information ships with the package
 (`py.typed`, stubs for the native module), and `mypy --strict` checks the examples and tests
 against the installed wheel. Behaviour is specified in [semantics](semantics.md); this page goes
 through the members by subject. The API reference on the documentation site has the signature, types,
@@ -14,8 +15,10 @@ defaults and description of every public name:
 [generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html),
 [rdf](https://yoichiozaki.github.io/chronograph/docs/reference/rdf.html),
 [sparql](https://yoichiozaki.github.io/chronograph/docs/reference/sparql.html),
-[shacl](https://yoichiozaki.github.io/chronograph/docs/reference/shacl.html) and
-[ontology](https://yoichiozaki.github.io/chronograph/docs/reference/ontology.html). Every code block on this page runs in the test suite (`tests/python/test_docs.py`).
+[shacl](https://yoichiozaki.github.io/chronograph/docs/reference/shacl.html),
+[ontology](https://yoichiozaki.github.io/chronograph/docs/reference/ontology.html) and
+[typing](https://yoichiozaki.github.io/chronograph/docs/reference/typing.html). Every code block on
+this page runs in the test suite (`tests/python/test_docs.py`).
 
 ## Building and editing: `Graph`
 
@@ -891,10 +894,10 @@ matching built-in exception:
 | `ParallelEdgeNotFoundError` | `KeyError` | a parallel edge key the pair does not have (an `EdgeNotFoundError`) | `.edge`, `.key` |
 | `DuplicateNodeError`, `DuplicateEdgeError` | `ValueError` | repeated element in a batch or change set | `.node` / `.edge` |
 | `DuplicateAttributeError` | `ValueError` | repeated attribute of one element in a batch or change set | `.node` or `.edge`, `.key` |
-| `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling | |
+| `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling; a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | |
 | `SourceMissingError` | `ValueError` | `at` to a version without the index root | `.node` |
 | `SinkMissingError` | `ValueError` | `MaxFlow.at` to a version without the sink | `.node` |
-| `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction | |
+| `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction; `StandingQuery.changes` with another query | |
 | `GraphKindError` | `ValueError` | operation defined only for the other graph kind (directed or undirected, simple graph or multigraph); `diff_by_content` across kinds | |
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
@@ -929,18 +932,23 @@ except cg.NodeNotFoundError as exc:
 
 ## Typing
 
-The stubs describe every member precisely; literal types are available for static checking, and
-`cg.AttrValue` / `cg.AttrInput` describe attribute values as returned and as accepted:
+The stubs describe every member precisely. `chronograph.typing` has the names that your own
+annotations need: the literal types of arguments and results (`Policy`, `Direction`, `Mode`,
+`ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
+(`PathsStats`, `FlowStats`, `DatalogStats`, ...) and the steps of an explanation (`DatalogStep`).
+`import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
+returned and as accepted:
 
 ```python
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from chronograph._native import Direction, Mode, PathsStats, Policy
+from chronograph.typing import PathsStats, Policy
 
 
 def label(snapshot: cg.Snapshot, node: str) -> cg.AttrValue | None:
     return snapshot.node_attr(node, "label")
+
+
+def follow(paths: cg.Paths, target: cg.Snapshot, policy: Policy) -> PathsStats:
+    return paths.with_policy(policy).at(target).stats
 ```
 
 `examples/typed_consumer.py` is checked with `mypy --strict` against the installed wheel in CI,

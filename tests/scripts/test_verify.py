@@ -388,6 +388,51 @@ class ArtifactMetadata(unittest.TestCase):
                 self.assertEqual(self.sdist(without=name), f"PROBLEMS: missing {name}")
 
 
+class OneVersion(unittest.TestCase):
+    def check(self, **changed: str) -> tuple[bool, str]:
+        """check_versions on a small project at 0.5.0, with other texts for the files in ``changed``
+        (their names with ``_`` for every other character)."""
+        files = {
+            "pyproject.toml": '[project]\nname = "x"\nversion = "0.5.0"\nreadme = "python/README.md"\n',
+            "Cargo.toml": '[workspace.package]\nversion = "0.5.0"\n'
+            '[workspace.dependencies]\nchronograph-core = { path = "crates/core", version = "0.5.0" }\n',
+            "crates/core/Cargo.toml": "[package]\nversion.workspace = true\n",
+            "crates/bench/Cargo.toml": '[package]\nversion = "0.5.0"\n',
+            "CHANGELOG.md": "# Changelog\n\n## 0.5.0 — unreleased\n\n## 0.4.0\n\nChronograph 0.4 is the first.\n",
+            "README.md": "> **Status: 0.5, unreleased.** Install dist/chronograph_vg-0.5.0-*.whl\n",
+            "SECURITY.md": "Chronograph is unreleased.\n",
+            "docs/faq.md": "Note that 0.5 is an\nunreleased alpha. Chronograph 0.1\u20130.3 wrote version 1.\n",
+            "python/README.md": "A page.\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / name).write_text(changed.get(re.sub(r"\W", "_", name), text), encoding="utf-8")
+            pages = ("README.md", "CHANGELOG.md", "SECURITY.md", "docs")
+            with mock.patch.object(verify, "ROOT", Path(tmp)), mock.patch.object(verify, "MARKDOWN_PAGES", pages):
+                return verify.check_versions()
+
+    def test_every_place_that_names_the_current_version_agrees(self) -> None:
+        expected = "0.5.0 in 4 declarations, and in 3 statements of the documentation"
+        self.assertEqual(self.check(), (True, expected))
+        for name, text, problem in (
+            ("SECURITY_md", "Chronograph 0.4 is unreleased.\n", "SECURITY.md: 'Chronograph 0.4 is', but this is 0.5.0"),
+            ("README_md", "Status: 0.6, unreleased.\n", "README.md: 'Status: 0.6'"),
+            ("README_md", "pip install dist/chronograph_vg-0.4.1-x.whl\n", "README.md: 'chronograph_vg-0.4.1'"),
+            ("docs_faq_md", "Note that 0.4 is an\nunreleased alpha.\n", "docs/faq.md: '0.4 is an\\nunreleased'"),
+            ("python_README_md", "At 0.4 these are public.\n", "python/README.md: 'At 0.4 these are'"),
+            ("CHANGELOG_md", "# Changelog\n\n## 0.4.0\n", "CHANGELOG.md, first section says 0.4.0"),
+            ("crates_bench_Cargo_toml", '[package]\nversion = "0.4.0"\n', "crates/bench/Cargo.toml says 0.4.0"),
+        ):
+            with self.subTest(name, text=text):
+                ok, details = self.check(**{name: text})
+                self.assertFalse(ok)
+                self.assertIn(problem, details)
+                self.assertEqual(details.count("\n"), 0)
+        silent = self.check(README_md="A page.\n", docs_faq_md="Another.\n")
+        self.assertEqual(silent, (False, "the documentation does not name the current version"))
+
+
 class PackedCrate(unittest.TestCase):
     """The crate that cargo packs is complete and declares what the project does, and its tests, those
     of the vendored suites included, run from the archive."""

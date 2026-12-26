@@ -26,7 +26,9 @@ Chronograph is unreleased. Before any public package release:
 6. Line coverage of `chronograph-core` ≥ 90% (cargo-llvm-cov over the Rust tests and the Python
    suite on an instrumented extension, full profile) and uncovered branches reviewed.
 7. Version bumped consistently in `Cargo.toml` (workspace) and `pyproject.toml`; `CHANGELOG.md`
-   dated.
+   dated. The quick profile compares every manifest, the changelog and the places where the
+   documentation names the current version. README.md, `SECURITY.md`, `docs/stability.md` and
+   `docs/faq.md` also say that nothing is released yet.
 8. Wheels for every supported platform built by CI from the tagged commit — `cp311-abi3`,
    `cp314-cp314t` and `cp315-abi3.abi3t` per OS/architecture (see
    [stability](stability.md#supported-platforms)); the wheel matrix has a leg per family on each

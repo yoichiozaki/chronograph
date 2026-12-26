@@ -5,7 +5,7 @@
 Chronograph 0.5 is **unreleased**: nothing is published to PyPI or crates.io yet, and builds come
 from this repository. It is licensed under **MIT OR Apache-2.0** at your option
 ([LICENSE-MIT](../LICENSE-MIT), [LICENSE-APACHE](../LICENSE-APACHE)), commercial use included; the
-wheels also carry the notices of the Rust code compiled into them
+wheels also carry the notices of the Rust code and of the Unicode data compiled into them
 ([THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt)). When published, the registry names will
 be `chronograph-vg` on PyPI (import name `chronograph`) and `chronograph-core` on crates.io; the
 registries' `chronograph` packages are unrelated projects ([decisions](decisions.md), items 36 and
@@ -27,10 +27,11 @@ no earlier than the next minor release (0.x) or major release (≥ 1.0).
 
 The following are **public API** and follow the policy above:
 
-- Python: every name in `chronograph.__all__`, the documented members of the classes, the
-  exception classes and their bases, `Conflict`, the keys of `stats` dicts (new keys may be added
-  in a minor release; existing keys keep their meaning), keyword-argument names and literal values
-  (`"conservative"`, `"dynamic"`, `"forward"`, `"reverse"`, the modes).
+- Python: every name in `chronograph.__all__` and in that of its public modules
+  (`chronograph.typing` included), the documented members of the classes, the exception classes and
+  their bases, `Conflict`, the keys of `stats` dicts (new keys may be added in a minor release;
+  existing keys keep their meaning), keyword-argument names and literal values (`"conservative"`,
+  `"dynamic"`, `"forward"`, `"reverse"`, the modes).
 - Rust: every item exported from the `chronograph_core` crate root. Public enums and structs
   marked `#[non_exhaustive]` may gain variants or fields in a minor release; the attribute in the
   [API docs](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/index.html) is
@@ -51,8 +52,9 @@ The following are **public API** and follow the policy above:
 (match on exception classes and attributes, not on messages), the format of `version_id` strings
 (opaque; compare them only for equality within one process), the exact values of work counters in
 `stats` (their meaning is stable, but better algorithms do less work), performance
-characteristics, private modules (`chronograph._native`, `chronograph._errors`,
-`chronograph._interop` — import from `chronograph`), and anything marked internal.
+characteristics, private modules (those whose names begin with an underscore, such as
+`chronograph._native` — import from `chronograph`, and types from `chronograph.typing`), and anything
+marked internal.
 
 ## Supported platforms
 

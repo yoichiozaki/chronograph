@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import chronograph as cg
-
-if TYPE_CHECKING:
-    from chronograph._native import ComponentsStats, Direction, Mode, PathsStats, Policy
+from chronograph.typing import ComponentsStats, Direction, Mode, PathsStats, Policy
 
 
 def build(edges: list[tuple[str, str, int]], directed: bool = True) -> cg.Snapshot:

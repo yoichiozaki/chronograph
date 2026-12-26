@@ -153,8 +153,21 @@ a TLS-terminating reverse proxy.
 adjacency of the nodes it edited (for a node with more than 64 neighbors only the touched blocks of
 64 entries and the block list, so hubs stay cheap) plus the label paths an index changed — see
 [performance](performance.md) for measured bytes per retained sibling. A snapshot also keeps the
-delta chain back to the root and the lineage's symbol table alive. To cut a very long history,
-serialize the latest snapshot and load it (a new lineage with the same content).
+changes of every commit before it and the lineage's symbol table alive.
+
+**How do I bound the memory of a history that never ends?** Go on from
+`snapshot.without_history()`: the same content as the root of a history of its own, made in constant
+time. The indexes of that version move there with `at` like to any descendant, and the old commits
+are freed when nothing from before the cut is alive any more
+([rules](semantics.md#endless-histories-without_history)). The lineage keeps the names of all nodes
+that it has ever seen; when most of them are gone, `to_bytes` and `from_bytes` start a new lineage
+that knows only those that are left, and needs new indexes.
+
+```python
+tip = left.without_history()
+assert tip.parent_id is None and tip.content_digest() == left.content_digest()
+assert cg.sssp(left, "a").at(tip).mode == "incremental"    # the index comes along
+```
 
 **What happens to IDs created in a branch that I drop?** Their interned names stay in the lineage's
 symbol table until every object of that lineage is dropped.

@@ -215,6 +215,10 @@ Versioned knowledge graphs, live queries and exact optimization
   the Python package: every public name with its signature, types, defaults, description and, for the
   algorithms, method and cost. Pages fit phones; links to sections land below the header.
 - **Pull requests build the site** and check its pages in a browser, as every deployment does.
+- **`chronograph.typing`** ([Python API](docs/python-api.md#typing)): public names for annotations, the
+  literal types of arguments and results (`Policy`, `Direction`, `Mode`, `TspMethod`, ...) and a
+  `TypedDict` for the `stats` of every index and exact solver. They were in the stubs of the private
+  `chronograph._native`, for type checkers only.
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
@@ -292,6 +296,11 @@ Versioned knowledge graphs, live queries and exact optimization
   compares the tables that it timed, those of the versions of the past included, with an independent
   computation, where it had compared others computed in their place, and that of the Ontology Studio
   compares every triple and every validation result, where it had compared their numbers.
+- **Documentation**: `SECURITY.md` described 0.4; it covers the parsers and the WebAssembly module of 0.5
+  now. The FAQ says which indexes follow the versions (minimum spanning forests do) and where each can
+  move, and recommends `without_history()` for a history that never ends. The error tables have
+  `NotInHistory` and `StandingQuery.changes`, and the README names the Unicode data in the wheels. The
+  quick profile compares the version that the documentation names as the current one with the project's.
 
 ## 0.4.0 — unreleased
 

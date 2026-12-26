@@ -630,13 +630,18 @@ def link_targets(page: str) -> list[str]:
     return ["".join(groups) for groups in LINK_TARGET.findall(re.sub(r"```.*?```", "", page, flags=re.DOTALL))]
 
 
-def check_markdown_links() -> tuple[bool, str]:
-    """Every relative link in the documentation points to an existing file, and every anchor
-    into a Markdown file to an existing heading."""
+def markdown_pages() -> list[Path]:
     pages: list[Path] = []
     for entry in MARKDOWN_PAGES:
         path = ROOT / entry
         pages.extend(sorted(path.glob("*.md")) if path.is_dir() else [path])
+    return pages
+
+
+def check_markdown_links() -> tuple[bool, str]:
+    """Every relative link in the documentation points to an existing file, and every anchor
+    into a Markdown file to an existing heading."""
+    pages = markdown_pages()
     anchors: dict[Path, set[str]] = {}
 
     def anchors_of(path: Path) -> set[str]:
@@ -660,6 +665,51 @@ def check_markdown_links() -> tuple[bool, str]:
                 problems.append(f"{page.relative_to(ROOT)}: no heading for #{anchor} in {dest.relative_to(ROOT)}")
     summary = f"{checked} relative links in {len(pages)} pages"
     return not problems, summary + ("\n" + "\n".join(problems) if problems else "")
+
+
+# How the documentation names the version that it describes. A release changes these statements.
+CURRENT_VERSION = re.compile(
+    r"Status: (\d+\.\d+)|Chronograph (\d+\.\d+) is\b|contract of Chronograph (\d+\.\d+)"
+    r"|(\d+\.\d+) is an?\s+\**unreleased|At (\d+\.\d+) these are|chronograph_vg-(\d+\.\d+\.\d+)"
+)
+# Pages that tell the history, where other versions are current at their time.
+HISTORIES = {"CHANGELOG.md", LEDGER, "docs/decisions.md", "docs/research.md", "docs/performance.md"}
+
+
+def check_versions() -> tuple[bool, str]:
+    """The project has one version: that of pyproject.toml is in every Cargo manifest and heads the
+    changelog, and the documentation names no other as the current one."""
+    import tomllib
+
+    version = project_version()
+    minor = ".".join(version.split(".")[:2])
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    declared = {
+        "Cargo.toml [workspace.package]": workspace["package"]["version"],
+        "Cargo.toml [workspace.dependencies] chronograph-core": workspace["dependencies"]["chronograph-core"][
+            "version"
+        ],
+    }
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        own = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+        if own != {"workspace": True}:
+            declared[manifest.relative_to(ROOT).as_posix()] = own
+    changes = re.search(r"^## (\S+)", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.MULTILINE)
+    declared["CHANGELOG.md, first section"] = changes[1] if changes else None
+    problems = [
+        f"{where} says {found}, pyproject.toml {version}" for where, found in declared.items() if found != version
+    ]
+    statements = 0
+    for page in (*markdown_pages(), ROOT / project_table()["readme"]):
+        name = page.relative_to(ROOT).as_posix()
+        for match in CURRENT_VERSION.finditer(page.read_text(encoding="utf-8")) if name not in HISTORIES else ():
+            statements += 1
+            if match[match.lastindex or 0] not in (version, minor):
+                problems.append(f"{name}: {match[0]!r}, but this is {version}")
+    if not statements:
+        problems.append("the documentation does not name the current version")
+    note = f"{version} in {len(declared)} declarations, and in {statements} statements of the documentation"
+    return not problems, "\n".join(problems) or note
 
 
 BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
@@ -741,6 +791,7 @@ def profile_quick(r: Runner) -> None:
         parse=unittest_counts,
     )
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
+    r.check("one version (manifests, changelog, documentation)", check_versions)
     r.check("license metadata (every manifest, license files present)", check_license_metadata)
     r.run(
         "third-party notices match Cargo.lock (THIRD-PARTY-NOTICES.txt)",
