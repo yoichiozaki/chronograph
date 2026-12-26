@@ -78,12 +78,12 @@ impl V {
         }
     }
 
-    /// A copy, for which it polls: a list may be long.
-    pub(crate) fn copied(&self) -> V {
-        if let V::List(items) = self {
-            poll_by(items.len() / 8);
+    /// How many polls a copy is worth: a list may be long.
+    pub(crate) fn polls(&self) -> usize {
+        match self {
+            V::List(items) => items.len() / 8,
+            _ => 0,
         }
-        self.clone()
     }
 
     pub(crate) fn type_name(&self) -> &'static str {

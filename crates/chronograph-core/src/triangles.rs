@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cancel::{self, Ticker};
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -145,7 +145,6 @@ fn common_neighbors(
     v: Handle,
     scanned: &mut u64,
 ) -> Vec<Handle> {
-    cancel::poll();
     let (small, large) = if state.out(u).len() <= state.out(v).len() {
         (u, v)
     } else {
@@ -181,6 +180,7 @@ impl Triangles {
     }
 
     fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: TriangleStats) -> Result<Self> {
+        let ticker = Ticker::new();
         let state = snapshot.state();
         let n = state.bound;
         let degree: Vec<usize> = (0..n).map(|h| state.out(h as Handle).len()).collect();
@@ -190,7 +190,7 @@ impl Triangles {
         let mut start = Vec::with_capacity(n + 1);
         let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
         for h in 0..n as Handle {
-            cancel::poll();
+            ticker.tick();
             start.push(forward.len());
             let adj = state.out(h);
             stats.scanned_edges += adj.len() as u64;
@@ -201,7 +201,6 @@ impl Triangles {
         let mut count = vec![0u64; n];
         let mut stamp = vec![u32::MAX; n];
         let mut total = 0u64;
-        let ticker = Ticker::new();
         // Each triangle u < v < x is found once, from u: x is a forward neighbor of both u and
         // v. Only forward lists are intersected, at most √(2m) entries each.
         for (u, _) in state.nodes.iter() {
@@ -323,7 +322,9 @@ impl Triangles {
         // Removals against the previous version minus the removals already processed.
         let old = me.state();
         let mut gone: HashSet<(Handle, Handle)> = HashSet::new();
+        let ticker = Ticker::new();
         for &(u, v) in &removed {
+            ticker.tick();
             if u == v {
                 continue;
             }
@@ -346,6 +347,7 @@ impl Triangles {
         let mut pending: HashSet<(Handle, Handle)> =
             inserted.iter().copied().filter(|&(u, v)| u != v).collect();
         for &(u, v) in &inserted {
+            ticker.tick();
             if u == v {
                 continue;
             }

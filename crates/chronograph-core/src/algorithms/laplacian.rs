@@ -16,7 +16,7 @@
 //! About ten sweeps of `O(n^3)` time, `O(n^2)` memory.
 
 use super::portable::dot;
-use crate::cancel::poll_by;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 
 /// The positive eigenvalues of a Laplacian, ascending, with their unit eigenvectors.
@@ -55,6 +55,7 @@ pub(super) fn modes(c: Vec<f64>, scale: &[f64]) -> Result<Modes> {
 /// The pivot is the largest diagonal entry left, which keeps `G` well conditioned but for the
 /// lengths of its columns.
 fn factor(mut c: Vec<f64>, scale: &[f64]) -> Vec<Vec<f64>> {
+    let ticker = Ticker::new();
     let n = scale.len();
     for i in 0..n {
         c[i * n + i] = 0.0;
@@ -84,7 +85,7 @@ fn factor(mut c: Vec<f64>, scale: &[f64]) -> Vec<Vec<f64>> {
         let mut column = vec![0.0; n];
         column[node[last]] = scale[node[last]] * root;
         for (i, &x) in row.iter().enumerate().filter(|&(_, &x)| x > 0.0) {
-            poll_by(1 + last / 32);
+            ticker.tick_by(1 + last / 32);
             column[node[i]] = -(scale[node[i]] * x / root);
             let share = x / diagonal;
             let others = &mut rest[i * n..][..last];
@@ -102,6 +103,7 @@ fn factor(mut c: Vec<f64>, scale: &[f64]) -> Vec<Vec<f64>> {
 /// Rotates pairs of columns until all of them are orthogonal to each other. Returns each with its
 /// squared length.
 fn orthogonalized(columns: Vec<Vec<f64>>) -> Result<Vec<(f64, Vec<f64>)>> {
+    let ticker = Ticker::new();
     const SWEEPS: u32 = 60;
     let n = columns.first().map_or(0, Vec::len);
     // Angles that rounding errors make.
@@ -118,7 +120,7 @@ fn orthogonalized(columns: Vec<Vec<f64>>) -> Result<Vec<(f64, Vec<f64>)>> {
             let (before, from) = columns.split_at_mut(i);
             let (a, x) = &mut before[i - 1];
             for (b, y) in from {
-                poll_by(1 + n / 64);
+                ticker.tick_by(1 + n / 64);
                 let product = dot(x, y);
                 if product.abs() <= tolerance * (a.sqrt() * b.sqrt()) {
                     continue;
@@ -152,6 +154,7 @@ impl Modes {
     /// second that of the next node onto what is left of the space, and so on; a node without a
     /// projection is passed over.
     pub(super) fn smallest(&self, count: usize) -> Vec<Mode> {
+        let ticker = Ticker::new();
         let n = self.vectors.first().map_or(0, Vec::len);
         // Measured errors stay below n eps, relative for eigenvalues, and below n eps over the
         // relative gap to the next eigenvalue for coordinates.
@@ -189,7 +192,7 @@ impl Modes {
                 if modes.len() == count || chosen.len() == space.len() {
                     break;
                 }
-                poll_by(1 + (chosen.len() + 1) * space.len() / 32);
+                ticker.tick_by(1 + (chosen.len() + 1) * space.len() / 32);
                 let mut direction: Vec<f64> = space.iter().map(|x| x[node]).collect();
                 for other in &chosen {
                     let along = dot(&direction, other);
@@ -205,7 +208,7 @@ impl Modes {
                 direction.iter_mut().for_each(|x| *x /= length);
                 let mut vector = vec![0.0; n];
                 for (x, &part) in space.iter().zip(&direction) {
-                    poll_by(1 + n / 32);
+                    ticker.tick_by(1 + n / 32);
                     for (sum, x) in vector.iter_mut().zip(x) {
                         *sum += part * x;
                     }

@@ -15,7 +15,7 @@ use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, Remo
 use super::value::{Slots, V, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
-use crate::cancel::poll;
+use crate::cancel::{Ticker, poll};
 use crate::error::{Error, Result};
 use crate::lookup::Kind;
 
@@ -755,15 +755,16 @@ impl Changes {
 
     /// Applies the changes: property values first, then labels added, then labels removed.
     fn apply(self, store: &mut Store) -> Result<()> {
+        let ticker = Ticker::new();
         let mut by_elem: BTreeMap<Elem, Vec<PropWrite>> = BTreeMap::new();
         for ((e, k), v) in self.props {
-            poll();
+            ticker.tick();
             by_elem.entry(e).or_default().push((k, v));
         }
         let mut nodes: BTreeMap<u32, Attrs> = BTreeMap::new();
         let node_attrs = |store: &Store, n: u32| store.node_attrs(n).cloned().unwrap_or_default();
         for (e, writes) in by_elem {
-            poll();
+            ticker.tick();
             match e {
                 Elem::Node(n) => {
                     let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
@@ -796,17 +797,17 @@ impl Changes {
             }
         }
         for (n, added) in self.add {
-            poll();
+            ticker.tick();
             let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
             store.counters.labels_added += add_labels(attrs, &added, store.id(n))?;
         }
         for (n, removed) in self.remove {
-            poll();
+            ticker.tick();
             let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
             store.counters.labels_removed += remove_labels(attrs, &removed);
         }
         for (n, attrs) in nodes {
-            poll();
+            ticker.tick();
             store.set_node_attrs(n, attrs);
         }
         Ok(())
@@ -896,12 +897,13 @@ fn element(v: V, clause: &str) -> Result<Option<Elem>> {
 
 /// Applies `items` to `rows` at once (one `SET` clause, `ON CREATE SET` or `ON MATCH SET`).
 fn set_rows(store: &mut Store, at: Within<'_>, items: &[SetPlan<'_>], rows: &[Row]) -> Result<()> {
+    let ticker = Ticker::new();
     if items.is_empty() {
         return Ok(());
     }
     let mut changes = Changes::default();
     for row in rows {
-        poll();
+        ticker.tick();
         let scope = Scope::new(row, at.slots());
         for item in items {
             changes.record_set(&at.cx(store), &scope, item)?;
@@ -1031,9 +1033,10 @@ fn forget(v: &mut V, store: &Store, since: u64) {
 
 /// [`forget`] for the values of `rows`, if there were deletions.
 fn forget_in_rows(rows: &mut [Row], store: &Store, since: u64) {
+    let ticker = Ticker::new();
     if store.deletions() > since {
         for v in rows.iter_mut().flatten().flatten() {
-            poll();
+            ticker.tick();
             forget(v, store, since);
         }
     }
@@ -1071,6 +1074,7 @@ fn apply(
     op: &WriteOp<'_>,
     mut rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
+    let ticker = Ticker::new();
     let at = Within {
         program,
         params,
@@ -1081,7 +1085,7 @@ fn apply(
         WriteOp::Create { patterns, .. } => {
             for row in &mut rows {
                 for p in patterns {
-                    poll();
+                    ticker.tick();
                     create_row(store, at, p, row, false)?;
                 }
             }
@@ -1150,9 +1154,10 @@ fn remove_from_rows(
     items: &[RemovePlan<'_>],
     rows: &[Row],
 ) -> Result<()> {
+    let ticker = Ticker::new();
     let mut changes = Changes::default();
     for row in rows {
-        poll();
+        ticker.tick();
         let scope = Scope::new(row, at.slots());
         for item in items {
             changes.record_removal(&at.cx(store), &scope, item)?;
@@ -1168,10 +1173,11 @@ fn delete_rows(
     targets: &[&Expr],
     rows: &mut [Row],
 ) -> Result<()> {
+    let ticker = Ticker::new();
     let before = store.deletions();
     let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
     for row in &*rows {
-        poll();
+        ticker.tick();
         let scope = Scope::new(row, at.slots());
         for t in targets {
             let value = at.cx(store).eval(t, &scope, None)?;
@@ -1179,7 +1185,7 @@ fn delete_rows(
         }
     }
     for &n in &nodes {
-        poll();
+        ticker.tick();
         for e in store.incident(n) {
             if detach {
                 edges.insert(e);
@@ -1193,13 +1199,13 @@ fn delete_rows(
         }
     }
     for e in edges {
-        poll();
+        ticker.tick();
         if store.edge_alive(e) {
             store.delete_edge(e);
         }
     }
     for n in nodes {
-        poll();
+        ticker.tick();
         if store.node_alive(n) {
             store.delete_node(n);
         }

@@ -647,10 +647,12 @@ struct Cx<'a> {
     search_budget: u64,
     /// What the searches of one *wide* inserted arc may scan (see [`Cx::insertion_order`]).
     wide_budget: u64,
+    ticker: Ticker,
 }
 
 impl Cx<'_> {
     fn find(&mut self, h: Handle) -> Handle {
+        self.ticker.tick();
         find(&self.dsu, h, &mut self.stats.find_steps)
     }
 
@@ -1513,6 +1515,7 @@ impl StrongComponents {
             search_budget: ((target.state().bound + target.state().edge_count) / 4).max(1024)
                 as u64,
             wide_budget: ((target.state().bound + target.state().edge_count) / 64).max(1024) as u64,
+            ticker: Ticker::new(),
         };
         if let Some(reason) = cx.remove(&ops)? {
             return Ok(self.rebuild(target, cx.stats, reason));
@@ -1616,8 +1619,10 @@ impl StrongComponents {
         let state = snap.state();
         let mut seen = HashSet::from([hu]);
         let mut stack = vec![hu];
+        let ticker = Ticker::new();
         while let Some(z) = stack.pop() {
             for a in state.out(z) {
+                ticker.tick();
                 let w = a.node;
                 if !seen.insert(w) {
                     continue;
@@ -1646,7 +1651,9 @@ impl StrongComponents {
     pub fn components(&self) -> Vec<Vec<Arc<str>>> {
         let names = self.inner.snapshot.names();
         let mut groups: HashMap<Handle, Vec<Arc<str>>> = HashMap::new();
+        let ticker = Ticker::new();
         for (h, _) in self.inner.dsu.iter() {
+            ticker.tick();
             let root = find(&self.inner.dsu, h as Handle, &mut 0);
             groups.entry(root).or_default().push(names.arc(h as Handle));
         }

@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{CancelToken, Question};
@@ -18,6 +19,16 @@ const IDLE: u32 = 1 << 16;
 const CLOSE: Duration = Duration::from_micros(100);
 /// Looks that are farther apart than this are followed by more of them.
 const FAR: Duration = Duration::from_millis(4);
+
+/// How many scopes are open, on all threads. As long as there is none, polls end here: what
+/// belongs to a thread is far more expensive to reach on some platforms (20 times on Windows with
+/// GNU tools, which has no thread-local variables of its own).
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn in_use() -> bool {
+    OPEN.load(Ordering::Relaxed) != 0
+}
 
 /// When a thread looks at its tokens again.
 struct Pace {
@@ -89,8 +100,10 @@ pub(super) fn run<T>(
         fn drop(&mut self) {
             SCOPES.with_borrow_mut(|scopes| scopes.open.pop());
             PACE.with(|pace| pace.restart(FIRST));
+            OPEN.fetch_sub(1, Ordering::Relaxed);
         }
     }
+    OPEN.fetch_add(1, Ordering::Relaxed);
     let depth = SCOPES.with_borrow_mut(|scopes| {
         let halt = question.as_ref().map(|_| CancelToken::new());
         scopes.open.push(Scope {
@@ -115,17 +128,21 @@ pub(super) fn run<T>(
     })
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn poll() {
-    PACE.with(|pace| match pace.left.get() {
-        0 => pace.left.set(look()),
-        n => pace.left.set(n - 1),
-    });
+    poll_by(1);
 }
 
 /// As many polls as `steps`, for a step that takes as long as so many small ones.
-#[inline]
+#[inline(always)]
 pub(crate) fn poll_by(steps: usize) {
+    if in_use() {
+        count(steps);
+    }
+}
+
+#[inline(never)]
+fn count(steps: usize) {
     PACE.with(|pace| match (pace.left.get() as usize).checked_sub(steps) {
         Some(n) => pace.left.set(n as u32),
         None => pace.left.set(look()),
@@ -146,7 +163,17 @@ pub(crate) struct Ticker(Cell<u32>);
 impl Ticker {
     #[inline]
     pub(crate) fn new() -> Ticker {
-        PACE.with(|pace| Ticker(Cell::new(pace.left.replace(pace.stride.get()))))
+        Ticker(Cell::new(if in_use() { Ticker::take() } else { IDLE }))
+    }
+
+    #[inline(never)]
+    fn take() -> u32 {
+        PACE.with(|pace| pace.left.replace(pace.stride.get()))
+    }
+
+    #[inline(never)]
+    fn give_back(&self) {
+        PACE.with(|pace| pace.left.set(pace.left.get().min(self.0.get())));
     }
 
     /// The same as [`super::poll`].
@@ -168,27 +195,48 @@ impl Ticker {
     }
 }
 
-impl Drop for Ticker {
-    #[inline]
-    fn drop(&mut self) {
-        PACE.with(|pace| pace.left.set(pace.left.get().min(self.0.get())));
+impl Default for Ticker {
+    fn default() -> Ticker {
+        Ticker::new()
     }
 }
 
-/// The scopes of this thread, put aside until this is dropped: no token stops it meanwhile.
-pub(crate) struct Aside(Scopes);
+impl Drop for Ticker {
+    #[inline]
+    fn drop(&mut self) {
+        if in_use() {
+            self.give_back();
+        }
+    }
+}
+
+/// The scopes of this thread, if there are any, put aside until this is dropped: no token stops it
+/// meanwhile.
+pub(crate) struct Aside(Option<Scopes>);
 
 impl Aside {
+    #[inline]
     pub(crate) fn new() -> Aside {
+        Aside(if in_use() { Aside::put() } else { None })
+    }
+
+    fn put() -> Option<Scopes> {
+        let scopes = SCOPES.take();
+        if scopes.open.is_empty() {
+            return None;
+        }
         PACE.with(|pace| pace.restart(IDLE));
-        Aside(SCOPES.take())
+        Some(scopes)
     }
 }
 
 impl Drop for Aside {
+    #[inline]
     fn drop(&mut self) {
-        SCOPES.set(std::mem::take(&mut self.0));
-        PACE.with(|pace| pace.restart(FIRST));
+        if let Some(scopes) = self.0.take() {
+            SCOPES.set(scopes);
+            PACE.with(|pace| pace.restart(FIRST));
+        }
     }
 }
 
@@ -293,7 +341,7 @@ fn stop_or_ask(now: Instant) -> bool {
 /// may use the library.
 fn ask(now: Instant) {
     let mut aside = Aside::new();
-    for scope in &mut aside.0.open {
+    for scope in aside.0.iter_mut().flat_map(|scopes| &mut scopes.open) {
         let Some((pause, go_on)) = &scope.question else {
             continue;
         };

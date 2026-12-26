@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::new_snapshot;
 use super::portable::{ln, ln_1p};
 use super::rng::Rng;
-use crate::cancel::{Ticker, poll, poll_by};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{MAX_LIVE_NODES, Snapshot};
 
@@ -78,9 +78,10 @@ fn pair_count(n: usize, directed: bool) -> u128 {
 }
 
 fn numbered(n: usize) -> Result<Vec<Arc<str>>> {
+    let ticker = Ticker::new();
     let mut out = room(nodes(n)? as u128, "node count")?;
     for i in 0..n {
-        poll();
+        ticker.tick();
         out.push(name(i));
     }
     Ok(out)
@@ -92,11 +93,12 @@ fn build(
     pairs: impl IntoIterator<Item = (usize, usize)>,
     what: &str,
 ) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let ids = numbered(n)?;
     let mut seen = BTreeSet::new();
     let mut edges: Edges = Vec::new();
     for (u, v) in pairs {
-        poll();
+        ticker.tick();
         let key = if directed || u <= v { (u, v) } else { (v, u) };
         if seen.insert(key) {
             edges.push((name(key.0), name(key.1), 1));
@@ -219,13 +221,14 @@ pub fn circulant_graph(n: usize, offsets: &[usize]) -> Result<Snapshot> {
 
 /// `m x n` grid; node `"i,j"` for row `i` and column `j`.
 pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let count = nodes_product(m, n)?;
     let id = |i: usize, j: usize| -> Arc<str> { format!("{i},{j}").into() };
     let mut nodes = room(count as u128, "node count")?;
     let mut edges: Edges = room(2 * count as u128, "edge count")?;
     for i in 0..m {
         for j in 0..n {
-            poll();
+            ticker.tick();
             nodes.push(id(i, j));
             if i + 1 < m {
                 edges.push((id(i, j), id(i + 1, j), 1));
@@ -241,6 +244,7 @@ pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
 /// `n`-dimensional hypercube; nodes are bit strings of length `n`. `Q_0` is the single node
 /// `"0"` (NetworkX returns the null graph, although `Q_n` has `2**n` nodes).
 pub fn hypercube_graph(n: usize) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     if n > 20 {
         return Err(Error::InvalidArgument("n must be at most 20".into()));
     }
@@ -250,7 +254,7 @@ pub fn hypercube_graph(n: usize) -> Result<Snapshot> {
     let mut edges: Edges = Vec::new();
     for x in 0..count {
         for b in 0..n {
-            poll();
+            ticker.tick();
             let y = x ^ (1 << b);
             if x < y {
                 edges.push((id(x), id(y), 1));
@@ -285,6 +289,7 @@ pub fn circular_ladder_graph(n: usize) -> Result<Snapshot> {
 
 /// Barbell: two complete graphs of `m1` nodes joined by a path of `m2` nodes.
 pub fn barbell_graph(m1: usize, m2: usize) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     if m1 < 2 {
         return Err(Error::InvalidArgument("m1 must be at least 2".into()));
     }
@@ -292,7 +297,7 @@ pub fn barbell_graph(m1: usize, m2: usize) -> Result<Snapshot> {
     edges_fit(pair_count(m1, true) + m2 as u128 + 1)?;
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for u in 0..m1 {
-        poll_by(1 + m1 / 64);
+        ticker.tick_by(1 + m1 / 64);
         for v in u + 1..m1 {
             pairs.push((u, v));
             pairs.push((m1 + m2 + u, m1 + m2 + v));
@@ -429,6 +434,7 @@ pub fn caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
 /// Connected caveman graph (Watts): like [`caveman_graph`], but in every clique the edge from
 /// its first to its second node is replaced by an edge to the previous clique, as in NetworkX.
 pub fn connected_caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     if k < 2 {
         return Err(Error::InvalidArgument(
             "cliques must have at least 2 nodes".into(),
@@ -441,10 +447,10 @@ pub fn connected_caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
             let base = c * k;
             (0..k).flat_map(move |i| (i + 1..k).map(move |j| (base + i, base + j)))
         })
-        .inspect(|_| poll())
+        .inspect(|_| ticker.tick())
         .collect();
     for start in (0..n).step_by(k) {
-        poll();
+        ticker.tick();
         pairs.remove(&(start, start + 1));
         let other = (start + n - 1) % n;
         pairs.insert((start.min(other), start.max(other)));
@@ -480,6 +486,7 @@ pub fn gnp_random_graph(n: usize, p: f64, seed: u64, directed: bool) -> Result<S
 
 /// Uniform random graph with `n` nodes and `m` edges.
 pub fn gnm_random_graph(n: usize, m: usize, seed: u64, directed: bool) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let max = pair_count(nodes(n)?, directed);
     let m = m as u128;
     if m > max {
@@ -508,7 +515,7 @@ pub fn gnm_random_graph(n: usize, m: usize, seed: u64, directed: bool) -> Result
                 .filter(move |&v| v != u && (directed || u < v))
                 .map(move |v| (u, v))
         })
-        .inspect(|_| poll())
+        .inspect(|_| ticker.tick())
         .filter(|pair| !chosen.contains(pair))
         .collect::<Vec<_>>();
     build(directed, n, pairs, "gnm random graph")
@@ -605,6 +612,7 @@ pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<S
 /// on each side), then each edge `(u, v)` is rewired with probability `p` to `(u, w)` for a
 /// random `w` avoiding self-loops and duplicates. `k == n` gives the complete graph.
 pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     check_p(p)?;
     if k > n {
         return Err(Error::InvalidArgument("k must be at most n".into()));
@@ -617,7 +625,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
     let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     for j in 1..=k / 2 {
         for u in 0..n {
-            poll();
+            ticker.tick();
             let v = (u + j) % n;
             adj[u].insert(v);
             adj[v].insert(u);
@@ -655,6 +663,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
 /// that is neither `u` nor already adjacent to it (skipped if `u` is adjacent to every node).
 /// `k == n` gives the complete graph.
 pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     check_p(p)?;
     if k > n {
         return Err(Error::InvalidArgument("k must be at most n".into()));
@@ -669,7 +678,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     let mut lattice = Vec::new();
     for j in 1..=k / 2 {
         for u in 0..n {
-            poll();
+            ticker.tick();
             let v = (u + j) % n;
             adj[u].insert(v);
             adj[v].insert(u);
@@ -704,6 +713,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
 /// at random gets stuck in dense graphs. [`Error::NoConvergence`] if 1,000 pairings get stuck
 /// (below that degree, more than one in ten succeeds).
 pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let stubs = nodes(n)? as u128 * d as u128;
     if !stubs.is_multiple_of(2) || d >= n {
         return Err(Error::InvalidArgument("need n * d even and d < n".into()));
@@ -716,7 +726,7 @@ pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
     }
     let others = (0..n)
         .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
-        .inspect(|_| poll())
+        .inspect(|_| ticker.tick())
         .filter(|pair| !present.contains(pair));
     build(false, n, others, "random regular graph")
 }
@@ -732,6 +742,7 @@ pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
 /// uniform distribution is left unchanged. On all cases of up to 8 nodes, four switches per edge
 /// bring the total variation distance from it below 1e-6.
 fn regular_pairs(d: usize, n: usize, rng: &mut Rng) -> Result<(Vec<Pair>, HashSet<Pair>)> {
+    let ticker = Ticker::new();
     let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
     let attempts = 1000;
     for _ in 0..attempts {
@@ -742,7 +753,7 @@ fn regular_pairs(d: usize, n: usize, rng: &mut Rng) -> Result<(Vec<Pair>, HashSe
             rng.shuffle(&mut stubs);
             let mut rest = Vec::new();
             for pair in stubs.chunks(2) {
-                poll();
+                ticker.tick();
                 let e = ordered(pair[0], pair[1]);
                 if e.0 != e.1 && present.insert(e) {
                     edges.push(e);
@@ -1000,6 +1011,7 @@ pub fn random_tournament(n: usize, seed: u64) -> Result<Snapshot> {
 /// Uniformly random labeled tree on `n` nodes (a random Prüfer sequence). `InvalidArgument`
 /// for `n = 0`: the null graph is not a tree.
 pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     if n == 0 {
         return Err(Error::InvalidArgument(
             "a tree needs at least one node".into(),
@@ -1021,7 +1033,7 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
         .collect();
     let mut pairs = Vec::new();
     for &c in &code {
-        poll();
+        ticker.tick();
         let Some(std::cmp::Reverse(leaf)) = leaves.pop() else {
             break;
         };
@@ -1043,6 +1055,7 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
 /// a node of largest remaining degree to the next largest ones). `InvalidArgument` if the
 /// sequence is not graphical.
 pub fn havel_hakimi_graph(degrees: &[usize]) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let n = nodes(degrees.len())?;
     if is_graphical(degrees) {
         edges_fit(degrees.iter().map(|&d| d as u128).sum::<u128>() / 2)?;
@@ -1050,7 +1063,7 @@ pub fn havel_hakimi_graph(degrees: &[usize]) -> Result<Snapshot> {
     let mut rem: Vec<usize> = degrees.to_vec();
     let mut pairs = Vec::new();
     loop {
-        poll_by(1 + n / 8);
+        ticker.tick_by(1 + n / 8);
         let mut order: Vec<usize> = (0..n).filter(|&v| rem[v] > 0).collect();
         if order.is_empty() {
             break;

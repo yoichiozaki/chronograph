@@ -24,7 +24,7 @@ use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
 use super::{new_snapshot, require_directed, require_undirected};
 use crate::attrs::Attrs;
-use crate::cancel::poll;
+use crate::cancel::{Ticker, poll};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -323,10 +323,11 @@ fn key(directed: bool, u: &Arc<str>, v: &Arc<str>) -> (Arc<str>, Arc<str>) {
 /// Union of graphs with disjoint node sets (`InvalidArgument` if they share a node), with
 /// their attributes.
 pub fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let shared = |v: &&Arc<str>| {
-        poll();
+        ticker.tick();
         ga.find(v).is_some()
     };
     if let Some(v) = gb.ids.iter().find(shared) {
@@ -393,6 +394,7 @@ pub fn compose(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 /// Intersection: the nodes of both and the edges present in both (with `a`'s weights),
 /// without attributes (as NetworkX's `intersection`).
 pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let ids: Vec<Arc<str>> = ga
@@ -404,7 +406,7 @@ pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let other = edge_map(&gb);
     let edges: Edges = edge_map(&ga)
         .into_iter()
-        .inspect(|_| poll())
+        .inspect(|_| ticker.tick())
         .filter(|((u, v), _)| other.contains_key(&key(ga.directed, u, v)))
         .map(|((u, v), w)| (u, v, w))
         .collect();
@@ -413,12 +415,13 @@ pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 
 /// Difference: the nodes of `a` and its edges that are not edges of `b`.
 pub fn difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let other = edge_map(&gb);
     let edges: Edges = edge_map(&ga)
         .into_iter()
-        .inspect(|_| poll())
+        .inspect(|_| ticker.tick())
         .filter(|((u, v), _)| !other.contains_key(&key(ga.directed, u, v)))
         .map(|((u, v), w)| (u, v, w))
         .collect();
@@ -427,19 +430,20 @@ pub fn difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 
 /// Symmetric difference: the nodes of both and the edges in exactly one of them.
 pub fn symmetric_difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let (ea, eb) = (edge_map(&ga), edge_map(&gb));
     let nodes: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
     let mut edges: Edges = ea
         .iter()
-        .inspect(|_| poll())
+        .inspect(|_| ticker.tick())
         .filter(|(k, _)| !eb.contains_key(k))
         .map(|((u, v), &w)| (u.clone(), v.clone(), w))
         .collect();
     edges.extend(
         eb.iter()
-            .inspect(|_| poll())
+            .inspect(|_| ticker.tick())
             .filter(|(k, _)| !ea.contains_key(k))
             .map(|((u, v), &w)| (u.clone(), v.clone(), w)),
     );
@@ -578,6 +582,7 @@ fn product_edges(a: &Frozen, b: &Frozen, kind: Product) -> u128 {
 }
 
 fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let directed = ga.directed;
@@ -589,13 +594,13 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
     let id = |x: usize, y: usize| x * nb + y;
     for x in &ga.ids {
         ids.extend(gb.ids.iter().map(|y| {
-            poll();
+            ticker.tick();
             pair_id(x, y, separator)
         }));
     }
     let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut add = |u: usize, v: usize| {
-        poll();
+        ticker.tick();
         edges.insert(if directed || u <= v { (u, v) } else { (v, u) });
     };
     let arcs = |g: &Frozen| -> Vec<(usize, usize)> {

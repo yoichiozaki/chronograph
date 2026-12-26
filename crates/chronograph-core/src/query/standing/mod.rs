@@ -76,7 +76,7 @@ use super::exec::{self, Layout, Program, ProjectOp, Row};
 use super::syntax::{self, Statement};
 use super::value::V;
 use crate::attrs::{Attrs, Value};
-use crate::cancel::poll;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::sssp::{UpdateMode, UpdatePolicy};
@@ -439,12 +439,13 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
 
 /// The rows of a fresh query on `snapshot`, as values.
 fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<Vec<Values>> {
+    let ticker = Ticker::new();
     let result = exec::run(snapshot, &query.stmt, &query.params)?;
     Ok(result
         .rows
         .iter()
         .map(|row| {
-            poll();
+            ticker.tick();
             row.iter().map(V::from_value).collect()
         })
         .collect())
@@ -554,6 +555,7 @@ fn degrees(s: &GraphState, h: u32) -> (usize, usize) {
 /// The elements that the commits on `path` touched and whose state, as far as the query reads
 /// it, differs between `old` and `new`.
 fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads) -> Changed {
+    let ticker = Ticker::new();
     let mut nodes = HashSet::new();
     let mut edges = HashSet::new();
     for meta in path {
@@ -580,7 +582,7 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
     let (a, b) = (old.state(), new.state());
     let names = new.names();
     let nodes = nodes.into_iter().filter(|&h| {
-        poll();
+        ticker.tick();
         match (a.contains(h), b.contains(h)) {
             (true, true) => {
                 attrs_differ(a.node_attr_map(h), b.node_attr_map(h), &reads.node_keys)
@@ -590,7 +592,7 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
         }
     });
     let edges = edges.into_iter().filter(|&(u, v)| {
-        poll();
+        ticker.tick();
         match (a.edge_weight(u, v, &names), b.edge_weight(u, v, &names)) {
             (Some(x), Some(y)) => {
                 (reads.weights && x != y)
@@ -1082,11 +1084,12 @@ fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
 
 /// The rows of a result.
 fn page_rows(data: &Data) -> Vec<Values> {
+    let ticker = Ticker::new();
     match data {
         Data::Maintained(state) => {
             let rows = state.pages().flat_map(|page| page.rows());
             let rows = rows.map(|(_, values)| {
-                poll();
+                ticker.tick();
                 values.clone()
             });
             rows.collect()

@@ -7,7 +7,7 @@ use super::determinant::{Arcs, arborescences};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
 use super::{require_directed, require_nodes, require_undirected};
-use crate::cancel::{self, Ticker, poll_by};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 pub use crate::structure::WeightedEdge;
@@ -177,6 +177,7 @@ pub fn number_of_spanning_trees(
 /// nodes by iterated cycle contraction (Chu–Liu/Edmonds, `O(n m)`); ties prefer smaller arc
 /// indexes. Returns the indexes of the chosen arcs, `None` if some node is unreachable.
 fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<usize>> {
+    let ticker = Ticker::new();
     struct Level {
         /// Arcs of this level as (u, v, cost, index of the arc in the previous level).
         arcs: Vec<(usize, usize, i128, usize)>,
@@ -195,7 +196,7 @@ fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<u
         .collect();
     let (mut size, mut root) = (n, root);
     let final_sel: Vec<usize> = loop {
-        poll_by(1 + (cur_arcs.len() + size) / 32);
+        ticker.tick_by(1 + (cur_arcs.len() + size) / 32);
         let mut sel = vec![usize::MAX; size];
         for (i, &(u, v, c, _)) in cur_arcs.iter().enumerate() {
             if u == v || v == root {
@@ -285,7 +286,7 @@ fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<u
         .collect();
     let mut arcs_here = cur_arcs;
     while let Some(level) = levels.pop() {
-        poll_by(1 + (chosen.len() + level.cycles.len()) / 32);
+        ticker.tick_by(1 + (chosen.len() + level.cycles.len()) / 32);
         let mut picked: Vec<usize> = chosen.iter().map(|&i| arcs_here[i].3).collect();
         // Each contracted cycle is entered by exactly one picked arc; keep the cycle's other arcs.
         let mut entered = vec![usize::MAX; level.cycles.len()];
@@ -374,6 +375,7 @@ pub fn maximum_branching(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>> {
 
 /// Removes non-terminal leaves repeatedly from an edge set; returns the remaining edges.
 fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(usize, usize, u64)> {
+    let ticker = Ticker::new();
     let mut deg = vec![0usize; n];
     for &(u, v, _) in &edges {
         deg[u] += 1;
@@ -381,7 +383,7 @@ fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(u
     }
     let mut alive = vec![true; edges.len()];
     loop {
-        poll_by(1 + edges.len() / 32);
+        ticker.tick_by(1 + edges.len() / 32);
         let mut changed = false;
         for (i, &(u, v, _)) in edges.iter().enumerate() {
             if alive[i] && ((deg[u] == 1 && !terminal[u]) || (deg[v] == 1 && !terminal[v])) {

@@ -26,7 +26,7 @@ use super::update::WEIGHT;
 use super::value::{Slots, V, cmp_values, same_type};
 use super::view::GraphView;
 use crate::attrs::Value;
-use crate::cancel::{self, poll};
+use crate::cancel::{self, Ticker};
 use crate::lookup::{Index, Kind, Nodes};
 
 /// What a check compares.
@@ -446,6 +446,7 @@ fn narrow<'a, G: GraphView>(
     row: &Row,
     slots: &Slots,
 ) -> Option<Narrowed<'a>> {
+    let ticker = Ticker::new();
     let view = cx.view;
     let mut best: Option<Narrowed<'a>> = None;
     let mut take = |found: Narrowed<'a>| {
@@ -474,7 +475,7 @@ fn narrow<'a, G: GraphView>(
         match &l.subject {
             Subject::Id => {
                 let id = |v: &V| {
-                    poll();
+                    ticker.tick();
                     match v {
                         V::Str(id) => view.find(id),
                         _ => None,
@@ -491,7 +492,7 @@ fn narrow<'a, G: GraphView>(
                 };
                 if l.op == BinOp::In {
                     let run = |x| {
-                        poll();
+                        ticker.tick();
                         run_of(index, BinOp::Eq, x)
                     };
                     let mut runs: Vec<Range<usize>> = items
@@ -550,6 +551,7 @@ fn collected<'a, G: GraphView>(
     nodes: usize,
     wanted: Option<usize>,
 ) -> Option<Found<'a>> {
+    let ticker = Ticker::new();
     let runs = match found {
         Narrowed::Nodes(nodes) => return Some(Found::Nodes(nodes)),
         Narrowed::Runs(runs) => runs,
@@ -565,7 +567,7 @@ fn collected<'a, G: GraphView>(
     }
     let mut out = Vec::with_capacity(k);
     for run in &runs.runs {
-        poll();
+        ticker.tick();
         out.extend(runs.index.nodes(run.clone()).map(|e| view.indexed(e)));
     }
     cancel::sort_by(&mut out, |&a, &b| view.node_order(a, b));
@@ -694,6 +696,7 @@ fn sources<G: GraphView>(
     ends: Vec<u32>,
     left: &mut usize,
 ) -> Option<Vec<u32>> {
+    let ticker = Ticker::new();
     let dir = match rel.dir {
         Dir::Out => Dir::In,
         Dir::In => Dir::Out,
@@ -713,7 +716,7 @@ fn sources<G: GraphView>(
         hops += 1;
         let mut next = Vec::new();
         for v in level {
-            poll();
+            ticker.tick();
             let degree = match dir {
                 Dir::Out => view.out_degree(v),
                 Dir::In => view.in_degree(v),

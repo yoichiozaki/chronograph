@@ -49,7 +49,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cancel::{self, Ticker};
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -224,6 +224,7 @@ struct Cx<'a> {
     raised: u32,
     stats: CoreStats,
     budget: u64,
+    ticker: Ticker,
 }
 
 impl Cx<'_> {
@@ -292,7 +293,7 @@ impl Cx<'_> {
 
     /// `Err` if `work` more units would exceed the budget.
     fn reserve(&self, work: u64) -> Step<()> {
-        cancel::poll();
+        self.ticker.tick();
         if self.stats.scanned_edges + self.stats.relabeled_nodes + work > self.budget {
             Err(Abort::Budget)
         } else {
@@ -965,6 +966,7 @@ impl CoreNumbers {
             raised: 0,
             stats,
             budget: ((state.bound + 2 * state.edge_count) as u64).max(4096),
+            ticker: Ticker::new(),
         };
         if let Err(abort) = cx.apply(
             me.state(),
@@ -1228,6 +1230,7 @@ mod tests {
             raised: 0,
             stats: CoreStats::new(UpdateMode::Incremental),
             budget,
+            ticker: Ticker::new(),
         }
     }
 

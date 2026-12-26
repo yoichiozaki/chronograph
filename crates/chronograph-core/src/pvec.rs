@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::cancel::poll;
+use crate::cancel::Ticker;
 
 pub(crate) const BITS: u32 = 5;
 pub(crate) const FANOUT: usize = 1 << BITS;
@@ -292,11 +292,12 @@ impl<S: Slot, const L: usize> PVec<S, L> {
 
     /// Builds a trie from dense slots in `O(n)`.
     pub(crate) fn from_dense(slots: &[S]) -> Self {
+        let ticker = Ticker::new();
         let len = slots.iter().filter(|s| !s.is_vacant()).count();
         let leaves: Vec<Option<Arc<Leaf<S, L>>>> = slots
             .chunks(L)
             .map(|chunk| {
-                poll();
+                ticker.tick();
                 if chunk.iter().all(Slot::is_vacant) {
                     None
                 } else {
@@ -347,11 +348,12 @@ impl<S: Slot, const L: usize> PVec<S, L> {
     /// `O(slots)` however far apart they are. The trie is as high as its last slot needs, as if the
     /// slots had been set one by one.
     pub(crate) fn from_sorted(slots: impl IntoIterator<Item = (usize, S)>) -> Self {
+        let ticker = Ticker::new();
         let mut rest = slots.into_iter().peekable();
         let mut len = 0;
         let mut leaves: Vec<(usize, Arc<Leaf<S, L>>)> = Vec::new();
         while let Some(&(i, _)) = rest.peek() {
-            poll();
+            ticker.tick();
             debug_assert!(leaves.last().is_none_or(|l| l.0 < i / L), "sorted slots");
             let first = i - Geometry::<L>::slot(i);
             let slots = std::array::from_fn(|j| match rest.next_if(|s| s.0 == first + j) {
@@ -383,6 +385,7 @@ impl<S: Slot, const L: usize> PVec<S, L> {
         Iter {
             stack: vec![(&*self.root, 0, 0, self.height)],
             leaf: None,
+            ticker: Ticker::new(),
         }
     }
 
@@ -463,6 +466,7 @@ impl<S: Slot, const L: usize> PVec<S, L> {
             crate::graph::work::add(&crate::graph::work::DIFF_WORK, 1);
             f(i, x, y)
         };
+        let ticker = Ticker::new();
         let mut a = Some(&*self.root);
         let mut b = Some(&*other.root);
         let (mut ah, mut bh) = (self.height, other.height);
@@ -470,9 +474,8 @@ impl<S: Slot, const L: usize> PVec<S, L> {
             if let Some(Branch::Inner(kids)) = a {
                 for (k, kid) in kids.iter().enumerate().skip(1) {
                     if let Some(kid) = kid {
-                        report_all(kid, ah - 1, k << Geometry::<L>::shift(ah), &mut |i, s| {
-                            f(i, Some(s), None)
-                        });
+                        let base = k << Geometry::<L>::shift(ah);
+                        report_all(kid, ah - 1, base, &ticker, &mut |i, s| f(i, Some(s), None));
                     }
                 }
                 a = kids[0].as_deref();
@@ -483,16 +486,15 @@ impl<S: Slot, const L: usize> PVec<S, L> {
             if let Some(Branch::Inner(kids)) = b {
                 for (k, kid) in kids.iter().enumerate().skip(1) {
                     if let Some(kid) = kid {
-                        report_all(kid, bh - 1, k << Geometry::<L>::shift(bh), &mut |i, s| {
-                            f(i, None, Some(s))
-                        });
+                        let base = k << Geometry::<L>::shift(bh);
+                        report_all(kid, bh - 1, base, &ticker, &mut |i, s| f(i, None, Some(s)));
                     }
                 }
                 b = kids[0].as_deref();
             }
             bh -= 1;
         }
-        walk_diff(a, b, ah, 0, &mut f);
+        walk_diff(a, b, ah, 0, &ticker, &mut f);
     }
 
     /// Diagnostic: number of leaves in `self`, and how many are pointer-shared with the leaf
@@ -532,6 +534,7 @@ impl<S: Slot, const L: usize> PVec<S, L> {
             node: &Branch<S, L>,
             level: u32,
             base: usize,
+            ticker: &Ticker,
             f: &mut dyn FnMut(usize, &Leaf<S, L>),
         ) {
             let span = Geometry::<L>::shift(level);
@@ -539,21 +542,21 @@ impl<S: Slot, const L: usize> PVec<S, L> {
                 Branch::Inner(kids) => {
                     for (k, kid) in kids.iter().enumerate() {
                         if let Some(kid) = kid {
-                            go(kid, level - 1, base + (k << span), f);
+                            go(kid, level - 1, base + (k << span), ticker, f);
                         }
                     }
                 }
                 Branch::Leaves(kids) => {
                     for (k, kid) in kids.iter().enumerate() {
                         if let Some(leaf) = kid {
-                            poll();
+                            ticker.tick();
                             f(base + (k << span), leaf);
                         }
                     }
                 }
             }
         }
-        go(&self.root, self.height, 0, f);
+        go(&self.root, self.height, 0, &Ticker::new(), f);
     }
 
     /// Diagnostic identity of the leaf holding index `i` (address of the shared allocation).
@@ -740,6 +743,7 @@ fn same_node<T>(new: &Option<Arc<T>>, old: Option<&Arc<T>>) -> bool {
 struct Tally {
     differing: u64,
     occupied: isize,
+    ticker: Ticker,
 }
 
 /// Recursive worker of [`PVec::from_dense_sharing`]: the subtree at `level` covering indices
@@ -803,7 +807,7 @@ fn share_leaf<S: Slot + PartialEq, const L: usize>(
     stats: &mut CopyStats,
     tally: &mut Tally,
 ) -> Option<Arc<Leaf<S, L>>> {
-    poll();
+    tally.ticker.tick();
     let chunk = dense
         .get(start..)
         .map_or(&[][..], |rest| &rest[..rest.len().min(L)]);
@@ -840,6 +844,7 @@ fn report_all<S: Slot, const L: usize>(
     node: &Branch<S, L>,
     level: u32,
     base: usize,
+    ticker: &Ticker,
     f: &mut dyn FnMut(usize, &S),
 ) {
     let span = Geometry::<L>::shift(level);
@@ -847,14 +852,14 @@ fn report_all<S: Slot, const L: usize>(
         Branch::Inner(kids) => {
             for (k, kid) in kids.iter().enumerate() {
                 if let Some(kid) = kid {
-                    report_all(kid, level - 1, base + (k << span), f);
+                    report_all(kid, level - 1, base + (k << span), ticker, f);
                 }
             }
         }
         Branch::Leaves(kids) => {
             for (k, kid) in kids.iter().enumerate() {
                 if let Some(leaf) = kid {
-                    poll();
+                    ticker.tick();
                     for (j, s) in leaf.slots.iter().enumerate() {
                         if !s.is_vacant() {
                             f(base + (k << span) + j, s);
@@ -871,6 +876,7 @@ fn walk_diff<S: Slot, F, const L: usize>(
     b: Option<&Branch<S, L>>,
     level: u32,
     base: usize,
+    ticker: &Ticker,
     f: &mut F,
 ) where
     F: FnMut(usize, Option<&S>, Option<&S>),
@@ -879,8 +885,12 @@ fn walk_diff<S: Slot, F, const L: usize>(
     match (a, b) {
         (None, None) => {}
         (Some(x), Some(y)) if std::ptr::eq(x, y) => {}
-        (Some(x), None) => report_all(x, level, base, &mut |i, s| f(i, Some(s), None)),
-        (None, Some(y)) => report_all(y, level, base, &mut |i, s| f(i, None, Some(s))),
+        (Some(x), None) => {
+            report_all(x, level, base, ticker, &mut |i, s| f(i, Some(s), None));
+        }
+        (None, Some(y)) => {
+            report_all(y, level, base, ticker, &mut |i, s| f(i, None, Some(s)));
+        }
         (Some(Branch::Inner(ka)), Some(Branch::Inner(kb))) => {
             for k in 0..FANOUT {
                 walk_diff(
@@ -888,6 +898,7 @@ fn walk_diff<S: Slot, F, const L: usize>(
                     kb[k].as_deref(),
                     level - 1,
                     base + (k << span),
+                    ticker,
                     f,
                 );
             }
@@ -900,7 +911,7 @@ fn walk_diff<S: Slot, F, const L: usize>(
                 {
                     continue;
                 }
-                poll();
+                ticker.tick();
                 let leaf_base = base + (k << span);
                 for j in 0..L {
                     let sa = la.map(|l| &l.slots[j]).filter(|s| !s.is_vacant());
@@ -920,6 +931,7 @@ fn walk_diff<S: Slot, F, const L: usize>(
 pub(crate) struct Iter<'a, S, const L: usize = FANOUT> {
     stack: Vec<(&'a Branch<S, L>, usize, usize, u32)>,
     leaf: Option<(&'a Leaf<S, L>, usize, usize)>,
+    ticker: Ticker,
 }
 
 impl<'a, S: Slot, const L: usize> Iterator for Iter<'a, S, L> {
@@ -954,7 +966,7 @@ impl<'a, S: Slot, const L: usize> Iterator for Iter<'a, S, L> {
                 }
                 Branch::Leaves(kids) => {
                     if let Some(leaf) = kids[k].as_deref() {
-                        poll();
+                        self.ticker.tick();
                         self.leaf = Some((leaf, 0, child_base));
                     }
                 }

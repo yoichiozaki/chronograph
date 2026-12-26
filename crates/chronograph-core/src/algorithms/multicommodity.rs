@@ -19,7 +19,7 @@ use super::for_each_attributed_edge;
 use super::frozen::Frozen;
 use crate::attrs::Value;
 use crate::bigint::BigInt;
-use crate::cancel::{poll, poll_by};
+use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lp::simplex::{Form, Hint, Phase, Simplex, State, guide};
@@ -420,6 +420,7 @@ impl Key for F {
 /// Shortest distances from `s` under `len` per edge, and the arc into each reached node.
 /// Ties go to the smaller node index; a label changes only on strict improvement.
 fn dijkstra<K: Key>(net: &Network, s: usize, len: &[K]) -> (Vec<Option<K>>, Vec<u32>) {
+    let ticker = Ticker::new();
     let n = net.n();
     let mut dist: Vec<Option<K>> = vec![None; n];
     let mut via = vec![u32::MAX; n];
@@ -428,7 +429,7 @@ fn dijkstra<K: Key>(net: &Network, s: usize, len: &[K]) -> (Vec<Option<K>>, Vec<
     dist[s] = Some(K::zero());
     heap.push(Reverse((K::zero(), s as u32)));
     while let Some(Reverse((d, x))) = heap.pop() {
-        poll();
+        ticker.tick();
         let x = x as usize;
         if done[x] {
             continue;
@@ -457,10 +458,11 @@ fn tail(net: &Network, a: usize) -> usize {
 
 /// The arcs of the search-tree path from the search's source to `t`, in travel order.
 fn tree_path(net: &Network, via: &[u32], s: usize, t: usize) -> Vec<u32> {
+    let ticker = Ticker::new();
     let mut arcs = Vec::new();
     let mut v = t;
     while v != s {
-        poll();
+        ticker.tick();
         let a = via[v] as usize;
         arcs.push(a as u32);
         v = tail(net, a);
@@ -472,9 +474,10 @@ fn tree_path(net: &Network, via: &[u32], s: usize, t: usize) -> Vec<u32> {
 /// Exact shortest distances under rational lengths: on integers when a common denominator
 /// keeps every scaled length within 64 bits, otherwise on rationals.
 fn exact_distances(net: &Network, s: usize, len: &[Rational]) -> (Vec<Option<Rational>>, Vec<u32>) {
+    let ticker = Ticker::new();
     let mut lcm = BigInt::one();
     for l in len {
-        poll();
+        ticker.tick();
         let d = l.denom();
         if !d.is_one() {
             let g = lcm.gcd(d);
@@ -484,7 +487,7 @@ fn exact_distances(net: &Network, s: usize, len: &[Rational]) -> (Vec<Option<Rat
     let scaled: Option<Vec<u128>> = len
         .iter()
         .map(|l| {
-            poll();
+            ticker.tick();
             let factor = lcm.div_rem(l.denom()).expect("nonzero").0;
             (l.numer() * &factor).to_u64().map(u128::from)
         })
@@ -973,6 +976,7 @@ fn infeasible(master: &Master<'_, '_>, y: &[Rational]) -> MulticommodityFlow {
 }
 
 fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> MulticommodityFlow {
+    let ticker = Ticker::new();
     let p = master.p;
     let k = p.commodities.len();
     let mut routed = vec![Rational::zero(); k];
@@ -986,7 +990,7 @@ fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> Multicomm
         }
         routed[path.commodity] = &routed[path.commodity] + f;
         for &a in &path.arcs {
-            poll();
+            ticker.tick();
             let (from, to) = (tail(&p.net, a as usize) as u32, p.net.to[a as usize]);
             let entry = arcs[path.commodity]
                 .entry((from, to))

@@ -7,7 +7,7 @@ use super::fixed::{Exact, Scale, with_exact};
 use super::portable::{ln, times_pow2};
 use super::spectral::nonnegative_expm;
 use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
-use crate::cancel::poll_by;
+use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -209,6 +209,7 @@ pub fn linear_sum_assignment(
     cost: &[Vec<f64>],
     maximize: bool,
 ) -> Result<(Vec<usize>, Vec<usize>)> {
+    let ticker = Ticker::new();
     let rows = cost.len();
     let cols = cost.first().map_or(0, Vec::len);
     if cost.iter().any(|r| r.len() != cols) {
@@ -231,7 +232,7 @@ pub fn linear_sum_assignment(
     let scale = Scale::of(cost.iter().flatten().copied(), ASSIGNMENT_TERMS);
     let mut cells = Vec::with_capacity(n * m);
     for i in 0..n {
-        poll_by(1 + m / 8);
+        ticker.tick_by(1 + m / 8);
         for j in 0..m {
             let x = if transpose { cost[j][i] } else { cost[i][j] };
             cells.push(scale.split(if maximize { -x } else { x }));
@@ -263,6 +264,7 @@ const ASSIGNMENT_TERMS: u128 = 8;
 /// algorithm on the reduced costs, which the potentials keep nonnegative, finds the shortest
 /// alternating path from the new row to a free column (ties to the smaller column).
 fn assign<T: Exact>(cells: &[(i64, u32)], n: usize, m: usize) -> Vec<usize> {
+    let ticker = Ticker::new();
     const FREE: usize = usize::MAX;
     let mut row_potential = vec![T::zero(); n];
     let mut column_potential = vec![T::zero(); m];
@@ -280,7 +282,7 @@ fn assign<T: Exact>(cells: &[(i64, u32)], n: usize, m: usize) -> Vec<usize> {
         let mut row = start;
         let mut reached = T::zero();
         let last = loop {
-            poll_by(1 + m / 16);
+            ticker.tick_by(1 + m / 16);
             let base = reached.sub(row_potential[row]);
             let costs = &cells[row * m..(row + 1) * m];
             let mut nearest: Option<(T, usize)> = None;

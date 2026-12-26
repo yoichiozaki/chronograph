@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{poll, poll_by};
+use crate::cancel::{Ticker, poll_by};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -24,6 +24,7 @@ pub(crate) fn simple_adj(g: &Frozen) -> Vec<Vec<usize>> {
 
 /// Degeneracy ordering (repeatedly remove a node of minimum remaining degree; ties by index).
 pub(crate) fn degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
+    let ticker = Ticker::new();
     let n = adj.len();
     let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
     let maxd = deg.iter().copied().max().unwrap_or(0);
@@ -44,7 +45,7 @@ pub(crate) fn degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
         };
         removed[v] = true;
         order.push(v);
-        poll_by(1 + adj[v].len() / 4);
+        ticker.tick_by(1 + adj[v].len() / 4);
         for &u in &adj[v] {
             if !removed[u] {
                 buckets[deg[u]].remove(&u);
@@ -191,6 +192,7 @@ fn maximal_cliques(g: &Frozen) -> Vec<Vec<usize>> {
 /// A degeneracy ordering in `O(n + m)` (Batagelj–Zaversnik bucket sort; unlike
 /// [`degeneracy_order`], ties are not broken by index).
 fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
+    let ticker = Ticker::new();
     let n = adj.len();
     let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
     let top = deg.iter().copied().max().unwrap_or(0);
@@ -215,7 +217,7 @@ fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
     }
     bin[0] = 0;
     for i in 0..n {
-        poll();
+        ticker.tick();
         let v = vert[i];
         for &u in &adj[v] {
             if deg[u] > deg[v] {
@@ -235,6 +237,7 @@ fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
 
 /// Maximal cliques of a simple graph given as sorted adjacency lists (in no particular order).
 pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let ticker = Ticker::new();
     let order = bucket_degeneracy_order(adj);
     let mut pos = vec![0usize; adj.len()];
     for (i, &v) in order.iter().enumerate() {
@@ -242,7 +245,7 @@ pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     }
     let mut out = Vec::new();
     for &v in &order {
-        poll();
+        ticker.tick();
         let p: Vec<usize> = adj[v]
             .iter()
             .copied()
@@ -312,6 +315,7 @@ fn first_one(set: &[u64]) -> Option<usize> {
 
 /// Maximum clique by branch and bound with greedy coloring bounds (Tomita–Seki MCQ).
 pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
+    let ticker = Ticker::new();
     let n = adj.len();
     if n == 0 {
         return Vec::new();
@@ -340,7 +344,7 @@ pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
             k += 1;
             let mut q = remaining.clone();
             while let Some(v) = first_one(&q) {
-                poll_by(1 + words / 32);
+                ticker.tick_by(1 + words / 32);
                 q[v / 64] &= !(1 << (v % 64));
                 remaining[v / 64] &= !(1 << (v % 64));
                 for (a, b) in q.iter_mut().zip(bits.row(v)) {
@@ -357,7 +361,7 @@ pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
         set: all,
     }];
     while let Some(frame) = stack.last_mut() {
-        poll();
+        ticker.tick();
         if frame.pos == frame.order.len() {
             stack.pop();
             current.pop();

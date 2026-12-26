@@ -27,7 +27,7 @@ use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
-use crate::cancel::{self, poll};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lookup::Kind;
@@ -992,6 +992,7 @@ struct Stream<'s, 'a, 'q, G> {
     results: &'s mut Vec<Vec<V>>,
     /// Stop at the first row that reaches the end of the plan (for `EXISTS`).
     first_only: bool,
+    ticker: Ticker,
 }
 
 impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
@@ -1004,10 +1005,12 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         }
         let mut stages: Vec<Stage<'s, 'a, 'q, G>> = Vec::new();
         loop {
-            poll();
+            self.ticker.tick();
             let op = self.start + stages.len();
             let flow = if op == self.end {
-                self.arrive(row.iter().map(|v| v.as_ref().map(V::copied)).collect())
+                let copied = row.iter().flatten().map(V::polls).sum();
+                self.ticker.tick_by(copied);
+                self.arrive(row.clone())
             } else {
                 match &self.plan.ops[op] {
                     Op::Match(m) => self.open_match(m, &mut stages),
@@ -1175,6 +1178,7 @@ pub(crate) fn run_reads<G: GraphView>(
     results: &mut Vec<Vec<V>>,
     first_only: bool,
 ) -> Result<(usize, Vec<Row>)> {
+    let ticker = Ticker::new();
     loop {
         let end = plan.ops[start..]
             .iter()
@@ -1200,10 +1204,11 @@ pub(crate) fn run_reads<G: GraphView>(
             out: Vec::new(),
             results,
             first_only,
+            ticker: Ticker::new(),
         };
         if !empty_page {
             for row in rows {
-                poll();
+                ticker.tick();
                 if stream.run(row)? == Flow::Stop {
                     break;
                 }
@@ -1245,6 +1250,7 @@ fn finish_projection<G: GraphView>(
     p: &ProjectOp,
     rows: Vec<Row>,
 ) -> Result<Vec<Vec<V>>> {
+    let ticker = Ticker::new();
     let layout = &plan.layouts[p.layout];
     let projection = Projection {
         cx,
@@ -1261,7 +1267,7 @@ fn finish_projection<G: GraphView>(
     if p.distinct {
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| {
-            poll();
+            ticker.tick();
             seen.insert(Key(values.clone()))
         });
     }
@@ -1293,9 +1299,10 @@ impl<G: GraphView> Projection<'_, '_, G> {
     /// The items of every row.
     #[inline(never)]
     fn each(&self) -> Result<Projected> {
+        let ticker = Ticker::new();
         let mut out = Vec::with_capacity(self.rows.len());
         for (r, row) in self.rows.iter().enumerate() {
-            poll();
+            ticker.tick();
             let mut values = Vec::with_capacity(self.p.items.len());
             for (e, _) in &self.p.items {
                 let scope = Scope::new(row, self.slots);
@@ -1310,10 +1317,11 @@ impl<G: GraphView> Projection<'_, '_, G> {
     /// in order of first appearance. Without such items there is one group, even of no rows.
     #[inline(never)]
     fn groups(&self) -> Result<Projected> {
+        let ticker = Ticker::new();
         let mut found: BTreeMap<Key, usize> = BTreeMap::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
         for (r, row) in self.rows.iter().enumerate() {
-            poll();
+            ticker.tick();
             let mut key = Vec::new();
             for (e, _) in self.p.items.iter().filter(|(e, _)| !has_aggregate(e)) {
                 let scope = Scope::new(row, self.slots);
@@ -1330,7 +1338,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
         }
         let mut out = Vec::with_capacity(members.len());
         for sources in members {
-            poll();
+            ticker.tick();
             let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
             let first = group.first().copied().unwrap_or(&self.unbound);
             let mut values = Vec::with_capacity(self.p.items.len());
@@ -1354,10 +1362,11 @@ impl<G: GraphView> Projection<'_, '_, G> {
 
     #[inline(never)]
     fn sorted(&self, projected: Projected) -> Result<Projected> {
+        let ticker = Ticker::new();
         let mut keyed = Vec::with_capacity(projected.len());
         let mut columns = HashMap::new();
         for (values, sources) in projected {
-            poll();
+            ticker.tick();
             name_columns(&self.p.items, &values, &mut columns);
             let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
             let scope = Scope {
@@ -1391,10 +1400,11 @@ impl<G: GraphView> Projection<'_, '_, G> {
         filter: &Expr,
         rows: impl Iterator<Item = (Vec<V>, Vec<usize>)>,
     ) -> Result<Vec<Vec<V>>> {
+        let ticker = Ticker::new();
         let mut out = Vec::new();
         let mut columns = HashMap::new();
         for (values, sources) in rows {
-            poll();
+            ticker.tick();
             name_columns(&self.p.items, &values, &mut columns);
             let scope = Scope {
                 aliases: Some(&columns),
@@ -1433,13 +1443,14 @@ pub(crate) fn unit_row(plan: &Plan<'_>) -> Row {
 
 /// Combines the results of the parts of a `UNION` (duplicates removed unless `UNION ALL`).
 pub(crate) fn combine(program: &Program<'_>, rows: Vec<Vec<V>>) -> Vec<Vec<V>> {
+    let ticker = Ticker::new();
     if program.parts.len() < 2 || program.union_all {
         return rows;
     }
     let mut seen = BTreeSet::new();
     rows.into_iter()
         .filter(|r| {
-            poll();
+            ticker.tick();
             seen.insert(Key(r.clone()))
         })
         .collect()
@@ -1472,6 +1483,7 @@ fn read(
     view: &StateView,
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Vec<Value>>> {
+    let ticker = Ticker::new();
     let cx = Cx {
         view,
         params,
@@ -1483,7 +1495,7 @@ fn read(
     }
     let rows = combine(program, results);
     let row = |values: &Vec<V>| {
-        poll();
+        ticker.tick();
         values.iter().map(|v| cx.to_value(v)).collect()
     };
     Ok(rows.iter().map(row).collect())

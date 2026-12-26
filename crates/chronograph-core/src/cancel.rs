@@ -253,7 +253,8 @@ pub fn shield<T>(f: impl FnOnce() -> T) -> T {
 /// The library polls in its own loops. Call it in those of an [`crate::IncrementalAlgorithm`], or of
 /// other code that runs inside of `run`, once per step that takes less than about 10 microseconds
 /// and where unwinding does no harm: not while a lock is held or something shared is half-written.
-/// A poll takes one to three nanoseconds.
+/// While no call of `run` is under way in the whole process, a poll reads one variable. Otherwise it
+/// takes a few nanoseconds, more on platforms where thread-local variables are slow.
 #[inline]
 pub fn poll() {
     watch::poll();

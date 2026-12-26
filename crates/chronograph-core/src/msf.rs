@@ -443,6 +443,7 @@ struct Cx {
     total: u128,
     stats: SpanningForestStats,
     budget: u64,
+    ticker: Ticker,
 }
 
 impl Cx {
@@ -463,7 +464,7 @@ impl Cx {
     /// Counts `scanned` adjacency entries and `steps` link reads or writes, unless that would
     /// exceed the budget.
     fn charge(&mut self, scanned: u64, steps: u64) -> Step<()> {
-        cancel::poll();
+        self.ticker.tick();
         let s = &mut self.stats;
         if s.scanned_edges + s.tree_steps + scanned + steps > self.budget {
             return Err(OverBudget);
@@ -866,6 +867,7 @@ impl SpanningForest {
             total: self.inner.total,
             stats,
             budget: ((state.bound + 2 * state.edge_count) as u64).max(4096),
+            ticker: Ticker::new(),
         };
         let mut plan = Plan::default();
         match self.inner.policy {
@@ -1128,6 +1130,7 @@ mod tests {
             total: index.inner.total,
             stats: SpanningForestStats::new(UpdateMode::Incremental),
             budget,
+            ticker: Ticker::new(),
         }
     }
 

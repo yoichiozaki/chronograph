@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cancel;
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
@@ -265,6 +265,7 @@ struct Solver<'a> {
     removed: HashSet<Handle>,
     stats: FlowStats,
     budget: u64,
+    ticker: Ticker,
 }
 
 const UNSEEN: u32 = u32::MAX;
@@ -294,6 +295,7 @@ impl<'a> Solver<'a> {
             removed: removed.iter().copied().collect(),
             stats,
             budget,
+            ticker: Ticker::new(),
         }
     }
 
@@ -315,7 +317,7 @@ impl<'a> Solver<'a> {
         x: Handle,
         forward: bool,
     ) -> std::result::Result<Arc<[(Handle, u64)]>, OverBudget> {
-        cancel::poll();
+        self.ticker.tick();
         let cache = if forward {
             &self.forward
         } else {
@@ -390,7 +392,7 @@ impl<'a> Solver<'a> {
 
     /// Pushes the bottleneck amount along `path` (forward orientation), at most `limit`.
     fn augment(&mut self, path: &[(Handle, u64)], limit: i128) -> i128 {
-        cancel::poll();
+        self.ticker.tick_by(1 + path.len() / 8);
         let mut b = limit;
         for w in path.windows(2) {
             b = b.min(self.residual(w[0].0, w[1].0, w[1].1));

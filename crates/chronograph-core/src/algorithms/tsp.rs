@@ -12,7 +12,7 @@ use super::portable::exp;
 use super::rng::Rng;
 use super::search::{INF, search};
 use super::{Path, not_connected, require_directed, require_undirected, to_ids};
-use crate::cancel::{Ticker, poll, poll_by};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -88,13 +88,14 @@ impl Dist {
 /// Nearest neighbor tour from `start`, closed (`start` repeated at the end); ties to the
 /// smallest index.
 fn greedy(dist: &Dist, start: usize) -> Vec<usize> {
+    let ticker = Ticker::new();
     let k = dist.k;
     let mut seen = vec![false; k];
     let mut tour = vec![start];
     seen[start] = true;
     let mut cur = start;
     for _ in 1..k {
-        poll_by(1 + k / 16);
+        ticker.tick_by(1 + k / 16);
         let next = (0..k)
             .filter(|&x| !seen[x])
             .min_by_key(|&x| (dist.at(cur, x), x))
@@ -111,13 +112,14 @@ fn greedy(dist: &Dist, start: usize) -> Vec<usize> {
 /// smallest index), minimum-weight perfect matching of its odd-degree nodes (blossom), an
 /// Eulerian circuit of their union from `start`, then shortcutting.
 fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
+    let ticker = Ticker::new();
     let k = dist.k;
     let mut in_tree = vec![false; k];
     let mut best = vec![(INF, usize::MAX); k];
     let mut edges: Vec<(usize, usize)> = Vec::new();
     best[start] = (0, usize::MAX);
     for _ in 0..k {
-        poll_by(1 + k / 8);
+        ticker.tick_by(1 + k / 8);
         let u = (0..k)
             .filter(|&x| !in_tree[x])
             .min_by_key(|&x| (best[x].0, x))
@@ -143,7 +145,7 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
         // limit, so they enter it unnarrowed.
         let mut wedges = Vec::new();
         for (i, &a) in odd.iter().enumerate() {
-            poll_by(1 + odd.len() / 16);
+            ticker.tick_by(1 + odd.len() / 16);
             for (j, &b) in odd.iter().enumerate().skip(i + 1) {
                 let w = i128::try_from(dist.at(a, b)).map_err(|_| Error::Overflow("distance"))?;
                 wedges.push((i, j, w));
@@ -194,6 +196,7 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
 /// with prefix sums of the forward and backward leg costs, so asymmetric distances are handled
 /// exactly; with three nodes the only move reverses the tour, which can help only then.
 fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
+    let ticker = Ticker::new();
     let k = dist.k;
     if k < 3 {
         return tour;
@@ -209,7 +212,7 @@ fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
         }
         let mut applied = false;
         'scan: for i in 1..k {
-            poll_by(1 + k / 8);
+            ticker.tick_by(1 + k / 8);
             for j in i + 1..k {
                 // Reverse positions i..=j (the closed tour keeps positions 0 and k fixed).
                 let old = d(tour[i - 1], tour[i]) + (fwd[j] - fwd[i]) + d(tour[j], tour[j + 1]);
@@ -256,6 +259,7 @@ fn swap_move(tour: &mut [usize], rng: &mut Rng) {
 /// Simulated annealing (NetworkX's `simulated_annealing_tsp` defaults: temperature 100 cooled by
 /// 1% per round, at most 10 rounds without improvement of 100 moves each), from `tour`.
 fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
+    let ticker = Ticker::new();
     if dist.k < 3 {
         return tour;
     }
@@ -266,7 +270,7 @@ fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
     while count <= max_rounds && temp > 0.0 {
         count += 1;
         for _ in 0..inner {
-            poll_by(1 + tour.len() / 32);
+            ticker.tick_by(1 + tour.len() / 32);
             let mut candidate = tour.clone();
             swap_move(&mut candidate, rng);
             let c = dist.tour_cost(&candidate);
@@ -290,6 +294,7 @@ fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
 /// 10% after a round with an accepted move, at most 10 rounds without improvement of 100
 /// moves each), from `tour`.
 fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
+    let ticker = Ticker::new();
     if dist.k < 3 {
         return tour;
     }
@@ -301,7 +306,7 @@ fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<
         count += 1;
         let mut accepted = false;
         for _ in 0..inner {
-            poll_by(1 + tour.len() / 32);
+            ticker.tick_by(1 + tour.len() / 32);
             let mut candidate = tour.clone();
             swap_move(&mut candidate, rng);
             let c = dist.tour_cost(&candidate);
@@ -335,6 +340,7 @@ fn exact_limit(k: usize) -> Error {
 /// Held–Karp: an optimal closed tour from `start`, or an optimal path (any endpoints) when
 /// `!cycle`. At most 16 nodes.
 fn held_karp(dist: &Dist, start: usize, cycle: bool) -> Result<Vec<usize>> {
+    let ticker = Ticker::new();
     let k = dist.k;
     if k > EXACT_LIMIT {
         return Err(exact_limit(k));
@@ -355,7 +361,7 @@ fn held_karp(dist: &Dist, start: usize, cycle: bool) -> Result<Vec<usize>> {
             if cur == INF || mask & (1 << v) == 0 {
                 continue;
             }
-            poll();
+            ticker.tick();
             for x in 0..k {
                 if mask & (1 << x) != 0 {
                     continue;

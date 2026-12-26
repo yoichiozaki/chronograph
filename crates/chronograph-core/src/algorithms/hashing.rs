@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::frozen::Frozen;
 use super::{NodeMap, to_map};
-use crate::cancel::poll;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -77,6 +77,7 @@ fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
 /// Unkeyed BLAKE2b of `data` with a `size`-byte digest (`1..=64`): the full 64-byte state,
 /// whose first `size` bytes are the digest.
 fn blake2b_state(data: &[u8], size: usize) -> [u8; 64] {
+    let ticker = Ticker::new();
     let mut h = IV;
     h[0] ^= 0x0101_0000 ^ size as u64;
     let full = if data.is_empty() {
@@ -85,7 +86,7 @@ fn blake2b_state(data: &[u8], size: usize) -> [u8; 64] {
         (data.len() - 1) / 128
     };
     for (i, block) in data[..full * 128].as_chunks::<128>().0.iter().enumerate() {
-        poll();
+        ticker.tick();
         compress(&mut h, block, ((i + 1) * 128) as u128, false);
     }
     let rest = &data[full * 128..];

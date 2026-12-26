@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::adjacency::{Adj, Bucket};
 use crate::attrs::Attrs;
-use crate::cancel::{self, Ticker, poll};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{EdgeAttrBucket, Graph, NodeEntry, live_nodes_fit};
 use crate::pvec::PVec;
@@ -45,6 +45,7 @@ pub(crate) struct Edge {
 /// A comparison of two strings visits both, and IRIs begin alike. So groups of names with the same
 /// beginning are sorted by their next eight bytes, which lie side by side.
 pub(crate) fn text_order(names: &[Arc<str>]) -> Vec<u32> {
+    let ticker = Ticker::new();
     let mut sorted: Vec<(u64, u32)> = (0..names.len() as u32).map(|i| (0, i)).collect();
     let mut groups = vec![(0..names.len(), 0)];
     while let Some((range, depth)) = groups.pop() {
@@ -55,7 +56,7 @@ pub(crate) fn text_order(names: &[Arc<str>]) -> Vec<u32> {
             continue;
         }
         for (key, i) in group.iter_mut() {
-            poll();
+            ticker.tick();
             let rest = names[*i as usize].as_bytes().get(depth..).unwrap_or(&[]);
             let mut next = [0; 8];
             let n = rest.len().min(8);
@@ -237,24 +238,25 @@ impl Graph {
         node_attrs: &[(u32, Arc<Attrs>)],
         edges: &[Edge],
     ) {
+        let ticker = Ticker::new();
         if !self.has_pending() {
             // A new lineage has no version to compare with.
             self.note_node(handles[0], false, true);
             return;
         }
         for &h in handles {
-            poll();
+            ticker.tick();
             self.note_node(h, false, true);
         }
         for (position, attrs) in node_attrs {
-            poll();
+            ticker.tick();
             for (key, value) in attrs.iter() {
                 let h = handles[*position as usize];
                 self.note_node_attr(h, key.clone(), None, Some(value.clone()));
             }
         }
         for e in edges {
-            poll();
+            ticker.tick();
             let edge = self.key(handles[e.u as usize], handles[e.v as usize]);
             self.note_edge(edge, None, Some(e.weight));
             for (key, value) in e.attrs.iter().flat_map(|a| a.iter()) {

@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::cancel;
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 
 pub(crate) type Handle = u32;
@@ -199,13 +199,14 @@ impl SymbolTable {
         names: &[Arc<str>],
         positions: Option<HashMap<Arc<str>, Handle>>,
     ) -> bool {
+        let ticker = Ticker::new();
         debug_assert!(names.is_sorted_by(|a, b| a < b) && names.len() <= MAX_HANDLES);
         if read(&self.index).next > 0 {
             return false;
         }
         let positions = positions.unwrap_or_else(|| {
             let entries = names.iter().cloned().zip(0..);
-            entries.inspect(|_| cancel::poll()).collect()
+            entries.inspect(|_| ticker.tick()).collect()
         });
         let mut index = write(&self.index);
         if index.next > 0 {
@@ -448,6 +449,7 @@ impl Index {
 
 /// The rank table of the handles `0..needed`, given the ranks of the first of them.
 fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]> {
+    let ticker = Ticker::new();
     // The handles by rank. Ranks may have gaps, where a longer table was cut.
     let ranked = ranks.iter().filter(|&&rank| rank != UNRANKED);
     let mut known = vec![NO_HANDLE; ranked.max().map_or(0, |&rank| rank as usize + 1)];
@@ -469,7 +471,7 @@ fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]>
     };
     let mut rest = &known[..];
     for h in added {
-        cancel::poll();
+        ticker.tick();
         let smaller = rest.partition_point(|&k| names.get(k) < names.get(h));
         rest[..smaller].iter().copied().for_each(&mut place);
         rest = &rest[smaller..];

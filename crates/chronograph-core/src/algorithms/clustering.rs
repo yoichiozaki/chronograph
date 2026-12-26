@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use super::frozen::Frozen;
 use super::portable::cbrt;
 use super::{NodeMap, require_undirected, to_map};
-use crate::cancel::{Ticker, poll_by};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -208,10 +208,11 @@ fn weighted_directed_triangles(
     succ: &[Vec<u32>],
     w: &dyn Fn(usize, usize) -> f64,
 ) -> f64 {
+    let ticker = Ticker::new();
     let has = |list: &[u32], x: usize| list.binary_search(&(x as u32)).is_ok();
     let mut t = 0.0;
     for &j in &pred[i] {
-        poll_by(1 + pred[i].len() + succ[i].len());
+        ticker.tick_by(1 + pred[i].len() + succ[i].len());
         let j = j as usize;
         for &k in &pred[i] {
             let k = k as usize;
@@ -233,7 +234,7 @@ fn weighted_directed_triangles(
         }
     }
     for &j in &succ[i] {
-        poll_by(1 + pred[i].len() + succ[i].len());
+        ticker.tick_by(1 + pred[i].len() + succ[i].len());
         let j = j as usize;
         for &k in &pred[i] {
             let k = k as usize;

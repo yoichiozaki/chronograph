@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, Nodes, new_snapshot, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{poll, poll_by};
+use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -38,13 +38,14 @@ fn adjacent(adj: &[Vec<usize>], u: usize, v: usize) -> bool {
 /// Maximum cardinality search: the visit order (each next node has the most visited
 /// neighbors, ties to the smallest index).
 fn mcs(adj: &[Vec<usize>]) -> Vec<usize> {
+    let ticker = Ticker::new();
     let n = adj.len();
     let mut label = vec![0usize; n];
     let mut done = vec![false; n];
     let mut heap: BinaryHeap<(usize, Reverse<usize>)> = (0..n).map(|v| (0, Reverse(v))).collect();
     let mut order = Vec::with_capacity(n);
     while let Some((l, Reverse(v))) = heap.pop() {
-        poll();
+        ticker.tick();
         if done[v] || l != label[v] {
             continue;
         }
@@ -64,6 +65,7 @@ fn mcs(adj: &[Vec<usize>]) -> Vec<usize> {
 /// (Tarjan and Yannakakis: it suffices that the earlier neighbors other than the latest one
 /// are adjacent to the latest one).
 fn earlier_sets(adj: &[Vec<usize>], order: &[usize]) -> (Vec<Vec<usize>>, Vec<usize>, bool) {
+    let ticker = Ticker::new();
     let n = adj.len();
     let mut position = vec![0usize; n];
     for (i, &v) in order.iter().enumerate() {
@@ -73,7 +75,7 @@ fn earlier_sets(adj: &[Vec<usize>], order: &[usize]) -> (Vec<Vec<usize>>, Vec<us
     let mut earlier = vec![Vec::new(); n];
     let mut parent = vec![usize::MAX; n];
     for &v in order {
-        poll();
+        ticker.tick();
         let before: Vec<usize> = adj[v]
             .iter()
             .copied()
@@ -143,6 +145,7 @@ pub fn chordal_graph_treewidth(snapshot: &Snapshot) -> Result<i64> {
 /// chordal input, the ordering is always the MCS-M ordering (then a perfect elimination
 /// ordering).
 pub fn complete_to_chordal_graph(snapshot: &Snapshot) -> Result<(Snapshot, NodeMap<usize>)> {
+    let ticker = Ticker::new();
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let adj = simple(&g);
@@ -155,7 +158,7 @@ pub fn complete_to_chordal_graph(snapshot: &Snapshot) -> Result<(Snapshot, NodeM
     // from z to x through unnumbered nodes (-1 for a neighbor of z).
     let mut cost = vec![i64::MAX; n];
     for i in (1..=n).rev() {
-        poll_by(n / 16);
+        ticker.tick_by(n / 16);
         let z = (0..n)
             .filter(|&v| !numbered[v])
             .max_by(|&a, &b| weight[a].cmp(&weight[b]).then(b.cmp(&a)))
@@ -171,7 +174,7 @@ pub fn complete_to_chordal_graph(snapshot: &Snapshot) -> Result<(Snapshot, NodeM
             }
         }
         while let Some(Reverse((c, u))) = heap.pop() {
-            poll();
+            ticker.tick();
             if c != cost[u] {
                 continue;
             }
@@ -216,6 +219,7 @@ fn decompose(
     g: &Frozen,
     mut pick: impl FnMut(&[BTreeSet<usize>], &[bool], usize) -> Option<usize>,
 ) -> TreeDecomposition {
+    let ticker = Ticker::new();
     let n = g.n();
     let mut graph: Vec<BTreeSet<usize>> = simple(g)
         .into_iter()
@@ -227,7 +231,7 @@ fn decompose(
     while let Some(x) = pick(&graph, &alive, left) {
         let nbrs = std::mem::take(&mut graph[x]);
         for &u in &nbrs {
-            poll_by(1 + nbrs.len());
+            ticker.tick_by(1 + nbrs.len());
             for &v in &nbrs {
                 if u != v {
                     graph[u].insert(v);
@@ -245,7 +249,7 @@ fn decompose(
     let mut edges = Vec::new();
     while let Some((x, mut nbrs)) = stack.pop() {
         let holds = |bag: &BTreeSet<usize>| {
-            poll();
+            ticker.tick();
             nbrs.is_subset(bag)
         };
         let old = bags.iter().position(holds).unwrap_or(0);
@@ -264,6 +268,7 @@ fn decompose(
 /// set iteration) until the remaining nodes form a clique. Returns the width (an upper bound of
 /// the treewidth; -1 without nodes), the bags and the tree edges.
 pub fn treewidth_min_degree(snapshot: &Snapshot) -> Result<TreeDecomposition> {
+    let ticker = Ticker::new();
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let mut count = 0u64;
@@ -281,7 +286,7 @@ pub fn treewidth_min_degree(snapshot: &Snapshot) -> Result<TreeDecomposition> {
         }
         update.clear();
         while let Some(Reverse((d, _, v))) = heap.pop() {
-            poll();
+            ticker.tick();
             if !alive[v] || graph[v].len() != d {
                 continue;
             }
@@ -340,6 +345,7 @@ pub fn treewidth_min_fill_in(snapshot: &Snapshot) -> Result<TreeDecomposition> {
 /// component, returned with an optimal tree decomposition. `InvalidArgument` if a connected
 /// component has more than 20 nodes (time and memory grow as `2^k`).
 pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
+    let ticker = Ticker::new();
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let adj = simple(&g);
@@ -393,7 +399,7 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
         for s in 1..=full {
             let mut bits = s;
             while bits != 0 {
-                poll();
+                ticker.tick();
                 let v = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let rest = s & !(1 << v);
@@ -417,7 +423,7 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     // Eliminate in that order until the remaining graph is a clique.
     let mut next = 0;
     Ok(decompose(&g, |graph, alive, left| {
-        poll_by(alive.len() / 64);
+        ticker.tick_by(alive.len() / 64);
         let is_clique = (0..alive.len()).all(|v| !alive[v] || graph[v].len() + 1 == left);
         if left == 0 || is_clique {
             return None;

@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use crate::cancel::{Ticker, poll};
+use crate::cancel::Ticker;
 use crate::diff::ValueChange;
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
@@ -23,7 +23,6 @@ pub(crate) trait SetSlot: Slot + PartialEq {
 
 /// The root of `x`'s set, following (and counting) parent links.
 pub(crate) fn find<E: SetSlot>(forest: &PVec<E>, mut x: Handle, steps: &mut u64) -> Handle {
-    poll();
     loop {
         let e = forest.get(x as usize).expect("node present in index");
         if e.size() > 0 {

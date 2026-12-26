@@ -3,7 +3,7 @@
 
 use super::components::tarjan;
 use super::{Edge, require_directed, to_edge};
-use crate::cancel::{self, poll, poll_by};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -77,6 +77,7 @@ pub fn feedback_arc_set(snapshot: &Snapshot, weighted: bool, exact: bool) -> Res
 
 /// The Eades–Lin–Smyth ordering of one component.
 fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
+    let ticker = Ticker::new();
     let mut inc: Vec<Vec<(usize, i128)>> = vec![Vec::new(); k];
     for (i, list) in out.iter().enumerate() {
         for &(j, x) in list {
@@ -99,7 +100,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
                   outdeg: &mut Vec<usize>,
                   indeg: &mut Vec<usize>,
                   delta: &mut Vec<i128>| {
-        poll_by(1 + (out[v].len() + inc[v].len()) / 32);
+        ticker.tick_by(1 + (out[v].len() + inc[v].len()) / 32);
         alive[v] = false;
         for &(j, x) in &out[v] {
             if alive[j] {
@@ -117,7 +118,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
     while left > 0 {
         let mut progressed = true;
         while progressed {
-            poll_by(1 + k / 32);
+            ticker.tick_by(1 + k / 32);
             progressed = false;
             for v in 0..k {
                 if alive[v] && outdeg[v] == 0 {
@@ -154,6 +155,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
 
 /// An ordering of one component with the least total backward weight.
 fn exact_order(out: &[Vec<(usize, i128)>], k: usize) -> Result<Vec<usize>> {
+    let ticker = Ticker::new();
     if k > 20 {
         return Err(Error::InvalidArgument(format!(
             "the exact feedback arc set supports components of at most 20 nodes, got {k}"
@@ -171,7 +173,7 @@ fn exact_order(out: &[Vec<(usize, i128)>], k: usize) -> Result<Vec<usize>> {
             if s & (1 << v) != 0 {
                 continue;
             }
-            poll();
+            ticker.tick();
             // Arcs from v to nodes placed before it point backward.
             let back: i128 = out[v]
                 .iter()

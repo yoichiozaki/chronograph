@@ -19,7 +19,7 @@ use super::syntax::Dir;
 use super::value::NameHasher;
 use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
-use crate::cancel::{self, poll, poll_by};
+use crate::cancel::{self, Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::lookup::{Index, Kind, Lookups};
@@ -416,6 +416,7 @@ impl Store {
     /// Applies the statement's changes to `graph` (whose working state is still the one the
     /// store started from) in one all-or-nothing transaction.
     pub(crate) fn apply(&self, graph: &mut Graph) -> Result<()> {
+        let ticker = Ticker::new();
         if self.nodes.is_empty() && self.edges.is_empty() {
             return Ok(());
         }
@@ -436,7 +437,7 @@ impl Store {
                 .then_with(|| self.node_order(a.1, b.1))
         });
         for &key in keys {
-            poll();
+            ticker.tick();
             let state = &self.edges[&key];
             let (u, v) = (id(key.0), id(key.1));
             if multi {
@@ -476,7 +477,7 @@ impl Store {
         let mut touched: Vec<&u32> = self.nodes.keys().collect();
         cancel::sort_by(&mut touched, |a, b| self.node_order(**a, **b));
         for &v in touched {
-            poll();
+            ticker.tick();
             let name = id(v);
             match (&self.nodes[&v], v < self.base_n) {
                 (None, true) => deleted.push(name),

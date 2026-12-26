@@ -17,7 +17,7 @@ pub(crate) fn poll_by(_: usize) {}
 #[inline(always)]
 pub(crate) fn check() {}
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Ticker;
 
 impl Ticker {

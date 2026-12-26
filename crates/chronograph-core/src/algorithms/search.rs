@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
 use super::frozen::{NONE, Rows};
-use crate::cancel::{self, Ticker};
+use crate::cancel::Ticker;
 
 /// Distance of an unreached node.
 pub(crate) const INF: u128 = u128::MAX;
@@ -43,14 +43,14 @@ pub(crate) fn search(
     cutoff: Option<u128>,
     target: Option<usize>,
 ) -> Tree {
+    let ticker = Ticker::new();
     let n = g.n();
-    cancel::poll_by(n);
+    ticker.tick_by(n);
     let mut dist = vec![INF; n];
     let mut pred = vec![NONE; n];
     let mut starts: Vec<usize> = sources.to_vec();
     starts.sort_unstable();
     starts.dedup();
-    let ticker = Ticker::new();
     if !weighted {
         let mut queue = VecDeque::new();
         for &s in &starts {

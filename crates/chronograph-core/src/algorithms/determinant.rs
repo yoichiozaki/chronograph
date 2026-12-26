@@ -16,7 +16,7 @@
 //!    most 17 for a count that a float holds), put together by the Chinese remainder theorem.
 
 use crate::bigint::BigInt;
-use crate::cancel::poll_by;
+use crate::cancel::Ticker;
 
 /// The arcs of a graph without those of its root.
 pub(super) struct Arcs {
@@ -35,11 +35,12 @@ pub(super) struct Huge;
 /// `O(n^3)` for the estimate and for every 62 bits of the result; nodes with few arcs come first
 /// to keep a sparse matrix sparse.
 pub(super) fn arborescences(arcs: &Arcs) -> Result<BigInt, Huge> {
+    let ticker = Ticker::new();
     let n = arcs.from_root.len();
     let arcs_at = |v: usize| {
         let positive = |u: usize| usize::from(arcs.into[v * n + u] > 0);
         let out = |u: usize| usize::from(arcs.into[u * n + v] > 0);
-        poll_by(1 + n / 16);
+        ticker.tick_by(1 + n / 16);
         (0..n).map(|u| positive(u) + out(u)).sum::<usize>()
     };
     let mut order: Vec<usize> = (0..n).collect();
@@ -127,10 +128,11 @@ impl Scaled {
 
 /// The base-2 logarithm of the count, rounded down, up to the rounding errors of the elimination.
 fn estimate(arcs: &Arcs, order: &[usize]) -> u64 {
+    let ticker = Ticker::new();
     let n = order.len();
     let mut into: Vec<Scaled> = Vec::with_capacity(n * n);
     for &v in order {
-        poll_by(1 + n / 8);
+        ticker.tick_by(1 + n / 8);
         into.extend(order.iter().map(|&u| Scaled::weight(arcs.into[v * n + u])));
     }
     let mut from_root: Vec<Scaled> = order
@@ -148,7 +150,7 @@ fn estimate(arcs: &Arcs, order: &[usize]) -> u64 {
             if row[p].m == 0.0 {
                 continue;
             }
-            poll_by(1 + (n - p) / 8);
+            ticker.tick_by(1 + (n - p) / 8);
             let share = row[p].over(degree);
             for (w, &x) in row[p + 1..].iter_mut().zip(pivot_row) {
                 if x.m > 0.0 {
@@ -166,10 +168,11 @@ fn estimate(arcs: &Arcs, order: &[usize]) -> u64 {
 /// The determinant of the in-degree Laplacian (transposed: row `v` holds the arcs into `v`)
 /// modulo the prime `p`, by Gaussian elimination.
 fn determinant_modulo(arcs: &Arcs, order: &[usize], p: u64) -> u64 {
+    let ticker = Ticker::new();
     let n = order.len();
     let mut a: Vec<u64> = Vec::with_capacity(n * n);
     for (i, &v) in order.iter().enumerate() {
-        poll_by(1 + n / 8);
+        ticker.tick_by(1 + n / 8);
         let mut degree = arcs.from_root[v] % p;
         for &u in order {
             let w = arcs.into[v * n + u] % p;
@@ -197,7 +200,7 @@ fn determinant_modulo(arcs: &Arcs, order: &[usize], p: u64) -> u64 {
             if row[c] == 0 {
                 continue;
             }
-            poll_by(1 + (n - c) / 16);
+            ticker.tick_by(1 + (n - c) / 16);
             let factor = multiply(row[c], inverse, p);
             // Shoup's multiplication by a constant: with factor / p in 64 binary places, the
             // quotient of factor * x by p is known up to 1 without a division.

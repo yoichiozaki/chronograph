@@ -18,7 +18,7 @@ use crate::adjacency::BucketOp;
 pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
 use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
-use crate::cancel::{self, poll};
+use crate::cancel::{self, Ticker};
 use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
@@ -487,11 +487,12 @@ impl<'a> AttrPlan<'a> {
     /// Orders the assignments by node or edge, and those of one as in the input. Returns the
     /// position of the first assignment that repeats an earlier one, if any.
     fn sort(&mut self) -> Option<usize> {
+        let ticker = Ticker::new();
         radix_sort(&mut self.order);
         let mut first = None;
         let mut names: Vec<(usize, usize)> = Vec::new();
         for group in self.order.chunk_by(|a, b| a.0 == b.0) {
-            poll();
+            ticker.tick();
             names.clear();
             names.extend(group.iter().map(|&(_, i)| (self.name_of[i], i)));
             names.sort_unstable();
@@ -1131,6 +1132,7 @@ impl Graph {
     /// [`Graph::add_nodes`] for a workspace that nobody else sees, or in a transaction: polls for a
     /// cancellation, which leaves the workspace in any state.
     pub(crate) fn insert_nodes(&mut self, ids: &[&str]) -> Result<()> {
+        let ticker = Ticker::new();
         if ids.is_empty() {
             return Ok(());
         }
@@ -1139,7 +1141,7 @@ impl Graph {
         let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
         let mut fresh = 0usize;
         for (&id, h) in ids.iter().zip(&known) {
-            poll();
+            ticker.tick();
             if id.is_empty() {
                 return Err(Error::EmptyNodeId);
             }
@@ -1179,7 +1181,7 @@ impl Graph {
             }
         } else {
             for h in handles {
-                poll();
+                ticker.tick();
                 self.put_node(h);
                 self.note_node(h, false, true);
             }
@@ -1336,6 +1338,7 @@ impl Graph {
     /// error in input order (unknown endpoint, missing edge, then a duplicate of an earlier
     /// edge).
     fn resolve_existing_edges(&self, edges: &[(&str, &str)]) -> Result<Vec<(Handle, Handle, u64)>> {
+        let ticker = Ticker::new();
         let names = self.lineage.symbols.view();
         let ends: Vec<&str> = edges.iter().flat_map(|&(u, v)| [u, v]).collect();
         let known = self.lineage.symbols.lookup_many(&ends);
@@ -1343,7 +1346,7 @@ impl Graph {
         let mut resolved = Vec::new();
         let mut first_error = None;
         for (i, &(u, v)) in edges.iter().enumerate() {
-            poll();
+            ticker.tick();
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
@@ -1416,6 +1419,7 @@ impl Graph {
 
     /// [`Graph::add_edges`] under the conditions of [`Graph::insert_nodes`].
     pub(crate) fn insert_named_edges(&mut self, edges: &[(&str, &str, u64)]) -> Result<()> {
+        let ticker = Ticker::new();
         if edges.is_empty() {
             return Ok(());
         }
@@ -1428,7 +1432,7 @@ impl Graph {
         let mut resolved: Vec<(Handle, Handle, u64)> = Vec::with_capacity(edges.len());
         let mut first_error = None;
         for (i, &(u, v, w)) in edges.iter().enumerate() {
-            poll();
+            ticker.tick();
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
@@ -1460,6 +1464,7 @@ impl Graph {
     /// Inserts validated edges `(u, v, weight)` (new and distinct, between present nodes) and
     /// records them; every touched bucket is rebuilt once.
     pub(crate) fn insert_edges(&mut self, edges: &[(Handle, Handle, u64)], names: &NamesView) {
+        let ticker = Ticker::new();
         if edges.is_empty() {
             return;
         }
@@ -1468,7 +1473,7 @@ impl Graph {
         self.apply_links(&plan, &order, names);
         self.state.edge_count += edges.len();
         for &(hu, hv, w) in edges {
-            poll();
+            ticker.tick();
             self.state.weight_bound = self.state.weight_bound.max(w);
             let key = self.key(hu, hv);
             self.note_edge(key, None, Some(w));
@@ -1494,10 +1499,11 @@ impl Graph {
         order: &NeighborOrder,
         names: &NamesView,
     ) -> Vec<(Handle, bool, Adj)> {
+        let ticker = Ticker::new();
         let directed = self.lineage.directed;
         let mut entries: Vec<(Handle, bool, Adj)> = Vec::with_capacity(edges.len() * 2);
         for &(u, v, w) in edges {
-            poll();
+            ticker.tick();
             entries.push((u, false, Adj::new(v, w)));
             if directed {
                 entries.push((v, true, Adj::new(u, w)));
@@ -1519,13 +1525,13 @@ impl Graph {
                 let mut next = starts.clone();
                 let mut sorted = vec![(0, false, Adj::new(0, 0)); entries.len()];
                 for e in entries {
-                    poll();
+                    ticker.tick();
                     let s = slot(e.0, e.1);
                     sorted[next[s]] = e;
                     next[s] += 1;
                 }
                 for s in 0..starts.len() - 1 {
-                    poll();
+                    ticker.tick();
                     if starts[s + 1] - starts[s] > 1 {
                         sorted[starts[s]..starts[s + 1]]
                             .sort_unstable_by_key(|e| ranks[e.2.node as usize]);
@@ -1562,13 +1568,14 @@ impl Graph {
         order: &NeighborOrder,
         names: &NamesView,
     ) {
+        let ticker = Ticker::new();
         let before = |x: Handle, y: Handle| match order {
             NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
             NeighborOrder::Names => names.get(x) < names.get(y),
         };
         let mut ops = Vec::new();
         for group in plan.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            poll();
+            ticker.tick();
             let incoming = group[0].1;
             self.update_entry(group[0].0, |e, st| {
                 let b = if incoming { &mut e.inc } else { &mut e.out };
@@ -1728,9 +1735,10 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
+        let ticker = Ticker::new();
         let mut plan = AttrPlan::new(items.len());
         let checked = items.iter().try_for_each(|(id, key, value)| {
-            poll();
+            ticker.tick();
             let h = self.resolve(id.as_ref())?;
             check_value(value)?;
             plan.push((h, 0), key.as_ref());
@@ -1745,7 +1753,7 @@ impl Graph {
         }
         checked?;
         for group in plan.order.chunk_by(|a, b| a.0 == b.0) {
-            poll();
+            ticker.tick();
             let h = (group[0].0 >> 32) as Handle;
             let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].2));
             let current = self.state.node_attr_map(h).cloned();
@@ -1788,10 +1796,11 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
+        let ticker = Ticker::new();
         let mut plan: BTreeMap<Handle, Vec<Arc<str>>> = BTreeMap::new();
         let mut seen: HashSet<(Handle, &str)> = HashSet::with_capacity(items.len());
         for (id, key) in items {
-            poll();
+            ticker.tick();
             let (id, key) = (id.as_ref(), key.as_ref());
             let h = self.resolve(id)?;
             if !self
@@ -1814,7 +1823,7 @@ impl Graph {
         }
         drop(seen);
         for (h, keys) in plan {
-            poll();
+            ticker.tick();
             let mut map = self
                 .state
                 .node_attr_map(h)
@@ -1858,11 +1867,12 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
+        let ticker = Ticker::new();
         let mut plan = AttrPlan::new(items.len());
         // The attributes of one edge usually follow each other.
         let mut last = None;
         let checked = items.iter().try_for_each(|(u, v, key, value)| {
-            poll();
+            ticker.tick();
             let ends = (u.as_ref(), v.as_ref());
             let edge = match last {
                 Some((before, edge)) if before == ends => edge,
@@ -1888,7 +1898,7 @@ impl Graph {
             let owner = (owned[0].0 >> 32) as Handle;
             let mut maps = Vec::new();
             for group in owned.chunk_by(|a, b| a.0 == b.0) {
-                poll();
+                ticker.tick();
                 let edge = (owner, group[0].0 as Handle);
                 let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].3));
                 let current = self.state.edge_attr_map(edge).cloned();
@@ -1937,10 +1947,11 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
+        let ticker = Ticker::new();
         let mut plan: BTreeMap<(Handle, Handle), Vec<Arc<str>>> = BTreeMap::new();
         let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
         for (u, v, key) in items {
-            poll();
+            ticker.tick();
             let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
             let edge = self.resolve_edge(u, v)?;
             if !self
@@ -1966,7 +1977,7 @@ impl Graph {
         for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
             let mut maps = Vec::with_capacity(group.len());
             for (edge, keys) in group {
-                poll();
+                ticker.tick();
                 let mut map = self
                     .state
                     .edge_attr_map(*edge)
@@ -2075,14 +2086,15 @@ impl Graph {
     /// adjacency bucket and edge-attribute bucket is rebuilt once: `O(changes · log changes +
     /// sizes of the touched buckets)`.
     fn undo(&mut self, delta: &CommitDelta, names: &NamesView) {
+        let ticker = Ticker::new();
         for c in delta.nodes.iter().filter(|c| c.before && !c.after) {
-            poll();
+            ticker.tick();
             self.put_node(c.node);
         }
         let directed = self.lineage.directed;
         let mut ops = Vec::with_capacity(2 * delta.edges.len());
         for c in delta.edges.iter() {
-            poll();
+            ticker.tick();
             let op = match (c.before, c.after) {
                 (Some(w), None) => {
                     self.state.edge_count += 1;
@@ -2099,7 +2111,7 @@ impl Graph {
         }
         self.apply_bucket_ops(ops, names);
         for group in delta.node_attrs().chunk_by(|a, b| a.node == b.node) {
-            poll();
+            ticker.tick();
             let h = group[0].node;
             let mut map: Attrs = self
                 .state
@@ -2115,7 +2127,7 @@ impl Graph {
         for owner in delta.edge_attrs().chunk_by(|a, b| a.u == b.u) {
             let mut maps = Vec::new();
             for group in owner.chunk_by(|a, b| a.v == b.v) {
-                poll();
+                ticker.tick();
                 let edge = (group[0].u, group[0].v);
                 let mut map: Attrs = self
                     .state
@@ -2130,7 +2142,7 @@ impl Graph {
             self.write_edge_attrs_of(owner[0].u, &maps);
         }
         for c in delta.nodes.iter().filter(|c| !c.before && c.after) {
-            poll();
+            ticker.tick();
             debug_assert!(
                 self.state
                     .entry(c.node)
@@ -2149,6 +2161,7 @@ impl Graph {
     /// bucket once. `ops` come in any order and at most once per bucket and neighbor; removals and
     /// reweights name present entries, insertions absent ones.
     fn apply_bucket_ops(&mut self, mut ops: Vec<NeighborOp>, names: &NamesView) {
+        let ticker = Ticker::new();
         if ops.is_empty() {
             return;
         }
@@ -2167,7 +2180,7 @@ impl Graph {
         };
         let mut changes = Vec::new();
         for group in ops.chunk_by_mut(same) {
-            poll();
+            ticker.tick();
             match &order {
                 _ if group.len() == 1 => {}
                 NeighborOrder::Ranks(ranks) => {
@@ -2515,10 +2528,11 @@ impl Snapshot {
     /// Metadata only: ancestor graph states are not retained, so this lists commits rather than
     /// snapshots. `O(depth)`.
     pub fn history(&self) -> Vec<(VersionId, &str)> {
+        let ticker = Ticker::new();
         let mut out = Vec::with_capacity(self.inner.meta.depth as usize + 1);
         let mut cur = Some(&*self.inner.meta);
         while let Some(meta) = cur {
-            poll();
+            ticker.tick();
             out.push((meta.id(), &*meta.message));
             cur = meta.parent.as_deref();
         }
@@ -2549,6 +2563,7 @@ impl Snapshot {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn node_history(&self, id: &str) -> Vec<(VersionId, bool, bool)> {
+        let ticker = Ticker::new();
         let Some(h) = self.inner.lineage.symbols.lookup(id) else {
             return Vec::new();
         };
@@ -2556,7 +2571,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
-            poll();
+            ticker.tick();
             if let Ok(i) = meta.delta.nodes.binary_search_by_key(&h, |c| c.node) {
                 let c = meta.delta.nodes[i];
                 out.push((meta.id(), c.before, c.after));
@@ -2594,6 +2609,7 @@ impl Snapshot {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn edge_history(&self, u: &str, v: &str) -> Vec<(VersionId, Option<u64>, Option<u64>)> {
+        let ticker = Ticker::new();
         let symbols = &self.inner.lineage.symbols;
         let (Some(hu), Some(hv)) = (symbols.lookup(u), symbols.lookup(v)) else {
             return Vec::new();
@@ -2607,7 +2623,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
-            poll();
+            ticker.tick();
             if let Ok(i) = meta.delta.edges.binary_search_by_key(&key, |c| (c.u, c.v)) {
                 let c = meta.delta.edges[i];
                 out.push((meta.id(), c.before, c.after));
@@ -2646,6 +2662,7 @@ impl Snapshot {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn content_digest(&self) -> [u8; 32] {
+        let ticker = Ticker::new();
         *self.inner.digest.get_or_init(|| {
             let mut h = Sha256::new();
             h.update(b"chronograph-content-v1\0");
@@ -2657,13 +2674,13 @@ impl Snapshot {
             let nodes = self.nodes();
             h.update(&(nodes.len() as u64).to_le_bytes());
             for n in &nodes {
-                poll();
+                ticker.tick();
                 put(&mut h, n.as_bytes());
             }
             let edges = self.edges();
             h.update(&(edges.len() as u64).to_le_bytes());
             for (u, v, w) in &edges {
-                poll();
+                ticker.tick();
                 put(&mut h, u.as_bytes());
                 put(&mut h, v.as_bytes());
                 h.update(&w.to_le_bytes());
@@ -2754,12 +2771,13 @@ impl Snapshot {
 
     /// Every node with its attributes, sorted like [`Snapshot::nodes`]. `O(n log n)`.
     pub fn nodes_with_attrs(&self) -> Vec<(Arc<str>, Arc<Attrs>)> {
+        let ticker = Ticker::new();
         let names = self.names();
         let state = &self.inner.state;
         self.sorted_handles(&names)
             .into_iter()
             .map(|h| {
-                poll();
+                ticker.tick();
                 let attrs = state.node_attr_map(h).cloned().unwrap_or_else(empty_attrs);
                 (names.arc(h), attrs)
             })
@@ -2769,11 +2787,12 @@ impl Snapshot {
     /// Every edge as `(u, v, weight, attributes)`, sorted like [`Snapshot::edges`].
     /// `O(n log n + m log d)`.
     pub fn edges_with_attrs(&self) -> Vec<AttributedEdge> {
+        let ticker = Ticker::new();
         let names = self.names();
         let state = &self.inner.state;
         let mut out = Vec::with_capacity(self.edge_count());
         for h in self.sorted_handles(&names) {
-            poll();
+            ticker.tick();
             let hn = names.get(h);
             for a in state.out(h) {
                 if self.is_directed() || hn <= names.get(a.node) {
@@ -2812,6 +2831,7 @@ impl Snapshot {
         id: &str,
         key: &str,
     ) -> Vec<(VersionId, Option<Value>, Option<Value>)> {
+        let ticker = Ticker::new();
         let Some(h) = self.inner.lineage.symbols.lookup(id) else {
             return Vec::new();
         };
@@ -2819,7 +2839,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
-            poll();
+            ticker.tick();
             let changes = &meta.delta.node_attrs();
             if let Ok(i) = changes.binary_search_by(|c| (c.node, &*c.key).cmp(&(h, key))) {
                 out.push((
@@ -2855,6 +2875,7 @@ impl Snapshot {
         v: &str,
         key: &str,
     ) -> Vec<(VersionId, Option<Value>, Option<Value>)> {
+        let ticker = Ticker::new();
         let symbols = &self.inner.lineage.symbols;
         let (Some(hu), Some(hv)) = (symbols.lookup(u), symbols.lookup(v)) else {
             return Vec::new();
@@ -2864,7 +2885,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
-            poll();
+            ticker.tick();
             let changes = &meta.delta.edge_attrs();
             if let Ok(i) =
                 changes.binary_search_by(|c| (c.u, c.v, &*c.key).cmp(&(edge.0, edge.1, key)))
@@ -2976,10 +2997,11 @@ impl Snapshot {
     /// All edges as `(u, v, weight)` sorted by `(u, v)` in UTF-8 byte order. Undirected
     /// edges are reported once with `u <= v`. `O(n log n + m)`.
     pub fn edges(&self) -> Vec<(Arc<str>, Arc<str>, u64)> {
+        let ticker = Ticker::new();
         let names = self.names();
         let mut out = Vec::with_capacity(self.edge_count());
         for h in self.sorted_handles(&names) {
-            poll();
+            ticker.tick();
             let hn = names.get(h);
             for a in self.inner.state.out(h) {
                 if self.is_directed() || hn <= names.get(a.node) {

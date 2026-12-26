@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::frozen::Frozen;
 use super::{Edge, NodeMap, to_edge, to_map};
-use crate::cancel::poll;
+use crate::cancel::{Ticker, poll};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -128,6 +128,7 @@ struct Lr<'a> {
     stack: Vec<ConflictPair>,
     bottom: Vec<usize>,
     lowpt_edge: Vec<usize>,
+    ticker: Ticker,
 }
 
 impl<'a> Lr<'a> {
@@ -150,6 +151,7 @@ impl<'a> Lr<'a> {
             stack: Vec::new(),
             bottom: Vec::new(),
             lowpt_edge: Vec::new(),
+            ticker: Ticker::new(),
         }
     }
 
@@ -160,7 +162,7 @@ impl<'a> Lr<'a> {
         while let Some(v) = dfs.pop() {
             let e = self.parent[v];
             while ind[v] < self.adj[v].len() {
-                poll();
+                self.ticker.tick();
                 let w = self.adj[v][ind[v]];
                 let id;
                 if resume[v] {
@@ -338,7 +340,7 @@ impl<'a> Lr<'a> {
             let e = self.parent[v];
             let mut skip_final = false;
             while ind[v] < self.ordered[v].len() {
-                poll();
+                self.ticker.tick();
                 let ei = self.ordered[v][ind[v]];
                 let w = self.to[ei];
                 if resume[v] {
@@ -378,7 +380,7 @@ impl<'a> Lr<'a> {
         let mut old: HashMap<usize, usize> = HashMap::new();
         let mut dfs = vec![e];
         while let Some(x) = dfs.pop() {
-            poll();
+            self.ticker.tick();
             if self.reference[x] != NONE {
                 dfs.push(x);
                 dfs.push(self.reference[x]);
@@ -444,7 +446,7 @@ impl<'a> Lr<'a> {
             list.sort_by_key(|&e| self.depth[e]);
             let mut previous: Option<usize> = None;
             for &e in &list {
-                poll();
+                self.ticker.tick();
                 rot.add(v, self.to[e], None, previous);
                 previous = Some(self.to[e]);
             }
@@ -457,7 +459,7 @@ impl<'a> Lr<'a> {
             let mut dfs = vec![root];
             while let Some(v) = dfs.pop() {
                 while ind[v] < self.ordered[v].len() {
-                    poll();
+                    self.ticker.tick();
                     let ei = self.ordered[v][ind[v]];
                     ind[v] += 1;
                     let w = self.to[ei];

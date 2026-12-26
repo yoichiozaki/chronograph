@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use crate::attrs::{Attrs, MAX_VALUE_DEPTH, Value};
 use crate::bulk::{Content, Edge};
-use crate::cancel::{self, poll};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::version::Lineage;
@@ -161,11 +161,12 @@ pub(crate) fn put_attrs(out: &mut Vec<u8>, attrs: &Attrs) {
 /// The two attribute sections of format version 2 (also hashed by the content digest): nodes
 /// and edges with attributes, by their index in the sorted node and edge lists.
 pub(crate) fn encode_attribute_sections(snapshot: &Snapshot, out: &mut Vec<u8>) {
+    let ticker = Ticker::new();
     let nodes = snapshot.nodes_with_attrs();
     let with = nodes.iter().filter(|(_, a)| !a.is_empty()).count();
     put_varint(out, with as u64);
     for (i, (_, attrs)) in nodes.iter().enumerate() {
-        poll();
+        ticker.tick();
         if !attrs.is_empty() {
             put_varint(out, i as u64);
             put_attrs(out, attrs);
@@ -175,7 +176,7 @@ pub(crate) fn encode_attribute_sections(snapshot: &Snapshot, out: &mut Vec<u8>) 
     let with = edges.iter().filter(|e| !e.3.is_empty()).count();
     put_varint(out, with as u64);
     for (i, (.., attrs)) in edges.iter().enumerate() {
-        poll();
+        ticker.tick();
         if !attrs.is_empty() {
             put_varint(out, i as u64);
             put_attrs(out, attrs);
@@ -189,6 +190,7 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 
 /// Encodes `snapshot`'s content. `O(n log n + m)`.
 pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
+    let ticker = Ticker::new();
     let nodes = snapshot.nodes();
     let edges = snapshot.edges();
     let attributed = snapshot.has_attributes();
@@ -223,7 +225,7 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     }
     put_varint(&mut out, nodes.len() as u64);
     for n in &nodes {
-        poll();
+        ticker.tick();
         put_bytes(&mut out, n.as_bytes());
     }
     let index = |id: &Arc<str>| -> u64 {
@@ -233,7 +235,7 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     };
     put_varint(&mut out, edges.len() as u64);
     for (u, v, w) in &edges {
-        poll();
+        ticker.tick();
         put_varint(&mut out, index(u));
         put_varint(&mut out, index(v));
         put_varint(&mut out, *w);
@@ -453,12 +455,13 @@ impl<'a> Reader<'a> {
 
     /// One attribute section: `(index, attributes)` with strictly increasing indices `< limit`.
     fn section(&mut self, what: &str, limit: usize) -> Result<Vec<(usize, Arc<Attrs>)>> {
+        let ticker = Ticker::new();
         // An entry needs at least four bytes: index, count, key length and value tag.
         let k = self.count(what, 4)?;
         self.recent = vec![None; k.min(RECENT_MAPS)];
         let mut out: Vec<(usize, Arc<Attrs>)> = Vec::with_capacity(k);
         for _ in 0..k {
-            poll();
+            ticker.tick();
             let i = self.varint(what)?;
             if i >= limit as u64 {
                 return Err(invalid(format!("{what} refers to an index out of range")));
@@ -481,6 +484,7 @@ pub(crate) type Decoded = (Graph, String, Option<i64>);
 /// Decodes and validates `data`, producing a new graph workspace, the stored message and the
 /// stored timestamp.
 pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
+    let ticker = Ticker::new();
     if data.len() < HEADER + CHECKSUM {
         return Err(invalid("input shorter than the fixed header"));
     }
@@ -532,7 +536,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     }
     let mut nodes: Vec<Arc<str>> = Vec::with_capacity(n);
     for _ in 0..n {
-        poll();
+        ticker.tick();
         let id = r.text("node ID")?;
         if id.is_empty() {
             return Err(invalid("node IDs must be non-empty"));
@@ -550,7 +554,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     let mut edges: Vec<Edge> = Vec::with_capacity(m);
     let mut previous: Option<(u64, u64)> = None;
     for _ in 0..m {
-        poll();
+        ticker.tick();
         let u = r.varint("edge tail")?;
         let v = r.varint("edge head")?;
         let w = r.varint("edge weight")?;

@@ -51,7 +51,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense, settle};
-use crate::cancel;
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
@@ -589,6 +589,7 @@ impl ShortestPaths {
         limit: usize,
         stats: &mut SsspStats,
     ) -> Option<Vec<Handle>> {
+        let ticker = Ticker::new();
         let labels = &self.inner.labels;
         let old = View::new(&self.inner.snapshot, self.direction());
         let is_child =
@@ -602,7 +603,7 @@ impl ShortestPaths {
             }
         }
         while let Some(y) = stack.pop() {
-            cancel::poll();
+            ticker.tick();
             region.push(y);
             if region.len() > limit {
                 return None;
@@ -662,6 +663,7 @@ impl ShortestPaths {
         tie: &T,
         dense_at: usize,
     ) -> Result<Self> {
+        let ticker = Ticker::new();
         let view = View::new(target, self.direction());
         let bound = view.state.bound;
         let mut cx = Relax::<D, T> {
@@ -682,7 +684,7 @@ impl ShortestPaths {
         //    is vacant now, so a present tail label is never one of them.
         let mut restart = Vec::new();
         for &x in affected {
-            cancel::poll();
+            ticker.tick();
             let inc = view.inc(x);
             cx.work.scanned_edges += inc.len() as u64;
             let mut best: Option<(D, Handle)> = None;
@@ -711,7 +713,7 @@ impl ShortestPaths {
             (tie.key(x.0), tie.key(x.1)).cmp(&(tie.key(y.0), tie.key(y.1)))
         });
         for &&(a, b, w) in &ordered {
-            cancel::poll();
+            ticker.tick();
             stats.seed_checks += 1;
             if let Some(l) = cx.labels.get(a) {
                 cx.relax(a, D::narrow(l.dist()), b, w)?;
@@ -724,7 +726,7 @@ impl ShortestPaths {
             let Some(Reverse((d, _, x))) = cx.heap.pop() else {
                 break;
             };
-            cancel::poll();
+            ticker.tick();
             cx.work.heap_pops += 1;
             if cx.labels.get(x).map(|l| l.dist()) != Some(d.wide()) {
                 continue;
