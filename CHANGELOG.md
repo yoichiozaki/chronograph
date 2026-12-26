@@ -276,6 +276,8 @@ Versioned knowledge graphs, live queries and exact optimization
   is the same on Windows as on Linux and macOS. It covers the demos with their data, the workflows and
   every documentation page now. The check of the built wheels and source distribution compares their
   metadata and compatibility tags with what the project declares, header by header.
+- **Benchmarks no longer report what they did not measure**: `scripts/bench_library.py` refuses an
+  `--only` that names no case, and runs in which a process misses a case or a repetition.
 
 ## 0.4.0 — unreleased
 

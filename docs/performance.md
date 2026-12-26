@@ -2271,7 +2271,8 @@ forest uses graph edges with their weights once each, closes no cycle and spans 
 a matching uses graph edges that share no endpoint, and groups (components, communities, cliques)
 are compared with their multiplicities and never list a member twice; only then are weights or
 groups compared. A mismatch aborts the run, and the chronograph results of
-the default and the single-thread process must be identical. NetworkX runs its default code paths:
+the default and the single-thread process must be identical, for the same nonempty set of cases with
+every repetition; otherwise no report is written. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
 of every snapshot is built before timing; its one-time cost is the last line. The run below was
 checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score
