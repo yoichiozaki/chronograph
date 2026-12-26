@@ -95,7 +95,8 @@ seeds 1–3 too), never against numbers copied from a run.
   repair, gives 5,204 triples. The reasoner finds exactly six unsatisfiable classes, the two
   sides of each error, and explains each: for *Tuberculosis*, the registry's
   `rd:R11914 rdfs:subClassOf rd:R12194` (TB under viral infection), the correspondence
-  *Tuberculosis = TB* and the disjointness of viral and bacterial infections.
+  *Tuberculosis = TB* and the disjointness of viral and bacterial infections. Its inconsistencies
+  are the invalid dates of the case reports (30 February), which are no values of `xsd:date`.
 - **Repair.** The exact repair removes three correspondences of confidence 0.9 (a loss of 2.7,
   optimal, after 20 reasoner updates): the false positive, and two correct correspondences that
   the registry's errors make incoherent. Committing it leaves the ontology coherent, and the
