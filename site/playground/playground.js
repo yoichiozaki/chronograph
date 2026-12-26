@@ -2,6 +2,7 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
+import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
@@ -825,8 +826,9 @@ function render() {
 
   canvas.replaceChildren();
   const defs = svg("defs", {}, canvas);
-  const marker = svg("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
-  svg("path", { d: "M0,0 L10,5 L0,10 z" }, marker);
+  const { size, inside } = ARROW;
+  const marker = svg("marker", { id: "arrow", refX: inside, refY: size / 2, markerWidth: size, markerHeight: size, markerUnits: "userSpaceOnUse", orient: "auto-start-reverse" }, defs);
+  svg("path", { d: `M0,0 L${size},${size / 2} L0,${size} z` }, marker);
   const { x, y, k } = S.transform;
   const world = svg("g", { id: "world", role: "presentation", transform: `translate(${x},${y}) scale(${k})` }, canvas);
   // The edges have no names here: selecting a node lists them in the inspector.
@@ -836,7 +838,13 @@ function render() {
   const showWeights = $("show-weights").checked;
   const showLabels = $("show-labels").checked;
   const [s0, s1] = S.selected;
-  const selectedEdge = s0 && s1 ? edgeKey(s0, s1, m.directed) : null;
+  const selectedEdge = s1 === undefined ? null : edgeKey(s0, s1, m.directed);
+  // The other ends of the edges at every node with a loop, to draw the loop between them.
+  const around = new Map([...m.edges.values()].filter((e) => e.u === e.v).map((e) => [e.u, []]));
+  for (const { u, v } of around.size ? m.edges.values() : []) {
+    around.get(u)?.push(v);
+    around.get(v)?.push(u);
+  }
 
   for (const [key, e] of m.edges) {
     const classes = ["edge"];
@@ -844,13 +852,19 @@ function render() {
     if (pathEdges.has(key) || (!m.directed && pathEdges.has(edgeKey(e.v, e.u, false)))) classes.push("path");
     if (marks.edges.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
-    const g = svg("g", { class: classes.join(" ") }, edgeLayer);
-    const line = svg("line", { "marker-end": m.directed ? "url(#arrow)" : "" }, g);
+    const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);
+    const line = svg("path", { class: "line" }, g);
+    if (m.directed) line.setAttribute("marker-end", "url(#arrow)");
     if (e.state === "staged") line.setAttribute("stroke-dasharray", "5 4");
+    // A line is too thin to point at.
+    const hit = svg("path", { class: "hit" }, g);
     const extra = marks.edgeLabels.get(key);
-    const text = showWeights || extra !== undefined ? svg("text", { "text-anchor": "middle" }, g) : null;
+    const text = showWeights || extra !== undefined ? svg("text", {}, g) : null;
     if (text) text.textContent = extra !== undefined ? `${e.label} · ${extra}` : e.label;
-    elements.edges.push({ e, line, text });
+    const title = svg("title", {}, g);
+    title.textContent = `${fieldText(e.u)} ${m.directed ? "→" : "–"} ${fieldText(e.v)}: ${e.label}${Object.keys(e.attrs ?? {}).length ? `\n${formatValue(e.attrs)}` : ""}`;
+    const twin = m.directed && e.u !== e.v && m.edges.has(edgeKey(e.v, e.u, true));
+    elements.edges.push({ e, lines: [line, hit], text, ends: { end: m.directed }, twin, around: e.u === e.v ? around.get(e.u) : null });
   }
   for (const n of m.nodes.values()) {
     const classes = ["node"];
@@ -886,30 +900,19 @@ function render() {
 }
 
 function updatePositions() {
+  const place = (id) => ({ x: 0, y: 0, ...S.positions.get(id), r: elements.nodes.get(id)?.r ?? 9 });
   for (const [id, { g }] of elements.nodes) {
-    const p = S.positions.get(id) ?? { x: 0, y: 0 };
+    const p = place(id);
     g.setAttribute("transform", `translate(${p.x},${p.y})`);
   }
-  for (const { e, line, text } of elements.edges) {
-    const a = S.positions.get(e.u) ?? { x: 0, y: 0 };
-    const b = S.positions.get(e.v) ?? { x: 0, y: 0 };
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const ra = elements.nodes.get(e.u)?.r ?? 9;
-    const rb = (elements.nodes.get(e.v)?.r ?? 9) + (line.getAttribute("marker-end") ? 2 : 0);
-    if (e.u === e.v) {
-      line.setAttribute("x1", a.x); line.setAttribute("y1", a.y - ra);
-      line.setAttribute("x2", a.x + 0.1); line.setAttribute("y2", a.y - ra - 0.1);
-    } else {
-      line.setAttribute("x1", a.x + (dx / len) * ra);
-      line.setAttribute("y1", a.y + (dy / len) * ra);
-      line.setAttribute("x2", b.x - (dx / len) * rb);
-      line.setAttribute("y2", b.y - (dy / len) * rb);
-    }
+  for (const { e, lines, text, ends, twin, around } of elements.edges) {
+    const a = place(e.u);
+    const { d, label } = around ? loopShape(a, freeAngle(a, around.map(place)), ends) : edgeShape(a, place(e.v), { ...ends, twin });
+    for (const line of lines) line.setAttribute("d", d);
     if (text) {
-      text.setAttribute("x", (a.x + b.x) / 2);
-      text.setAttribute("y", (a.y + b.y) / 2 - 3);
+      text.setAttribute("x", label.x);
+      text.setAttribute("y", label.y);
+      text.setAttribute("text-anchor", label.anchor);
     }
   }
 }
@@ -992,15 +995,17 @@ function setupCanvas() {
   let drag = null;
   // Pointer capture retargets the following click events to the canvas, so remember what the
   // pointer went down on.
-  let downOnNode = false;
+  let downOnElement = false;
   canvas.addEventListener("pointerdown", (event) => {
     const node = event.target.closest?.(".node");
-    downOnNode = Boolean(node);
+    const edge = event.target.closest?.(".edge");
+    downOnElement = Boolean(node ?? edge);
     canvas.setPointerCapture(event.pointerId);
+    const start = { x: event.clientX, y: event.clientY };
     if (node) {
-      drag = { kind: "node", id: node.dataset.id, start: { x: event.clientX, y: event.clientY }, moved: false, shift: event.shiftKey };
+      drag = { kind: "node", id: node.dataset.id, start, moved: false, shift: event.shiftKey };
     } else {
-      drag = { kind: "pan", start: { x: event.clientX, y: event.clientY }, origin: { ...S.transform } };
+      drag = { kind: "pan", edge: edge?.dataset.edge, start, moved: false, origin: { ...S.transform } };
       canvas.classList.add("panning");
     }
   });
@@ -1008,18 +1013,21 @@ function setupCanvas() {
     if (!drag) return;
     const dx = event.clientX - drag.start.x;
     const dy = event.clientY - drag.start.y;
+    if (Math.hypot(dx, dy) > 4) drag.moved = true;
     if (drag.kind === "pan") {
       S.transform = { ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy };
       applyTransform();
-    } else if (drag.moved || Math.hypot(dx, dy) > 4) {
-      drag.moved = true;
+    } else if (drag.moved) {
       S.positions.set(drag.id, worldPoint(event));
       updatePositions();
     }
   });
   canvas.addEventListener("pointerup", () => {
     canvas.classList.remove("panning");
-    if (drag?.kind === "node" && !drag.moved) select(drag.id, drag.shift);
+    if (drag && !drag.moved) {
+      if (drag.kind === "node") select(drag.id, drag.shift);
+      else if (drag.edge) setSelection(JSON.parse(drag.edge)); // see edgeKey
+    }
     drag = null;
   });
   canvas.addEventListener("wheel", (event) => {
@@ -1028,7 +1036,7 @@ function setupCanvas() {
     zoom(Math.exp(-event.deltaY * 0.0015), event.clientX - rect.left, event.clientY - rect.top);
   }, { passive: false });
   canvas.addEventListener("dblclick", (event) => {
-    if (downOnNode || S.view?.derived) return;
+    if (downOnElement || S.view?.derived) return;
     const at = worldPoint(event);
     // The edit goes on top of the head, so its ID must be free there.
     if (!isHeadView()) viewVersion(S.branches.get(S.branch));

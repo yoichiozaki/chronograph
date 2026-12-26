@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
+import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
@@ -212,5 +213,63 @@ check("a field names every string, and shows each in a form that can be entered"
   assert.ok(all.every((text) => readText(fieldText(text)) === text));
   assert.equal(new Set(all.map(fieldText)).size, new Set(all).size);
   for (const bad of ['"', '"a', '"a" ', '"x"@en', '"a\nb"']) assert.throws(() => readText(bad, "Key"), (e) => e.message.startsWith("Key: ") && readText(e.message.match(/write (".*") for/)[1]) === bad);
+});
+check("opposite arcs and loops are drawn apart from each other and from the nodes", () => {
+  const distance = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+  /** Points along the path, which is one line or one Bezier curve. */
+  const points = ({ d }) => {
+    const [start, ...rest] = [...d.matchAll(/(-?[\d.e-]+),(-?[\d.e-]+)/g)].map(([, x, y]) => ({ x: Number(x), y: Number(y) }));
+    const between = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
+    const curve = (list, t) => (list.length === 1 ? list[0] : curve(list.slice(1).map((q, i) => between(list[i], q, t)), t));
+    return Array.from({ length: 41 }, (_, i) => curve([start, ...rest], i / 40));
+  };
+  /** The box of a label 40 wide, whose baseline starts, ends or is centred at its place. */
+  const box = ({ label: { x, y, anchor } }) => ({ left: x - { start: 0, middle: 20, end: 40 }[anchor], top: y - 7, right: x + { start: 40, middle: 20, end: 0 }[anchor], bottom: y });
+  const apart = (p, q) => p.right <= q.left || q.right <= p.left || p.bottom <= q.top || q.bottom <= p.top;
+  /** How far from the node the arrowhead at the end of the path ends. */
+  const tip = (list, n) => {
+    const [p, end] = list.slice(-2);
+    const s = (ARROW.size - ARROW.inside) / distance(p, end);
+    return distance({ x: end.x + (end.x - p.x) * s, y: end.y + (end.y - p.y) * s }, n) - n.r;
+  };
+  const outside = (b, n) => Math.hypot(n.x - Math.max(b.left, Math.min(n.x, b.right)), n.y - Math.max(b.top, Math.min(n.y, b.bottom))) >= n.r;
+  for (let turn = 0; turn < 24; turn++) {
+    for (const length of [60, 120, 400]) {
+      const angle = (turn * Math.PI) / 12;
+      const a = { x: 10, y: -5, r: 8 };
+      const b = { x: a.x + length * Math.cos(angle), y: a.y + length * Math.sin(angle), r: 14 };
+      const [there, back] = [edgeShape(a, b, { end: true, twin: true }), edgeShape(b, a, { end: true, twin: true })];
+      const label = `${turn * 15} degrees, ${length} long`;
+      assert.ok(apart(box(there), box(back)), label);
+      assert.ok(distance(points(there)[20], points(back)[20]) > 20, label);
+      for (const [shape, from, to] of [[there, a, b], [back, b, a]]) {
+        const list = points(shape);
+        assert.ok(Math.abs(distance(list[0], from) - from.r) < 1e-9 && tip(list, to) > 0 && tip(list, to) < 3, label);
+        assert.ok(outside(box(shape), a) && outside(box(shape), b), label);
+      }
+      const line = edgeShape(a, b);
+      const straight = points(line);
+      const clear = ({ left, top, right, bottom }) => straight.every((p) => p.x < left || p.x > right || p.y < top || p.y > bottom);
+      // Between nodes 38 apart a label of 40 has no place that is free.
+      assert.ok(clear(box(line)) && (length === 60 || (outside(box(line), a) && outside(box(line), b))), `${label}: weight beside the line`);
+      assert.ok(Math.abs(distance(straight[0], a) - a.r) < 1e-9 && Math.abs(distance(straight[40], b) - b.r) < 1e-9, label);
+      const flow = points(edgeShape(a, b, { start: true, end: true }));
+      assert.ok(Math.abs(tip(flow, b) - 1) < 1e-9 && Math.abs(tip([...flow].reverse(), a) - 1) < 1e-9, label);
+      // A loop goes where there is room: here away from b and from the node's own label.
+      const free = freeAngle(a, [b]);
+      const loop = loopShape(a, free, { end: true });
+      const list = points(loop);
+      assert.ok(list.every((p) => distance(p, a) > a.r - 1e-9) && Math.max(...list.map((p) => distance(p, a))) > a.r + 18, label);
+      assert.ok(distance(list[13], list[27]) > 15 && outside(box(loop), a) && tip(list, a) > 0 && tip(list, a) < 3, label);
+      assert.ok(Math.cos(free - angle) < Math.SQRT1_2 && Math.cos(free) < Math.SQRT1_2, label);
+    }
+  }
+  // An arrow points the right way however close the nodes are.
+  const near = points(edgeShape({ x: 0, y: 0, r: 8 }, { x: 12, y: 0, r: 8 }, { end: true }));
+  assert.ok(near[40].x > near[0].x);
+  // Halfway in the widest gap: between 0 (the label) and the neighbours below and to the left.
+  const p = { x: 0, y: 0, r: 8 };
+  assert.ok(Math.abs(freeAngle(p, [{ x: 0, y: 9 }, { x: -9, y: 0 }]) - 1.5 * Math.PI) < 1e-9);
+  assert.ok(Math.abs(freeAngle(p, [p]) - Math.PI) < 1e-9, "a loop is no neighbour");
 });
 console.log(`${checks} playground checks passed`);

@@ -385,4 +385,54 @@ await browserChecks(page, async (t) => {
   check("and no label is broken in the middle of a word", broken.length === 0, JSON.stringify(broken));
   await t.emulate({});
   await evaluate(`$("#tab-edit").click()`);
+
+  // --- Opposite arcs and loops: each has a stroke and a weight of its own, and can be picked.
+  await evaluate(`(() => {
+    act.sample("empty");
+    for (const id of ["a", "b"]) act.submit("#form-node", "add", { node: id, attrs: "" });
+    for (const [u, v, weight] of [["a", "b", 11], ["b", "a", 22], ["a", "a", 3]]) act.submit("#form-edge", "add", { u, v, weight });
+    act.commit();
+    act.submit("#form-edge", "set", { u: "a", v: "a", weight: "4" });
+    act.commit();
+    $("#relayout").click();
+  })()`);
+  await t.sleep(700);
+  const drawn = () => evaluate(`(() => {
+    const box = (e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+    return {
+      edges: all("#canvas .edge").map((g) => ({ edge: g.dataset.edge, weight: g.querySelector("text").textContent, label: box(g.querySelector("text")), length: g.querySelector(".line").getTotalLength(), d: g.querySelector(".line").getAttribute("d"), stroke: getComputedStyle(g.querySelector(".line")).stroke, head: g.querySelector(".line").getAttribute("marker-end") })),
+      nodes: all("#canvas .node .dot").map(box),
+    };
+  })()`);
+  const apart = ([a, b, c, d], [e, f, g, i]) => c <= e || g <= a || d <= f || i <= b;
+  const picture = await drawn();
+  const boxes = [...picture.edges.map((e) => e.label), ...picture.nodes];
+  check("two opposite arcs and a loop have three strokes and three weights, none on another or on a node",
+    same(picture.edges.map((e) => e.weight), ["4", "11", "22"]) && picture.edges.every((e) => e.length > 40 && e.stroke !== "none" && e.head === "url(#arrow)") && boxes.every((b, i) => boxes.every((c, j) => i === j || apart(b, c))),
+    JSON.stringify(picture));
+  const halfway = (edge) => evaluate(`(() => {
+    const line = all("#canvas .edge").find((g) => g.dataset.edge === ${JSON.stringify(edge)}).querySelector(".line");
+    line.scrollIntoView({ block: "center" });
+    const p = line.getPointAtLength(line.getTotalLength() / 2).matrixTransform(line.getScreenCTM());
+    return [p.x, p.y];
+  })()`);
+  await evaluate(`$("#tab-inspect").click()`);
+  const inspected = () => evaluate(`[$("#inspector h3").textContent, $("#inspector dd").textContent, all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), all("#canvas .edge.selected").map((e) => e.dataset.edge).join()]`);
+  const loop = '["a","a"]';
+  await press(await halfway('["b","a"]'));
+  const back = await inspected();
+  await press(await halfway(loop));
+  const byPointer = await inspected();
+  check("a click on an edge selects it, a loop as well", same(back, ["Edge b → a", "22", "absent → 22", '["b","a"]']) && same(byPointer, ["Edge a → a", "4", "absent → 3,3 → 4", loop]), JSON.stringify([back, byPointer]));
+  await evaluate(`$("#clear-highlight").click(); $("#clear-highlight").focus()`);
+  await t.key("Tab");
+  await t.key("Enter");
+  await t.key("Enter", { shift: true });
+  check("so does Shift+Enter on the node that is selected", same(await inspected(), byPointer), JSON.stringify(await inspected()));
+  const from = await centre(circle("a"));
+  await t.mouse("mousePressed", ...from);
+  await t.mouse("mouseMoved", from[0] + 40, from[1] + 60, { buttons: 1 });
+  await t.mouse("mouseReleased", from[0] + 40, from[1] + 60);
+  const dragged = await drawn();
+  check("the edges follow a node that is moved", dragged.edges.every((e, i) => e.d !== picture.edges[i].d) && [...dragged.edges.map((e) => e.label)].every((b, i, list) => list.every((c, j) => i === j || apart(b, c))), JSON.stringify(dragged.edges.map((e) => e.d)));
 });

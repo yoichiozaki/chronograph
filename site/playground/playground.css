@@ -67,13 +67,15 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-view-title .meta { font-weight: 400; color: var(--muted); font-family: var(--mono); font-size: .8rem; }
 .pg-canvas { width: 100%; height: min(68vh, 720px); display: block; touch-action: none; cursor: grab; user-select: none; }
 .pg-canvas.panning { cursor: grabbing; }
-.pg-canvas .edge line { stroke: var(--edge); stroke-width: 1.6; }
-.pg-canvas .edge.marked line { stroke: var(--mark); stroke-width: 3.2; }
-.pg-canvas .edge.path line { stroke: var(--path); stroke-width: 4; }
-.pg-canvas .edge.added line { stroke: var(--added); stroke-width: 3; }
-.pg-canvas .edge.removed line { stroke: var(--removed); stroke-dasharray: 6 4; stroke-width: 2.4; }
-.pg-canvas .edge.changed line { stroke: var(--changed); stroke-width: 3; }
-.pg-canvas .edge.selected line { stroke: var(--accent); stroke-width: 3.6; }
+.pg-canvas .edge { cursor: pointer; }
+.pg-canvas .edge .line { fill: none; stroke: var(--edge); stroke-width: 1.6; }
+.pg-canvas .edge .hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; }
+.pg-canvas .edge.marked .line { stroke: var(--mark); stroke-width: 3.2; }
+.pg-canvas .edge.path .line { stroke: var(--path); stroke-width: 4; }
+.pg-canvas .edge.added .line { stroke: var(--added); stroke-width: 3; }
+.pg-canvas .edge.removed .line { stroke: var(--removed); stroke-dasharray: 6 4; stroke-width: 2.4; }
+.pg-canvas .edge.changed .line { stroke: var(--changed); stroke-width: 3; }
+.pg-canvas .edge.selected .line { stroke: var(--accent); stroke-width: 3.6; }
 .pg-canvas .edge text { font-size: 10px; fill: var(--muted); paint-order: stroke; stroke: var(--panel); stroke-width: 3px; }
 .pg-canvas .node { cursor: pointer; }
 .pg-canvas .node:focus { outline: none; }
@@ -89,7 +91,7 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 .pg-canvas .node.staged .dot { fill: transparent; stroke: var(--accent); stroke-dasharray: 4 3; }
 .pg-canvas .node text { font-size: 11px; fill: var(--text); paint-order: stroke; stroke: var(--panel); stroke-width: 3px; pointer-events: none; }
 .pg-canvas .node text.value { font-size: 9.5px; fill: var(--muted); font-family: var(--mono); }
-.pg-canvas marker path { fill: var(--edge); }
+.pg-canvas marker path { fill: var(--edge); fill: context-stroke; }
 .pg-legend { display: flex; gap: .9rem; flex-wrap: wrap; padding: .35rem .7rem; font-size: .78rem; color: var(--muted); border-top: 1px solid var(--line); min-height: 1.9rem; align-items: center; }
 .pg-legend i { display: inline-block; width: .8rem; height: .8rem; border-radius: 50%; margin-right: .3rem; vertical-align: -1px; }
 .pg-legend .ramp { display: inline-block; width: 90px; height: .6rem; border-radius: 4px; vertical-align: middle; margin: 0 .3rem; }

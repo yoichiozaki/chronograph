@@ -295,6 +295,7 @@ Versioned knowledge graphs, live queries and exact optimization
   The tools are tabs with names and arrow keys (#381).
   Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
   touch screens, whose width the page now fits (#380).
+  Opposite edges and loops are drawn apart, each with its weight beside it (#422).
 
 ## 0.4.0 — unreleased
 
