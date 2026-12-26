@@ -7,10 +7,12 @@
 //! XML, JSON and TSV formats and read back.
 //!
 //! The harness reads manifests and data with Chronograph's own RDF parsers (verified by the
-//! W3C RDF suites), and the results formats with small readers below. Solutions are compared
-//! as multisets, up to a renaming of blank nodes; graphs by RDFC-1.0 isomorphism.
+//! W3C RDF suites), and the results formats with small readers below. Results of `SELECT` must
+//! have the variables that the expected document declares, whatever the solutions bind;
+//! solutions are compared as multisets, up to a renaming of blank nodes; graphs by RDFC-1.0
+//! isomorphism.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use chronograph_core::rdf::{
@@ -433,9 +435,16 @@ fn parse_json(text: &str) -> Json {
 
 type Row = BTreeMap<String, Term>;
 
+/// The variables of a result set, in the order of its header, and its solutions.
+#[derive(Debug, Clone, PartialEq)]
+struct Table {
+    variables: Vec<String>,
+    rows: Vec<Row>,
+}
+
 #[derive(Debug)]
 enum Expected {
-    Solutions(Vec<Row>),
+    Solutions(Table),
     Boolean(bool),
     Graph(Dataset),
 }
@@ -453,6 +462,12 @@ fn srx(text: &str) -> Expected {
     if let Some(b) = root.elements().find(|e| e.local() == "boolean") {
         return Expected::Boolean(b.text().trim() == "true");
     }
+    let head = root.elements().find(|e| e.local() == "head").expect("head");
+    let variables = head
+        .elements()
+        .filter(|e| e.local() == "variable")
+        .map(|e| e.attr("name").expect("a variable name").to_string())
+        .collect();
     let results = root
         .elements()
         .find(|e| e.local() == "results")
@@ -473,7 +488,7 @@ fn srx(text: &str) -> Expected {
         }
         rows.push(row);
     }
-    Expected::Solutions(rows)
+    Expected::Solutions(Table { variables, rows })
 }
 
 fn srj_term(v: &Json) -> Term {
@@ -495,9 +510,13 @@ fn srj(text: &str) -> Expected {
     if let Some(Json::Bool(b)) = j.get("boolean") {
         return Expected::Boolean(*b);
     }
+    let Some(Json::Arr(vars)) = j.get("head").and_then(|h| h.get("vars")) else {
+        panic!("no variables")
+    };
     let Some(Json::Arr(bindings)) = j.get("results").and_then(|r| r.get("bindings")) else {
         panic!("no bindings")
     };
+    let variables = vars.iter().map(|v| v.str().to_string()).collect();
     let rows = bindings
         .iter()
         .map(|b| match b {
@@ -508,7 +527,7 @@ fn srj(text: &str) -> Expected {
             _ => panic!("a binding is an object"),
         })
         .collect();
-    Expected::Solutions(rows)
+    Expected::Solutions(Table { variables, rows })
 }
 
 /// A term in the TSV results format (Turtle syntax), read through the Turtle parser.
@@ -525,27 +544,25 @@ fn tsv_term(cell: &str) -> Term {
 
 fn tsv(text: &str) -> Expected {
     let mut lines = text.lines();
-    let header: Vec<String> = lines
+    // A result set without variables has an empty header line.
+    let variables: Vec<String> = lines
         .next()
         .unwrap()
         .split('\t')
+        .filter(|v| !v.is_empty())
         .map(|v| v.trim_start_matches(['?', '$']).to_string())
         .collect();
     let mut rows = Vec::new();
     for line in lines {
-        // With one variable an empty line is a solution that leaves it unbound.
-        if line.is_empty() && header.len() != 1 {
-            continue;
-        }
         let mut row = Row::new();
-        for (v, cell) in header.iter().zip(line.split('\t')) {
+        for (v, cell) in variables.iter().zip(line.split('\t')) {
             if !cell.is_empty() {
                 row.insert(v.clone(), tsv_term(cell));
             }
         }
         rows.push(row);
     }
-    Expected::Solutions(rows)
+    Expected::Solutions(Table { variables, rows })
 }
 
 /// The lines of a CSV document (RFC 4180, with LF or CRLF).
@@ -607,20 +624,26 @@ fn formats_round_trip(result: &QueryResult) -> Result<(), String> {
             Err(format!("{b} came back as {xml:?} and {json:?}"))
         };
     }
-    let rows = rows_of(result).expect("solutions");
+    let table = table_of(result).expect("solutions");
     let tsv = tsv(&text(result.to_tsv())?);
     for (format, read) in [("XML", xml), ("JSON", json), ("TSV", tsv)] {
         match read {
-            Expected::Solutions(got) if got == rows => {}
-            got => return Err(format!("{format}: wrote {rows:?}\n read {got:?}")),
+            Expected::Solutions(got) if got == table => {}
+            got => return Err(format!("{format}: wrote {table:?}\n read {got:?}")),
         }
     }
     let lines = csv(&text(result.to_csv())?);
-    if lines.len() != rows.len() + 1 {
+    if lines.len() != table.rows.len() + 1 {
         return Err(format!(
             "CSV: {} lines for {} rows",
             lines.len(),
-            rows.len()
+            table.rows.len()
+        ));
+    }
+    if lines[0].join(",") != table.variables.join(",") {
+        return Err(format!(
+            "CSV: the header {:?} is not {:?}",
+            lines[0], table.variables
         ));
     }
     Ok(())
@@ -672,6 +695,13 @@ fn result_set(ds: &Dataset) -> Option<Expected> {
     if let Some(Term::Literal(b)) = props(set, &format!("{RS}boolean")).first() {
         return Some(Expected::Boolean(b.lexical() == "true"));
     }
+    let variables = props(set, &format!("{RS}resultVariable"))
+        .iter()
+        .map(|v| match v {
+            Term::Literal(l) => l.lexical().to_string(),
+            other => panic!("rs:resultVariable {other}"),
+        })
+        .collect();
     let mut rows = Vec::new();
     for sol in props(set, &format!("{RS}solution")) {
         let mut row = Row::new();
@@ -688,7 +718,7 @@ fn result_set(ds: &Dataset) -> Option<Expected> {
         }
         rows.push(row);
     }
-    Some(Expected::Solutions(rows))
+    Some(Expected::Solutions(Table { variables, rows }))
 }
 
 // ----- data -----
@@ -792,20 +822,64 @@ fn snapshot_of(quads: Vec<Quad>) -> Snapshot {
 
 // ----- comparison -----
 
-fn rows_of(result: &QueryResult) -> Option<Vec<Row>> {
+fn table_of(result: &QueryResult) -> Option<Table> {
     let s = result.solutions()?;
-    Some(
-        s.rows()
+    let rows = s
+        .rows()
+        .iter()
+        .map(|r| {
+            assert_eq!(
+                r.len(),
+                s.variables().len(),
+                "a value or a gap per variable"
+            );
+            s.variables()
+                .iter()
+                .zip(r)
+                .filter_map(|(v, t)| t.clone().map(|t| (v.clone(), t)))
+                .collect()
+        })
+        .collect();
+    Some(Table {
+        variables: s.variables().to_vec(),
+        rows,
+    })
+}
+
+/// Whether the variables of a query have no order: "If SELECT * is used, the order of the names
+/// is undefined" (SPARQL Query Results XML Format, 2.3.1); otherwise they are in the order of the
+/// `SELECT` clause.
+fn selects_all(query: &str) -> bool {
+    let text = query.to_ascii_uppercase();
+    let mut words = text.split_whitespace().skip_while(|w| *w != "SELECT");
+    words
+        .find(|w| !matches!(*w, "SELECT" | "DISTINCT" | "REDUCED"))
+        .is_some_and(|w| w.starts_with('*'))
+}
+
+/// Why `actual` is not the result set `expected`: another header, other solutions or (with
+/// `ordered`) another order of solutions.
+fn compare_tables(actual: &Table, expected: &Table, ordered: bool) -> Result<(), String> {
+    let unique: BTreeSet<&String> = actual.variables.iter().collect();
+    if actual.variables != expected.variables || unique.len() != actual.variables.len() {
+        return Err(format!(
+            "expected the variables {:?}, got {:?}",
+            expected.variables, actual.variables
+        ));
+    }
+    let (got, rows) = (&actual.rows, &expected.rows);
+    if !same_solutions(got, rows) {
+        return Err(format!("expected {rows:?}\n got {got:?}"));
+    }
+    if ordered
+        && !rows
             .iter()
-            .map(|r| {
-                s.variables()
-                    .iter()
-                    .zip(r)
-                    .filter_map(|(v, t)| t.clone().map(|t| (v.clone(), t)))
-                    .collect()
-            })
-            .collect(),
-    )
+            .zip(got)
+            .all(|(e, a)| same_solutions(std::slice::from_ref(a), std::slice::from_ref(e)))
+    {
+        return Err(format!("order differs: expected {rows:?}\n got {got:?}"));
+    }
+    Ok(())
 }
 
 fn term_matches(
@@ -1005,23 +1079,19 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                         Err(format!("expected {b}, got {actual:?}"))
                     }
                 }
-                Expected::Solutions(rows) => {
-                    let got = rows_of(&actual)
+                Expected::Solutions(mut table) => {
+                    let mut got = table_of(&actual)
                         .ok_or_else(|| format!("expected solutions, got {actual:?}"))?;
-                    if !same_solutions(&got, &rows) {
-                        return Err(format!("expected {rows:?}\n got {got:?}"));
+                    let text = read(qi);
+                    // An RDF result set has a set of variables.
+                    if want.ends_with(".ttl") || selects_all(&text) {
+                        got.variables.sort();
+                        table.variables.sort();
                     }
                     // With ORDER BY the sequence matters too: each solution must match the one
                     // at the same position (the expected files list them in order).
-                    let ordered = read(qi).to_ascii_uppercase().contains("ORDER BY");
-                    if ordered
-                        && !rows.iter().zip(&got).all(|(e, a)| {
-                            same_solutions(std::slice::from_ref(a), std::slice::from_ref(e))
-                        })
-                    {
-                        return Err(format!("order differs: expected {rows:?}\n got {got:?}"));
-                    }
-                    Ok(())
+                    let ordered = text.to_ascii_uppercase().contains("ORDER BY");
+                    compare_tables(&got, &table, ordered)
                 }
                 Expected::Graph(ds) => {
                     let got = result_graph(&actual)
@@ -1156,4 +1226,47 @@ fn w3c_sparql11_suite() {
         ]
     );
     assert_eq!((total, passed), (524, 524));
+}
+
+/// The harness itself: solutions that bind the expected values under another header are not the
+/// expected result, whether the document is empty or not.
+#[test]
+fn results_with_other_variables_fail() {
+    let read = |file: &str| match expected(&format!("{BASE}{file}")) {
+        Expected::Solutions(t) => t,
+        other => panic!("not solutions: {other:?}"),
+    };
+    let data = snapshot_of(load(&format!("{BASE}csv-tsv-res/data.ttl"), None, 0));
+    let run = |projection: &str, pattern: &str| {
+        let q = format!("SELECT {projection} WHERE {{ {pattern} }} ORDER BY ?s ?p ?o");
+        let q = Query::parse(&q, None).unwrap();
+        table_of(&q.run(&data, &QueryOptions::default()).unwrap()).unwrap()
+    };
+    for (file, pattern, right, wrong) in [
+        (
+            "aggregates/agg-empty-group-max-1.srx",
+            "FILTER(false)",
+            "?x ?max",
+            ["?wrong", "?x", "?max ?x", "?x ?max ?extra"],
+        ),
+        (
+            "csv-tsv-res/csvtsv01.tsv",
+            "?s ?p ?o",
+            "?s ?p ?o",
+            ["?s ?p (?o AS ?x)", "?s ?p", "?o ?s ?p", "?s ?p ?o ?extra"],
+        ),
+    ] {
+        let want = read(file);
+        assert_eq!(compare_tables(&run(right, pattern), &want, true), Ok(()));
+        for projection in wrong {
+            let e = compare_tables(&run(projection, pattern), &want, true).unwrap_err();
+            assert!(e.contains("expected the variables"), "{projection}: {e}");
+        }
+    }
+    // A name twice in the header, as in no valid result set.
+    let twice = Table {
+        variables: vec!["x".into(), "x".into()],
+        rows: vec![],
+    };
+    assert!(compare_tables(&twice, &twice, false).is_err());
 }

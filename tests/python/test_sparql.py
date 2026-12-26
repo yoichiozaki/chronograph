@@ -21,6 +21,8 @@ comparisons, checked against the specification and pinned by
   unbound variable is false (an error): the generated expressions avoid both;
 - ``SELECT *`` without variables gives no row (instead of one empty solution per match): such
   queries are compared through ``ASK``;
+- ``SELECT *`` also returns the variables that occur only in a ``FILTER`` or ``MINUS``, which are
+  not in scope (18.2.1): these columns must be empty;
 - ``CONSTRUCT`` keeps triples with a literal subject, which are not RDF and "not included in the
   output RDF graph" (16.2): they are dropped from rdflib's graph;
 - ``!(^p)`` raises, and a subquery with ``GROUP BY`` over no solutions has one group: neither
@@ -934,6 +936,9 @@ class AgainstRdflib(unittest.TestCase):
             )
             return "construct"
         names = [str(v) for v in theirs.vars]
+        self.assertLessEqual(set(ours.variables), set(names), msg)
+        for v in set(names).difference(ours.variables):
+            self.assertTrue(all(row[names.index(v)] is None for row in theirs), f"{v} is missing: {msg}")
         a = [tuple(_value(_rdflib_term(x)) for x in row) for row in ours.rows]
         b = [tuple(_value(row[names.index(v)] if v in names else None) for v in ours.variables) for row in theirs]
         if STAR_PATH.search(q):
@@ -1015,6 +1020,9 @@ class AgainstRdflib(unittest.TestCase):
             assert isinstance(ours, sparql.Solutions)
             rows = [tuple(_rdflib_term(x) for x in row) for row in ours.rows]
             self.assertEqual((summary(rows), summary(list(self._dataset(data).query(q)))), expected, q)
+        q = f"SELECT * {{ ?x <{EX}p> ?y FILTER(!BOUND(?u)) }}"
+        self.assertEqual(_solutions(sparql.query(s, q)).variables, ("x", "y"))
+        self.assertEqual({str(v) for v in self._dataset(data).query(q).vars}, {"x", "y", "u"})
         falsy = f'<{EX}s> <{EX}q> "0"^^<{INTEGER}> .\n'
         q = f"SELECT * {{ ?d <{EX}q>? ?b . ?b <{EX}q> ?d }}"
         self.assertEqual((len(sparql.query(rdf.parse(falsy, "nquads"), q)), len(self._dataset(falsy).query(q))), (0, 1))  # type: ignore[arg-type]

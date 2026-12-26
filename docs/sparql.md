@@ -276,11 +276,11 @@ repository (29 directories of `sparql/sparql11`) are vendored under
 `crates/chronograph-core/tests/data/w3c-sparql` with their license, and run by
 `crates/chronograph-core/tests/sparql_w3c.rs`: all 524 tests pass. They are 68 positive
 and 49 negative query syntax tests, 42 positive and 13 negative update syntax tests, 254 query
-evaluation tests (solutions compared as multisets up to blank node renaming, graphs by
-RDFC-1.0 isomorphism, order checked for `ORDER BY`), 94 update evaluation tests and 4 CSV
-results tests; the numbers of tests of every kind are pinned and were counted independently with
-rdflib. The result of every query evaluation test is also written as XML, JSON and TSV and read
-back.
+evaluation tests (the variables of a result, bound or not; solutions compared as multisets up to
+blank node renaming, in order for `ORDER BY`; graphs by RDFC-1.0 isomorphism), 94 update
+evaluation tests and 4 CSV results tests; the numbers of tests of every kind are pinned and were
+counted independently with rdflib. The result of every query evaluation test is also written as
+XML, JSON and TSV and read back.
 
 The entailment, federation, protocol and service description suites were not vendored. These are
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
