@@ -444,6 +444,19 @@ class Import(ArrowCase):
         self.assertEqual(bits(found), bits([NAN, 2.0**-24, -math.inf]))
 
     def test_types_that_attributes_cannot_hold(self) -> None:
+        class Own(pa.ExtensionType):  # type: ignore[misc]
+            """An extension type that PyArrow does not know: a stream would have the integers alone."""
+
+            def __init__(self) -> None:
+                super().__init__(pa.int64(), "test.own")
+
+            def __arrow_ext_serialize__(self) -> bytes:
+                return b""
+
+            @classmethod
+            def __arrow_ext_deserialize__(cls, storage_type: Any, serialized: bytes) -> Any:
+                return cls()
+
         cases = [
             (pa.date32(), "date32[day] values"),
             (pa.timestamp("us", "UTC"), "timestamp[us, tz=UTC] values"),
@@ -458,6 +471,8 @@ class Import(ArrowCase):
             (pa.struct([("a", pa.int8()), ("a", pa.int8())]), "structs with two fields 'a'"),
             (pa.run_end_encoded(pa.int32(), pa.int64()), "run_end_encoded<"),
             (pa.uuid(), "extension<arrow.uuid> values"),
+            (Own(), "extension<test.own<Own>> values"),
+            (pa.list_(Own()), "extension<test.own<Own>> values"),
         ]
         for type_, what in cases:
             for table in ("edges", "nodes"):

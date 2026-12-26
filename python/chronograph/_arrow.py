@@ -185,6 +185,8 @@ class _Arrays:
 
     def kind(self, type_: Any) -> str | None:
         """The name of a type that attributes can hold, or None (its parts may be others)."""
+        if isinstance(type_, self.pa.BaseExtensionType):  # one of these need not have a hash
+            return None
         if name := self.scalars.get(type_):
             return name
         for name in ("dictionary", *_NESTED):
