@@ -313,6 +313,7 @@ mutant and requires its named test to fail:
 | Datalog results cached by version depth (shared sibling state) | `datalog_sibling_results_are_independent` |
 | Datalog explanations accept premises of any rank (a fact can justify itself) | `datalog_explanations_never_justify_a_fact_by_itself` |
 | Datalog explanations list a premise that several steps share before one of them | `explanations_list_shared_premises_after_every_use` (`tests/datalog.rs`) |
+| a Datalog index keeps the values that no fact of its version holds (memory of an endless stream grows) | `replaced_values_are_freed_with_the_versions_that_held_them` (`tests/datalog.rs`) |
 | RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path | `rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels` (core unit) |
 | RDFC-1.0 lets the permutations of a group share one issuer | `rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels` (core unit) |
 | the RDFC-1.0 work limit is never enforced | `rdf::tests::the_work_limit_stops_canonicalization` (core unit) |

@@ -15,7 +15,7 @@ use super::compile::{
 };
 use super::edb::{self, Cell, TermFact, Used};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
-use super::term::{Dict, Id, Term, UNDEFINED};
+use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
 
 /// The facts of one relation: the tuples in their natural column order with a payload (the
@@ -169,6 +169,8 @@ pub(crate) struct Counters {
 pub(crate) enum Stop {
     /// An update exceeded its work budget: the caller rebuilds.
     Budget,
+    /// No ID is left for another value.
+    Full,
     Fail(Error),
 }
 
@@ -176,6 +178,19 @@ impl From<Error> for Stop {
     fn from(e: Error) -> Self {
         Stop::Fail(e)
     }
+}
+
+impl From<Full> for Stop {
+    fn from(_: Full) -> Self {
+        Stop::Full
+    }
+}
+
+/// The error of an evaluation that needs more values than there are IDs.
+pub(crate) fn too_many_values() -> Error {
+    Error::LimitExceeded(format!(
+        "a Datalog index holds at most {UNDEFINED} distinct values"
+    ))
 }
 
 pub(crate) type R<T> = std::result::Result<T, Stop>;
@@ -674,7 +689,7 @@ impl Acc {
         }
     }
 
-    fn finish(self, dict: &mut Dict, copies: &mut u64) -> Result<Id> {
+    fn finish(self, dict: &mut Dict, copies: &mut u64) -> std::result::Result<Id, Full> {
         Ok(match self {
             Acc::Count(n) => dict.intern(Term::Int(i128::from(n)), copies)?,
             Acc::Sum(s) => match s.and_then(ExactSum::total) {
@@ -724,12 +739,8 @@ fn stratum_size(store: &Store, stratum: &Stratum) -> u64 {
 /// Evaluates the program on `s` from scratch.
 pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
     let prog = env.prog;
-    let mut dict = Dict::new();
-    for t in &prog.consts {
-        dict.intern(t.clone(), &mut 0)?;
-    }
     let mut store = Store {
-        dict,
+        dict: Dict::new(&prog.consts)?,
         rels: prog.rels.iter().map(Rel::new).collect(),
         next_rank: 0,
     };
@@ -760,6 +771,16 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
         limit_facts(env.limits, done)?;
     }
     env.c.inserted = done;
+    let mut uses = vec![0u64; store.dict.bound()];
+    for r in &store.rels {
+        r.facts.scan(&[], &mut |t, _| {
+            for id in t.iter().filter(|id| **id != UNDEFINED) {
+                uses[*id as usize] += 1;
+            }
+            true
+        });
+    }
+    store.dict.settle_all(&uses);
     Ok(store)
 }
 
@@ -780,7 +801,7 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
     let names = s.names();
     let mut cache: Vec<Id> = vec![UNDEFINED; s.state().bound];
     let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
-    let mut failure: Option<Error> = None;
+    let mut failure: Option<Full> = None;
     let dict = &mut store.dict;
     let copies = &mut env.c.copies;
     edb::all_facts(s, used, &mut |facts| {
@@ -823,7 +844,7 @@ fn node_id(
     names: &NamesView,
     h: Handle,
     copies: &mut u64,
-) -> Result<Id> {
+) -> std::result::Result<Id, Full> {
     let slot = &mut cache[h as usize];
     if *slot == UNDEFINED {
         *slot = dict.intern(Term::Str(names.arc(h)), copies)?;
@@ -1078,6 +1099,14 @@ pub(crate) fn update(
         done += stratum_size(&new, stratum);
         limit_facts(env.limits, done)?;
     }
+    // `chg` holds the net changes of every stored relation.
+    let mut uses: BTreeMap<Id, i64> = BTreeMap::new();
+    for (t, sign) in chg.iter().flatten() {
+        for id in t.iter().filter(|id| **id != UNDEFINED) {
+            *uses.entry(*id).or_default() += i64::from(*sign);
+        }
+    }
+    new.dict.settle(uses, &mut env.c.copies);
     Ok(new)
 }
 
@@ -1592,6 +1621,7 @@ pub(crate) fn explain(
             match run {
                 Ok(_) => {}
                 Err(Stop::Fail(e)) => return Err(e),
+                Err(Stop::Full) => return Err(too_many_values()),
                 Err(Stop::Budget) => unreachable!("explanations have no budget"),
             }
             if let Some(b) = best {

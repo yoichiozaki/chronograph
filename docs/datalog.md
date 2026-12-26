@@ -287,6 +287,11 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
   hold up most of a transitive closure deletes and rechecks most facts. The budget bounds the
   work wasted before such an update rebuilds.
 - Counting stores one count per non-recursive fact, and ranks one integer per recursive fact.
+- An index holds every value once, and only while a fact of its version or the program holds it: a
+  replaced attribute value or a computed one goes with the last version that has it. An index that
+  follows a stream without end (moved along at every
+  [`without_history`](semantics.md#endless-histories-without_history)) stays as large as its facts.
+  It takes at most 2³² − 1 different values.
 - Parentheses, function calls and signs nest at most 128 levels deep, and a body (of a rule or an
   aggregate) holds at most 128 atoms, negated atoms and aggregates; a program beyond that is a
   syntax error with the position where it passes the limit. Everything else may have any length:

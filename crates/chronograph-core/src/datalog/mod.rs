@@ -313,6 +313,7 @@ fn fresh(
     match eval::evaluate(&mut env, snapshot) {
         Ok(store) => Ok((store, c)),
         Err(Stop::Fail(e)) => Err(e),
+        Err(Stop::Full) => Err(eval::too_many_values()),
         Err(Stop::Budget) => unreachable!("full evaluations have no budget"),
     }
 }
@@ -446,6 +447,12 @@ impl Datalog {
                         inner.options.max_work
                     )
                 };
+                self.rebuild(target, stats, reason)
+            }
+            Err(Stop::Full) => {
+                stats.add(&c);
+                let reason =
+                    "the values of the two versions need more IDs than there are".to_string();
                 self.rebuild(target, stats, reason)
             }
             Err(Stop::Fail(e)) => Err(e),
@@ -657,6 +664,8 @@ pub fn datalog(snapshot: &Snapshot, program: &str) -> Result<Datalog> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::Graph;
 
@@ -669,5 +678,124 @@ mod tests {
         let d = Datalog::build(&s, "deg(X, N) :- node(X), N = count : { edge(X, _) }.").unwrap();
         assert_eq!(d.relations().len(), 1);
         assert_eq!(d.fact_count(), 3);
+    }
+
+    fn dynamic(s: &Snapshot, program: &str) -> Datalog {
+        let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+        Datalog::build_with(s, program, options).unwrap()
+    }
+
+    /// The index equals a fresh one, and its dictionary holds the program's constants and the
+    /// values of the stored facts, each with its number of uses, and nothing else.
+    fn check(d: &Datalog) {
+        for index in [d, &dynamic(d.snapshot(), d.program())] {
+            let store = &index.inner.store;
+            let constants = index.inner.program.consts.len();
+            let mut uses: BTreeMap<u32, u64> = (0..constants as u32).map(|id| (id, 0)).collect();
+            for r in &store.rels {
+                r.facts.scan(&[], &mut |t, _| {
+                    for id in t.iter().filter(|id| **id != term::UNDEFINED) {
+                        *uses.entry(*id).or_default() += 1;
+                    }
+                    true
+                });
+            }
+            assert_eq!(store.dict.contents(), uses);
+        }
+        let fresh = dynamic(d.snapshot(), d.program());
+        for (name, _) in d.relations() {
+            assert_eq!(d.relation(&name).unwrap(), fresh.relation(&name).unwrap());
+        }
+    }
+
+    /// Joins, recursion, negation and aggregates, with values that rules compute, some only to
+    /// drop them again.
+    const VALUES: &str = r#"
+        long(X, S) :- attr(X, "v", V), S = concat(to_string(V), "!"), strlen(S) > 2.
+        next(X, N) :- attr(X, "v", V), M = V * 1000, N = M + 1, N != 5001.
+        near(X, Y) :- edge(X, Y).
+        near(X, Z) :- near(X, Y), edge(Y, Z).
+        total(X, T) :- node(X), T = sum V * V : { near(X, Y), attr(Y, "v", V) }.
+        least(X, M) :- node(X), M = min concat(Y, "?") : { near(X, Y) }.
+        odd(X) :- node(X), !long(X, _), T = sum W : { edge(X, _, W) }, T % 2 = 1.
+        named("a", 7).
+    "#;
+
+    #[test]
+    fn the_dictionary_holds_the_values_of_the_facts() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c", "d", "e"]).unwrap();
+        let mut d = dynamic(&g.commit(""), VALUES);
+        check(&d);
+        let mut siblings = Vec::new();
+        let mut rebuilds = 0;
+        for step in 0..400u64 {
+            let (x, y) = (
+                ["a", "b", "c", "d", "e"][below(5) as usize],
+                ["a", "b", "c", "d", "e"][below(5) as usize],
+            );
+            let _ = match below(6) {
+                0 => g.add_edge(x, y, below(4)),
+                1 => g.remove_edge(x, y),
+                2 => g.remove_node_attr(x, "v"),
+                3 => g.set_node_attr(x, "v", format!("text {step}")),
+                _ => g.set_node_attr(x, "v", step as i64),
+            };
+            let mut s = g.commit("");
+            d = d.at(&s).unwrap();
+            check(&d);
+            rebuilds += u32::from(d.mode() == UpdateMode::Rebuild);
+            if below(8) == 0 {
+                s = s.without_history();
+                d = d.at(&s).unwrap();
+                check(&d);
+                g = s.branch();
+            }
+            if step % 50 == 0 {
+                let relations = d.relations().into_iter();
+                let facts: Vec<_> = relations.map(|(r, _)| d.relation(&r).unwrap()).collect();
+                siblings.push((d.clone(), facts));
+            }
+        }
+        assert_eq!(rebuilds, 0);
+        // The versions kept on the way still hold their own values.
+        for (old, facts) in &siblings {
+            check(old);
+            for ((r, _), facts) in old.relations().into_iter().zip(facts) {
+                assert_eq!(old.relation(&r).unwrap(), *facts);
+            }
+        }
+        // After 400 versions the IDs are those of a few.
+        let ids = d.inner.store.dict.bound();
+        assert!(ids < 200, "{ids} IDs");
+    }
+
+    #[test]
+    fn an_index_out_of_ids_rebuilds_with_a_reason() {
+        let program = "r(X, S) :- attr(X, \"v\", V), S = concat(V, \"!\").";
+        let mut g = Graph::directed();
+        g.add_node("a").unwrap();
+        g.set_node_attr("a", "v", "old").unwrap();
+        let mut d = dynamic(&g.commit(""), program);
+        let inner = Arc::get_mut(&mut d.inner).unwrap();
+        inner.store.dict.skip_to(u32::MAX - 1);
+        // One ID is left; the update needs two.
+        g.set_node_attr("a", "v", "new").unwrap();
+        let moved = d.at(&g.commit("")).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Rebuild);
+        let reason = moved.stats().reason.as_deref().unwrap();
+        assert!(reason.contains("more IDs than there are"), "{reason}");
+        check(&moved);
+        g.set_node_attr("a", "v", "newer").unwrap();
+        let next = moved.at(&g.commit("")).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        check(&next);
     }
 }

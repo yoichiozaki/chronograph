@@ -2327,6 +2327,44 @@ fn updates_rebuild_past_their_budget() {
     );
 }
 
+/// An index that follows a stream without end keeps the values of its own facts: each value goes
+/// with the last version that holds it, while a version kept on the way still has its own.
+#[test]
+fn replaced_values_are_freed_with_the_versions_that_held_them() {
+    let program = "now(V) :- attr(\"n\", \"v\", V).\nshout(U) :- now(V), U = upper(V).";
+    let facts = |d: &Datalog| {
+        let one = |r| strs(&d.relation(r).unwrap().concat());
+        (one("now"), one("shout"))
+    };
+    let mut g = Graph::directed();
+    g.add_node("n").unwrap();
+    let mut s = g.commit("");
+    let mut d = dynamic(&s, program);
+    let mut kept = None;
+    let mut values = Vec::new();
+    for k in 0..2_000 {
+        let value: Arc<str> = format!("value {k}").into();
+        values.push(Arc::downgrade(&value));
+        g = s.branch();
+        g.set_node_attr("n", "v", Value::Str(value)).unwrap();
+        s = g.commit("");
+        d = d.at(&s).unwrap();
+        assert_eq!(d.mode(), UpdateMode::Incremental);
+        s = s.without_history();
+        d = d.at(&s).unwrap();
+        if k == 1_000 {
+            kept = Some(d.clone());
+        }
+        g = s.branch();
+        let alive = values.iter().filter(|v| v.strong_count() > 0).count();
+        assert_eq!(alive, if k > 1_000 { 2 } else { 1 }, "after {k} values");
+    }
+    drop(g);
+    let of = |k: u32| (vec![format!("value {k}")], vec![format!("VALUE {k}")]);
+    assert_eq!(facts(&d), of(1_999));
+    assert_eq!(facts(&kept.unwrap()), of(1_000));
+}
+
 #[test]
 fn versions_share_storage_and_siblings_stay_independent() {
     let mut g = Graph::directed();

@@ -1072,7 +1072,9 @@ snapshot; there is no incremental index for them.
   64 entries the edit touched and the list of blocks ([decision 63](decisions.md)).
 - A version's own storage follows its live nodes, edges and attributes: removing them frees the
   storage pages they leave empty, which earlier versions keep only while they are alive.
-- An index keeps its snapshot. A workspace keeps its parent version's metadata.
+- An index keeps its snapshot. A workspace keeps its parent version's metadata. Of attribute values,
+  a [Datalog](datalog.md#costs-and-limits) index (or a reasoner) keeps those of its version's
+  facts, not those that the versions before it had.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
   lineage is gone. A failed edit interns no ID.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep

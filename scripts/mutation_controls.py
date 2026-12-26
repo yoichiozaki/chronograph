@@ -689,6 +689,14 @@ MUTATIONS = [
         target="datalog",
     ),
     Mutation(
+        "a Datalog index keeps the values that no fact of its version holds (memory of an endless stream grows)",
+        DATALOG,
+        "    new.dict.settle(uses, &mut env.c.copies);",
+        "    drop(uses);",
+        "replaced_values_are_freed_with_the_versions_that_held_them",
+        target="datalog",
+    ),
+    Mutation(
         "RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path",
         RDF_CANON,
         "if !f.skipped && f.chosen.as_ref().is_none_or(|(c, _)| f.path < *c) {",
