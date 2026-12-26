@@ -846,6 +846,7 @@ fn listings_that_lead_in_circles_are_detected() {
         (vec![page(vec![0], 0)], "ends early"),
         (vec![page(from_to(0, 16), 0)], "comes twice"),
         (vec![page([0, 1].repeat(8), 0)], "comes twice"),
+        (vec![page([0, 1].repeat(8), 2)], "comes twice"),
         (
             vec![page(from_to(0, 16), 16), page(from_to(16, 48), 3)],
             "comes twice",

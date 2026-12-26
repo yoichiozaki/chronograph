@@ -174,7 +174,7 @@ node tests/site/constellation_browser.mjs build/site
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs`, `tests/remote.rs`, `tests/without_history.rs`, `crates/chronograph-core/src/{adjacency,tests,bigint,rdf/tests,regex/tests,ontology/tests}.rs`, `crates/chronograph-wasm/src/{stream,tests}.rs` + `scripts/mutation_controls.py` | 116 deliberate mutants, each caught by a named test |
+| Controls | `tests/controls.rs`, `tests/repository.rs`, `tests/remote.rs`, `tests/without_history.rs`, `crates/chronograph-core/src/{adjacency,tests,bigint,rdf/tests,regex/tests,ontology/tests}.rs`, `crates/chronograph-wasm/src/{stream,tests}.rs` + `scripts/mutation_controls.py` | 116 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop, 100,000-vertex chain traversals and 250,000 nested merges (searched by `revert`, then dropped) on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational elimination (resistance distances), an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -231,9 +231,9 @@ promoted as `regression_reduction_*` tests.
 ## Mutation controls
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
-never modified), checks that the control tests, the WebAssembly protocol tests, the replication
-tests, the tests of new histories and the core crate's unit tests pass there, then applies each
-mutant and requires its named test to fail:
+never modified), checks that the control tests, the WebAssembly protocol tests, the repository and
+replication tests, the tests of new histories and the core crate's unit tests pass there, then
+applies each mutant and requires its named test to fail:
 
 | Mutant | Caught by |
 |---|---|
@@ -288,6 +288,16 @@ mutant and requires its named test to fail:
 | a token that allows reading only can write | `read_tokens_read_and_cannot_write` (remote) |
 | a push that loses a race reports a ref conflict instead of re-checking | `racing_pushes_fail_as_not_fast_forward` (remote) |
 | replication trusts the history a remote lists | `a_dishonest_history_listing_is_detected` (remote) |
+| a client accepts a history listing that names a commit twice | `listings_that_lead_in_circles_are_detected` (remote) |
+| every read of an answer gets the whole waiting time (a server that trickles holds its client) | `servers_that_stall_are_given_up` (remote) |
+| the host of a remote URL may hold any character (header injection) | `remote::tests::urls_parse_strictly` (core unit) |
+| a publish that loses a race compares versions, not commits (removed content comes back) | `a_stale_publish_never_replays_what_its_base_holds` (repository) |
+| a publish creates a ref again that was deleted meanwhile | `repo::tests::a_publish_that_loses_races_adds_its_own_commits_only` (core unit) |
+| a ref is created beside one whose name differs only in letter case | `names_that_differ_only_in_case_never_share_a_ref` (repository) |
+| a clone moves refs before it has checked all of them | `a_clone_into_an_existing_repository_moves_all_refs_or_none` (repository) |
+| a garbage collection does not wait for writers that have begun (an object loses its history) | `repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection` (core unit) |
+| a garbage collection does not look at the refs again (a ref loses its commit) | `repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection` (core unit) |
+| a garbage collection does not check the commits that stay | `garbage_collection_deletes_nothing_when_something_that_stays_is_damaged` (repository) |
 | a certificate repair takes any predecessor as the new parent (no level check) | `strong_component_certificates_need_a_lower_parent` |
 | an inserted arc between components is left out of their boundary lists | `strong_component_boundary_lists_record_inserted_arcs` |
 | a back arc moves its origin's component without checking that no arc enters it | `only_sources_and_sinks_move_without_a_search` |

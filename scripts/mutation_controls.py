@@ -2,7 +2,8 @@
 """Deliberate mutation controls, run in a disposable copy of the sources.
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
-(``crates/chronograph-core/tests/controls.rs``, the replication tests in
+(``crates/chronograph-core/tests/controls.rs``, the repositories in
+``crates/chronograph-core/tests/repository.rs``, the replication tests in
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
 ``crates/chronograph-core/tests/without_history.rs``, the core crate's unit tests (storage,
 arithmetic, RDF, ontologies), or the WebAssembly crate's unit tests). The
@@ -58,6 +59,7 @@ DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
+GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/matcher.rs"
@@ -486,6 +488,89 @@ MUTATIONS = [
         "            if false && parent != expected {",
         "a_dishonest_history_listing_is_detected",
         target="remote",
+    ),
+    Mutation(
+        "a client accepts a history listing that names a commit twice",
+        REPO,
+        "            if !listed.insert(c) {\n                return Err(bad(",
+        "            if !listed.insert(c) && false {\n                return Err(bad(",
+        "listings_that_lead_in_circles_are_detected",
+        target="remote",
+    ),
+    Mutation(
+        "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
+        REMOTE,
+        "        self.stream.set_read_timeout(Some(self.left()?))?;",
+        "        self.stream.set_read_timeout(Some(self.wait))?;",
+        "servers_that_stall_are_given_up",
+        target="remote",
+    ),
+    Mutation(
+        "the host of a remote URL may hold any character (header injection)",
+        REMOTE,
+        "            if h.is_empty() || !h.bytes().all(allowed) {",
+        "            if h.is_empty() || false && !h.bytes().all(allowed) {",
+        "remote::tests::urls_parse_strictly",
+        target="lib",
+    ),
+    Mutation(
+        "a publish that loses a race compares versions, not commits (removed content comes back)",
+        REPO,
+        "    while known_id(x) != known_id(y) {",
+        "    while !std::ptr::eq(x, y) {",
+        "a_stale_publish_never_replays_what_its_base_holds",
+        target="repository",
+    ),
+    Mutation(
+        "a publish creates a ref again that was deleted meanwhile",
+        REPO,
+        "                        None if base.is_none() => snapshot.clone(),",
+        "                        None if true || base.is_none() => snapshot.clone(),",
+        "repo::tests::a_publish_that_loses_races_adds_its_own_commits_only",
+        target="lib",
+    ),
+    Mutation(
+        "a ref is created beside one whose name differs only in letter case",
+        REPO,
+        "                    && found.eq_ignore_ascii_case(part)\n",
+        "                    && false && found.eq_ignore_ascii_case(part)\n",
+        "names_that_differ_only_in_case_never_share_a_ref",
+        target="repository",
+    ),
+    Mutation(
+        "a clone moves refs before it has checked all of them",
+        REPO,
+        "            let check = || self.check_fast_forward(name, *id);",
+        "            let check = || self.get_ref(name);",
+        "a_clone_into_an_existing_repository_moves_all_refs_or_none",
+        target="repository",
+    ),
+    Mutation(
+        "a garbage collection does not wait for writers that have begun (an object loses its history)",
+        GC,
+        "        report.temporary_files = self.settle(now)?;",
+        "        report.temporary_files = 0;",
+        "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection does not look at the refs again (a ref loses its commit)",
+        GC,
+        '        step("gc: settled");\n'
+        "        for (_, id) in self.refs()? {\n"
+        "            report.reachable += kept.add(id)?;\n"
+        "        }\n",
+        '        step("gc: settled");\n',
+        "repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection does not check the commits that stay",
+        GC,
+        "            cur = parent_in(c, &self.repo.read_checked(c)?)?;",
+        "            cur = self.repo.parent_of(c)?;",
+        "garbage_collection_deletes_nothing_when_something_that_stays_is_damaged",
+        target="repository",
     ),
     Mutation(
         "a certificate repair takes any predecessor as the new parent (no level check)",
@@ -1078,6 +1163,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         env=env,
         parse=verify.cargo_test_counts,
     )
+    base_repository = runner.run(
+        "baseline: repository tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "repository"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
     base_history = runner.run(
         "baseline: tests of new histories pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "without_history"],
@@ -1149,6 +1241,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline"] = base.status
     runner.extra["baseline_wasm"] = base_wasm.status
     runner.extra["baseline_remote"] = base_remote.status
+    runner.extra["baseline_repository"] = base_repository.status
     runner.extra["baseline_history"] = base_history.status
     runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
