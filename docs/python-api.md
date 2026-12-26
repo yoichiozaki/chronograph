@@ -853,7 +853,7 @@ with tempfile.TemporaryDirectory() as tmp:
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
 | `transaction(name, *, message="", timestamp=None, directed=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
-| `serve(host="127.0.0.1", port=0, *, token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. |
+| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
 
 Repositories pickle by path. Use `publish` (or `transaction`) when concurrent changes should

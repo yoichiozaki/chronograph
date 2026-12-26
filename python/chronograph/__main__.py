@@ -51,6 +51,12 @@ def _parser() -> argparse.ArgumentParser:
         help="serve without a token even where other machines can connect: whoever does can read "
         "and write the repository",
     )
+    serve.add_argument(
+        "--read-token-env",
+        metavar="NAME",
+        help="environment variable holding a second token, which allows reading only; it must be set. "
+        "Without the other token nobody can write",
+    )
     return parser
 
 
@@ -84,18 +90,19 @@ def _only_local(host: str) -> bool:
         return False
 
 
-def _token(args: argparse.Namespace) -> str | None:
-    """The token to require, None to serve without one."""
+def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """The token that allows everything and the one that allows reading only, None for those to do without."""
+    read_token = _secret("--read-token-env", args.read_token_env)
     if args.allow_no_token:
-        return os.environ.get(TOKEN_VARIABLE) or None
+        return os.environ.get(TOKEN_VARIABLE) or None, read_token
     token = _secret("--token-env", args.token_env, TOKEN_VARIABLE)
-    if token is None and not _only_local(args.host):
+    if token is None and read_token is None and not _only_local(args.host):
         raise _Refused(
             f"--host {args.host} lets other machines connect, which needs a token: set {TOKEN_VARIABLE} (or name "
             "another variable with --token-env), or pass --allow-no-token to let whoever connects read and write "
             "the repository"
         )
-    return token
+    return token, read_token
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -104,18 +111,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
         return 2
     try:
-        token = _token(args)
+        token, read_token = _tokens(args)
     except _Refused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     try:
         repo = cg.Repository.init(args.path) if args.init else cg.Repository(args.path)
-        server = repo.serve(args.host, args.port, token=token)
+        server = repo.serve(args.host, args.port, token=token, read_token=read_token)
     except cg.ChronographError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(server.url, flush=True)
-    note = "a token is required" if token else f"no token (set {TOKEN_VARIABLE} to require one)"
+    if token is None and read_token is None:
+        note = f"no token (set {TOKEN_VARIABLE} to require one)"
+    else:
+        note = "a token is required"
+        if read_token is not None:
+            note += ", and nobody can write" if token is None else "; another one allows reading only"
     print(f"serving {repo.path} ({note}); press Ctrl+C to stop", file=sys.stderr, flush=True)
     try:
         server.wait()

@@ -21,6 +21,7 @@
 //! | `HEAD /objects/<id>` | `200` if the commit is stored, else `404` |
 //! | `GET /objects/<id>` | `200` with the commit object |
 //! | `PUT /objects/<id>` with a commit object | `201` once stored; the content must hash to `id`, decode as a commit object, and its parent must be stored (`400`, `404`) |
+//! | `GET /healthz` (also `HEAD`), without a token | `200` if the server can take the request and read its repository, else `503`; nothing more is told |
 //!
 //! Clients use the batch requests: replication lists the source's history in pages of 16, 32,
 //! ... commits, doubling up to 4096, until it reaches a commit the destination stores, then
@@ -32,8 +33,9 @@
 //! Error bodies are text: the error kind on the first line, its fields on the following lines;
 //! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`,
 //! `CommitNotFound`, `RefNotFound`, `InvalidFormat`, `InvalidArgument`, `Locked`). With a
-//! token, every request needs `Authorization: Bearer <token>` (`401` otherwise). The server
-//! checks the token, the path and the declared size before it reads a body (uploads of 1 MiB or
+//! token, every request needs `Authorization: Bearer <token>` (`401` otherwise); a second token
+//! may allow reading only (`403` for `POST /refs/<name>`, `POST /objects` and
+//! `PUT /objects/<id>`; see [`ServerOptions`]). The server checks the token, the path and the declared size before it reads a body (uploads of 1 MiB or
 //! more wait for `100 Continue`), and accepts at most 64 connections at a time (`503`; clients
 //! retry it, and connections that break before the response is complete, up to five attempts), 16 KiB of request headers sent within 30 seconds, bodies of 4 GiB for
 //! uploads, 4096 IDs for the lists and 1 KiB otherwise. Both sides give up on a peer that stalls:
@@ -73,7 +75,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::repo::{BATCH_BYTES, CommitId, MAX_BATCH, Remote, Repository, check_ref_name};
+use crate::repo::{BATCH_BYTES, CommitId, MAX_BATCH, Remote, Repository, check_ref_name, sha256};
 
 /// Largest object a server accepts and a client reads.
 const MAX_BODY: u64 = 1 << 32;
@@ -166,9 +168,16 @@ fn check_token(token: &str) -> Result<()> {
     }
 }
 
+/// The digest by which the server recognizes the `Authorization` header that carries `token`.
+/// Digests are compared instead of tokens, so that the time tells neither where a guess is wrong
+/// nor how long the token is.
+fn credential(token: &str) -> [u8; 32] {
+    sha256(format!("Bearer {token}").as_bytes())
+}
+
 /// Compares in time independent of where the inputs differ.
-fn same_secret(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+fn same_secret(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// A connection that gives up on a peer that stalls. A timeout for each read or write alone would
@@ -776,6 +785,10 @@ impl RemoteRepository {
                 path: self.url(),
                 message: "the server refused the request: missing or wrong token".into(),
             },
+            (403, "Forbidden") => Error::Io {
+                path: self.url(),
+                message: "the server refused the request: the token allows reading only".into(),
+            },
             _ => Error::Io {
                 path: self.url(),
                 message: format!(
@@ -1016,10 +1029,72 @@ impl Remote for RemoteRepository {
     }
 }
 
+/// Who may use a [`RepositoryServer`] (see [`RepositoryServer::start_with`]).
+///
+/// | `token` | `read_token` | read | write |
+/// |---|---|---|---|
+/// | no | no | everybody | everybody |
+/// | yes | no | with `token` | with `token` |
+/// | yes | yes | with either | with `token` |
+/// | no | yes | with `read_token` | nobody |
+///
+/// ```
+/// use chronograph_core::ServerOptions;
+///
+/// let options = ServerOptions::new().with_token("s3cret").with_read_token("public");
+/// assert!(!format!("{options:?}").contains("s3cret"));
+/// ```
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerOptions {
+    /// The token that allows reading and writing.
+    pub token: Option<String>,
+    /// A token that allows reading only.
+    pub read_token: Option<String>,
+}
+
+impl fmt::Debug for ServerOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerOptions")
+            .field("token", &self.token.as_ref().map(|_| "<hidden>"))
+            .field("read_token", &self.read_token.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
+}
+
+impl ServerOptions {
+    /// No tokens: whoever can connect can read and write.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns these options with the token that allows reading and writing.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    /// Returns these options with a token that allows reading only.
+    pub fn with_read_token(mut self, token: impl Into<String>) -> Self {
+        self.read_token = Some(token.into());
+        self
+    }
+}
+
+/// What a request may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Nothing,
+    Read,
+    Write,
+}
+
 /// State shared by the accepting thread and the connection threads.
 struct Shared {
     repo: Repository,
-    token: Option<String>,
+    /// The [`credential`]s of the two tokens.
+    token: Option<[u8; 32]>,
+    read_token: Option<[u8; 32]>,
     stop: AtomicBool,
     /// Set by [`RepositoryServer::drain`]: requests not yet executing are refused.
     draining: AtomicBool,
@@ -1041,6 +1116,21 @@ impl Shared {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the `Authorization` header of a request allows. Both tokens are always compared.
+    fn access(&self, authorization: Option<&str>) -> Access {
+        if self.token.is_none() && self.read_token.is_none() {
+            return Access::Write;
+        }
+        let given = sha256(authorization.unwrap_or("").as_bytes());
+        let write = self.token.is_some_and(|t| same_secret(&given, &t));
+        let read = self.read_token.is_some_and(|t| same_secret(&given, &t));
+        match (write, read) {
+            (true, _) => Access::Write,
+            (false, true) => Access::Read,
+            (false, false) => Access::Nothing,
+        }
     }
 
     /// Registers a new connection; `None` if the server is full.
@@ -1088,7 +1178,8 @@ impl fmt::Debug for RepositoryServer {
         f.debug_struct("RepositoryServer")
             .field("address", &self.addr)
             .field("repository", &self.shared.repo.path())
-            .field("token", &self.shared.token.as_ref().map(|_| "<hidden>"))
+            .field("token", &self.shared.token.map(|_| "<hidden>"))
+            .field("read_token", &self.shared.read_token.map(|_| "<hidden>"))
             .finish()
     }
 }
@@ -1111,8 +1202,29 @@ impl RepositoryServer {
         addr: impl ToSocketAddrs,
         token: Option<String>,
     ) -> Result<RepositoryServer> {
-        if let Some(t) = &token {
+        let options = ServerOptions {
+            token,
+            read_token: None,
+        };
+        RepositoryServer::start_with(repo, addr, options)
+    }
+
+    /// [`RepositoryServer::start`] with the tokens of `options`, one of which may allow reading
+    /// only. `InvalidArgument` if both are the same.
+    pub fn start_with(
+        repo: Repository,
+        addr: impl ToSocketAddrs,
+        options: ServerOptions,
+    ) -> Result<RepositoryServer> {
+        let ServerOptions { token, read_token } = options;
+        for t in [&token, &read_token].into_iter().flatten() {
             check_token(t)?;
+        }
+        if token.is_some() && token == read_token {
+            return Err(Error::InvalidArgument(
+                "the token that allows reading only must differ from the one that allows writing"
+                    .into(),
+            ));
         }
         let listener = TcpListener::bind(addr).map_err(|e| io_err("server address", e))?;
         let addr = listener
@@ -1120,7 +1232,8 @@ impl RepositoryServer {
             .map_err(|e| io_err("server address", e))?;
         let shared = Arc::new(Shared {
             repo,
-            token,
+            token: token.as_deref().map(credential),
+            read_token: read_token.as_deref().map(credential),
             stop: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             connections: Mutex::new(Connections::default()),
@@ -1287,8 +1400,12 @@ struct Head {
     expect_continue: bool,
 }
 
+/// The path that tells whether the server is ready, for load balancers and orchestrators.
+const HEALTH: &str = "/healthz";
+
 /// What a request asks for, decided from its head before its body is read.
 enum Action {
+    Health,
     ListRefs,
     GetRef(String),
     MoveRef(String),
@@ -1302,6 +1419,14 @@ enum Action {
 }
 
 impl Action {
+    /// Whether the action changes the repository.
+    fn writes(&self) -> bool {
+        matches!(
+            self,
+            Action::MoveRef(_) | Action::WriteObjects | Action::PutObject(_)
+        )
+    }
+
     /// The largest body the action accepts.
     fn body_limit(&self) -> u64 {
         match self {
@@ -1385,6 +1510,7 @@ fn reason(status: u16) -> &'static str {
         201 => "Created",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -1443,18 +1569,19 @@ fn handle(
     };
     let method = head.method.clone();
     let rest_read = head.length == 0;
-    if let Some(token) = &shared.token {
-        let expected = format!("Bearer {token}");
-        let given = head.authorization.as_deref().unwrap_or("");
-        if !same_secret(given.as_bytes(), expected.as_bytes()) {
-            let reply = Reply::text(401, "Unauthorized\nmissing or wrong token");
-            return (method, reply, rest_read);
-        }
+    let access = shared.access(head.authorization.as_deref());
+    if access == Access::Nothing && head.path != HEALTH {
+        let reply = Reply::text(401, "Unauthorized\nmissing or wrong token");
+        return (method, reply, rest_read);
     }
     let action = match plan(&head) {
         Ok(action) => action,
         Err(reply) => return (method, reply, rest_read),
     };
+    if action.writes() && access != Access::Write {
+        let reply = Reply::text(403, "Forbidden\nthe token allows reading only");
+        return (method, reply, rest_read);
+    }
     let limit = action.body_limit();
     if head.length > limit {
         let reply = Reply::text(413, format!("TooLarge\nthe body exceeds {limit} bytes"));
@@ -1561,6 +1688,12 @@ fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, Reply> {
 fn plan(head: &Head) -> std::result::Result<Action, Reply> {
     let method = head.method.as_str();
     let path = head.path.as_str();
+    if path == HEALTH {
+        return match method {
+            "GET" | "HEAD" => Ok(Action::Health),
+            _ => Err(Reply::not_allowed("GET, HEAD")),
+        };
+    }
     if path == "/refs" {
         return match method {
             "GET" => Ok(Action::ListRefs),
@@ -1615,6 +1748,11 @@ fn plan(head: &Head) -> std::result::Result<Action, Reply> {
 
 fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
     match action {
+        // The cause of a failure stays in the server: anybody may ask.
+        Action::Health => Ok(match repo.check() {
+            Ok(()) => Reply::text(200, "ok\n"),
+            Err(_) => Reply::text(503, "Unavailable\n"),
+        }),
         Action::ListRefs => {
             let mut text = String::new();
             for (name, id) in repo.refs()? {
@@ -1754,9 +1892,10 @@ mod tests {
         for bad in ["", "a b", "a\r\nX: y", "é"] {
             assert!(check_token(bad).is_err(), "{bad:?}");
         }
-        assert!(same_secret(b"abc", b"abc"));
-        assert!(!same_secret(b"abc", b"abd"));
-        assert!(!same_secret(b"abc", b"abcd"));
+        assert!(same_secret(&credential("abc"), &sha256(b"Bearer abc")));
+        for other in ["abd", "abcd", "ab", "", "ABC"] {
+            assert!(!same_secret(&credential("abc"), &credential(other)));
+        }
     }
 
     /// The server's side of the same rule (its waiting time is 0.5 s in these tests).

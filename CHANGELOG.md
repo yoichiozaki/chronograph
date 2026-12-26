@@ -218,6 +218,13 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
+- **Read-only tokens and a health endpoint** ([replication over
+  HTTP](docs/semantics.md#replication-over-http);
+  [#446](https://github.com/yoichiozaki/chronograph/issues/446)):
+  `Repository.serve(read_token=...)` (`--read-token-env` on the command line; Rust
+  `RepositoryServer::start_with` with `ServerOptions`) gives replicas and other readers a token
+  that cannot write, and `GET /healthz` tells load balancers, without a token, whether the server
+  is ready.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

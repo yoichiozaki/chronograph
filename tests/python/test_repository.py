@@ -21,6 +21,8 @@ import textwrap
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 import chronograph as cg
@@ -874,6 +876,36 @@ class RemoteReplication(RepoTest):
                 page.shutdown()
                 thread.join()
 
+    def test_read_only_tokens_and_the_health_endpoint(self) -> None:
+        origin = self.repo("origin")
+        base = origin.publish("main", cg.Graph().commit("base"), base=None).commit_id
+        with origin.serve(token="w", read_token="r") as server:
+            with urllib.request.urlopen(f"{server.url}/healthz", timeout=30) as answer:
+                self.assertEqual((answer.status, answer.read()), (200, b"ok\n"))
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(f"{server.url}/refs", timeout=30)
+            with denied.exception as error:
+                self.assertEqual(error.code, 401)
+            reader = cg.RemoteRepository(server.url, token="r")
+            clone = cg.Repository.clone_from(reader, self.root / "clone")
+            self.assertEqual(clone.fetch(reader, "main"), base)
+            with clone.transaction("main", message="next") as g:
+                g.add_node("a")
+            with self.assertRaisesRegex(cg.RepositoryError, "reading only"):
+                clone.push(reader, "main")
+            self.assertEqual(origin.refs(), {"main": base})
+            pushed = clone.push(cg.RemoteRepository(server.url, token="w"), "main")
+            self.assertEqual(origin.refs(), {"main": pushed})
+        # Alone, the read token makes a server that nobody can write to.
+        with origin.serve(read_token="r") as server:
+            self.assertEqual(cg.RemoteRepository(server.url, token="r").get_ref("main"), pushed)
+            for client in (cg.RemoteRepository(server.url), cg.RemoteRepository(server.url, token="w")):
+                with self.assertRaisesRegex(cg.RepositoryError, "missing or wrong token"):
+                    client.refs()
+        for token, read_token in [("t", "t"), (None, ""), ("t", "a b")]:
+            with self.subTest(token=token, read_token=read_token), self.assertRaises(cg.InvalidValueError):
+                origin.serve(token=token, read_token=read_token)
+
     def test_hostile_and_chunked_answers(self) -> None:
         commit = "ab" * 32
         body = f"main {commit}\n"
@@ -1009,7 +1041,7 @@ class RemoteReplication(RepoTest):
                 self.assertIn(error, done.stderr)
 
         # The other decisions, with a stand-in for the library that only records what would be served.
-        served: list[tuple[str, str | None]] = []
+        served: list[tuple[str, str | None, str | None]] = []
 
         class Server:
             url = "http://stand-in"
@@ -1026,8 +1058,8 @@ class RemoteReplication(RepoTest):
                 def __init__(self, path: str) -> None:
                     self.path = path
 
-                def serve(self, host: str, port: int, *, token: str | None) -> Server:
-                    served.append((host, token))
+                def serve(self, host: str, port: int, *, token: str | None, read_token: str | None) -> Server:
+                    served.append((host, token, read_token))
                     return Server()
 
         everywhere = ["--host", "0.0.0.0"]
@@ -1053,6 +1085,11 @@ class RemoteReplication(RepoTest):
             ([*everywhere, "--allow-no-token"], empty, 0, None),
             # The option allows to go without a token, it does not switch one off.
             ([*everywhere, "--allow-no-token"], secret, 0, "s"),
+            # A token that allows reading only is protection, too.
+            (["--read-token-env", "OTHER"], secret, 0, "s"),
+            ([*everywhere, "--read-token-env", "OTHER"], {"OTHER": "o"}, 0, None),
+            (["--read-token-env", "MISSING"], secret, 2, None),
+            (["--read-token-env", "EMPTY"], secret, 2, None),
         ]
         for args, env, status, token in cases:
             with (
@@ -1065,9 +1102,10 @@ class RemoteReplication(RepoTest):
                 served.clear()
                 self.assertEqual(command_line.main(["serve", path, *args]), status, err.getvalue())
                 host = args[1] if args[:1] == ["--host"] else "127.0.0.1"
-                self.assertEqual(served, [(host, token)] if status == 0 else [])
+                read_token = "o" if "--read-token-env" in args else None
+                self.assertEqual(served, [(host, token, read_token)] if status == 0 else [])
                 if status == 0:
-                    self.assertIn("a token is required" if token else "no token", err.getvalue())
+                    self.assertIn("a token is required" if token or read_token else "no token", err.getvalue())
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
             command_line.main(["serve", path, "--token-env", "OTHER", "--allow-no-token"])
         self.assertEqual(stop.exception.code, 2)

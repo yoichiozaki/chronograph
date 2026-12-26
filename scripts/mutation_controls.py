@@ -454,9 +454,17 @@ MUTATIONS = [
     Mutation(
         "a repository server accepts any token",
         REMOTE,
-        "        if !same_secret(given.as_bytes(), expected.as_bytes()) {",
-        "        if false && !same_secret(given.as_bytes(), expected.as_bytes()) {",
+        "    if access == Access::Nothing && head.path != HEALTH {",
+        "    if false && access == Access::Nothing && head.path != HEALTH {",
         "tokens_are_enforced",
+        target="remote",
+    ),
+    Mutation(
+        "a token that allows reading only can write",
+        REMOTE,
+        "    if action.writes() && access != Access::Write {",
+        "    if false && action.writes() && access != Access::Write {",
+        "read_tokens_read_and_cannot_write",
         target="remote",
     ),
     Mutation(

@@ -7,7 +7,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chronograph_core::{
-    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, Snapshot, merge,
+    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, ServerOptions,
+    Snapshot, merge,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -163,6 +164,125 @@ fn tokens_are_enforced() {
 }
 
 #[test]
+fn read_tokens_read_and_cannot_write() {
+    let tmp = TempDir::new();
+    let options = ServerOptions::new().with_token("w").with_read_token("r");
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let v1 = origin.publish("main", &base(), None).unwrap().commit_id();
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let client = |token: &str| {
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        remote.with_token(token).unwrap()
+    };
+    let (reader, writer) = (client("r"), client("w"));
+    // Everything that reads works with either token.
+    for (name, remote) in [("by-reader", &reader), ("by-writer", &writer)] {
+        let copy = Repository::clone_from(remote, tmp.join(name)).unwrap();
+        assert_eq!(copy.fetch(remote, "main").unwrap(), v1);
+        assert_eq!(copy.pull(remote, "main").unwrap(), v1);
+        assert_eq!(remote.remote_refs().unwrap(), [("main".to_string(), v1)]);
+    }
+    // A push with the read token changes nothing, whether it sends commits or only moves a ref.
+    let local = Repository::open(tmp.join("by-reader")).unwrap();
+    let v2 = commit_on_main(&local, "v2", |g| g.add_node("c").unwrap());
+    let served = Repository::open(tmp.join("origin")).unwrap();
+    let refused = |result: Result<CommitId, Error>| {
+        assert!(
+            matches!(&result, Err(Error::Io { message, .. }) if message.contains("reading only")),
+            "{result:?}"
+        );
+    };
+    refused(local.push(&reader, "main"));
+    assert!(!served.contains(v2));
+    assert_eq!(local.push(&writer, "main").unwrap(), v2);
+    refused(reader.remote_fast_forward("new", v1));
+    assert_eq!(served.refs().unwrap(), [("main".to_string(), v2)]);
+    // Route by route: 403 before the body is sent, 401 without one of the tokens.
+    let addr = server.local_addr();
+    let status = |token: Option<&str>, route: &str, more: &str| {
+        let authorization =
+            token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        raw(
+            addr,
+            format!("{route} HTTP/1.1\r\n{authorization}{more}\r\n").as_bytes(),
+        )
+    };
+    let upload = "Expect: 100-continue\r\nContent-Length: 1000000\r\n";
+    for route in [
+        "POST /objects".to_string(),
+        format!("PUT /objects/{v1}"),
+        "POST /refs/main".to_string(),
+    ] {
+        let (code, body) = status(Some("r"), &route, upload);
+        assert_eq!((code, body.lines().next()), (403, Some("Forbidden")));
+        for token in [None, Some("x"), Some("R"), Some("rr")] {
+            assert_eq!(status(token, &route, upload).0, 401, "{route}");
+        }
+    }
+    for route in [
+        "GET /refs".to_string(),
+        "GET /refs/main".to_string(),
+        format!("GET /chain/{v1}/5"),
+        format!("HEAD /objects/{v1}"),
+        format!("GET /objects/{v1}"),
+        "POST /objects/has".to_string(),
+        "POST /objects/batch".to_string(),
+    ] {
+        assert_eq!(status(Some("r"), &route, "").0, 200, "{route}");
+        assert_eq!(status(Some("w"), &route, "").0, 200, "{route}");
+        assert_eq!(status(Some("x"), &route, "").0, 401, "{route}");
+        assert_eq!(status(None, &route, "").0, 401, "{route}");
+    }
+    let shown = format!("{server:?}");
+    assert!(shown.contains("read_token") && shown.contains("<hidden>"));
+    server.stop();
+    // With the read token alone nobody can write.
+    let options = ServerOptions::new().with_read_token("r");
+    let server = RepositoryServer::start_with(served, "127.0.0.1:0", options).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    assert!(remote.remote_refs().is_err());
+    let reader = remote.with_token("r").unwrap();
+    assert_eq!(reader.remote_ref("main").unwrap(), Some(v2));
+    refused(reader.remote_fast_forward("new", v1));
+    server.stop();
+    // Tokens that would allow more than they say, or could not travel in a header.
+    for (token, read_token) in [("t", "t"), ("t", ""), ("t", "a b"), ("", "r")] {
+        let repo = Repository::open(tmp.join("origin")).unwrap();
+        let options = ServerOptions::new()
+            .with_token(token)
+            .with_read_token(read_token);
+        assert!(matches!(
+            RepositoryServer::start_with(repo, "127.0.0.1:0", options),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn the_health_endpoint_needs_no_token_and_tells_nothing() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, Some("k"));
+    let addr = server.local_addr();
+    let ask = |request: &str| raw(addr, format!("{request} HTTP/1.1\r\n\r\n").as_bytes());
+    assert_eq!(ask("GET /healthz"), (200, "ok\n".to_string()));
+    assert_eq!(ask("HEAD /healthz"), (200, String::new()));
+    assert_eq!(ask("POST /healthz").0, 405);
+    // Only this very path goes without the token.
+    for path in ["/healthz/", "/healthz?x", "/health", "//healthz", "/refs"] {
+        assert_eq!(ask(&format!("GET {path}")).0, 401, "{path}");
+    }
+    // Not ready: the repository cannot be read. The cause is not told.
+    let marker = tmp.join("origin").join("CHRONOGRAPH-REPOSITORY");
+    let text = std::fs::read(&marker).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(ask("GET /healthz"), (503, "Unavailable\n".to_string()));
+    std::fs::write(&marker, text).unwrap();
+    assert_eq!(ask("GET /healthz").0, 200);
+    assert!(remote.remote_refs().is_ok());
+    server.stop();
+}
+
+#[test]
 fn concurrent_clients_never_lose_updates() {
     let tmp = TempDir::new();
     let (server, remote, _) = serve(&tmp, Some("k"));
@@ -280,8 +400,9 @@ fn try_raw(addr: SocketAddr, request: &[u8]) -> std::io::Result<(u16, String)> {
     let mut stream = TcpStream::connect(addr)?;
     stream.write_all(request)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let response = String::from_utf8_lossy(&response);
     let status = response
         .split_whitespace()
         .nth(1)

@@ -427,25 +427,31 @@ impl PyRepository {
     /// background threads, so that other processes and machines can ``push``, ``fetch``,
     /// ``pull`` and ``clone_from`` it through ``RemoteRepository(server.url, token=token)``.
     /// With ``token``, every request must carry it (visible ASCII without spaces); without one,
-    /// whoever can connect can read and write. The default
+    /// whoever can connect can read and write. ``read_token`` is a second token that allows
+    /// reading only (a ``push`` with it raises RepositoryError); given alone, nobody can write.
+    /// ``GET /healthz`` answers without a token whether the server is ready. The default
     /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
     /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
     /// RepositoryError if the address cannot be bound.
-    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None))]
+    #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None))]
     fn serve(
         &self,
         py: Python<'_>,
         host: &str,
         port: u16,
         token: Option<String>,
+        read_token: Option<String>,
     ) -> PyResult<PyRepositoryServer> {
         let path = self.inner.path().to_path_buf();
         let duration = lock_timeout(self.lock_timeout)?;
+        let mut options = core::ServerOptions::new();
+        options.token = token;
+        options.read_token = read_token;
         let server = py
             .detach(move || {
                 let repo = core::Repository::open(&path)?.with_lock_timeout(duration);
-                core::RepositoryServer::start(repo, (host, port), token)
+                core::RepositoryServer::start_with(repo, (host, port), options)
             })
             .py()?;
         let addr = server.local_addr();

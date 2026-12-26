@@ -122,7 +122,7 @@ impl FromStr for CommitId {
     }
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     h.finish()
@@ -714,20 +714,26 @@ impl Repository {
     /// Opens an existing repository; `Io` if `path` is not one. A relative `path` is resolved
     /// against the current directory now (see [`Repository::path`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
-        let root = absolute(path.as_ref())?;
-        let marker = root.join(MARKER);
+        let repo = Repository {
+            root: absolute(path.as_ref())?,
+            lock_timeout: Duration::from_secs(10),
+            loaded: Mutex::new(HashMap::new()),
+        };
+        repo.check()?;
+        Ok(repo)
+    }
+
+    /// Checks that the directory is there and holds a repository of a format this version reads.
+    pub(crate) fn check(&self) -> Result<()> {
+        let marker = self.root.join(MARKER);
         match fs::read_to_string(&marker) {
-            Ok(text) if text == MARKER_TEXT => Ok(Repository {
-                root,
-                lock_timeout: Duration::from_secs(10),
-                loaded: Mutex::new(HashMap::new()),
-            }),
+            Ok(text) if text == MARKER_TEXT => Ok(()),
             Ok(_) => Err(Error::Io {
                 path: marker.display().to_string(),
                 message: "unsupported repository format".into(),
             }),
             Err(e) => Err(Error::Io {
-                path: root.display().to_string(),
+                path: self.root.display().to_string(),
                 message: format!("not a chronograph repository ({e})"),
             }),
         }

@@ -285,6 +285,7 @@ mutant and requires its named test to fail:
 | a WebAssembly commit keeps the edits before a failing one | `tests::edits_apply_all_or_nothing` (wasm) |
 | a repository stores a received object whose parent it lacks (history gap) | `malformed_and_hostile_requests_are_rejected` (remote) |
 | a repository server accepts any token | `tokens_are_enforced` (remote) |
+| a token that allows reading only can write | `read_tokens_read_and_cannot_write` (remote) |
 | a push that loses a race reports a ref conflict instead of re-checking | `racing_pushes_fail_as_not_fast_forward` (remote) |
 | replication trusts the history a remote lists | `a_dishonest_history_listing_is_detected` (remote) |
 | a certificate repair takes any predecessor as the new parent (no level check) | `strong_component_certificates_need_a_lower_parent` |

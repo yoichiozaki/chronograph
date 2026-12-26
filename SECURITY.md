@@ -31,13 +31,15 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   HTTP without TLS: require a token, and across untrusted networks keep the default host and reach
   the server through an SSH tunnel or a TLS-terminating reverse proxy.
 - **Tokens.** A token travels in `Authorization: Bearer`, is compared in constant time and never
-  appears in `repr` or logs. Without one, whoever can connect can read and write.
+  appears in `repr` or logs. Give those who only read the `read_token`, which cannot change
+  anything. Without any token, whoever can connect can read and write.
   `python -m chronograph serve` therefore refuses to start when a token it was told to use is
   missing or empty, and without a token on addresses that other machines can reach (unless
   `--allow-no-token` is given); `Repository.serve` leaves that decision to its caller. **Pickling a
   `RemoteRepository` writes its token into the pickle in plain text**, because a worker process
   needs it: keep such pickles (files, caches, task queues) as secret as the token, or create the
-  object where it is used.
+  object where it is used. `GET /healthz` answers without a token, but only whether the server is
+  ready.
 - **Hostile clients and servers.** The server checks the token, the path and the declared size
   before it reads a body, bounds connections, header size and time, list lengths and upload sizes,
   gives up on clients that stall, and checks every received object against its ID and its parent's

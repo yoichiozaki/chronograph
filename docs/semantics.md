@@ -909,11 +909,15 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ### Replication over HTTP
 
-- `repo.serve(host="127.0.0.1", port=0, *, token=None)` serves a repository from background threads
-  and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
+- `repo.serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` serves a repository from
+  background threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
   `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
   picks a free port; the default host accepts local connections only. With a `token` (visible ASCII
-  without spaces), every request must send it as `Authorization: Bearer <token>`. `stop()` only
+  without spaces), every request must send it as `Authorization: Bearer <token>`. A `read_token`
+  allows reading only, for replicas, fetchers and analysts: with it a client can `fetch`, `pull`,
+  `clone_from` and read refs, while a `push` raises `RepositoryError` and changes nothing; without
+  a `token` beside it nobody can write. `GET /healthz` needs no token and says only whether the
+  server is ready (`200` and `ok`, else `503`), for load balancers and orchestrators. `stop()` only
   stops accepting connections (requests in progress complete on their own threads); `drain()` also
   refuses the requests not executing yet (clients retry them), closes idle connections, and waits
   up to `timeout` seconds for the requests being executed, ref updates and lock files included,
@@ -921,11 +925,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted, then
   drains for at most 30 seconds before it exits (exit status 1 if requests had to be abandoned); it
   prints the URL as its first line, and takes the token from the environment variable
-  `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process listings. A
-  token that is missing never turns the protection off: a variable named with `--token-env` that is
-  not set, or either variable when it is empty, ends the command with status 2 before it opens a
-  port, and so does a `--host` that other machines can reach when there is no token, unless
-  `--allow-no-token` says that this is meant.
+  `CHRONOGRAPH_TOKEN` (`--token-env` names another, `--read-token-env` that of the read token), so
+  none appears in process listings. A token that is missing never turns the protection off: a
+  variable named with `--token-env` or `--read-token-env` that is not set, or any of them when it
+  is empty, ends the command with status 2 before it opens a port, and so does a `--host` that
+  other machines can reach when there is no token, unless `--allow-no-token` says that this is
+  meant.
 - `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
   (`http://host[:port][/prefix]`; the host is a name or IPv4 address of ASCII letters, digits, `.`,
   `-` and `_`, or an IPv6 address in brackets, and anything else raises `InvalidValueError`); it

@@ -219,6 +219,7 @@ hex digits; *ID lists* are IDs one per line.
 | `HEAD /objects/<id>` | | `200` if stored, else `404` |
 | `GET /objects/<id>` | | `200`: the object |
 | `PUT /objects/<id>` | an object | `201` once stored |
+| `GET /healthz`, `HEAD /healthz` | | needs no token. `200` and `ok` if the server takes the request and can read its repository; `503` if it cannot, has no free connection or is shutting down |
 
 A received object must hash to its ID, decode as a commit object, and have its parent stored
 already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
@@ -231,6 +232,7 @@ first line and its fields on the following ones, which clients turn back into th
 | `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one |
 | `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server, object headers on the server that lead round in circles |
 | `401` | `Unauthorized` | missing or wrong `Authorization: Bearer <token>` (with `WWW-Authenticate: Bearer`) |
+| `403` | `Forbidden` | `POST /refs/<name>`, `POST /objects` or `PUT /objects/<id>` with the token that allows reading only |
 | `404` | `CommitNotFound`, `RefNotFound` | the commit ID, or the ref name, on the next line |
 | `404` | `NotFound` | an unknown path |
 | `405` | `MethodNotAllowed` | a method the path does not take (with `Allow`) |
@@ -241,6 +243,7 @@ first line and its fields on the following ones, which clients turn back into th
 | `501` | `NotImplemented` | a transfer encoding |
 | `503` | `Busy` | too many connections, or a server that is shutting down |
 | `503` | `Locked` | the ref's lock was held by another writer past the server's lock timeout |
+| `503` | `Unavailable` | `/healthz` only: the repository cannot be read (the cause stays in the server) |
 
 Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a
 ref already holds changes nothing), so clients send a request again after `503` `Busy` or a
