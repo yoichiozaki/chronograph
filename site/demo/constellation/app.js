@@ -523,14 +523,16 @@ function drawNumbers() {
   write($("live"), frame.live ? "live" : "to the newest");
   drawVersion();
 
-  const cost = strong(micro(stats.perVersion));
+  // Nothing is measured yet just after the start or a change of the mode.
+  const cost = stats.perVersion ? strong(micro(stats.perVersion)) : null;
   if (mode === "follow") {
-    write($("mode-note"), "Every change moves the table on to the next version, in ", cost, ". It is exact in all of them.");
+    write($("mode-note"), "Every change moves the table on to the next version", ...(cost ? [", in ", cost] : []), ". It is exact in all of them.");
   } else if (mode === "recompute") {
-    write($("mode-note"), "Just as exact, but every change takes ", cost, ". The network runs at ", strong(`${pace}×`), slow ? ` instead of ${frame.speed}×.` : ".");
+    write($("mode-note"), "Just as exact, but every change takes ", cost ?? "as long as a table from scratch", ". The network runs at ", strong(`${pace}×`), slow ? ` instead of ${frame.speed}×.` : ".");
   } else {
-    const { cut, cutOff } = lines[line];
-    write($("mode-note"), "Until the next refresh, links on its routes disappear. ", strong(`${cut} of ${earth.cities.length - 1} cities`), " are cut off now, ", strong(`${(100 * cutOff).toFixed(0)}%`), " on average.");
+    const { cut, share } = frame.outage;
+    const [are, until] = frame.live ? [" are cut off now, ", " on average."] : [" were cut off at this moment, ", " on average until then."];
+    write($("mode-note"), "Until the next refresh, links on its routes disappear. ", strong(`${cut} of ${earth.cities.length - 1} cities`), are, strong(`${(100 * share).toFixed(0)}%`), until);
   }
 
   for (const element of all("[data-source]")) write(element, nameOf(frame.source));
@@ -539,7 +541,7 @@ function drawNumbers() {
   for (const button of all("[data-line]")) button.setAttribute("aria-pressed", Number(button.dataset.line) === line);
   drawBranch();
 
-  const title = [strong(`${nameOf(frame.source)} to ${nameOf(frame.target)}`), ", latency at every version"];
+  const title = [strong(`${nameOf(frame.source)} to ${nameOf(frame.target)}`), mode === "refresh" ? ", latency on the route of the last refresh" : ", latency at every version"];
   if (lines.length > 1) title.push(": ", strong("as it is", line ? COLORS.other : COLORS.line), " and ", strong("with the failures", COLORS.branch));
   if (!frame.live && frame.opened !== null) title.push(`. Version ${number.format(frame.version)} was opened in ${frame.opened < 1 ? "less than a millisecond" : `${Number(frame.opened.toFixed(1))} ms`}.`);
   else if (!playing) title.push(". Drag to go back.");

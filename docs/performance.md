@@ -2955,7 +2955,7 @@ the ignored `build/bench-constellation/`.
 | `advance` with 8 route tables | 18.2 µs per version | 16.8–19.6 |
 | 1 route table with requests of its own for `commit`, `index_at` and `release` | 17.8 µs per version | 16.4–18.4 |
 | the route table computed anew at every version | 526 µs per version | 515–585 |
-| memory with five minutes of history (515,308 versions) | 121 MB | 121–121 |
+| memory with five minutes of history (515,309 versions) | 125 MB | 125–125 |
 | open a version of the past (`as_of`, median of 60) | 2.27 ms | 2.20–2.34 |
 | the slowest of the 60 | 8.00 ms | 4.60–10.3 |
 | open it and compute its routes (median of 60) | 2.86 ms | 2.79–2.99 |

@@ -40,6 +40,14 @@ export class Curve {
     out.values = this.values.slice(0, end);
     return out;
   }
+  /** The average of the values from one time to a later one, each weighted with how long it held. */
+  average(from, to) {
+    let sum = 0;
+    for (let i = Math.max(0, countUntil(this.times, this.times.length, from) - 1); this.times[i] < to; i++) {
+      sum += this.values[i] * (Math.min(to, this.times[i + 1] ?? to) - Math.max(from, this.times[i]));
+    }
+    return sum / (to - from);
+  }
 }
 
 /** How many of the first `length` of the ascending `times` are not later than `time`. */

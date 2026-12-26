@@ -100,10 +100,9 @@ function frame() {
       oldest: l.oldest,
       begin: l.begin,
       lost: l.failed(l === line ? network.version : l.versionAt(network.clock), network.clock),
-      cut: l.old?.cut ?? 0,
-      cutOff: l.cutOff,
     })),
     routes: network.routes(),
+    outage: network.outage(),
     versions: network.versions,
     kept: network.kept,
     memory: cg.memoryBytes,
@@ -114,13 +113,16 @@ function frame() {
   if (!network.playing) [message.change, message.around] = [network.change(), network.around(AROUND)];
   const transfer = [];
   if (changed || time - sent.table > TABLE) {
-    message.table = network.read(network.table());
+    message.table = network.field();
     message.lost = line.losses.length ? lost(line) : null;
     transfer.push(message.table.latency.buffer, message.table.next.buffer);
     sent.table = time;
   }
   if (changed || time - sent.curves > CURVES) {
-    message.curves = network.lines.map((l) => ({ times: l.curves[target].times.slice(), values: l.curves[target].values.slice() }));
+    message.curves = network.lines.map((l) => {
+      const { times, values } = (l.aged ?? l).curves[target];
+      return { times: times.slice(), values: values.slice() };
+    });
     message.activity = [...network.activity];
     sent.curves = time;
   }

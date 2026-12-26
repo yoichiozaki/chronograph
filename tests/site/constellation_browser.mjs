@@ -241,6 +241,42 @@ await browserChecks(
     await until(`document.getElementById("live").disabled && ${text("pace")} !== "paused"`, "the newest version");
     check("back to the newest one, the focus goes on to the button that pauses", (await display()).focus === "play", (await display()).focus);
 
+    // An old table is worth the same whether one watches it or goes back to it: nobody is cut off when
+    // it is new, and the counter agrees with the routes.
+    await t.open(PAGE);
+    await until(RUNNING, "the engine");
+    await until(`document.querySelectorAll("#routes tr").length === 8`, "the first version");
+    await evaluate(click('input[value="refresh"]'));
+    await evaluate(`(() => { const s = document.getElementById("speed"); s.value = "10"; s.dispatchEvent(new Event("change")); })()`);
+    const outage = () => evaluate(`({ note: ${text("mode-note")}, routes: [...document.querySelectorAll("#routes tr")].map((r) => r.children[1].textContent).join(), clock: ${text("clock")}, title: ${text("strip-title")} })`);
+    await until(`${text("mode-note")}.includes(" 0 of 119 cities ")`, "the old table");
+    const launched = await outage();
+    await evaluate(click("#play"));
+    await until(`/[1-9]\\d of 119 cities are cut off now, [1-9]/.test(${text("mode-note")}) && /cut off/.test(document.getElementById("routes").textContent)`, "cities that the old table cuts off", 120000);
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused"`, "the pause");
+    await t.sleep(300);
+    const paused = await outage();
+    await evaluate(`document.getElementById("strip").focus()`);
+    await t.key("Home");
+    await until(`${text("clock")} === "0:00.0"`, "the launch");
+    await t.sleep(300);
+    const home = await outage();
+    check("going back to the start, nobody is cut off by the table", home.note.endsWith("0 of 119 cities were cut off at this moment, 0% on average until then.") && home.routes === launched.routes && !home.routes.includes("cut off"), JSON.stringify([launched, home]));
+    await t.key("End");
+    await until(`document.getElementById("live").disabled`, "the newest version");
+    await t.sleep(300);
+    const end = await outage();
+    check("and at the end it is as it was", JSON.stringify(end) === JSON.stringify(paused) && paused.routes.includes("cut off"), JSON.stringify([paused, end]));
+    // The mode chosen afterwards tells the same story about the past.
+    await evaluate(click('input[value="follow"]'));
+    await until(`/^Every change moves/.test(${text("mode-note")})`, "the exact table");
+    const exact = await outage();
+    await evaluate(click('input[value="refresh"]'));
+    await until(`/^Until the next refresh/.test(${text("mode-note")})`, "the old table again");
+    await t.sleep(300);
+    check("switched off and on again, too, and the exact routes are there in between", !exact.routes.includes("cut off") && JSON.stringify(await outage()) === JSON.stringify(paused), JSON.stringify([exact, await outage()]));
+
     // Without a graphics card the processor draws; here every picture takes 25 ms more.
     const pixels = `(() => { const c = document.getElementById("globe"); return c.width * c.height; })()`;
     let undo = await t.before(`

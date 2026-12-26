@@ -295,7 +295,10 @@ Versioned knowledge graphs, live queries and exact optimization
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with
   buttons, keys and a cell for each neighbor; the page says what made the version on display, and a
-  branch starts from exactly that one (#416).
+  branch starts from exactly that one (#416). In the mode that refreshes the route table every 15
+  seconds, the past shows the table that was in use then, on every part of the page; the routes were
+  exact there while the counter still told of the present: 31 cities cut off at a moment without any.
+  The tables are due at multiples of 15 seconds, so choosing the mode later tells the same story (#413).
 
 ## 0.4.0 — unreleased
 
