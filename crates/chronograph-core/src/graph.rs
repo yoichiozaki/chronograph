@@ -194,11 +194,13 @@ impl GraphState {
 
     /// Attributes of the edge with canonical key `key`, if it has any.
     pub(crate) fn edge_attr_map(&self, key: (Handle, Handle)) -> Option<&Arc<Attrs>> {
-        let bucket = self.edge_attrs.get(key.0 as usize)?.as_ref()?;
-        bucket
-            .binary_search_by_key(&key.1, |e| e.0)
-            .ok()
-            .map(|i| &bucket[i].1)
+        edge_attrs_to(self.edge_attr_bucket(key.0)?, key.1)
+    }
+
+    /// Attributes of the edges whose canonical key begins with `h`, if one of them has any.
+    #[inline]
+    pub(crate) fn edge_attr_bucket(&self, h: Handle) -> Option<&EdgeAttrBucket> {
+        self.edge_attrs.get(h as usize)?.as_ref()
     }
 
     /// Whether any node or edge of this version has an attribute.
@@ -266,6 +268,13 @@ impl GraphState {
         let dense = self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR);
         symbols.ranks(self.bound, compute && dense)
     }
+}
+
+/// Attributes of the edge of a bucket whose canonical key ends with `h`, if it has any.
+#[inline]
+pub(crate) fn edge_attrs_to(bucket: &EdgeAttrBucket, h: Handle) -> Option<&Arc<Attrs>> {
+    let i = bucket.binary_search_by_key(&h, |e| e.0).ok()?;
+    Some(&bucket[i].1)
 }
 
 /// Copy-on-write counters for graph storage edits in one workspace (diagnostics).

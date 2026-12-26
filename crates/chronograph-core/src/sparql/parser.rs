@@ -1,5 +1,7 @@
-//! The SPARQL 1.1 grammar (section 19): a tokenizer and a recursive-descent parser for queries
-//! and update requests. Errors are [`Error::QuerySyntax`] with the byte offset of the problem.
+//! The grammar of SPARQL 1.1 (section 19) with what the SPARQL 1.2 working draft of 22 December
+//! 2026 adds to it: triple terms, reified triples, annotations, base directions, `VERSION` and
+//! repeated negation. A tokenizer and a recursive-descent parser for queries and update requests.
+//! Errors are [`Error::QuerySyntax`] with the byte offset of the problem.
 //!
 //! Everything that walks a query (this parser, the translation to the algebra, the evaluation and
 //! dropping the trees) recurses along its nesting, which is limited to [`MAX_NESTING`] levels.
@@ -12,13 +14,19 @@ use super::Boxed as Result;
 use super::ast::*;
 use crate::error::{self, Error};
 use crate::rdf::iri::{self, is_pn_chars, is_pn_chars_base, is_pn_chars_u};
-use crate::rdf::xsd;
-use crate::rdf::{Iri, Literal, RDF_FIRST, RDF_NIL, RDF_REST, RDF_TYPE, Term, is_language_tag};
+use crate::rdf::{self, xsd};
+use crate::rdf::{
+    BaseDirection, Iri, Literal, RDF_FIRST, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE, Term,
+    is_language_tag,
+};
 
 /// The deepest nesting of a query or an update request: group graph patterns, subqueries,
-/// brackets in expressions and paths, argument lists, collections and blank node property
-/// lists, all counted together.
+/// brackets in expressions and paths, argument lists, collections, blank node property lists,
+/// triple terms, reified triples and annotations, all counted together.
 pub(crate) const MAX_NESTING: usize = 128;
+
+/// The versions of SPARQL that a text can announce (section 4.4.1 of SPARQL 1.2).
+const VERSIONS: [&str; 3] = ["1.1", "1.2", "1.2-basic"];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -30,8 +38,8 @@ enum Tok {
     Blank(String),
     /// `?name` or `$name`.
     Var(String),
-    /// `@tag` (without the `@`).
-    LangTag(String),
+    /// `@tag` or `@tag--dir`: the language tag and the base direction, as they are written.
+    Lang(String, Option<String>),
     /// A numeric literal: its datatype and lexical form (with its sign).
     Number(&'static str, String),
     /// A string literal, escapes decoded.
@@ -53,7 +61,8 @@ fn describe(t: &Tok) -> String {
         Tok::PName(p, l) => format!("{p}:{l}"),
         Tok::Blank(b) => format!("_:{b}"),
         Tok::Var(v) => format!("?{v}"),
-        Tok::LangTag(l) => format!("@{l}"),
+        Tok::Lang(l, None) => format!("@{l}"),
+        Tok::Lang(l, Some(d)) => format!("@{l}--{d}"),
         Tok::Number(_, n) => n.clone(),
         Tok::Str(s) => format!("{s:?}"),
         Tok::Word(w) => w.clone(),
@@ -94,6 +103,18 @@ enum BlankMode {
     Data,
     /// `DELETE DATA`, `DELETE WHERE` and `DELETE` templates: blank nodes are errors.
     Forbidden,
+}
+
+/// Where a triple term stands, which decides what it may contain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TripleIn {
+    /// `TripleTerm`: a pattern, a template or the data of an update (which exclude blank nodes and
+    /// variables themselves, see [`BlankMode`] and [`VarMode`]).
+    Triples,
+    /// `TripleTermData`: a row of `VALUES`.
+    Values,
+    /// `ExprTripleTerm`.
+    Expression,
 }
 
 /// How variables are read in the current context.
@@ -287,6 +308,12 @@ impl<'a> Parser<'a> {
         let b1 = self.peek_byte(1);
         match c {
             '<' => {
+                for op in ["<<(", "<<"] {
+                    if self.text[start..].starts_with(op) {
+                        self.pos += op.len();
+                        return Ok(Tok::P(op));
+                    }
+                }
                 if let Some(iri) = self.try_iriref()? {
                     return Ok(Tok::Iri(iri));
                 }
@@ -314,18 +341,7 @@ impl<'a> Parser<'a> {
             '"' | '\'' => self.string(c).map(Tok::Str),
             '@' => {
                 self.pos += 1;
-                let tag = self.take_while(|c| c.is_ascii_alphanumeric() || c == '-');
-                let ok = !tag.is_empty()
-                    && tag.as_bytes()[0].is_ascii_alphabetic()
-                    && tag.split('-').all(|p| !p.is_empty())
-                    && tag
-                        .split('-')
-                        .next()
-                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_alphabetic()));
-                if !ok {
-                    return self.err_at(start, "invalid language tag");
-                }
-                Ok(Tok::LangTag(tag))
+                self.lang_dir(start)
             }
             '_' if b1 == Some(b':') => {
                 self.pos += 2;
@@ -386,12 +402,11 @@ impl<'a> Parser<'a> {
                 Ok(Tok::Word(name))
             }
             _ => {
-                let two = &self.text[self.pos..(self.pos + 2).min(self.text.len())];
-                for op in ["&&", "||", "!=", ">=", "^^"] {
-                    if two == op {
-                        self.pos += 2;
-                        return Ok(Tok::P(op));
-                    }
+                let rest = &self.text[self.pos..];
+                let ops = [")>>", "&&", "||", "!=", ">=", ">>", "^^", "{|", "|}"];
+                if let Some(op) = ops.into_iter().find(|op| rest.starts_with(op)) {
+                    self.pos += op.len();
+                    return Ok(Tok::P(op));
                 }
                 let one = match c {
                     '{' => "{",
@@ -410,12 +425,34 @@ impl<'a> Parser<'a> {
                     '!' => "!",
                     '=' => "=",
                     '>' => ">",
+                    '~' => "~",
                     _ => return self.err_at(start, format!("unexpected character {c:?}")),
                 };
                 self.pos += 1;
                 Ok(Tok::P(one))
             }
         }
+    }
+
+    /// `LANG_DIR` after its `@`, which is at `start`: `[a-zA-Z]+ ('-' [a-zA-Z0-9]+)* ('--'
+    /// [a-zA-Z]+)?`.
+    fn lang_dir(&mut self, start: usize) -> Result<Tok> {
+        let mut tag = self.take_while(|c| c.is_ascii_alphabetic());
+        if tag.is_empty() {
+            return self.err_at(start, "invalid language tag");
+        }
+        let after = |p: &Self, k: usize, f: fn(&u8) -> bool| p.peek_byte(k).is_some_and(|b| f(&b));
+        while self.peek_byte(0) == Some(b'-') && after(self, 1, u8::is_ascii_alphanumeric) {
+            self.pos += 1;
+            tag.push('-');
+            tag += &self.take_while(|c| c.is_ascii_alphanumeric());
+        }
+        let mut direction = None;
+        if self.text[self.pos..].starts_with("--") && after(self, 2, u8::is_ascii_alphabetic) {
+            self.pos += 2;
+            direction = Some(self.take_while(|c| c.is_ascii_alphabetic()));
+        }
+        Ok(Tok::Lang(tag, direction))
     }
 
     fn take_while(&mut self, f: impl Fn(char) -> bool) -> String {
@@ -797,23 +834,52 @@ impl<'a> Parser<'a> {
                 let ns = self.resolve(at, &i)?;
                 self.prefixes.insert(prefix, ns.as_str().to_string());
                 self.advance()?;
+            } else if self.eat_word("VERSION")? {
+                self.version()?;
             } else {
                 return Ok(());
             }
         }
     }
 
-    /// `String ( LANGTAG | '^^' iri )?` after the string token.
+    /// `VersionSpecifier`: a short string. The version only announces what the text uses, but one
+    /// that this parser does not know may mean something else by it.
+    fn version(&mut self) -> Result<()> {
+        let written = &self.text[self.start..];
+        let long = written.starts_with("\"\"\"") || written.starts_with("'''");
+        match &self.tok {
+            Tok::Str(v) if VERSIONS.contains(&v.as_str()) && !long => self.advance(),
+            Tok::Str(v) if !long => self.err_at(
+                self.start,
+                format!(
+                    "unknown version {v:?} of SPARQL (known: {})",
+                    VERSIONS.join(", ")
+                ),
+            ),
+            _ => self.unexpected("a version such as \"1.2\", in one pair of quotes"),
+        }
+    }
+
+    /// `String ( LANG_DIR | '^^' iri )?` after the string token.
     fn rdf_literal(&mut self, lexical: String) -> Result<Term> {
         self.advance()?;
-        if let Tok::LangTag(tag) = &self.tok {
+        if let Tok::Lang(tag, direction) = &self.tok {
             let at = self.start;
-            let tag = tag.clone();
-            if !is_language_tag(&tag) {
+            if !is_language_tag(tag) {
                 return self.err_at(at, format!("{tag:?} is not a well-formed language tag"));
             }
+            let literal = match direction {
+                None => Literal::lang(&lexical, tag),
+                Some(d) => match BaseDirection::parse(d) {
+                    Some(d) => Literal::dir_lang(&lexical, tag, d),
+                    None => {
+                        let message = format!("the base direction is ltr or rtl, not {d:?}");
+                        return self.err_at(at, message);
+                    }
+                },
+            };
             self.advance()?;
-            return Literal::lang(&lexical, &tag)
+            return literal
                 .map(Term::Literal)
                 .map_err(|e| syntax_error(at, e.to_string()));
         }
@@ -866,7 +932,13 @@ impl<'a> Parser<'a> {
         if let Some(t) = self.boolean_term()? {
             return Ok(Some(t));
         }
-        self.unexpected("an IRI, a literal or UNDEF")
+        if self.is("<<(") {
+            let TermPat::Term(t) = self.triple_term(TripleIn::Values)? else {
+                unreachable!("a triple term of IRIs and literals")
+            };
+            return Ok(Some(t));
+        }
+        self.unexpected("an IRI, a literal, a triple term or UNDEF")
     }
 
     fn fresh_anon(&mut self) -> Var {
@@ -962,7 +1034,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `VarOrTerm` (without collections and blank node property lists).
+    /// `VarOrTerm` (without collections, blank node property lists and reified triples).
     fn var_or_term(&mut self) -> Result<Option<TermPat>> {
         if let Some(v) = self.var_token()? {
             return Ok(Some(TermPat::Var(v)));
@@ -986,6 +1058,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 return Ok(Some(TermPat::Term(Term::iri_unchecked(RDF_NIL.into()))));
             }
+            Tok::P("<<(") => return self.triple_term(TripleIn::Triples).map(Some),
             _ => {}
         }
         Ok(self.boolean_term()?.map(TermPat::Term))
@@ -996,6 +1069,171 @@ impl<'a> Parser<'a> {
             return Ok(TermPat::Var(v));
         }
         Ok(TermPat::Term(Term::Iri(self.iri()?)))
+    }
+
+    /// `Verb`: a variable, an IRI or `a`.
+    fn simple_verb(&mut self) -> Result<TermPat> {
+        if matches!(&self.tok, Tok::Word(w) if w == "a") {
+            self.advance()?;
+            return Ok(TermPat::Term(Term::iri_unchecked(RDF_TYPE.into())));
+        }
+        self.var_or_iri()
+    }
+
+    // ----- triple terms, reified triples and annotations (section 4.3 of SPARQL 1.2) -----
+
+    /// `<<( s p o )>>`.
+    fn triple_term(&mut self, place: TripleIn) -> Result<TermPat> {
+        let at = self.start;
+        self.open("<<(")?;
+        let s = self.triple_part(place, true)?;
+        let p = match place {
+            TripleIn::Values if matches!(self.tok, Tok::Var(_)) => {
+                return self.unexpected("an IRI");
+            }
+            _ => self.simple_verb()?,
+        };
+        let o = self.triple_part(place, false)?;
+        self.close(")>>")?;
+        self.triple(at, s, p, o)
+    }
+
+    /// The subject or the object of a triple term.
+    fn triple_part(&mut self, place: TripleIn, subject: bool) -> Result<TermPat> {
+        let allowed = match &self.tok {
+            Tok::Nil => false,
+            Tok::Iri(_) | Tok::PName(..) => true,
+            Tok::Var(_) => place != TripleIn::Values,
+            Tok::Blank(_) | Tok::Anon => place == TripleIn::Triples,
+            // A pattern may ask for a subject that no triple has.
+            _ => place == TripleIn::Triples || !subject,
+        };
+        if allowed {
+            if self.is("<<(") {
+                return self.triple_term(place);
+            }
+            if let Some(t) = self.var_or_term()? {
+                return Ok(t);
+            }
+        }
+        self.unexpected(match (place, subject) {
+            (TripleIn::Triples, _) => {
+                "a variable, an IRI, a blank node, a literal or a triple term"
+            }
+            (TripleIn::Values, true) => "an IRI",
+            (TripleIn::Values, false) => "an IRI, a literal or a triple term",
+            (TripleIn::Expression, true) => "a variable or an IRI",
+            (TripleIn::Expression, false) => "a variable, an IRI, a literal or a triple term",
+        })
+    }
+
+    /// The triple term of `s`, `p` and `o`, for a construct at `at`.
+    fn triple(&self, at: usize, s: TermPat, p: TermPat, o: TermPat) -> Result<TermPat> {
+        if o.nesting() >= rdf::MAX_NESTING {
+            let message = format!(
+                "triple terms are nested more than {} levels deep",
+                rdf::MAX_NESTING
+            );
+            return self.err_at(at, message);
+        }
+        Ok(TermPat::triple(s, p, o))
+    }
+
+    /// `ReifiedTriple`: `<< s p o ~ r >>` stands for the reifier `r`, about which it adds a triple
+    /// to `out`.
+    fn reified_triple(&mut self, out: &mut Vec<TriplePattern>) -> Result<TermPat> {
+        let at = self.start;
+        self.open("<<")?;
+        let s = self.reified_part(out)?;
+        let p = self.simple_verb()?;
+        let o = self.reified_part(out)?;
+        let r = if self.is("~") {
+            self.reifier()?
+        } else {
+            self.new_reifier(at)?
+        };
+        self.close(">>")?;
+        let triple = self.triple(at, s, p, o)?;
+        out.push(reifies(r.clone(), triple));
+        Ok(r)
+    }
+
+    fn reified_part(&mut self, out: &mut Vec<TriplePattern>) -> Result<TermPat> {
+        if self.is("<<") {
+            return self.reified_triple(out);
+        }
+        self.triple_part(TripleIn::Triples, false)
+    }
+
+    /// `Reifier`: `~` and the name of the reifier, a new blank node if there is none.
+    fn reifier(&mut self) -> Result<TermPat> {
+        let at = self.start;
+        self.expect("~")?;
+        match self.tok {
+            Tok::Var(_) | Tok::Iri(_) | Tok::PName(..) | Tok::Blank(_) | Tok::Anon => {
+                Ok(self.var_or_term()?.expect("a term starts here"))
+            }
+            _ => self.new_reifier(at),
+        }
+    }
+
+    fn new_reifier(&mut self, at: usize) -> Result<TermPat> {
+        if self.blank_mode == BlankMode::Forbidden {
+            return self.err_at(
+                at,
+                "a reifier without a name is a blank node, which is not allowed here (DELETE \
+                 templates and data): name it, as in ~ ?r",
+            );
+        }
+        self.blank(at, None)
+    }
+
+    /// `Annotation` (with `paths` `AnnotationPath`) after the triple `s p o`: each reifier, and each
+    /// annotation block that does not follow one, reifies the triple, and a block says more about
+    /// its reifier.
+    fn annotations(
+        &mut self,
+        (s, p, o): (&TermPat, Option<&TermPat>, &TermPat),
+        out: &mut Vec<TriplePattern>,
+        paths: bool,
+    ) -> Result<()> {
+        let mut last = None;
+        let mut triple: Option<TermPat> = None;
+        while self.is("~") || self.is("{|") {
+            let at = self.start;
+            let triple = match &triple {
+                Some(t) => t.clone(),
+                None => {
+                    let Some(p) = p else {
+                        return self.err_at(
+                            at,
+                            "a property path cannot be annotated, only a triple whose predicate is \
+                             an IRI or a variable",
+                        );
+                    };
+                    let t = self.triple(at, s.clone(), p.clone(), o.clone())?;
+                    triple.insert(t).clone()
+                }
+            };
+            if self.is("~") {
+                let r = self.reifier()?;
+                out.push(reifies(r.clone(), triple));
+                last = Some(r);
+                continue;
+            }
+            let r = match last.take() {
+                Some(r) => r,
+                None => {
+                    let r = self.new_reifier(at)?;
+                    out.push(reifies(r.clone(), triple));
+                    r
+                }
+            };
+            self.open("{|")?;
+            self.property_list_not_empty(r, out, paths)?;
+            self.close("|}")?;
+        }
+        Ok(())
     }
 
     // ----- queries -----
@@ -1102,25 +1340,9 @@ impl<'a> Parser<'a> {
             self.triples_block(&mut triples, false)?;
         }
         self.expect("}")?;
-        let mut template = Vec::new();
-        for t in &triples {
-            let Pred::Path(Path::Iri(p)) = &t.predicate else {
-                if let Pred::Var(v) = &t.predicate {
-                    template.push(TemplateTriple {
-                        subject: t.subject.clone(),
-                        predicate: TermPat::Var(v.clone()),
-                        object: t.object.clone(),
-                    });
-                    continue;
-                }
-                return self.err_at(position, "CONSTRUCT WHERE cannot use property paths");
-            };
-            template.push(TemplateTriple {
-                subject: t.subject.clone(),
-                predicate: TermPat::Term(Term::Iri(p.clone())),
-                object: t.object.clone(),
-            });
-        }
+        // The template has blank nodes of its own, which are new in every solution.
+        let template = triples.iter().cloned().map(template_triple);
+        let template = template.map(|t| new_blanks(&t)).collect();
         let pattern = Group::Elems(vec![Elem::Triples(triples)]);
         let mut q = Query::new(Form::Construct(template), pattern, position);
         q.dataset = dataset;
@@ -1485,7 +1707,7 @@ impl<'a> Parser<'a> {
             | Tok::Nil
             | Tok::Str(_)
             | Tok::Number(..) => true,
-            Tok::P("(") | Tok::P("[") => true,
+            Tok::P("(" | "[" | "<<" | "<<(") => true,
             Tok::Word(w) => w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false"),
             _ => false,
         }
@@ -1495,11 +1717,12 @@ impl<'a> Parser<'a> {
     fn triples_block(&mut self, out: &mut Vec<TriplePattern>, paths: bool) -> Result<()> {
         loop {
             self.triples_same_subject(out, paths)?;
-            if !self.eat(".")? {
-                return Ok(());
-            }
+            let dot = self.eat(".")?;
             if !self.starts_triples() {
                 return Ok(());
+            }
+            if !dot {
+                return self.unexpected("'.' before the next triple");
             }
         }
     }
@@ -1524,9 +1747,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `Collection` or `BlankNodePropertyList` (or their path forms); returns the node.
+    /// `Collection` or `BlankNodePropertyList` (or their path forms) or `ReifiedTriple`; returns
+    /// the node.
     fn triples_node(&mut self, out: &mut Vec<TriplePattern>, paths: bool) -> Result<TermPat> {
         let at = self.start;
+        if self.is("<<") {
+            return self.reified_triple(out);
+        }
         if self.is("[") {
             self.open("[")?;
             let node = self.blank(at, None)?;
@@ -1594,14 +1821,17 @@ impl<'a> Parser<'a> {
         paths: bool,
     ) -> Result<()> {
         loop {
+            let bracket = self.is("(");
             let predicate = self.verb(paths)?;
+            let simple = (!bracket).then(|| simple_predicate(&predicate)).flatten();
             loop {
                 let object = self.graph_node(out, paths)?;
                 out.push(TriplePattern {
                     subject: subject.clone(),
                     predicate: predicate.clone(),
-                    object,
+                    object: object.clone(),
                 });
+                self.annotations((&subject, simple.as_ref(), &object), out, paths)?;
                 if !self.eat(",")? {
                     break;
                 }
@@ -1617,17 +1847,14 @@ impl<'a> Parser<'a> {
     }
 
     fn verb(&mut self, paths: bool) -> Result<Pred> {
-        if let Some(v) = self.var_token()? {
-            return Ok(Pred::Var(v));
+        if paths && !matches!(self.tok, Tok::Var(_)) {
+            return Ok(Pred::Path(self.path_alternative()?));
         }
-        if !paths {
-            if self.is_word("a") && matches!(&self.tok, Tok::Word(w) if w == "a") {
-                self.advance()?;
-                return Ok(Pred::Path(Path::Iri(Iri::unchecked(RDF_TYPE.into()))));
-            }
-            return Ok(Pred::Path(Path::Iri(self.iri()?)));
-        }
-        Ok(Pred::Path(self.path_alternative()?))
+        Ok(match self.simple_verb()? {
+            TermPat::Var(v) => Pred::Var(v),
+            TermPat::Term(Term::Iri(i)) => Pred::Path(Path::Iri(i)),
+            other => unreachable!("a verb is a variable or an IRI, not {other:?}"),
+        })
     }
 
     fn path_alternative(&mut self) -> Result<Path> {
@@ -2121,7 +2348,13 @@ impl<'a> Parser<'a> {
         // The comparison in the current operand of `&&`: there is one at most (`a = b = c` is an
         // error), and the list of `IN` ends the operand.
         let mut comparison = None;
-        while let Some(op) = self.infix() {
+        loop {
+            // Where an operator can stand, `<<` is `<` and the start of an IRI, as in SPARQL 1.1.
+            if let Tok::P("<<" | "<<(") = self.tok {
+                self.tok = Tok::P("<");
+                self.pos = self.start + 1;
+            }
+            let Some(op) = self.infix() else { break };
             let precedence = op.precedence();
             if precedence < COMPARISON {
                 comparison = None;
@@ -2199,10 +2432,14 @@ impl<'a> Parser<'a> {
         self.operand()
     }
 
-    /// `UnaryExpression`: a primary expression with an optional `!`, `+` or `-`.
+    /// `UnaryExpression`: a primary expression after any number of `!` and an optional `+` or `-`.
     fn operand(&mut self) -> Result<Expr> {
-        let prefix = ["!", "+", "-"].into_iter().find(|p| self.is(p));
-        if prefix.is_some() {
+        let mut negations = 0;
+        while self.eat("!")? {
+            negations += 1;
+        }
+        let sign = ["+", "-"].into_iter().find(|p| self.is(p));
+        if sign.is_some() {
             self.advance()?;
         }
         let e = if self.is("(") {
@@ -2213,12 +2450,20 @@ impl<'a> Parser<'a> {
         } else {
             self.primary()?
         };
-        Ok(match prefix {
-            Some("!") => Expr::Not(Box::new(e)),
+        let mut e = match sign {
             Some("+") => Expr::Plus(Box::new(e)),
             Some(_) => Expr::Neg(Box::new(e)),
             None => e,
-        })
+        };
+        // `!!!x` is `!x`, and `!!x` the effective boolean value of `x`.
+        for _ in 0..(if negations > 2 {
+            2 - negations % 2
+        } else {
+            negations
+        }) {
+            e = Expr::Not(Box::new(e));
+        }
+        Ok(e)
     }
 
     /// A primary expression without brackets around it.
@@ -2232,7 +2477,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A variable, a literal or an IRI that no arguments follow.
+    /// A variable, a literal, a triple term or an IRI that no arguments follow.
     fn atom(&mut self) -> Result<Option<Expr>> {
         if let Some(v) = self.var_token()? {
             return Ok(Some(Expr::Var(v)));
@@ -2254,7 +2499,42 @@ impl<'a> Parser<'a> {
         if let Some(t) = self.number_term()? {
             return Ok(Some(Expr::Term(t)));
         }
+        if self.is("<<(") {
+            let t = self.triple_term(TripleIn::Expression)?;
+            return Ok(Some(triple_expression(&t)));
+        }
         Ok(self.boolean_term()?.map(Expr::Term))
+    }
+}
+
+/// The triple `reifier rdf:reifies triple`.
+fn reifies(reifier: TermPat, triple: TermPat) -> TriplePattern {
+    TriplePattern {
+        subject: reifier,
+        predicate: Pred::Path(Path::Iri(Iri::unchecked(RDF_REIFIES.into()))),
+        object: triple,
+    }
+}
+
+/// The predicate of a triple that can be annotated: a variable or an IRI, not another path.
+fn simple_predicate(p: &Pred) -> Option<TermPat> {
+    match p {
+        Pred::Var(v) => Some(TermPat::Var(v.clone())),
+        Pred::Path(Path::Iri(i)) => Some(TermPat::Term(Term::Iri(i.clone()))),
+        Pred::Path(_) => None,
+    }
+}
+
+/// A triple term of an expression: a constant, or the function `TRIPLE` of its parts.
+fn triple_expression(t: &TermPat) -> Expr {
+    match t {
+        TermPat::Var(v) => Expr::Var(v.clone()),
+        TermPat::Term(t) => Expr::Term(t.clone()),
+        TermPat::Triple(t) => {
+            let parts = [&t.subject, &t.predicate, &t.object];
+            Expr::Builtin(Builtin::Triple, parts.map(triple_expression).to_vec())
+        }
+        TermPat::Blank(_) => unreachable!("expressions have no blank nodes"),
     }
 }
 
@@ -2324,15 +2604,28 @@ fn combine(operands: &mut Vec<Expr>, op: Option<Infix>) {
 }
 
 fn template_triple(t: TriplePattern) -> TemplateTriple {
-    let predicate = match t.predicate {
-        Pred::Var(v) => TermPat::Var(v),
-        Pred::Path(Path::Iri(i)) => TermPat::Term(Term::Iri(i)),
-        Pred::Path(_) => unreachable!("templates are parsed without paths"),
-    };
     TemplateTriple {
         subject: t.subject,
-        predicate,
+        predicate: simple_predicate(&t.predicate).expect("templates are parsed without paths"),
         object: t.object,
+    }
+}
+
+/// A triple of a graph pattern as one of a template: the hidden variables of its blank nodes are
+/// blank nodes there.
+fn new_blanks(t: &TemplateTriple) -> TemplateTriple {
+    let part = |p: &TermPat| match p {
+        TermPat::Var(v) => match v.strip_prefix("_:") {
+            Some(label) => TermPat::Blank(label.into()),
+            None => p.clone(),
+        },
+        TermPat::Triple(t) => TermPat::Triple(new_blanks(t).into()),
+        TermPat::Blank(_) | TermPat::Term(_) => p.clone(),
+    };
+    TemplateTriple {
+        subject: part(&t.subject),
+        predicate: part(&t.predicate),
+        object: part(&t.object),
     }
 }
 

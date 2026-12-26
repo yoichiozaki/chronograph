@@ -623,7 +623,8 @@ impl PyRepository {
     }
 
     /// Forgets the versions this handle remembers (see the class documentation), releasing
-    /// their memory. Later loads start new lineages.
+    /// their memory. Later loads start new lineages; what a load returns that was running
+    /// meanwhile need not belong together with either.
     fn forget(&self) {
         self.inner.forget();
     }

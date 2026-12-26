@@ -33,7 +33,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any
 
 import chronograph as cg
-from chronograph import ontology, rdf
+from chronograph import ontology, rdf, sparql
 
 try:
     import owlrl
@@ -985,6 +985,15 @@ class Integrations(unittest.TestCase):
         s, p, o = c.triple()
         _, attrs = out.snapshot.parallel_edge(s, o, p)
         self.assertEqual(attrs, {"confidence": c.confidence, "matcher": c.matcher, "provenance": "unit test"})
+        # SPARQL finds each correspondence with its provenance, as one pattern.
+        attr = "PREFIX attr: <https://yoichiozaki.github.io/chronograph/attr#>"
+        about = "attr:confidence ?confidence ; attr:matcher ?matcher ; attr:provenance ?from"
+        rows = sparql.query(out.snapshot, f"{attr} SELECT * {{ ?a ?relation ?b {{| {about} |}} }}")
+        assert isinstance(rows, sparql.Solutions)
+        self.assertEqual(rows.variables, ("a", "relation", "b", "confidence", "matcher", "from"))
+        expected = {(*c.triple(), rdf.literal(c.confidence), rdf.literal(c.matcher)) for c in out.correspondences}
+        self.assertEqual({row[:5] for row in rows.rows}, expected)
+        self.assertEqual((len(rows), set(rows.column("from"))), (len(expected), {rdf.literal("unit test")}))
         # The annotations survive Turtle and N-Triples.
         for fmt in ("turtle", "ntriples"):
             text = rdf.serialize(out.snapshot, fmt)

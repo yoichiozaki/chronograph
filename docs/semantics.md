@@ -911,7 +911,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   lineage. `publish` and `update` compare commits, so they take either; `merge`, `rebase` and `diff`
   compare versions, so load what they combine through one handle. Loads that run at the same time
   through one handle return the same lineage. Other handles and processes build their own lineages.
-  `forget()` drops the memory.
+  `forget()` drops the memory: what is loaded afterwards need not belong together with what was
+  loaded before, or with what a load returns that was running meanwhile.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_` and
   `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at most
   200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one while the

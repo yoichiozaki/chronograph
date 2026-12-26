@@ -6,7 +6,7 @@
 //! Then exact counters, policies, budgets, fallbacks, error fidelity and sharing on small
 //! graphs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
@@ -594,20 +594,23 @@ fn multiset_difference(
     old: &[Vec<Value>],
     new: &[Vec<Value>],
 ) -> (Vec<Vec<Value>>, Vec<Vec<Value>>) {
-    let mut used = vec![false; old.len()];
+    // By what they print, which equal rows have in common.
+    let mut left: HashMap<String, Vec<&Vec<Value>>> = HashMap::new();
+    for row in old {
+        left.entry(format!("{row:?}")).or_default().push(row);
+    }
     let mut added = Vec::new();
     for row in new {
-        match (0..old.len()).find(|&i| !used[i] && old[i] == *row) {
-            Some(i) => used[i] = true,
-            None => added.push(row.clone()),
+        let alike = left.get_mut(&format!("{row:?}"));
+        let found = alike.and_then(|rows| {
+            let i = rows.iter().rposition(|r| *r == row)?;
+            Some(rows.swap_remove(i))
+        });
+        if found.is_none() {
+            added.push(row.clone());
         }
     }
-    let mut removed: Vec<Vec<Value>> = old
-        .iter()
-        .zip(&used)
-        .filter(|(_, u)| !**u)
-        .map(|(r, _)| r.clone())
-        .collect();
+    let mut removed: Vec<Vec<Value>> = left.into_values().flatten().cloned().collect();
     added.sort_by(|x, y| row_order(x, y));
     removed.sort_by(|x, y| row_order(x, y));
     (added, removed)

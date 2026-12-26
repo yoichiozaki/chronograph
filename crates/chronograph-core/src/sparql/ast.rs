@@ -1,12 +1,13 @@
-//! The abstract syntax of SPARQL 1.1 queries and updates, as the parser produces it.
+//! The abstract syntax of SPARQL queries and updates, as the parser produces it.
 //!
 //! Prefixed names are expanded and relative IRIs resolved while parsing, so every IRI here is
 //! absolute. Blank nodes of graph patterns become hidden variables named `_:label` (labels the
-//! query wrote) or `_:#n` (anonymous ones), which cannot clash with query variables.
+//! query wrote) or `_:#n` (anonymous ones), which cannot clash with query variables. Reified
+//! triples and annotations are written out as the triples they stand for.
 
 use std::sync::Arc;
 
-use crate::rdf::{Iri, Term};
+use crate::rdf::{Iri, Term, Triple};
 
 /// A variable name (without `?` or `$`); hidden variables start with `_:`.
 pub(crate) type Var = Arc<str>;
@@ -18,8 +19,11 @@ pub(crate) enum TermPat {
     Var(Var),
     /// A blank node of a template (a fresh blank node per solution), by label.
     Blank(Arc<str>),
-    /// An IRI or a literal.
+    /// An IRI, a literal or a triple term.
     Term(Term),
+    /// A triple term with a variable or a blank node in it, or one that RDF does not have because
+    /// its subject is a literal or a triple term.
+    Triple(Arc<TemplateTriple>),
 }
 
 impl TermPat {
@@ -27,6 +31,44 @@ impl TermPat {
         match self {
             TermPat::Var(v) => Some(v),
             _ => None,
+        }
+    }
+
+    /// The triple term `<<( subject predicate object )>>`.
+    pub(crate) fn triple(subject: TermPat, predicate: TermPat, object: TermPat) -> TermPat {
+        match (subject, predicate, object) {
+            (TermPat::Term(s), TermPat::Term(Term::Iri(p)), TermPat::Term(o))
+                if s.is_resource() =>
+            {
+                TermPat::Term(Term::from(Triple::unchecked(s, p, o)))
+            }
+            (subject, predicate, object) => TermPat::Triple(Arc::new(TemplateTriple {
+                subject,
+                predicate,
+                object,
+            })),
+        }
+    }
+
+    /// How many levels of triple terms this has (see [`Term::nesting`]).
+    pub(crate) fn nesting(&self) -> usize {
+        match self {
+            TermPat::Term(t) => t.nesting(),
+            TermPat::Triple(t) => 1 + t.object.nesting(),
+            TermPat::Var(_) | TermPat::Blank(_) => 0,
+        }
+    }
+
+    /// Calls `f` with every variable, also inside triple terms.
+    pub(crate) fn each_var<'a>(&'a self, f: &mut dyn FnMut(&'a Var)) {
+        match self {
+            TermPat::Var(v) => f(v),
+            TermPat::Triple(t) => {
+                for part in [&t.subject, &t.predicate, &t.object] {
+                    part.each_var(f);
+                }
+            }
+            TermPat::Blank(_) | TermPat::Term(_) => {}
         }
     }
 }
@@ -61,7 +103,19 @@ pub(crate) struct TriplePattern {
     pub(crate) object: TermPat,
 }
 
-/// A triple of a template (CONSTRUCT, INSERT, DELETE): the predicate is a variable or an IRI.
+impl TriplePattern {
+    /// Calls `f` with every variable (hidden ones included), also inside triple terms.
+    pub(crate) fn each_var<'a>(&'a self, f: &mut dyn FnMut(&'a Var)) {
+        self.subject.each_var(f);
+        if let Pred::Var(v) = &self.predicate {
+            f(v);
+        }
+        self.object.each_var(f);
+    }
+}
+
+/// A triple of a template (CONSTRUCT, INSERT, DELETE) or of a triple term: the predicate is a
+/// variable or an IRI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TemplateTriple {
     pub(crate) subject: TermPat,
@@ -132,7 +186,7 @@ pub(crate) enum ArithOp {
     Div,
 }
 
-/// Built-in functions (section 17.4), by name.
+/// Built-in functions (section 17.4 of SPARQL 1.1 and of SPARQL 1.2), by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Builtin {
     Str,
@@ -184,6 +238,15 @@ pub(crate) enum Builtin {
     IsLiteral,
     IsNumeric,
     Regex,
+    LangDir,
+    StrLangDir,
+    HasLang,
+    HasLangDir,
+    Triple,
+    Subject,
+    Predicate,
+    Object,
+    IsTriple,
 }
 
 impl Builtin {
@@ -242,6 +305,15 @@ impl Builtin {
             "ISLITERAL" => (IsLiteral, 1, Some(1)),
             "ISNUMERIC" => (IsNumeric, 1, Some(1)),
             "REGEX" => (Regex, 2, Some(3)),
+            "LANGDIR" => (LangDir, 1, Some(1)),
+            "STRLANGDIR" => (StrLangDir, 3, Some(3)),
+            "HASLANG" => (HasLang, 1, Some(1)),
+            "HASLANGDIR" => (HasLangDir, 1, Some(1)),
+            "TRIPLE" => (Triple, 3, Some(3)),
+            "SUBJECT" => (Subject, 1, Some(1)),
+            "PREDICATE" => (Predicate, 1, Some(1)),
+            "OBJECT" => (Object, 1, Some(1)),
+            "ISTRIPLE" => (IsTriple, 1, Some(1)),
             _ => return None,
         })
     }
