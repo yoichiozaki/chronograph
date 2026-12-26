@@ -292,6 +292,7 @@ Versioned knowledge graphs, live queries and exact optimization
   A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
   (#421).
   A mistake in a new live index no longer ends the current one (#379).
+  The tools are tabs with names and arrow keys (#381).
 
 ## 0.4.0 — unreleased
 

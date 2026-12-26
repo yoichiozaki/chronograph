@@ -79,15 +79,15 @@
     </section>
 
     <aside class="pg-panel pg-tools" aria-label="Tools">
-      <nav class="pg-tabs" role="tablist">
-        <button role="tab" data-tab="edit" class="active">Edit</button>
-        <button role="tab" data-tab="query">Query</button>
-        <button role="tab" data-tab="algorithms">Algorithms</button>
-        <button role="tab" data-tab="index">Live index</button>
-        <button role="tab" data-tab="inspect">Inspect</button>
-      </nav>
+      <div class="pg-tabs" id="tools" role="tablist" aria-label="Tools">
+        <button type="button" role="tab" id="tab-edit" aria-controls="panel-edit" aria-selected="true" data-tab="edit">Edit</button>
+        <button type="button" role="tab" id="tab-query" aria-controls="panel-query" aria-selected="false" tabindex="-1" data-tab="query">Query</button>
+        <button type="button" role="tab" id="tab-algorithms" aria-controls="panel-algorithms" aria-selected="false" tabindex="-1" data-tab="algorithms">Algorithms</button>
+        <button type="button" role="tab" id="tab-index" aria-controls="panel-index" aria-selected="false" tabindex="-1" data-tab="index">Live index</button>
+        <button type="button" role="tab" id="tab-inspect" aria-controls="panel-inspect" aria-selected="false" tabindex="-1" data-tab="inspect">Inspect</button>
+      </div>
 
-      <section data-panel="edit" class="pg-tab-panel">
+      <section id="panel-edit" role="tabpanel" aria-labelledby="tab-edit" class="pg-tab-panel">
         <p class="muted small" id="exact-help">IDs and keys are taken exactly as they stand, spaces included. A text that
           starts with a quote is read as a JSON string: <code>"A\nB"</code> has a line break, <code>""</code> is
           the empty key.</p>
@@ -127,24 +127,24 @@
         </div>
       </section>
 
-      <section data-panel="query" class="pg-tab-panel" hidden>
+      <section id="panel-query" role="tabpanel" aria-labelledby="tab-query" class="pg-tab-panel" hidden>
         <label>Example <select id="query-examples"></select></label>
-        <textarea id="query-text" rows="6" spellcheck="false"></textarea>
+        <label>Query <textarea id="query-text" rows="6" spellcheck="false"></textarea></label>
         <label>Parameters (JSON) <input id="query-params" value="{}"></label>
         <div class="row"><button id="run-query" class="primary">Run on viewed version</button></div>
-        <div id="query-error" class="pg-error" hidden></div>
+        <div id="query-error" class="pg-error" role="alert" hidden></div>
         <div id="query-result" class="pg-result"></div>
       </section>
 
-      <section data-panel="algorithms" class="pg-tab-panel" hidden>
+      <section id="panel-algorithms" role="tabpanel" aria-labelledby="tab-algorithms" class="pg-tab-panel" hidden>
         <label>Algorithm <select id="algorithm"></select></label>
         <label>Arguments (JSON) <textarea id="algorithm-args" rows="3" spellcheck="false">{}</textarea></label>
         <div class="row"><button id="run-algorithm" class="primary">Run on viewed version</button><button id="fill-args" type="button" title="Reset the arguments from the selected nodes">Use selection</button><span id="algorithm-time" class="muted small"></span></div>
-        <div id="algorithm-error" class="pg-error" hidden></div>
+        <div id="algorithm-error" class="pg-error" role="alert" hidden></div>
         <div id="algorithm-result" class="pg-result"></div>
       </section>
 
-      <section data-panel="index" class="pg-tab-panel" hidden>
+      <section id="panel-index" role="tabpanel" aria-labelledby="tab-index" class="pg-tab-panel" hidden>
         <p class="small">An incremental index is built once and then moved to each new version with
           <code>at()</code>: Chronograph replays only the commit deltas and reports whether it repaired the
           result incrementally or rebuilt it, with its work counters.</p>
@@ -156,12 +156,12 @@
         <label>Source node (shortest paths) <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         <label>Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
         <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
-        <div id="index-error" class="pg-error" hidden></div>
+        <div id="index-error" class="pg-error" role="alert" hidden></div>
         <p id="index-state" class="small"></p>
         <ol id="index-log" class="pg-index-log"></ol>
       </section>
 
-      <section data-panel="inspect" class="pg-tab-panel" hidden>
+      <section id="panel-inspect" role="tabpanel" aria-labelledby="tab-inspect" class="pg-tab-panel" hidden>
         <div id="inspector" class="pg-inspector"><p class="muted">Select a node or an edge in the graph.</p></div>
       </section>
     </aside>

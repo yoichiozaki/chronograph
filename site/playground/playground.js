@@ -422,7 +422,7 @@ function renderLog() {
   const width = Math.max(180, (box.clientWidth || 240) - 2);
   const chars = Math.max(12, Math.floor((width - textX - 4) / 6.6));
   const clip = (text) => (text.length > chars ? `${text.slice(0, chars - 1)}…` : text);
-  const s = svg("svg", { width, height: commits.length * rowH + 8 });
+  const s = svg("svg", { width, height: commits.length * rowH + 8, "aria-label": "Versions, newest first" });
   const row = new Map(commits.map((c, i) => [c.version, i]));
   const cx = (c) => x0 + laneOf(c) * laneW;
   const cy = (c) => row.get(c.version) * rowH + 18;
@@ -1483,13 +1483,26 @@ function setupForms() {
   field($("form-commit"), "discard").addEventListener("click", () => { S.pending = []; S.failedEdit = -1; renderPending(); render(); });
 }
 
+/** The tools: one stop of the Tab key, arrow keys, Home and End between them. */
 function setupTabs() {
-  for (const tab of document.querySelectorAll(".pg-tabs button")) {
-    tab.addEventListener("click", () => {
-      for (const t of document.querySelectorAll(".pg-tabs button")) t.classList.toggle("active", t === tab);
-      for (const p of document.querySelectorAll(".pg-tab-panel")) p.hidden = p.dataset.panel !== tab.dataset.tab;
-    });
-  }
+  const tabs = [...$("tools").querySelectorAll("[role=tab]")];
+  const show = (tab) => {
+    for (const t of tabs) {
+      t.setAttribute("aria-selected", String(t === tab));
+      t.tabIndex = t === tab ? 0 : -1;
+      $(t.getAttribute("aria-controls")).hidden = t !== tab;
+    }
+  };
+  for (const tab of tabs) tab.addEventListener("click", () => show(tab));
+  $("tools").addEventListener("keydown", (event) => {
+    const i = tabs.indexOf(event.target);
+    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (i < 0 || to === undefined) return;
+    event.preventDefault();
+    const tab = tabs[(to + tabs.length) % tabs.length];
+    show(tab);
+    tab.focus();
+  });
 }
 
 function setup(version) {

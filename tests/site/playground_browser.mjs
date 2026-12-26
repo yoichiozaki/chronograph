@@ -243,4 +243,42 @@ await browserChecks(page, async (t) => {
   check("a new index takes the place of the old one", index.after === 1 && index.followed.includes("shortest paths from Hakata"), index.followed);
   const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
+
+  // --- The tools are tabs: one stop of the Tab key, the arrow keys between them, named panels.
+  await evaluate(`act.sample("rail")`);
+  const tab = () => evaluate(`({
+    focused: document.activeElement.dataset.tab,
+    selected: all("#tools [aria-selected=true]").map((e) => e.dataset.tab).join(),
+    visible: all("[role=tabpanel]").filter((p) => !p.hidden && p.offsetParent).map((p) => p.id + " " + document.getElementById(p.getAttribute("aria-labelledby")).dataset.tab).join(),
+    stops: all("#tools [role=tab]").filter((e) => e.tabIndex === 0).length,
+  })`);
+  const tabs = ["edit", "query", "algorithms", "index", "inspect"];
+  await evaluate(`$("#clear-highlight").focus()`);
+  const reach = async (condition, options) => {
+    for (let i = 0; i < 12 && !(await evaluate(condition)); i++) await t.key("Tab", options);
+    return evaluate(condition);
+  };
+  check("the Tab key reaches the tools", await reach(`document.activeElement.id === "tab-edit"`));
+  const walked = [];
+  for (let i = 0; i < 5; i++) {
+    await t.key("ArrowRight");
+    walked.push(await tab());
+  }
+  check("the arrow keys go from tool to tool", walked.every((w, i) => same(w, { focused: tabs[(i + 1) % 5], selected: tabs[(i + 1) % 5], visible: `panel-${tabs[(i + 1) % 5]} ${tabs[(i + 1) % 5]}`, stops: 1 })), JSON.stringify(walked));
+  await t.key("ArrowLeft");
+  const last = await tab();
+  await t.key("Home");
+  const first = await tab();
+  await t.key("End");
+  check("and so do Home and End", last.focused === "inspect" && first.focused === "edit" && (await tab()).focused === "inspect");
+  await t.key("Home");
+  await t.key("ArrowRight");
+  await t.key("Tab");
+  await t.key("Tab");
+  const label = await evaluate(`[document.activeElement.id, document.activeElement.labels[0].textContent.trim()]`);
+  check("Tab goes on into the chosen tool, where the query has a label", same(label, ["query-text", "Query"]), JSON.stringify(label));
+  for (const name of tabs) {
+    await evaluate(`$("#tab-${name}").click()`);
+    await t.audit(`names, labels, tabs and IDs are sound in ${name}`);
+  }
 });

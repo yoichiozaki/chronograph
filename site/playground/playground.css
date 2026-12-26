@@ -90,7 +90,7 @@ label { display: block; font-size: .82rem; color: var(--muted); margin: .35rem 0
 
 .pg-tabs { display: flex; gap: .2rem; flex-wrap: wrap; border-bottom: 1px solid var(--line); margin: -.2rem -.2rem .6rem; padding-bottom: .4rem; }
 .pg-tabs button { border: none; background: none; padding: .3rem .55rem; border-radius: 6px; color: var(--muted); }
-.pg-tabs button.active { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
+.pg-tabs button[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-weight: 600; }
 .pg-form { border-bottom: 1px dashed var(--line); padding-bottom: .5rem; margin-bottom: .5rem; }
 .pg-form [hidden] { display: none; }
 .pg-choice label { flex: 0 0 auto; min-width: 0; display: inline-flex; gap: .3rem; align-items: center; color: var(--text); }
