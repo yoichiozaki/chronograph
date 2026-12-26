@@ -1219,7 +1219,7 @@ fn check_explanation(r: &Reasoner, steps: &[ExplanationStep]) {
         }
         state[i] = 1;
         for &p in &steps[i].premises {
-            assert!(p < steps.len() && p != i, "premise {p} of step {i}");
+            assert!(p > i && p < steps.len(), "premise {p} of step {i}");
             visit(p, steps, state);
         }
         state[i] = 2;

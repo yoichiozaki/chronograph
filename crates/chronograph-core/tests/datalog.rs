@@ -865,12 +865,16 @@ fn expected(db: &Db, p: &Prog) -> BTreeMap<String, Vec<Vec<Term>>> {
         .collect()
 }
 
-/// Every step is a fact that holds; every rule step is an instance of its clause whose
-/// premises are the facts of the body's positive atoms, whose negated atoms are absent and
-/// whose comparisons and aggregates hold; the premises form an acyclic graph.
+/// Every step is a fact that holds, listed once; every rule step is an instance of its clause
+/// whose premises, all listed after it, are the facts of the body's positive atoms, whose negated
+/// atoms are absent and whose comparisons and aggregates hold.
 fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
     let snapshot_rels = ["node", "edge", "attr", "label"];
+    let mut facts = BTreeSet::new();
     for (i, st) in steps.iter().enumerate() {
+        if !facts.insert((&*st.relation, &st.tuple)) {
+            return Err(format!("step {i} repeats a fact"));
+        }
         let k = key(&st.relation, st.tuple.len());
         if !db.get(&k).is_some_and(|s| s.contains(&st.tuple)) {
             return Err(format!("step {i} ({k} {:?}) does not hold", st.tuple));
@@ -913,6 +917,11 @@ fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
                                 return Err(format!("step {i}: missing premise"));
                             };
                             k += 1;
+                            if pi <= i {
+                                return Err(format!(
+                                    "step {i}: premise {pi} is not listed after it"
+                                ));
+                            }
                             let prem = &steps[pi];
                             let mut e = env.clone();
                             if prem.relation.as_ref() != r
@@ -954,36 +963,6 @@ fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
                 }
             }
             other => return Err(format!("unexpected step kind {other:?}")),
-        }
-    }
-    // Acyclic: a depth-first search over premise edges finds no back edge.
-    let mut state = vec![0u8; steps.len()];
-    for root in 0..steps.len() {
-        if state[root] != 0 {
-            continue;
-        }
-        let mut stack = vec![(root, 0usize)];
-        state[root] = 1;
-        while let Some(&mut (n, ref mut next)) = stack.last_mut() {
-            let prem = match &steps[n].kind {
-                StepKind::Rule { premises, .. } => premises.clone(),
-                _ => Vec::new(),
-            };
-            if *next < prem.len() {
-                let m = prem[*next];
-                *next += 1;
-                match state[m] {
-                    0 => {
-                        state[m] = 1;
-                        stack.push((m, 0));
-                    }
-                    1 => return Err(format!("the derivation is cyclic through step {m}")),
-                    _ => {}
-                }
-            } else {
-                state[n] = 2;
-                stack.pop();
-            }
         }
     }
     Ok(())
@@ -2430,6 +2409,34 @@ fn index_moves_are_checked() {
     assert_eq!(d2.relations(), vec![("tc".into(), 2)]);
 }
 
+/// A fact that several steps use comes after all of them, so the list read backwards derives
+/// every fact from facts it has met.
+#[test]
+fn explanations_list_shared_premises_after_every_use() {
+    let g = Graph::directed().commit("");
+    let d = dynamic(
+        &g,
+        "r(1). r(2) :- r(1). r(3) :- r(1), r(2). r(4) :- r(1), r(3), r(2).",
+    );
+    let steps: Vec<(Term, Vec<usize>)> = d
+        .explain("r", &[Term::Int(4)])
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|s| match s.kind {
+            StepKind::Rule { premises, .. } => (s.tuple[0].clone(), premises),
+            _ => (s.tuple[0].clone(), Vec::new()),
+        })
+        .collect();
+    let want: [(i64, Vec<usize>); 4] = [
+        (4, vec![3, 1, 2]),
+        (3, vec![3, 2]),
+        (2, vec![3]),
+        (1, vec![]),
+    ];
+    assert_eq!(steps, want.map(|(x, p)| (Term::from(x), p)));
+}
+
 #[test]
 fn explanations_stay_well_founded_after_rederivation() {
     // A cycle a -> b -> c -> a plus a chain into it: after removing and re-adding edges,
@@ -2452,8 +2459,7 @@ fn explanations_stay_well_founded_after_rederivation() {
         idx = idx.at(&g.commit("")).unwrap();
         for f in idx.relation("tc").unwrap() {
             let steps = idx.explain("tc", &f).unwrap().unwrap();
-            // Rule steps only point to later steps (a tree in breadth-first order), and every
-            // leaf is an edge of the snapshot.
+            // Rule steps only point to later steps, and every leaf is an edge of the snapshot.
             for (k, st) in steps.iter().enumerate() {
                 match &st.kind {
                     StepKind::Rule { premises, .. } => assert!(premises.iter().all(|p| *p > k)),

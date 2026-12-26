@@ -312,6 +312,7 @@ mutant and requires its named test to fail:
 | the conservative Datalog policy takes a label for deleted that the other label attribute still provides | `conservative_rebuilds_follow_the_facts_that_commits_delete` (`tests/datalog.rs`) |
 | Datalog results cached by version depth (shared sibling state) | `datalog_sibling_results_are_independent` |
 | Datalog explanations accept premises of any rank (a fact can justify itself) | `datalog_explanations_never_justify_a_fact_by_itself` |
+| Datalog explanations list a premise that several steps share before one of them | `explanations_list_shared_premises_after_every_use` (`tests/datalog.rs`) |
 | RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path | `rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels` (core unit) |
 | RDFC-1.0 lets the permutations of a group share one issuer | `rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels` (core unit) |
 | the RDFC-1.0 work limit is never enforced | `rdf::tests::the_work_limit_stops_canonicalization` (core unit) |

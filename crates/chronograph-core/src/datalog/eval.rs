@@ -1460,12 +1460,57 @@ pub(crate) enum RawKind {
     },
 }
 
+impl RawStep {
+    fn premises(&self) -> &[usize] {
+        match &self.kind {
+            RawKind::Rule { premises, .. } => premises,
+            _ => &[],
+        }
+    }
+}
+
+/// Numbers the steps of a derivation, found breadth first, so that each comes before its premises
+/// even if several steps share one. Where that leaves a choice, the step found first comes first,
+/// so a derivation without shared facts stays in breadth-first order.
+fn premises_last(steps: Vec<RawStep>) -> Vec<RawStep> {
+    // How often steps without a place use each step.
+    let mut uses = vec![0usize; steps.len()];
+    for &p in steps.iter().flat_map(RawStep::premises) {
+        uses[p] += 1;
+    }
+    let mut place = vec![0; steps.len()];
+    let mut order = Vec::with_capacity(steps.len());
+    let mut ready = BTreeSet::from([0]);
+    while let Some(i) = ready.pop_first() {
+        place[i] = order.len();
+        order.push(i);
+        for &p in steps[i].premises() {
+            uses[p] -= 1;
+            if uses[p] == 0 {
+                ready.insert(p);
+            }
+        }
+    }
+    let mut steps: Vec<Option<RawStep>> = steps.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| {
+            let mut step = steps[i].take().expect("every step has one place");
+            if let RawKind::Rule { premises, .. } = &mut step.kind {
+                premises.iter_mut().for_each(|p| *p = place[*p]);
+            }
+            step
+        })
+        .collect()
+}
+
 /// A derivation of `tuple` (a fact of `rel` in `store`) down to snapshot facts and program
 /// facts, each fact explained once: for a derived fact, the first rule (in program order) with
 /// an instance that derives it, and among its instances the one whose bindings are smallest in
 /// the order of terms. In a recursive stratum only instances whose premises in the stratum have
-/// a lower rank than the fact qualify, which makes the derivation well-founded. `dict` is a
-/// scratch copy of the store's dictionary (rules may compute values).
+/// a lower rank than the fact qualify, which makes the derivation well-founded. Every step comes
+/// before the steps of its premises. `dict` is a scratch copy of the store's dictionary (rules may
+/// compute values).
 pub(crate) fn explain(
     prog: &Program,
     store: &Store,
@@ -1583,5 +1628,5 @@ pub(crate) fn explain(
             premises,
         };
     }
-    Ok(steps)
+    Ok(premises_last(steps))
 }

@@ -78,9 +78,8 @@ pub struct ExplanationStep {
     pub rule: Option<&'static str>,
     /// How it holds.
     pub kind: ExplanationKind,
-    /// The steps of the premises (indexes into the explanation). A fact that several steps use
-    /// appears once, so a premise may come before its step, but the premises never form a
-    /// cycle.
+    /// The steps of the premises (indexes into the explanation), all later than this one: a fact
+    /// that several steps use appears once, after the last of them.
     pub premises: Vec<usize>,
 }
 

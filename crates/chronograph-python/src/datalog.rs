@@ -191,7 +191,8 @@ impl PyDatalog {
     /// A derivation of the fact, or None if it does not hold: a list of steps, the fact itself
     /// first, each a dict with "relation", "fact", "kind" ("snapshot", "fact" or "rule"),
     /// "clause" and "text" (the clause of a fact or rule, else None), "bindings" (the rule's
-    /// named variables) and "premises" (indexes of the steps of the rule body's positive atoms).
+    /// named variables) and "premises" (indexes of the steps of the rule body's positive atoms, all
+    /// larger than the step's own).
     fn explain<'py>(
         &self,
         py: Python<'py>,

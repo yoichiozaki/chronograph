@@ -280,7 +280,8 @@ Versioned knowledge graphs, live queries and exact optimization
   128 atoms, are syntax errors instead of overflowing the stack, and chains such as `1 + 1 + …` may
   have any length (#434). The conservative policy no longer rebuilds for changes that delete no fact
   the program reads: a `label` that the `labels` attribute still provides, or an edge without
-  attributes under a program that reads `eattr` (#337).
+  attributes under a program that reads `eattr` (#337). `explain` lists every step before all of its
+  premises, also a premise that several steps share, for reasoners too (#336).
 - **Rebuilds say how much changed**: `changed_facts` (Datalog and reasoners), `changed_nodes` and
   `changed_edges` (standing queries) and `changed_triples` (SHACL) also count when an update
   rebuilds without trying. They were 0 for the very removal that `reason` named (#355).

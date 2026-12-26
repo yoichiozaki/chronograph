@@ -256,7 +256,7 @@ pub enum StepKind {
         clause: usize,
         /// The values of the rule's named variables.
         bindings: Vec<(Arc<str>, Term)>,
-        /// Steps of the facts of the body's positive atoms.
+        /// Steps of the facts of the body's positive atoms, all later than this one.
         premises: Vec<usize>,
     },
 }
@@ -559,7 +559,8 @@ impl Datalog {
     }
 
     /// A derivation of a fact (`None` if it does not hold): steps whose first is the fact
-    /// itself, down to snapshot facts and program facts, each fact once. A derived fact's step
+    /// itself, down to snapshot facts and program facts, each fact once and before all of its
+    /// premises (so the steps in reverse order derive it bottom up). A derived fact's step
     /// is an instance of the first rule (in program order) that derives it, with the bindings
     /// smallest in the order of [`Term`]; in a recursive relation, among the instances whose
     /// premises in the same stratum were derived earlier (the rank of semi-naive evaluation,

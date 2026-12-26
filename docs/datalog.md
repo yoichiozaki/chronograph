@@ -253,10 +253,12 @@ and a step lists the steps of its premises by index:
 
 The other literals of the rule (negated atoms, comparisons, tests, aggregates) hold for the
 bindings. A derivation is well-founded: in a recursive stratum it uses only premises of lower
-ranks, so premise indexes are always larger than the step's own and every path ends at snapshot
-facts or program facts. Among the instances that qualify, the first rule in program order and its
-smallest bindings (in the order of values) are chosen. Explanations of the same fact may differ
-between an updated index and a fresh evaluation, since ranks do; both are valid.
+ranks, and every path ends at snapshot facts or program facts. A step comes before the steps of all
+its premises, one that several steps share after the last of them, so the indexes in `premises` are
+always larger than the step's own, and the list read backwards derives every fact from facts it has
+met. Among the instances that qualify, the first rule in program order and its smallest bindings (in
+the order of values) are chosen. Explanations of the same fact may differ between an updated index
+and a fresh evaluation, since ranks do; both are valid.
 
 ```python
 steps = d.explain("reach", ("a", "c"))
@@ -265,6 +267,10 @@ assert steps is not None and [(s["relation"], s["fact"]) for s in steps] == [
 assert steps[0]["kind"] == "rule" and steps[0]["text"] == "reach(X, Z) :- reach(X, Y), edge(Y, Z)."
 assert steps[0]["bindings"] == {"X": "a", "Y": "b", "Z": "c"} and steps[0]["premises"] == [1, 2]
 assert d2.explain("reach", ("a", "c")) is None
+
+shared = cg.datalog(v1, "r(1).  r(2) :- r(1).  r(3) :- r(1), r(2).").explain("r", (3,))
+assert shared is not None
+assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [2]), ((1,), [])]
 ```
 
 ## Costs and limits

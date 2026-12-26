@@ -681,6 +681,14 @@ MUTATIONS = [
         "datalog_explanations_never_justify_a_fact_by_itself",
     ),
     Mutation(
+        "Datalog explanations list a premise that several steps share before one of them",
+        DATALOG,
+        "    Ok(premises_last(steps))",
+        "    let _ = premises_last;\n    Ok(steps)",
+        "explanations_list_shared_premises_after_every_use",
+        target="datalog",
+    ),
+    Mutation(
         "RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path",
         RDF_CANON,
         "if !f.skipped && f.chosen.as_ref().is_none_or(|(c, _)| f.path < *c) {",
