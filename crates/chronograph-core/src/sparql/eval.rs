@@ -13,16 +13,16 @@
 //! the frames on the way down stay small.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Boxed as Result;
 use super::algebra::{Agg, Atom, CExpr, Op, Over, PTerm, PathOp, Slot, Step};
-use super::ast::AggFunc;
+use super::ast::{AggFunc, DatasetClause};
 use super::expr::{Fail, Val};
 use super::store::{GraphSel, Store, Tid, UNBOUND};
 use crate::error::Error;
-use crate::rdf::Literal;
+use crate::rdf::{Iri, Literal};
 
 /// A solution: one term (or [`UNBOUND`]) per slot.
 #[derive(Clone, Debug)]
@@ -67,8 +67,27 @@ impl std::ops::DerefMut for Row {
 #[derive(Clone, Debug)]
 pub(crate) struct Dataset {
     pub(crate) default: GraphSel,
-    /// `None`: every named graph of the store.
-    pub(crate) named: Option<Vec<Arc<str>>>,
+    /// The only named graphs, if the store has them (`None`: every named graph of the store).
+    pub(crate) named: Option<BTreeSet<Arc<str>>>,
+}
+
+impl Dataset {
+    /// The dataset that `FROM` and `FROM NAMED` (or `USING` and `USING NAMED`) describe. "Using
+    /// the same IRI in two or more FROM NAMED clauses results in one named graph" (section
+    /// 13.2.2), and one graph is merged once.
+    pub(crate) fn of_clause(clause: &DatasetClause) -> Dataset {
+        let names = |iris: &[Iri]| -> BTreeSet<Arc<str>> {
+            iris.iter().map(|i| i.as_arc().clone()).collect()
+        };
+        let mut merged = names(&clause.default);
+        Dataset {
+            default: match merged.pop_first() {
+                Some(one) if merged.is_empty() => GraphSel::Named(one),
+                first => GraphSel::Union(first.into_iter().chain(merged).collect()),
+            },
+            named: Some(names(&clause.named)),
+        }
+    }
 }
 
 /// Limits and inputs of an evaluation that are not part of the query text.
@@ -403,44 +422,37 @@ impl<'a> Eval<'a> {
     }
 
     fn graph(&mut self, name: PTerm, inner: &Op) -> Result<Vec<Row>> {
-        let names: Vec<Arc<str>> = match &self.dataset.named {
-            Some(list) => list.clone(),
-            None => self.store.named_graphs(),
-        };
-        let saved = self.graph.clone();
-        let mut out = Vec::new();
         let fixed = match name {
-            PTerm::Const(t) => Some(t),
-            PTerm::Var(s) => {
-                let v = self.substituted(s);
-                v.is_bound().then_some(v)
-            }
+            PTerm::Const(t) => t,
+            PTerm::Var(s) => self.substituted(s),
         };
-        let result = (|| -> Result<()> {
-            for g in &names {
-                let gt = self.store.intern_id(g);
-                if fixed.is_some_and(|f| f != gt) {
-                    continue;
-                }
-                self.graph = GraphSel::Named(g.clone());
-                let rows = self.eval(inner)?;
-                for mut row in rows {
-                    if let PTerm::Var(s) = name
-                        && fixed.is_none()
-                    {
-                        if row[s].is_bound() && row[s] != gt {
-                            continue;
-                        }
-                        row[s] = gt;
+        let mut names = self.store.named_graphs();
+        if fixed.is_bound() {
+            let id = self.store.id_arc(fixed);
+            names.retain(|g| *g == id);
+        }
+        if let Some(only) = &self.dataset.named {
+            names.retain(|g| only.contains(g));
+        }
+        let mut out = Vec::new();
+        for g in names {
+            let value = self.store.intern_id(&g);
+            let saved = std::mem::replace(&mut self.graph, GraphSel::Named(g));
+            let rows = self.eval(inner);
+            self.graph = saved;
+            for mut row in rows? {
+                if let PTerm::Var(s) = name
+                    && !fixed.is_bound()
+                {
+                    if row[s].is_bound() && row[s] != value {
+                        continue;
                     }
-                    out.push(row);
+                    row[s] = value;
                 }
-                self.check_size(out.len())?;
+                out.push(row);
             }
-            Ok(())
-        })();
-        self.graph = saved;
-        result?;
+            self.check_size(out.len())?;
+        }
         Ok(out)
     }
 

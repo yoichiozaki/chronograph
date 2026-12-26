@@ -293,6 +293,9 @@ Versioned knowledge graphs, live queries and exact optimization
     `(p?/q?)+` does not match a term outside the graph to itself.
   - A negated property set gives a pair of nodes once, however many predicates link it:
     `?x !:p ?y` had one solution per triple, which inflated counts.
+  - A dataset has each graph once and in name order: `USING NAMED :g USING NAMED :g` doubled the
+    solutions of an update, and with them the blank nodes it inserts. `FROM NAMED :none` does not
+    make a graph without triples exist.
   - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
     from it, is the same for the first query on a snapshot and for later ones. The estimates that
     order a join came from an index only if an earlier query had built it.

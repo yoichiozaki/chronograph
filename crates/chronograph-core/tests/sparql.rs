@@ -230,6 +230,64 @@ fn named_graphs_are_edge_keys() {
 }
 
 #[test]
+fn a_dataset_has_each_graph_once_in_name_order() {
+    let doc = "PREFIX : <http://example.org/> :g { :s :p :v } :b { :s :p :v . :t :p :v }";
+    let s = parse(doc, Format::TriG);
+    let ask = |q: &str| select(&s, &format!("PREFIX : <http://example.org/> {q}"));
+    let name = |n: &str| format!("<{EX}{n}>");
+    let named = "FROM NAMED :g FROM NAMED :none FROM NAMED :b FROM NAMED :g";
+    assert_eq!(
+        ask(&format!("SELECT ?g {named} {{ GRAPH ?g {{}} }}")),
+        [[name("b")], [name("g")]]
+    );
+    assert_eq!(
+        ask(&format!(
+            "SELECT ?g ?s {named} {{ GRAPH ?g {{ ?s :p :v }} }}"
+        )),
+        [
+            [name("b"), name("s")],
+            [name("b"), name("t")],
+            [name("g"), name("s")]
+        ]
+    );
+    // How many solutions a graph gives for the empty pattern: none if the dataset lacks it.
+    for (clause, graph, solutions) in [
+        ("", ":g", 1),
+        ("", ":none", 0),
+        (named, ":g", 1),
+        (named, ":none", 0),
+        ("FROM NAMED :g", ":b", 0),
+        ("FROM :g", ":g", 0),
+    ] {
+        let q = format!("SELECT ?x {clause} {{ GRAPH {graph} {{}} }}");
+        assert_eq!(ask(&q).len(), solutions, "{q}");
+    }
+    assert_eq!(ask("SELECT ?s FROM :g FROM :g { ?s :p :v }").len(), 1);
+    assert_eq!(ask("SELECT ?s FROM :none { ?s :p :v }").len(), 0);
+    // The clauses of an update are the same: a template has one blank node per solution.
+    let update = |clause: &str, pattern: &str| {
+        let mut g = s.branch();
+        let text = format!(
+            "PREFIX : <http://example.org/> INSERT {{ [] :event ?s }} {clause} WHERE {{ {pattern} }}"
+        );
+        let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+        (stats.inserted, g.commit("").content_digest())
+    };
+    for (once, more, pattern) in [
+        (
+            "USING NAMED :g",
+            "USING NAMED :g USING NAMED :none USING NAMED :g",
+            "GRAPH ?g { ?s :p :v }",
+        ),
+        ("USING :g", "USING :g USING :g", "?s :p :v"),
+        ("USING :g", "USING :none USING :g", "?s :p :v"),
+    ] {
+        assert_eq!(update(once, pattern).0, 1, "{once}");
+        assert_eq!(update(once, pattern), update(more, pattern), "{more}");
+    }
+}
+
+#[test]
 fn solutions_are_multisets_and_paths_follow_the_spec() {
     let s = parse(
         "PREFIX : <http://example.org/>

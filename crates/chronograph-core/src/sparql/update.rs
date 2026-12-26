@@ -266,10 +266,7 @@ fn modify(
     let ins = compile(insert, &mut t);
     let slots = t.names.len();
     let dataset = match using {
-        Some(u) => Dataset {
-            default: union(&u.default),
-            named: Some(u.named.iter().map(|i| i.as_arc().clone()).collect()),
-        },
+        Some(clause) => Dataset::of_clause(clause),
         None => Dataset {
             default: match with {
                 Some(w) => GraphSel::Named(w.as_arc().clone()),
@@ -283,13 +280,6 @@ fn modify(
     let deleted = instantiate(&mut ev, &rows, &del, with, fresh, false)?;
     let inserted = instantiate(&mut ev, &rows, &ins, with, fresh, true)?;
     Ok((deleted, inserted))
-}
-
-pub(crate) fn union(graphs: &[Iri]) -> GraphSel {
-    match graphs {
-        [one] => GraphSel::Named(one.as_arc().clone()),
-        many => GraphSel::Union(many.iter().map(|i| i.as_arc().clone()).collect()),
-    }
 }
 
 /// A fresh blank node label for the workspace (before the mapping relabels it).

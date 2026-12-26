@@ -240,28 +240,6 @@ impl Update {
     }
 }
 
-fn dataset_of(spec: Option<&algebra::DatasetSpec>) -> Dataset {
-    match spec {
-        None => Dataset {
-            default: GraphSel::Default,
-            named: None,
-        },
-        Some(d) => {
-            let default = d.default.clone().unwrap_or_default();
-            let mut named = d.named.clone().unwrap_or_default();
-            let mut seen = HashSet::new();
-            named.retain(|n| seen.insert(n.clone()));
-            Dataset {
-                default: match default.as_slice() {
-                    [one] => GraphSel::Named(one.clone()),
-                    _ => GraphSel::Union(default),
-                },
-                named: Some(named),
-            }
-        }
-    }
-}
-
 fn run_query(
     store: &mut Store,
     q: &ast::Query,
@@ -273,7 +251,13 @@ fn run_query(
         t.set_initial(bindings);
         algebra::compile_with(t, q).map_err(unbox)?
     };
-    let dataset = dataset_of(plan.dataset.as_ref());
+    let dataset = match &q.dataset {
+        Some(clause) => Dataset::of_clause(clause),
+        None => Dataset {
+            default: GraphSel::Default,
+            named: None,
+        },
+    };
     let mut ev = Eval::new(store, plan.slots, dataset, settings);
     let rows = ev.eval(&plan.op).map_err(unbox)?;
     match &plan.output {

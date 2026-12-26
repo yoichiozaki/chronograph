@@ -160,13 +160,6 @@ pub(crate) enum Step {
     Extend(Vec<(Slot, CExpr)>),
 }
 
-/// The graphs a query reads: `FROM` (the default graph is their merge) and `FROM NAMED`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DatasetSpec {
-    pub(crate) default: Option<Vec<Arc<str>>>,
-    pub(crate) named: Option<Vec<Arc<str>>>,
-}
-
 /// A template triple with its positions compiled.
 #[derive(Clone, Debug)]
 pub(crate) enum TPos {
@@ -200,7 +193,6 @@ pub(crate) struct Plan {
     pub(crate) op: Op,
     pub(crate) slots: usize,
     pub(crate) output: Output,
-    pub(crate) dataset: Option<DatasetSpec>,
 }
 
 fn err<T>(position: usize, message: impl Into<String>) -> Result<T> {
@@ -1108,14 +1100,9 @@ pub(crate) fn compile_with(mut t: Translator<'_>, q: &ast::Query) -> Result<Plan
     if q.offset > 0 || q.limit.is_some() {
         op = Op::Slice(Box::new(op), q.offset, q.limit);
     }
-    let dataset = q.dataset.as_ref().map(|d| DatasetSpec {
-        default: Some(d.default.iter().map(|i| i.as_arc().clone()).collect()),
-        named: Some(d.named.iter().map(|i| i.as_arc().clone()).collect()),
-    });
     Ok(Plan {
         op,
         slots: t.names.len(),
         output,
-        dataset,
     })
 }

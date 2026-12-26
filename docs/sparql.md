@@ -128,8 +128,9 @@ with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not
 The default graph is the snapshot's triples without a graph name; the named graphs are the graph
 names of its [edge keys](rdf.md#the-mapping), and `GRAPH ?g` visits them in name order. `FROM`
 merges the named graphs it lists into the default graph of the query, and `FROM NAMED`
-restricts the named graphs. A graph exists while it holds a triple: the mapping has no empty
-graphs.
+restricts the named graphs. A graph that is listed twice counts once. A graph exists while it
+holds a triple: the mapping has no empty graphs, and `GRAPH :none {}` has no solution, also after
+`FROM NAMED :none`.
 
 ### Annotations
 
