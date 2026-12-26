@@ -7,20 +7,24 @@ crates/chronograph-core/tests/data/w3c, from local clones of the two W3C reposit
     python scripts/vendor_w3c_rdf.py path/to/rdf-tests path/to/rdf-canon
 
 Only the manifests and the files they reference as test actions and results are copied, unchanged
-(reports, HTML pages and templates are not). The suites are distributed under both the W3C Test
-Suite License and the W3C 3-clause BSD License (rdf-canon also under the W3C Software and Document
-License); tests/data/w3c/LICENSE.md records the licenses and the source commits (update them with
-the commits this script prints), and THIRD-PARTY-NOTICES.txt quotes it. Standard library only.
+(reports, HTML pages and templates are not). If one of them is missing or differs from the commit, or
+if copying fails, the vendored suites stay as they are (scripts/vendoring.py). The suites are
+distributed under both the W3C Test Suite License and the W3C 3-clause BSD License (rdf-canon also
+under the W3C Software and Document License); tests/data/w3c/LICENSE.md records the licenses and the
+source commits (update them with the commits this script prints), and THIRD-PARTY-NOTICES.txt quotes
+it. Standard library and git only.
 """
 
 from __future__ import annotations
 
 import argparse
 import re
-import shutil
-import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vendoring
 
 ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "crates" / "chronograph-core" / "tests" / "data" / "w3c"
@@ -42,26 +46,25 @@ REFERENCE = re.compile(r"mf:(?:action|result)\s+<([^>]+)>")
 INCLUDE = re.compile(r"mf:include\s*\(([^)]*)\)", re.DOTALL)
 
 
-def code_lines(text: str) -> str:
-    """The manifest without comment lines."""
-    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-
-
-def files_of(manifest: Path) -> list[Path]:
+def files_of(manifest: Path) -> set[Path]:
     """The manifest, the manifests it includes and every file they reference."""
-    text = code_lines(manifest.read_text(encoding="utf-8"))
-    out = [manifest]
-    for block in INCLUDE.findall(text):
-        for name in re.findall(r"<([^>]+)>", block):
-            out.extend(files_of(manifest.parent / name))
-    for name in REFERENCE.findall(text):
-        out.append(manifest.parent / name)
+    out = {manifest}
+    if manifest.is_file():
+        text = vendoring.code(manifest)
+        for block in INCLUDE.findall(text):
+            for name in re.findall(r"<([^>]+)>", block):
+                out |= files_of(manifest.parent / name)
+        out |= {manifest.parent / name for name in REFERENCE.findall(text)}
     return out
 
 
-def commit(repo: Path) -> str:
-    proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+def inventory(repos: Mapping[str, Path]) -> dict[str, frozenset[Path]]:
+    """The files of the suites in each repository."""
+    out: dict[str, set[Path]] = {name: set() for name in repos}
+    for name, suite in SUITES:
+        manifest = repos[name] / suite / "manifest.ttl"
+        out[name] |= vendoring.with_tests(manifest, files_of(manifest))
+    return {name: frozenset(files) for name, files in out.items()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,27 +72,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("rdf_tests", type=Path, help="clone of https://github.com/w3c/rdf-tests")
     ap.add_argument("rdf_canon", type=Path, help="clone of https://github.com/w3c/rdf-canon")
     args = ap.parse_args(argv)
-    repos = {"rdf-tests": args.rdf_tests.resolve(), "rdf-canon": args.rdf_canon.resolve()}
-    for name, repo in repos.items():
-        if not (repo / ".git").exists():
-            raise SystemExit(f"{repo} is not a git clone of {name}")
-    for sub in ("rdf-tests", "rdf-canon"):
-        shutil.rmtree(DEST / sub, ignore_errors=True)
-    copied = 0
-    size = 0
-    for repo_name, suite in SUITES:
-        repo = repos[repo_name]
-        manifest = repo / suite / "manifest.ttl"
-        for f in sorted(set(files_of(manifest))):
-            rel = f.relative_to(repo)
-            target = DEST / repo_name / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(f, target)
-            copied += 1
-            size += f.stat().st_size
-    print(f"copied {copied} files ({size} bytes) into {DEST.relative_to(ROOT)}")
-    for name, repo in repos.items():
-        print(f"{name}: {commit(repo)}")
+    clones = [vendoring.Clone(args.rdf_tests, "rdf-tests"), vendoring.Clone(args.rdf_canon, "rdf-canon")]
+    files = inventory({clone.name: clone.root for clone in clones})
+    vendoring.refresh(DEST, [vendoring.Suite(c.name, c, c.root, files[c.name]) for c in clones])
     return 0
 
 
