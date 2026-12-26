@@ -4,12 +4,13 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chronograph_core::algorithms::{
     earliest_arrival_path, earliest_arrival_times, fastest_temporal_durations,
     latest_departure_times, shortest_temporal_distances, time_window,
 };
-use chronograph_core::{Error, Graph, Snapshot, Value};
+use chronograph_core::{Attrs, Error, Graph, Snapshot, Value};
 use common::Rng;
 
 #[derive(Clone, Copy, Debug)]
@@ -382,6 +383,85 @@ fn time_windows_keep_the_contacts_inside() {
                     assert_eq!(lens.len(), times.len());
                 }
             }
+        }
+    }
+}
+
+/// Windows that share their bounds partition the contacts, at times that are integers in one
+/// place and floats in another and too large for floats to tell all integers apart.
+#[test]
+fn adjacent_windows_never_split_an_instant() {
+    let mut rng = Rng::new(0x282);
+    for round in 0..300 {
+        let center = [1i64 << 53, -(1 << 53), 0][round % 3];
+        // A time and its exact value, as a float where one has that value.
+        let instant = |rng: &mut Rng| -> (i64, Value) {
+            let t = center + rng.below(9) as i64 - 4;
+            if t as f64 as i64 == t && rng.below(2) == 0 {
+                (t, Value::Float(t as f64))
+            } else {
+                (t, Value::Int(t))
+            }
+        };
+        let multi = round % 2 == 1;
+        let mut g = if multi {
+            Graph::new_multi(true)
+        } else {
+            Graph::directed()
+        };
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        // The contacts of three edges, told apart by their durations.
+        let edges = if multi {
+            [("a", "b", "k"), ("a", "b", "l"), ("a", "c", "k")]
+        } else {
+            [("a", "b", ""), ("a", "c", ""), ("b", "c", "")]
+        };
+        let mut contacts: Vec<(i64, Value)> = Vec::new();
+        for (u, v, key) in edges {
+            let first = contacts.len();
+            contacts.extend((0..1 + rng.below(4)).map(|_| instant(&mut rng)));
+            let times: Vec<Value> = contacts[first..].iter().map(|c| c.1.clone()).collect();
+            let lens: Vec<Value> = (first..contacts.len())
+                .map(|i| Value::Int(i as i64))
+                .collect();
+            let attrs = [
+                ("time", Value::from(times)),
+                ("duration", Value::from(lens)),
+            ];
+            if multi {
+                g.add_parallel_edge(u, v, Some(key), 1, attrs).unwrap();
+            } else {
+                g.add_edge_with_attrs(u, v, 1, attrs).unwrap();
+            }
+        }
+        let s = g.commit("contacts");
+        let mut bounds: Vec<(i64, Value)> = (0..5).map(|_| instant(&mut rng)).collect();
+        bounds.sort_by_key(|b| b.0);
+        for pair in bounds.windows(2) {
+            let (start, end) = (&pair[0], &pair[1]);
+            let w = time_window(&s, &start.1, &end.1, "time", "duration").unwrap();
+            let kept: Vec<Arc<Attrs>> = if multi {
+                let parallel = w.parallel_edges().unwrap();
+                parallel.into_iter().map(|e| e.attrs).collect()
+            } else {
+                w.edges_with_attrs().into_iter().map(|e| e.3).collect()
+            };
+            let mut got: Vec<(i64, Value)> = kept
+                .iter()
+                .flat_map(|attrs| {
+                    let list = |key: &str| attrs[key].as_list().unwrap().to_vec();
+                    let ids = list("duration").into_iter().map(|d| d.as_i64().unwrap());
+                    ids.zip(list("time"))
+                })
+                .collect();
+            got.sort_by_key(|c| c.0);
+            // The contacts of the window with their times as they were stored.
+            let want: Vec<(i64, Value)> = (0..)
+                .zip(&contacts)
+                .filter(|(_, (t, _))| start.0 <= *t && *t < end.0)
+                .map(|(i, (_, value))| (i, value.clone()))
+                .collect();
+            assert_eq!(got, want, "round {round}: [{}, {})", start.1, end.1);
         }
     }
 }

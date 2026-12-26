@@ -152,8 +152,9 @@ fn shortest_temporal_distances<'py>(
 }
 
 /// The graph restricted to the contacts with ``start <= time < end``: every node, and every
-/// edge with such a contact (list-valued ``time`` and ``duration`` reduced to them). A new
-/// Snapshot that starts its own lineage.
+/// edge with such a contact (list-valued ``time`` and ``duration`` reduced to them). Ints and
+/// floats compare by value, as in Python, so contacts at one instant are in the same windows.
+/// A new Snapshot that starts its own lineage.
 #[pyfunction]
 #[pyo3(signature = (snapshot, start, end, *, time = "time", duration = "duration"))]
 fn time_window(

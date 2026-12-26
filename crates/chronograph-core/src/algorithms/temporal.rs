@@ -16,12 +16,13 @@
 //! only when an instantaneous contact improves the node it leaves (enters, for latest
 //! departures), in the order repeated passes over the group would take. Times are exact `i64`
 //! values when every time, duration and bound is an integer and `f64` otherwise; results are
-//! [`Value::Int`] or [`Value::Float`] accordingly.
+//! [`Value::Int`] or [`Value::Float`] accordingly. [`time_window`] computes no times: it compares
+//! the stored ones with its bounds by their exact values, whatever their types.
 //! Times must be finite and durations nonnegative ([`Error::InvalidArgument`] otherwise); an
 //! arrival, elapsed time or total duration outside the `i64` or finite `f64` range is an
 //! [`Error::Overflow`] in both modes.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -682,20 +683,40 @@ pub fn shortest_temporal_distances(
     )
 }
 
-/// Numeric comparison of two finite numbers (exact for two integers).
-fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+/// Order of two finite numbers by their exact values: an integer and a float are not rounded to
+/// a common type, so equal instants are never told apart.
+fn compare(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Int(x), Value::Float(y)) => int_float(*x, *y),
+        (Value::Float(x), Value::Int(y)) => int_float(*y, *x).reverse(),
         _ => f64::of(a)
             .partial_cmp(&f64::of(b))
             .expect("finite numbers compare"),
     }
 }
 
+/// Exact order of an integer and a finite float.
+fn int_float(i: i64, x: f64) -> Ordering {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    if x >= LIMIT {
+        Ordering::Less
+    } else if x < -LIMIT {
+        Ordering::Greater
+    } else {
+        // The integer part of x is an i64.
+        let whole = x.trunc();
+        i.cmp(&(whole as i64))
+            .then_with(|| whole.partial_cmp(&x).expect("x is finite"))
+    }
+}
+
 /// The graph restricted to the contacts with `start <= time < end`: every node (with its
 /// attributes) and every edge with at least one such contact, its other attributes unchanged and
 /// list-valued `time` and `duration` attributes reduced to the contacts in the window. Edges
-/// without the `time` attribute are dropped. A new root snapshot that starts its own lineage.
+/// without the `time` attribute are dropped. Times and bounds compare by their exact values, an
+/// integer with a float too, so contacts at one instant are in the same windows. A new root
+/// snapshot that starts its own lineage.
 pub fn time_window(
     snapshot: &Snapshot,
     start: &Value,
@@ -708,9 +729,8 @@ pub fn time_window(
     // Validates every contact like the path functions do.
     let g = snapshot.frozen();
     raw_contacts(snapshot, &g, time, duration)?;
-    let inside = |t: &Value| {
-        compare(t, start) != std::cmp::Ordering::Less && compare(t, end) == std::cmp::Ordering::Less
-    };
+    let inside =
+        |t: &Value| compare(t, start) != Ordering::Less && compare(t, end) == Ordering::Less;
     // The attributes an edge keeps in the window, `None` if it has no contact there.
     let keep = |attrs: &Attrs| -> Option<Attrs> {
         let times = attrs.get(time)?;
@@ -886,6 +906,36 @@ mod tests {
             .unwrap();
         }
         (departure, visits)
+    }
+
+    #[test]
+    fn integers_and_floats_compare_by_exact_value() {
+        let two53 = 1i64 << 53;
+        // Ascending; equal values in one group.
+        let groups: [&[Value]; 12] = [
+            &[Value::Float(f64::MIN)],
+            &[Value::Float(-9_223_372_036_854_777_856.0)], // the float below -2^63
+            &[
+                Value::Int(i64::MIN),
+                Value::Float(-9_223_372_036_854_775_808.0),
+            ],
+            &[Value::Int(-two53 - 1)],
+            &[Value::Int(-two53), Value::Float(-(two53 as f64))],
+            &[Value::Float(-0.5)],
+            &[Value::Int(0), Value::Float(0.0), Value::Float(-0.0)],
+            &[Value::Float(1e-300)],
+            &[Value::Int(two53), Value::Float(two53 as f64)],
+            &[Value::Int(two53 + 1)],
+            &[Value::Int(i64::MAX)],
+            &[Value::Float(9_223_372_036_854_775_808.0)], // 2^63
+        ];
+        for (i, x) in groups.iter().enumerate() {
+            for (j, y) in groups.iter().enumerate() {
+                for (a, b) in x.iter().flat_map(|a| y.iter().map(move |b| (a, b))) {
+                    assert_eq!(compare(a, b), i.cmp(&j), "{a} {b}");
+                }
+            }
+        }
     }
 
     #[test]

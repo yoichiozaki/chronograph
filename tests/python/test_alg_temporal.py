@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import unittest
+from typing import Any
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -115,6 +116,39 @@ class TemporalPaths(unittest.TestCase):
             alg.fastest_temporal_durations(bad.commit("mismatch"), "a")
         with self.assertRaises(cg.NodeNotFoundError):
             alg.shortest_temporal_distances(s, "zz")
+
+    def test_adjacent_windows_split_the_contacts_without_loss(self) -> None:
+        # Python compares ints and floats by value: 2**53 and 2.0**53 are one instant, and
+        # 2**53 + 1, which no float holds, is another. Rounding the bounds to floats once put
+        # one of two contacts at the same time into each of two adjacent windows.
+        big = 2**53
+        moments: list[float] = [big - 1, big, float(big), big + 1, big + 2, float(big + 2), -big - 1, 0.5, 2**63 - 1]
+        rng = random.Random(282)
+        for multigraph in (False, True):
+            g = cg.Graph(directed=False, multigraph=multigraph)
+            g.add_nodes("abcde")
+            for u, v in ("ab", "bc", "cd", "de", "ae", "ab" if multigraph else "ac"):
+                times = [rng.choice(moments) for _ in range(rng.randint(1, 4))]
+                lengths = [rng.randrange(9) for _ in times]
+                attrs: dict[str, cg.AttrInput] = {"time": times, "duration": lengths, "line": u + v}
+                if multigraph:
+                    g.add_parallel_edge(u, v, 3, attrs)
+                else:
+                    g.add_edge(u, v, 3, attrs)
+            s = g.commit("contacts")
+
+            def contacts(x: cg.Snapshot) -> list[tuple[str, str, float, str, int]]:
+                rows: list[Any] = [*x.parallel_edges(data=True)] if x.multigraph else [*x.edges(data=True)]
+                return sorted(
+                    (row[0], row[1], t, type(t).__name__, d)
+                    for row in rows
+                    for t, d in zip(row[-1]["time"], row[-1]["duration"], strict=True)
+                )
+
+            for low in moments:
+                for high in moments:
+                    want = [c for c in contacts(s) if low <= c[2] < high]
+                    self.assertEqual(contacts(alg.time_window(s, low, high)), want, (low, high))
 
 
 if __name__ == "__main__":
