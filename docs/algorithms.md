@@ -524,7 +524,7 @@ saturated with total capacity equal to the value. Builds run Dinic's algorithm (
 blocking flows by iterative DFS with current-arc pointers).
 
 - **Insertions and capacity increases** keep the previous flow feasible and only add residual
-  capacity, so the new `S` contains the old one. When nothing was removed or lowered, the index
+  capacity, so the new `S` contains the old one. The index
   searches only from the residual arcs that the update created from `S` to outside `S` (before
   the update such an arc had no residual capacity, otherwise its head would have been in `S`). If
   that search misses the sink, no augmenting path exists: the previous flow is still maximum and
@@ -533,21 +533,28 @@ blocking flows by iterative DFS with current-arc pointers).
   trie paths to the new members (`O(g log n)` for `g` new nodes) and shares every other block with
   the previous index; this is the reuse of the previous solution's search trees that Kohli and
   Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
-  flow. A flow of value 0 has nothing to continue from — once the sink is reachable the update *is*
-  a solve from zero, and the search only delayed it — so the search then gets at most
+  flow. A flow of value 0 has nothing to continue from: once the sink is reachable the update *is*
+  a solve from zero, and the search only delayed it. So the search then gets at most
   `max(4096, ⌊|S| · m / (2n)⌋)` entries, an eighth of what a level search over `S` reads (about
   `4m / n` entries per node: both lists of each node, read and tested); when it reaches the sink or
   spends that budget, the update solves from zero and reports a rebuild with that reason. The
   waste is at most an eighth of the first level search of the solve that follows.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
-  policy the flow on every pair whose new capacity is too small is cut back first, all pairs before
+  policy they may leave the flow and the cut alone: if no pair carries more than its new capacity,
+  the flow stays feasible, and if no residual arc from one remaining node of `S` or a removed one
+  to another remaining one closes, the source still reaches all of `S` that remains. Then the
+  search above decides, starting from `S` without the removed nodes. Otherwise a previous flow of 0
+  rebuilds, since computing `S` anew is all a solve from zero does until it finds a path. A
+  positive one is repaired:
+  the flow on every pair whose new capacity is too small is cut back first, all pairs before
   any rerouting, so that the surplus and deficit one node gets from different pairs cancel (cutting
   both arcs of a path leaves its middle balanced). Then each node's net surplus is sent along
   residual paths to a node with a deficit or to a terminal, and the remaining deficits are filled
   from a terminal (removed nodes need no conservation). By flow decomposition a surplus always has
   a residual path to a deficit or a terminal, and a deficit one from a terminal, so the repair
-  leaves a feasible flow; Dinic then restores maximality. A search that found no path would
-  rebuild with its own reason, distinct from the budget's.
+  leaves a feasible flow; Dinic then restores maximality. If nothing is left of the flow and Dinic
+  still finds one, that was a solve from zero, reported as a rebuild. A search that found no path
+  would rebuild with its own reason, distinct from the budget's.
 
 The value is recomputed as the net flow out of the source, and `src/tests.rs` checks capacity,
 conservation, maximality (no residual source–sink path) and the cut against fresh builds after

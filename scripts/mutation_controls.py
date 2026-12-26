@@ -1026,6 +1026,22 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a flow whose source side lost an arc keeps its old cut",
+        FLOW,
+        "            after >= 0 && !(closes && within)\n",
+        "            after >= 0 || (closes && within)\n",
+        "reductions_away_from_the_flow_keep_the_cut",
+        target="max_flow",
+    ),
+    Mutation(
+        "a flow cut completely and solved from zero is reported as incremental",
+        FLOW,
+        "        if solver.stats.mode == UpdateMode::Incremental && nothing_left && value > 0 {",
+        "        if false && nothing_left && value > 0 {",
+        "a_flow_that_is_cut_completely_is_solved_from_zero",
+        target="max_flow",
+    ),
+    Mutation(
         "a failed transaction leaves the IDs it interned in the lineage",
         GRAPH,
         "            self.lineage.symbols.release(claims);\n",

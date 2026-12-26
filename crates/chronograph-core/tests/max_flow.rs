@@ -427,6 +427,125 @@ fn a_rerouting_search_counts_the_entries_it_tests() {
 }
 
 #[test]
+fn reductions_away_from_the_flow_keep_the_cut() {
+    for directed in [true, false] {
+        let mut g = Graph::new(directed);
+        g.add_nodes(["s", "a", "b", "c", "t", "x", "y"]).unwrap();
+        // The arc a -> t is the cut: s, a, b and c are on the source side.
+        g.add_edges([
+            ("s", "a", 9),
+            ("a", "t", 1),
+            ("a", "b", 5),
+            ("s", "b", 5),
+            ("b", "c", 5),
+            ("x", "y", 5),
+        ])
+        .unwrap();
+        let policy = UpdatePolicy::Dynamic;
+        let index = MaxFlow::build_with(&g.commit("base"), "s", "t", policy).unwrap();
+        assert_eq!((index.value(), side(&index).len()), (1, 4));
+        let at = |edit: &dyn Fn(&mut Graph)| {
+            let mut w = index.snapshot().branch();
+            edit(&mut w);
+            let target = w.commit("edited");
+            let moved = index.at(&target).unwrap();
+            let fresh = max_flow(&target, "s", "t").unwrap();
+            assert_eq!((moved.value(), side(&moved)), (fresh.value(), side(&fresh)));
+            assert_eq!(moved.cut_edges(), fresh.cut_edges());
+            assert_eq!(moved.mode(), UpdateMode::Incremental);
+            moved.stats().clone()
+        };
+        // Off the source side, or lowered without closing the arc: nothing is searched.
+        let edits: [&dyn Fn(&mut Graph); 3] = [
+            &|g| g.remove_node("y").unwrap(),
+            &|g| g.remove_edge("x", "y").unwrap(),
+            &|g| g.set_weights([("a", "b", 1), ("s", "a", 2)]).unwrap(),
+        ];
+        for edit in edits {
+            let s = at(edit);
+            assert!(s.reused_cut && s.scanned_edges == 0, "{s:?}");
+        }
+        // A closed arc within the source side may cut nodes off: the side is searched again.
+        let s = at(&|g| g.remove_edge("b", "c").unwrap());
+        assert!(!s.reused_cut && s.phases == 1, "{s:?}");
+    }
+}
+
+#[test]
+fn a_zero_flow_with_reductions_reuses_the_cut_or_solves_from_zero() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "c", "t", "x"]).unwrap();
+    g.add_edges([("s", "a", 2), ("a", "b", 2), ("s", "b", 2), ("c", "t", 1)])
+        .unwrap();
+    let policy = UpdatePolicy::Dynamic;
+    let index = MaxFlow::build_with(&g.commit("apart"), "s", "t", policy).unwrap();
+    let at = |edit: &dyn Fn(&mut Graph)| {
+        let mut w = index.snapshot().branch();
+        edit(&mut w);
+        let target = w.commit("edited");
+        let moved = index.at(&target).unwrap();
+        let fresh = max_flow(&target, "s", "t").unwrap();
+        assert_eq!((moved.value(), side(&moved)), (0, side(&fresh)));
+        moved.stats().clone()
+    };
+    // Nodes off the source side may go, and it may still grow.
+    let s = at(&|g| {
+        g.remove_node("x").unwrap();
+        g.set_weight("a", "b", 1).unwrap();
+        g.remove_edge("c", "t").unwrap();
+        g.add_edge("b", "c", 1).unwrap();
+    });
+    assert!(s.reused_cut && s.mode == UpdateMode::Incremental, "{s:?}");
+    // A node of the source side from which no arc led to another one of it.
+    let s = at(&|g| g.remove_node("b").unwrap());
+    assert!(s.reused_cut && s.phases == 0, "{s:?}");
+    // Closing an arc within the source side: computing the side again is a solve from zero.
+    for edit in [
+        &|g: &mut Graph| g.remove_node("a").unwrap() as (),
+        &|g: &mut Graph| g.set_weight("a", "b", 0).unwrap(),
+    ] as [&dyn Fn(&mut Graph); 2]
+    {
+        let s = at(edit);
+        assert_eq!(s.mode, UpdateMode::Rebuild, "{s:?}");
+        assert!(s.reason.as_deref().unwrap().contains("cut nodes off"));
+    }
+}
+
+#[test]
+fn a_flow_that_is_cut_completely_is_solved_from_zero() {
+    // Both units use a; removing it returns them to the source, and the way through b is found by
+    // a search that has nothing to continue from.
+    for directed in [true, false] {
+        let mut g = Graph::new(directed);
+        g.add_nodes(["s", "a", "b", "c", "t"]).unwrap();
+        g.add_edges([("s", "a", 2), ("a", "t", 2)]).unwrap();
+        g.add_edges([("s", "b", 1), ("b", "c", 1), ("c", "t", 0)])
+            .unwrap();
+        let policy = UpdatePolicy::Dynamic;
+        let index = MaxFlow::build_with(&g.commit("a"), "s", "t", policy).unwrap();
+        assert_eq!(index.value(), 2);
+        let mut w = g.commit("").branch();
+        w.remove_node("a").unwrap();
+        let gone = index.at(&w.commit("no way")).unwrap();
+        assert_eq!((gone.value(), gone.mode()), (0, UpdateMode::Incremental));
+        g.remove_node("a").unwrap();
+        g.set_weight("c", "t", 1).unwrap();
+        let target = g.commit("b");
+        let moved = index.at(&target).unwrap();
+        let fresh = max_flow(&target, "s", "t").unwrap();
+        let (s, f) = (moved.stats(), fresh.stats());
+        assert_eq!((moved.value(), side(&moved)), (1, side(&fresh)));
+        assert_eq!(moved.mode(), UpdateMode::Rebuild, "{s:?}");
+        assert!(s.reason.as_deref().unwrap().contains("whole previous flow"));
+        assert_eq!(
+            (s.phases, s.augmenting_paths),
+            (f.phases, f.augmenting_paths)
+        );
+        assert_eq!(s.scanned_edges, f.scanned_edges, "{s:?} vs {f:?}");
+    }
+}
+
+#[test]
 fn insertions_that_miss_the_sink_reuse_the_cut() {
     let mut g = Graph::directed();
     g.add_nodes(["s", "a", "b", "c", "d", "t"]).unwrap();
@@ -589,7 +708,13 @@ fn random_histories_match_edmonds_karp_under_both_policies() {
                 }
                 let snap = g.commit(&format!("step {step}"));
                 for (i, index) in indexes.iter_mut().enumerate() {
+                    let had_flow = index.value() > 0;
                     *index = index.at(&snap).unwrap();
+                    // An update never solves from zero without saying so.
+                    let s = index.stats();
+                    if !had_flow && s.mode == UpdateMode::Incremental {
+                        assert!(s.reused_cut && s.phases == 0 && index.value() == 0, "{s:?}");
+                    }
                     check(
                         &model,
                         index,

@@ -591,13 +591,16 @@ fresh build's and are not exposed.
   add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
   version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
-  `True` when the previous cut was proved still minimal by a local search), except that a flow of
-  value 0 leaves nothing to continue from: an update whose search reaches the sink, or exceeds its
-  [work budget](#work-budgets), solves from zero and reports a rebuild with a reason. Conservative
-  rebuilds on any removal or capacity decrease, dynamic repairs them by cutting the flow back and
-  rerouting it. Repairs whose rerouting searches exceed their [work budget](#work-budgets) rebuild
-  with a reason; the Dinic phases that follow are not budgeted, and a warm start can need more of
-  them than a fresh solve on the same version.
+  `True` when a local search proved that the previous flow is still maximum). Conservative
+  rebuilds on any removal or capacity decrease. Dynamic keeps the flow and the cut if these neither
+  cut the flow nor close a residual arc within the source side, and otherwise repairs them by
+  cutting the flow back and rerouting it. Repairs whose rerouting searches exceed their
+  [work budget](#work-budgets) rebuild with a reason; the Dinic phases that follow are not
+  budgeted, and a warm start can need more of them than a fresh solve on the same version. A flow
+  of value 0 leaves nothing to continue from, so an update that would have to solve from one says
+  so: it reports a rebuild with a reason if the previous flow was 0 and the search reaches the
+  sink, exceeds its [work budget](#work-budgets) or the source side may have shrunk, and if
+  removals or decreases cut the whole previous flow and the sink can still be reached.
 - **`SpanningForest`** (`spanning_forest(snapshot, *, policy="conservative")`, undirected graphs;
   `GraphKindError` otherwise) holds the forest of `minimum_spanning_forest`, with the members and
   `at(target)` rules above. `edges()` is exactly `minimum_spanning_forest(snapshot)` (`(u, v,
@@ -695,7 +698,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
-| `MaxFlow` (previous flow 0, insertions and increases only) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
+| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |

@@ -282,6 +282,11 @@ Versioned knowledge graphs, live queries and exact optimization
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+- `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
+  an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
+  one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and
+  decreases that neither cut the flow nor close an arc within the source side keep the previous cut
+  (`reused_cut`) without a search of the whole side (#279).
 - `scanned_edges` of `MaxFlow` counts the entries examined, no more. An adjacency list that did not
   fit in the work budget was counted without being read, and a rerouting search counted a whole
   list also when it stopped at the first entry, which could spend the budget early. The first
