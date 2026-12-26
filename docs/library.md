@@ -589,8 +589,11 @@ inputs with a sensible answer, or has a bug:
 
 Each family is tested against an independent oracle in `tests/python/test_alg_*.py`: NetworkX's
 pure-Python implementations (never its NumPy/SciPy paths), brute force on small graphs (orderings,
-colorings, subsets, permutations), exact rational linear algebra (resistance distances), a cyclic
-Jacobi eigen-solver and Taylor-series matrix exponentials (spectra, communicability), proven error
-bounds (approximate personalized PageRank) and closed forms (spectra of complete graphs, cycles
-and the Petersen graph). Rust unit and doc tests cover the core; `tests/python/test_docs.py`
-checks that every public function appears on this page. See [verification](verification.md).
+colorings, subsets, permutations), exact rational linear algebra (resistance distances, Kemeny's
+constant, spanning trees, assignments, and Laplacian spectra by Sylvester's law of inertia), a
+cyclic Jacobi eigen-solver and Taylor-series matrix exponentials (spectra, communicability), proven
+error bounds (approximate personalized PageRank) and closed forms (spectra of complete graphs,
+cycles and the Petersen graph). The bits of floating-point results are compared with recorded
+digests, in the native library and in the WebAssembly module. Rust unit and doc tests cover the
+core; `tests/python/test_docs.py` checks that every public function appears on this page. See
+[verification](verification.md).

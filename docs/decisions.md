@@ -1279,3 +1279,35 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+86. **Rounding may blur a result, but not decide it.** The review of the algorithm library found a
+    dozen wrong answers for valid input with one cause: an algorithm subtracted or compared rounded
+    numbers of very different sizes. Weights are `u64`, which allows nineteen orders of magnitude.
+    - **Comparisons are exact.** Bellman–Ford, Johnson, the assignment problem, and Dijkstra on large
+      whole numbers compare sums of integers that count the lowest bit of any cost, in the narrowest
+      of five widths. Rejected: scaling the costs (it rounds the small ones away) and tolerances
+      (what is noise in one graph is the difference in another).
+    - **Nothing is subtracted that need not be.** The Laplacian's eigenpairs come from an elimination
+      that only adds, multiplies and divides nonnegative numbers, and from one-sided Jacobi rotations,
+      which keep relative accuracy. The resistances, Kemeny's constant and the matrix exponential
+      follow the same rule. On graphs of 100 to 800 nodes the eigenpairs take up to twice as long as with
+      the former solver, and Kemeny's constant, which needs none any more, a fifth of the time or less.
+      Rejected: refining the small eigenpairs of the matrix afterwards, since a light edge next to a
+      heavy one is no longer in the matrix at all.
+    - **Large counts are computed modulo primes.** The number of spanning trees needs as many primes of
+      62 bits as an estimate without subtractions says. Rejected: elimination with big integers, whose
+      entries grow to the size of the result, and a determinant in floats, which cancellation spoils.
+    - **One set of bits.** Exponentials, logarithms, cube roots, sines and cosines are written in
+      operations that IEEE 754 fixes, because one different bit can swap two nodes or change a random
+      choice. For the same reason nodes with equal coordinates in a spectral ordering are found by a
+      bound on the errors: sort first, then sort each run of neighbors within the bound by ID, which
+      no pairwise comparison with a tolerance could do consistently. Rejected: rounding the
+      coordinates (equal ones can lie on both sides of a boundary) and a crate for the functions (the
+      core has no dependencies).
+    - **A repeated eigenvalue has one Fiedler vector**, the projection of the first node. The
+      alternative was to document that the vector is arbitrary, and with it the ordering of every
+      cycle and complete graph.
+    - **Path lengths add up as in Python**: whole numbers exactly, other costs as floats. A correctly
+      rounded sum would differ from NetworkX in the last digit.
+    - **A\* keeps expanding nodes again** when an estimate is not consistent, and the page on the library
+      says what that can cost. Martelli's variant bounds the work, but it overrides estimates that
+      are too large, which callers use on purpose to find a good path sooner.
