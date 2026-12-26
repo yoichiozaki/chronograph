@@ -1,5 +1,6 @@
 //! Expressions and the function library (sections 17.2–17.5): effective boolean values, the
-//! operator mapping, the built-in functions, casts, and the order of `ORDER BY`.
+//! operator mapping, the built-in functions, casts, and the order of `ORDER BY`. The operators and
+//! functions of triple terms and base directions are those of SPARQL 1.2.
 //!
 //! Errors inside expressions follow the specification: they make a filter false, leave a
 //! `BIND` variable unbound and are skipped by `COUNT`. A few conditions are not expression
@@ -17,10 +18,11 @@ use super::change::new_label;
 use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
-use super::store::{Store, Tid};
+use super::store::{Store, Tid, triple_id, triple_parts};
 use crate::error::Error;
 use crate::rdf::{
-    BaseDirection, Literal, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, is_language_tag, xsd,
+    BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
+    is_language_tag, xsd,
 };
 
 /// Why an expression has no value.
@@ -44,6 +46,13 @@ fn bad<T>() -> Er<T> {
     Err(Fail::Expr)
 }
 
+/// A triple term that no snapshot could hold.
+pub(crate) fn too_deep() -> Error {
+    Error::LimitExceeded(format!(
+        "a triple term nested more than {MAX_NESTING} levels deep"
+    ))
+}
+
 /// A value: a term of the store, or a computed one.
 #[derive(Clone, Debug)]
 pub(crate) enum Val {
@@ -56,6 +65,8 @@ pub(crate) enum Val {
     Num(Num),
     /// Another literal: lexical form and datatype.
     Lit(String, Arc<str>),
+    /// A triple term, by its node ID.
+    Triple(String),
 }
 
 impl Val {
@@ -201,6 +212,7 @@ pub(crate) fn view<'a>(store: &'a Store, v: &'a Val) -> View<'a> {
             dt: Cow::Borrowed(dt),
             lang: None,
         }),
+        Val::Triple(id) => View::Triple(Cow::Borrowed(id)),
     }
 }
 
@@ -230,6 +242,7 @@ fn node_id(v: &Val) -> Option<String> {
         Val::Bool(b) => lit(if *b { "true" } else { "false" }, Some(xsd::BOOLEAN), None),
         Val::Num(n) => lit(&n.lexical(), Some(n.datatype()), None),
         Val::Lit(lex, dt) => lit(lex, Some(dt), None),
+        Val::Triple(id) => id.clone(),
     })
 }
 
@@ -252,13 +265,17 @@ enum Typed {
     Date(xsd::Value),
     /// A literal of another datatype or an ill-typed one: only identical terms are equal.
     Opaque,
-    /// Not a literal.
+    /// A triple term, by its node ID.
+    Triple(String),
+    /// An IRI or a blank node.
     Resource,
 }
 
 fn typed(v: &View<'_>) -> Typed {
-    let View::Lit(l) = v else {
-        return Typed::Resource;
+    let l = match v {
+        View::Lit(l) => l,
+        View::Triple(id) => return Typed::Triple(id.to_string()),
+        View::Iri(_) | View::Blank(_) => return Typed::Resource,
     };
     if let Some(lang) = &l.lang {
         return Typed::Lang(l.lex.to_string(), lang.to_string());
@@ -291,6 +308,45 @@ fn typed(v: &View<'_>) -> Typed {
     }
 }
 
+/// `A = B` for values of the supported datatypes; `same` says whether they are the same term, which
+/// decides for all others.
+fn equal_values(a: Typed, b: Typed, same: impl FnOnce() -> bool) -> Er<bool> {
+    match (a, b) {
+        (Typed::Num(x), Typed::Num(y)) => Ok(Num::compare(&x, &y) == Some(Ordering::Equal)),
+        (Typed::Str(x), Typed::Str(y)) => Ok(x == y),
+        (Typed::Lang(x, lx), Typed::Lang(y, ly)) => Ok(x == y && lx == ly),
+        (Typed::Bool(x), Typed::Bool(y)) => Ok(x == y),
+        (Typed::DateTime(x), Typed::DateTime(y)) | (Typed::Date(x), Typed::Date(y)) => {
+            xsd::equal(&x, &y).ok_or(Fail::Expr)
+        }
+        (Typed::Triple(x), Typed::Triple(y)) => equal_triples(&x, &y),
+        (Typed::Resource | Typed::Triple(_), _) | (_, Typed::Resource | Typed::Triple(_)) => {
+            Ok(same())
+        }
+        (Typed::Opaque, _) | (_, Typed::Opaque) => {
+            if same() {
+                Ok(true)
+            } else {
+                bad()
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `A = B` for triple terms, given by their node IDs: `=` on each of their parts, joined by `&&`
+/// (section 17.3 of SPARQL 1.2), so an object that cannot be compared matters only if the subjects
+/// and the predicates are equal.
+fn equal_triples(mut a: &str, mut b: &str) -> Er<bool> {
+    while let (Some(x), Some(y)) = (triple_parts(a), triple_parts(b)) {
+        if x[..2] != y[..2] {
+            return Ok(false);
+        }
+        (a, b) = (x[2], y[2]);
+    }
+    equal_values(typed(&decode(a)), typed(&decode(b)), || a == b)
+}
+
 /// The order of `ORDER BY`, `MIN` and `MAX` on one term, computed once per term.
 #[derive(Clone, Debug)]
 pub(crate) enum SortKey {
@@ -305,7 +361,8 @@ pub(crate) enum SortKey {
     Str(String),
     Lang(String, String),
     Other(String, String),
-    Triple(String),
+    /// Triple terms by subject, then predicate, then object.
+    Triple(Box<(SortKey, String, SortKey)>),
 }
 
 /// A number as an exact value, for a total order.
@@ -366,8 +423,10 @@ pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering
     match (a, b) {
         (SortKey::Blank(x), SortKey::Blank(y))
         | (SortKey::Iri(x), SortKey::Iri(y))
-        | (SortKey::Str(x), SortKey::Str(y))
-        | (SortKey::Triple(x), SortKey::Triple(y)) => x.cmp(y),
+        | (SortKey::Str(x), SortKey::Str(y)) => x.cmp(y),
+        (SortKey::Triple(x), SortKey::Triple(y)) => compare_keys(Some(&x.0), Some(&y.0))
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| compare_keys(Some(&x.2), Some(&y.2))),
         (SortKey::Num(x, dx, lx), SortKey::Num(y, dy, ly)) => {
             x.cmp(y).then_with(|| dx.cmp(dy)).then_with(|| lx.cmp(ly))
         }
@@ -414,7 +473,14 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
     match v {
         View::Blank(b) => SortKey::Blank(b.to_string()),
         View::Iri(i) => SortKey::Iri(i.to_string()),
-        View::Triple(t) => SortKey::Triple(t.to_string()),
+        View::Triple(t) => match triple_parts(t) {
+            Some([s, p, o]) => SortKey::Triple(Box::new((
+                key_of(&decode(s), s),
+                p.to_owned(),
+                key_of(&decode(o), o),
+            ))),
+            None => SortKey::Other(String::new(), id.to_string()),
+        },
         View::Lit(l) => match typed(v) {
             Typed::Num(n) => SortKey::Num(exact(&n), l.dt.to_string(), l.lex.to_string()),
             Typed::Bool(b) => SortKey::Bool(b, l.lex.to_string()),
@@ -422,7 +488,7 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
             Typed::Date(x) => SortKey::Date(instant(&x), l.lex.to_string()),
             Typed::Str(s) => SortKey::Str(s),
             Typed::Lang(s, lang) => SortKey::Lang(s, lang),
-            Typed::Opaque | Typed::Resource => SortKey::Other(l.dt.to_string(), id.to_string()),
+            _ => SortKey::Other(l.dt.to_string(), id.to_string()),
         },
     }
 }
@@ -711,10 +777,13 @@ impl Eval<'_> {
     /// (different value spaces are unequal), other terms by identity; two different literals
     /// of which one has an unsupported datatype (or an ill-typed form) are an error.
     fn equal(&mut self, a: &Val, b: &Val) -> Er<bool> {
-        // A term equals itself unless its value is NaN ("NaN"^^xsd:double and ^^xsd:float).
+        // A term equals itself unless its value is NaN ("NaN"^^xsd:double and ^^xsd:float), also as
+        // the object of a triple term.
         if let (Val::Id(x), Val::Id(y)) = (a, b)
             && x == y
-            && !self.store.id(*x).starts_with("\"NaN\"^^")
+            && !["\"NaN\"^^", "<<("]
+                .iter()
+                .any(|start| self.store.id(*x).starts_with(start))
         {
             return Ok(true);
         }
@@ -722,23 +791,26 @@ impl Eval<'_> {
             let (va, vb) = (view(self.store, a), view(self.store, b));
             (typed(&va), typed(&vb))
         };
-        match (ta, tb) {
-            (Typed::Num(x), Typed::Num(y)) => Ok(Num::compare(&x, &y) == Some(Ordering::Equal)),
-            (Typed::Str(x), Typed::Str(y)) => Ok(x == y),
-            (Typed::Lang(x, lx), Typed::Lang(y, ly)) => Ok(x == y && lx == ly),
-            (Typed::Bool(x), Typed::Bool(y)) => Ok(x == y),
-            (Typed::DateTime(x), Typed::DateTime(y)) | (Typed::Date(x), Typed::Date(y)) => {
-                xsd::equal(&x, &y).ok_or(Fail::Expr)
-            }
-            (Typed::Resource, _) | (_, Typed::Resource) => Ok(self.same_term(a, b)),
-            (Typed::Opaque, _) | (_, Typed::Opaque) => {
-                if self.same_term(a, b) {
-                    Ok(true)
-                } else {
-                    bad()
-                }
-            }
-            _ => Ok(false),
+        equal_values(ta, tb, || self.same_term(a, b))
+    }
+
+    /// `TRIPLE(s, p, o)`: an expression error if RDF has no such triple term.
+    fn triple_value(&self, parts: &[Val]) -> Er<Val> {
+        let id = |v: &Val| match v {
+            Val::Id(t) => self.store.id(*t).to_owned(),
+            other => node_id(other).expect("a computed value"),
+        };
+        let [s, p, o] = [id(&parts[0]), id(&parts[1]), id(&parts[2])];
+        let mut levels = 0;
+        let mut inner = &*o;
+        while let Some([_, _, o]) = triple_parts(inner) {
+            levels += 1;
+            inner = o;
+        }
+        match triple_id([&s, &p, &o]) {
+            Some(_) if levels >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
+            Some(id) => Ok(Val::Triple(id)),
+            None => bad(),
         }
     }
 
@@ -1072,6 +1144,53 @@ impl Eval<'_> {
             IsBlank => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Blank(_)))),
             IsLiteral => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Lit(_)))),
             IsNumeric => Ok(Val::Bool(self.num(&v[0]).is_some())),
+            LangDir => match view(self.store, &v[0]) {
+                View::Lit(l) => {
+                    let direction = l.lang.as_deref().and_then(|t| t.split_once("--"));
+                    let direction = direction.map_or("", |(_, d)| d);
+                    Ok(Val::Str(direction.to_owned(), None))
+                }
+                _ => bad(),
+            },
+            HasLang | HasLangDir => {
+                let View::Lit(l) = view(self.store, &v[0]) else {
+                    return Ok(Val::Bool(false));
+                };
+                let tag = l.lang.as_deref();
+                Ok(Val::Bool(
+                    tag.is_some_and(|t| b == HasLang || t.contains("--")),
+                ))
+            }
+            StrLangDir => {
+                let (Some(s), Some(tag), Some(direction)) =
+                    (self.simple(&v[0]), self.simple(&v[1]), self.simple(&v[2]))
+                else {
+                    return bad();
+                };
+                if !is_language_tag(&tag) || BaseDirection::parse(&direction).is_none() {
+                    return bad();
+                }
+                let tag = format!("{}--{direction}", tag.to_ascii_lowercase());
+                Ok(Val::Str(s, Some(tag.into())))
+            }
+            Triple => self.triple_value(v),
+            Subject | Predicate | Object => {
+                let View::Triple(id) = view(self.store, &v[0]) else {
+                    return bad();
+                };
+                let [s, p, o] = triple_parts(&id).ok_or(Fail::Expr)?;
+                let part = match b {
+                    Subject => s,
+                    Predicate => p,
+                    _ => o,
+                };
+                let part = part.to_owned();
+                Ok(Val::Id(self.store.intern_id(&part)))
+            }
+            IsTriple => Ok(Val::Bool(matches!(
+                view(self.store, &v[0]),
+                View::Triple(_)
+            ))),
             Regex => {
                 let (Some((text, _)), Some(pattern)) = (self.string_lit(&v[0]), self.simple(&v[1]))
                 else {

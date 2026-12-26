@@ -17,12 +17,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Boxed as Result;
-use super::algebra::{Agg, Atom, CExpr, Op, Over, PTerm, PathOp, Slot, Step};
+use super::algebra::{Agg, Atom, CExpr, Op, Over, PTerm, PathOp, Slot, Step, TPos};
 use super::ast::{AggFunc, DatasetClause};
-use super::expr::{Fail, Val};
+use super::expr::{Fail, Val, too_deep};
 use super::store::{GraphSel, Store, Tid, UNBOUND};
 use crate::error::Error;
-use crate::rdf::{Iri, Literal};
+use crate::rdf::{self, Iri, Literal, Term, Triple};
 
 /// A solution: one term (or [`UNBOUND`]) per slot.
 #[derive(Clone, Debug)]
@@ -521,8 +521,9 @@ impl<'a> Eval<'a> {
     /// The position in `left` of the atom to match next: the one expected to match the fewest
     /// triples given the variables that are `bound` (both ends bound; then one end bound, by the
     /// number of neighbors of that end; then the predicate alone, by its triples; then paths and
-    /// unbound patterns), the first in written order among equals. Every estimate depends only
-    /// on the content of the data, so the order of solutions does too.
+    /// unbound patterns), the first in written order among equals. A triple term comes as soon as it
+    /// or all of its parts are bound, and not before. Every estimate depends only on the content of
+    /// the data, so the order of solutions does too.
     fn next_atom(
         &mut self,
         atoms: &[Atom],
@@ -596,6 +597,13 @@ impl<'a> Eval<'a> {
                     rank(3, 0, 0)
                 } else {
                     rank(5, 0, 0)
+                }
+            }
+            Atom::Term(t, parts) => {
+                if is_bound(&PTerm::Var(*t)) || parts.iter().all(is_bound) {
+                    rank(0, 0, 0)
+                } else {
+                    u64::MAX
                 }
             }
         }
@@ -679,7 +687,70 @@ impl<'a> Eval<'a> {
                 }
                 Ok(())
             }
+            Atom::Term(t, parts) => {
+                out.extend(self.triple_term(*t, parts, row)?);
+                Ok(())
+            }
         }
+    }
+
+    /// `row` with the triple term in slot `t` and its parts in theirs, if they fit together: a
+    /// bound triple term is taken apart, and an unbound one put together from its parts.
+    fn triple_term(&mut self, t: Slot, parts: &[PTerm; 3], row: &Row) -> Result<Option<Row>> {
+        let mut new = row.renewed();
+        let value = self.lookup(row, t);
+        if !value.is_bound() {
+            let parts = parts.map(|p| self.resolve(row, p).expect("the parts are bound"));
+            let Some(value) = self.store.triple(parts)? else {
+                return Ok(None);
+            };
+            new[t] = value;
+            return Ok(Some(new));
+        }
+        let Some(values) = self.store.parts(value)? else {
+            return Ok(None);
+        };
+        for (part, value) in parts.iter().zip(values) {
+            match (self.resolve(&new, *part), part) {
+                (Some(bound), _) if bound != value => return Ok(None),
+                (None, PTerm::Var(s)) => new[*s] = value,
+                _ => {}
+            }
+        }
+        Ok(Some(new))
+    }
+
+    // ----- templates -----
+
+    /// The term that a position of a template is for the solution `row`; `None` if a variable has no
+    /// value or if RDF has no such term. `blank` gives the blank nodes of the template.
+    pub(crate) fn instance(
+        &mut self,
+        p: &TPos,
+        row: &Row,
+        blank: &mut dyn FnMut(&mut Self, &Arc<str>) -> Option<Term>,
+    ) -> crate::error::Result<Option<Term>> {
+        Ok(match p {
+            TPos::Const(c) => Some(c.clone()),
+            TPos::Var(s) if row[*s].is_bound() => Some(self.store.term(row[*s])?),
+            TPos::Var(_) => None,
+            TPos::Blank(b) => blank(self, b),
+            TPos::Triple(parts) => {
+                let [s, p, o] = &**parts;
+                let (Some(s), Some(Term::Iri(p)), Some(o)) = (
+                    self.instance(s, row, blank)?,
+                    self.instance(p, row, blank)?,
+                    self.instance(o, row, blank)?,
+                ) else {
+                    return Ok(None);
+                };
+                if o.nesting() >= rdf::MAX_NESTING {
+                    return Err(too_deep());
+                }
+                s.is_resource()
+                    .then(|| Term::from(Triple::unchecked(s, p, o)))
+            }
+        })
     }
 
     // ----- property paths -----

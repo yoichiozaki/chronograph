@@ -1,12 +1,13 @@
-# W3C SPARQL 1.1 test suite (vendored subset)
+# W3C SPARQL 1.1 and SPARQL 1.2 test suites (vendored subset)
 
-This directory holds an unmodified subset of the SPARQL 1.1 tests of the W3C rdf-tests
+This directory holds an unmodified subset of the SPARQL 1.1 and SPARQL 1.2 tests of the W3C rdf-tests
 repository. It is used only by tests: `crates/chronograph-core/tests/sparql_w3c.rs` and
 `tests/python/test_sparql.py`. Nothing in it is compiled into Chronograph or shipped in a wheel.
 
 | Directory | Source | Commit |
 |---|---|---|
 | `sparql11/{aggregates,bind,bindings,cast,construct,csv-tsv-res,exists,functions,grouping,json-res,negation,project-expression,property-path,subquery,syntax-fed,syntax-query,syntax-update-1,syntax-update-2,add,basic-update,clear,copy,delete,delete-data,delete-insert,delete-where,drop,move,update-silent}` | <https://github.com/w3c/rdf-tests> (`sparql/sparql11`) | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
+| `sparql12` (all ten directories) | <https://github.com/w3c/rdf-tests> (`sparql/sparql12`) | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
 
 `scripts/vendor_w3c_sparql.py` copied the manifests and the files they reference, byte for byte
 (`.gitattributes` keeps their line endings). Nothing was changed. The suites for entailment
@@ -14,8 +15,9 @@ regimes, federated queries, the protocols and service descriptions were not copi
 
 ## License
 
-The manifests state that the tests are "Distributed under both the W3C Test Suite License and the
-W3C 3-clause BSD License", and the rdf-tests repository refers to
+The manifests of SPARQL 1.1 state that the tests are "Distributed under both the W3C Test Suite License
+and the W3C 3-clause BSD License"; `sparql12/manifest.ttl` names the same two licenses and gives the
+second one as `dct:license`. The rdf-tests repository refers to
 [Licenses for W3C test suites](https://www.w3.org/copyright/test-suites-licenses/).
 
 The two test suite licenses cover mutually exclusive uses. Chronograph uses these tests for

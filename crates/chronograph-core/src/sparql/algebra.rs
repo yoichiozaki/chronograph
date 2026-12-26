@@ -25,7 +25,7 @@ pub(crate) type Columns = Vec<(Arc<str>, Slot)>;
 type Assigned = Vec<(Slot, CExpr)>;
 
 /// A position of a triple pattern: a variable or a term.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PTerm {
     Var(Slot),
     Const(Tid),
@@ -59,6 +59,9 @@ pub(crate) enum PathOp {
 pub(crate) enum Atom {
     Triple(TriplePat),
     Path(PTerm, PathOp, PTerm),
+    /// The hidden variable stands for the triple term with these parts. It is a position of
+    /// another atom or a part of another triple term, which binds it if its parts do not.
+    Term(Slot, [PTerm; 3]),
 }
 
 impl Atom {
@@ -66,8 +69,17 @@ impl Atom {
         match self {
             Atom::Triple(t) => vec![t.s, t.p, t.o],
             Atom::Path(s, _, o) => vec![*s, *o],
+            Atom::Term(t, [s, p, o]) => vec![PTerm::Var(*t), *s, *p, *o],
         }
     }
+}
+
+/// The triple terms with variables of one basic graph pattern: the hidden variable of each and its
+/// parts. The same triple term has one variable, and one inside another comes before it.
+#[derive(Default)]
+struct TripleTerms {
+    list: Vec<(Slot, [PTerm; 3])>,
+    index: HashMap<[PTerm; 3], Slot>,
 }
 
 /// A compiled expression.
@@ -160,12 +172,14 @@ pub(crate) enum Step {
     Extend(Vec<(Slot, CExpr)>),
 }
 
-/// A template triple with its positions compiled.
+/// A position of a template triple, compiled.
 #[derive(Clone, Debug)]
 pub(crate) enum TPos {
     Var(Slot),
     Const(Term),
     Blank(Arc<str>),
+    /// The triple term of these parts.
+    Triple(Box<[TPos; 3]>),
 }
 
 /// A compiled template triple (CONSTRUCT or update).
@@ -237,8 +251,8 @@ struct Level {
     /// The variables in scope in the pattern, in order of appearance: what `*` stands for,
     /// without the hidden variables of blank nodes and paths.
     input: Vec<Var>,
-    /// The same as a set. `GROUP BY` and `SELECT` may not assign to them, even where grouping
-    /// hides them.
+    /// The same as a set. `GROUP BY` may not assign to them, and `SELECT` neither, unless grouping
+    /// hides them and the expression has no aggregate.
     pattern: HashSet<Var>,
     /// After grouping, the only variables that expressions may name outside aggregates: the
     /// grouped ones, then those of `VALUES` and the names `SELECT` assigns.
@@ -312,12 +326,42 @@ impl<'s> Translator<'s> {
         s
     }
 
-    fn pterm(&mut self, t: &TermPat) -> PTerm {
-        match t {
+    /// The name of a graph.
+    fn name(&mut self, t: &TermPat) -> PTerm {
+        self.pterm(t, &mut TripleTerms::default())
+            .expect("a variable or an IRI")
+    }
+
+    /// A position of a triple pattern; its triple terms with variables are added to `terms`. `None`
+    /// if no term matches it, because it is a triple term whose subject is a literal or a triple
+    /// term.
+    fn pterm(&mut self, t: &TermPat, terms: &mut TripleTerms) -> Option<PTerm> {
+        Some(match t {
             TermPat::Var(v) => PTerm::Var(self.slot(v)),
             TermPat::Term(t) => PTerm::Const(self.store.intern(t)),
             TermPat::Blank(_) => unreachable!("graph patterns have no template blank nodes"),
-        }
+            TermPat::Triple(t) => {
+                match &t.subject {
+                    TermPat::Var(_) => {}
+                    TermPat::Term(s) if s.is_resource() => {}
+                    _ => return None,
+                }
+                let parts = [
+                    self.pterm(&t.subject, terms)?,
+                    self.pterm(&t.predicate, terms)?,
+                    self.pterm(&t.object, terms)?,
+                ];
+                PTerm::Var(match terms.index.get(&parts) {
+                    Some(&slot) => slot,
+                    None => {
+                        let slot = self.fresh();
+                        terms.index.insert(parts, slot);
+                        terms.list.push((slot, parts));
+                        slot
+                    }
+                })
+            }
+        })
     }
 
     // ----- graph patterns -----
@@ -379,7 +423,7 @@ impl<'s> Translator<'s> {
             Elem::Graph(name, p) => {
                 g.in_scope.extend(name.var().cloned());
                 g.in_scope.extend(scope_vars_group(p));
-                let name = self.pterm(name);
+                let name = self.name(name);
                 let inner = Box::new(self.group(p)?);
                 g.join(Op::Graph(name, inner));
             }
@@ -396,14 +440,13 @@ impl<'s> Translator<'s> {
 
     fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) {
         for t in ts {
-            for v in [&t.subject, &t.object].into_iter().filter_map(TermPat::var) {
+            t.each_var(&mut |v| {
                 g.in_scope.insert(v.clone());
-            }
-            if let Pred::Var(v) = &t.predicate {
-                g.in_scope.insert(v.clone());
-            }
+            });
         }
-        let (bgp, extra) = self.bgp(ts);
+        let Some((bgp, extra)) = self.bgp(ts) else {
+            return g.join(Op::Table(Vec::new(), Vec::new()));
+        };
         g.op = join_bgp(std::mem::replace(&mut g.op, Op::Unit), bgp);
         for x in extra {
             g.join(x);
@@ -453,14 +496,22 @@ impl<'s> Translator<'s> {
         Op::Table(slots, rows)
     }
 
-    /// A basic graph pattern with paths: triples and native paths, plus the unions that
-    /// alternatives translate to (to be joined).
-    fn bgp(&mut self, ts: &[ast::TriplePattern]) -> (Vec<Atom>, Vec<Op>) {
+    /// A basic graph pattern with paths: triples, native paths and triple terms, plus the unions that
+    /// alternatives translate to (to be joined in this order). `None` if nothing can match it.
+    fn bgp(&mut self, ts: &[ast::TriplePattern]) -> Option<(Vec<Atom>, Vec<Op>)> {
         let mut atoms = Vec::new();
         let mut extra = Vec::new();
+        let mut terms = TripleTerms::default();
         for t in ts {
-            let s = self.pterm(&t.subject);
-            let o = self.pterm(&t.object);
+            let s = self.pterm(&t.subject, &mut terms)?;
+            let o = self.pterm(&t.object, &mut terms)?;
+            // "A triple pattern that has another triple pattern in its subject position will fail
+            // to match on any RDF graph" (section 18.1.3 of SPARQL 1.2); a path may be empty.
+            if matches!(t.subject, TermPat::Triple(_))
+                && matches!(t.predicate, Pred::Var(_) | Pred::Path(Path::Iri(_)))
+            {
+                return None;
+            }
             match &t.predicate {
                 Pred::Var(v) => {
                     let p = PTerm::Var(self.slot(v));
@@ -469,7 +520,24 @@ impl<'s> Translator<'s> {
                 Pred::Path(path) => self.path_atoms(s, path, o, &mut atoms, &mut extra),
             }
         }
-        (atoms, extra)
+        // A triple term is matched together with the atoms, unless only a union binds it.
+        let mut bound: HashSet<PTerm> = HashSet::new();
+        if !terms.list.is_empty() {
+            bound.extend(atoms.iter().flat_map(Atom::terms));
+        }
+        let mut late = Vec::new();
+        for (slot, parts) in terms.list.into_iter().rev() {
+            if bound.contains(&PTerm::Var(slot)) {
+                bound.extend(parts);
+                atoms.push(Atom::Term(slot, parts));
+            } else {
+                late.push(Atom::Term(slot, parts));
+            }
+        }
+        if !late.is_empty() {
+            extra.push(Op::Bgp(late));
+        }
+        Some((atoms, extra))
     }
 
     /// Section 18.2.2.4: links and inverse links are triples, sequences are joins over hidden
@@ -762,7 +830,11 @@ impl<'s> Translator<'s> {
         for item in items {
             let v = &item.var;
             if let Some(e) = &item.expr {
-                if projected.contains(v) || level.pattern.contains(v) || level.visible.contains(v) {
+                // Grouping hides the other variables of the pattern (section 18.2.4.4), but "it is an
+                // error for aggregates to project variables with a name already used in ... the
+                // WHERE clause" (section 11.1).
+                let of_pattern = level.pattern.contains(v) && (!level.grouped || e.has_aggregate());
+                if projected.contains(v) || of_pattern || level.visible.contains(v) {
                     return err(
                         item.position,
                         format!("?{v} is already in scope; choose another name"),
@@ -905,6 +977,10 @@ impl<'s> Translator<'s> {
             TermPat::Var(v) => TPos::Var(self.slot(v)),
             TermPat::Term(t) => TPos::Const(t.clone()),
             TermPat::Blank(b) => TPos::Blank(b.clone()),
+            TermPat::Triple(t) => {
+                let parts = [&t.subject, &t.predicate, &t.object];
+                TPos::Triple(Box::new(parts.map(|part| self.tpos(part))))
+            }
         }
     }
 }
@@ -914,7 +990,7 @@ fn service(silent: bool, name: &TermPat) -> Op {
     let what = match name {
         TermPat::Term(t) => t.to_string(),
         TermPat::Var(v) => format!("?{v}"),
-        TermPat::Blank(b) => format!("_:{b}"),
+        other => unreachable!("a service is a variable or an IRI, not {other:?}"),
     };
     Op::Service(
         silent,
@@ -1020,15 +1096,7 @@ pub(crate) fn scope_vars_group(g: &Group) -> Vec<Var> {
                 match e {
                     Elem::Triples(ts) => {
                         for t in ts {
-                            if let Some(v) = t.subject.var() {
-                                add(v, &mut out);
-                            }
-                            if let Pred::Var(v) = &t.predicate {
-                                add(v, &mut out);
-                            }
-                            if let Some(v) = t.object.var() {
-                                add(v, &mut out);
-                            }
+                            t.each_var(&mut |v| add(v, &mut out));
                         }
                     }
                     Elem::Optional(p) => {

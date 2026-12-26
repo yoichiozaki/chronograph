@@ -59,6 +59,58 @@ impl Tid {
     }
 }
 
+/// The node ID of the triple term whose parts have these node IDs, `None` if RDF has no such term:
+/// the subject is an IRI or a blank node, and the predicate an IRI.
+pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
+    let is_iri = |id: &str| !id.starts_with(['_', '"', '<']);
+    if !(is_iri(s) || s.starts_with('_')) || !is_iri(p) {
+        return None;
+    }
+    let mut id = String::with_capacity(s.len() + p.len() + o.len() + 14);
+    id.push_str("<<(");
+    for part in [s, p, o] {
+        id.push(' ');
+        if is_iri(part) {
+            id.extend(["<", part, ">"]);
+        } else {
+            id.push_str(part);
+        }
+    }
+    id.push_str(" )>>");
+    Some(id)
+}
+
+/// The node IDs of the parts of a triple term, given its own (known to be canonical); `None` for
+/// any other term.
+pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
+    // The predicate is the first IRI after the subject: no label has a `<`, no IRI a space or a `>`.
+    let parts = id.strip_prefix("<<( ")?.strip_suffix(" )>>")?;
+    let (s, rest) = parts.split_once(" <")?;
+    let (p, o) = rest.split_once("> ")?;
+    let node_id = |part: &'_ str| -> std::ops::Range<usize> {
+        let iri = part.starts_with('<') && !part.starts_with("<<(");
+        usize::from(iri)..part.len() - usize::from(iri)
+    };
+    Some([s.get(node_id(s))?, p, o.get(node_id(o))?])
+}
+
+/// The term with a node ID that an evaluation has. Its blank nodes may be new ones, which an update
+/// labels in a way that no data can.
+fn term_of(id: &str) -> Result<Term> {
+    if let Some(label) = id.strip_prefix("_:") {
+        return Ok(Term::blank_unchecked(label.into()));
+    }
+    if let Some([s, p, o]) = triple_parts(id) {
+        let p = Iri::unchecked(p.into());
+        return Ok(Term::from(Triple::unchecked(term_of(s)?, p, term_of(o)?)));
+    }
+    Term::from_node_id(id).map_err(not_rdf)
+}
+
+fn not_rdf(e: Error) -> Error {
+    Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}"))
+}
+
 /// The content a store reads: the persistent state of a snapshot or a workspace.
 #[derive(Clone)]
 pub(crate) struct Source {
@@ -472,14 +524,42 @@ impl Store {
     /// The term (decoded from its node ID).
     pub(crate) fn term(&self, t: Tid) -> Result<Term> {
         let id = self.id(t);
-        if t.handle().is_none()
-            && let Some(label) = id.strip_prefix("_:")
-        {
-            // Not from the data: an update labels its new blank nodes in a way that no data can.
-            return Ok(Term::blank_unchecked(label.into()));
+        match t.handle() {
+            Some(_) => Term::from_node_id(id).map_err(not_rdf),
+            None => term_of(id),
         }
-        Term::from_node_id(id)
-            .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
+    }
+
+    /// The parts of a triple term, `None` for any other term.
+    pub(crate) fn parts(&mut self, t: Tid) -> Result<Option<[Tid; 3]>> {
+        if !self.id(t).starts_with("<<(") {
+            return Ok(None);
+        }
+        if t.handle().is_some() {
+            // Any string can be the ID of a node.
+            self.term(t)?;
+        }
+        let id = self.id_arc(t);
+        let parts = triple_parts(&id).expect("the canonical form of a triple term");
+        Ok(Some(parts.map(|part| self.intern_id(part))))
+    }
+
+    /// The triple term with these parts, if a triple of the data can have it as its object.
+    pub(crate) fn triple(&mut self, parts: [Tid; 3]) -> Result<Option<Tid>> {
+        let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
+            return Ok(None);
+        };
+        if let Some(h) = self.src.find(&id) {
+            return Ok(Some(Tid::node(h)));
+        }
+        // It may be that of an annotation. In a merge its blank nodes can have other labels than in
+        // the data, so only a search for its triples tells.
+        let index = self.index();
+        let known = match &index.annotations {
+            Ok(a) => self.merge.is_some() || a.by_obj.contains_key(&*id),
+            Err(e) => return Err(e.clone()),
+        };
+        Ok(known.then(|| self.intern_id(&id)))
     }
 
     fn key_info(&mut self, key: &Arc<str>) -> Result<KeyInfo> {
@@ -631,7 +711,40 @@ impl Store {
         if let Some(&(graph, source)) = merge.sources.get(&t) {
             return Ok((graph == i).then_some(source));
         }
-        Ok((self.merged_term(t, i)? == t).then_some(t))
+        let mut source = t;
+        if self.id(t).starts_with("<<(") {
+            // The query may have put it together from terms of the merge.
+            let term = self.term(t)?;
+            match self.restore_blanks(&term, i)? {
+                Some(term) => source = self.intern(&term),
+                None => return Ok(None),
+            }
+        }
+        Ok((self.merged_term(source, i)? == t).then_some(source))
+    }
+
+    /// The inverse of [`Store::rename_blanks`]: `t` with the labels of the graph at position `i`,
+    /// `None` if it has a renamed blank node of another graph.
+    fn restore_blanks(&mut self, t: &Term, i: usize) -> Result<Option<Term>> {
+        Ok(match t {
+            Term::BlankNode(_) => {
+                let id = self.intern(t);
+                let merge = self.merge.as_ref().expect("a merge");
+                match merge.sources.get(&id) {
+                    Some(&(graph, _)) if graph != i => None,
+                    Some(&(_, source)) => Some(self.term(source)?),
+                    None => Some(t.clone()),
+                }
+            }
+            Term::Triple(t) => {
+                let s = self.restore_blanks(t.subject(), i)?;
+                let o = self.restore_blanks(t.object(), i)?;
+                let p = t.predicate().clone();
+                s.zip(o)
+                    .map(|(s, o)| Term::from(Triple::unchecked(s, p, o)))
+            }
+            _ => Some(t.clone()),
+        })
     }
 
     /// `t` with the shared blank nodes of the graph at position `i` renamed: `_:b` to `_:b-2`
@@ -651,10 +764,11 @@ impl Store {
                 while self.uses_label(&id[2..]) {
                     id.push('x');
                 }
-                self.intern_id(&id);
+                let ids = (self.intern_id(&id), self.intern(t));
                 let new = Term::blank_unchecked(id[2..].into());
                 let merge = self.merge.as_mut().expect("a merge");
                 merge.renamed.insert(key, new.clone());
+                merge.sources.insert(ids.0, (i, ids.1));
                 new
             }
             Term::Triple(t) => Term::from(Triple::unchecked(
@@ -978,10 +1092,7 @@ impl Store {
         let Some(a) = self.annotation(label) else {
             return Ok(None);
         };
-        let term = |id: &str| {
-            Term::from_node_id(id)
-                .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
-        };
+        let term = |id: &str| Term::from_node_id(id).map_err(not_rdf);
         let Term::Triple(t) = term(&a.quads[0].1)? else {
             unreachable!("rdf:reifies relates an annotation to its triple");
         };

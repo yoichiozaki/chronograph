@@ -316,30 +316,17 @@ fn construct(
     let mut seen: HashSet<Triple> = HashSet::new();
     for row in rows {
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
+        let mut blank = |ev: &mut Eval<'_>, label: &Arc<str>| {
+            let term = blanks.entry(label.clone());
+            let term = term.or_insert_with(|| Term::blank_unchecked(ev.fresh_blank()));
+            Some(term.clone())
+        };
         for t in template {
-            let mut pos = |p: &TPos, ev: &mut Eval<'_>| -> Result<Option<Term>> {
-                Ok(match p {
-                    TPos::Const(c) => Some(c.clone()),
-                    TPos::Var(s) => {
-                        let v = row[*s];
-                        if v.is_bound() {
-                            Some(ev.store.term(v)?)
-                        } else {
-                            None
-                        }
-                    }
-                    TPos::Blank(b) => Some(match blanks.get(b) {
-                        Some(t) => t.clone(),
-                        None => {
-                            let t = Term::blank_unchecked(ev.fresh_blank());
-                            blanks.insert(b.clone(), t.clone());
-                            t
-                        }
-                    }),
-                })
-            };
-            let (Some(s), Some(p), Some(o)) = (pos(&t.s, ev)?, pos(&t.p, ev)?, pos(&t.o, ev)?)
-            else {
+            let (Some(s), Some(p), Some(o)) = (
+                ev.instance(&t.s, row, &mut blank)?,
+                ev.instance(&t.p, row, &mut blank)?,
+                ev.instance(&t.o, row, &mut blank)?,
+            ) else {
                 continue;
             };
             if let Some(triple) = asserted(s, p, o)
@@ -373,7 +360,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
                     }
                 }
             }
-            TPos::Blank(_) => {}
+            TPos::Blank(_) | TPos::Triple(_) => {}
         }
     }
     let graph = ev.dataset.default.clone();

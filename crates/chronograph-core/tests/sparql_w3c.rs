@@ -1,10 +1,12 @@
-//! The W3C SPARQL 1.1 test suite (the vendored subset in `tests/data/w3c-sparql`): syntax tests
-//! for queries and updates, query evaluation tests (results in the XML, JSON and TSV results
-//! formats, graphs in Turtle), update evaluation tests and tests of the CSV results format.
+//! The W3C SPARQL 1.1 and SPARQL 1.2 test suites (the vendored subsets in `tests/data/w3c-sparql`):
+//! syntax tests for queries and updates, query evaluation tests (results in the XML, JSON and TSV
+//! results formats, graphs in Turtle), update evaluation tests and tests of the CSV results format.
 //!
 //! Every test listed in a manifest runs, and the run fails if one fails or if the numbers of
 //! tests of each kind change. The result of every query evaluation test is also written in the
 //! XML, JSON and TSV formats and read back.
+//!
+//! One test of SPARQL 1.2 expects something else than SPARQL 1.1 defines, see `not_as_in_1_1`.
 //!
 //! The harness reads manifests and data with Chronograph's own RDF parsers (verified by the
 //! W3C RDF suites), and the results formats with small readers below. Results of `SELECT` must
@@ -16,12 +18,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use chronograph_core::rdf::{
-    self, BlankNode, CanonicalOptions, Dataset, Format, Iri, Literal, Quad, Term, xsd,
+    self, BaseDirection, BlankNode, CanonicalOptions, Dataset, Format, Iri, Literal, Quad, Term,
+    Triple, xsd,
 };
 use chronograph_core::sparql::{Query, QueryOptions, QueryResult, Update, UpdateOptions};
 use chronograph_core::{Graph, Snapshot};
 
 const BASE: &str = "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/";
+const BASE_12: &str = "https://w3c.github.io/rdf-tests/sparql/sparql12/";
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const QT: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-query#";
 const UT: &str = "http://www.w3.org/2009/sparql/tests/test-update#";
@@ -63,15 +67,25 @@ const SUITES: &[&str] = &[
     "update-silent",
 ];
 
-fn data_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/w3c-sparql/sparql11")
-}
+const SUITES_12: &[&str] = &[
+    "codepoint-escapes",
+    "eval-triple-terms",
+    "expression",
+    "grouping",
+    "lang-basedir",
+    "rdf11",
+    "syntax",
+    "syntax-triple-terms-negative",
+    "syntax-triple-terms-positive",
+    "version",
+];
 
 fn path_of(iri: &str) -> PathBuf {
-    let rel = iri
-        .strip_prefix(BASE)
-        .unwrap_or_else(|| panic!("{iri} is not in the test suite"));
-    data_dir().join(rel)
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/w3c-sparql");
+    [(BASE, "sparql11"), (BASE_12, "sparql12")]
+        .into_iter()
+        .find_map(|(base, dir)| Some(data.join(dir).join(iri.strip_prefix(base)?)))
+        .unwrap_or_else(|| panic!("{iri} is not in the test suite"))
 }
 
 fn read(iri: &str) -> String {
@@ -87,8 +101,8 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn load(dir: &str) -> (Manifest, String) {
-        let iri = format!("{BASE}{dir}/manifest.ttl");
+    fn load(base: &str, dir: &str) -> (Manifest, String) {
+        let iri = format!("{base}{dir}/manifest.ttl");
         let ds = rdf::parse_dataset(&read(&iri), Format::Turtle, Some(&iri)).expect("manifest");
         let mut by_subject: HashMap<Term, Vec<(String, Term)>> = HashMap::new();
         for q in ds.quads() {
@@ -449,12 +463,43 @@ enum Expected {
     Graph(Dataset),
 }
 
-fn literal(lex: &str, datatype: Option<&str>, lang: Option<&str>) -> Term {
+fn literal(lex: &str, datatype: Option<&str>, lang: Option<&str>, dir: Option<&str>) -> Term {
     Term::Literal(match (lang, datatype) {
-        (Some(l), _) => Literal::lang(lex, l).unwrap(),
+        (Some(l), _) => match dir {
+            None => Literal::lang(lex, l).unwrap(),
+            Some(d) => Literal::dir_lang(lex, l, BaseDirection::parse(d).unwrap()).unwrap(),
+        },
         (None, Some(dt)) if dt != xsd::STRING => Literal::typed(lex, dt).unwrap(),
         _ => Literal::string(lex),
     })
+}
+
+fn triple(s: Term, p: Term, o: Term) -> Term {
+    let Term::Iri(p) = p else {
+        panic!("the predicate {p} is not an IRI")
+    };
+    Term::from(Triple::new(s, p, o).unwrap())
+}
+
+fn srx_term(v: &Element) -> Term {
+    match v.local() {
+        "uri" => Term::iri(&v.text()).unwrap(),
+        "bnode" => Term::blank(v.text().trim()).unwrap(),
+        "literal" => literal(
+            &v.text(),
+            v.attr("datatype"),
+            v.attr("xml:lang"),
+            v.attr("its:dir"),
+        ),
+        "triple" => {
+            let part = |name: &str| {
+                let part = v.elements().find(|e| e.local() == name).expect(name);
+                srx_term(part.elements().next().expect("a value"))
+            };
+            triple(part("subject"), part("predicate"), part("object"))
+        }
+        other => panic!("unknown SRX value {other}"),
+    }
 }
 
 fn srx(text: &str) -> Expected {
@@ -477,14 +522,7 @@ fn srx(text: &str) -> Expected {
         let mut row = Row::new();
         for b in r.elements().filter(|e| e.local() == "binding") {
             let name = b.attr("name").unwrap().to_string();
-            let v = b.elements().next().expect("a value");
-            let t = match v.local() {
-                "uri" => Term::iri(&v.text()).unwrap(),
-                "bnode" => Term::blank(v.text().trim()).unwrap(),
-                "literal" => literal(&v.text(), v.attr("datatype"), v.attr("xml:lang")),
-                other => panic!("unknown SRX value {other}"),
-            };
-            row.insert(name, t);
+            row.insert(name, srx_term(b.elements().next().expect("a value")));
         }
         rows.push(row);
     }
@@ -492,14 +530,21 @@ fn srx(text: &str) -> Expected {
 }
 
 fn srj_term(v: &Json) -> Term {
-    let value = v.get("value").unwrap().str();
-    match v.get("type").unwrap().str() {
+    let kind = v.get("type").unwrap().str();
+    let value = v.get("value").unwrap();
+    if kind == "triple" {
+        let part = |name: &str| srj_term(value.get(name).expect(name));
+        return triple(part("subject"), part("predicate"), part("object"));
+    }
+    let value = value.str();
+    match kind {
         "uri" => Term::iri(value).unwrap(),
         "bnode" => Term::blank(value).unwrap(),
         "literal" | "typed-literal" => literal(
             value,
             v.get("datatype").map(Json::str),
             v.get("xml:lang").map(Json::str),
+            v.get("its:dir").map(Json::str),
         ),
         other => panic!("unknown SRJ type {other}"),
     }
@@ -758,7 +803,7 @@ fn rdf_xml(text: &str, base: &str) -> Vec<Quad> {
             } else if let Some(n) = p.attr("rdf:nodeID") {
                 Term::blank(n).unwrap()
             } else {
-                literal(&p.text(), p.attr("rdf:datatype"), p.attr("xml:lang"))
+                literal(&p.text(), p.attr("rdf:datatype"), p.attr("xml:lang"), None)
             };
             out.push(Quad::new(subject.clone(), predicate, object, None).unwrap());
         }
@@ -771,6 +816,11 @@ fn relabel(t: &Term, prefix: &str) -> Term {
         Term::BlankNode(b) => {
             Term::BlankNode(BlankNode::new(&format!("{prefix}{}", b.label())).unwrap())
         }
+        Term::Triple(t) => triple(
+            relabel(t.subject(), prefix),
+            Term::Iri(t.predicate().clone()),
+            relabel(t.object(), prefix),
+        ),
         other => other.clone(),
     }
 }
@@ -901,6 +951,11 @@ fn term_matches(
             }
         }
         (Term::Literal(x), Term::Literal(y)) => a == b || same_value(x, y),
+        (Term::Triple(x), Term::Triple(y)) => {
+            term_matches(x.subject(), y.subject(), map, rev)
+                && x.predicate() == y.predicate()
+                && term_matches(x.object(), y.object(), map, rev)
+        }
         _ => a == b,
     }
 }
@@ -1018,9 +1073,26 @@ fn graph_data(m: &Manifest, node: &Term, pred_data: &str, pred_graph: &str, ut: 
     quads
 }
 
+/// The solutions of a test of SPARQL 1.2 as SPARQL 1.1 defines them, where the two differ: the
+/// Recommendation gives a language-tagged string the effective boolean value of a string, and an
+/// ill-typed boolean `false`; for the draft both are errors.
+fn not_as_in_1_1(query: &str, solutions: &mut Table) {
+    if !query.ends_with("/expression/not-not.rq") {
+        return;
+    }
+    let boolean = |value: &str| literal(value, Some(xsd::BOOLEAN), None, None);
+    for (v, ebv) in [
+        (literal("a", None, Some("en"), None), boolean("true")),
+        (boolean("z"), boolean("false")),
+    ] {
+        let row = solutions.rows.iter_mut().find(|r| r["v"] == v).unwrap();
+        assert_eq!(row.insert("ebv".into(), ebv), None, "the draft has changed");
+    }
+}
+
 fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> Result<(), String> {
-    match kind {
-        "PositiveSyntaxTest11" | "NegativeSyntaxTest11" => {
+    match kind.trim_end_matches("11") {
+        "PositiveSyntaxTest" | "NegativeSyntaxTest" => {
             let iri = iri_of(action);
             let parsed = Query::parse(&read(iri), Some(iri));
             match (kind.starts_with("Positive"), parsed) {
@@ -1029,7 +1101,7 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                 _ => Ok(()),
             }
         }
-        "PositiveUpdateSyntaxTest11" | "NegativeUpdateSyntaxTest11" => {
+        "PositiveUpdateSyntaxTest" | "NegativeUpdateSyntaxTest" => {
             let iri = iri_of(action);
             let parsed = Update::parse(&read(iri), Some(iri));
             match (kind.starts_with("Positive"), parsed) {
@@ -1082,6 +1154,7 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                 Expected::Solutions(mut table) => {
                     let mut got = table_of(&actual)
                         .ok_or_else(|| format!("expected solutions, got {actual:?}"))?;
+                    not_as_in_1_1(qi, &mut table);
                     let text = read(qi);
                     // An RDF result set has a set of variables.
                     if want.ends_with(".ttl") || selects_all(&text) {
@@ -1152,11 +1225,12 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
     }
 }
 
-#[test]
-fn w3c_sparql11_suite() {
+/// Runs the tests that the manifests in the directories `dirs` list, whose base is `base`, and
+/// returns how many there are of each kind. All must pass.
+fn run_suites(title: &str, base: &str, dirs: &[&str]) -> Vec<(String, usize)> {
     let mut report = Report::default();
-    for dir in SUITES {
-        let (m, manifest_iri) = Manifest::load(dir);
+    for dir in dirs {
+        let (m, manifest_iri) = Manifest::load(base, dir);
         let manifest = Term::iri(&manifest_iri).unwrap();
         let entries: Vec<Term> = m
             .objects(&manifest, &format!("{MF}entries"))
@@ -1194,7 +1268,7 @@ fn w3c_sparql11_suite() {
     }
     let total: usize = report.counts.values().map(|c| c.0).sum();
     let passed: usize = report.counts.values().map(|c| c.1).sum();
-    eprintln!("W3C SPARQL 1.1: {passed} of {total} tests pass");
+    eprintln!("W3C {title}: {passed} of {total} tests pass");
     for (k, (n, p)) in &report.counts {
         eprintln!("  {k}: {p} of {n}");
     }
@@ -1206,16 +1280,24 @@ fn w3c_sparql11_suite() {
         "{} tests fail",
         report.failures.len()
     );
-    // The numbers of tests of each kind, also counted independently with rdflib (see
-    // tests/python/test_sparql.py).
-    let counts: Vec<(&str, usize)> = report
-        .counts
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.0))
-        .collect();
+    assert_eq!(passed, total);
+    let counts = report.counts.into_iter();
+    counts.map(|(kind, (n, _))| (kind, n)).collect()
+}
+
+fn counts(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
+    let owned = expected.iter().map(|&(kind, n)| (kind.to_string(), n));
+    owned.collect()
+}
+
+// The numbers of tests of each kind are also counted independently with rdflib (see
+// tests/python/test_sparql.py).
+
+#[test]
+fn w3c_sparql11_suite() {
     assert_eq!(
-        counts,
-        [
+        run_suites("SPARQL 1.1", BASE, SUITES),
+        counts(&[
             ("CSVResultFormatTest", 4),
             ("NegativeSyntaxTest11", 49),
             ("NegativeUpdateSyntaxTest11", 13),
@@ -1223,9 +1305,23 @@ fn w3c_sparql11_suite() {
             ("PositiveUpdateSyntaxTest11", 42),
             ("QueryEvaluationTest", 254),
             ("UpdateEvaluationTest", 94),
-        ]
+        ])
     );
-    assert_eq!((total, passed), (524, 524));
+}
+
+#[test]
+fn w3c_sparql12_suite() {
+    assert_eq!(
+        run_suites("SPARQL 1.2", BASE_12, SUITES_12),
+        counts(&[
+            ("NegativeSyntaxTest", 81),
+            ("NegativeUpdateSyntaxTest", 2),
+            ("PositiveSyntaxTest", 102),
+            ("PositiveUpdateSyntaxTest", 18),
+            ("QueryEvaluationTest", 65),
+            ("UpdateEvaluationTest", 3),
+        ])
+    );
 }
 
 /// The harness itself: solutions that bind the expected values under another header are not the
