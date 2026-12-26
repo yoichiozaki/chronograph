@@ -29,18 +29,16 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
   graph, where `c(x)` is the cost of rewriting one entry of `x`'s bucket: `d(x)` up to 64 entries,
   `O(64 + d(x) / 64)` beyond; both buckets of an edge are updated in the same call (validation happens first, so the
   update cannot stop halfway).
-- **Bulk insertion** (`add_edges`) resolves all endpoints under one read lock of the symbol
-  table, finds the first duplicate in input order with a stable LSD radix sort of the edge keys,
-  skips the existing-edge lookups when the version has no edges yet, orders neighbors by the cached
-  ID ranks (extended to the version's handles when the batch has at least a quarter as many
-  edges), groups the new entries by bucket — with a
-  counting sort when the batch has at least a quarter as many entries as the handle bound,
-  otherwise with a comparison sort — and merges each touched bucket once, finding each new entry
-  by an exponential search from the previous one and rewriting only the touched blocks of a
-  chunked bucket:
-  `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k + bound + Σ touched bucket sizes)` plus
-  per-bucket sorts for large batches. `add_nodes` into an empty version builds the node trie
-  bottom-up in one pass.
+- **Bulk insertion** (`add_edges`) resolves all endpoints under one read lock of the symbol table,
+  finds the first duplicate in input order with a stable LSD radix sort of the edge keys, skips the
+  existing-edge lookups when the version has no edges yet, orders neighbors by the cached ID ranks
+  (extended to the version's handles when the batch has at least a quarter as many edges), groups
+  the new entries by bucket — with a counting sort when the batch has at least a quarter as many
+  entries as the handle bound, otherwise with a comparison sort — and merges each touched bucket
+  once, finding each new entry by an exponential search from the previous one and rewriting only the
+  touched blocks of a chunked bucket: `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k +
+  bound + Σ touched bucket sizes)` plus per-bucket sorts for large batches. `add_nodes` into an
+  empty version builds the node trie bottom-up in one pass.
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
   whole batch first (lookups, existence, duplicates by radix sort, first error in input order),
   then collect the changes of every bucket, each edge once also when both its ends are removed, and
@@ -86,17 +84,16 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 
 ## Structural diff
 
-`diff(a, b)` walks both metadata chains up to the lowest common ancestor (`O(depth(a) + depth(b) −
-2 depth(lca))`): a version is always newer than its ancestors, so the walk continues from the newer
-of the two versions it has reached until they are the same. It then composes the commit deltas of
-each side into first-before / last-after maps and
-compares the final values per key: `O(P + K log K)` where `P` is the number of delta entries on
-both paths and `K` the number of reported changes (sorting). No graph is scanned, so the cost is
-independent of graph size. A very long history that rewrites the same keys many times makes `P`
-larger than the net result. Two versions whose histories `without_history` separated have no such
-paths. The walk ends at the newer of the two roots, so the history that was cut off is not
-searched. If that root took over the content of the other version, the commits after it are the
-difference; otherwise the contents are compared in `O(n log n + m)`.
+`diff(a, b)` walks both metadata chains up to the lowest common ancestor (`O(depth(a) + depth(b) − 2
+depth(lca))`): a version is always newer than its ancestors, so the walk continues from the newer of
+the two versions it has reached until they are the same. It then composes the commit deltas of each
+side into first-before / last-after maps and compares the final values per key: `O(P + K log K)`
+where `P` is the number of delta entries on both paths and `K` the number of reported changes
+(sorting). No graph is scanned, so the cost is independent of graph size. A very long history that
+rewrites the same keys many times makes `P` larger than the net result. Two versions whose histories
+`without_history` separated have no such paths. The walk ends at the newer of the two roots, so the
+history that was cut off is not searched. If that root took over the content of the other version,
+the commits after it are the difference; otherwise the contents are compared in `O(n log n + m)`.
 
 `diff_since_common_ancestor(ours, theirs)` composes only the `theirs` side of the same walk:
 `O(P_theirs + K log K)`.
@@ -205,14 +202,14 @@ Two implementation details keep the heap cheap without changing any result:
 - **Tie order through ranks.** The lineage caches the positions of its IDs in UTF-8 byte order, for
   the handles below some bound (one `u32` each). Interning never changes the relative order of
   existing IDs, so one table serves every version whose handles it covers, including sibling
-  branches. A build that needs a longer table extends the cached one to the version's `bound`:
-  it sorts only the `k` handles the table lacks and merges them in, `O(bound + k log bound)`, and
-  never looks at handles beyond, which only other branches use. If fewer
-  than a quarter of the handles below `bound` are nodes of the version (a small branch after a
-  sibling interned many IDs), it sorts the version's nodes instead. An incremental update only
-  uses a table that already covers its target and otherwise compares the ID strings. All of
-  these are the same total order, so the pop sequence — and therefore every label and witness —
-  is identical (asserted by internal tests that run them side by side).
+  branches. A build that needs a longer table extends the cached one to the version's `bound`: it
+  sorts only the `k` handles the table lacks and merges them in, `O(bound + k log bound)`, and never
+  looks at handles beyond, which only other branches use. If fewer than a quarter of the handles
+  below `bound` are nodes of the version (a small branch after a sibling interned many IDs), it
+  sorts the version's nodes instead. An incremental update only uses a table that already covers its
+  target and otherwise compares the ID strings. All of these are the same total order, so the pop
+  sequence — and therefore every label and witness — is identical (asserted by internal tests that
+  run them side by side).
 - **Distance width.** Each version keeps `weight_bound`, the largest weight ever written on its
   history. If `bound × weight_bound ≤ 2⁶⁴ − 1` (`bound` = one past the largest handle), no
   tentative distance can exceed `u64` (at most `bound − 1` settled edges plus one), so the heap uses
@@ -349,16 +346,15 @@ Removals cannot be undone in a union-find. The conservative policy rebuilds on a
 dynamic policy keeps the update incremental when it can prove the components are unchanged by the
 removals: every removed node must have been isolated (alone in its old component, which the
 union-find answers in `O(log n)` finds without reading the node's adjacency; a self-loop does not
-count), and for every removed edge a
-**bidirectional BFS** in the target version (sharing one budget of
-`max(1024, (bound + m) / 4)` adjacency entries per update; every entry examined is charged, also by
-searches that succeed, and a search stops at the first entry that meets the other side) must
+count), and for every removed edge a **bidirectional BFS** in the target version (sharing one budget
+of `max(1024, (bound + m) / 4)` adjacency entries per update; every entry examined is charged, also
+by searches that succeed, and a search stops at the first entry that meets the other side) must
 reconnect its endpoints. The search expands one node at a time, on the side that will have examined
 fewer entries after it. No side examines more than all entries of the other side's component, so
-removing the only edge between a small part and the rest costs at most twice the small part, and
-the search for an edge between a hub and a leaf starts at the leaf. Ties go to the endpoint with
-the smaller ID and removed edges are checked in ID order, because handles would make the work
-depend on what other branches interned first.
+removing the only edge between a small part and the rest costs at most twice the small part, and the
+search for an edge between a hub and a leaf starts at the leaf. Ties go to the endpoint with the
+smaller ID and removed edges are checked in ID order, because handles would make the work depend on
+what other branches interned first.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the
@@ -532,37 +528,36 @@ saturated with total capacity equal to the value. Builds run Dinic's algorithm (
 blocking flows by iterative DFS with current-arc pointers).
 
 - **Insertions and capacity increases** keep the previous flow feasible and only add residual
-  capacity, so the new `S` contains the old one. The index
-  searches only from the residual arcs that the update created from `S` to outside `S` (before
-  the update such an arc had no residual capacity, otherwise its head would have been in `S`). If
-  that search misses the sink, no augmenting path exists: the previous flow is still maximum and
-  `S` grows by the nodes found. The cost is proportional to the growth instead of a search over
-  the whole source side, and `S` is a persistent set of handles, so growing it copies only the
-  trie paths to the new members (`O(g log n)` for `g` new nodes) and shares every other block with
-  the previous index; this is the reuse of the previous solution's search trees that Kohli and
-  Torr use for dynamic graph cuts. If the search reaches the sink, Dinic continues from the previous
-  flow. A flow of value 0 has nothing to continue from: once the sink is reachable the update *is*
-  a solve from zero, and the search only delayed it. So the search then gets at most
-  `max(4096, ⌊|S| · m / (2n)⌋)` entries, an eighth of what a level search over `S` reads (about
-  `4m / n` entries per node: both lists of each node, read and tested); when it reaches the sink or
-  spends that budget, the update solves from zero and reports a rebuild with that reason. The
-  waste is at most an eighth of the first level search of the solve that follows.
+  capacity, so the new `S` contains the old one. The index searches only from the residual arcs that
+  the update created from `S` to outside `S` (before the update such an arc had no residual
+  capacity, otherwise its head would have been in `S`). If that search misses the sink, no
+  augmenting path exists: the previous flow is still maximum and `S` grows by the nodes found. The
+  cost is proportional to the growth instead of a search over the whole source side, and `S` is a
+  persistent set of handles, so growing it copies only the trie paths to the new members (`O(g log
+  n)` for `g` new nodes) and shares every other block with the previous index; this is the reuse of
+  the previous solution's search trees that Kohli and Torr use for dynamic graph cuts. If the search
+  reaches the sink, Dinic continues from the previous flow. A flow of value 0 has nothing to
+  continue from: once the sink is reachable the update *is* a solve from zero, and the search only
+  delayed it. So the search then gets at most `max(4096, ⌊|S| · m / (2n)⌋)` entries, an eighth of
+  what a level search over `S` reads (about `4m / n` entries per node: both lists of each node, read
+  and tested); when it reaches the sink or spends that budget, the update solves from zero and
+  reports a rebuild with that reason. The waste is at most an eighth of the first level search of
+  the solve that follows.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
   policy they may leave the flow and the cut alone: if no pair carries more than its new capacity,
-  the flow stays feasible, and if no residual arc from one remaining node of `S` or a removed one
-  to another remaining one closes, the source still reaches all of `S` that remains. Then the
-  search above decides, starting from `S` without the removed nodes. Otherwise a previous flow of 0
-  rebuilds, since computing `S` anew is all a solve from zero does until it finds a path. A
-  positive one is repaired:
-  the flow on every pair whose new capacity is too small is cut back first, all pairs before
-  any rerouting, so that the surplus and deficit one node gets from different pairs cancel (cutting
-  both arcs of a path leaves its middle balanced). Then each node's net surplus is sent along
-  residual paths to a node with a deficit or to a terminal, and the remaining deficits are filled
-  from a terminal (removed nodes need no conservation). By flow decomposition a surplus always has
-  a residual path to a deficit or a terminal, and a deficit one from a terminal, so the repair
-  leaves a feasible flow; Dinic then restores maximality. If nothing is left of the flow and Dinic
-  still finds one, that was a solve from zero, reported as a rebuild. A search that found no path
-  would rebuild with its own reason, distinct from the budget's.
+  the flow stays feasible, and if no residual arc from a node of `S`, removed or not, to a remaining
+  one closes, the source still reaches all of `S` that remains. Then the search above decides,
+  starting from `S` without the removed nodes. Otherwise a previous flow of 0 rebuilds, since
+  computing `S` anew is all a solve from zero does until it finds a path. A positive one is
+  repaired: the flow on every pair whose new capacity is too small is cut back first, all pairs
+  before any rerouting, so that the surplus and deficit one node gets from different pairs cancel
+  (cutting both arcs of a path leaves its middle balanced). Then each node's net surplus is sent
+  along residual paths to a node with a deficit or to a terminal, and the remaining deficits are
+  filled from a terminal (removed nodes need no conservation). By flow decomposition a surplus
+  always has a residual path to a deficit or a terminal, and a deficit one from a terminal, so the
+  repair leaves a feasible flow; Dinic then restores maximality. If nothing is left of the flow and
+  Dinic still finds one, that was a solve from zero, reported as a rebuild. A search that found no
+  path would rebuild with its own reason, distinct from the budget's.
 
 The value is recomputed as the net flow out of the source, and `src/tests.rs` checks capacity,
 conservation, maximality (no residual source–sink path) and the cut against fresh builds after
