@@ -21,6 +21,10 @@ import unittest
 
 import chronograph as cg
 
+# Child processes write UTF-8, whatever the locale and the mode of this process: an isolated
+# interpreter (``-I``) does not even see PYTHONUTF8.
+PYTHON = [sys.executable, "-X", "utf8"]
+
 
 def history(seed: int, commits: int = 25) -> list[cg.Snapshot]:
     """A random linear history with attributes and occasional timestamps."""
@@ -213,7 +217,7 @@ class CommitIds(RepoTest):
         )
         here = str(pathlib.Path(__file__).resolve().parent)
         out = subprocess.run(
-            [sys.executable, "-c", script, "3", here], capture_output=True, text=True, check=True
+            [*PYTHON, "-c", script, "3", here], capture_output=True, encoding="utf-8", check=True
         ).stdout.strip()
         self.assertEqual(out, history(3)[-1].commit_id)
 
@@ -597,10 +601,10 @@ class Transactions(RepoTest):
         workers, rounds = 4, 6
         procs = [
             subprocess.Popen(
-                [sys.executable, "-c", script, str(repo.path), str(w), str(rounds)],
+                [*PYTHON, "-c", script, str(repo.path), str(w), str(rounds)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                encoding="utf-8",
             )
             for w in range(workers)
         ]
@@ -786,12 +790,12 @@ class RemoteReplication(RepoTest):
         local = self.repo("local")
         with local.transaction("main", message="hello") as g:
             g.add_node("x")
-        command = [sys.executable, "-I", "-m", "chronograph", "serve"]
+        command = [*PYTHON, "-I", "-m", "chronograph", "serve"]
         proc = subprocess.Popen(
             [*command, str(path), "--init"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
             env=dict(os.environ, CHRONOGRAPH_TOKEN="cli-token"),
         )
         try:
@@ -808,12 +812,12 @@ class RemoteReplication(RepoTest):
         self.assertIn("a token is required", err)
         self.assertEqual(cg.Repository(path).get_ref("main"), local.get_ref("main"))
         missing = subprocess.run(
-            [*command, str(self.root / "missing")], capture_output=True, text=True, timeout=60, check=False
+            [*command, str(self.root / "missing")], capture_output=True, encoding="utf-8", timeout=60, check=False
         )
         self.assertEqual(missing.returncode, 1, missing.stderr)
         self.assertIn("not a chronograph repository", missing.stderr)
         port = subprocess.run(
-            [*command, str(path), "--port", "70000"], capture_output=True, text=True, timeout=60, check=False
+            [*command, str(path), "--port", "70000"], capture_output=True, encoding="utf-8", timeout=60, check=False
         )
         self.assertEqual(port.returncode, 2, port.stderr)
 
@@ -878,9 +882,9 @@ class RemoteReplication(RepoTest):
             """
         )
         child = subprocess.run(
-            [sys.executable, "-I", "-c", script, str(origin.path), str(local.path)],
+            [*PYTHON, "-I", "-c", script, str(origin.path), str(local.path)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=120,
             check=False,
         )
@@ -924,10 +928,10 @@ class RemoteReplication(RepoTest):
         with origin.serve(token="k") as server:
             procs = [
                 subprocess.Popen(
-                    [sys.executable, "-c", script, server.url, str(self.root / f"w{w}"), str(w), str(rounds)],
+                    [*PYTHON, "-c", script, server.url, str(self.root / f"w{w}"), str(w), str(rounds)],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
+                    encoding="utf-8",
                 )
                 for w in range(workers)
             ]
@@ -1102,10 +1106,10 @@ class Failures(RepoTest):
             """
         )
         child = subprocess.run(
-            [sys.executable, "-I", "-c", script, str(self.root / "b")],
+            [*PYTHON, "-I", "-c", script, str(self.root / "b")],
             cwd=self.root / "a",
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=120,
             check=False,
         )

@@ -300,6 +300,8 @@ Versioned knowledge graphs, live queries and exact optimization
   list or dict again and again gave the answer to another program (#387).
 - `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
   `StopIteration`, because it no longer had the version it goes back to at the end (#385).
+- The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they
+  give their child processes the encoding they read (#423).
 
 ## 0.4.0 — unreleased
 
