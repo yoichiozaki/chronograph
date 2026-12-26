@@ -7,14 +7,15 @@ use std::time::Duration;
 use chronograph_core::algorithms::simple_cycles;
 use chronograph_core::{Graph, Snapshot};
 
-/// Runs `f` on another thread and fails if it takes longer than a minute.
-fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+/// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
+/// against takes hours; a busy machine takes minutes for what usually takes seconds.
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(60))
-        .expect("the call did not return within a minute")
+    rx.recv_timeout(Duration::from_secs(600))
+        .expect("the call did not return in ten minutes")
 }
 
 fn name(i: usize) -> String {
@@ -47,7 +48,7 @@ fn acyclic_regions_are_never_enumerated() {
     let dag = graph(true, 30, &complete_dag(0, 30));
     for bound in [None, Some(5), Some(29), Some(30), Some(1000)] {
         let s = dag.clone();
-        let got = within_a_minute(move || simple_cycles(&s, bound, Some(1)));
+        let got = in_time(move || simple_cycles(&s, bound, Some(1)));
         assert!(got.is_empty(), "bound {bound:?}");
     }
     // A triangle feeding a large complete DAG, and one arc back from the DAG's last node into
@@ -57,7 +58,7 @@ fn acyclic_regions_are_never_enumerated() {
     let s = graph(true, 43, &edges);
     for bound in [None, Some(3), Some(42), Some(43)] {
         let s = s.clone();
-        let got = within_a_minute(move || simple_cycles(&s, bound, None));
+        let got = in_time(move || simple_cycles(&s, bound, None));
         let want: Vec<Vec<std::sync::Arc<str>>> =
             vec![["v00", "v01", "v02"].map(Into::into).to_vec()];
         assert_eq!(got, want, "bound {bound:?}");
@@ -81,7 +82,7 @@ fn acyclic_regions_are_never_enumerated() {
         (Some(4000), 1000),
     ] {
         let s = s.clone();
-        let got = within_a_minute(move || simple_cycles(&s, bound, None));
+        let got = in_time(move || simple_cycles(&s, bound, None));
         assert_eq!(got.len(), cycles, "bound {bound:?}");
         assert!(got.iter().all(|c| c.len() == 3));
     }

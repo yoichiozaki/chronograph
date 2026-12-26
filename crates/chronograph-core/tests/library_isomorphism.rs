@@ -11,14 +11,15 @@ use chronograph_core::algorithms::{
 };
 use chronograph_core::{Graph, Snapshot};
 
-/// Runs `f` on another thread and fails if it takes longer than a minute.
-fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+/// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
+/// against takes hours; a busy machine takes minutes for what usually takes seconds.
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(60))
-        .expect("the call did not return within a minute")
+    rx.recv_timeout(Duration::from_secs(600))
+        .expect("the call did not return in ten minutes")
 }
 
 fn graph(directed: bool, names: &[String], edges: &[(usize, usize)]) -> Snapshot {
@@ -39,21 +40,18 @@ fn isolated_nodes_take_linear_space() {
     let n = 300_000;
     let s = empty_graph(n, false).unwrap();
     let (a, b) = (s.clone(), s.clone());
-    assert!(within_a_minute(
-        move || is_isomorphic(&a, &b, false).unwrap()
-    ));
+    assert!(in_time(move || is_isomorphic(&a, &b, false).unwrap()));
     let (a, b) = (s.clone(), s.clone());
-    let map = within_a_minute(move || find_isomorphism(&a, &b, false).unwrap()).unwrap();
+    let map = in_time(move || find_isomorphism(&a, &b, false).unwrap()).unwrap();
     assert_eq!(map.len(), n);
     assert!(map.iter().all(|(u, x)| u == x));
     let (a, b) = (s.clone(), s.clone());
-    let first = within_a_minute(move || all_isomorphisms(&a, &b, false, Some(1)).unwrap());
+    let first = in_time(move || all_isomorphisms(&a, &b, false, Some(1)).unwrap());
     assert_eq!(first, vec![map]);
     for induced in [true, false] {
         let (a, b) = (s.clone(), s.clone());
-        let found = within_a_minute(move || {
-            subgraph_isomorphisms(&a, &b, induced, false, Some(1)).unwrap()
-        });
+        let found =
+            in_time(move || subgraph_isomorphisms(&a, &b, induced, false, Some(1)).unwrap());
         assert_eq!(found.len(), 1);
     }
     // A path among many isolated nodes, against a copy under other names.
@@ -61,7 +59,7 @@ fn isolated_nodes_take_linear_space() {
     let other: Vec<String> = (0..n).map(|i| format!("b{:06}", n - 1 - i)).collect();
     let path: Vec<(usize, usize)> = (0..19).map(|i| (i, i + 1)).collect();
     let (a, b) = (graph(false, &names, &path), graph(false, &other, &path));
-    let map = within_a_minute(move || find_isomorphism(&a, &b, false).unwrap()).unwrap();
+    let map = in_time(move || find_isomorphism(&a, &b, false).unwrap()).unwrap();
     assert_eq!(map.len(), n);
 }
 

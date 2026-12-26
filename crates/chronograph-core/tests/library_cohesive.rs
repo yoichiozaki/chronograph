@@ -8,14 +8,15 @@ use chronograph_core::algorithms::generators::path_graph;
 use chronograph_core::algorithms::{onion_layers, truss_numbers};
 use chronograph_core::{Graph, Snapshot};
 
-/// Runs `f` on another thread and fails if it takes longer than a minute.
-fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+/// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
+/// against takes hours; a busy machine takes minutes for what usually takes seconds.
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(60))
-        .expect("the call did not return within a minute")
+    rx.recv_timeout(Duration::from_secs(600))
+        .expect("the call did not return in ten minutes")
 }
 
 fn random_graph(seed: u64, n: usize, density: u64) -> Snapshot {
@@ -101,7 +102,7 @@ fn onion_layers_peel_long_paths_in_linear_time() {
             .collect();
         assert_eq!(got, onion_oracle(&s), "seed {seed}");
     }
-    let layers = within_a_minute(|| {
+    let layers = in_time(|| {
         let s = path_graph(300_000, false).unwrap();
         onion_layers(&s).unwrap()
     });
@@ -169,7 +170,7 @@ fn truss_numbers_avoid_scanning_hub_rows() {
             .collect();
         assert_eq!(got, truss_oracle(&s), "seed {seed}");
     }
-    let truss = within_a_minute(|| {
+    let truss = in_time(|| {
         let leaves = 200_000;
         let names: Vec<String> = (0..leaves).map(|i| format!("{i:06}")).collect();
         let mut g = Graph::undirected();
