@@ -298,7 +298,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     move a ref only to a descendant of its current commit; divergence is resolved explicitly by a
     merge into the remote tip or a rebase onto it, then pushed again. A merge commit keeps a single
     parent (`ours`) as everywhere else in Chronograph, so the merged result is a fast-forward
-    exactly when `ours` is the remote tip. Rejected: implicit merges during push (conflicts would
+    exactly when `ours` is the remote tip (changed by 97: a merge of the remote tip is one, too).
+    Rejected: implicit merges during push (conflicts would
     surface on the remote side) and multi-parent commits (every history walk, `as_of` and index
     move relies on a single parent chain).
 53. **Parallel edges are records on a projected edge.** A multigraph stores each pair's parallel
@@ -1128,8 +1129,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       measurement, and every version's metadata grew by one pointer. `Drop` unlinks parents and
       merge records iteratively; 250,000 nested merges are searched and dropped on a 256 KiB
       stack (release-mode stress test).
-    - **Not persisted.** The record is not part of the commit ID, the snapshot format or a
-      repository's objects: storing it would change the ID of every merge commit and the
+    - **Not persisted** (changed by 97). The record is not part of the commit ID, the snapshot
+      format or a repository's objects: storing it would change the ID of every merge commit and the
       repository format. A history rebuilt from objects has no merge records, and its merged-in
       commits are undone with `apply_diff(diff(commit, parent))`, the same change set.
     - Rejected: a rule on content ("any commit of the lineage whose changes are present"), which
@@ -1820,3 +1821,45 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       snapshot of the closure per version in a lineage of its own (it writes the entailments twice and
       needs the same difference to be made), and class membership through the reasoner's class-level
       relations (they answer for classes, not for paths).
+97. **A repository keeps both sides of a merge (issues #461, #269).** What a merge had merged was
+    known in memory only (decision 73). After a reload, and on every other machine, `revert` refused
+    the commits that had come in with it, and those commits were not even stored.
+    - **The record is a part of the commit.** The object of a merge holds the ID of the merged
+      version beside that of its parent. So the commit ID covers both histories, a record cannot be
+      lost, added or exchanged unnoticed, and equal merges have equal IDs everywhere.
+    - **Only merges change.** Their objects have a format of their own, which programs that know
+      only the first one refuse instead of misreading. Every other object keeps its bytes and its
+      ID, and so do the merges that 0.4 stored: ordinary commits, whose merged side nobody knows any
+      more. The marker of the repository stays, too, so 0.4 can work on a repository without new
+      merges.
+    - **A history is everything that both links lead to**, for all that a repository does. `store`
+      writes it, also a merged side that nobody had stored; `log`, `is_ancestor`, collections,
+      clones and pushes go by it. A stored commit still implies its whole history, without a third
+      state between present and missing. In memory a version keeps one parent. Indexes, `as_of`,
+      diffs and merge bases follow the parents, so a merge changes no result there.
+    - **A fast-forward loses nothing**, and that is all it means. A ref can move to every commit
+      whose history holds its own, whichever side of a merge it is on. `publish` in turn replays
+      only what the tip does not hold on either side.
+    - **One version per commit in a handle.** The same change made twice on one version gives one
+      commit and two versions, and a history can hold both. A handle remembers a version only if
+      everything it contains loads as the version that it contains. Otherwise the common ancestor of
+      two loaded versions, and so the result of their merge, would depend on what the handle had
+      seen before. The model test found that, in about one of a hundred random histories.
+    - **A shorter history drops the branches that began before its root.** `compact_ref` makes
+      younger ones again, with their merges. A link to an older one would keep the whole old history
+      alive, which is what the operation is there to end. For the same reason a version made by
+      `without_history` has no record, also when it takes over the content of a merge.
+    - **A page of a listing goes on from several commits at once**, the nearest first. After a merge
+      a history has several open ends, and one request for each would mean one request per merge. In
+      a simulation of 200,000 commits with up to 2,000 parallel lines this took 56 to 116 pages,
+      against 55 for a single line. The server keeps nothing between requests, so pages can overlap;
+      a client bounds how much.
+    - **Clients say which objects they read**, and a server lists the parents alone to those that do
+      not say it. Without merges, old and new programs understand each other in both directions; the
+      object of a merge ends the exchange with an error about its format.
+    - Rejected: a record beside the object, in a file or a ref of its own (the IDs of merges would
+      have stayed, but two repositories could disagree about the same commit, and every transfer and
+      collection would have to treat a second kind of data); storing the ID of the merged version
+      without its commits (a revert would fail exactly where it is needed, on another machine); a
+      new format of the whole repository (it locks out 0.4 where nothing has changed for it); two
+      parents in memory (decision 73).

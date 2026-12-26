@@ -127,8 +127,10 @@ fn child_nested_merges_on_small_stack() {
                 // Each merge commit is owned only by the next merge's record of it.
                 tip = merge(&base.branch().commit(""), &tip, "").unwrap();
             }
-            // Finding the first commit walks every merge record (iteratively).
+            // Finding the first commit walks every merge record (iteratively), and so does the
+            // ID of the last one, which covers them all.
             let undone = revert(&tip, first.version_id(), "undo").unwrap();
+            assert_ne!(tip.commit_id(), undone.commit_id());
             assert_eq!(undone.parent_id(), Some(tip.version_id()));
             drop((g, base, first, undone));
             drop(tip); // the last owner of a chain of n merge records

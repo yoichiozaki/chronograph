@@ -328,8 +328,9 @@ assert not cg.revert(with_kobe, kobe.version_id).has_node("Kobe")               
 
 `rebase(snapshot, onto)` replays commits on another base; a commit that does not apply raises
 `ReplayConflictError` with its `version_id` and `conflicts`. `revert(snapshot, version_id,
-message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it
-(the merge commit records the version it merged); any other commit raises `LineageError`
+message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it (the
+merge commit records the version it merged, also in a
+[repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
 ([corrections](semantics.md#corrections-rebase-amend-and-revert)).
 
 ## Shortest paths: `sssp` and `Paths`
@@ -942,13 +943,25 @@ with tempfile.TemporaryDirectory() as tmp:
     short = repo.compact_ref("main", keep_last=2)              # a root and the last two commits
     assert [c.message for c in repo.log(short.commit_id)] == ["toll", "close Kyoto", "Nara"]
     assert len(repo.gc(min_age_seconds=0).removed) == 6        # the trial and the old history
+
+    work = short.branch()
+    work.add_node("Uji")
+    uji = work.commit("Uji")
+    with repo.transaction("main", message="Kobe") as work:
+        work.add_node("Kobe")
+    both = cg.merge(repo.checkout("main"), uji, "merge Uji")
+    repo.publish("main", both, base=repo.get_ref("main"))
+    again = cg.Repository(repo.path)                           # what was merged is stored with it
+    assert again.log(both.commit_id)[-1].merged == uji.commit_id
+    unwanted = again.load(uji.commit_id).version_id
+    assert not cg.revert(again.checkout("main"), unwanted).has_node("Uji")
 ```
 
 | Member | Description |
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
-| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history (returns the commit ID); load a version, verifying every object. |
-| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `message`, `timestamp`), oldest first; ancestry of stored commits. |
+| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object. |
+| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
 | `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`). `RefConflictError` if the ref was deleted meanwhile. |

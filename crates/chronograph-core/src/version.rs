@@ -229,6 +229,39 @@ impl CommitDelta {
         self.attrs.as_ref().map_or(&[], |a| &a.1)
     }
 
+    /// The delta that leads back: every change from its result to what was there before.
+    pub(crate) fn inverse(&self) -> Self {
+        let nodes = self.nodes.iter().map(|c| NodeChange {
+            before: c.after,
+            after: c.before,
+            ..*c
+        });
+        let edges = self.edges.iter().map(|c| EdgeChange {
+            before: c.after,
+            after: c.before,
+            ..*c
+        });
+        let node_attrs = self.node_attrs().iter().map(|c| NodeAttrChange {
+            node: c.node,
+            key: c.key.clone(),
+            before: c.after.clone(),
+            after: c.before.clone(),
+        });
+        let edge_attrs = self.edge_attrs().iter().map(|c| EdgeAttrChange {
+            u: c.u,
+            v: c.v,
+            key: c.key.clone(),
+            before: c.after.clone(),
+            after: c.before.clone(),
+        });
+        CommitDelta::new(
+            nodes.collect(),
+            edges.collect(),
+            node_attrs.collect(),
+            edge_attrs.collect(),
+        )
+    }
+
     /// Heap bytes of the change lists (attribute keys and values excluded).
     pub(crate) fn heap_bytes(&self) -> usize {
         let attrs = self.attrs.as_ref().map_or(0, |a| {
@@ -274,8 +307,9 @@ pub(crate) struct VersionMeta {
     pub(crate) depth: u64,
     pub(crate) parent: Option<Arc<VersionMeta>>,
     /// For a merge commit, the version it merged (`theirs` of [`crate::merge`]); `None` for
-    /// other commits. Not a parent: ancestry, paths, diffs and commit IDs follow `parent` only,
-    /// and [`contained`] follows both to find the commits a merge brought in.
+    /// other commits. It shares an ancestor with `parent`. Not a parent: ancestry, paths and diffs
+    /// follow `parent` only. [`contained`] follows both to find the commits a merge brought in, and
+    /// so do commit IDs and repositories (see `repo`).
     pub(crate) merged: Option<Arc<VersionMeta>>,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
@@ -397,7 +431,7 @@ pub(crate) fn is_descendant(from: &VersionMeta, to: &VersionMeta) -> bool {
 /// sides since the common ancestor, `O(depth(a) + depth(b) - 2 * depth(lca))`. Without one, it
 /// ends at a root and visits none that is older than this root, so the history of a version that
 /// [`crate::Snapshot::without_history`] cut off is not searched for what came after.
-fn walk_back<'a>(
+pub(crate) fn walk_back<'a>(
     a: &'a VersionMeta,
     b: &'a VersionMeta,
     mut passed: impl FnMut(bool, &'a VersionMeta),
@@ -509,12 +543,12 @@ pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&Versio
             if cur.seq == version.seq {
                 return Some(cur);
             }
-            if let Some(m) = cur.merged.as_deref()
+            if let Some(m) = &cur.merged
                 && m.seq >= version.seq
             {
                 frontier.push(Newest(m));
             }
-            if let Some(p) = cur.parent.as_deref()
+            if let Some(p) = &cur.parent
                 && p.seq >= version.seq
             {
                 if frontier.peek().is_none_or(|Newest(top)| top.seq <= p.seq) {
@@ -528,12 +562,56 @@ pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&Versio
     }
 }
 
+/// The versions that `tip` contains (see [`contained`]), newest first and each once, so that every
+/// one comes before those it links to. The walk does not go past the versions for which `stop`
+/// holds and leaves them out. `O(r log w)` for the `r` versions visited and a frontier of `w` of
+/// them.
+pub(crate) fn contained_until(
+    tip: &Arc<VersionMeta>,
+    mut stop: impl FnMut(&VersionMeta) -> bool,
+) -> Vec<&Arc<VersionMeta>> {
+    let mut found = Vec::new();
+    let mut frontier = BinaryHeap::from([Newest(tip)]);
+    // A version reached through several links comes out once per link, in a row.
+    let mut last = None;
+    while let Some(Newest(version)) = frontier.pop() {
+        if last.replace(version.seq) == Some(version.seq) || stop(version) {
+            continue;
+        }
+        found.push(version);
+        let links = [&version.parent, &version.merged];
+        frontier.extend(links.into_iter().flatten().map(Newest));
+    }
+    found
+}
+
+/// Whether the histories of `versions` begin at one root. Visits the versions between them and
+/// their lowest common ancestor, each once: `O(r log k)` for `r` such versions and `k` given ones.
+pub(crate) fn have_one_root<'a>(versions: impl Iterator<Item = &'a Arc<VersionMeta>>) -> bool {
+    let mut frontier: BinaryHeap<Newest> = versions.map(Newest).collect();
+    while let Some(Newest(version)) = frontier.pop() {
+        match (frontier.peek(), &version.parent) {
+            (None, _) => break,
+            // A version that several others descend from comes out once for each, in a row.
+            (Some(Newest(next)), _) if Arc::ptr_eq(next, version) => {}
+            (_, Some(parent)) => frontier.push(Newest(parent)),
+            (_, None) => return false,
+        }
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+    }
+    true
+}
+
 /// The versions that `tip` keeps alive and `base` does not, newest first and each once: those that
 /// parent links and merge records lead to from `tip` but not from `base`. Every link leads to an
 /// older version, so when a version is visited, all links to it have been followed and it is known
 /// whether one of them came from `base`. The walk ends when `base` holds everything left:
 /// `O(r log w)` for the `r` versions visited and a frontier of `w` of them.
-pub(crate) fn kept_beyond<'a>(tip: &'a VersionMeta, base: &'a VersionMeta) -> Vec<&'a VersionMeta> {
+pub(crate) fn kept_beyond<'a>(
+    tip: &'a Arc<VersionMeta>,
+    base: &'a Arc<VersionMeta>,
+) -> Vec<&'a Arc<VersionMeta>> {
     let mut kept = Vec::new();
     let mut frontier = BinaryHeap::from([(Newest(tip), false), (Newest(base), true)]);
     // Entries of the frontier that only links from `tip` led to.
@@ -561,7 +639,7 @@ pub(crate) fn kept_beyond<'a>(tip: &'a VersionMeta, base: &'a VersionMeta) -> Ve
 }
 
 /// A version of one lineage ordered by its sequence number, that is by creation order.
-struct Newest<'a>(&'a VersionMeta);
+struct Newest<'a>(&'a Arc<VersionMeta>);
 
 impl PartialEq for Newest<'_> {
     fn eq(&self, other: &Self) -> bool {

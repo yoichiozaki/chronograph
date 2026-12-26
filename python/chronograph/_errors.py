@@ -381,8 +381,8 @@ class RefConflictError(InvalidValueError):
 
 class NotFastForwardError(InvalidValueError):
     """``push``, ``pull`` or ``clone_to`` would move ref :attr:`name` from :attr:`current` to
-    :attr:`new`, which does not descend from it: the histories diverged. Fetch, merge the local
-    work into the remote tip (or rebase it onto the tip), publish and push again."""
+    :attr:`new`, whose history does not hold it: the histories diverged. Fetch, merge the two (or
+    rebase the local work onto the remote tip), publish and push again."""
 
     @property
     def name(self) -> str:

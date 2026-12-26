@@ -23,7 +23,7 @@ use crate::sha256::{Sha256, hex};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
-    VersionMeta, is_descendant, kept_beyond,
+    VersionMeta, is_descendant, kept_beyond, walk_back,
 };
 
 /// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
@@ -2086,7 +2086,9 @@ impl Snapshot {
     /// The version `target` of this snapshot's history, rebuilt by undoing the commits after it,
     /// newest first, sharing all untouched storage with this snapshot: per commit
     /// `O(changes · log changes)` plus the sizes of the buckets it touches, each rebuilt once.
-    /// `target` must be this version or one of its ancestors.
+    /// If `target` is on another branch (a version merged into this history, say), the commits
+    /// after the lowest common ancestor are undone, and those that lead from there to `target` are
+    /// made again. `target` must share an ancestor with this version.
     pub(crate) fn rewind(&self, target: &Arc<VersionMeta>) -> Snapshot {
         self.rewind_counted(target).0
     }
@@ -2109,15 +2111,20 @@ impl Snapshot {
             merging: None,
             claims: None,
         };
-        let mut cur = &self.inner.meta;
-        while !Arc::ptr_eq(cur, target) {
-            g.undo(&cur.delta, &names);
-            cur = cur
-                .parent
-                .as_ref()
-                .expect("the target version is an ancestor");
+        let mut again = Vec::new();
+        walk_back(&self.inner.meta, target, |of_self, version| {
+            if of_self {
+                g.undo(&version.delta, &names);
+            } else {
+                again.push(version);
+            }
+        })
+        .expect("the target version shares an ancestor with this one");
+        // A delta is complete in both directions, so undoing its inverse makes the commit again.
+        for version in again.into_iter().rev() {
+            g.undo(&version.delta.inverse(), &names);
         }
-        // Undoing restores the content; the bounds are those the version had when committed.
+        // This restores the content; the bounds are those the version had when committed.
         g.state.bound = target.bound;
         g.state.weight_bound = target.weight_bound;
         let snapshot = Snapshot {
@@ -2945,8 +2952,8 @@ impl Snapshot {
                 }
             });
         if other.is_ancestor_of(self) {
-            let kept = kept_beyond(self.meta(), other.meta());
-            f.history_bytes = kept.into_iter().map(history_bytes).sum();
+            let kept = kept_beyond(&self.inner.meta, &other.inner.meta);
+            f.history_bytes = kept.into_iter().map(|v| history_bytes(v)).sum();
         }
         f
     }

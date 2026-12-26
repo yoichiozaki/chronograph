@@ -154,7 +154,8 @@ pub enum Error {
         /// The commit found.
         actual: Option<String>,
     },
-    /// Moving a ref would drop commits: the new commit does not descend from the current one.
+    /// Moving a ref would drop commits: the history of the new commit does not hold the current
+    /// one.
     NotFastForward {
         /// The ref name.
         name: String,

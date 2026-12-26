@@ -1,16 +1,19 @@
 //! Durable repositories: content-addressed commit IDs, store and load across handles,
-//! compare-and-swap refs under contention, corruption detection and replication.
+//! compare-and-swap refs under contention, corruption detection, replication and the histories of
+//! merges.
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, GcOptions, GcReport, Graph, Remote, Repository, Snapshot, Value, diff, merge,
+    CommitId, Error, GcOptions, GcReport, Graph, Remote, RemoteRepository, Repository,
+    RepositoryServer, Snapshot, Value, VersionId, common_ancestor, diff, merge, merge_at, rebase,
+    revert,
 };
 use common::Rng;
 
@@ -1874,4 +1877,752 @@ fn compacting_loses_no_concurrent_update() {
     let tip = repo.checkout("main").unwrap();
     assert_eq!(counter(&tip), 121);
     assert!(repo.compact_ref("main", 0).unwrap().depth() == 0);
+}
+
+/// Three versions: a base with the nodes a, b and c, and two branches of it that add the edges
+/// (a, b) and (b, c).
+fn two_branches() -> [Snapshot; 3] {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let base = g.commit("base");
+    let ours = commit(&base, "ours", |g| g.add_edge("a", "b", 1).unwrap());
+    let theirs = commit(&base, "theirs", |g| g.add_edge("b", "c", 1).unwrap());
+    [base, ours, theirs]
+}
+
+fn fresh(repo: &Repository) -> Repository {
+    Repository::open(repo.path()).unwrap()
+}
+
+/// The reproduction of issue #461: the repository learns of `theirs` only through the merge, and
+/// whoever loads the merge knows it only from the repository.
+#[test]
+fn what_a_merge_brought_in_can_be_reverted_after_a_reload() {
+    let tmp = TempDir::new("merged");
+    let [_, ours, theirs] = two_branches();
+    let merged = merge(&ours, &theirs, "merge").unwrap();
+    let undone = revert(&merged, theirs.version_id(), "undo").unwrap();
+    assert_eq!(undone.edges(), [("a".into(), "b".into(), 1)]);
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    repo.publish("main", &merged, None).unwrap();
+    let copy = repo.clone_to(tmp.path("copy")).unwrap();
+    for stored in [&repo, &copy] {
+        for theirs_first in [true, false] {
+            let handle = fresh(stored);
+            if theirs_first {
+                handle.load(theirs.commit_id()).unwrap();
+            }
+            let tip = handle.checkout("main").unwrap();
+            let side = handle.load(theirs.commit_id()).unwrap();
+            assert_eq!(side.to_bytes(), theirs.to_bytes());
+            let again = revert(&tip, side.version_id(), "undo").unwrap();
+            assert_eq!(again.commit_id(), undone.commit_id());
+        }
+    }
+    // The handle that stored the merge remembers the versions that it was given.
+    let side = repo.load(theirs.commit_id()).unwrap();
+    assert!(side.same_version(&theirs));
+    assert_eq!(side.to_bytes(), theirs.to_bytes());
+}
+
+/// The IDs in this test were recorded with a build that did not keep what a merge merged.
+#[test]
+fn only_the_objects_of_merges_have_a_new_format() {
+    let tmp = TempDir::new("format-2");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let [base, ours, theirs] = two_branches();
+    let merged = merge(&ours, &theirs, "merge").unwrap();
+    // To such a build, a merge was a commit with these changes.
+    let plain = commit(&ours, "merge", |g| g.add_edge("b", "c", 1).unwrap());
+    assert_eq!(
+        [&base, &ours, &theirs, &plain].map(|s| s.commit_id().to_string()),
+        [
+            "2f327e1f6b03b2d70eb6cdb055da763080206f28f192f6af31b73816fbae5644",
+            "e4ab7e9699efd79364c6545904052ed58a5fa47fdeec26294ab5060f5a64034f",
+            "9464d10a777748be2b91d5622a7afa5d67d07b2a4f4ce8f83f4d614c47b30f05",
+            "2ee36409e6e0f982fe28f352404e201c01b264941f28cc302b5b7038995e65fd",
+        ]
+    );
+    let object = |s: &Snapshot| {
+        let id = repo.store(s).unwrap();
+        std::fs::read(object_file(&repo, id)).unwrap()
+    };
+    let (old, new) = (object(&plain), object(&merged));
+    let ours = ours.commit_id();
+    assert_eq!(old[..11], *b"CHRCOMIT\x01\x00\x01");
+    assert_eq!(old[11..43], *ours.as_bytes());
+    let mut expected = b"CHRCOMIT\x02\x00\x02".to_vec();
+    expected.extend(ours.as_bytes());
+    expected.extend(theirs.commit_id().as_bytes());
+    expected.extend(&old[43..]);
+    assert_eq!(new, expected);
+    // The old object still loads, and nobody knows what was merged there.
+    let handle = fresh(&repo);
+    let loaded = handle.load(plain.commit_id()).unwrap();
+    assert_eq!(loaded.to_bytes(), merged.to_bytes());
+    let side = handle.load(theirs.commit_id()).unwrap();
+    assert!(matches!(
+        revert(&loaded, side.version_id(), "undo"),
+        Err(Error::NotInHistory { .. })
+    ));
+    let links = |id| handle.log(id).unwrap().pop().map(|c| (c.parent, c.merged));
+    assert_eq!(links(plain.commit_id()), Some((Some(ours), None)));
+    assert_eq!(
+        links(merged.commit_id()),
+        Some((Some(ours), Some(theirs.commit_id())))
+    );
+}
+
+/// A version, with the numbers of the versions that the test made it on and merged into it.
+struct Made {
+    version: Snapshot,
+    parent: Option<usize>,
+    merged: Option<usize>,
+}
+
+impl Made {
+    fn id(&self) -> CommitId {
+        self.version.commit_id()
+    }
+
+    fn links(&self) -> impl Iterator<Item = usize> {
+        [self.parent, self.merged].into_iter().flatten()
+    }
+}
+
+/// A random history of about `steps` commits: on any version, merges of any two versions (of
+/// merges, of ancestors, back and forth), and branches with merges that are rebased.
+fn merged_history(rng: &mut Rng, steps: usize) -> Vec<Made> {
+    let ids = ["a", "b", "c", "d"];
+    let mut g = Graph::new(rng.below(2) == 0);
+    g.add_nodes(ids).unwrap();
+    let mut made = vec![Made {
+        version: g.commit_at("root", 0).unwrap(),
+        parent: None,
+        merged: None,
+    }];
+    while made.len() < steps {
+        let i = made.len();
+        // Mostly recent versions, so that the histories get deep.
+        let mut any = || {
+            let last = i as u64;
+            (last - 1 - rng.below(last.min(6)).max(rng.below(last) / 3)) as usize
+        };
+        let (from, other) = (any(), any());
+        match rng.below(8) {
+            0..4 => {
+                let mut w = made[from].version.branch();
+                for _ in 0..1 + rng.below(3) {
+                    let (u, v) = (*rng.pick(&ids), *rng.pick(&ids));
+                    let _ = match rng.below(9) {
+                        0 => w.add_node(u),
+                        1 => w.remove_node(u),
+                        2..5 => w.add_edge(u, v, rng.below(3)),
+                        5 => w.remove_edge(u, v),
+                        6 => w.set_weight(u, v, rng.below(3)),
+                        7 => w.set_edge_attr(u, v, &format!("e{}", rng.below(4)), 1i64),
+                        _ => w.set_node_attr(u, &format!("n{}", rng.below(4)), rng.below(2) as i64),
+                    };
+                }
+                made.push(Made {
+                    version: w.commit(&format!("commit {i}")),
+                    parent: Some(from),
+                    merged: None,
+                });
+            }
+            4..7 => {
+                let (ours, theirs) = (&made[from].version, &made[other].version);
+                let message = format!("merge {i}");
+                let version = match rng.below(2) {
+                    0 => merge(ours, theirs, &message),
+                    _ => merge_at(ours, theirs, &message, i as i64),
+                };
+                match version {
+                    Ok(version) => made.push(Made {
+                        version,
+                        parent: Some(from),
+                        merged: Some(other),
+                    }),
+                    Err(Error::MergeConflict(_) | Error::InvalidArgument(_)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            _ => {
+                // The commits since the common ancestor, made again on `other`.
+                let line = |mut v: usize| {
+                    let mut line = vec![v];
+                    while let Some(parent) = made[v].parent {
+                        line.push(parent);
+                        v = parent;
+                    }
+                    line
+                };
+                let onto = line(other);
+                let mut path = line(from);
+                path.retain(|v| !onto.contains(v));
+                match rebase(&made[from].version, &made[other].version) {
+                    Ok(tip) => {
+                        let mut parent = other;
+                        let new = tip.timeline().split_off(onto.len());
+                        assert_eq!(new.len(), path.len());
+                        for (&(id, ..), old) in new.iter().zip(path.into_iter().rev()) {
+                            made.push(Made {
+                                version: tip.ancestor(id).unwrap(),
+                                parent: Some(parent),
+                                merged: made[old].merged,
+                            });
+                            parent = made.len() - 1;
+                        }
+                    }
+                    Err(Error::ReplayConflict { .. } | Error::InvalidArgument(_)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+    made
+}
+
+/// What the history of version `v` holds, in the order that `log` promises: the history of its
+/// parent, then that of the version it merged, then `v`, and every commit where it comes first.
+fn holds(made: &[Made], v: usize) -> Vec<usize> {
+    fn visit(made: &[Made], v: usize, seen: &mut HashSet<CommitId>, out: &mut Vec<usize>) {
+        if seen.insert(made[v].id()) {
+            for link in made[v].links() {
+                visit(made, link, seen, out);
+            }
+            out.push(v);
+        }
+    }
+    let mut out = Vec::new();
+    visit(made, v, &mut HashSet::new(), &mut out);
+    out
+}
+
+/// The commits that are stored, by their files.
+fn stored(repo: &Repository) -> BTreeSet<CommitId> {
+    let objects = repo.path().join("objects");
+    let names = files(&objects).into_keys().map(|file| {
+        let name = file.strip_prefix(&objects).unwrap().to_string_lossy();
+        name.replace(['/', '\\'], "").parse().unwrap()
+    });
+    names.collect()
+}
+
+/// What `revert` does, comparable across lineages.
+fn undo(tip: &Snapshot, version: VersionId) -> Result<Snapshot, String> {
+    revert(tip, version, "undo").map_err(|e| match e {
+        Error::NotInHistory { .. } => "not in the history".into(),
+        Error::InvalidArgument(_) => "the root".into(),
+        Error::MergeConflict(conflicts) => format!("{conflicts:?}"),
+        other => panic!("{other}"),
+    })
+}
+
+/// Random histories are moved between two repositories, by directory and over HTTP, while refs
+/// change, handles forget and collections run. At every step the repositories hold exactly the
+/// commits, and move exactly the refs, that the bookkeeping of the test asks for, and what they
+/// load behaves like the versions in memory.
+#[test]
+fn merges_match_a_model_of_histories() {
+    let [
+        mut merges,
+        mut of_merges,
+        mut undone,
+        mut conflicts,
+        mut refused,
+        mut diverged,
+    ] = [0; 6];
+    for seed in 0..12 {
+        let mut rng = Rng::new(461 + seed);
+        let made = merged_history(&mut rng, 32);
+        let held: Vec<Vec<usize>> = (0..made.len()).map(|v| holds(&made, v)).collect();
+        // By their IDs: a commit that is rebased onto its own parent is the same commit.
+        let ids = |v: usize| held[v].iter().map(|&c| made[c].id());
+        let holds = |v: usize, c: usize| ids(v).any(|id| id == made[c].id());
+        let merged = made.iter().filter_map(|m| Some((m.parent?, m.merged?)));
+        for (parent, theirs) in merged {
+            merges += 1;
+            let is_merge = |v: usize| made[v].merged.is_some();
+            of_merges += usize::from(is_merge(parent) || is_merge(theirs));
+        }
+        let tmp = TempDir::new("merges");
+        let repos = ["here", "there"].map(|name| Repository::init(tmp.path(name)).unwrap());
+        let server = RepositoryServer::start(fresh(&repos[1]), "127.0.0.1:0", None).unwrap();
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        // The refs of each repository, and the commits that it stores.
+        let mut refs: [BTreeMap<&str, usize>; 2] = Default::default();
+        let mut objects: [BTreeSet<CommitId>; 2] = Default::default();
+        for step in 0..40 {
+            let context = format!("seed {seed}, step {step}");
+            let name = *rng.pick(&["main", "x", "y"]);
+            let at = rng.below(2) as usize;
+            match rng.below(8) {
+                0..3 => {
+                    let v = rng.below(made.len() as u64) as usize;
+                    let id = repos[at].store(&made[v].version).unwrap();
+                    let old = repos[at].get_ref(name).unwrap();
+                    repos[at].update_ref(name, Some(id), old).unwrap();
+                    refs[at].insert(name, v);
+                    objects[at].extend(ids(v));
+                }
+                k @ 3..7 => {
+                    // From one to the other: fast-forward or not at all, but the commits arrive.
+                    let to = if k < 5 { 1 } else { 0 };
+                    let moved = match k {
+                        3 => repos[0].push(&repos[1], name),
+                        4 => repos[0].push(&remote, name),
+                        5 => repos[0].pull(&repos[1], name),
+                        _ => repos[0].pull(&remote, name),
+                    };
+                    let Some(&new) = refs[1 - to].get(name) else {
+                        assert!(matches!(moved, Err(Error::RefNotFound(_))), "{context}");
+                        continue;
+                    };
+                    objects[to].extend(ids(new));
+                    let old = refs[to].get(name).copied();
+                    if old.is_none_or(|old| holds(new, old)) {
+                        assert_eq!(moved.unwrap(), made[new].id(), "{context}");
+                        refs[to].insert(name, new);
+                    } else {
+                        assert!(
+                            matches!(moved, Err(Error::NotFastForward { .. })),
+                            "{context}: {moved:?}"
+                        );
+                        diverged += 1;
+                    }
+                }
+                _ => {
+                    let reached: BTreeSet<CommitId> =
+                        refs[at].values().flat_map(|&v| ids(v)).collect();
+                    let report = collect(&repos[at]).unwrap();
+                    let removed = objects[at].difference(&reached).copied();
+                    assert_eq!(report.removed, removed.collect::<Vec<_>>(), "{context}");
+                    assert_eq!((report.reachable, report.recent), (reached.len(), 0));
+                    objects[at] = reached;
+                    if rng.below(2) == 0 {
+                        repos[at].forget();
+                    }
+                }
+            }
+            for (repo, objects) in repos.iter().zip(&objects) {
+                assert_eq!(stored(repo), *objects, "{context}");
+            }
+            // Through a handle that remembers some of it.
+            let Some(&tip) = refs[at].values().next() else {
+                continue;
+            };
+            let c = *rng.pick(&held[tip]);
+            let mut order = [tip, c];
+            rng.shuffle(&mut order);
+            let loads = order.map(|v| repos[at].load(made[v].id()).unwrap());
+            for (v, loaded) in order.into_iter().zip(&loads) {
+                assert_eq!(loaded.commit_id(), made[v].id(), "{context}");
+                assert_eq!(loaded.to_bytes(), made[v].version.to_bytes(), "{context}");
+            }
+            let [a, b] = &loads;
+            let (loaded, side) = if order[0] == tip { (a, b) } else { (b, a) };
+            let expected = undo(&made[tip].version, made[c].version.version_id());
+            let actual = undo(loaded, side.version_id());
+            assert_eq!(
+                actual.as_ref().map(Snapshot::commit_id),
+                expected.as_ref().map(Snapshot::commit_id),
+                "{context}"
+            );
+            undone += usize::from(actual.is_ok() && !side.is_ancestor_of(loaded));
+            conflicts += usize::from(actual.is_err());
+        }
+        server.stop();
+        for (repo, refs) in repos.iter().zip(&refs) {
+            let handle = fresh(repo);
+            for (name, &tip) in refs {
+                let log = handle.log(made[tip].id()).unwrap();
+                let entry = |c: usize| {
+                    let (version, link) =
+                        (&made[c].version, |v: Option<usize>| v.map(|v| made[v].id()));
+                    let time = version.timestamp();
+                    let links = (link(made[c].parent), link(made[c].merged));
+                    (made[c].id(), links, version.message().to_string(), time)
+                };
+                let expected: Vec<_> = held[tip].iter().map(|&c| entry(c)).collect();
+                let actual: Vec<_> = (log.into_iter())
+                    .map(|c| (c.id, (c.parent, c.merged), c.message, c.timestamp))
+                    .collect();
+                assert_eq!(actual, expected, "seed {seed}, {name}");
+                let tip_version = handle.checkout(name).unwrap();
+                for _ in 0..8 {
+                    let c = rng.below(made.len() as u64) as usize;
+                    let id = made[c].id();
+                    if !handle.contains(id) {
+                        continue;
+                    }
+                    let inside = holds(tip, c);
+                    assert_eq!(handle.is_ancestor(id, made[tip].id()).unwrap(), inside);
+                    let version = handle.load(id).unwrap().version_id();
+                    let refusal = undo(&tip_version, version).err();
+                    assert_eq!(refusal == Some("not in the history".into()), !inside);
+                    refused += usize::from(!inside);
+                }
+            }
+        }
+    }
+    let counts = [merges, of_merges, undone, conflicts, refused, diverged];
+    eprintln!("merges, of merges, undone, conflicts, refused, diverged: {counts:?}");
+    assert!(counts.iter().all(|&n| n > 20), "{counts:?}");
+}
+
+/// A change that is committed twice is one commit with two versions. Whatever a handle was given
+/// first, the versions that it loads contain each other, and share ancestors, as their commits do.
+#[test]
+fn versions_with_equal_commits_load_as_one() {
+    let tmp = TempDir::new("twins");
+    let root = Graph::directed().commit("root");
+    let [a, b] = [(), ()].map(|()| grow(&root, "twin"));
+    assert!(a.commit_id() == b.commit_id() && !a.same_version(&b));
+    let (x, y) = (grow(&a, "x"), grow(&b, "y"));
+    let joined = merge(&x, &y, "joined").unwrap();
+    let direct = merge(&a, &b, "direct").unwrap();
+    let all = [&a, &b, &x, &y, &joined, &direct];
+    for (n, first) in [&joined, &direct, &x, &y, &a, &b].into_iter().enumerate() {
+        let repo = Repository::init(tmp.path(&n.to_string())).unwrap();
+        for version in [first].into_iter().chain(all) {
+            repo.store(version).unwrap();
+        }
+        // What was given first is there as it was given, unless its two sides go on from two
+        // versions of one commit.
+        let loaded = repo.load(first.commit_id()).unwrap();
+        assert!(loaded.same_lineage(first) && loaded.to_bytes() == first.to_bytes());
+        assert_eq!(loaded.same_version(first), first.message() != "joined");
+        let [twin, x, y] = [&a, &x, &y].map(|v| repo.load(v.commit_id()).unwrap());
+        assert_eq!(common_ancestor(&x, &y), Ok(twin.version_id()));
+        for tip in all {
+            for commit in all {
+                let held = repo.is_ancestor(commit.commit_id(), tip.commit_id());
+                let version = repo.load(commit.commit_id()).unwrap().version_id();
+                let undone = undo(&repo.load(tip.commit_id()).unwrap(), version);
+                let what = format!("{} on {}, {n}", commit.message(), tip.message());
+                assert_eq!(undone.is_ok(), held.unwrap(), "{what}: {undone:?}");
+            }
+        }
+    }
+}
+
+/// The last commits are made again with the branches that began after the new root; branches that
+/// began before it leave nothing but their changes.
+#[test]
+fn a_compacted_ref_keeps_the_branches_that_began_after_its_root() {
+    let (mut kept, mut dropped, mut undone) = (0, 0, 0);
+    for seed in 0..10 {
+        let mut rng = Rng::new(97 + seed);
+        let made = merged_history(&mut rng, 30);
+        let tip = made.len() - 1;
+        for keep in [0, 1, 3, 6] {
+            let parent = |v: &usize| made[*v].parent;
+            let cut = std::iter::successors(Some(tip), parent).nth(keep);
+            let Some(cut) = cut.filter(|&v| made[v].parent.is_some()) else {
+                continue; // Nothing comes before the last commits.
+            };
+            let within = |&v: &usize| std::iter::successors(Some(v), parent).any(|a| a == cut);
+            let short: Vec<Made> = (0..made.len())
+                .map(|v| Made {
+                    version: made[v].version.clone(),
+                    parent: made[v].parent.filter(within).filter(|_| v != cut),
+                    merged: made[v].merged.filter(within).filter(|_| v != cut),
+                })
+                .collect();
+            let expected = holds(&short, tip);
+
+            let tmp = TempDir::new("compact-merges");
+            let repo = Repository::init(tmp.path("r")).unwrap();
+            repo.publish("main", &made[tip].version, None).unwrap();
+            let id = repo.compact_ref("main", keep).unwrap().commit_id();
+            let handle = fresh(&repo);
+            let log = handle.log(id).unwrap();
+            assert_eq!(log.len(), expected.len(), "seed {seed}, keep {keep}");
+            let new = |v: usize| {
+                let equal = |&c: &usize| made[c].id() == made[v].id();
+                log[expected.iter().position(equal).unwrap()].id
+            };
+            let compacted = handle.load(id).unwrap();
+            for (info, &v) in log.iter().zip(&expected) {
+                assert_eq!(info.message, made[v].version.message());
+                assert_eq!(info.parent, short[v].parent.map(new));
+                assert_eq!(info.merged, short[v].merged.map(new));
+                let version = handle.load(info.id).unwrap();
+                assert_eq!(version.content_digest(), made[v].version.content_digest());
+                if v == cut {
+                    assert_eq!(info.timestamp, version.without_history().timestamp());
+                    continue;
+                }
+                assert_eq!(info.timestamp, made[v].version.timestamp());
+                kept += usize::from(info.merged.is_some());
+                dropped += usize::from(info.merged.is_none() && made[v].merged.is_some());
+                // Every commit can still be undone, as before.
+                let content = |r: Result<Snapshot, String>| r.map(|s| s.content_digest());
+                let before = content(undo(&made[tip].version, made[v].version.version_id()));
+                let after = content(undo(&compacted, version.version_id()));
+                assert_eq!(after, before, "seed {seed}, keep {keep}");
+                undone += usize::from(after.is_ok() && !version.is_ancestor_of(&compacted));
+            }
+            // Nothing of the old history is needed any more.
+            collect(&repo).unwrap();
+            assert_eq!(stored(&repo), log.iter().map(|c| c.id).collect());
+        }
+    }
+    let counts = [kept, dropped, undone];
+    assert!(counts.iter().all(|&n| n > 5), "{counts:?}");
+}
+
+/// A version of the same commit in this lineage or, if `other`, in the one of another handle.
+fn version_of(repo: &Repository, version: &Snapshot, other: bool) -> Snapshot {
+    let id = repo.store(version).unwrap();
+    if other {
+        fresh(repo).load(id).unwrap()
+    } else {
+        version.clone()
+    }
+}
+
+/// What a tip has merged is in its history: a publish neither replays it nor brings back what
+/// others have taken back since.
+#[test]
+fn a_publish_never_replays_what_the_tip_has_merged() {
+    for other in [false, true] {
+        let tmp = TempDir::new("publish-held");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let root = Graph::directed().commit("root");
+        let base = Some(repo.publish("main", &root, None).unwrap().commit_id());
+        let first = grow(&root, "first");
+        let main = merge(&grow(&root, "main"), &first, "merge").unwrap();
+        let without = commit(&main, "without", |g| g.remove_node("first").unwrap());
+        let tip = repo.publish("main", &without, base).unwrap();
+        // The writer of the first commit goes on, and still believes that `main` is at the root.
+        let second = grow(&version_of(&repo, &first, other), "second");
+        let out = repo.publish("main", &second, base).unwrap();
+        assert_eq!(out.parent().unwrap().commit_id(), tip.commit_id());
+        assert!(out.has_node("second") && !out.has_node("first"));
+    }
+}
+
+#[test]
+fn a_merge_that_is_replayed_records_the_same_commit() {
+    for other in [false, true] {
+        let tmp = TempDir::new("publish-merge");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let root = Graph::directed().commit("root");
+        let base = Some(repo.publish("main", &root, None).unwrap().commit_id());
+        let side = grow(&root, "side");
+        let mine = merge(&grow(&root, "mine"), &side, "merge").unwrap();
+        let mine = version_of(&repo, &mine, other);
+        repo.publish("main", &grow(&root, "theirs"), base).unwrap();
+        let out = repo.publish("main", &mine, base).unwrap();
+        for handle in [&repo, &fresh(&repo)] {
+            let log = handle.log(out.commit_id()).unwrap();
+            let messages: Vec<&str> = log.iter().map(|c| c.message.as_str()).collect();
+            assert_eq!(messages, ["root", "theirs", "mine", "side", "merge"]);
+            assert_eq!(log[4].merged, Some(side.commit_id()));
+            let version = handle.load(side.commit_id()).unwrap().version_id();
+            let undone = undo(&handle.checkout("main").unwrap(), version).unwrap();
+            assert_eq!(undone.nodes(), ["mine".into(), "theirs".into()]);
+        }
+        // The version that `publish` returns is the one that the handle loads.
+        assert!(repo.checkout("main").unwrap().same_version(&out));
+    }
+}
+
+/// A merge holds both sides, whichever of them is its parent, so a ref at either one can move to
+/// it.
+#[test]
+fn a_ref_can_move_to_a_merge_of_its_commit() {
+    let tmp = TempDir::new("both-sides");
+    let [here, there] = ["here", "there"].map(|n| Repository::init(tmp.path(n)).unwrap());
+    let root = Graph::directed().commit("root");
+    let (ours, theirs) = (grow(&root, "ours"), grow(&root, "theirs"));
+    here.publish("main", &ours, None).unwrap();
+    there.publish("main", &theirs, None).unwrap();
+    let third = there.clone_to(tmp.path("third")).unwrap();
+    assert!(matches!(
+        here.push(&there, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    // What was fetched is merged into the local work, which stays the parent.
+    let fetched = here.load(here.fetch(&there, "main").unwrap()).unwrap();
+    let merged = merge(&here.checkout("main").unwrap(), &fetched, "merge").unwrap();
+    // The writer took the local ref for older than it is: there is nothing to replay all the same.
+    let base = Some(root.commit_id());
+    let published = here.publish("main", &merged, base).unwrap();
+    let id = merged.commit_id();
+    assert_eq!(published.commit_id(), id);
+    assert_eq!(here.push(&there, "main").unwrap(), id);
+    assert_eq!(third.pull(&there, "main").unwrap(), id);
+    assert!(there.is_ancestor(theirs.commit_id(), id).unwrap());
+    // Not the other way round, and not beside it.
+    assert!(!there.is_ancestor(id, theirs.commit_id()).unwrap());
+    there.publish("side", &grow(&theirs, "side"), None).unwrap();
+    here.publish("side", &merged, None).unwrap();
+    assert!(matches!(
+        here.push(&there, "side"),
+        Err(Error::NotFastForward { .. })
+    ));
+    // An update may merge the tip that it was given, but not leave it out.
+    let own = grow(&root, "own");
+    let update = |edit: fn(&Snapshot, &Snapshot) -> Snapshot| {
+        repo_update(&there, |tip| {
+            edit(&there.load(own.commit_id()).unwrap(), tip)
+        })
+    };
+    there.store(&own).unwrap();
+    let updated = update(|own, tip| merge(own, tip, "update").unwrap()).unwrap();
+    assert_eq!(updated.nodes().len(), 3);
+    assert_eq!(there.get_ref("main").unwrap(), Some(updated.commit_id()));
+    let error = update(|own, _| merge(own, &own.parent().unwrap(), "lost").unwrap()).unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+}
+
+/// Updates `main`, which exists.
+fn repo_update(repo: &Repository, edit: impl Fn(&Snapshot) -> Snapshot) -> Result<Snapshot, Error> {
+    repo.update("main", |tip| Ok(edit(tip.unwrap())))
+}
+
+/// Writes the object of a merge `id` whose header names `parent` and `merged`: a corrupted one.
+fn forge_merge(repo: &Repository, id: CommitId, parent: CommitId, merged: CommitId) {
+    let links = [parent, merged].map(|link| *link.as_bytes()).concat();
+    let file = object_file(repo, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, [b"CHRCOMIT\x02\x00\x02".as_slice(), &links].concat()).unwrap();
+}
+
+/// Random headers of merges, some of which lead back to themselves. That two of them lead to the
+/// same commit is no circle.
+#[test]
+fn circles_through_merged_versions_are_detected() {
+    let tmp = TempDir::new("merged-circles");
+    let mut rng = Rng::new(1);
+    let mut counts = [0; 2];
+    for shape in 0..60 {
+        let repo = Repository::init(tmp.path(&format!("{shape}"))).unwrap();
+        let root = repo.store(&Graph::directed().commit("root")).unwrap();
+        let stranger = repo.store(&Graph::directed().commit("stranger")).unwrap();
+        // Up to 13 commits fit on the first page of a transfer; 40 do not.
+        let n = if shape % 10 == 0 {
+            40
+        } else {
+            2 + rng.below(12) as usize
+        };
+        let id = |k: usize| format!("{k:064x}").parse::<CommitId>().unwrap();
+        let target = |k: usize| if k < n { id(k) } else { root };
+        let mut links: Vec<[usize; 2]> = (0..n)
+            .map(|k| [(); 2].map(|()| k + 1 + rng.below((n - k) as u64) as usize))
+            .collect();
+        if rng.below(2) == 0 {
+            let k = rng.below(n as u64) as usize;
+            links[k][rng.below(2) as usize] = rng.below(k as u64 + 1) as usize;
+        }
+        for (k, &[parent, merged]) in links.iter().enumerate() {
+            forge_merge(&repo, id(k), target(parent), target(merged));
+        }
+        // The model: every commit that commit 0 leads to, and whether one leads back to itself.
+        let reach = |from: usize| {
+            let (mut seen, mut next) = (BTreeSet::new(), vec![from]);
+            while let Some(k) = next.pop() {
+                for link in links.get(k).into_iter().flatten() {
+                    if seen.insert(*link) {
+                        next.push(*link);
+                    }
+                }
+            }
+            seen
+        };
+        let reached = reach(0);
+        let mut visited: Vec<usize> = reached.iter().copied().chain([0]).collect();
+        visited.sort();
+        visited.dedup();
+        let circle = visited.iter().any(|&k| reach(k).contains(&k));
+        counts[usize::from(circle)] += 1;
+        let context = format!("{n}: {links:?}");
+        let leads_back = |e: &Error, words: &[&str]| match e {
+            Error::InvalidFormat(m) => words.iter().any(|w| m.contains(w)),
+            _ => false,
+        };
+        let found = repo.is_ancestor(stranger, id(0));
+        repo.update_ref("next", Some(stranger), None).unwrap();
+        let moved = repo.remote_fast_forward("next", id(0));
+        let listed = repo.remote_chain(id(0), 64);
+        repo.update_ref("bad", Some(id(0)), None).unwrap();
+        let other = Repository::init(tmp.path("other")).unwrap();
+        let pushed = repo.push(&other, "bad").unwrap_err();
+        if circle {
+            for error in [found.unwrap_err(), moved.unwrap_err()] {
+                assert!(leads_back(&error, &["leads back"]), "{context}: {error:?}");
+            }
+            assert!(
+                leads_back(&listed.unwrap_err(), &["leads back"]),
+                "{context}"
+            );
+            let words = ["leads back", "comes twice"];
+            assert!(leads_back(&pushed, &words), "{context}: {pushed:?}");
+        } else {
+            assert!(!found.unwrap(), "{context}");
+            assert!(
+                matches!(moved, Err(Error::NotFastForward { .. })),
+                "{context}"
+            );
+            assert_eq!(listed.unwrap().len(), visited.len(), "{context}");
+            assert!(repo.is_ancestor(root, id(0)).unwrap(), "{context}");
+            // Only the contents are wrong then.
+            assert!(
+                leads_back(&pushed, &["does not match its ID"]),
+                "{pushed:?}"
+            );
+        }
+    }
+    assert!(counts.iter().all(|&n| n > 10), "{counts:?}");
+}
+
+/// A load goes along two lines of descent, and what the handle remembers can change in between.
+#[test]
+fn merges_load_while_their_handle_forgets() {
+    let tmp = TempDir::new("forgetful");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let mut main = Graph::directed().commit("root");
+    let mut sides = Vec::new();
+    for k in 0..6 {
+        let side = grow(&main, &format!("side {k}"));
+        main = merge(&grow(&main, &format!("main {k}")), &side, "merge").unwrap();
+        sides.push(side.commit_id());
+    }
+    let tip = repo.publish("main", &main, None).unwrap().commit_id();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let loaders: Vec<_> = (0..3)
+            .map(|k| {
+                let (repo, sides) = (&repo, &sides);
+                s.spawn(move || {
+                    let mut rng = Rng::new(k);
+                    let mut together = 0;
+                    for _ in 0..150 {
+                        let mut ids = [tip, *rng.pick(sides)];
+                        rng.shuffle(&mut ids);
+                        let loads = ids.map(|id| repo.load(id).unwrap());
+                        let [a, b] = &loads;
+                        if a.same_lineage(b) {
+                            let (merged, side) = if ids[0] == tip { (a, b) } else { (b, a) };
+                            undo(merged, side.version_id()).unwrap();
+                            together += 1;
+                        }
+                    }
+                    together
+                })
+            })
+            .collect();
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                repo.forget();
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        });
+        let together: usize = loaders.into_iter().map(|l| l.join().unwrap()).sum();
+        done.store(true, Ordering::Relaxed);
+        assert!(together > 0);
+    });
 }

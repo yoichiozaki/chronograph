@@ -8,20 +8,26 @@
 //!
 //! ```text
 //! magic      8 bytes   "CHRCOMIT"
-//! format     u16       1
-//! kind       u8        0 root, 1 change
-//! parent     32 bytes  the parent's commit ID (changes only)
+//! format     u16       1 for roots and changes, 2 for merges
+//! kind       u8        0 root, 1 change, 2 merge
+//! parent     32 bytes  the parent's commit ID (changes and merges)
+//! merged     32 bytes  the commit ID of the version that was merged (merges only)
 //! message    varint byte length, UTF-8
 //! timestamp  u8 0 (none) or 1 followed by a zigzag varint
 //! payload    root: varint length + the snapshot encoding of the root version (`to_bytes`);
-//!            change: the commit's change set (`GraphDiff`, lists in diff order, names as
-//!            varint-length UTF-8, weights as varints, attribute values as in the snapshot
-//!            format preceded by a presence byte)
+//!            otherwise: the commit's change set relative to its parent (`GraphDiff`, lists in
+//!            diff order, names as varint-length UTF-8, weights as varints, attribute values as
+//!            in the snapshot format preceded by a presence byte)
 //! ```
 //!
-//! The object of a change depends on its parent's ID, so a commit ID identifies the whole
-//! history: equal histories (root content, messages, timestamps and changes) have equal IDs in
-//! every process, and any difference anywhere changes them.
+//! An object names the commits that its commit builds on by their IDs, so a commit ID identifies
+//! the whole history: equal histories (root content, messages, timestamps, changes and merges)
+//! have equal IDs in every process, and any difference anywhere changes them.
+//!
+//! The **history** of a commit, wherever a repository speaks of one, is everything that these
+//! links lead to: the commit, the history of its parent and, for a merge ([`crate::merge`]), the
+//! history of the version it merged. In memory, [`Snapshot::history`] and all that moves along a
+//! line of versions follow the parents alone.
 //!
 //! # Layout
 //!
@@ -35,23 +41,25 @@
 //! ```
 //!
 //! Files are written to a temporary file, synced and renamed into place (on POSIX their directory
-//! is synced as well, and so is the parent of every directory created), and objects are written
-//! ancestors first, each durable before the next, so the presence of an object implies that its
-//! whole history is present. A ref changes only through a compare-and-swap under its lock file,
+//! is synced as well, and so is the parent of every directory created), and an object is written
+//! after those it links to, which are durable by then, so the presence of an object implies that
+//! its whole history is present. A ref changes only through a compare-and-swap under its lock file,
 //! so concurrent writers in different processes never lose an update: [`Repository::publish`]
 //! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
 //! Reading needs no lock. Only [`Repository::gc`] deletes objects, those that no ref reaches; readers
 //! and writers can go on meanwhile.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
+use std::hash::Hash;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::attrs::Value;
@@ -59,18 +67,29 @@ use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rewrite::replay;
+use crate::rewrite::{replay, replay_commit};
 use crate::sha256::{Sha256, hex};
-use crate::version::{VersionId, VersionMeta};
+use crate::version::{
+    VersionMeta, contained, contained_until, have_one_root, lowest_common_ancestor,
+};
 
 mod gc;
 
 pub use gc::{GcOptions, GcReport};
 
 const OBJECT_MAGIC: &[u8; 8] = b"CHRCOMIT";
+/// The format of the objects of roots and changes.
 const OBJECT_FORMAT: u16 = 1;
+/// The format of the objects of merges. Builds that know the first format alone refuse them.
+pub(crate) const MERGE_FORMAT: u16 = 2;
 const KIND_ROOT: u8 = 0;
 const KIND_CHANGE: u8 = 1;
+const KIND_MERGE: u8 = 2;
+/// Where an object says of which kind it is.
+const KIND_AT: usize = 8 + 2;
+const ID_BYTES: usize = 32;
+/// What a change has before its message: magic, format, kind and one ID. A merge has a second ID.
+const HEADER_BYTES: usize = KIND_AT + 1 + ID_BYTES;
 const MARKER: &str = "CHRONOGRAPH-REPOSITORY";
 const MARKER_TEXT: &str = "chronograph repository, format 1\n";
 /// How often [`Repository::publish`] retries after losing a race before giving up.
@@ -137,10 +156,27 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     h.finish()
 }
 
+/// The commits that a commit builds on: its parent (none for a root) and, for a merge, the version
+/// it merged.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Links {
+    pub parent: Option<CommitId>,
+    pub merged: Option<CommitId>,
+}
+
+impl Links {
+    /// The parent, then the version merged.
+    pub(crate) fn iter(self) -> impl DoubleEndedIterator<Item = CommitId> {
+        [self.parent, self.merged].into_iter().flatten()
+    }
+}
+
 impl Snapshot {
     /// The content-addressed ID of this version and its history (see the [`crate::Repository`]
-    /// documentation): equal in every process for equal histories. Computed once per commit and
-    /// cached; the first call on a lineage rebuilds its root version once, `O(changes)`.
+    /// documentation): equal in every process for equal histories. That of a merge covers the
+    /// history of the version it merged, too. Computed once per commit and cached; the first call
+    /// on a lineage rebuilds its root version once, `O(changes)`.
     ///
     /// ```
     /// use chronograph_core::Graph;
@@ -155,62 +191,87 @@ impl Snapshot {
     /// assert_eq!(build().commit_id(), build().commit_id());
     /// ```
     pub fn commit_id(&self) -> CommitId {
-        let mut pending: Vec<&Arc<VersionMeta>> = Vec::new();
-        let mut cur = Some(&self.inner.meta);
-        while let Some(meta) = cur {
-            if meta.commit_id.get().is_some() {
-                break;
-            }
-            pending.push(meta);
-            cur = meta.parent.as_ref();
-        }
+        let tip = &self.inner.meta;
+        // A version comes before those it links to, which have to be identified first.
+        let pending = contained_until(tip, |meta| meta.commit_id.get().is_some());
         for meta in pending.into_iter().rev() {
             let id = sha256(&encode_object(self, meta));
             let _ = meta.commit_id.set(Box::new(id));
         }
-        CommitId(**self.inner.meta.commit_id.get().expect("identified above"))
+        known_id(tip)
     }
 }
 
 fn known_id(meta: &VersionMeta) -> CommitId {
-    CommitId(
-        **meta
-            .commit_id
-            .get()
-            .expect("ancestors are identified first"),
-    )
+    let id = meta.commit_id.get();
+    CommitId(**id.expect("a commit is identified after those it links to"))
 }
 
-/// The newest commit of `a`'s history that `b`'s history holds too, as `a`'s version of it; both
-/// histories must be identified. Commits are compared by their IDs, because one commit can have
-/// several versions: in several lineages, and in one lineage if the same change was committed
-/// twice. `O(depth(a) + depth(b) - 2 * depth(result))`.
-fn newest_shared<'a>(a: &'a VersionMeta, b: &VersionMeta) -> Option<&'a VersionMeta> {
-    let (mut x, mut y) = (a, b);
-    while x.depth > y.depth {
-        x = x.parent.as_deref()?;
+/// The links of commit `meta`, which must lead to identified commits.
+fn known_links(meta: &VersionMeta) -> Links {
+    Links {
+        parent: meta.parent.as_deref().map(known_id),
+        merged: meta.merged.as_deref().map(known_id),
     }
-    while y.depth > x.depth {
-        y = y.parent.as_deref()?;
-    }
-    while known_id(x) != known_id(y) {
-        x = x.parent.as_deref()?;
-        y = y.parent.as_deref()?;
-    }
-    Some(x)
 }
 
-/// The canonical object of commit `meta` of `snapshot`'s lineage; its parent must be identified.
+/// The newest one of `a` and its ancestors whose commit the history of `b` holds, versions that
+/// were merged included; both histories must be identified. Commits are compared by their IDs,
+/// because one commit can have several versions: in several lineages, and in one lineage if the
+/// same change was committed twice. Visits what `b`'s history holds beyond the result, each
+/// version once, and the ancestors of `a` down to where the merged branches among it began.
+fn newest_held<'a>(a: &'a VersionMeta, b: &VersionMeta) -> Option<&'a VersionMeta> {
+    // `a` and its ancestors, as far as they were looked at.
+    let mut line = vec![a];
+    let mut newest: Option<&VersionMeta> = None;
+    let mut visited = HashSet::new();
+    let mut branches = vec![b];
+    while let Some(tip) = branches.pop() {
+        let mut next = Some(tip);
+        while let Some(version) = next
+            && visited.insert(version.seq)
+        {
+            // Equal commits have equally many ancestors.
+            if let Some(back) = a.depth.checked_sub(version.depth) {
+                let back = back as usize;
+                while line.len() <= back {
+                    let parent = line[line.len() - 1].parent.as_deref();
+                    line.push(parent.expect("a version has as many ancestors as its depth"));
+                }
+                if known_id(line[back]) == known_id(version) {
+                    if back == 0 {
+                        return Some(a);
+                    }
+                    // What comes before it on the line is in its history, and nothing in its
+                    // history comes after it.
+                    if newest.is_none_or(|other| other.depth < version.depth) {
+                        newest = Some(line[back]);
+                    }
+                    break;
+                }
+            }
+            branches.extend(version.merged.as_deref());
+            next = version.parent.as_deref();
+        }
+    }
+    newest
+}
+
+/// The canonical object of commit `meta` of `snapshot`'s lineage; the commits it links to must be
+/// identified.
 fn encode_object(snapshot: &Snapshot, meta: &Arc<VersionMeta>) -> Vec<u8> {
+    let links = known_links(meta);
+    let (format, kind) = match links {
+        Links { parent: None, .. } => (OBJECT_FORMAT, KIND_ROOT),
+        Links { merged: None, .. } => (OBJECT_FORMAT, KIND_CHANGE),
+        _ => (MERGE_FORMAT, KIND_MERGE),
+    };
     let mut out = Vec::new();
     out.extend_from_slice(OBJECT_MAGIC);
-    out.extend_from_slice(&OBJECT_FORMAT.to_le_bytes());
-    match &meta.parent {
-        None => out.push(KIND_ROOT),
-        Some(parent) => {
-            out.push(KIND_CHANGE);
-            out.extend_from_slice(known_id(parent).as_bytes());
-        }
+    out.extend_from_slice(&format.to_le_bytes());
+    out.push(kind);
+    for link in links.iter() {
+        out.extend_from_slice(link.as_bytes());
     }
     put_bytes(&mut out, meta.message.as_bytes());
     match meta.timestamp() {
@@ -338,38 +399,57 @@ enum Payload {
 }
 
 struct Object {
-    parent: Option<CommitId>,
+    links: Links,
     message: String,
     timestamp: Option<i64>,
     payload: Payload,
 }
 
-fn decode_object(data: &[u8]) -> Result<Object> {
-    let mut r = Reader::new(data);
+/// Reads an object up to its links. Each kind has one format, so that no commit has two objects.
+fn decode_links(r: &mut Reader<'_>) -> Result<Links> {
     if r.raw(8, "object magic")? != OBJECT_MAGIC {
         return Err(invalid("not a chronograph commit object (bad magic)"));
     }
     let format = r.raw(2, "object format")?;
-    if u16::from_le_bytes([format[0], format[1]]) != OBJECT_FORMAT {
-        return Err(invalid("unsupported commit object format"));
+    let format = u16::from_le_bytes([format[0], format[1]]);
+    if format != OBJECT_FORMAT && format != MERGE_FORMAT {
+        return Err(invalid(format!(
+            "unsupported commit object format {format} (this build reads formats {OBJECT_FORMAT} \
+             and {MERGE_FORMAT})"
+        )));
     }
     let kind = r.byte("object kind")?;
-    let parent = match kind {
-        KIND_ROOT => None,
-        KIND_CHANGE => {
-            let mut id = [0u8; 32];
-            id.copy_from_slice(r.raw(32, "parent ID")?);
-            Some(CommitId(id))
-        }
-        other => return Err(invalid(format!("unknown commit object kind {other}"))),
+    let mut link = |what: &str| -> Result<Option<CommitId>> {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(r.raw(32, what)?);
+        Ok(Some(CommitId(id)))
     };
+    match (format, kind) {
+        (OBJECT_FORMAT, KIND_ROOT) => Ok(Links::default()),
+        (OBJECT_FORMAT, KIND_CHANGE) => Ok(Links {
+            parent: link("parent ID")?,
+            merged: None,
+        }),
+        (MERGE_FORMAT, KIND_MERGE) => Ok(Links {
+            parent: link("parent ID")?,
+            merged: link("ID of the merged version")?,
+        }),
+        _ => Err(invalid(format!(
+            "unknown commit object kind {kind} for format {format}"
+        ))),
+    }
+}
+
+fn decode_object(data: &[u8]) -> Result<Object> {
+    let mut r = Reader::new(data);
+    let links = decode_links(&mut r)?;
     let message = r.text("commit message")?.to_owned();
     let timestamp = match r.byte("timestamp presence")? {
         0 => None,
         1 => Some(unzigzag(r.varint("timestamp")?)),
         other => return Err(invalid(format!("invalid timestamp presence byte {other}"))),
     };
-    let payload = match parent {
+    let payload = match links.parent {
         None => Payload::Root(r.bytes("root content")?.to_vec()),
         Some(_) => Payload::Changes(decode_changes(&mut r)?),
     };
@@ -377,20 +457,107 @@ fn decode_object(data: &[u8]) -> Result<Object> {
         return Err(invalid("trailing bytes after the commit object"));
     }
     Ok(Object {
-        parent,
+        links,
         message,
         timestamp,
         payload,
     })
 }
 
+/// Makes the commit of object `id` again: on `parent`, with `merged` as the version it merged.
+fn remake(
+    id: CommitId,
+    object: Object,
+    parent: Option<Snapshot>,
+    merged: Option<Arc<VersionMeta>>,
+) -> Result<Snapshot> {
+    let version = match (object.payload, parent) {
+        (Payload::Root(content), _) => {
+            let root = Snapshot::from_bytes(&content)?;
+            if root.message() != object.message || root.timestamp() != object.timestamp {
+                return Err(invalid(format!(
+                    "root commit {id} does not reproduce its ID"
+                )));
+            }
+            root
+        }
+        (Payload::Changes(changes), Some(parent)) => {
+            let mut w = parent.branch();
+            w.apply_diff(&changes)
+                .map_err(|e| invalid(format!("commit {id} does not apply to its parent: {e}")))?;
+            w.merging = merged;
+            match object.timestamp {
+                Some(t) => w.commit_at(&object.message, t).map_err(|e| {
+                    // A stored history that cannot be replayed is corrupted, not a bad argument.
+                    let why = match e {
+                        Error::InvalidArgument(m) => m,
+                        other => other.to_string(),
+                    };
+                    invalid(format!("commit {id} cannot follow its parent: {why}"))
+                })?,
+                None => w.commit(&object.message),
+            }
+        }
+        (Payload::Changes(_), None) => unreachable!("an object without a parent is a root"),
+    };
+    if version.commit_id() != id {
+        return Err(invalid(format!("commit {id} does not reproduce its ID")));
+    }
+    Ok(version)
+}
+
+/// The versions that commits are still to be made on, by a key. Each is let go of when the last
+/// commit that links to it has taken it, so that making a long history again does not keep the
+/// graphs of all its versions in memory.
+struct Bases<K> {
+    links: HashMap<K, usize>,
+    versions: HashMap<K, Snapshot>,
+}
+
+impl<K: Copy + Eq + Hash> Bases<K> {
+    /// `links` names the version that each link of the commits to be made leads to.
+    fn new(links: impl IntoIterator<Item = K>) -> Self {
+        let mut count = HashMap::new();
+        for link in links {
+            *count.entry(link).or_insert(0) += 1;
+        }
+        Bases {
+            links: count,
+            versions: HashMap::new(),
+        }
+    }
+
+    /// Keeps `version` if a link leads to it.
+    fn add(&mut self, key: K, version: &Snapshot) {
+        if self.links.contains_key(&key) {
+            self.versions.insert(key, version.clone());
+        }
+    }
+
+    /// The version that a link leads to, once per link.
+    fn take(&mut self, key: K) -> Snapshot {
+        let links = self.links.get_mut(&key).expect("the link was counted");
+        *links -= 1;
+        let version = if *links == 0 {
+            self.versions.remove(&key)
+        } else {
+            self.versions.get(&key).cloned()
+        };
+        version.expect("a version is made before those that link to it")
+    }
+}
+
 /// One commit as stored in a repository (see [`Repository::log`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CommitInfo {
     /// The commit's ID.
     pub id: CommitId,
     /// Its parent's ID (`None` for a root).
     pub parent: Option<CommitId>,
+    /// For a merge, the ID of the version it merged (see [`crate::merge`]); `None` for other
+    /// commits, and for merges stored by builds that did not keep it.
+    pub merged: Option<CommitId>,
     /// The commit message.
     pub message: String,
     /// The commit timestamp, if any.
@@ -536,34 +703,26 @@ fn write_atomic(
     sync_dir(dir)
 }
 
-/// The first bytes of an object: enough for [`parse_header`].
+/// The first bytes of an object: enough for [`links_in`].
 fn read_header(path: &Path) -> io::Result<Vec<u8>> {
     retrying(|| {
-        let mut header = Vec::with_capacity(43);
-        fs::File::open(path)?.take(43).read_to_end(&mut header)?;
+        let mut header = Vec::with_capacity(HEADER_BYTES + ID_BYTES);
+        let mut file = fs::File::open(path)?.take(HEADER_BYTES as u64);
+        file.read_to_end(&mut header)?;
+        if header.get(KIND_AT) == Some(&KIND_MERGE) {
+            file.set_limit(ID_BYTES as u64);
+            file.read_to_end(&mut header)?;
+        }
         Ok(header)
     })
 }
 
-/// The parent that an object's header names (`None` for a root); `None` if it is no header.
-fn parse_header(header: &[u8]) -> Option<Option<CommitId>> {
-    if header.len() < 11
-        || &header[..8] != OBJECT_MAGIC
-        || u16::from_le_bytes([header[8], header[9]]) != OBJECT_FORMAT
-    {
-        return None;
-    }
-    match header[10] {
-        KIND_ROOT => Some(None),
-        KIND_CHANGE => Some(Some(CommitId(header.get(11..43)?.try_into().ok()?))),
-        _ => None,
-    }
-}
-
-/// The parent of commit `id`, whose object begins with `header`.
-fn parent_in(id: CommitId, header: &[u8]) -> Result<Option<CommitId>> {
-    parse_header(header)
-        .ok_or_else(|| invalid(format!("commit object {id} is corrupted (bad header)")))
+/// The links of commit `id`, whose object begins with `header`.
+fn links_in(id: CommitId, header: &[u8]) -> Result<Links> {
+    decode_links(&mut Reader::new(header)).map_err(|e| match e {
+        Error::InvalidFormat(why) => invalid(format!("commit object {id} cannot be read: {why}")),
+        other => other,
+    })
 }
 
 /// The directory holding `path` (`.` for a bare file name).
@@ -774,9 +933,14 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 pub struct Repository {
     root: PathBuf,
     lock_timeout: Duration,
-    /// Remembered versions: a snapshot whose history contains the version, and the version.
-    loaded: Mutex<HashMap<CommitId, (Snapshot, VersionId)>>,
+    /// Remembered versions, one per commit (see [`Repository::remember`]). With a commit, its
+    /// whole history is remembered.
+    loaded: Mutex<HashMap<CommitId, Remembered>>,
 }
+
+/// A snapshot that contains the version (as itself, an ancestor, or merged into it), and the
+/// version.
+type Remembered = (Snapshot, Arc<VersionMeta>);
 
 impl fmt::Debug for Repository {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -860,29 +1024,23 @@ impl Repository {
         self.trashed(id).is_some()
     }
 
-    /// The commits of `id`'s history that are only in the trash, newest first, down to the first
-    /// one that is not, whose history is safe (see [`gc`]); none if `id` is not in the trash.
-    /// `None` if one is nowhere.
+    /// The commits of `id`'s history that are only in the trash, oldest first; none if `id` is not
+    /// in the trash. The histories of commits outside of it are safe (see [`gc`]) and not looked
+    /// at. `None` if a commit is nowhere.
     fn trashed(&self, id: CommitId) -> Option<Vec<CommitId>> {
-        let mut chain = Vec::new();
-        let mut walk = Walk::default();
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            if self.object_path(c).is_file() {
-                break;
+        let outside = |c| self.object_path(c).is_file();
+        let links = |c| {
+            if outside(c) {
+                return Ok(None);
             }
             match read_header(&self.trash_path(c)) {
-                Ok(header) => {
-                    walk.visit(c).ok()?;
-                    chain.push(c);
-                    cur = parse_header(&header)?;
-                }
+                Ok(header) => links_in(c, &header).map(Some),
                 // Stored again between the two looks.
-                Err(_) if self.object_path(c).is_file() => break,
-                Err(_) => return None,
+                Err(_) if outside(c) => Ok(None),
+                Err(_) => Err(Error::CommitNotFound(c.to_string())),
             }
-        }
-        Some(chain)
+        };
+        oldest_first(&[id], links, cyclic).ok()
     }
 
     /// Makes sure that a garbage collection will not delete commit `id` once the caller has built
@@ -890,10 +1048,10 @@ impl Repository {
     /// (any more).
     fn secure(&self, id: CommitId) -> Result<bool> {
         for _ in 0..COLLECTED_ATTEMPTS {
-            let Some(chain) = self.trashed(id) else {
+            let Some(trashed) = self.trashed(id) else {
                 break;
             };
-            let again = chain.iter().rev().try_for_each(|&c| {
+            let again = trashed.into_iter().try_for_each(|c| {
                 #[cfg(test)]
                 tests::step("secure");
                 self.store_again(c)
@@ -910,7 +1068,7 @@ impl Repository {
     /// the trash.
     fn store_again(&self, id: CommitId) -> Result<()> {
         let bytes = self.read_checked(id)?;
-        self.write_object(id, parent_in(id, &bytes)?, &bytes)
+        self.write_object(id, links_in(id, &bytes)?, &bytes)
     }
 
     /// [`Repository::secure`], with `CommitNotFound` instead of `false`.
@@ -939,8 +1097,8 @@ impl Repository {
                     // On POSIX only its owner may set the time of a file, but everybody who can
                     // write to the directory can put an equal file in its place.
                     let bytes = self.read_checked(id)?;
-                    let parent = parent_in(id, &bytes)?;
-                    self.write_new(&path, parent, &bytes, false)?;
+                    let links = links_in(id, &bytes)?;
+                    self.write_new(&path, links, &bytes, false)?;
                     return Ok(true);
                 }
                 _ => {}
@@ -979,15 +1137,15 @@ impl Repository {
         Ok((bytes, object))
     }
 
-    /// The parent of stored commit `id`, read from the object's header alone (objects are
+    /// The links of stored commit `id`, read from the object's header alone (objects are
     /// checked when they are stored, and again whenever they are read in full).
-    fn parent_of(&self, id: CommitId) -> Result<Option<CommitId>> {
-        parent_in(id, &self.find_object(id, read_header)?)
+    fn links_of(&self, id: CommitId) -> Result<Links> {
+        links_in(id, &self.find_object(id, read_header)?)
     }
 
-    /// Writes object `id` and returns once it is durable. `CommitNotFound` if its parent is not
-    /// stored.
-    fn write_object(&self, id: CommitId, parent: Option<CommitId>, bytes: &[u8]) -> Result<()> {
+    /// Writes object `id` and returns once it is durable. `CommitNotFound` if a commit it links
+    /// to is not stored.
+    fn write_object(&self, id: CommitId, links: Links, bytes: &[u8]) -> Result<()> {
         let path = self.object_path(id);
         let dir = path.parent().expect("objects live in a directory");
         if path.is_file() {
@@ -995,70 +1153,78 @@ impl Repository {
             return sync_dir(dir);
         }
         create_dirs(dir)?;
-        self.write_new(&path, parent, bytes, true)
+        self.write_new(&path, links, bytes, true)
     }
 
     fn write_new(
         &self,
         path: &Path,
-        parent: Option<CommitId>,
+        links: Links,
         bytes: &[u8],
         keep_existing: bool,
     ) -> Result<()> {
         write_atomic(path, bytes, keep_existing, || {
-            parent.map_or(Ok(()), |parent| self.require(parent))
+            links.iter().try_for_each(|link| self.require(link))
         })
     }
 
-    fn lookup(&self, id: CommitId) -> Option<(Snapshot, VersionId)> {
-        self.loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .cloned()
+    fn loaded(&self) -> MutexGuard<'_, HashMap<CommitId, Remembered>> {
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Remembers the identified versions of `snapshot`'s history that are not remembered yet, and
-    /// returns the remembered version of its tip. A handle keeps one lineage per history: if
-    /// `snapshot` reaches a remembered commit through another in-memory version (a history built
-    /// independently, with equal commits), its newer commits are not remembered, so that `load`
-    /// rebuilds them on the remembered lineage, and `None` is returned (unless its tip itself
-    /// is remembered).
-    fn remember(&self, snapshot: &Snapshot) -> Option<(Snapshot, VersionId)> {
-        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new = Vec::new();
-        let mut cur = Some(&snapshot.inner.meta);
-        while let Some(meta) = cur {
-            let Some(id) = meta.commit_id.get().map(|id| CommitId(**id)) else {
-                break;
+    /// Remembers what it can of `snapshot`'s history (all of it identified), and returns the
+    /// remembered version of its tip.
+    ///
+    /// A handle keeps one version per commit, and so one lineage per history. The versions that it
+    /// loads have to fit together: every commit that one contains loads as a version that it
+    /// contains. So a version is remembered only if its parent is, as itself, and the commit that
+    /// it merged is remembered as a version that it contains. If `snapshot` reaches a commit
+    /// through another version than the one remembered (a history built independently, with equal
+    /// commits), what follows on it is left out, `load` rebuilds it on the remembered one, and
+    /// `None` is returned (unless the tip's commit is remembered).
+    fn remember(&self, snapshot: &Snapshot) -> Option<Remembered> {
+        let tip = &snapshot.inner.meta;
+        let mut loaded = self.loaded();
+        let new = contained_until(tip, |v| loaded.contains_key(&known_id(v)));
+        // `snapshot` can contain two versions of one commit: then its own line comes first.
+        let mut line = HashMap::new();
+        let mut next = Some(tip);
+        while let Some(version) = next
+            && !loaded.contains_key(&known_id(version))
+        {
+            line.insert(known_id(version), version.seq);
+            next = version.parent.as_ref();
+        }
+        // Every version comes before those it links to.
+        for version in new.into_iter().rev() {
+            let id = known_id(version);
+            let as_itself = |link: &Arc<VersionMeta>| {
+                let known = loaded.get(&known_id(link));
+                known.is_some_and(|(_, known)| Arc::ptr_eq(known, link))
             };
-            if let Some(entry) = loaded.get(&id) {
-                if entry.1 != meta.id() {
-                    return new.is_empty().then(|| entry.clone());
-                }
-                break;
+            let within = |link: &Arc<VersionMeta>| {
+                let known = loaded.get(&known_id(link));
+                known.is_some_and(|(_, known)| contained(version, known.id()).is_some())
+            };
+            let fits = version.parent.as_ref().is_none_or(as_itself)
+                && (version.merged.as_ref()).is_none_or(|link| as_itself(link) || within(link))
+                && line.get(&id).is_none_or(|&seq| seq == version.seq);
+            if fits && let Entry::Vacant(free) = loaded.entry(id) {
+                free.insert((snapshot.clone(), version.clone()));
             }
-            new.push((id, meta.id()));
-            cur = meta.parent.as_ref();
         }
-        for (id, version) in new {
-            loaded.insert(id, (snapshot.clone(), version));
-        }
-        let tip = CommitId(**snapshot.inner.meta.commit_id.get()?);
-        loaded.get(&tip).cloned()
+        loaded.get(&known_id(tip)).cloned()
     }
 
     /// Forgets the remembered versions (see the type documentation), releasing their memory.
     pub fn forget(&self) {
-        self.loaded
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.loaded().clear();
     }
 
-    /// Stores every commit of `snapshot`'s history that is not stored yet (ancestors first) and
-    /// returns its commit ID. `O(new commits)` after the commit IDs are known. No ref reaches the
-    /// commit yet: [`Repository::gc`] keeps it for its minimum age, counted from now.
+    /// Stores every commit of `snapshot`'s history that is not stored yet, those of the versions
+    /// merged into it included (each after the commits it builds on), and returns its commit ID.
+    /// `O(new commits)` after the commit IDs are known. No ref reaches the commit yet:
+    /// [`Repository::gc`] keeps it for its minimum age, counted from now.
     pub fn store(&self, snapshot: &Snapshot) -> Result<CommitId> {
         let id = snapshot.commit_id();
         // A garbage collection may remove the stored commits that the new ones build on.
@@ -1073,22 +1239,15 @@ impl Repository {
 
     /// One attempt of [`Repository::store`]; `false` if a commit was removed meanwhile.
     fn store_missing(&self, snapshot: &Snapshot, id: CommitId) -> Result<bool> {
-        let mut missing = Vec::new();
-        let mut cur = Some(&snapshot.inner.meta);
-        while let Some(meta) = cur {
-            if self.contains(known_id(meta)) {
-                break;
-            }
-            missing.push(meta);
-            cur = meta.parent.as_ref();
-        }
+        // Every version comes before those it links to.
+        let missing = contained_until(&snapshot.inner.meta, |meta| self.contains(known_id(meta)));
         if missing.is_empty() {
             // Without the right to touch it, the commit is stored all the same.
             return Ok(self.touch(id).unwrap_or(true));
         }
         for meta in missing.into_iter().rev() {
-            let parent = meta.parent.as_deref().map(known_id);
-            match self.write_object(known_id(meta), parent, &encode_object(snapshot, meta)) {
+            let object = encode_object(snapshot, meta);
+            match self.write_object(known_id(meta), known_links(meta), &object) {
                 Err(Error::CommitNotFound(_)) => return Ok(false),
                 other => other?,
             }
@@ -1100,123 +1259,164 @@ impl Repository {
     /// remembered by this handle (stored or loaded through it), or one sharing a stored commit
     /// with a remembered version, belongs to the remembered lineage (its newer commits are
     /// rebuilt on it); otherwise the history is rebuilt from its root object as a new lineage.
+    /// Merges know again which version they merged, so [`crate::revert`] can undo a commit that
+    /// a merge brought in: load it through the same handle to get its version ID.
     /// Only the objects of the commits not remembered are read: every object read is checked
     /// against its ID, and every rebuilt commit must reproduce it, but a remembered version is
     /// returned from memory without touching the disk. To check what is stored, load through a
     /// fresh handle or after [`Repository::forget`]. `CommitNotFound` if `id` is not stored,
     /// `InvalidFormat` for a corrupted repository.
     pub fn load(&self, id: CommitId) -> Result<Snapshot> {
+        let (snapshot, version) = self.version(id)?;
+        Ok(snapshot.rewind(&version))
+    }
+
+    /// The remembered version of commit `id`; if there is none, it is rebuilt first.
+    fn version(&self, id: CommitId) -> Result<Remembered> {
         loop {
-            if let Some((s, v)) = self.lookup(id) {
-                return s.ancestor(v);
+            let known = self.loaded().get(&id).cloned();
+            if let Some(version) = known {
+                return Ok(version);
             }
-            let tip = self.rebuild(id)?;
             // A concurrent load may have remembered another lineage of this history meanwhile:
             // that lineage wins, and the history is rebuilt again on it.
-            if let Some((s, v)) = self.remember(&tip) {
-                return s.ancestor(v);
+            if let Some(tip) = self.rebuild(id)?
+                && let Some(version) = self.remember(&tip)
+            {
+                return Ok(version);
             }
         }
     }
 
-    /// Rebuilds the history of `id` from its objects, back to its root or to the newest
-    /// remembered version on it (whose lineage it continues).
-    fn rebuild(&self, id: CommitId) -> Result<Snapshot> {
-        let mut chain: Vec<(CommitId, Object)> = Vec::new();
-        let mut base = None;
-        let mut cur = id;
-        loop {
-            if let Some((s, v)) = self.lookup(cur) {
-                base = Some(s.ancestor(v)?);
-                break;
+    /// Rebuilds the history of `id` from its objects, back to its root or to the remembered
+    /// versions that it builds on, whose lineage it continues. `None` if this handle has
+    /// remembered or forgotten versions of it meanwhile: then the caller looks again.
+    fn rebuild(&self, id: CommitId) -> Result<Option<Snapshot>> {
+        let mut objects: HashMap<CommitId, Object> = HashMap::new();
+        let mut known = Vec::new();
+        let read = |c| {
+            if self.loaded().contains_key(&c) {
+                known.push(c);
+                return Ok(None);
             }
-            let (_, object) = self.read_object(cur)?;
-            let parent = object.parent;
-            chain.push((cur, object));
-            match parent {
-                Some(p) => cur = p,
-                None => break,
-            }
-        }
-        let mut tip = match base {
-            Some(b) => b,
-            None => {
-                let (root_id, root) = chain.pop().expect("the walk ends at a root object");
-                let Payload::Root(content) = root.payload else {
-                    unreachable!("an object without parent is a root")
-                };
-                let snap = Snapshot::from_bytes(&content)?;
-                if snap.message() != root.message
-                    || snap.timestamp() != root.timestamp
-                    || snap.commit_id() != root_id
-                {
-                    return Err(invalid(format!(
-                        "root commit {root_id} does not reproduce its ID"
-                    )));
-                }
-                snap
-            }
+            let (_, object) = self.read_object(c)?;
+            let links = object.links;
+            objects.insert(c, object);
+            Ok(Some(links))
         };
-        for (cid, object) in chain.into_iter().rev() {
-            let Payload::Changes(changes) = object.payload else {
-                return Err(invalid(format!("commit {cid} is a root inside a history")));
-            };
-            let mut w = tip.branch();
-            w.apply_diff(&changes)
-                .map_err(|e| invalid(format!("commit {cid} does not apply to its parent: {e}")))?;
-            let next = match object.timestamp {
-                Some(t) => w.commit_at(&object.message, t).map_err(|e| {
-                    // A stored history that cannot be replayed is corrupted, not a bad argument.
-                    let why = match e {
-                        Error::InvalidArgument(m) => m,
-                        other => other.to_string(),
-                    };
-                    invalid(format!("commit {cid} cannot follow its parent: {why}"))
-                })?,
-                None => w.commit(&object.message),
-            };
-            if next.commit_id() != cid {
-                return Err(invalid(format!("commit {cid} does not reproduce its ID")));
-            }
-            tip = next;
+        let order = oldest_first(&[id], read, cyclic)?;
+        // Other threads may have changed what is remembered since. Looked up together, versions of
+        // one history belong together.
+        let known = {
+            let loaded = self.loaded();
+            let version = |c| Some((c, loaded.get(&c)?.clone()));
+            let known: Option<HashMap<CommitId, Remembered>> =
+                known.into_iter().map(version).collect();
+            known.filter(|_| !objects.keys().any(|c| loaded.contains_key(c)))
+        };
+        let Some(known) = known else { return Ok(None) };
+
+        // A merge joins versions that share an ancestor, so all lines of descent begin at one root.
+        let roots = objects.values().filter(|o| o.links.parent.is_none());
+        let one_root = match roots.count() {
+            0 => have_one_root(known.values().map(|(_, version)| version)),
+            roots => roots == 1 && known.is_empty(),
+        };
+        if !one_root {
+            return Err(invalid(format!(
+                "the history of commit {id} begins with more than one root"
+            )));
+        }
+
+        // The remembered versions that commits are made on, and those that are made here.
+        let mut rewound: HashMap<CommitId, Snapshot> = HashMap::new();
+        let mut bases = Bases::new(objects.values().flat_map(|o| o.links.iter()));
+        let mut tip = None;
+        for c in order {
+            let object = objects
+                .remove(&c)
+                .expect("every commit in the order was read");
+            let merged = object.links.merged.map(|m| match known.get(&m) {
+                Some((_, version)) => version.clone(),
+                None => bases.take(m).inner.meta.clone(),
+            });
+            let parent = object.links.parent.map(|p| match known.get(&p) {
+                Some((snapshot, version)) => rewound
+                    .entry(p)
+                    .or_insert_with(|| snapshot.rewind(version))
+                    .clone(),
+                None => bases.take(p),
+            });
+            let version = remake(c, object, parent, merged)?;
+            bases.add(c, &version);
+            tip = Some(version);
         }
         Ok(tip)
     }
 
-    /// The commits of `id`'s history, oldest first.
+    /// The commits of `id`'s history, oldest first: every commit once and after those it builds
+    /// on. For a merge that is the history of its parent, then what the merge brought in, then the
+    /// merge; [`CommitInfo::merged`] names the version it merged. Reads and checks every object.
     pub fn log(&self, id: CommitId) -> Result<Vec<CommitInfo>> {
-        let mut out = Vec::new();
-        let mut cur = Some(id);
-        while let Some(c) = cur {
+        let mut found = HashMap::new();
+        let read = |c| {
             let (_, object) = self.read_object(c)?;
-            cur = object.parent;
-            out.push(CommitInfo {
+            let Links { parent, merged } = object.links;
+            let info = CommitInfo {
                 id: c,
-                parent: object.parent,
+                parent,
+                merged,
                 message: object.message,
                 timestamp: object.timestamp,
-            });
-        }
-        out.reverse();
-        Ok(out)
+            };
+            found.insert(c, info);
+            Ok(Some(object.links))
+        };
+        let order = oldest_first(&[id], read, cyclic)?;
+        Ok(order.iter().filter_map(|c| found.remove(c)).collect())
     }
 
-    /// Whether commit `ancestor` is `descendant` or one of its ancestors (both stored).
-    /// `O(depth)` reads of object headers in constant space; `InvalidFormat` if corrupted headers
-    /// lead round in circles.
+    /// Whether the history of commit `descendant` holds commit `ancestor` (both stored): whether
+    /// they are the same, or the parents and the versions merged lead from one to the other. So
+    /// a merge holds what it merged, although [`Snapshot::is_ancestor_of`] knows only the line of
+    /// parents.
+    ///
+    /// Reads object headers, the nearest commits first and each once, until `ancestor` is found.
+    /// Needs constant space down to the first merge. `InvalidFormat` if corrupted headers lead
+    /// round in circles.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
         if !self.contains(ancestor) {
             return Err(Error::CommitNotFound(ancestor.to_string()));
         }
         let mut walk = Walk::default();
-        let mut cur = Some(descendant);
-        while let Some(c) = cur {
+        let mut cur = descendant;
+        let links = loop {
+            if cur == ancestor {
+                return Ok(true);
+            }
+            walk.visit(cur)?;
+            match self.links_of(cur)? {
+                Links {
+                    parent: Some(parent),
+                    merged: None,
+                } => cur = parent,
+                Links { parent: None, .. } => return Ok(false),
+                links => break links,
+            }
+        };
+        // `cur` is a merge.
+        let mut found = HashMap::from([(cur, links)]);
+        let mut next: VecDeque<CommitId> = links.iter().collect();
+        while let Some(c) = next.pop_front() {
             if c == ancestor {
                 return Ok(true);
             }
-            walk.visit(c)?;
-            cur = self.parent_of(c)?;
+            if let Entry::Vacant(new) = found.entry(c) {
+                next.extend(new.insert(self.links_of(c)?).iter());
+            }
         }
+        // That two ways lead to one commit is normal now, so circles need another look.
+        oldest_first(&[cur], |c| Ok(found.get(&c).copied()), cyclic)?;
         Ok(false)
     }
 
@@ -1299,13 +1499,24 @@ impl Repository {
     /// Checks that ref `name` can be created: no ref, and no directory of refs, may have the same
     /// name in other letters' case, because many file systems take the two for one file. The rule
     /// is the same on every file system, so that a repository can be copied to any other
-    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`). An empty directory left
-    /// behind is no obstacle and is removed.
+    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`).
     fn check_new_ref(&self, name: &str) -> Result<()> {
+        match self.obstacle(name)? {
+            None => Ok(()),
+            Some(Obstacle::Name(why)) => Err(Error::InvalidArgument(why)),
+            Some(Obstacle::Nested(path, message)) => Err(Error::Io {
+                path: path.display().to_string(),
+                message,
+            }),
+        }
+    }
+
+    /// What keeps ref `name` from being created, if anything does. An empty directory left behind
+    /// is no obstacle and is removed.
+    pub(crate) fn obstacle(&self, name: &str) -> Result<Option<Obstacle>> {
         let refuse = |why: String| {
-            Err(Error::InvalidArgument(format!(
-                "ref {name:?} cannot be created: {why}"
-            )))
+            let why = format!("ref {name:?} cannot be created: {why}");
+            Ok(Some(Obstacle::Name(why)))
         };
         if name
             .split('/')
@@ -1313,11 +1524,9 @@ impl Repository {
         {
             return refuse("names ending with \".lock\" are lock files".into());
         }
-        let nested = |path: &Path, while_what: String| {
-            Err(Error::Io {
-                path: path.display().to_string(),
-                message: format!("ref {name:?} cannot be created while {while_what}"),
-            })
+        let nested = |path: PathBuf, while_what: String| {
+            let message = format!("ref {name:?} cannot be created while {while_what}");
+            Ok(Some(Obstacle::Nested(path, message)))
         };
         let mut path = self.root.join("refs");
         let mut above = String::new();
@@ -1339,15 +1548,15 @@ impl Repository {
             above.push_str(part);
             if above != name {
                 if path.is_file() {
-                    return nested(&path, format!("ref {above:?} exists"));
+                    return nested(path, format!("ref {above:?} exists"));
                 }
                 above.push('/');
             }
         }
         if path.is_dir() && remove_empty_dirs(&path).is_err() && path.is_dir() {
-            return nested(&path, "refs nested below it exist".into());
+            return nested(path, "refs nested below it exist".into());
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Every ref and the commit it points to, sorted by name.
@@ -1465,7 +1674,7 @@ impl Repository {
         }
         if let Some(old) = actual
             && new != actual
-            && !new.is_some_and(|id| matches!(self.parent_of(id), Ok(Some(p)) if p == old))
+            && !new.is_some_and(|id| self.links_of(id).is_ok_and(|l| l.iter().any(|c| c == old)))
         {
             // Perhaps no ref reaches it any more: its minimum age counts from now. Best effort,
             // because the ref can be moved without the right to touch the commit.
@@ -1545,10 +1754,12 @@ impl Repository {
     /// (the commit the snapshot was built from; `None` for a new ref). If another writer moved
     /// the ref in the meantime, the writer's own commits are replayed on the new tip with the
     /// three-way rule of [`crate::rebase`] and the update is retried, so no update is ever lost.
-    /// Its own commits are those of `snapshot`'s history after `base` that the tip's history does
-    /// not hold; if `snapshot` does not descend from `base` (a merge into another branch, say),
-    /// those after the newest commit that both histories hold. Commits are compared by their IDs,
-    /// so it does not matter which in-memory version of a commit `snapshot` was built from.
+    /// Its own commits are those after `base` on the line of parents that leads to `snapshot`, as
+    /// far as the tip's history does not hold them; if `snapshot` does not descend from `base` (a
+    /// merge into another branch, say), those after the newest one that the tip's history holds.
+    /// A merge among them still records what it merged. If `snapshot` holds the tip already,
+    /// because its writer has merged it, there is nothing to replay. Commits are compared by their
+    /// IDs, so it does not matter which in-memory version of a commit `snapshot` was built from.
     /// Returns the published version (`snapshot` itself, or its replay on the version of the tip
     /// that this handle loads).
     ///
@@ -1577,7 +1788,14 @@ impl Repository {
                     // Every attempt starts from `snapshot`: the last replay holds commits of a
                     // tip that its writer may have withdrawn since.
                     snap = match &tip {
-                        Some((id, theirs)) => replay_on(*id, theirs, snapshot, base)?,
+                        Some((_, theirs)) => match self.replay_on(theirs, snapshot, base) {
+                            // Something that `snapshot` merged is gone: stored again above.
+                            Err(e @ Error::CommitNotFound(_)) => {
+                                last = Some(e);
+                                continue;
+                            }
+                            replayed => replayed?,
+                        },
                         None if base.is_none() => snapshot.clone(),
                         None => {
                             return Err(Error::RefConflict {
@@ -1597,6 +1815,41 @@ impl Repository {
         Err(last.expect("at least one attempt failed"))
     }
 
+    /// The commits that `snapshot` adds to `theirs`, the tip of a ref as this handle loads it, on
+    /// top of it (see [`Repository::publish`]).
+    fn replay_on(
+        &self,
+        theirs: &Snapshot,
+        snapshot: &Snapshot,
+        base: Option<CommitId>,
+    ) -> Result<Snapshot> {
+        let (mine, tip) = (snapshot.meta(), theirs.meta());
+        let shared = newest_held(mine, tip).ok_or(Error::UnrelatedLineage)?;
+        let mut own = Vec::new();
+        let mut cur = mine;
+        while !std::ptr::eq(cur, shared) && base != Some(known_id(cur)) {
+            own.push(cur);
+            let parent = cur.parent.as_deref();
+            cur = parent.expect("the shared commit is an ancestor");
+        }
+        // A `base` after the shared commit was withdrawn from the ref by others, and stays so.
+        let withdrawn = !std::ptr::eq(cur, shared);
+        if !withdrawn && newest_held(tip, mine).is_some_and(|held| std::ptr::eq(held, tip)) {
+            return Ok(snapshot.clone());
+        }
+        own.reverse();
+        // `snapshot` may belong to another lineage: merges record the versions of `theirs`.
+        replay(snapshot, &own, theirs, |merged| {
+            let id = known_id(merged);
+            let (_, version) = self.version(id)?;
+            match lowest_common_ancestor(tip, &version) {
+                Some(_) => Ok(version),
+                // This handle has forgotten its versions meanwhile. The caller starts again.
+                None => Err(Error::CommitNotFound(id.to_string())),
+            }
+        })
+    }
+
     /// Serializable read-modify-write of ref `name`. `edit` receives the ref's tip (`None` if
     /// the ref does not exist) and returns the version to publish, built from that tip (for
     /// example `tip.branch()`, edits and a commit); returning the tip itself writes nothing. The
@@ -1604,8 +1857,8 @@ impl Repository {
     /// the new tip (up to 1000 times). Unlike [`Repository::publish`], which combines concurrent
     /// changes with the three-way rule, every update sees the result of all earlier ones, so
     /// read-modify-write (counters, checks across the whole graph) is safe. An error from
-    /// `edit` aborts the update; `InvalidArgument` if the returned version does not descend
-    /// from the tip.
+    /// `edit` aborts the update; `InvalidArgument` if the returned version neither descends from
+    /// the tip nor has merged it.
     ///
     /// ```
     /// use chronograph_core::{Error, Graph, Repository};
@@ -1638,9 +1891,8 @@ impl Repository {
                 if new == old {
                     return Ok(next);
                 }
-                let shared =
-                    newest_shared(next.meta(), tip.meta()).ok_or(Error::UnrelatedLineage)?;
-                if known_id(shared) != old {
+                let held = newest_held(tip.meta(), next.meta()).ok_or(Error::UnrelatedLineage)?;
+                if known_id(held) != old {
                     return Err(Error::InvalidArgument(format!(
                         "the updated version of ref {name:?} must descend from the tip it was \
                          given"
@@ -1663,6 +1915,11 @@ impl Repository {
     /// ([`Snapshot::without_history`]), on which the last commits are made again with their
     /// changes, messages and timestamps. Returns the new tip, or the tip itself if there is
     /// nothing before those commits. `RefNotFound` if there is no such ref.
+    ///
+    /// The last commits are counted from parent to parent. Branches that began after the new root
+    /// and were merged since are made again, too, and [`crate::revert`] can still undo their
+    /// commits. A branch that began earlier belongs to the old history: the commit that merged it
+    /// keeps its changes and becomes an ordinary one.
     ///
     /// A commit ID stands for a whole history, so the new commits have **new IDs**, although
     /// their contents are those of the old ones. The old commits stay stored until
@@ -1697,19 +1954,18 @@ impl Repository {
             let (tip_id, tip) = self
                 .tip(name)?
                 .ok_or_else(|| Error::RefNotFound(name.into()))?;
-            let mut kept = Vec::new();
             let mut cut = &tip.inner.meta;
-            while kept.len() < keep_last
+            let mut left = keep_last;
+            while left > 0
                 && let Some(parent) = &cut.parent
             {
-                kept.push(&**cut);
                 cut = parent;
+                left -= 1;
             }
             if cut.parent.is_none() {
                 return Ok(tip);
             }
-            kept.reverse();
-            let next = replay(&tip, &kept, &tip.rewind(cut).without_history())?;
+            let next = shortened(&tip, cut)?;
             let id = self.store(&next)?;
             match self.update_ref(name, Some(id), Some(tip_id)) {
                 Ok(()) => return Ok(next),
@@ -1721,14 +1977,14 @@ impl Repository {
     }
 
     /// Stores a commit object received from elsewhere after checking it: its content must hash
-    /// to `id`, decode as a commit object, and its parent (whose presence implies the whole
-    /// history's) must already be stored. Storing a present object again is a no-op.
+    /// to `id`, decode as a commit object, and the commits it links to (whose presence implies
+    /// that of their histories) must already be stored. Storing a present object again is a no-op.
     pub(crate) fn receive_object(&self, id: CommitId, bytes: &[u8]) -> Result<()> {
         if self.contains(id) {
             return Ok(());
         }
-        let parent = verify_object(id, bytes)?;
-        self.write_object(id, parent, bytes)
+        let links = verify_object(id, bytes)?;
+        self.write_object(id, links, bytes)
     }
 
     /// The stored bytes of commit object `id`, checked against the ID.
@@ -1737,7 +1993,7 @@ impl Repository {
     }
 
     /// The commit ref `name` holds, after checking that moving the ref to `id` is a fast-forward:
-    /// `NotFastForward` if it holds a commit from which `id` does not descend.
+    /// `NotFastForward` if the history of `id` does not hold that commit.
     fn check_fast_forward(&self, name: &str, id: CommitId) -> Result<Option<CommitId>> {
         let current = self.get_ref(name)?;
         if let Some(c) = current
@@ -1753,9 +2009,9 @@ impl Repository {
         Ok(current)
     }
 
-    /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent or `id`
-    /// descends from it). If another writer moves the ref meanwhile, the check is repeated
-    /// against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
+    /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent, or the
+    /// history of `id` holds its commit). If another writer moves the ref meanwhile, the check is
+    /// repeated against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
     pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
@@ -1774,10 +2030,11 @@ impl Repository {
 
     /// Sends ref `name` to `remote` (another repository, or one served over HTTP: see
     /// [`crate::RemoteRepository`]): copies the missing commits, then fast-forwards the remote
-    /// ref. `NotFastForward` if the remote moved to a commit the local one does not descend
-    /// from: fetch, then either merge the local work into the remote tip
-    /// (`merge(&remote_tip, &local, ..)`, whose only parent is the remote tip) or rebase it onto
-    /// the remote tip, publish the result and push again. Returns the commit pushed.
+    /// ref. `NotFastForward` if the remote moved to a commit that the history of the local one
+    /// does not hold: fetch, then either merge the two or rebase the local work onto the remote
+    /// tip, publish the result and push again. Of the two merges, `merge(&remote_tip, &local, ..)`
+    /// is a child of the remote tip, so indexes of that version can follow; the other one is
+    /// accepted, too. Returns the commit pushed.
     pub fn push<R: Remote + ?Sized>(&self, remote: &R, name: &str) -> Result<CommitId> {
         let id = self
             .get_ref(name)?
@@ -1872,29 +2129,43 @@ impl Repository {
     }
 }
 
-/// The commits that `snapshot` adds, on top of `theirs`, the version of commit `tip` (see
-/// [`Repository::publish`]).
-fn replay_on(
-    tip: CommitId,
-    theirs: &Snapshot,
-    snapshot: &Snapshot,
-    base: Option<CommitId>,
-) -> Result<Snapshot> {
-    let shared = newest_shared(snapshot.meta(), theirs.meta()).ok_or(Error::UnrelatedLineage)?;
-    let mut own = Vec::new();
-    let mut cur = snapshot.meta();
-    while !std::ptr::eq(cur, shared) && base != Some(known_id(cur)) {
-        own.push(cur);
-        cur = cur
-            .parent
-            .as_deref()
-            .expect("the shared commit is an ancestor");
+/// What keeps a ref from being created (see [`Repository::obstacle`]), and how that is said.
+pub(crate) enum Obstacle {
+    /// Its name, which not every file system can tell from another.
+    Name(String),
+    /// Another ref at this path, or refs in the directory there: `a` and `a/b` cannot both exist.
+    Nested(PathBuf, String),
+}
+
+/// `tip` as the last version of a history that begins at `cut`, one of its ancestors (see
+/// [`Repository::compact_ref`]).
+fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
+    // The versions that descend from `cut`, each after those it links to.
+    let mut within = HashSet::from([cut.seq]);
+    let mut later = contained_until(&tip.inner.meta, |version| version.seq <= cut.seq);
+    later.reverse();
+    later.retain(|version| {
+        let descends = version.parent.as_ref().map(|p| within.contains(&p.seq));
+        descends == Some(true) && within.insert(version.seq)
+    });
+    let links = |version: &VersionMeta| {
+        let of = |link: &Option<Arc<VersionMeta>>| {
+            let seq = link.as_ref().map(|v| v.seq);
+            seq.filter(|seq| within.contains(seq))
+        };
+        [of(&version.parent), of(&version.merged)]
+    };
+    let mut bases = Bases::new(later.iter().flat_map(|v| links(v)).flatten());
+    let mut last = tip.rewind(cut).without_history();
+    bases.add(cut.seq, &last);
+    for version in later {
+        let [parent, merged] = links(version).map(|link| link.map(|seq| bases.take(seq)));
+        let on = parent.expect("a version that descends from `cut` has a parent that does");
+        let merged = merged.map(|v| v.inner.meta.clone());
+        last = replay_commit(tip, version, &on, merged)?;
+        bases.add(version.seq, &last);
     }
-    if known_id(cur) == tip {
-        return Ok(snapshot.clone());
-    }
-    own.reverse();
-    replay(snapshot, &own, theirs)
+    Ok(last)
 }
 
 /// Checks that `names` can be created side by side (see [`Repository::check_new_ref`]).
@@ -1926,6 +2197,44 @@ fn cyclic(id: CommitId) -> Error {
     ))
 }
 
+/// The histories of `starts` in an order in which they can be made or stored: every commit once and
+/// after those it links to, first the history of its parent and then that of the version it
+/// merged. `links` tells what a commit links to, or `None` for one that is left out, with what
+/// only it leads to. If commits lead round in circles, `circle` makes the error out of one of them.
+fn oldest_first(
+    starts: &[CommitId],
+    mut links: impl FnMut(CommitId) -> Result<Option<Links>>,
+    circle: impl Fn(CommitId) -> Error,
+) -> Result<Vec<CommitId>> {
+    let mut order = Vec::new();
+    // The commits visited, and whether they are in the order already.
+    let mut visited: HashMap<CommitId, bool> = HashMap::new();
+    let mut stack: Vec<CommitId> = starts.iter().rev().copied().collect();
+    while let Some(&c) = stack.last() {
+        if let Some(done) = visited.get_mut(&c) {
+            stack.pop();
+            if !std::mem::replace(done, true) {
+                order.push(c);
+            }
+            continue;
+        }
+        let Some(links) = links(c)? else {
+            stack.pop();
+            continue;
+        };
+        visited.insert(c, false);
+        for link in links.iter().rev() {
+            match visited.get(&link) {
+                None => stack.push(link),
+                Some(true) => {}
+                // Not done: `link` is what this walk along its history came from.
+                Some(false) => return Err(circle(link)),
+            }
+        }
+    }
+    Ok(order)
+}
+
 /// Notices when a walk from parent to parent goes round in circles. Commit IDs rule that out,
 /// because each one is a hash over the parent's, but the walk reads headers without checking them.
 /// Brent's algorithm: compares every commit with a mark that moves forward at doubling distances,
@@ -1952,26 +2261,30 @@ impl Walk {
     }
 }
 
-/// Checks that `bytes` is a well-formed commit object whose ID is `id`; returns its parent.
-pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Option<CommitId>> {
+/// Checks that `bytes` is a well-formed commit object whose ID is `id`; returns its links.
+pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Links> {
     if sha256(bytes) != id.0 {
         return Err(invalid(format!(
             "commit object {id} is corrupted (its content does not match its ID)"
         )));
     }
-    Ok(decode_object(bytes)?.parent)
+    Ok(decode_object(bytes)?.links)
 }
 
-/// Commit IDs per request of the replication protocol (chain pages, presence checks, reads).
+/// Commit IDs per request of the replication protocol (pages of histories, presence checks, reads).
 pub(crate) const MAX_BATCH: usize = 4096;
 /// Object bytes per batch: a batch read stops once its objects reach it (the last one may pass
 /// it), and an upload stays within it, framing included, unless a single object is larger.
 pub(crate) const BATCH_BYTES: usize = 64 << 20;
-/// Size of the first chain page [`transfer`] asks for; later pages double up to [`MAX_BATCH`].
+/// Size of the first page of a history [`transfer`] asks for; later pages double up to
+/// [`MAX_BATCH`].
 const FIRST_PAGE: usize = 16;
 /// Commits that one [`transfer`] copies at most. It has to list them all before it can copy the
 /// oldest, so without a limit a remote that never ends its listing would fill the memory.
 const MAX_TRANSFER: usize = 1 << 24;
+/// The pages of one [`transfer`] list at most this many times as many commits. After a merge, a
+/// page can show again what was on an earlier one, but a remote may not go on with that for ever.
+const MAX_REPETITION: usize = 4;
 
 /// Runs `work`, which needs commit `id` of `from` in `to`: copies it there first, unless it has been
 /// (`copied`), and again whenever a garbage collection of `to` has deleted a part of its history.
@@ -1995,10 +2308,21 @@ fn copying<A: Remote + ?Sized, B: Remote + ?Sized, T>(
     Err(last)
 }
 
-/// Copies the commits of `id`'s history that `to` lacks from `from`, ancestors first, so that
-/// `to` never holds a commit without its history. Finds them by listing `from`'s history in
-/// pages of growing size and asking `to` which it stores (stopping at the first one it has: its
-/// history is there too), then copies them in batches. Every object is checked against its ID
+/// What [`transfer`] knows about a commit.
+#[derive(PartialEq)]
+enum Found {
+    /// A commit that is missing links to it.
+    Linked,
+    /// `to` lacks it, and it has these links.
+    Missing(Links),
+    /// `to` stores it, and so its history.
+    Stored,
+}
+
+/// Copies the commits of `id`'s history that `to` lacks from `from`, each after those it links to,
+/// so that `to` never holds a commit without its history. Finds them by listing `from`'s history
+/// in pages of growing size and asking `to` which it stores (not going past those it has: their
+/// histories are there too), then copies them in batches. Every object is checked against its ID
 /// and against the history listed. `LimitExceeded` if more than [`MAX_TRANSFER`] are missing.
 /// Returns `false` if a garbage collection of `to` has deleted meanwhile what they build on.
 fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(
@@ -2015,58 +2339,81 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
     to: &B,
     id: CommitId,
 ) -> Result<bool> {
-    let mut missing = Vec::new();
-    let mut listed = HashSet::new();
-    // The newest commit of the history that `to` stores (`None`: none of it).
-    let mut base = None;
-    let mut next = Some(id);
+    let bad = |why: String| invalid(format!("the history of {id} was listed incorrectly: {why}"));
+    let mut found = HashMap::from([(id, Found::Linked)]);
+    let mut missing = 0;
+    // The commits that are linked to and were on no page yet, among others.
+    let mut open = VecDeque::from([id]);
     let mut page = FIRST_PAGE;
-    'walk: while let Some(start) = next {
-        let (chain, after) = from.remote_chain(start, page)?;
-        let bad = |why: String| {
-            invalid(format!(
-                "the history of {start} was listed incorrectly: {why}"
-            ))
-        };
-        if chain.first() != Some(&start) || chain.len() > page {
-            return Err(bad("another page than the one asked for".into()));
-        }
-        if after.is_some() && chain.len() < page {
-            return Err(bad("a page that ends early".into()));
-        }
-        // A commit's ID covers its parent's, so no commit comes twice in a history.
-        for &c in &chain {
-            if !listed.insert(c) {
-                return Err(bad(format!("commit {c} comes twice")));
+    let mut listed = 0;
+    loop {
+        let mut starts = Vec::new();
+        while starts.len() < page
+            && let Some(c) = open.pop_front()
+        {
+            if found.get(&c) == Some(&Found::Linked) {
+                starts.push(c);
             }
         }
-        if let Some(c) = after.filter(|c| listed.contains(c)) {
-            return Err(bad(format!("commit {c} comes twice")));
+        if starts.is_empty() {
+            break;
         }
-        let present = to.remote_has(&chain)?;
-        if present.len() != chain.len() {
+        let commits = match starts[..] {
+            [start] => from.remote_chain(start, page)?,
+            _ => from.remote_chains(&starts, page)?,
+        };
+        let links = check_page(&starts, page, &commits).map_err(bad)?;
+        listed += commits.len();
+        let unknown = |c: &CommitId| matches!(found.get(c), None | Some(Found::Linked));
+        let new: Vec<CommitId> = commits.iter().map(|&(c, _)| c).filter(unknown).collect();
+        let present = to.remote_has(&new)?;
+        if present.len() != new.len() {
             return Err(invalid(
                 "the presence check answered for the wrong number of commits",
             ));
         }
-        for (c, there) in chain.into_iter().zip(present) {
-            if there {
-                base = Some(c);
-                break 'walk;
+        let present = new.into_iter().zip(present);
+        let stored: HashSet<CommitId> = present.filter(|p| p.1).map(|p| p.0).collect();
+        let mut next = VecDeque::from(starts);
+        while let Some(c) = next.pop_front() {
+            match links.get(&c) {
+                _ if !matches!(found.get(&c), None | Some(Found::Linked)) => {}
+                _ if stored.contains(&c) => {
+                    found.insert(c, Found::Stored);
+                }
+                Some(&links) => {
+                    found.insert(c, Found::Missing(links));
+                    missing += 1;
+                    next.extend(links.iter());
+                }
+                // On another page.
+                None => {
+                    if found.insert(c, Found::Linked).is_none() {
+                        open.push_back(c);
+                    }
+                }
             }
-            missing.push(c);
         }
-        if missing.len() > limit {
+        if missing > limit {
             return Err(Error::LimitExceeded(format!(
                 "more than {limit} commits of the history of {id} are missing, the most that one \
                  transfer copies"
             )));
         }
-        next = after;
+        if listed / MAX_REPETITION > limit {
+            return Err(Error::LimitExceeded(format!(
+                "the pages that list the history of {id} repeat its commits too often"
+            )));
+        }
         page = (page * 2).min(MAX_BATCH);
     }
-    drop(listed);
-    missing.reverse();
+    let links = |c| match found.get(&c) {
+        Some(&Found::Missing(links)) => Ok(Some(links)),
+        _ => Ok(None),
+    };
+    // A commit's ID covers those it links to, so nobody can make one that leads back to itself.
+    let circle = |c| bad(format!("commit {c} comes twice on one line of descent"));
+    let missing = oldest_first(&[id], links, circle)?;
     let mut done = 0;
     while done < missing.len() {
         let wanted = &missing[done..missing.len().min(done + MAX_BATCH)];
@@ -2076,12 +2423,8 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
         }
         let mut batch = Vec::with_capacity(objects.len());
         for (bytes, &c) in objects.into_iter().zip(wanted) {
-            let parent = verify_object(c, &bytes)?;
-            let expected = match done + batch.len() {
-                0 => base,
-                k => Some(missing[k - 1]),
-            };
-            if parent != expected {
+            let links = verify_object(c, &bytes)?;
+            if found.get(&c) != Some(&Found::Missing(links)) {
                 return Err(invalid(format!(
                     "commit {c} does not continue the history listed"
                 )));
@@ -2097,6 +2440,70 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
     Ok(true)
 }
 
+/// A page of the histories of `ids` (see [`Remote::remote_chains`]). `links` reads the links of a
+/// commit.
+fn page_of(
+    ids: &[CommitId],
+    limit: usize,
+    links: impl Fn(CommitId) -> Result<Links>,
+) -> Result<Vec<(CommitId, Links)>> {
+    let mut page = Vec::new();
+    let mut linked = HashSet::new();
+    let mut next: VecDeque<CommitId> = ids.iter().copied().collect();
+    next.retain(|&c| linked.insert(c));
+    let mut twice = false;
+    while page.len() < limit
+        && let Some(c) = next.pop_front()
+    {
+        let links = links(c)?;
+        for link in links.iter() {
+            if linked.insert(link) {
+                next.push_back(link);
+            } else {
+                twice = true;
+            }
+        }
+        page.push((c, links));
+    }
+    if twice {
+        // After a merge, two ways may lead to one commit; round in circles they may not.
+        let links: HashMap<CommitId, Links> = page.iter().copied().collect();
+        oldest_first(ids, |c| Ok(links.get(&c).copied()), cyclic)?;
+    }
+    Ok(page)
+}
+
+/// The links of the commits on a page that begins with `starts` (see [`Remote::remote_chains`]), or
+/// what is wrong with it.
+fn check_page(
+    starts: &[CommitId],
+    limit: usize,
+    commits: &[(CommitId, Links)],
+) -> std::result::Result<HashMap<CommitId, Links>, String> {
+    let first = commits.iter().take(starts.len()).map(|(c, _)| c);
+    if !first.eq(starts) || commits.len() > limit {
+        return Err("another page than the one asked for".into());
+    }
+    let mut page = HashMap::with_capacity(commits.len());
+    let mut linked: HashSet<CommitId> = starts.iter().copied().collect();
+    for &(c, links) in commits {
+        if !linked.contains(&c) {
+            return Err(format!("nothing leads to commit {c}"));
+        }
+        if page.insert(c, links).is_some() {
+            return Err(format!("commit {c} comes twice"));
+        }
+        linked.extend(links.iter());
+    }
+    // Only the page on which a history ends is not full. That is where its root is, and nothing on
+    // it leads elsewhere.
+    let ends = linked.len() == page.len() && commits.iter().any(|(_, l)| l.parent.is_none());
+    if commits.len() < limit && !ends {
+        return Err("a page that ends early".into());
+    }
+    Ok(page)
+}
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for super::Repository {}
@@ -2107,11 +2514,15 @@ mod sealed {
 /// [`Repository::clone_from`]: another [`Repository`] or a [`crate::RemoteRepository`] reached
 /// over HTTP. Sealed: the methods are the replication protocol, not an extension point.
 pub trait Remote: sealed::Sealed {
-    /// `id` and up to `limit - 1` of its ancestors, newest first, and the parent of the last
-    /// one listed (`None` once the root is listed).
+    /// A page of the history of `id`: up to `limit` commits, the nearest ones first, each once and
+    /// with its links.
     #[doc(hidden)]
-    fn remote_chain(&self, id: CommitId, limit: usize)
-    -> Result<(Vec<CommitId>, Option<CommitId>)>;
+    fn remote_chain(&self, id: CommitId, limit: usize) -> Result<Vec<(CommitId, Links)>> {
+        self.remote_chains(&[id], limit)
+    }
+    /// A page of the histories of `ids` together, which come first.
+    #[doc(hidden)]
+    fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>>;
     /// For each of `ids`, whether it is stored.
     #[doc(hidden)]
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>>;
@@ -2119,7 +2530,7 @@ pub trait Remote: sealed::Sealed {
     /// batch size.
     #[doc(hidden)]
     fn remote_read(&self, ids: &[CommitId]) -> Result<Vec<Vec<u8>>>;
-    /// Stores `objects` in order; each one's parent is stored or earlier in the list.
+    /// Stores `objects` in order; what each one links to is stored or earlier in the list.
     #[doc(hidden)]
     fn remote_write(&self, objects: &[(CommitId, Vec<u8>)]) -> Result<()>;
     #[doc(hidden)]
@@ -2130,8 +2541,10 @@ pub trait Remote: sealed::Sealed {
     fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId>;
 }
 
-impl Remote for Repository {
-    fn remote_chain(
+impl Repository {
+    /// `id` and up to `limit - 1` of its ancestors, from parent to parent, and the parent of the
+    /// last one listed (`None` once the root is listed), for clients that do not know merges.
+    pub(crate) fn ancestors(
         &self,
         id: CommitId,
         limit: usize,
@@ -2146,10 +2559,16 @@ impl Remote for Repository {
             if chain.len() == limit.max(1) {
                 break;
             }
-            cur = self.parent_of(c)?;
+            cur = self.links_of(c)?.parent;
             chain.push(c);
         }
         Ok((chain, cur))
+    }
+}
+
+impl Remote for Repository {
+    fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>> {
+        page_of(ids, limit, |c| self.links_of(c))
     }
 
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>> {
@@ -2526,24 +2945,36 @@ mod tests {
         );
     }
 
-    /// A source whose history never ends: every page lists commits that were not listed before.
-    struct Endless(std::sync::atomic::AtomicUsize);
+    type Page = Vec<(CommitId, Links)>;
 
-    impl sealed::Sealed for Endless {}
+    /// A source that lists histories and has no objects.
+    struct Listing<F> {
+        page: F,
+        asked: std::sync::atomic::AtomicUsize,
+    }
 
-    impl Remote for Endless {
-        fn remote_chain(
-            &self,
-            id: CommitId,
-            limit: usize,
-        ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            let mut chain = vec![id];
-            while chain.len() <= limit {
-                chain.push(CommitId(sha256(&chain.last().unwrap().0)));
-            }
-            let next = chain.pop();
-            Ok((chain, next))
+    impl<F: Fn(&[CommitId], usize) -> Result<Page>> Listing<F> {
+        fn new(page: F) -> Self {
+            let asked = Default::default();
+            Listing { page, asked }
+        }
+
+        /// What comes of copying the history of `id` to an empty repository, and how many pages
+        /// were asked for.
+        fn copy(&self, limit: usize, id: CommitId) -> (Error, usize) {
+            let tmp = TempDir::new("listing");
+            let repo = Repository::init(tmp.0.join("r")).unwrap();
+            let error = transfer_at_most(limit, self, &repo, id).unwrap_err();
+            (error, self.asked.swap(0, Ordering::Relaxed))
+        }
+    }
+
+    impl<F> sealed::Sealed for Listing<F> {}
+
+    impl<F: Fn(&[CommitId], usize) -> Result<Page>> Remote for Listing<F> {
+        fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Page> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            (self.page)(ids, limit)
         }
 
         fn remote_has(&self, _: &[CommitId]) -> Result<Vec<bool>> {
@@ -2551,7 +2982,7 @@ mod tests {
         }
 
         fn remote_read(&self, _: &[CommitId]) -> Result<Vec<Vec<u8>>> {
-            unreachable!()
+            Err(invalid("listed"))
         }
 
         fn remote_write(&self, _: &[(CommitId, Vec<u8>)]) -> Result<()> {
@@ -2571,18 +3002,242 @@ mod tests {
         }
     }
 
+    /// A made-up commit ID.
+    fn commit(k: u64) -> CommitId {
+        CommitId(sha256(&k.to_le_bytes()))
+    }
+
+    fn links(parent: Option<CommitId>, merged: Option<CommitId>) -> Links {
+        Links { parent, merged }
+    }
+
+    /// With merges, too, a transfer takes about as many pages as there are commits for: a page
+    /// follows both links, and the next one goes on wherever it ended.
+    #[test]
+    fn a_history_with_merges_is_listed_in_few_pages() {
+        // Every third commit is a merge with the one before it, of a branch of two commits that
+        // began at one of the last ten merges. In the second history the branch is the parent.
+        let n = 30_000;
+        let history = |c: u64, swapped: bool| match c % 3 {
+            _ if c == 0 => links(None, None),
+            0 if swapped => links(Some(commit(c - 1)), Some(commit(c - 3))),
+            0 => links(Some(commit(c - 3)), Some(commit(c - 1))),
+            1 => links(Some(commit(3 * (c / 3).saturating_sub(c * 7 % 10))), None),
+            _ => links(Some(commit(c - 1)), None),
+        };
+        let numbers: HashMap<CommitId, u64> = (0..=n).map(|k| (commit(k), k)).collect();
+        for swapped in [false, true] {
+            let read = |c: CommitId| Ok(history(numbers[&c], swapped));
+            let source = Listing::new(|ids: &[CommitId], limit| page_of(ids, limit, read));
+            let (error, pages) = source.copy(MAX_TRANSFER, commit(n));
+            assert_eq!(error, invalid("listed"));
+            // A line of as many commits takes 9 pages for the first 8,176 and 6 for the rest.
+            assert!((15..=17).contains(&pages), "{pages}");
+        }
+    }
+
+    #[test]
+    fn a_listing_that_goes_on_repeating_itself_is_given_up() {
+        // Commits with even numbers are on a line, and every other one links to the first of them.
+        // A page begins with what was asked for, and is filled with that line from its beginning.
+        let next = |k: u64| links(Some(commit(k + 2)), (k % 2 == 1).then(|| commit(0)));
+        let numbers: HashMap<CommitId, u64> = (0..12_000).map(|k| (commit(k), k)).collect();
+        let source = Listing::new(|ids: &[CommitId], limit| {
+            let asked = ids.iter().map(|c| numbers[c]);
+            let line = (0..).step_by(2).filter(|&k| !ids.contains(&commit(k)));
+            let page = asked.chain(line).take(limit);
+            Ok(page.map(|k| (commit(k), next(k))).collect())
+        });
+        let (error, pages) = source.copy(10_000, commit(1));
+        assert!(
+            matches!(&error, Error::LimitExceeded(m) if m.contains("too often")),
+            "{error:?}"
+        );
+        // Nine pages of up to 4096 commits, and then as many of 4096 as make 40,000 in all.
+        assert_eq!(pages, 9 + 8);
+    }
+
+    /// Merges of merges of merges: the order is found without recursion.
+    #[test]
+    fn long_histories_are_ordered_on_a_small_stack() {
+        let n = 200_000u64;
+        let order = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let numbers: HashMap<CommitId, u64> = (0..=n).map(|k| (commit(k), k)).collect();
+                let read = |c: CommitId| {
+                    Ok(Some(match numbers[&c] {
+                        0 => links(None, None),
+                        k => links(Some(commit(0)), Some(commit(k - 1))),
+                    }))
+                };
+                oldest_first(&[commit(n)], read, cyclic).unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(order.into_iter().eq((0..=n).map(commit)));
+    }
+
+    /// The object of a commit without changes, and its ID.
+    fn object(format: u16, kind: u8, links: &[CommitId], message: &str) -> (CommitId, Vec<u8>) {
+        let mut bytes = OBJECT_MAGIC.to_vec();
+        bytes.extend(format.to_le_bytes());
+        bytes.push(kind);
+        for link in links {
+            bytes.extend(link.as_bytes());
+        }
+        put_bytes(&mut bytes, message.as_bytes());
+        bytes.push(0);
+        bytes.extend([0; 7]);
+        (CommitId(sha256(&bytes)), bytes)
+    }
+
+    #[test]
+    fn malformed_merges_are_rejected() {
+        let tmp = TempDir::new("malformed");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let open = || Repository::open(repo.path()).unwrap();
+        let root = Graph::directed().commit("root");
+        let [a, b] = ["a", "b"].map(|m| repo.store(&root.branch().commit(m)).unwrap());
+        // Without a mistake it is the merge that `merge` makes.
+        let (id, bytes) = object(MERGE_FORMAT, KIND_MERGE, &[a, b], "merge");
+        repo.receive_object(id, &bytes).unwrap();
+        let versions = [a, b].map(|c| repo.load(c).unwrap());
+        let merged = crate::merge(&versions[0], &versions[1], "merge").unwrap();
+        assert_eq!(merged.commit_id(), id);
+        assert_eq!(open().load(id).unwrap().commit_id(), id);
+        let truncated = bytes[..60].to_vec();
+        let cases = [
+            (object(2, 0, &[], "x"), "kind 0 for format 2"),
+            (object(2, 1, &[a], "x"), "kind 1 for format 2"),
+            (object(1, 2, &[a, b], "x"), "kind 2 for format 1"),
+            (object(1, 9, &[a, b], "x"), "kind 9 for format 1"),
+            (
+                object(3, 2, &[a, b], "x"),
+                "unsupported commit object format 3",
+            ),
+            (
+                (CommitId(sha256(&truncated)), truncated),
+                "truncated ID of the merged version",
+            ),
+        ];
+        for ((id, bytes), why) in cases {
+            let refused = |r: Result<()>| match r {
+                Err(Error::InvalidFormat(m)) => assert!(m.contains(why), "{m}"),
+                other => panic!("{why}: {other:?}"),
+            };
+            refused(repo.receive_object(id, &bytes));
+            assert!(!repo.contains(id));
+            // Whoever finds it all the same, in full or by its header, says the same.
+            let file = repo.object_path(id);
+            create_dirs(parent_dir(&file)).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            refused(open().load(id).map(drop));
+            refused(repo.is_ancestor(a, id).map(drop));
+            refused(repo.gc(&GcOptions::new().with_keep([id])).map(drop));
+            fs::remove_file(&file).unwrap();
+        }
+        // Both links have to lead to stored commits.
+        let missing = commit(0);
+        for links in [[a, missing], [missing, b]] {
+            let (id, bytes) = object(MERGE_FORMAT, KIND_MERGE, &links, "x");
+            match repo.receive_object(id, &bytes) {
+                Err(Error::CommitNotFound(c)) => assert_eq!(c, missing.to_string()),
+                other => panic!("{other:?}"),
+            }
+            assert!(!repo.contains(id));
+        }
+    }
+
+    /// No merge joins histories without a common ancestor, but an object can claim it.
+    #[test]
+    fn a_merge_of_unrelated_histories_does_not_load() {
+        let tmp = TempDir::new("two-roots");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let root = Graph::directed().commit("root");
+        let here = root.branch().commit("here");
+        // Another lineage, and another history in the same one.
+        let mut others = vec![Graph::directed().commit("other"), here.without_history()];
+        for other in others.clone() {
+            others.push(other.branch().commit("next"));
+        }
+        let here = repo.store(&here).unwrap();
+        for other in &others {
+            let other = repo.store(other).unwrap();
+            for links in [[here, other], [other, here]] {
+                let (id, bytes) = object(MERGE_FORMAT, KIND_MERGE, &links, "x");
+                repo.receive_object(id, &bytes).unwrap();
+                assert!(repo.is_ancestor(here, id).unwrap());
+                assert!(repo.is_ancestor(other, id).unwrap());
+                // Whatever the handle remembers.
+                let handles = [&[][..], &[here], &[other], &[here, other]].map(|known| {
+                    let handle = Repository::open(repo.path()).unwrap();
+                    for &c in known {
+                        handle.load(c).unwrap();
+                    }
+                    handle
+                });
+                for handle in handles.iter().chain([&repo]) {
+                    match handle.load(id) {
+                        Err(Error::InvalidFormat(m)) => {
+                            assert!(m.contains(&id.to_string()) && m.contains("one root"), "{m}");
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every version of one line merges a version of another one that is as long, and older.
+    #[test]
+    fn the_work_for_merges_follows_their_number() {
+        use crate::graph::work::{LINKS_FOLLOWED, take};
+        use crate::version::VERSIONS_SEARCHED;
+
+        let n = 100;
+        let mut line = vec![Graph::directed().commit("root")];
+        for i in 0..n {
+            line.push(line[i].branch().commit("next"));
+        }
+        let merge = |ours: Snapshot, theirs: &Snapshot| crate::merge(&ours, theirs, "").unwrap();
+        let tip = line[1..].iter().fold(line[0].clone(), merge);
+
+        let tmp = TempDir::new("merge-work");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        take(&VERSIONS_SEARCHED);
+        let id = repo.store(&tip).unwrap();
+        let searched = take(&VERSIONS_SEARCHED);
+        assert!(searched <= 5 * n, "{searched} versions searched");
+
+        let handle = Repository::open(repo.path()).unwrap();
+        handle.load(line[n].commit_id()).unwrap();
+        take(&LINKS_FOLLOWED);
+        let loaded = handle.load(id).unwrap();
+        let followed = take(&LINKS_FOLLOWED);
+        assert!(followed <= 5 * n, "{followed} links followed");
+        assert_eq!(loaded.commit_id(), id);
+    }
+
     #[test]
     fn a_listing_without_an_end_is_given_up() {
         let tmp = TempDir::new("endless");
         let repo = Repository::init(tmp.0.join("r")).unwrap();
-        let source = Endless(Default::default());
-        let start = CommitId([7; 32]);
-        match transfer_at_most(10_000, &source, &repo, start) {
-            Err(Error::LimitExceeded(m)) => assert!(m.contains("10000 commits"), "{m}"),
-            other => panic!("{other:?}"),
-        }
+        // Every page lists commits that were not listed before.
+        let source = Listing::new(|ids: &[CommitId], limit| {
+            let line = std::iter::successors(Some(ids[0]), |c| Some(CommitId(sha256(&c.0))));
+            let line: Vec<CommitId> = line.take(limit + 1).collect();
+            let page = line.windows(2).map(|w| (w[0], links(Some(w[1]), None)));
+            Ok(page.collect())
+        });
+        let (error, pages) = source.copy(10_000, CommitId([7; 32]));
+        assert!(
+            matches!(&error, Error::LimitExceeded(m) if m.contains("10000 commits")),
+            "{error:?}"
+        );
         // Pages of 16, 32, ... 4096 commits: ten of them hold 12,272.
-        assert_eq!(source.0.load(Ordering::Relaxed), 10);
+        assert_eq!(pages, 10);
         // A history of exactly the limit is copied.
         let mut tip = Graph::directed().commit("0");
         for k in 1..40 {

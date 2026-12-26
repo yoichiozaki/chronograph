@@ -20,8 +20,9 @@
 //! "In the trash" is another name in the same directory: `cdef….trash` instead of `cdef…`. The
 //! move is therefore atomic, and possible whatever volume the directory is on. At every moment,
 //! and so after a crash too, every commit outside the trash has its whole history inside or outside
-//! of it: commits are stored ancestors first, and every move is durable before the first object
-//! is deleted. What an interrupted collection leaves in the trash is sorted out by the next one.
+//! of it: commits are stored after those they link to, and every move is durable before the first
+//! object is deleted. What an interrupted collection leaves in the trash is sorted out by the next
+//! one.
 //!
 //! The temporary file of a writer that crashed would keep the collection waiting, so one that has
 //! not changed for the lock timeout is deleted. If its writer is alive after all, it cannot rename
@@ -36,7 +37,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{
-    CommitId, LockFile, Repository, entries_in, io_error, parent_dir, parent_in, retrying, sync_dir,
+    CommitId, LockFile, Repository, cyclic, entries_in, io_error, links_in, oldest_first,
+    parent_dir, retrying, sync_dir,
 };
 use crate::error::Result;
 
@@ -191,19 +193,19 @@ struct Kept<'a> {
 
 impl Kept<'_> {
     /// Adds commit `id` and its history, stores again what is in the trash, and returns how many
-    /// commits are new. Reads every object in full: a damaged one may name the wrong parent, and
-    /// then the history to be deleted is the one that is needed to repair it.
+    /// commits are new. Reads every object in full: a damaged one may link to the wrong commits,
+    /// and then the history to be deleted is the one that is needed to repair it.
     fn add(&mut self, id: CommitId) -> Result<usize> {
-        let mut new = Vec::new();
-        let mut cur = Some(id);
-        while let Some(c) = cur
-            && self.commits.insert(c)
-        {
-            cur = parent_in(c, &self.repo.read_checked(c)?)?;
-            new.push(c);
-        }
-        for &c in new.iter().rev().filter(|c| self.trash.contains(c)) {
-            self.repo.store_again(c)?;
+        let (repo, commits) = (self.repo, &mut self.commits);
+        let links = |c| {
+            if !commits.insert(c) {
+                return Ok(None);
+            }
+            links_in(c, &repo.read_checked(c)?).map(Some)
+        };
+        let new = oldest_first(&[id], links, cyclic)?;
+        for &c in new.iter().filter(|c| self.trash.contains(c)) {
+            repo.store_again(c)?;
         }
         Ok(new.len())
     }
@@ -216,7 +218,8 @@ impl Repository {
     /// ([`Repository::compact_ref`]) take up space until this runs.
     ///
     /// The histories of all refs and of the commits in [`GcOptions::keep`] stay, and so does
-    /// every commit younger than [`GcOptions::min_age`], with its history. The age of a commit is
+    /// every commit younger than [`GcOptions::min_age`], with its history. The history of a merge
+    /// holds what it merged, whether or not another ref still reaches that. The age of a commit is
     /// the time since it was last stored, stored again or fetched, or since a ref let go of it.
     /// The minimum age protects commits that are held by their IDs alone: what
     /// [`Repository::store`] or [`Repository::fetch`] has just returned, or the former commit of
@@ -597,11 +600,12 @@ mod tests {
     /// A repository in which `main` holds a root and a commit, beside two more commits on the
     /// root, stored two hours ago, that no ref reaches (the older of the two has the smaller ID,
     /// so it is deleted first); and another repository whose `trial` holds one more commit on
-    /// those two.
+    /// those two, and whose `joined` holds a merge of the two into `main`.
     struct Scene {
         tmp: TempDir,
         old: Snapshot,
         next: Snapshot,
+        joined: Snapshot,
         other: Repository,
         runs: usize,
     }
@@ -623,15 +627,18 @@ mod tests {
             let mut pairs = (0..).map(pair);
             let (_, old) = pairs.find(|(id, old)| *id < old.commit_id()).unwrap();
             let next = add(&old, "next");
+            let joined = crate::merge(&main, &old, "joined").unwrap();
             let repo = Repository::init(tmp.0.join("template")).unwrap();
             repo.publish("main", &main, None).unwrap();
             repo.store(&old).unwrap();
             let other = Repository::init(tmp.0.join("other")).unwrap();
             other.publish("trial", &next, None).unwrap();
+            other.publish("joined", &joined, None).unwrap();
             Scene {
                 tmp,
                 old,
                 next,
+                joined,
                 other,
                 runs: 0,
             }
@@ -788,24 +795,64 @@ mod tests {
     }
 
     #[test]
+    fn unreachable_commits_can_be_merged_during_a_collection() {
+        let writers: [fn(&Repository, &Scene) -> Result<()>; 2] = [
+            |repo, scene| repo.publish("again", &scene.joined, None).map(drop),
+            |repo, scene| {
+                repo.fetch(&scene.other, "joined")?;
+                repo.pull(&scene.other, "joined")?;
+                let id = scene.joined.commit_id();
+                repo.update_ref("again", Some(id), None)
+            },
+        ];
+        for writer in writers {
+            in_every_order(
+                &mut Scene::new("gc-merge"),
+                Duration::ZERO,
+                |_, _| {},
+                writer,
+                |repo, scene, written, context| {
+                    written.unwrap_or_else(|e| panic!("{context}: {e}"));
+                    holds(repo, "again", scene.joined.commit_id(), context);
+                    let handle = open(repo);
+                    let tip = handle.checkout("again").unwrap();
+                    let old = handle.load(scene.old.commit_id()).unwrap();
+                    crate::revert(&tip, old.version_id(), "undo").unwrap();
+                },
+            );
+        }
+    }
+
+    #[test]
     fn an_object_is_never_stored_without_its_history_during_a_collection() {
-        in_every_order(
-            &mut Scene::new("gc-receive"),
-            Duration::ZERO,
-            |_, _| {},
+        let writers: [fn(&Repository, &Scene) -> Result<()>; 2] = [
             |repo, scene| {
                 let bytes = encode_object(&scene.next, &scene.next.inner.meta);
                 repo.receive_object(scene.next.commit_id(), &bytes)
             },
-            |repo, scene, written, context| match written {
-                Ok(()) => {}
-                Err(Error::CommitNotFound(id)) => {
-                    assert_eq!(id, scene.old.commit_id().to_string(), "{context}");
-                    assert!(!repo.contains(scene.next.commit_id()), "{context}");
-                }
-                Err(e) => panic!("{context}: {e}"),
+            |repo, scene| {
+                let bytes = encode_object(&scene.joined, &scene.joined.inner.meta);
+                repo.receive_object(scene.joined.commit_id(), &bytes)
             },
-        );
+        ];
+        for writer in writers {
+            in_every_order(
+                &mut Scene::new("gc-receive"),
+                Duration::ZERO,
+                |_, _| {},
+                writer,
+                |repo, scene, written, context| match written {
+                    Ok(()) => {}
+                    Err(Error::CommitNotFound(id)) => {
+                        assert_eq!(id, scene.old.commit_id().to_string(), "{context}");
+                        for version in [&scene.next, &scene.joined] {
+                            assert!(!repo.contains(version.commit_id()), "{context}");
+                        }
+                    }
+                    Err(e) => panic!("{context}: {e}"),
+                },
+            );
+        }
     }
 
     #[test]

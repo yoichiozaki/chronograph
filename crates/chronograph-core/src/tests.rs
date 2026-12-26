@@ -1416,6 +1416,61 @@ fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
     }
 }
 
+/// From a descendant, an ancestor or a version on another branch, whatever was changed on the way.
+#[test]
+fn any_version_is_rebuilt_from_any_other_one_of_its_history() {
+    let ids = ["a", "b", "c", "d", "e"];
+    let mut rng = 461;
+    for round in 0..12 {
+        let (directed, multi) = (round % 2 == 0, round % 3 == 2);
+        let mut g = if multi {
+            Graph::new_multi(directed)
+        } else {
+            Graph::new(directed)
+        };
+        g.add_nodes(&ids[..3]).unwrap();
+        let mut versions = vec![g.commit("root")];
+        for i in 0..24 {
+            let mut draw = |n: usize| splitmix(&mut rng) as usize % n;
+            let mut w = versions[draw(versions.len())].branch();
+            for _ in 0..1 + draw(4) {
+                let (u, v, x) = (ids[draw(5)], ids[draw(5)], draw(5));
+                let _ = match draw(9) {
+                    0 => w.add_node(u),
+                    1 => w.remove_node(u),
+                    2..5 if multi => {
+                        let attrs = [("k", Value::Int(x as i64))];
+                        w.add_parallel_edge(u, v, None, x as u64, attrs).map(drop)
+                    }
+                    2..5 => w.add_edge(u, v, x as u64),
+                    5 if multi => w.remove_parallel_edge(u, v, "0"),
+                    5 => w.remove_edge(u, v),
+                    6 => w.set_weight(u, v, x as u64),
+                    7 => w.set_edge_attr(u, v, "k", x as i64),
+                    _ => w.set_node_attr(u, "k", x as i64),
+                };
+            }
+            if draw(3) == 0 {
+                // A handle that the versions on other branches do not reach.
+                w.add_node(&format!("new {i}")).unwrap();
+            }
+            versions.push(w.commit(&i.to_string()));
+        }
+        let state = |s: &Snapshot| {
+            let g = s.state();
+            (g.bound, g.weight_bound, s.node_count(), s.edge_count())
+        };
+        for from in &versions {
+            for to in &versions {
+                let rebuilt = from.rewind(&to.inner.meta);
+                assert!(rebuilt.same_version(to));
+                assert_eq!(rebuilt.to_bytes(), to.to_bytes(), "round {round}");
+                assert_eq!(state(&rebuilt), state(to), "round {round}");
+            }
+        }
+    }
+}
+
 #[test]
 fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
     use crate::graph::work::{DENSE_NODE_SLOTS as SLOTS, take};
