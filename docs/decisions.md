@@ -1866,3 +1866,44 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       without its commits (a revert would fail exactly where it is needed, on another machine); a
       new format of the whole repository (it locks out 0.4 where nothing has changed for it); two
       parents in memory (decision 73).
+98. **The query language looks nodes up in indexes that follow the versions, and standing queries
+    maintain every clause that reads (0.5, #269).** A statement tried every node for a pattern like
+    `(n {mail: $mail})`, `MERGE` for every row, and built the dense adjacency of its workspace before it
+    read anything. A standing query with `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION` or a relationship of
+    variable length was evaluated from scratch on every version.
+    - **The indexes come about by themselves.** The first statement that can use an index of the labels
+      or of an attribute builds it; writes, commits and branches keep it, and a version without it takes
+      the one of an ancestor and the changes since. There is no `CREATE INDEX`: a user would have to know
+      which one a statement needs, and versions would differ in something that is not content.
+    - **An index is a persistent B+ tree of `(value, node)`**, in the order of `ORDER BY` and then of
+      IDs, so equal values, ranges and prefixes are runs of entries whose length is known before one is
+      read. It is the tree in which standing queries keep their rows.
+    - **It moves forward only**, to descendants of the version it was built on: its inner nodes may name
+      nodes that are gone, and only the history of a version that used a handle is sure to keep its ID.
+    - **A lookup gives candidates, and the matcher checks them as before.** So it may give too many
+      (`1` and `1.0`, a list with a null in it), and it must not leave out a node on which an earlier
+      check would raise an error: conditions after one that can fail are not looked up. Random statements
+      full of such errors compare the lookups with trying every node, in rows, order and errors.
+    - **The graph is read as it is until that costs more.** Reading an adjacency list from the persistent
+      state takes several times as long as from the dense adjacency, which takes a pass over the graph to
+      build. A statement counts the lists that it reads and starts over on the dense adjacency once they
+      would have paid for it, so no statement costs much more than twice the better way.
+    - **A standing query is a chain of stages**, cut where the query itself needs all rows (`ORDER BY`,
+      `DISTINCT`, aggregates, pages). Between two cuts, delta queries seeded at the changed elements find
+      the matches as before (decision 71); at a cut, the rows that a stage lost and gained are the change
+      of the next one. A plain `WITH` cuts nothing, so its rows are not kept.
+    - **A row that an update touched goes through the later stages as a whole**, even if it is equal to
+      what it was, unless it holds no changed element and has not moved. So the rows left alone hold
+      unchanged elements only, and one rule decides who finds a match: the first change on its way.
+    - **The row of nulls of an `OPTIONAL MATCH` is a match like any other**, which is the same in both
+      versions only if the clause has no match in either. The prefixes after which it matched something
+      that changed are noted; only for them the two versions can differ.
+    - **A trail binds its nodes in between only if a variable holds it**, since the query cannot read
+      them otherwise. An attribute that changes on a hub then leaves the trails through it alone.
+    - **Pattern predicates and `EXISTS` stay recomputed.** Their value depends on the absence of matches
+      anywhere in a condition; `OPTIONAL MATCH` with `IS NULL` expresses the common case.
+    - Rejected: an index for every attribute from the start (most are never asked for, and each costs
+      about as much memory as the values); an estimate of the cost from statistics instead of starting
+      over (it is wrong for the statements that matter, and the length of a run is already exact); a
+      dataflow of operators that each keep all of their rows, as DBSP does (joins of single
+      relationships keep far more than a query returns, and lose the order and the errors of `query`).

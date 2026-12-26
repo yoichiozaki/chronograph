@@ -18,16 +18,18 @@ use super::analysis::{
 };
 use super::eval::{Cx, Scope};
 use super::matcher::{ClausePlan, Condition, Matcher, Step};
+use super::seek;
 use super::syntax::{
     self, BinOp, Clause, ClauseKind, Dir, Expr, Pattern, RemoveItem, SetItem, SingleQuery,
     Statement,
 };
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
-use super::view::{GraphView, SnapshotView};
+use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::lookup::Kind;
 
 pub(crate) type Row = Vec<Option<V>>;
 
@@ -40,7 +42,7 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    fn new(names: Vec<String>) -> Self {
+    pub(crate) fn new(names: Vec<String>) -> Self {
         let slots = names
             .iter()
             .enumerate()
@@ -139,6 +141,60 @@ pub(crate) struct Plan<'q> {
     pub(crate) ops: Vec<Op<'q>>,
 }
 
+impl Program<'_> {
+    /// The indexes that the lookups of the statement can use.
+    pub(crate) fn kinds(&self) -> Vec<Kind> {
+        let mut out = Vec::new();
+        let subs = self.subs.iter().flatten().map(|sub| &sub.plan);
+        for plan in self.parts.iter().chain(subs) {
+            plan.kinds(&mut out);
+        }
+        out
+    }
+
+    /// Whether the statement is sure to follow the relationships of every node.
+    pub(crate) fn traverses_all(&self) -> bool {
+        #[cfg(test)]
+        if let Some(dense) = seek::probes::DENSE.get() {
+            return dense;
+        }
+        self.parts.iter().any(|part| match part.ops.first() {
+            Some(Op::Match(m)) => m.plan.traverses_all(),
+            _ => false,
+        })
+    }
+}
+
+impl Plan<'_> {
+    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+        for op in &self.ops {
+            match op {
+                Op::Match(m) => m.plan.kinds(out),
+                Op::Write(w) => w.kinds(out),
+                Op::Unwind(_) | Op::Project(_) => {}
+            }
+        }
+    }
+
+    /// Notes in every `MATCH` after how many rows its search stops, if only `last` rows of the plan
+    /// are wanted (`None`: all of them).
+    fn note_wanted(&mut self, last: Option<usize>) {
+        let mut wanted = last;
+        for op in self.ops.iter_mut().rev() {
+            match op {
+                Op::Match(m) => m.plan.wanted = wanted,
+                Op::Unwind(_) => {}
+                Op::Project(p) if p.streamed => {
+                    let (skip, limit) = p.page;
+                    let rows = wanted.into_iter().chain(limit).min();
+                    wanted = rows.map(|n| n.saturating_add(skip));
+                }
+                Op::Project(_) | Op::Write(_) => wanted = None,
+            }
+        }
+    }
+}
+
 pub(crate) enum Op<'q> {
     Match(MatchOp<'q>),
     Unwind(UnwindOp<'q>),
@@ -191,9 +247,13 @@ pub(crate) struct ProjectOp {
 
 /// The pattern kinds of the variables of the current segment (`None` for values of `WITH`,
 /// `UNWIND` and the like, whose kind is known only when they are read).
+#[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) layout: usize,
     pub(crate) kinds: HashMap<String, Option<&'static str>>,
+    /// The variables that some other clause than a pattern gave a value, which may be of any type,
+    /// also if a pattern uses them since.
+    pub(crate) given: HashSet<String>,
 }
 
 /// A graph view without nodes, for the expressions evaluated before any graph is read (`SKIP`
@@ -205,6 +265,14 @@ impl GraphView for EmptyView {
 
     fn nodes(&self) -> std::ops::Range<u32> {
         0..0
+    }
+
+    fn node_count(&self) -> usize {
+        0
+    }
+
+    fn find(&self, _: &str) -> Option<u32> {
+        None
     }
 
     fn edge_count(&self) -> usize {
@@ -393,7 +461,8 @@ pub(crate) fn plan<'q>(
     let mut parts = Vec::with_capacity(stmt.parts.len());
     let mut columns: Option<Vec<String>> = None;
     for part in &stmt.parts {
-        let (plan, part_columns) = planner.query(part, Vec::new())?;
+        let (mut plan, part_columns) = planner.query(part, Vec::new())?;
+        plan.note_wanted(None);
         let part_columns = part_columns.unwrap_or_default();
         if let Some(first) = &columns
             && *first != part_columns
@@ -411,7 +480,8 @@ pub(crate) fn plan<'q>(
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
     while let Some(k) = planner.pending.pop_front() {
         let imported = planner.imports[k].clone();
-        let (plan, _) = planner.query(&stmt.subqueries[k], imported.clone())?;
+        let (mut plan, _) = planner.query(&stmt.subqueries[k], imported.clone())?;
+        plan.note_wanted(Some(1));
         let imports = imported.into_iter().enumerate().map(|(i, n)| (n, i));
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
@@ -449,6 +519,7 @@ impl<'q> Planner<'q, '_> {
         };
         let mut seg = Segment {
             layout: 0,
+            given: initial.iter().cloned().collect(),
             kinds: initial.into_iter().map(|n| (n, None)).collect(),
         };
         let mut columns = None;
@@ -475,6 +546,7 @@ impl<'q> Planner<'q, '_> {
                     }
                     let slot = layout.declare(var);
                     seg.kinds.insert(var.clone(), None);
+                    seg.given.insert(var.clone());
                     plan.ops.push(Op::Unwind(UnwindOp {
                         layout: seg.layout,
                         expr,
@@ -485,21 +557,23 @@ impl<'q> Planner<'q, '_> {
                     let with = matches!(clause.kind, ClauseKind::With(_));
                     let op = self.plan_projection(&mut plan, &seg, p, with)?;
                     if let Some(next) = op.next {
-                        let kinds = op
-                            .items
-                            .iter()
-                            .map(|(e, name)| {
-                                let kind = match e {
-                                    Expr::Var(v) => seg.kinds.get(v).copied().flatten(),
-                                    _ => None,
-                                };
-                                (name.clone(), kind)
-                            })
-                            .collect();
-                        seg = Segment {
+                        let mut renamed = Segment {
                             layout: next,
-                            kinds,
+                            ..Segment::default()
                         };
+                        for (e, name) in &op.items {
+                            let (kind, given) = match e {
+                                Expr::Var(v) => {
+                                    (seg.kinds.get(v).copied().flatten(), seg.given.contains(v))
+                                }
+                                _ => (None, true),
+                            };
+                            renamed.kinds.insert(name.clone(), kind);
+                            if given {
+                                renamed.given.insert(name.clone());
+                            }
+                        }
+                        seg = renamed;
                     } else {
                         columns = Some(op.items.iter().map(|(_, c)| c.clone()).collect());
                     }
@@ -625,6 +699,7 @@ impl<'q> Planner<'q, '_> {
             steps.push(Step::Start {
                 pat: &p.start,
                 slot,
+                access: seek::Access::default(),
             });
             for (rel, node) in &p.steps {
                 let kind = if rel.hops.is_some() {
@@ -685,6 +760,14 @@ impl<'q> Planner<'q, '_> {
                 }
             }
         }
+        seek::Planner {
+            seg,
+            params: self.params,
+            slots: &layout.slots,
+            bound,
+            weights: false,
+        }
+        .plan(&mut steps, &after);
         let binds = bound..layout.width();
         Ok(MatchOp {
             layout: seg.layout,
@@ -694,6 +777,7 @@ impl<'q> Planner<'q, '_> {
                 before,
                 after,
                 weights: false,
+                wanted: None,
             },
             binds,
         })
@@ -1021,21 +1105,9 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             super::matcher::probes::count_kept();
         }
         let slots = &self.plan.layouts[p.layout].slots;
-        let mut values = Vec::with_capacity(p.items.len());
-        for (e, _) in &p.items {
-            values.push(self.cx.eval(e, &Scope::new(row, slots), None)?);
-        }
-        if let Some(filter) = &p.filter {
-            let mut columns = HashMap::new();
-            name_columns(&p.items, &values, &mut columns);
-            let scope = Scope {
-                aliases: Some(&columns),
-                ..Scope::new(row, slots)
-            };
-            if truth(&self.cx.eval(filter, &scope, None)?, "WHERE")? != Some(true) {
-                return Ok(done);
-            }
-        }
+        let Some(values) = projected(self.cx, p, slots, row)? else {
+            return Ok(done);
+        };
         let Some(next) = p.next else {
             self.results.push(values);
             return Ok(if self.first_only { Flow::Stop } else { done });
@@ -1047,6 +1119,32 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         });
         Ok(Flow::Continue)
     }
+}
+
+/// The values that the projection `p`, which takes one row after the other, makes of `row`, unless
+/// its `WHERE` refuses them.
+pub(crate) fn projected<G: GraphView>(
+    cx: &Cx<'_, G>,
+    p: &ProjectOp,
+    slots: &Slots,
+    row: &Row,
+) -> Result<Option<Vec<V>>> {
+    let mut values = Vec::with_capacity(p.items.len());
+    for (e, _) in &p.items {
+        values.push(cx.eval(e, &Scope::new(row, slots), None)?);
+    }
+    if let Some(filter) = &p.filter {
+        let mut columns = HashMap::new();
+        name_columns(&p.items, &values, &mut columns);
+        let scope = Scope {
+            aliases: Some(&columns),
+            ..Scope::new(row, slots)
+        };
+        if truth(&cx.eval(filter, &scope, None)?, "WHERE")? != Some(true) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(values))
 }
 
 /// Sets `columns` to the projected values by column name.
@@ -1340,28 +1438,38 @@ pub(crate) fn run(
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
     let mut program = plan(stmt, params)?;
-    let g = snapshot.frozen();
-    let view = SnapshotView {
-        state: snapshot.state(),
-        g: &g,
-    };
+    let kinds = program.kinds();
+    let view = StateView::of_version(snapshot, &kinds, program.traverses_all());
+    let mut rows = read(&program, &view, params);
+    snapshot.note_lists_read(view.lists_read());
+    if rows.is_err() && view.exhausted() {
+        let view = StateView::of_version(snapshot, &kinds, true);
+        rows = read(&program, &view, params);
+    }
+    Ok(QueryResult {
+        columns: std::mem::take(&mut program.columns),
+        rows: rows?,
+    })
+}
+
+/// The rows of a planned read-only statement on `view`.
+fn read(
+    program: &Program<'_>,
+    view: &StateView,
+    params: &BTreeMap<String, Value>,
+) -> Result<Vec<Vec<Value>>> {
     let cx = Cx {
-        view: &view,
+        view,
         params,
-        program: Some(&program),
+        program: Some(program),
     };
     let mut results = Vec::new();
     for part in &program.parts {
         run_reads(&cx, part, 0, vec![unit_row(part)], &mut results, false)?;
     }
-    let rows = combine(&program, results)
-        .iter()
-        .map(|values| values.iter().map(|v| cx.to_value(v)).collect())
-        .collect();
-    Ok(QueryResult {
-        columns: std::mem::take(&mut program.columns),
-        rows,
-    })
+    let rows = combine(program, results);
+    let row = |values: &Vec<V>| values.iter().map(|v| cx.to_value(v)).collect();
+    Ok(rows.iter().map(row).collect())
 }
 
 #[cfg(test)]

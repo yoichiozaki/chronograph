@@ -1,0 +1,743 @@
+//! Finding the nodes a pattern can start with, instead of trying every node of the graph.
+//!
+//! A search for the matches of a pattern goes through the nodes that its first node can be. Where
+//! the checks of that node ask for an ID, a label, or a value or range of values of an attribute,
+//! the nodes that pass are found directly, through the symbol table or an index
+//! ([`crate::lookup`]). Where nothing is asked of the first node itself but the pattern leads from
+//! it to one that is bound, or that is found this way, the search takes the nodes from which the
+//! relationships of the pattern lead there.
+//!
+//! Either way gives *candidates*: every node that the check accepts, and perhaps others. The search
+//! makes all of its checks on them, in the usual order, and takes them in ID order like it takes
+//! all nodes. So the matches are the same, in the same order, and so are the errors: a node is
+//! left out only if it fails the check in question, and only if none of the checks made before it
+//! can raise an error ([`Planner::sure`]). An operand whose own evaluation fails is not used either:
+//! trying the nodes then raises the error if any node gets that far.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
+
+use super::analysis::free_vars;
+use super::eval::{Cx, Scope};
+use super::exec::{Row, Segment};
+use super::matcher::{Condition, Step, type_fits};
+use super::syntax::{BinOp, Dir, Expr, NodePat, RelPat};
+use super::update::WEIGHT;
+use super::value::{Slots, V, cmp_values, same_type};
+use super::view::GraphView;
+use crate::attrs::Value;
+use crate::lookup::{Index, Kind, Nodes};
+
+/// What a check compares.
+enum Subject {
+    Id,
+    Entry(Kind),
+}
+
+enum Operand<'q> {
+    Value(Value),
+    Expr(&'q Expr),
+}
+
+/// A check of a node by which it can be found: `subject op operand`.
+pub(crate) struct Lookup<'q> {
+    subject: Subject,
+    /// `=`, `IN`, `<`, `<=`, `>`, `>=` or `STARTS WITH`.
+    op: BinOp,
+    operand: Operand<'q>,
+}
+
+/// The way back to the first node of a pattern from another one.
+struct Via<'q> {
+    /// The relationships from the first node to the other one.
+    rels: Vec<&'q RelPat>,
+    target: Target<'q>,
+}
+
+enum Target<'q> {
+    /// The node is bound before the search starts.
+    Bound(usize),
+    Found(Vec<Lookup<'q>>),
+}
+
+/// How the first node of a pattern can be found.
+#[derive(Default)]
+pub(crate) struct Access<'q> {
+    own: Vec<Lookup<'q>>,
+    vias: Vec<Via<'q>>,
+}
+
+/// Nodes in ID order.
+pub(crate) enum Found<'a> {
+    /// Those that a run of an index names.
+    Run(Nodes<'a>),
+    Nodes(Vec<u32>),
+}
+
+/// What is known of the value of an expression before it is evaluated, if evaluating it cannot
+/// fail.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sure {
+    /// A boolean or null.
+    Truth,
+    Any,
+}
+
+/// Plans the lookups of one clause.
+pub(crate) struct Planner<'p> {
+    /// The variables with those of the clause.
+    pub(crate) seg: &'p Segment,
+    pub(crate) params: &'p BTreeMap<String, Value>,
+    pub(crate) slots: &'p Slots,
+    /// The slots below this one are bound before the clause.
+    pub(crate) bound: usize,
+    /// Whether the property `weight` of a relationship is its weight, whose check may fail.
+    pub(crate) weights: bool,
+}
+
+impl Planner<'_> {
+    /// Plans the access of every step of a clause that starts a pattern at a node that is not
+    /// bound.
+    pub(crate) fn plan<'q>(&self, steps: &mut [Step<'q>], after: &[Vec<Condition<'q>>]) {
+        let planned = self.accesses(steps, after);
+        for (step, planned) in steps.iter_mut().zip(planned) {
+            if let Step::Start { access, .. } = step {
+                *access = planned;
+            }
+        }
+    }
+
+    fn accesses<'q>(&self, steps: &[Step<'q>], after: &[Vec<Condition<'q>>]) -> Vec<Access<'q>> {
+        let mut out: Vec<Access> = steps.iter().map(|_| Access::default()).collect();
+        // The slots that the steps so far bind.
+        let mut bound: HashSet<usize> = (0..self.bound).collect();
+        for (i, step) in steps.iter().enumerate() {
+            let slot = match step {
+                Step::Start { slot, .. } => *slot,
+                Step::Expand { node_slot, .. } => *node_slot,
+            };
+            if let Step::Start { pat, .. } = step
+                && slot.is_none_or(|s| !bound.contains(&s))
+            {
+                out[i] = Access {
+                    own: self.lookups(pat, &after[i]).0,
+                    vias: self.vias(i, steps, after, &bound),
+                };
+            }
+            bound.extend(slot);
+        }
+        out
+    }
+
+    /// The ways to the start of the pattern at step `i` from its other nodes.
+    fn vias<'q>(
+        &self,
+        i: usize,
+        steps: &[Step<'q>],
+        after: &[Vec<Condition<'q>>],
+        bound: &HashSet<usize>,
+    ) -> Vec<Via<'q>> {
+        let mut vias = Vec::new();
+        let Step::Start { pat, slot, .. } = &steps[i] else {
+            return vias;
+        };
+        let mut rels = Vec::new();
+        // Whether no check so far can fail.
+        let mut sure = self.sure_node(pat, &after[i], bound);
+        // The slots of this pattern, which hold nothing when its start is looked for.
+        let mut own: HashSet<usize> = slot.iter().copied().collect();
+        for (j, step) in steps.iter().enumerate().skip(i + 1) {
+            let Step::Expand {
+                rel,
+                node,
+                rel_slot,
+                node_slot,
+            } = step
+            else {
+                break;
+            };
+            let mut known: HashSet<usize> = bound.union(&own).copied().collect();
+            sure &= self.sure_rel(rel, &known);
+            if !sure {
+                break;
+            }
+            known.extend(rel_slot);
+            rels.push(*rel);
+            let target = match node_slot {
+                Some(s) if own.contains(s) => None,
+                // (The properties of the pattern are checked before whether the node is this one.)
+                Some(s) if bound.contains(s) => {
+                    let mut props = node.props.iter();
+                    let sure = props.all(|(_, e)| self.sure_prop(e, &known));
+                    sure.then_some(Target::Bound(*s))
+                }
+                _ => {
+                    let found = self.lookups(node, &after[j]).0;
+                    (!found.is_empty()).then_some(Target::Found(found))
+                }
+            };
+            vias.extend(target.map(|target| Via {
+                rels: rels.clone(),
+                target,
+            }));
+            sure &= self.sure_node(node, &after[j], &known);
+            own.extend(rel_slot);
+            own.extend(node_slot);
+        }
+        vias
+    }
+
+    /// The lookups among the checks of a node, in the order in which they are made, up to the
+    /// first check that may fail; and whether there is none.
+    fn lookups<'q>(
+        &self,
+        pat: &'q NodePat,
+        conditions: &[Condition<'q>],
+    ) -> (Vec<Lookup<'q>>, bool) {
+        let mut out = Vec::new();
+        for l in &pat.labels {
+            out.push(Lookup {
+                subject: Subject::Entry(Kind::Label),
+                op: BinOp::Eq,
+                operand: Operand::Value(Value::from(l.as_str())),
+            });
+        }
+        // (The operands are evaluated before a lookup is made.)
+        for (key, e) in &pat.props {
+            out.push(Lookup {
+                subject: Subject::Entry(Kind::Attr(key.as_str().into())),
+                op: BinOp::Eq,
+                operand: Operand::Expr(e),
+            });
+        }
+        let Some(var) = pat.var.as_deref() else {
+            return (out, true);
+        };
+        for c in conditions {
+            let found = lookups_of(c, var);
+            if found.is_empty() && !self.sure_condition(c) {
+                return (out, false);
+            }
+            out.extend(found);
+        }
+        (out, true)
+    }
+
+    /// Whether the checks of a node cannot fail, when they are made with the slots `known` bound.
+    fn sure_node(
+        &self,
+        pat: &NodePat,
+        conditions: &[Condition<'_>],
+        known: &HashSet<usize>,
+    ) -> bool {
+        pat.props.iter().all(|(_, e)| self.sure_prop(e, known))
+            && conditions.iter().all(|c| self.sure_condition(c))
+    }
+
+    fn sure_rel(&self, rel: &RelPat, known: &HashSet<usize>) -> bool {
+        let mut props = rel.props.iter();
+        props.all(|(key, e)| self.sure_prop(e, known) && !(self.weights && key == WEIGHT))
+    }
+
+    /// Whether evaluating the value of a property in a pattern cannot fail. (Unlike a condition, it
+    /// may read variables that are not bound yet, which is an error.)
+    fn sure_prop(&self, e: &Expr, known: &HashSet<usize>) -> bool {
+        let mut bound = true;
+        free_vars(e, &[], &mut |v| {
+            bound &= self.slots.get(v).is_some_and(|s| known.contains(s));
+        });
+        bound && self.sure(e).is_some()
+    }
+
+    fn sure_condition(&self, c: &Condition<'_>) -> bool {
+        match c {
+            Condition::True(e) => self.sure(e) == Some(Sure::Truth),
+            Condition::Related(a, _, b) => self.sure(a).is_some() && self.sure(b).is_some(),
+        }
+    }
+
+    /// Whether evaluating `e` cannot raise an error, whatever the graph holds, and what it gives
+    /// (`None` also if that is only not obvious).
+    fn sure(&self, e: &Expr) -> Option<Sure> {
+        let truth = |ok: bool| ok.then_some(Sure::Truth);
+        let of_value = |v: &Value| match v {
+            Value::Bool(_) | Value::Null => Sure::Truth,
+            _ => Sure::Any,
+        };
+        // What a variable is if it is not null.
+        let kind = |x: &Expr| match x {
+            Expr::Var(v) if !self.seg.given.contains(v) => self.seg.kinds.get(v).copied().flatten(),
+            _ => None,
+        };
+        match e {
+            Expr::Lit(v) => Some(of_value(v)),
+            Expr::Null => Some(Sure::Truth),
+            Expr::Param(name) => self.params.get(name).map(of_value),
+            Expr::Var(_) => Some(Sure::Any),
+            Expr::Prop(x, _) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
+            Expr::Not(x) => truth(self.sure(x)? == Sure::Truth),
+            Expr::IsNull(x, _) => truth(self.sure(x).is_some()),
+            Expr::HasLabels(x, _) => truth(kind(x)? == "node"),
+            Expr::Compare(first, rest) => {
+                let mut operands = std::iter::once(&**first).chain(rest.iter().map(|(_, x)| x));
+                truth(operands.all(|x| self.sure(x).is_some()))
+            }
+            Expr::Chain(first, rest) => {
+                let mut value = self.sure(first)?;
+                for (op, x) in rest {
+                    let operand = self.sure(x);
+                    let ok = match op {
+                        BinOp::And | BinOp::Or | BinOp::Xor => {
+                            value == Sure::Truth && operand == Some(Sure::Truth)
+                        }
+                        BinOp::In => self.sure_list(x),
+                        BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => operand.is_some(),
+                        _ => false,
+                    };
+                    value = truth(ok)?;
+                }
+                Some(value)
+            }
+            Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
+                ("id", [x]) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
+                ("labels" | "degree" | "in_degree" | "out_degree", [x]) => {
+                    (kind(x)? == "node").then_some(Sure::Any)
+                }
+                ("type" | "startnode" | "endnode", [x]) => {
+                    (kind(x)? == "relationship").then_some(Sure::Any)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `e` is sure to be a list or null.
+    fn sure_list(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Null => true,
+            Expr::List(items) => items.iter().all(|x| matches!(x, Expr::Lit(_) | Expr::Null)),
+            Expr::Param(name) => {
+                matches!(self.params.get(name), Some(Value::List(_) | Value::Null))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The lookups that find the nodes for which the condition holds of the variable `var` (all of
+/// them must hold), if there are any.
+fn lookups_of<'q>(c: &Condition<'q>, var: &str) -> Vec<Lookup<'q>> {
+    let own = |x: &Expr| matches!(x, Expr::Var(v) if v == var);
+    let subject = |x: &Expr| match x {
+        Expr::Prop(x, key) if own(x) => Some(Subject::Entry(Kind::Attr(key.as_str().into()))),
+        Expr::Call { name, args, .. } if name == "id" && args.first().is_some_and(own) => {
+            Some(Subject::Id)
+        }
+        _ => None,
+    };
+    let lookup = |x: &Expr, op: BinOp, operand: &'q Expr| {
+        let subject = subject(x)?;
+        let possible = match subject {
+            Subject::Id => matches!(op, BinOp::Eq | BinOp::In),
+            Subject::Entry(_) => !matches!(op, BinOp::Ne | BinOp::EndsWith | BinOp::Contains),
+        };
+        possible.then_some(Lookup {
+            subject,
+            op,
+            operand: Operand::Expr(operand),
+        })
+    };
+    match c {
+        Condition::True(Expr::HasLabels(x, labels)) if own(x) => labels
+            .iter()
+            .map(|l| Lookup {
+                subject: Subject::Entry(Kind::Label),
+                op: BinOp::Eq,
+                operand: Operand::Value(Value::from(l.as_str())),
+            })
+            .collect(),
+        Condition::True(Expr::Chain(x, rest)) => match &rest[..] {
+            [(op @ (BinOp::In | BinOp::StartsWith), operand)] => {
+                lookup(x, *op, operand).into_iter().collect()
+            }
+            _ => Vec::new(),
+        },
+        Condition::True(_) => Vec::new(),
+        Condition::Related(a, op, b) => {
+            let flipped = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                same => *same,
+            };
+            let found = lookup(a, *op, b).or_else(|| lookup(b, flipped, a));
+            found.into_iter().collect()
+        }
+    }
+}
+
+/// Entries of one index that a lookup gives.
+struct Runs<'a> {
+    index: &'a Index,
+    runs: Vec<Range<usize>>,
+    /// Whether the nodes of each run are in ID order, because they have the same value.
+    single: bool,
+}
+
+impl Runs<'_> {
+    fn len(&self) -> usize {
+        self.runs.iter().map(Range::len).sum()
+    }
+}
+
+/// What the lookups of a node give.
+enum Narrowed<'a> {
+    Runs(Runs<'a>),
+    Nodes(Vec<u32>),
+}
+
+impl Narrowed<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Narrowed::Runs(r) => r.len(),
+            Narrowed::Nodes(nodes) => nodes.len(),
+        }
+    }
+}
+
+/// The run of the values `v` for which `v op operand` can hold, if they are one.
+fn run_of(index: &Index, op: BinOp, operand: &V) -> Option<Range<usize>> {
+    // An attribute holds no node or relationship, and nothing relates to null.
+    let Some(x) = operand.to_attr().filter(|x| !x.is_null()) else {
+        return Some(0..0);
+    };
+    let x = &x;
+    let below = |v: &Value| cmp_values(v, x).is_lt();
+    let upto = |v: &Value| cmp_values(v, x).is_le();
+    // Before the values of the same type, or among them.
+    let smaller_type = |v: &Value| !same_type(v, x) && below(v);
+    let type_end = |v: &Value| same_type(v, x) || below(v);
+    match op {
+        BinOp::Eq => Some(index.equal(x)),
+        BinOp::StartsWith => match x {
+            Value::Str(prefix) => Some(index.run(below, |v| {
+                below(v) || matches!(v, Value::Str(s) if s.starts_with(&**prefix))
+            })),
+            _ => Some(0..0),
+        },
+        // Lists are ordered in another way when some of their elements do not compare.
+        _ if matches!(x, Value::List(_) | Value::Map(_)) => None,
+        BinOp::Lt => Some(index.run(smaller_type, below)),
+        BinOp::Le => Some(index.run(smaller_type, upto)),
+        BinOp::Gt => Some(index.run(upto, type_end)),
+        BinOp::Ge => Some(index.run(below, type_end)),
+        _ => None,
+    }
+}
+
+/// The least number of nodes that one of `lookups` leaves, with these; `None` if none can be made.
+/// The row must be the one with which the search starts.
+fn narrow<'a, G: GraphView>(
+    lookups: &[Lookup<'_>],
+    cx: &Cx<'a, G>,
+    row: &Row,
+    slots: &Slots,
+) -> Option<Narrowed<'a>> {
+    let view = cx.view;
+    let mut best: Option<Narrowed<'a>> = None;
+    let mut take = |found: Narrowed<'a>| {
+        if best.as_ref().is_none_or(|b| found.len() < b.len()) {
+            best = Some(found);
+        }
+    };
+    // The runs of single lookups, which another one of the same index may cut shorter.
+    let mut cuts: Vec<Runs<'a>> = Vec::new();
+    for l in lookups {
+        let operand = match &l.operand {
+            Operand::Value(v) => V::from_value(v),
+            // Nodes that would come to this check raise the error.
+            Operand::Expr(e) => match cx.eval(e, &Scope::new(row, slots), None) {
+                Ok(v) => v,
+                Err(_) => break,
+            },
+        };
+        let items = match (l.op, operand) {
+            (BinOp::In, V::Null) => Vec::new(),
+            (BinOp::In, V::List(items)) => items,
+            // `IN` needs a list.
+            (BinOp::In, _) => break,
+            (_, operand) => vec![operand],
+        };
+        match &l.subject {
+            Subject::Id => {
+                let id = |v: &V| match v {
+                    V::Str(id) => view.find(id),
+                    _ => None,
+                };
+                let mut nodes: Vec<u32> = items.iter().filter_map(id).collect();
+                nodes.sort_unstable_by(|&a, &b| view.node_order(a, b));
+                nodes.dedup();
+                take(Narrowed::Nodes(nodes));
+            }
+            Subject::Entry(kind) => {
+                let Some(index) = view.index(kind) else {
+                    continue;
+                };
+                if l.op == BinOp::In {
+                    let mut runs: Vec<Range<usize>> = items
+                        .iter()
+                        .filter_map(|x| run_of(index, BinOp::Eq, x))
+                        .filter(|run| !run.is_empty())
+                        .collect();
+                    // Equal values have the same run.
+                    runs.sort_unstable_by_key(|run| run.start);
+                    runs.dedup();
+                    take(Narrowed::Runs(Runs {
+                        index,
+                        single: true,
+                        runs,
+                    }));
+                    continue;
+                }
+                let Some(mut run) = run_of(index, l.op, &items[0]) else {
+                    continue;
+                };
+                let single = l.op == BinOp::Eq;
+                match cuts.iter_mut().find(|c| std::ptr::eq(c.index, index)) {
+                    // Two labels or values in one index are different sets of nodes.
+                    Some(c) if c.single && single => {
+                        if run.len() < c.runs[0].len() {
+                            c.runs[0] = run;
+                        }
+                    }
+                    Some(c) => {
+                        let other = &mut c.runs[0];
+                        run.start = run.start.max(other.start);
+                        run.end = run.end.min(other.end).max(run.start);
+                        *other = run;
+                        c.single |= single;
+                    }
+                    None => cuts.push(Runs {
+                        index,
+                        runs: vec![run],
+                        single,
+                    }),
+                }
+            }
+        }
+    }
+    for c in cuts {
+        take(Narrowed::Runs(c));
+    }
+    best
+}
+
+/// The nodes of `found` in ID order, unless collecting them costs more than trying all `nodes`
+/// nodes until `wanted` rows are found.
+fn collected<'a, G: GraphView>(
+    found: Narrowed<'a>,
+    view: &G,
+    nodes: usize,
+    wanted: Option<usize>,
+) -> Option<Found<'a>> {
+    let runs = match found {
+        Narrowed::Nodes(nodes) => return Some(Found::Nodes(nodes)),
+        Narrowed::Runs(runs) => runs,
+    };
+    match (&runs.runs[..], runs.single) {
+        ([], _) => return Some(Found::Nodes(Vec::new())),
+        ([run], true) => return Some(Found::Run(runs.index.nodes(run.clone()))),
+        _ => {}
+    }
+    let k = runs.len();
+    if k.saturating_mul(4) > nodes || !worthwhile(k, nodes, wanted) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(k);
+    for run in &runs.runs {
+        out.extend(runs.index.nodes(run.clone()).map(|e| view.indexed(e)));
+    }
+    out.sort_unstable_by(|&a, &b| view.node_order(a, b));
+    Some(Found::Nodes(out))
+}
+
+/// Whether to collect `k` of `nodes` nodes at once if `wanted` rows are enough: about one in
+/// `nodes / k` nodes gives a row, so going through them finds the rows after
+/// `wanted * nodes / k`.
+fn worthwhile(k: usize, nodes: usize, wanted: Option<usize>) -> bool {
+    wanted.is_none_or(|w| k.saturating_mul(k) <= w.saturating_mul(nodes))
+}
+
+impl<'q> Access<'q> {
+    /// The nodes that the pattern can start with, given the row on which the search starts;
+    /// `None` if all nodes are to be tried. `wanted` is the number of rows after which the
+    /// search stops, if it is known.
+    pub(crate) fn find<'a, G: GraphView>(
+        &self,
+        cx: &Cx<'a, G>,
+        row: &Row,
+        slots: &Slots,
+        wanted: Option<usize>,
+    ) -> Option<Found<'a>> {
+        if self.is_none() {
+            return None;
+        }
+        #[cfg(test)]
+        if probes::SCAN.get() {
+            return None;
+        }
+        let nodes = cx.view.node_count();
+        let own = narrow(&self.own, cx, row, slots);
+        let count = own.as_ref().map_or(nodes, Narrowed::len);
+        let back = (count > 1).then(|| self.back(cx, row, slots, count, wanted));
+        let found = match back.flatten() {
+            Some(nodes) => Found::Nodes(nodes),
+            None => collected(own?, cx.view, nodes, wanted)?,
+        };
+        #[cfg(test)]
+        probes::FOUND.set(probes::FOUND.get() + 1);
+        Some(found)
+    }
+
+    /// The nodes from which the pattern leads to a node that is bound or can be found, if that
+    /// takes less work than trying `count` nodes.
+    fn back<G: GraphView>(
+        &self,
+        cx: &Cx<'_, G>,
+        row: &Row,
+        slots: &Slots,
+        count: usize,
+        wanted: Option<usize>,
+    ) -> Option<Vec<u32>> {
+        let view = cx.view;
+        let limit = match wanted {
+            None => count / 2,
+            Some(w) => (count / 2).min(w.saturating_mul(count).isqrt()),
+        };
+        let mut best: Option<(&Via<'q>, Narrowed<'_>)> = None;
+        for via in &self.vias {
+            let found = match &via.target {
+                Target::Bound(slot) => match row[*slot] {
+                    Some(V::Node(v)) => Narrowed::Nodes(vec![v]),
+                    // No relationship leads to null or another value.
+                    Some(_) => Narrowed::Nodes(Vec::new()),
+                    None => continue,
+                },
+                Target::Found(lookups) => match narrow(lookups, cx, row, slots) {
+                    Some(found) => found,
+                    None => continue,
+                },
+            };
+            if best.as_ref().is_none_or(|(_, b)| found.len() < b.len()) {
+                best = Some((via, found));
+            }
+        }
+        let (via, found) = best?;
+        if found.len() > limit {
+            return None;
+        }
+        let mut reached: Vec<u32> = match found {
+            Narrowed::Nodes(nodes) => nodes,
+            Narrowed::Runs(r) => {
+                let entries = r.runs.iter().flat_map(|run| r.index.nodes(run.clone()));
+                entries.map(|e| view.indexed(e)).collect()
+            }
+        };
+        let mut left = limit;
+        for rel in via.rels.iter().rev() {
+            reached = sources(view, rel, reached, &mut left)?;
+        }
+        reached.sort_unstable_by(|&a, &b| view.node_order(a, b));
+        Some(reached)
+    }
+
+    /// Adds the kinds of the indexes that can serve, except for those of ranges if few rows are
+    /// `wanted`: building one would seldom pay off then.
+    pub(crate) fn kinds(&self, wanted: Option<usize>, out: &mut Vec<Kind>) {
+        let targets = self.vias.iter().filter_map(|via| match &via.target {
+            Target::Found(lookups) => Some(lookups),
+            Target::Bound(_) => None,
+        });
+        for l in targets.chain([&self.own]).flatten() {
+            let range = matches!(l.op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+            if let Subject::Entry(kind) = &l.subject
+                && !(range && wanted.is_some())
+                && !out.contains(kind)
+            {
+                out.push(kind.clone());
+            }
+        }
+    }
+
+    /// Whether every node has to be tried.
+    pub(crate) fn is_none(&self) -> bool {
+        self.own.is_empty() && self.vias.is_empty()
+    }
+}
+
+/// The nodes from which a relationship of the pattern `rel` leads to one of `ends`, each once.
+/// `None` once more than `left` relationships were looked at.
+fn sources<G: GraphView>(
+    view: &G,
+    rel: &RelPat,
+    ends: Vec<u32>,
+    left: &mut usize,
+) -> Option<Vec<u32>> {
+    let dir = match rel.dir {
+        Dir::Out => Dir::In,
+        Dir::In => Dir::Out,
+        Dir::Both => Dir::Both,
+    };
+    // With a variable length, the walks of up to `max` relationships. (Those that use one twice are
+    // no matches, but may show nodes that are none either.)
+    let (min, max) = rel.hops.unwrap_or((1, Some(1)));
+    let mut out: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    if min == 0 {
+        out.extend(ends.iter().filter(|&&v| seen.insert(v)));
+    }
+    let mut level = ends;
+    let mut hops = 0;
+    while !level.is_empty() && max.is_none_or(|max| hops < max) {
+        hops += 1;
+        let mut next = Vec::new();
+        for v in level {
+            let degree = match dir {
+                Dir::Out => view.out_degree(v),
+                Dir::In => view.in_degree(v),
+                Dir::Both => view.degree(v),
+            };
+            *left = left.checked_sub(degree)?;
+            for (u, (tail, head)) in view.neighbors(v, dir) {
+                if type_fits(rel, view.edge_attrs(tail, head)) && seen.insert(u) {
+                    next.push(u);
+                }
+            }
+        }
+        out.extend(&next);
+        level = next;
+    }
+    Some(out)
+}
+
+/// Switches and counters for tests.
+#[cfg(test)]
+pub(crate) mod probes {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Every node is tried.
+        pub(crate) static SCAN: Cell<bool> = const { Cell::new(false) };
+        /// Whether statements start on the dense adjacency, whatever they are.
+        pub(crate) static DENSE: Cell<Option<bool>> = const { Cell::new(None) };
+        /// How many adjacency lists a statement may read by handles.
+        pub(crate) static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+        /// How often nodes were looked up.
+        pub(crate) static FOUND: Cell<usize> = const { Cell::new(0) };
+    }
+}
+
+#[cfg(test)]
+mod tests;

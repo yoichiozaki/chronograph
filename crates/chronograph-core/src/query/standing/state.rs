@@ -1,15 +1,16 @@
-//! The maintained result of a standing query: the rows in the order the query returns them,
-//! and for aggregation or `DISTINCT` the groups with their members.
+//! The maintained result of a stage: the rows in the order the query gives them, and for
+//! aggregation or `DISTINCT` the groups with their members.
 //!
 //! Every row of the result is an entry of one persistent ordered map, `out`, keyed by its
 //! `ORDER BY` values (if any) and then by the key of its first match, which is exactly the
-//! order of a fresh evaluation: the query sorts its rows stably, and without `ORDER BY` returns
+//! order of a fresh evaluation: the query sorts its rows stably, and without `ORDER BY` gives
 //! them in the order of their first match. `SKIP` and `LIMIT` are applied when the result is
-//! read (`O(log n)` to reach the first row of the page).
+//! read (`O(log n)` to reach the first row of the page): by whoever asks for it, or by the next
+//! stage. What the `WHERE` of a `WITH` says of a row is kept with it, for the next stage.
 //!
-//! * **Plain** queries (no aggregate, no `DISTINCT`): one row per match, with its values and
+//! * **Plain** stages (no aggregate, no `DISTINCT`): one row per match, with its values and
 //!   sort keys evaluated when the match is found.
-//! * **Grouped** queries: a persistent map of groups (by the values of the items without
+//! * **Grouped** stages: a persistent map of groups (by the values of the items without
 //!   aggregates; `DISTINCT` groups by every item), each with its members (key ↦ row of
 //!   bindings) and the state of its counted aggregates. `count(*)`, `count(x)` and `sum(x)` of
 //!   integers are maintained through counts; a changed group's row is evaluated like the query
@@ -18,31 +19,26 @@
 //!   members, in key order.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
+use super::super::analysis::has_aggregate;
 use super::super::eval::{Cx, Scope};
 use super::super::exec::{ProjectOp, Row};
 use super::super::syntax::{BinOp, Expr};
-use super::super::value::{Key, Slots, V, cmp_total, cmp_with};
-use super::pmap::PMap;
-use super::search::{KeyOrder, MatchKey, Res};
+use super::super::value::{Key, Slots, V, cmp_total, err, truth};
+
+use super::keys::{MatchKey, Order, OutKey, Values};
+use super::search::{Res, Stop};
 use super::shape::{Agg, argument};
 use super::view::HandleView;
 use crate::attrs::Value;
+use crate::pmap::PMap;
 use crate::symbols::NamesView;
 
-/// Projected values of a row.
-pub(crate) type Values = Arc<[V]>;
 /// The bindings of a match (one value per variable slot).
 pub(crate) type Bindings = Arc<Vec<Option<V>>>;
-
-/// The position of a row in the result: its sort values, then the key of its first match.
-#[derive(Clone)]
-pub(crate) struct OutKey {
-    pub(crate) sort: Values,
-    pub(crate) at: MatchKey,
-}
 
 /// The state of one counted aggregate of a group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,24 +102,24 @@ pub(crate) struct Group {
     pub(crate) out: Option<OutKey>,
 }
 
-/// The rows of the result in order, and the groups of a grouped query.
+/// The rows of the result in order, and the groups of a grouped stage.
 #[derive(Clone)]
 pub(crate) struct Body {
     pub(crate) out: PMap<OutKey, Values>,
     pub(crate) groups: Option<PMap<Values, Arc<Group>>>,
 }
 
-/// The parts of the planned query and the comparators that one build or update uses.
+/// The projection of a stage and the order of its rows, as one build or update uses them.
 pub(crate) struct Ctx<'p> {
     pub(crate) ret: &'p ProjectOp,
     pub(crate) slots: &'p Slots,
     pub(crate) width: usize,
-    /// Aggregate calls and how they are maintained (grouped queries).
+    /// Aggregate calls and how they are maintained (grouped stages).
     pub(crate) aggs: Vec<(&'p Expr, Agg)>,
     pub(crate) grouped: bool,
     /// Whether every item aggregates: one group, which exists even without matches.
     pub(crate) global: bool,
-    pub(crate) keys: KeyOrder,
+    pub(crate) order: Arc<Order>,
 }
 
 /// The names of the values substituted for counted aggregates (they cannot collide with a
@@ -210,31 +206,19 @@ fn substitute(e: &Expr, subs: &[(*const Expr, String)]) -> Expr {
 }
 
 impl Ctx<'_> {
-    /// The order of rows in the result.
-    pub(crate) fn out_cmp(&self, a: &OutKey, b: &OutKey) -> Ordering {
-        let names = &self.keys.names;
-        let nodes = |x: u32, y: u32| {
-            if x == y {
-                Ordering::Equal
-            } else {
-                names.get(x).cmp(names.get(y))
-            }
-        };
-        for (i, (x, y)) in a.sort.iter().zip(b.sort.iter()).enumerate() {
-            let o = cmp_with(x, y, &nodes);
-            let o = if self.ret.order[i].1 { o.reverse() } else { o };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        self.keys.cmp(&a.at, &b.at)
+    /// What the `WHERE` of the projection says of a row, whose columns and other variables
+    /// `scope` has: true, false, or null for an error, which the query raises only if it takes the
+    /// row into its page. (`None` without a `WHERE`.)
+    fn verdict(&self, cx: &Cx<'_, HandleView<'_>>, scope: &Scope<'_>) -> Option<V> {
+        let filter = self.ret.filter.as_ref()?;
+        let value = cx.eval(filter, scope, None);
+        Some(match value.and_then(|v| truth(&v, "WHERE")) {
+            Ok(holds) => V::Bool(holds == Some(true)),
+            Err(_) => V::Null,
+        })
     }
 
-    pub(crate) fn match_cmp(&self, a: &MatchKey, b: &MatchKey) -> Ordering {
-        self.keys.cmp(a, b)
-    }
-
-    /// The position of a plain query's row from its match, evaluating only what the position
+    /// The position of a plain stage's row from its match, evaluating only what the position
     /// needs (nothing without `ORDER BY`).
     pub(crate) fn plain_key(
         &self,
@@ -251,7 +235,7 @@ impl Ctx<'_> {
         Ok(self.plain(cx, key, row)?.0)
     }
 
-    /// The row of a plain query's match: its values and its position.
+    /// The row of a plain stage's match: its values and its position.
     pub(crate) fn plain(
         &self,
         cx: &Cx<'_, HandleView<'_>>,
@@ -259,26 +243,24 @@ impl Ctx<'_> {
         row: &Row,
     ) -> Res<(OutKey, Values)> {
         let scope = Scope::new(row, self.slots);
-        let values = self
+        let mut values = self
             .ret
             .items
             .iter()
             .map(|(e, _)| cx.eval(e, &scope, None))
             .collect::<crate::error::Result<Vec<V>>>()?;
-        let sort = if self.ret.order.is_empty() {
-            Vec::new()
-        } else {
+        let mut sort = Vec::new();
+        if !self.ret.order.is_empty() || self.ret.filter.is_some() {
             let aliases = self.columns(&values);
             let scope = Scope {
                 aliases: Some(&aliases),
                 ..scope
             };
-            self.ret
-                .order
-                .iter()
-                .map(|(e, _)| cx.eval(e, &scope, None))
-                .collect::<crate::error::Result<Vec<V>>>()?
-        };
+            for (e, _) in &self.ret.order {
+                sort.push(cx.eval(e, &scope, None)?);
+            }
+            values.extend(self.verdict(cx, &scope));
+        }
         Ok((
             OutKey {
                 sort: sort.into(),
@@ -297,12 +279,12 @@ impl Ctx<'_> {
             .collect()
     }
 
-    /// The grouping values of a match (every item of a `DISTINCT` query).
+    /// The grouping values of a match (every item of a `DISTINCT` projection).
     pub(crate) fn group_key(&self, cx: &Cx<'_, HandleView<'_>>, row: &Row) -> Res<Values> {
         let scope = Scope::new(row, self.slots);
         let mut out = Vec::new();
         for (e, _) in &self.ret.items {
-            if !self.ret.aggregating || !super::super::analysis::has_aggregate(e) {
+            if !self.ret.aggregating || !has_aggregate(e) {
                 out.push(cx.eval(e, &scope, None)?);
             }
         }
@@ -340,7 +322,11 @@ impl Ctx<'_> {
         let empty: Row = vec![None; self.width];
         let first = group.members.first();
         let row: &Row = first.map_or(&empty, |(_, r)| &**r);
-        let at = first.map_or_else(|| MatchKey::from(Vec::new()), |(k, _)| k.clone());
+        let nothing = || MatchKey {
+            input: None,
+            choices: Vec::new().into(),
+        };
+        let at = first.map_or_else(nothing, |(k, _)| k.clone());
         let members = group.members.len();
         let mut aliases: HashMap<String, V> = HashMap::new();
         let mut subs: Vec<(*const Expr, String)> = Vec::new();
@@ -368,27 +354,25 @@ impl Ctx<'_> {
             aliases: Some(&aliases),
             ..Scope::new(row, self.slots)
         };
-        let values = self
+        let mut values = self
             .ret
             .items
             .iter()
             .map(|(e, _)| eval(e, &scope))
             .collect::<crate::error::Result<Vec<V>>>()?;
-        let sort = if self.ret.order.is_empty() {
-            Vec::new()
-        } else {
+        let mut sort = Vec::new();
+        if !self.ret.order.is_empty() || self.ret.filter.is_some() {
             let mut columns = self.columns(&values);
             columns.extend(aliases.iter().map(|(k, v)| (k.clone(), v.clone())));
             let scope = Scope {
                 aliases: Some(&columns),
                 ..Scope::new(&empty, self.slots)
             };
-            self.ret
-                .order
-                .iter()
-                .map(|(e, _)| eval(e, &scope))
-                .collect::<crate::error::Result<Vec<V>>>()?
-        };
+            for (e, _) in &self.ret.order {
+                sort.push(eval(e, &scope)?);
+            }
+            values.extend(self.verdict(cx, &scope));
+        }
         Ok((
             OutKey {
                 sort: sort.into(),
@@ -521,7 +505,8 @@ pub(crate) fn normal(row: &[V], names: &NamesView) -> Values {
         .collect()
 }
 
-/// Changes of the rows of the result: entries removed from and inserted into `out`.
+/// Changes of the rows of the result: entries removed from and inserted into `out`. A row that an
+/// update evaluated again is in both, also if it is the same as before.
 #[derive(Default)]
 pub(crate) struct Moves {
     pub(crate) removed: Vec<(OutKey, Values)>,
@@ -542,7 +527,7 @@ impl Body {
             for (key, row) in found {
                 entries.push(ctx.plain(cx, key, &row)?);
             }
-            entries.sort_by(|a, b| ctx.out_cmp(&a.0, &b.0));
+            entries.sort_by(|a, b| ctx.order.rows(&a.0, &b.0));
             return Ok(Body {
                 out: PMap::from_sorted(entries),
                 groups: None,
@@ -563,7 +548,7 @@ impl Body {
         let mut out = Vec::with_capacity(groups.len());
         let mut all = Vec::with_capacity(groups.len());
         for (_, (values, mut members)) in groups {
-            members.sort_by(|a, b| ctx.match_cmp(&a.0, &b.0));
+            members.sort_by(|a, b| ctx.order.matches(&a.0, &b.0));
             let mut counts = vec![Count::default(); ctx.aggs.len()];
             for (_, row) in &members {
                 ctx.count(&mut counts, &ctx.arguments(cx, row), 1);
@@ -580,7 +565,7 @@ impl Body {
             out.push((at, row));
             all.push((values, Arc::new(group)));
         }
-        out.sort_by(|a, b| ctx.out_cmp(&a.0, &b.0));
+        out.sort_by(|a, b| ctx.order.rows(&a.0, &b.0));
         Ok(Body {
             out: PMap::from_sorted(out),
             groups: Some(PMap::from_sorted(all)),
@@ -599,7 +584,7 @@ impl Body {
     ) -> Res<(Body, Moves)> {
         let mut body = self.clone();
         let mut moves = Moves::default();
-        let out_cmp = |a: &OutKey, b: &OutKey| ctx.out_cmp(a, b);
+        let out_cmp = |a: &OutKey, b: &OutKey| ctx.order.rows(a, b);
         let Some(groups) = body.groups.as_mut() else {
             for (key, row) in lost {
                 let at = ctx.plain_key(old, key, &row)?;
@@ -641,7 +626,7 @@ impl Body {
                 .2
                 .push((key, row));
         }
-        let match_cmp = |a: &MatchKey, b: &MatchKey| ctx.match_cmp(a, b);
+        let match_cmp = |a: &MatchKey, b: &MatchKey| ctx.order.matches(a, b);
         // First every touched group loses its row (a match that moves between groups keeps its
         // key, so the row of the group it joins may take the position of the row of the group
         // it left), then the groups that remain get their new rows.
@@ -696,10 +681,303 @@ impl Body {
     }
 }
 
+/// Whether two rows with the same first match, of different versions, are at the same position: the
+/// rows that they go on from may have moved.
+fn same_place(a: &OutKey, b: &OutKey) -> bool {
+    rows(&a.sort, &b.sort).is_eq()
+        && match (&a.at.input, &b.at.input) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || same_place(a, b),
+            _ => true,
+        }
+}
+
+/// A row that a stage goes on from: its position in the stage before, and its values.
+pub(crate) type Entry = (Arc<OutKey>, Values);
+
+/// The rows of a stage that the query goes on with or returns: a page of them, without those that
+/// the `WHERE` of the projection refuses.
+#[derive(Clone, Copy)]
+pub(crate) struct Page<'b> {
+    pub(crate) body: &'b Body,
+    pub(crate) skip: usize,
+    pub(crate) limit: Option<usize>,
+    /// Whether the last cell of every row says what the `WHERE` does.
+    pub(crate) filtered: bool,
+}
+
+impl<'b> Page<'b> {
+    /// The page of `body` that the projection `op` takes.
+    pub(crate) fn new(body: &'b Body, op: &ProjectOp) -> Self {
+        Page {
+            body,
+            skip: op.page.0,
+            limit: op.page.1,
+            filtered: op.filter.is_some(),
+        }
+    }
+
+    fn window(&self) -> Range<usize> {
+        let n = self.body.out.len();
+        let start = self.skip.min(n);
+        start..self.limit.map_or(n, |l| start.saturating_add(l).min(n))
+    }
+
+    /// Whether the `WHERE` lets a row of the page pass.
+    fn passes(&self, values: &Values) -> Res<bool> {
+        match values.last() {
+            Some(V::Bool(holds)) if self.filtered => Ok(*holds),
+            _ if self.filtered => Err(Stop::Fail(err("the WHERE of a WITH raises an error"))),
+            _ => Ok(true),
+        }
+    }
+
+    fn range(
+        &self,
+        rows: Range<usize>,
+    ) -> impl Iterator<Item = (&'b OutKey, &'b Values)> + use<'b> {
+        self.body.out.iter_from(rows.start).take(rows.len())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.window().len()
+    }
+
+    /// The rows of the page, whether they pass or not.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&'b OutKey, &'b Values)> + use<'b> {
+        self.range(self.window())
+    }
+
+    /// The rows that the query goes on with.
+    pub(crate) fn entries(&self) -> Res<Vec<Entry>> {
+        let mut out = Vec::new();
+        for (at, values) in self.rows() {
+            if self.passes(values)? {
+                out.push((Arc::new(at.clone()), values.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The first and the last row of the page.
+    fn ends(&self) -> Option<(&'b OutKey, &'b OutKey)> {
+        let rows = self.window();
+        let at = |i: usize| self.body.out.iter_from(i).next().map(|(at, _)| at);
+        (!rows.is_empty()).then(|| {
+            (
+                at(rows.start).expect("a row"),
+                at(rows.end - 1).expect("a row"),
+            )
+        })
+    }
+
+    /// The rows of the page that are not among `moved`, and before or behind the ends of another
+    /// page of the same rows. `O(log n)` and the number of rows in question.
+    fn outside(
+        &self,
+        ends: Option<(&OutKey, &OutKey)>,
+        moved: &HashSet<&MatchKey>,
+        order: &Order,
+    ) -> Vec<(&'b OutKey, &'b Values)> {
+        let rows = self.window();
+        let (first, behind) = ends.map_or((rows.end, rows.end), |(first, last)| {
+            let out = &self.body.out;
+            (
+                out.partition_point(&|k| order.rows(k, first).is_lt()),
+                out.partition_point(&|k| order.rows(k, last).is_le()),
+            )
+        });
+        let before = rows.start..first.clamp(rows.start, rows.end);
+        let after = behind.clamp(before.end, rows.end)..rows.end;
+        let all = self.range(before).chain(self.range(after));
+        all.filter(|(at, _)| !moved.contains(&at.at)).collect()
+    }
+}
+
+/// The rows that the query goes on with in only one of two versions, or whose elements changed.
+#[derive(Default)]
+pub(crate) struct Delta {
+    pub(crate) lost: Vec<Entry>,
+    pub(crate) gained: Vec<Entry>,
+}
+
+impl Delta {
+    /// The difference of two pages of one stage, given how its rows moved.
+    pub(crate) fn of(
+        old: Page<'_>,
+        new: Page<'_>,
+        moves: Moves,
+        order: &Order,
+        clean: &impl Fn(&V) -> bool,
+    ) -> Res<Delta> {
+        let mut out = Delta::default();
+        if (old.skip, old.limit) == (0, None) {
+            for (page, from, to) in [
+                (old, moves.removed, &mut out.lost),
+                (new, moves.added, &mut out.gained),
+            ] {
+                for (at, values) in from {
+                    if page.passes(&values)? {
+                        to.push((Arc::new(at), values));
+                    }
+                }
+            }
+        } else {
+            let (first, last) = (old.ends(), new.ends());
+            for (page, own, other, from, to) in [
+                (old, first, last, &moves.removed, &mut out.lost),
+                (new, last, first, &moves.added, &mut out.gained),
+            ] {
+                let moved: HashSet<&MatchKey> = from.iter().map(|(at, _)| &at.at).collect();
+                let within = |at: &OutKey| {
+                    own.is_some_and(|(a, b)| order.rows(a, at).is_le() && order.rows(at, b).is_le())
+                };
+                let moved_here = from.iter().filter(|(at, _)| within(at));
+                let moved_here = moved_here.map(|(at, values)| (at, values));
+                for (at, values) in moved_here.chain(page.outside(other, &moved, order)) {
+                    if page.passes(values)? {
+                        to.push((Arc::new(at.clone()), values.clone()));
+                    }
+                }
+            }
+        }
+        out.cancel(clean);
+        Ok(out)
+    }
+
+    /// Drops the rows that are the same on both sides, unless one has a value that is not `clean`:
+    /// what follows would come to the same result for them.
+    fn cancel(&mut self, clean: &impl Fn(&V) -> bool) {
+        let same = |a: &Entry, b: &Entry| {
+            same_place(&a.0, &b.0) && rows(&a.1, &b.1).is_eq() && a.1.iter().all(clean)
+        };
+        let gained: HashMap<&MatchKey, &Entry> = self.gained.iter().map(|e| (&e.0.at, e)).collect();
+        let unchanged = |e: &&Entry| gained.get(&e.0.at).is_some_and(|other| same(e, other));
+        let unchanged = self.lost.iter().filter(unchanged);
+        let unchanged: HashSet<MatchKey> = unchanged.map(|e| e.0.at.clone()).collect();
+        self.lost.retain(|e| !unchanged.contains(&e.0.at));
+        self.gained.retain(|e| !unchanged.contains(&e.0.at));
+    }
+}
+
+/// A row that a stage goes on from, by a node in one of its columns.
+#[derive(Clone)]
+pub(crate) struct Anchor {
+    column: usize,
+    node: u32,
+    at: Arc<OutKey>,
+}
+
+/// The rows that a stage goes on from, for each column at which its patterns start or end and that
+/// holds a node: a search back from a changed element that ends there finds the rows.
+pub(crate) type Anchors = PMap<Anchor, Values>;
+
+fn anchors_of(columns: &[usize], entry: &Entry) -> impl Iterator<Item = Anchor> {
+    let (at, values) = entry;
+    columns
+        .iter()
+        .filter_map(move |&column| match values[column] {
+            V::Node(node) => Some(Anchor {
+                column,
+                node,
+                at: at.clone(),
+            }),
+            _ => None,
+        })
+}
+
+fn anchor_order(order: &Order, a: &Anchor, b: &Anchor) -> Ordering {
+    let place = |x: &Anchor| (x.column, x.node);
+    place(a)
+        .cmp(&place(b))
+        .then_with(|| order.rows(&a.at, &b.at))
+}
+
+/// The anchors of the rows `entries`, whose order is `order`, at `columns`.
+pub(crate) fn anchors(columns: &[usize], entries: &[Entry], order: &Order) -> Anchors {
+    let mut all: Vec<(Anchor, Values)> = Vec::new();
+    for entry in entries {
+        all.extend(anchors_of(columns, entry).map(|a| (a, entry.1.clone())));
+    }
+    all.sort_by(|a, b| anchor_order(order, &a.0, &b.0));
+    PMap::from_sorted(all)
+}
+
+/// Follows the rows that a stage goes on from.
+pub(crate) fn move_anchors(
+    anchors: &mut Anchors,
+    columns: &[usize],
+    delta: &Delta,
+    order: &Order,
+    copies: &mut u64,
+) -> Res<()> {
+    let cmp = |a: &Anchor, b: &Anchor| anchor_order(order, a, b);
+    for entry in &delta.lost {
+        for a in anchors_of(columns, entry) {
+            anchors.remove(&a, &cmp, copies).ok_or_else(inconsistent)?;
+        }
+    }
+    for entry in &delta.gained {
+        for a in anchors_of(columns, entry) {
+            anchors.insert(a, entry.1.clone(), &cmp, copies);
+        }
+    }
+    Ok(())
+}
+
+/// The rows that a stage goes on from and that an update left as they were.
+pub(crate) struct Untouched<'i> {
+    page: Page<'i>,
+    /// Rows of the page that are no such ones.
+    gained: HashSet<&'i MatchKey>,
+    anchors: &'i Anchors,
+}
+
+impl<'i> Untouched<'i> {
+    /// The rows of `page` without the `gained` ones; `anchors` are those of all of them.
+    pub(crate) fn new(page: Page<'i>, gained: &'i [Entry], anchors: &'i Anchors) -> Self {
+        Untouched {
+            page,
+            gained: gained.iter().map(|(at, _)| &at.at).collect(),
+            anchors,
+        }
+    }
+
+    /// Hands on the rows with the given nodes at the columns where one is given.
+    pub(crate) fn each(
+        &self,
+        columns: &[Option<u32>],
+        visit: &mut dyn FnMut(Arc<OutKey>, Values) -> Res<()>,
+    ) -> Res<()> {
+        let mut given = columns.iter().enumerate();
+        let Some(place) = given.find_map(|(c, node)| node.map(|node| (c, node))) else {
+            for (at, values) in self.page.rows() {
+                if !self.gained.contains(&at.at) && self.page.passes(values)? {
+                    visit(Arc::new(at.clone()), values.clone())?;
+                }
+            }
+            return Ok(());
+        };
+        let of = |a: &Anchor| (a.column, a.node);
+        let start = self.anchors.partition_point(&|a| of(a) < place);
+        for (a, values) in self.anchors.iter_from(start) {
+            if of(a) != place {
+                break;
+            }
+            let mut fits = columns.iter().zip(values.iter());
+            let fits =
+                fits.all(|(node, v)| node.is_none_or(|n| matches!(v, V::Node(x) if *x == n)));
+            if fits && !self.gained.contains(&a.at.at) {
+                visit(a.at.clone(), values.clone())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A maintained structure lacks an entry it must have: a bug, reported so that the update
 /// rebuilds instead of returning a wrong result.
-fn inconsistent() -> super::search::Stop {
-    super::search::Stop::Fail(crate::error::Error::Algorithm(
+fn inconsistent() -> Stop {
+    Stop::Fail(crate::error::Error::Algorithm(
         "standing query: the maintained result lacks an entry it should hold".into(),
     ))
 }

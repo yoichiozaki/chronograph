@@ -112,6 +112,14 @@ enum RemI {
     Label(&'static str, &'static str),
 }
 
+/// A condition on a property of a node: its key, and what its value must be.
+#[derive(Clone, Debug)]
+enum Cond {
+    /// `=`, `<`, `<=`, `>` or `>=` a value.
+    Is(&'static str, &'static str, Ex),
+    In(&'static str, Vec<Ex>),
+}
+
 #[derive(Clone, Debug)]
 enum Clause {
     MatchNode {
@@ -119,12 +127,15 @@ enum Clause {
         var: &'static str,
         label: Option<&'static str>,
         prop: Option<(&'static str, i64)>,
+        cond: Option<Cond>,
     },
     MatchEdge {
         a: &'static str,
         r: &'static str,
         b: &'static str,
         ty: Option<&'static str>,
+        /// A property of `b`.
+        prop: Option<(&'static str, i64)>,
     },
     Unwind(Vec<Option<i64>>, &'static str),
     CreateNode {
@@ -214,16 +225,27 @@ fn text(clauses: &[Clause]) -> String {
                 var,
                 label,
                 prop,
+                cond,
             } => format!(
-                "{}MATCH ({var}{}{})",
+                "{}MATCH ({var}{}{}){}",
                 if *optional { "OPTIONAL " } else { "" },
                 label.map(|l| format!(":{l}")).unwrap_or_default(),
                 prop.map(|(k, v)| format!(" {{{k}: {v}}}"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                match cond {
+                    None => String::new(),
+                    Some(Cond::Is(k, op, e)) => format!(" WHERE {var}.{k} {op} {}", ex_text(e)),
+                    Some(Cond::In(k, items)) => {
+                        let items: Vec<String> = items.iter().map(ex_text).collect();
+                        format!(" WHERE {var}.{k} IN [{}]", items.join(", "))
+                    }
+                }
             ),
-            Clause::MatchEdge { a, r, b, ty } => format!(
-                "MATCH ({a})-[{r}{}]->({b})",
-                ty.map(|t| format!(":{t}")).unwrap_or_default()
+            Clause::MatchEdge { a, r, b, ty, prop } => format!(
+                "MATCH ({a})-[{r}{}]->({b}{})",
+                ty.map(|t| format!(":{t}")).unwrap_or_default(),
+                prop.map(|(k, v)| format!(" {{{k}: {v}}}"))
+                    .unwrap_or_default()
             ),
             Clause::Unwind(items, var) => {
                 let items: Vec<String> = items
@@ -410,6 +432,26 @@ impl Interp {
     fn node_fits(&self, id: &str, label: Option<&str>, prop: Option<(&str, i64)>) -> bool {
         label.is_none_or(|l| self.m.labels(id).iter().any(|x| x == l))
             && prop.is_none_or(|(k, v)| self.m.nodes[id].get(k) == Some(&Value::Int(v)))
+    }
+
+    fn cond_fits(&self, id: &str, cond: &Cond, row: &Row) -> bool {
+        let (key, wanted) = match cond {
+            Cond::Is(k, _, e) => (*k, vec![self.eval(e, row)]),
+            Cond::In(k, items) => (*k, items.iter().map(|e| self.eval(e, row)).collect()),
+        };
+        let Some(Value::Int(have)) = self.m.nodes[id].get(key) else {
+            return false;
+        };
+        wanted.iter().any(|want| {
+            let Mv::Int(want) = want else { return false };
+            match cond {
+                Cond::Is(_, "<", _) => have < want,
+                Cond::Is(_, "<=", _) => have <= want,
+                Cond::Is(_, ">", _) => have > want,
+                Cond::Is(_, ">=", _) => have >= want,
+                _ => have == want,
+            }
+        })
     }
 
     fn fresh_id(&mut self) -> String {
@@ -697,6 +739,7 @@ impl Interp {
                 var,
                 label,
                 prop,
+                cond,
             } => {
                 let mut out = Vec::new();
                 for row in rows {
@@ -708,7 +751,9 @@ impl Interp {
                     };
                     let mut found = false;
                     for id in candidates {
-                        if self.node_fits(&id, *label, *prop) {
+                        let cond_fits = |c| self.cond_fits(&id, c, &row);
+                        if self.node_fits(&id, *label, *prop) && cond.as_ref().is_none_or(cond_fits)
+                        {
                             found = true;
                             let mut r = row.clone();
                             r.insert(var, Mv::Node(id));
@@ -723,7 +768,7 @@ impl Interp {
                 }
                 out
             }
-            Clause::MatchEdge { a, r, b, ty } => {
+            Clause::MatchEdge { a, r, b, ty, prop } => {
                 let mut out = Vec::new();
                 for row in rows {
                     let bound = |v: &str| row.get(v).map(|_| self.look(&row, v));
@@ -739,7 +784,9 @@ impl Interp {
                             {
                                 continue;
                             }
-                            if bound(b).is_some_and(|b| b != Mv::Node(n.clone())) {
+                            if bound(b).is_some_and(|b| b != Mv::Node(n.clone()))
+                                || !self.node_fits(&n, None, *prop)
+                            {
                                 continue;
                             }
                             let mut x = row.clone();
@@ -1220,12 +1267,25 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
         let clause = match choice {
             0 | 1 if !unused.is_empty() => {
                 let var = *rng.pick(&unused);
+                let key = *rng.pick(&KEYS);
+                let cond = match rng.below(4) {
+                    0 => {
+                        let op = *rng.pick(&["=", "<", "<=", ">", ">="]);
+                        Some(Cond::Is(key, op, random_ex(rng, &nodes, &ints)))
+                    }
+                    1 => {
+                        let items = (0..rng.below(4)).map(|_| random_ex(rng, &nodes, &ints));
+                        Some(Cond::In(key, items.collect()))
+                    }
+                    _ => None,
+                };
                 nodes.push(var);
                 Clause::MatchNode {
                     optional: rng.below(3) == 0,
                     var,
                     label: (rng.below(2) == 0).then(|| *rng.pick(&LABELS)),
                     prop: (rng.below(3) == 0).then(|| (*rng.pick(&KEYS), rng.below(4) as i64)),
+                    cond,
                 }
             }
             2 if unused.len() >= 2 && !rels.contains(&"r") => {
@@ -1237,6 +1297,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     r: "r",
                     b,
                     ty: (rng.below(2) == 0).then_some("T"),
+                    prop: (rng.below(3) == 0).then(|| (*rng.pick(&KEYS), rng.below(4) as i64)),
                 }
             }
             3 if !ints.contains(&"x") => {
