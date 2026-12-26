@@ -125,15 +125,29 @@ class EdgeLists(unittest.TestCase):
             with self.subTest(multigraph=multigraph):
                 s, seen = run(edges=counted(path), multigraph=multigraph)
                 self.assertEqual(seen["add_nodes"], [(2, 3), (4, 2), (5, 1)])
-                if multigraph:
-                    self.assertEqual([when for when, _ in seen["add_parallel_edge"]], [2, 2, 4, 4, 5])
-                    self.assertEqual(s.parallel_edge_count, 5)
-                else:
-                    self.assertEqual(seen["add_edges"], [(2, 2), (4, 2), (5, 1)])
+                # One native call per chunk.
+                self.assertEqual(seen["add_parallel_edges" if multigraph else "add_edges"], [(2, 2), (4, 2), (5, 1)])
+                self.assertEqual(s.parallel_edge_count if multigraph else s.edge_count, 5)
                 self.assertEqual(s.edges(), [(u, v, 1) for u, v in path])
         s, seen = run(edges=[], nodes=counted(["v1", "v2", "v3", "v4", "v5"]))
         self.assertEqual(seen["add_nodes"], [(2, 2), (4, 2), (5, 1)])
         self.assertEqual(s.nodes(), ["v1", "v2", "v3", "v4", "v5"])
+
+    def test_parallel_edges_get_the_same_keys_in_any_chunk(self) -> None:
+        rng = random.Random(5)
+        edges = [
+            (rng.choice("abc"), rng.choice("abc"), rng.randrange(9), rng.choice([None, {"i": i}])) for i in range(60)
+        ]
+        for directed in (True, False):
+            single = cg.Graph(directed=directed, multigraph=True)
+            single.add_nodes("abc")
+            for u, v, w, attrs in edges:
+                single.add_parallel_edge(u, v, w, attrs)
+            expected = single.commit().to_bytes()
+            for chunk in (1, 7, 60, 1_000_000):
+                with self.subTest(directed=directed, chunk=chunk), mock.patch.object(_interop, "_CHUNK", chunk):
+                    s = cg.from_edges(edges, directed=directed, multigraph=True, nodes="abc")
+                    self.assertEqual(s.to_bytes(), expected)
 
     def test_from_edges_copies_attributes_when_it_reads_them(self) -> None:
         # A generator may reuse one attribute mapping, and the containers inside it, for every
@@ -268,6 +282,35 @@ class NetworkX(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
+
+    def test_multigraphs_import_in_batches_like_single_edits(self) -> None:
+        for directed in (True, False):
+            rng = random.Random(11)
+            g = nx.MultiDiGraph() if directed else nx.MultiGraph()
+            g.add_nodes_from("abc")
+            for i in range(50):
+                key = rng.choice([None, None, i, f"k{i}"])
+                g.add_edge(rng.choice("abc"), rng.choice("abc"), key=key, weight=rng.randrange(9), tag=i)
+            single = cg.Graph(directed=directed, multigraph=True)
+            single.add_nodes("abc")
+            for u, v, key, data in g.edges(keys=True, data=True):
+                single.add_parallel_edge(u, v, data["weight"], {"tag": data["tag"]}, key=str(key))
+            expected = single.commit().to_bytes()
+            for chunk in (1, 7, 50, 1_000_000):
+                with self.subTest(directed=directed, chunk=chunk), mock.patch.object(_interop, "_CHUNK", chunk):
+                    self.assertEqual(cg.from_networkx(g, attributes=True).to_bytes(), expected)
+
+    def test_a_multigraph_import_reports_the_first_problem_in_graph_order(self) -> None:
+        # Two keys that are equal as strings, which the native batch finds, and an attribute key
+        # that is not a string, which the conversion finds.
+        for first, error in (("1", cg.ParallelEdgeExistsError), (2, TypeError)):
+            g = nx.MultiDiGraph()
+            g.add_edge("a", "b", key=1)
+            g.add_edge("a", "b", key=first)
+            g.add_edge("a", "b", key=3 if first == "1" else "1")
+            g["a"]["b"][3 if first == "1" else 2][7] = "not a str key"
+            with self.subTest(first=first), self.assertRaises(error):
+                cg.from_networkx(g, attributes=True)
 
     def test_node_id_may_take_the_graph_node_type(self) -> None:
         # Checked by mypy --strict too: a converter of the graph's own node type is accepted.

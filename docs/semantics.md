@@ -155,7 +155,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   A batch copies it once, however many parallel edges it adds; adding `k` of them one at a time
   copies it `k` times.
 - NetworkX `MultiGraph` / `MultiDiGraph` convert both ways (keys become strings), and
-  `from_edges(..., multigraph=True)` turns every item into a parallel edge.
+  `from_edges(..., multigraph=True)` turns every item into a parallel edge. Both import in batches
+  of up to 1,000,000 parallel edges, with the keys and errors of adding one after the other.
 
 ## Lineage and version history
 
