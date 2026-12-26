@@ -693,6 +693,9 @@ def gen_query(rng: random.Random) -> str:
         g = STAR_PATH.sub(lambda m: m.group(0)[0] + "+", g)
     if k < 0.12:
         v = gen_var(rng)
+        if k < 0.04:
+            key = f"(IF(BOUND({v}) && !isBlank({v}), STRLEN(STR({v})), 0) AS ?k)"
+            return f"SELECT ?k (SUM(?k) AS ?s) (COUNT({v}) AS ?n) WHERE {{ {g} }} GROUP BY {key} HAVING (SUM(?k) > 0)"
         return f"SELECT {v} (COUNT(*) AS ?n) (COUNT(DISTINCT ?b) AS ?m) WHERE {{ {g} }} GROUP BY {v}"
     if k < 0.2:
         return (

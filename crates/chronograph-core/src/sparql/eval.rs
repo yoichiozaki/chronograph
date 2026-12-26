@@ -824,7 +824,7 @@ impl<'a> Eval<'a> {
     fn group(
         &mut self,
         mut rows: Vec<Row>,
-        keys: &[(CExpr, Slot)],
+        keys: &[Slot],
         aggs: &[(Slot, Agg)],
     ) -> Result<Vec<Row>> {
         let mut groups: Vec<(Vec<Tid>, Vec<usize>)> = Vec::new();
@@ -832,11 +832,8 @@ impl<'a> Eval<'a> {
             groups.push((Vec::new(), (0..rows.len()).collect()));
         } else {
             let mut index: HashMap<Vec<Tid>, usize> = HashMap::new();
-            for (i, row) in rows.iter_mut().enumerate() {
-                let mut key = Vec::with_capacity(keys.len());
-                for (e, _) in keys {
-                    key.push(self.value_tid(e, row)?.unwrap_or(UNBOUND));
-                }
+            for (i, row) in rows.iter().enumerate() {
+                let key: Vec<Tid> = keys.iter().map(|&s| row[s]).collect();
                 match index.get(&key) {
                     Some(&g) => groups[g].1.push(i),
                     None => {
@@ -849,8 +846,8 @@ impl<'a> Eval<'a> {
         let mut out = Vec::with_capacity(groups.len());
         for (key, members) in groups {
             let mut row = self.unit();
-            for ((_, s), t) in keys.iter().zip(&key) {
-                row[*s] = *t;
+            for (&s, &t) in keys.iter().zip(&key) {
+                row[s] = t;
             }
             for (s, agg) in aggs {
                 if let Some(v) = self.aggregate(agg, &mut rows, &members)? {

@@ -607,6 +607,66 @@ fn a_blank_node_of_a_string_belongs_to_one_solution() {
 }
 
 #[test]
+fn a_named_grouping_expression_is_assigned_before_grouping() {
+    let s = parse("", Format::Turtle);
+    let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let sums = "SELECT ?k (SUM(?k) AS ?s) (COUNT(?k) AS ?n) { VALUES ?x { 1 1 2 } } \
+                GROUP BY (?x + 1 AS ?k)";
+    assert_eq!(
+        select(&s, sums),
+        [
+            [integer(2), integer(4), integer(2)],
+            [integer(3), integer(3), integer(1)]
+        ]
+    );
+    // Section 11.2: the same as BIND at the end of the pattern and GROUP BY the variable.
+    for (select_clause, keys, bind, names, rest) in [
+        (
+            "?k (SUM(?k) AS ?s)",
+            "(?x + 1 AS ?k)",
+            "BIND(?x + 1 AS ?k)",
+            "?k",
+            "",
+        ),
+        (
+            "?k ?d (COUNT(*) AS ?n)",
+            "(?x + 1 AS ?k) (?k * 2 AS ?d)",
+            "BIND(?x + 1 AS ?k) BIND(?k * 2 AS ?d)",
+            "?k ?d",
+            "",
+        ),
+        // The key of an unbound input is an error, which groups as an unbound variable.
+        (
+            "?k (COUNT(?k) AS ?n) (COUNT(*) AS ?m)",
+            "(?y + 1 AS ?k)",
+            "BIND(?y + 1 AS ?k)",
+            "?k",
+            "",
+        ),
+        (
+            "?k (GROUP_CONCAT(?k) AS ?c)",
+            "(STR(?x) AS ?k) ?y",
+            "BIND(STR(?x) AS ?k)",
+            "?k ?y",
+            "HAVING (SUM(?x) > 1 && COUNT(?k) < 3) ORDER BY DESC(?k)",
+        ),
+    ] {
+        let values = "VALUES (?x ?y) { (1 1) (1 UNDEF) (2 1) (3 UNDEF) (1 1) }";
+        let named = format!("SELECT {select_clause} {{ {values} }} GROUP BY {keys} {rest}");
+        let bound = format!("SELECT {select_clause} {{ {values} {bind} }} GROUP BY {names} {rest}");
+        let rows = select(&s, &named);
+        assert_eq!(rows, select(&s, &bound), "{named}");
+        assert!(rows.len() > 1, "{named}");
+    }
+    // A key is evaluated once.
+    let rows = select(
+        &s,
+        "SELECT ?r (SAMPLE(?r) AS ?same) { VALUES ?x { 1 2 } } GROUP BY (STRUUID() AS ?r)",
+    );
+    assert!(rows.len() == 2 && rows.iter().all(|r| r[0] == r[1]));
+}
+
+#[test]
 fn operators_bind_as_in_the_grammar() {
     // tests/python/test_sparql.py compares generated expressions with Python.
     let s = parse("", Format::Turtle);

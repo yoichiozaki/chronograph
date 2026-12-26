@@ -114,9 +114,11 @@ pub(crate) enum Op {
     Table(Vec<Slot>, Vec<Vec<Tid>>),
     /// `SERVICE`: evaluation fails with this message unless `SILENT` (then it is `Unit`).
     Service(bool, String),
+    /// Groups by the values of `keys` (an expression to group by is assigned to its slot
+    /// before).
     Group {
         input: Box<Op>,
-        keys: Vec<(CExpr, Slot)>,
+        keys: Vec<Slot>,
         aggs: Vec<(Slot, Agg)>,
     },
     OrderBy(Box<Op>, Vec<(CExpr, bool)>),
@@ -587,7 +589,7 @@ impl<'s> Translator<'s> {
             || q.having.iter().any(Expr::has_aggregate)
             || q.order_by.iter().any(|o| o.expr.has_aggregate());
         let mut aggs: Vec<(Slot, Agg)> = Vec::new();
-        let mut key_exprs: Vec<(CExpr, Slot)> = Vec::new();
+        let mut keys: Vec<Slot> = Vec::new();
         let mut visible: Vec<Var> = Vec::new();
         if grouped {
             if matches!(
@@ -602,21 +604,31 @@ impl<'s> Translator<'s> {
                     "SELECT * is not allowed with GROUP BY or aggregates",
                 );
             }
+            // "GROUP BY (?x + ?y AS ?z) ... is equivalent to { ... BIND (?x + ?y AS ?z) } GROUP BY
+            // ?z" (section 11.2): later keys and the aggregates see ?z.
+            let mut assigned = Vec::new();
             for (e, alias) in &q.group_by {
-                let ce = self.expr(e)?;
-                let slot = match (alias, e) {
-                    (Some(v), _) => {
-                        visible.push(v.clone());
-                        self.slot(v)
-                    }
-                    (None, Expr::Var(v)) => {
-                        visible.push(v.clone());
-                        self.slot(v)
-                    }
+                let named = match (alias, e) {
+                    (Some(v), _) | (None, Expr::Var(v)) => Some(v),
                     // A key without a name: it groups, but SELECT cannot name it.
-                    (None, _) => self.fresh(),
+                    (None, _) => None,
                 };
-                key_exprs.push((ce, slot));
+                let value = match (alias, e) {
+                    (None, Expr::Var(_)) => None,
+                    _ => Some(self.expr(e)?),
+                };
+                let slot = match named {
+                    Some(v) => {
+                        visible.push(v.clone());
+                        self.slot(v)
+                    }
+                    None => self.fresh(),
+                };
+                assigned.extend(value.map(|e| (slot, e)));
+                keys.push(slot);
+            }
+            if !assigned.is_empty() {
+                op = then(op, Step::Extend(assigned));
             }
             where_vars = visible.clone();
         }
@@ -705,7 +717,7 @@ impl<'s> Translator<'s> {
         if grouped {
             op = Op::Group {
                 input: Box::new(op),
-                keys: key_exprs,
+                keys,
                 aggs,
             };
         }

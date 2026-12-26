@@ -277,6 +277,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL answers follow the Recommendation** in these cases, which two reviews found:
   - `BNODE("x")` gives every solution its own blank node, also in aggregates, `GROUP BY` and
     filters, and the same one in all expressions for one solution.
+  - `GROUP BY (?x + 1 AS ?k)` binds `?k` for the aggregates and the later keys (`SUM(?k)` was
+    unbound and `COUNT(?k)` zero).
 
 ## 0.4.0 — unreleased
 
