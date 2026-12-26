@@ -980,7 +980,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Missing node / edge | `NodeNotFound`, `EdgeNotFound` | `NodeNotFoundError`, `EdgeNotFoundError` (`KeyError`; `args[0]` is the ID or the `(u, v)` pair) |
 | Missing parallel edge | `ParallelEdgeNotFound { u, v, key }` | `ParallelEdgeNotFoundError` (`EdgeNotFoundError`; `.edge`, `.key`) |
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
-| Unrelated lineages, `at` to an ancestor or sibling | `UnrelatedLineage`, `NotDescendant` | `LineageError` (`ValueError`) |
+| Unrelated lineages, `at` to an ancestor or sibling, `revert` of a commit that the snapshot does not contain | `UnrelatedLineage`, `NotDescendant`, `NotInHistory` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
 | `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |

@@ -150,7 +150,8 @@ the remaining input before allocation, and builds the graph through the bulk `ad
   output. On undirected graphs every edge is traversed in both directions, giving connected
   components.
 - **Topological order:** Kahn's algorithm with a min-heap keyed by ID rank, which yields the
-  lexicographically smallest order: `O((n + m) log n)`. If nodes remain, a cycle is extracted from
+  lexicographically smallest order. Every node enters the heap once: `O(N + n h + m)` plus
+  `O(n log n)`. If nodes remain, a cycle is extracted from
   them by walking remaining predecessors until a node repeats (`O(n)`), so `NotAcyclic` always
   carries a real cycle.
 - **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a

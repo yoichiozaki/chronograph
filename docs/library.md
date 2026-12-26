@@ -155,12 +155,12 @@ return such a path.
 
 | Function | Method | Cost |
 |---|---|---|
-| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O(m + n log n)` |
-| `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (m + n log n))` |
+| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O((n + m) log n)` |
+| `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (n + m) log n)` |
 | `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
 | `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
 | `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
-| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (m + n log n))` |
+| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (n + m) log n)` |
 | `minimum_spanning_edges`, `maximum_spanning_edges` | Kruskal on the costs, ties by `(u, v)` | `O(m log m)` |
 
 ```python
@@ -235,8 +235,8 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 | Function | Method | Cost |
 |---|---|---|
-| `eccentricity`, `diameter`, `radius`, `center`, `periphery` | Takes–Kosters bounding on undirected graphs (exact), all-pairs otherwise; the eccentricity of one given node takes one search from it and needs only that node to reach every other | `O(n (m + n log n))` worst case, usually far fewer searches; `O(m + n log n)` for one node |
-| `barycenter`, `average_shortest_path_length`, `wiener_index` | All pairs, with exact sums of any size; only a Wiener index that does not fit 128 bits itself raises `LimitExceededError` | `O(n (m + n log n))` |
+| `eccentricity`, `diameter`, `radius`, `center`, `periphery` | Takes–Kosters bounding on undirected graphs (exact), all-pairs otherwise; the eccentricity of one given node takes one search from it and needs only that node to reach every other | `O(n (n + m) log n)` worst case, usually far fewer searches; `O((n + m) log n)` for one node |
+| `barycenter`, `average_shortest_path_length`, `wiener_index` | All pairs, with exact sums of any size; only a Wiener index that does not fit 128 bits itself raises `LimitExceededError` | `O(n (n + m) log n)` |
 | `efficiency`, `global_efficiency`, `local_efficiency` | Inverse distances (hops) | `O(n m)`, local: `O(Σ d(v) m)` |
 | `neighborhood_function`, `effective_diameter` | Exact BFS from every node, or HyperANF (HyperLogLog counters, seeded) | exact `O(n m)`; HyperANF `O(2^log2m · m · diameter)` |
 | `resistance_distance`, `effective_graph_resistance` | Gaussian elimination of the grounded Laplacian without subtractions (the star-mesh transform), so results keep a small relative error at any weight scale | `O(n^3)` |
@@ -260,8 +260,8 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `degree_centrality`, `in_degree_centrality`, `out_degree_centrality` | Degree / `(n - 1)` | `O(n)` |
-| `closeness_centrality`, `harmonic_centrality` | Wasserman–Faust closeness (incoming distances, as NetworkX), harmonic sums | `O(n (m + n log n))` |
-| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first | `O(n m + n^2 log n)` |
+| `closeness_centrality`, `harmonic_centrality` | Wasserman–Faust closeness (incoming distances, as NetworkX), harmonic sums | `O(n (n + m) log n)` |
+| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first | `O(n (n + m) log n)`; unweighted `O(n (n + m))` |
 | `eigenvector_centrality`, `katz_centrality`, `hits` | Power iteration as NetworkX's pure-Python versions; `ConvergenceError` past `max_iter` | `O(iterations · m)` |
 | `pagerank` | LDBC Graphalytics PageRank (returns `PageRankResult`) | `O(iterations · m)` |
 | `personalized_pagerank` | NetworkX's `pagerank` (personalization, `nstart`, dangling vectors, weights), same iteration order | `O(iterations · m)` |
@@ -284,8 +284,8 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 
 | Function | Method | Cost |
 |---|---|---|
-| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm (lexicographically smallest order; `NotAcyclicError` with a cycle) | `O(n + m)`; all sorts output-sensitive with `limit` |
-| `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(n + m)` |
+| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm with a min-heap that every node enters once (lexicographically smallest order; `NotAcyclicError` with a cycle) | `O(m + n log n)`; all sorts output-sensitive with `limit` |
+| `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(m + n log n)` |
 | `transitive_closure`, `transitive_reduction` | Reachability per node (new snapshots) | `O(n m)` |
 | `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |
 | `is_d_separator`, `is_minimal_d_separator`, `find_minimal_d_separator` | Moralized ancestral graph | `O(n + m)` |
@@ -303,7 +303,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics), continuing only through neighbors from which a target off the path is within the remaining edges, as a reachability search kept while it stays valid shows | at most `O(n + m)` per node of each path |
 | `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n^2)` bit operations (`n (n - 1) 2^(n - 2)` extensions on a complete graph), `4 · 2^n` bytes |
 | `feedback_arc_set` | Eades–Lin–Smyth ordering, or exact (minimum) by subset DP per strongly connected component of at most 20 nodes | `O(n + m)` per pass; exact `O(2^k k^2)` |
-| `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (m + n log n))` + method |
+| `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (n + m) log n)` + method |
 | `christofides`, `greedy_tsp` | On a complete graph's weights, as NetworkX | `O(n^3)`, `O(n^2)` |
 | `is_tournament`, `tournament_hamiltonian_path`, `score_sequence` | Tournament checks; insertion Hamiltonian path | `O(n^2)` |
 
@@ -315,7 +315,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `is_tree`, `is_forest`, `is_arborescence`, `is_branching` | Counts and reachability | `O(n + m)` |
 | `number_of_spanning_trees` | Matrix-tree theorem: exactly 0 without a spanning tree (arborescence), else the exact determinant, weighted or not, from its remainders modulo as many primes of 62 bits as an estimate without subtractions asks for, rounded to a float once (`LimitExceededError` beyond the float range) | `O(p n^3)` for `p` primes, at most 17 |
 | `minimum_spanning_arborescence`, `maximum_spanning_arborescence`, `maximum_branching` | Chu–Liu/Edmonds (iterative contraction) | `O(n m)` |
-| `steiner_tree` | Mehlhorn or Kou approximation | `O(m + n log n)` / `O(k (m + n log n))` |
+| `steiner_tree` | Mehlhorn or Kou approximation | `O((n + m) log n)` / `O(k (n + m) log n)` |
 | `is_chordal`, `chordal_graph_cliques`, `chordal_graph_treewidth` | Maximum cardinality search and the Tarjan–Yannakakis test | `O(n + m log n)` |
 | `complete_to_chordal_graph` | MCS-M minimal triangulation (minimax path searches) | `O(n m log n)` |
 | `treewidth_min_degree`, `treewidth_min_fill_in`, `treewidth_exact` | Elimination heuristics building `(width, bags, tree_edges)` as NetworkX's `treewidth_decomp`; exact by subset DP for components of at most 20 nodes | heuristics `O(n · Δ^2)` per step; exact `O(2^k k^2)` |
@@ -353,7 +353,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `maximum_flow`, `maximum_flow_value`, `minimum_cut`, `minimum_cut_value` | Dinic (iterative); the weights are the exact integer capacities | `O(n^2 m)` |
-| `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut (`weighted=True` by default); Gusfield's cut tree on the weights as capacities (with the swap step) | `O(n m + n^2 log n)`; `n - 1` flows |
+| `stoer_wagner`, `gomory_hu_tree` | Stoer–Wagner global minimum cut (`weighted=True` by default); Gusfield's cut tree on the weights as capacities (with the swap step) | `O(n (n + m) log n)`; `n - 1` flows |
 | `min_cost_flow` | Successive shortest paths with potentials; the weights are unit costs, capacities come from the `capacity` mapping (default unbounded); exact demands, flows and total cost (`LimitExceededError` when one does not fit 128 bits); every `capacity` key must name an edge, in either orientation if undirected (`NodeNotFoundError`, `EdgeNotFoundError`; `InvalidValueError` for two different capacities of one undirected edge) | `O(F · m log n)` |
 | `cut_size`, `volume`, `normalized_cut_size`, `conductance`, `edge_expansion`, `mixing_expansion`, `node_expansion`, `boundary_expansion`, `edge_boundary`, `node_boundary` | Cut measures | `O(n + m)` |
 
@@ -441,7 +441,7 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 | `is_planar`, `check_planarity` | Left-right planarity (port of NetworkX's non-recursive `LRPlanarity`): clockwise embedding equal to NetworkX's `get_data()`, or a Kuratowski subgraph equal to NetworkX's `get_counterexample` | `O(n + m)`; counterexample `O(m (n + m))` |
 | `circular_layout`, `shell_layout`, `random_layout`, `bipartite_layout`, `multipartite_layout`, `spiral_layout` | NetworkX's closed forms and `rescale_layout` | `O(n)` |
 | `spring_layout` | Fruchterman–Reingold (dense, seeded); in a directed graph each node is pulled along its outgoing arcs, as NetworkX's adjacency rows do | `O(iterations · n^2)` |
-| `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n m + iterations · n^2)` |
+| `kamada_kawai_layout` | Kamada–Kawai energy minimized by stress majorization | `O(n (n + m) log n + iterations · n^2)` |
 | `spectral_layout` | Second and third Laplacian eigenvectors (chosen as the Fiedler vector); in a disconnected graph they separate the components | `O(n^3)` per sweep |
 
 Parameters that cannot give finite coordinates raise `InvalidValueError` whatever the graph: a
@@ -463,7 +463,7 @@ their attributes, its edges do not.
 | Function | Method | Cost |
 |---|---|---|
 | `subgraph`, `edge_subgraph`, `ego_graph`, `complement`, `reverse`, `to_directed`, `to_undirected` | New snapshots | `O(n + m)` (`complement` `O(n^2)`) |
-| `union`, `disjoint_union`, `compose`, `intersection`, `difference`, `symmetric_difference` | Set operations on node and edge sets | `O(n + m)` |
+| `union`, `disjoint_union`, `compose`, `intersection`, `difference`, `symmetric_difference` | Set operations on node and edge sets | `O((n + m) log(n + m))` |
 | `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph`, `power` | Products with `a<separator>b` node IDs; line graphs; `k`-th power | output-sized |
 | `contracted_nodes`, `quotient_graph`, `relabel_nodes` | Contraction, block graphs, renaming (mapping or callable) | `O(n + m)` |
 | `double_edge_swap`, `connected_double_edge_swap`, `directed_edge_swap` | Degree-preserving swaps (connectivity kept by Gkantsidis et al.'s window) | `O(nswap · Δ)` (+ connectivity checks) |

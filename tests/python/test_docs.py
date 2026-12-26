@@ -41,6 +41,15 @@ class Documentation(unittest.TestCase):
         missing = [name for name in [*algorithms.__all__, *generators.__all__] if f"`{name}`" not in text]
         self.assertEqual(missing, [])
 
+    def test_error_table_lists_every_core_error(self) -> None:
+        source = (ROOT / "crates" / "chronograph-core" / "src" / "error.rs").read_text(encoding="utf-8")
+        body = source.split("pub enum Error {", 1)[1].split("\n}\n", 1)[0]
+        variants = re.findall(r"^    ([A-Z]\w+)", body, re.MULTILINE)
+        text = (ROOT / "docs" / "semantics.md").read_text(encoding="utf-8")
+        rows = "\n".join(line for line in text.split("\n## Errors\n", 1)[1].splitlines() if line.startswith("|"))
+        self.assertGreater(len(variants), 40)
+        self.assertEqual([v for v in variants if not re.search(rf"`{v}\b", rows)], [])
+
     def test_api_reference_names_the_real_parameters(self) -> None:
         # Every signature (or example call with keywords) written as `name(params)` in the Python
         # API reference must fit a member of that name: its parameter names exist in that order,

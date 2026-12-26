@@ -1,7 +1,7 @@
 //! Centrality: degree, closeness, harmonic, betweenness (of nodes and edges; exact, sampled and
 //! for subsets), eigenvector, Katz, HITS, Laplacian centrality and VoteRank.
 //!
-//! Betweenness uses Brandes' accumulation (`O(nm)` unweighted, `O(nm + n^2 log n)` weighted)
+//! Betweenness uses Brandes' accumulation (`O(nm)` unweighted, `O(nm log n)` weighted)
 //! and, like closeness and harmonic centrality, runs its per-source searches in parallel with
 //! a deterministic reduction. Scores follow the NetworkX definitions and scaling conventions.
 

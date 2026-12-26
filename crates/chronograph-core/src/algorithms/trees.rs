@@ -397,7 +397,7 @@ fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(u
 }
 
 /// Approximate minimum Steiner tree of an undirected graph: a tree connecting `terminals`.
-/// `method` is `"mehlhorn"` (default; one multi-source search, `O(m + n log n)`) or `"kou"`
+/// `method` is `"mehlhorn"` (default; one multi-source search, `O((n + m) log n)`) or `"kou"`
 /// (metric closure over the terminals, one search per terminal). Both are within
 /// `2 (1 - 1/l)` of optimal for `l` leaves. Edges as `(u, v, weight)` with `u <= v`, sorted;
 /// `NotConnected` if the terminals are not in one component, `InvalidArgument` for another

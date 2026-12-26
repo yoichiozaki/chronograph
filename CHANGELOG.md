@@ -308,6 +308,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `alpha` and `epsilon` that need more than `2**32` pushes; they never returned (#454).
 - Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
   exponential time (#283).
+- Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
+  table of errors (#458).
 
 ## 0.4.0 — unreleased
 
