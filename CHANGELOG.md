@@ -277,7 +277,10 @@ Versioned knowledge graphs, live queries and exact optimization
   error and kept the old version on display although the branch had moved. The watch now ends there
   and says why, and the commit stands (#402). Datalog answers that make way for others and exports
   that fail release their indexes and graphs (#401). The figures beside an export count the
-  annotations in the graph that is written; for N-Triples and N-Quads they were zero (#403).
+  annotations in the graph that is written; for N-Triples and N-Quads they were zero (#403). Literals
+  keep their language, direction and datatype on display and numbers all their digits, where
+  `"test"@en` and `"test"@ja` looked the same and 0.0001 like zero; *Exact values* shows an answer in
+  full (#414).
 
 ## 0.4.0 — unreleased
 

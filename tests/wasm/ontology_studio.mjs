@@ -16,6 +16,8 @@ import {
   curie,
   EQUIVALENT_CLASS,
   engineSupports,
+  exactText,
+  literalTag,
   numeric,
   parseLiteral,
   parseParams,
@@ -60,11 +62,19 @@ check("literals, compact IRIs and numbers decode exactly", () => {
   assert.deepEqual(parseLiteral('"Viral infection"@en-gb'), {
     value: "Viral infection",
     language: "en-gb",
+    direction: null,
     datatype: "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+  });
+  assert.deepEqual(parseLiteral('"كبد"@ar--rtl'), {
+    value: "كبد",
+    language: "ar",
+    direction: "rtl",
+    datatype: "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString",
   });
   assert.deepEqual(parseLiteral('"a\\"b\\\\c\\u00E9\\U0001F600\\n"'), {
     value: 'a"b\\cé😀\n',
     language: null,
+    direction: null,
     datatype: "http://www.w3.org/2001/XMLSchema#string",
   });
   assert.equal(parseLiteral('"2026-02-30"^^<http://www.w3.org/2001/XMLSchema#date>').datatype, "http://www.w3.org/2001/XMLSchema#date");
@@ -364,6 +374,27 @@ check("parameters typed as JSON are as exact as the literals of a query, watched
   for (const bad of ["{", "{} x", '{"x": 1, "x": 2}', "{x: 1}"]) assert.throws(() => parseParams(bad), /not valid JSON/, bad);
 });
 
+check("literals with one text stay apart, and only literals are read as such", () => {
+  const v = main().version;
+  const tag = (id) => literalTag(parseLiteral(id), studio.prefixes);
+  const terms = ['"test"@en', '"test"@ja', '"test"@ar', '"test"@ar--rtl', '"test"@ar--ltr', '"test"', '"test"^^<urn:code>', '"test"^^<http://www.w3.org/2001/XMLSchema#token>'];
+  assert.deepEqual(terms.map(tag), ["@en", "@ja", "@ar", "@ar--rtl", "@ar--ltr", "", "^^<urn:code>", "^^xsd:token"]);
+  const answer = studio.ask("sparql", v, `SELECT ?v WHERE { VALUES ?v { ${terms.filter((x) => !x.includes("--")).join(" ")} UNDEF <urn:test> } }`);
+  assert.ok(answer.rdf);
+  assert.deepEqual([...answer.literals], answer.rows.flat().filter((x) => x?.startsWith('"')));
+  assert.deepEqual(answer.rows.map(([x]) => exactText(x, true)), [...terms.filter((x) => !x.includes("--")), "UNDEF", "<urn:test>"]);
+  // The clinic's label "Lung" is a node of the version; a text of the query that looks like a
+  // literal, or only begins like one, is not.
+  const label = "MATCH (c)-[r]->(l) WHERE id(c) = $c AND r[$p] IS NOT NULL RETURN id(l) AS label, '\"no such node\"@en' AS text, '\"quoted\" text' AS quoted";
+  const cypher = studio.ask("cypher", v, label, { c: `${m.ontologies.clinic.namespace}Lung`, p: "http://www.w3.org/2000/01/rdf-schema#label" });
+  assert.deepEqual([cypher.rdf, [...cypher.literals]], [false, [cypher.rows[0][0]]]);
+  assert.equal(parseLiteral(cypher.rows[0][0]).value, "Lung");
+  // In full, with every digit, and a text in quotes unlike the literal.
+  const [numbers] = studio.ask("cypher", v, `RETURN 0.0001 AS rate, 0.1 + 0.2 AS sum, 9007199254740993 AS big, [1, 'x'] AS list, '"test"@en' AS text, null AS none`).rows;
+  assert.deepEqual(numbers.map((x) => exactText(x)), ["0.0001", "0.30000000000000004", "9007199254740993", '[1, "x"]', '"\\"test\\"@en"', "null"]);
+  studio.forget();
+});
+
 check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {
   assert.equal(termOfBinding({ type: "uri", value: "http://ex/a" }), "http://ex/a");
   assert.equal(termOfBinding({ type: "bnode", value: "b0" }), "_:b0");
@@ -420,6 +451,7 @@ check("a watched query reports the rows each later commit adds and removes", () 
   const rec = studio.accept(c, "main", "dora", 0.8);
   const [entry] = studio.watch.feed;
   assert.equal(entry.version, rec.version);
+  assert.equal(entry.literals.size, 0);
   assert.equal(entry.mode, "incremental");
   assert.deepEqual(entry.added.map((r) => r.slice(0, 3)), [[c.source, c.target, "dora"]]);
   assert.deepEqual(entry.removed, []);
@@ -501,10 +533,16 @@ check("a watched query that fails on new data ends, and the commit stands", () =
   assert.ok(studio.checkReasoner(next.version).equal);
   studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
   assert.equal(studio.stopped, null);
+  // Literals in its feed are found in the version that has them, also when they are gone.
+  studio.startWatch("main", "MATCH (s)-[r]->(o) WHERE id(s) = 'urn:new' RETURN id(o) AS value");
+  studio.undo(studio.update("sparql", "main", 'INSERT DATA { <urn:new> <urn:p> "here"@en , "gone"^^<urn:code> . }').version);
+  const [came, went] = studio.watch.feed;
+  assert.deepEqual([came.added, came.removed, went.added, went.removed], [went.removed, [], [], came.added]);
+  for (const { literals } of [came, went]) assert.deepEqual(sorted(literals), ['"gone"^^<urn:code>', '"here"@en']);
   // A second watch takes the place of the first.
   studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
   studio.stopWatch();
-  assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 3, indexes: handles.indexes + 9 });
+  assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 5, indexes: handles.indexes + 15 });
 });
 
 check("answers and exports that are done with leave no handle behind", () => {

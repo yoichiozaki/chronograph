@@ -11,7 +11,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ChronographError, Float64, float } from "../../playground/chronograph.js";
-import { parseJson } from "../../playground/values.js";
+import { formatValue, parseJson } from "../../playground/values.js";
 
 export const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 export const RDFS = "http://www.w3.org/2000/01/rdf-schema#";
@@ -26,6 +26,7 @@ export const PREF_LABEL = `${SKOS}prefLabel`;
 export const EQUIVALENT_CLASS = `${OWL}equivalentClass`;
 export const EQUIVALENT_PROPERTY = `${OWL}equivalentProperty`;
 export const CASE = "http://cases.example/ns#";
+const XSD_STRING = "http://www.w3.org/2001/XMLSchema#string";
 const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"]);
 
 /** The standing query that lists the alignment a version holds: every equivalence from a clinic
@@ -75,8 +76,9 @@ export function numeric(x) {
 
 // ---------------------------------------------------------------- terms
 
-/** Decodes a literal node ID (canonical N-Triples: `"text"`, `"text"@lang`, `"text"^^<datatype>`)
- * into `{value, language, datatype}`, or null for IRIs, blank nodes and triple terms. */
+/** Decodes a literal node ID (canonical N-Triples: `"text"`, `"text"@lang`, `"text"@lang--dir`,
+ * `"text"^^<datatype>`) into `{value, language, direction, datatype}`, or null for IRIs, blank nodes
+ * and triple terms. */
 export function parseLiteral(id) {
   if (typeof id !== "string" || !id.startsWith('"')) return null;
   let value = "";
@@ -99,10 +101,28 @@ export function parseLiteral(id) {
   }
   if (i >= id.length) return null;
   const rest = id.slice(i + 1);
-  if (rest.startsWith("@")) return { value, language: rest.slice(1), datatype: `${RDF}langString` };
-  if (rest.startsWith("^^<") && rest.endsWith(">")) return { value, language: null, datatype: rest.slice(3, -1) };
-  if (rest !== "") return null;
-  return { value, language: null, datatype: "http://www.w3.org/2001/XMLSchema#string" };
+  if (rest.startsWith("@")) {
+    const [language, direction = null] = rest.slice(1).split("--");
+    return { value, language, direction, datatype: `${RDF}${direction ? "dirLangString" : "langString"}` };
+  }
+  const plain = { value, language: null, direction: null };
+  if (rest.startsWith("^^<") && rest.endsWith(">")) return { ...plain, datatype: rest.slice(3, -1) };
+  return rest === "" ? { ...plain, datatype: XSD_STRING } : null;
+}
+
+/** What tells a literal from others with the same text, as RDF writes it: `@en`, `@ar--rtl`,
+ * `^^xsd:date`; nothing for a string. */
+export function literalTag({ language, direction, datatype }, prefixes) {
+  if (language) return `@${language}${direction ? `--${direction}` : ""}`;
+  return datatype === XSD_STRING ? "" : `^^${curie(datatype, prefixes)}`;
+}
+
+/** A value of an answer in full: an RDF term as in N-Triples (`UNDEF` where SPARQL binds none),
+ * anything else as JSON with every digit. */
+export function exactText(value, rdf = false) {
+  if (!rdf || typeof value === "boolean") return formatValue(value);
+  if (value === null) return "UNDEF";
+  return /^(?:"|_:|<<)/.test(value) ? value : `<${value}>`;
 }
 
 /** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
@@ -382,6 +402,7 @@ export const QUERY_BACKENDS = [
   {
     id: "sparql",
     label: "SPARQL",
+    rdf: true, // its answers are RDF terms, as node IDs
     available: (cg) => engineSupports(cg, "sparql_query"),
     unavailable: "This build of the engine has no sparql_query operation.",
     examples: sparqlExamples,
@@ -401,6 +422,8 @@ export const QUERY_BACKENDS = [
 // ---------------------------------------------------------------- the studio
 
 export const MAIN = "main";
+/** The page shows this many rows of an answer. */
+export const SHOWN = 500;
 
 /** A correspondence as the engine takes it (`ontology_evaluate`, `ontology_repair`). */
 function correspondence(row) {
@@ -942,14 +965,25 @@ export class Studio {
     return { ...result, ms };
   }
 
-  /** Runs a query for the page and keeps its answer as `result`. A Datalog answer comes with an index,
-   * which `explainFact` reads: it lives until another answer, or none, takes its place. A query that
-   * fails leaves the last answer as it is. */
+  /** Runs a query for the page and keeps its answer as `result`, with the RDF literals among the rows
+   * that the page shows. A Datalog answer comes with an index, which `explainFact` reads: it lives
+   * until another answer, or none, takes its place. A query that fails leaves the last answer as it
+   * is. */
   ask(backendId, version, ...query) {
     const result = this.query(backendId, version, ...query);
     this.forget();
-    this.result = { ...result, version, backend: backendId };
+    const rdf = Boolean(QUERY_BACKENDS.find((b) => b.id === backendId).rdf);
+    this.result = { ...result, version, backend: backendId, rdf, literals: new Set() };
+    this.result.literals = this.literalsIn(result.rows.slice(0, SHOWN), this.record(version).snapshot, rdf);
     return this.result;
+  }
+
+  /** The strings among the values of `rows` that are RDF literals. A string of Cypher or Datalog can be
+   * any text, also one in quotes: it is a literal if the version has that node. */
+  literalsIn(rows, snapshot, rdf = false) {
+    const found = new Set(rows.flat().filter((x) => parseLiteral(x) !== null));
+    if (rdf || !found.size) return found;
+    return new Set(this.cg.query(snapshot, "MATCH (n) WHERE id(n) IN $ids RETURN id(n)", { ids: [...found] }).rows.flat());
   }
 
   /** Lets go of the answer that `ask` kept. */
@@ -997,7 +1031,9 @@ export class Studio {
       const [index, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
       moved = index;
       const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
-      w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes });
+      // A row that is gone may name a node that is gone too.
+      const literals = new Set([...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)]);
+      w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals });
     } catch (error) {
       if (moved) this.cg.release([], [moved.index]);
       this.stopWatch();

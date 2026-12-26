@@ -3,8 +3,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { ChronographError, Float64, load } from "../../playground/chronograph.js";
-import { curie, EQUIVALENT_CLASS, MAIN, numeric, parseLiteral, parseParams, SH, Studio } from "./studio.js";
+import { ChronographError, load } from "../../playground/chronograph.js";
+import { formatValue } from "../../playground/values.js";
+import { curie, EQUIVALENT_CLASS, exactText, literalTag, MAIN, numeric, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -22,7 +23,7 @@ const S = {
   check: null,
   repair: null,
   merge: null,
-  query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null },
+  query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null, exact: false },
   exported: null,
   diff: null,
 };
@@ -56,7 +57,18 @@ const ms = (x) => (x === undefined || x === null ? "–" : `${fmt(x, x < 10 ? 2 
 const ratio = (x) => (x === null || x === undefined || Number.isNaN(x) ? "–" : fmt(x, 3));
 const plural = (n, one, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
 
+/** An RDF literal: its text in quotes, then the language or datatype that tells it from others with
+ * the same text. */
+function literal(parts, title) {
+  const tag = literalTag(parts, studio.prefixes);
+  const quote = () => h("span", { class: "muted" }, '"');
+  return h("span", { class: "literal", title }, quote(), parts.value, quote(), tag ? h("span", { class: "tag" }, tag) : null);
+}
+
+/** An RDF term by its node ID: a literal, or the name of a resource and the ontology it belongs to. */
 function term(id) {
+  const parts = parseLiteral(id);
+  if (parts) return literal(parts, id);
   const name = studio.name(id);
   const which = studio.ontologyName(id);
   const title = id;
@@ -416,6 +428,7 @@ function renderAlignment(panel) {
           `Commits go to ${where} as ${curatorOf(S.branch)}`,
           ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
           visible.map((r, i) => {
+            const source = (provenance) => (provenance === null ? "held" : typeof provenance === "string" ? provenance : annotation(provenance));
             const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
             const action = r.held
               ? button("Reject", () => act(() => committed(studio.reject(r, S.branch, curatorOf(S.branch)))), { id: `rej-${i}`, "aria-label": `Reject ${label} on ${S.branch}` })
@@ -429,7 +442,7 @@ function renderAlignment(panel) {
                 confidence,
                 r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
                 r.reference ? chip("yes", "yes") : chip("no", "no"),
-                r.held ? (r.held.provenance ?? "held") : "–",
+                r.held ? source(r.held.provenance) : "–",
                 action,
               ],
             };
@@ -704,17 +717,17 @@ function renderCurators(panel) {
   panel.replaceChildren(...children);
 }
 
-/** An annotation value as text: floats keep their decimal point, value objects show their literal. */
-function attrText(x) {
-  if (x instanceof Float64) return Number.isInteger(x.value) ? `${x.value}.0` : String(x.value);
-  if (x !== null && typeof x === "object" && "@value" in x) return x["@value"];
-  return typeof x === "object" ? JSON.stringify(x) : String(x);
+/** The value of an annotation: strings in quotes, floats with a decimal point, other literals (value
+ * objects) with their language or datatype. */
+function annotation(x) {
+  if (x === null || typeof x !== "object" || !("@value" in x)) return formatValue(x);
+  return literal({ value: x["@value"], language: x["@language"], direction: x["@direction"], datatype: x["@type"] });
 }
 
 function record(value) {
   if (value === null) return h("span", { class: "muted" }, "absent");
   const attrs = value.attrs ?? {};
-  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} ${attrText(x)}`]) : "no annotations");
+  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x)]) : "no annotations");
 }
 
 function conflictView(merge) {
@@ -852,27 +865,33 @@ function renderQuery(panel) {
   );
 }
 
-function cell(x) {
+const IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
+
+/** A value of an answer: RDF terms by name, numbers with all their digits, text as it is. `literals`
+ * are the strings that are RDF literals; if the answer is `rdf`, every other string is a resource. */
+function cell(x, { literals, rdf = false }) {
   if (x === null || x === undefined) return h("span", { class: "muted" }, "–");
   if (typeof x === "string") {
-    if (x.startsWith('"')) return parseLiteral(x)?.value ?? x;
-    if (x.startsWith("http") || x.startsWith("_:")) return term(x);
-    return x;
+    if (rdf || literals.has(x) || IRI.test(x)) return term(x);
+    return x === "" ? h("span", { class: "muted" }, "(no text)") : h("span", { class: "literal" }, x);
   }
-  if (typeof x === "number" || typeof x === "bigint") return fmt(x, Number.isInteger(Number(x)) ? 0 : 3);
-  if (typeof x === "boolean") return String(x);
-  return h("span", { class: "mono small" }, JSON.stringify(x, (_, v) => (typeof v === "bigint" ? v.toString() : v)));
+  if (typeof x === "bigint" || Number.isSafeInteger(x)) return Object.is(x, -0) ? "-0.0" : fmt(x);
+  if (typeof x === "object") return h("span", { class: "mono small" }, formatValue(x));
+  return formatValue(x);
 }
 
 function queryResult(result) {
   const datalog = result.backend === "datalog";
-  const rows = result.rows.slice(0, 500);
+  const rows = result.rows.slice(0, SHOWN);
+  const { exact } = S.query;
+  const show = (x) => (exact ? h("span", { class: "literal mono" }, exactText(x, result.rdf)) : cell(x, result));
   return h(
     "div",
     { class: "box" },
     h("h3", {}, `Result on version ${result.version}`),
     h("p", { class: "small muted" }, `${plural(result.rows.length, "row")} in ${ms(result.ms)}`, result.rows.length > rows.length ? ` (the first ${rows.length} shown)` : "", datalog ? ` · relation ${result.relation}; every relation: ${Object.entries(result.relations).map(([k, n]) => `${k} ${n}`).join(", ")}` : ""),
-    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(cell), ...(datalog ? [button("Explain", () => act(() => {
+    h("p", { class: "small" }, h("label", { title: "RDF terms as in N-Triples, other values as JSON, without names and with every digit" }, h("input", { type: "checkbox", id: "query-exact", checked: exact, onchange: (e) => { S.query.exact = e.target.checked; render(); } }), " exact values")),
+    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(show), ...(datalog ? [button("Explain", () => act(() => {
       S.query.explained = { row: i, steps: studio.explainFact(result, r) };
       return null;
     }), { id: `explain-${i}`, "aria-label": `Explain row ${i + 1}` })] : [])]))),
@@ -881,6 +900,7 @@ function queryResult(result) {
 }
 
 function watchFeed(w) {
+  const rows = (list, feed) => (list.length ? list.map((r) => h("div", {}, r.map((x, i) => [i ? " · " : "", cell(x, feed)]))) : "–");
   return h(
     "div",
     { class: "box" },
@@ -889,7 +909,7 @@ function watchFeed(w) {
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
       : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
-      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), f.added.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", f.removed.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", ms(f.ms)]), [5])
+      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, f), ms(f.ms)]), [5])
       : null,
   );
 }

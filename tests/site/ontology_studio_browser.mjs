@@ -23,6 +23,13 @@ await browserChecks(page, async (t) => {
   };
   /** Replaces what a field holds, as somebody who types would. */
   const fill = (id, text) => evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(text)}; e.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  const language = (id) => evaluate(`document.querySelector("#query input[value=${id}]").click()`);
+  const update = async (text) => {
+    await language("sparql");
+    await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = [...s.options].findIndex((o) => o.text.startsWith("Update")); s.dispatchEvent(new Event("change")); })()`);
+    await fill("query-text", text);
+    await click("run-update");
+  };
   const cells = (table) => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${table} tbody tr`)})].map((row) => [...row.children].map((cell) => cell.textContent))`);
 
   const t0 = Date.now();
@@ -74,6 +81,25 @@ await browserChecks(page, async (t) => {
   await click("run-query");
   check("parameters that are no object are refused", (await alert()).startsWith("the parameters must be a JSON object"), await alert());
 
+  // Answers that differ look different, as they are and in full.
+  const answer = async (id, text) => {
+    await language(id);
+    await fill("query-text", text);
+    await fill("query-params", "{}");
+    await click("run-query");
+    const named = await cells("#query");
+    await click("query-exact");
+    const exact = await cells("#query");
+    await click("query-exact");
+    return [named, exact].map((rows) => JSON.stringify(rows));
+  };
+  const literals = await answer("sparql", `SELECT ?value WHERE { VALUES ?value { "test"@en "test"@ja "test" "test"^^<urn:code> "0.50"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://clinic.example/onto#Lung> UNDEF } }`);
+  check("literals keep their language and datatype", literals[0] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^xsd:decimal'], ["Lung (Clinic)"], ["–"]]), literals[0]);
+  check("exact values are RDF terms in full", literals[1] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^<http://www.w3.org/2001/XMLSchema#decimal>'], ["<http://clinic.example/onto#Lung>"], ["UNDEF"]]), literals[1]);
+  const values = await answer("cypher", `RETURN 0.0001 AS rate, 0.0 AS zero, 9007199254740993 AS big, '"quoted" text' AS quoted, '"no node"@en' AS like, '' AS none, [9007199254740993, 0.25] AS list, null AS missing`);
+  check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
+  check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
+
   // The workflow through the page's own controls.
   await show("repair");
   await click("compute-repair");
@@ -107,13 +133,7 @@ await browserChecks(page, async (t) => {
   check("a SPARQL query runs on the viewed version", /rows? in/.test(await status()), await status());
 
   // A watched query that fails on new data: the commit is shown, and the failure beside it.
-  const language = (id) => evaluate(`document.querySelector("#query input[value=${id}]").click()`);
-  const update = async (text) => {
-    await language("sparql");
-    await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = [...s.options].findIndex((o) => o.text.startsWith("Update")); s.dispatchEvent(new Event("change")); })()`);
-    await fill("query-text", text);
-    await click("run-update");
-  };
+
   const place = () => evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("main").version, watch: studio.watch?.version ?? null, commits: studio.order.length })`);
   await language("cypher");
   await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");
