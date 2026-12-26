@@ -1372,23 +1372,14 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         typed_target = py
     tools = tool_python(r)
     if tools is not None and typed_target is not None:
+        strict = [tools, "-m", "mypy", "--strict", "--python-executable", typed_target, "--no-incremental"]
+        strict += ["--config-file", ROOT / "pyproject.toml"]
         r.run(
             "mypy --strict: typed consumer, examples and Python tests against the installed wheel",
-            [
-                tools,
-                "-m",
-                "mypy",
-                "--strict",
-                "--python-executable",
-                typed_target,
-                "--no-incremental",
-                "--config-file",
-                ROOT / "pyproject.toml",
-                ROOT / "examples",
-                ROOT / "tests" / "python",
-            ],
+            [*strict, ROOT / "examples", ROOT / "tests" / "python"],
             cwd=outside,
         )
+        r.run("mypy --strict: the installed package itself", [*strict, "-p", "chronograph"], cwd=outside)
     else:
         r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
     # Independent install from the source distribution (builds the extension from source).

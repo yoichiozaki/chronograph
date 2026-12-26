@@ -101,7 +101,7 @@ wheel install, provenance check (the loaded native module lives in that venv),
 whole Python test suite (`python -I -m unittest discover tests/python`, with
 [what it needs on this version](#test-requirements-by-interpreter)), and
 `mypy.stubtest` comparing `_native.pyi` with the compiled module. Finally `mypy --strict` over the
-examples and the Python tests against an installed wheel, and an install from the sdist (compiles the
+installed package, the examples and the Python tests, and an install from the sdist (compiles the
 extension) followed by acceptance. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
 The archive must hold every file of the crate's directory and nothing else: the readme, both license
 files, and the vendored test suites, each with its license. The crate's whole test suite then runs from
@@ -493,8 +493,8 @@ jobs together run every mutant (`tests/scripts/test_ci_matrix.py`).
 
 - `mypy.stubtest` compares `python/chronograph/_native.pyi` with the compiled module on every tested
   interpreter (`scripts/stubtest-allowlist.txt` lists the typing-only aliases).
-- `mypy --strict` checks the examples and the Python tests, which therefore also act as typed
-  consumers of the stubs.
+- `mypy --strict` checks the package, the examples and the Python tests, which therefore also act as
+  typed consumers of the stubs.
 - Deprecation warnings: the test suite, the acceptance tests and the examples were run with
   `-W error::DeprecationWarning -W error::PendingDeprecationWarning -W error::ResourceWarning`
   (examples and acceptance with `-X dev -W error`) on CPython 3.11 and 3.15 without findings.

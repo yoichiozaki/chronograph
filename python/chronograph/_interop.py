@@ -21,10 +21,11 @@ __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
 #: The node type of a NetworkX graph, which ``from_networkx``'s ``node_id`` converts.
 _Node = TypeVar("_Node", bound=Hashable)
+_Node_co = TypeVar("_Node_co", bound=Hashable, covariant=True)
 
 
 @runtime_checkable
-class _NetworkXGraph(Protocol[_Node]):
+class _NetworkXGraph(Protocol[_Node_co]):
     """What :func:`from_networkx` needs of a graph."""
 
     nodes: Any
