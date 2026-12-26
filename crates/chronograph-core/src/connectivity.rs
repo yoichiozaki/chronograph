@@ -27,7 +27,7 @@
 //!   what other branches of the lineage did.
 
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
@@ -36,6 +36,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::strong::Set;
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, descendant_path};
 
@@ -219,56 +220,51 @@ fn for_each_neighbor(
     }
 }
 
-/// Outcome of a bounded reconnection search.
-enum Reach {
+/// Outcome of a bounded search from two ends.
+pub(crate) enum Reach {
     Connected,
     Disconnected,
     OverBudget,
 }
 
-/// One side of a reconnection search: breadth-first from one endpoint.
+/// One side of [`meet`]: breadth-first from one end.
 struct Side {
-    seen: HashSet<Handle>,
+    seen: Set<Handle>,
     /// Nodes whose neighbors were not examined yet.
     queue: VecDeque<Handle>,
     /// Adjacency entries examined.
     read: u64,
 }
 
-/// Whether the nodes `ends` are connected in `state` (orientation ignored), searching from both.
+/// Whether the searches from the two nodes `ends` meet. The one from `ends[side]` follows the
+/// lists `rows(side, x)` from a node `x`, except entries `y` for which `skips(side, x, y)` holds,
+/// and goes on from the neighbors that `enters` accepts.
+///
 /// The next node is always one of the side that will have examined fewer entries after it, on a
-/// tie one of the first node's side. So neither side examines more than all entries of the
-/// component of the other one. Every entry examined costs one unit of `budget` and counts in
-/// `scanned`, successful or not; the search stops at the first entry that meets the other side,
-/// and as soon as the budget is spent.
-fn reconnects(
-    state: &GraphState,
-    directed: bool,
+/// tie one of the first. So neither side examines more entries than the other one has in reach.
+/// Every entry examined costs one unit of `budget` and counts in `scanned`, successful or not; the
+/// search stops at the first entry that meets the other side, and as soon as the budget is spent.
+pub(crate) fn meet<'a>(
     ends: [Handle; 2],
+    rows: impl Fn(usize, Handle) -> [Neighbors<'a>; 2],
+    skips: impl Fn(usize, Handle, Handle) -> bool,
+    mut enters: impl FnMut(Handle) -> bool,
     budget: &mut u64,
     scanned: &mut u64,
 ) -> Reach {
-    let neighbors = |x: Handle| {
-        let inc = if directed {
-            state.inc(x)
-        } else {
-            Neighbors::EMPTY
-        };
-        (state.out(x), inc)
-    };
     let mut sides = ends.map(|end| Side {
-        seen: HashSet::from([end]),
+        seen: Set::from_iter([end]),
         queue: VecDeque::from([end]),
         read: 0,
     });
     loop {
         let mut after = [0; 2];
-        for (side, after) in sides.iter().zip(&mut after) {
+        for (i, side) in sides.iter().enumerate() {
             let Some(&x) = side.queue.front() else {
                 return Reach::Disconnected;
             };
-            let (out, inc) = neighbors(x);
-            *after = side.read + (out.len() + inc.len()) as u64;
+            let [a, b] = rows(i, x);
+            after[i] = side.read + (a.len() + b.len()) as u64;
         }
         let next = usize::from(after[1] < after[0]);
         let [first, second] = &mut sides;
@@ -278,18 +274,22 @@ fn reconnects(
             (second, first)
         };
         let x = side.queue.pop_front().expect("a node is left");
-        let (out, inc) = neighbors(x);
-        for a in out.iter().chain(inc) {
+        for entry in rows(next, x).into_iter().flatten() {
             if *budget == 0 {
                 return Reach::OverBudget;
             }
             *budget -= 1;
             *scanned += 1;
-            if other.seen.contains(&a.node) {
+            let y = entry.node;
+            if skips(next, x, y) {
+                continue;
+            }
+            if other.seen.contains(&y) {
                 return Reach::Connected;
             }
-            if side.seen.insert(a.node) {
-                side.queue.push_back(a.node);
+            if !side.seen.contains(&y) && enters(y) {
+                side.seen.insert(y);
+                side.queue.push_back(y);
             }
         }
         side.read = after[next];
@@ -478,9 +478,19 @@ impl Components {
                 });
                 let state = target.state();
                 let mut budget = ((state.bound + state.edge_count) / 4).max(1024) as u64;
+                // Orientation does not matter: both sides follow the arcs in both directions.
+                let rows = |_, x| {
+                    let inc = if directed {
+                        state.inc(x)
+                    } else {
+                        Neighbors::EMPTY
+                    };
+                    [state.out(x), inc]
+                };
+                let scanned = &mut stats.scanned_edges;
                 for (ends, edge) in cut {
                     let [u, v] = edge.map(|h| names.get(h));
-                    match reconnects(state, directed, ends, &mut budget, &mut stats.scanned_edges) {
+                    match meet(ends, rows, |_, _, _| false, |_| true, &mut budget, scanned) {
                         Reach::Connected => stats.verified_removals += 1,
                         Reach::Disconnected => {
                             let reason =

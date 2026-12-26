@@ -436,8 +436,10 @@ in neither tree, nothing changes. If it is `y`'s out-tree arc, `y` takes another
 in `C` (an arc that is neither removed nor a pending insertion) with `level_out(w) < level_out(y)`;
 if it is `x`'s in-tree arc, `x` takes a successor with a lower in-level. Levels never change, so
 every member keeps a valid parent and the certificate proves `C` strongly connected again; each
-repair reads one adjacency list, `O(deg)`. When no such neighbor exists, or `C` has no
-certificate, a bidirectional BFS restricted to `C` looks for another path `x ⇝ y`. Repairs and
+repair reads one adjacency list, `O(deg)`, but of a hub no more than half of what is left of the
+budget below allows. When it finds no such neighbor, or `C` has no
+certificate, a bidirectional BFS restricted to `C` looks for another path `x ⇝ y`, always on the
+side that will have examined fewer entries, as in the connectivity index. Repairs and
 searches of one update share a second budget of `max(1024, (bound + m) / 4)` entries. If every
 removed arc of `C` is covered, `C` is still strongly connected: without a certificate because any
 path through a removed arc can be rerouted; with one by induction over the levels — a member whose

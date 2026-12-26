@@ -63,13 +63,13 @@
 //! when it is `y`'s out-tree arc, `y` takes another predecessor in `C` with a lower out-level
 //! as its parent (and `x`, likewise, another successor with a lower in-level when the arc is
 //! its in-tree arc). Only when no such neighbor exists, and for every removal inside a component
-//! without a certificate, the index searches for another path `x ⇝ y` inside `C`
-//! (bidirectional). Repairs and searches of one update share a second budget of the same size.
-//! If every removed arc of `C` is covered this way, `C` stays strongly connected: by induction
-//! over the levels, every member is still reached from the tree root and reaches it (a member
-//! whose parent arc was bypassed is reached through the bypass from its old parent, whose level
-//! is lower), or, without a certificate, any path through a removed arc can be rerouted. A
-//! component that needed a search for a tree arc keeps no certificate.
+//! without a certificate, the index searches for another path `x ⇝ y` inside `C`, from both
+//! ends and always on the side that has read less. Repairs and searches of one update share a
+//! second budget of the same size. If every removed arc of `C` is covered this way, `C` stays
+//! strongly connected: by induction over the levels, every member is still reached from the tree
+//! root and reaches it (a member whose parent arc was bypassed is reached through the bypass from
+//! its old parent, whose level is lower), or, without a certificate, any path through a removed
+//! arc can be rerouted. A component that needed a search for a tree arc keeps no certificate.
 //! Otherwise, and when a node of a multi-node component is removed, `C` is recomputed with
 //! Tarjan's algorithm restricted to its members, which also gives every piece its certificate
 //! and boundary lists; the pieces receive consecutive sub-intervals of `C`'s label interval in
@@ -87,9 +87,10 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use crate::connectivity::{Reach, meet};
 use crate::diff::compose;
 use crate::error::{Error, Result};
-use crate::graph::{GraphState, Snapshot};
+use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -110,7 +111,7 @@ const UNVISITED: u32 = u32::MAX;
 /// chooses colliding keys, and these collections only answer membership and lookups: their
 /// iteration order never reaches a result or a counter.
 #[derive(Default, Clone, Copy)]
-struct HandleHasher(u64);
+pub(crate) struct HandleHasher(u64);
 
 impl HandleHasher {
     #[inline]
@@ -135,7 +136,7 @@ impl Hasher for HandleHasher {
     }
 }
 
-type Set<T> = HashSet<T, BuildHasherDefault<HandleHasher>>;
+pub(crate) type Set<T> = HashSet<T, BuildHasherDefault<HandleHasher>>;
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
 
 /// One node of the disjoint-set forest. `size`, `label` and `span` are meaningful for roots
@@ -611,13 +612,6 @@ struct Ops {
     inserted_arcs: Vec<(Handle, Handle)>,
 }
 
-/// Outcome of a bounded reconnection search.
-enum Reach {
-    Connected,
-    Disconnected,
-    OverBudget,
-}
-
 /// Mutable state of one update.
 struct Cx<'a> {
     old: &'a StrongInner,
@@ -717,23 +711,11 @@ impl Cx<'_> {
                 continue;
             }
             if self.trees.get(root as usize).is_some() {
-                match self.repair(x, y, root, &mut budget) {
-                    Some(true) => {
-                        self.stats.verified_removals += 1;
-                        continue;
-                    }
-                    Some(false) => {
-                        bypassed.insert(root);
-                    }
-                    None => {
-                        return Ok(Some(format!(
-                            "certificate repairs for the removal of ({:?}, {:?}) exceeded their \
-                             budget",
-                            names.get(x),
-                            names.get(y)
-                        )));
-                    }
+                if self.repair(x, y, root, &mut budget) {
+                    self.stats.verified_removals += 1;
+                    continue;
                 }
+                bypassed.insert(root);
             }
             match self.reconnects(x, y, root, &mut budget) {
                 Reach::Connected => self.stats.verified_removals += 1,
@@ -781,14 +763,14 @@ impl Cx<'_> {
         Ok(None)
     }
 
-    /// Covers the removal of `x → y` inside the old component `root` with its certificate:
-    /// `Some(true)` when the arc was in neither tree, or each tree that held it found another
-    /// parent; `Some(false)` when one did not; `None` once the budget is spent.
-    fn repair(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> Option<bool> {
+    /// Covers the removal of `x → y` inside the old component `root` with its certificate, if
+    /// the arc was in neither tree or each tree that held it finds another parent. Otherwise the
+    /// certificate has a gap, and a search has to find another path.
+    fn repair(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> bool {
         let mut covered = true;
         let ty = self.tree(y);
         if ty.out_parent == x {
-            match self.reparent(y, root, false, u64::from(ty.out_level), budget)? {
+            match self.reparent(y, root, false, u64::from(ty.out_level), budget) {
                 Some(w) => {
                     self.set_tree(
                         y,
@@ -804,7 +786,7 @@ impl Cx<'_> {
         }
         let tx = self.tree(x);
         if tx.in_parent == y {
-            match self.reparent(x, root, true, tx.in_level, budget)? {
+            match self.reparent(x, root, true, tx.in_level, budget) {
                 Some(w) => {
                     self.set_tree(x, Tree { in_parent: w, ..tx });
                     self.stats.tree_repairs += 1;
@@ -812,13 +794,14 @@ impl Cx<'_> {
                 None => covered = false,
             }
         }
-        Some(covered)
+        covered
     }
 
     /// Another parent for `z`, a member of the old component `root`: a member with a level
     /// below `level` joined to `z` by an arc that is not pending, among `z`'s successors
     /// (in-tree) or predecessors (out-tree). Each entry examined costs one budget unit and
-    /// counts as scanned; `None` once the budget is spent.
+    /// counts as scanned. After half of what is left of the budget it gives up: if `z` is a hub,
+    /// the search from the other end of the removed arc can be much cheaper than `z`'s list.
     fn reparent(
         &mut self,
         z: Handle,
@@ -826,11 +809,12 @@ impl Cx<'_> {
         in_tree: bool,
         level: u64,
         budget: &mut u64,
-    ) -> Option<Option<Handle>> {
+    ) -> Option<Handle> {
         let state = self.state;
         let adj = if in_tree { state.out(z) } else { state.inc(z) };
-        for a in adj {
-            *budget = budget.checked_sub(1)?;
+        let share = usize::try_from(*budget / 2).unwrap_or(usize::MAX);
+        for a in adj.iter().take(share) {
+            *budget -= 1;
             self.stats.scanned_edges += 1;
             let w = a.node;
             let arc = if in_tree { (z, w) } else { (w, z) };
@@ -844,55 +828,33 @@ impl Cx<'_> {
                 u64::from(t.out_level)
             };
             if lw < level && self.find_old(w) == root {
-                return Some(Some(w));
+                return Some(w);
             }
         }
-        Some(None)
+        None
     }
 
     /// Whether another path `x ⇝ y` exists inside the old component `root` of the graph without
-    /// the removed arcs and without the pending insertions: bidirectional BFS growing the
-    /// smaller frontier. Each adjacency entry examined costs one budget unit and counts as
-    /// scanned; the search stops at the first entry meeting the other side, or when the budget
-    /// is spent.
+    /// the removed arcs and without the pending insertions: a search along the arcs from `x` and
+    /// against them from `y` ([`meet`]).
     fn reconnects(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> Reach {
-        let mut seen: [Set<Handle>; 2] = [[x].into_iter().collect(), [y].into_iter().collect()];
-        let mut frontier = [vec![x], vec![y]];
-        let state = self.state;
-        loop {
-            let side = usize::from(frontier[1].len() < frontier[0].len());
-            if frontier[side].is_empty() {
-                return Reach::Disconnected;
-            }
-            let mut next = Vec::new();
-            for z in std::mem::take(&mut frontier[side]) {
-                let adj = if side == 0 {
+        let (state, old, pending) = (self.state, self.old, &self.pending);
+        let steps = &mut self.stats.find_steps;
+        meet(
+            [x, y],
+            |side, z| {
+                let row = if side == 0 {
                     state.out(z)
                 } else {
                     state.inc(z)
                 };
-                for a in adj {
-                    if *budget == 0 {
-                        return Reach::OverBudget;
-                    }
-                    *budget -= 1;
-                    self.stats.scanned_edges += 1;
-                    let w = a.node;
-                    let arc = if side == 0 { (z, w) } else { (w, z) };
-                    if self.pending.contains(&arc) {
-                        continue;
-                    }
-                    if seen[1 - side].contains(&w) {
-                        return Reach::Connected;
-                    }
-                    if !seen[side].contains(&w) && self.find_old(w) == root {
-                        seen[side].insert(w);
-                        next.push(w);
-                    }
-                }
-            }
-            frontier[side] = next;
-        }
+                [row, Neighbors::EMPTY]
+            },
+            |side, z, w| pending.contains(&if side == 0 { (z, w) } else { (w, z) }),
+            |w| find(&old.dsu, w, steps) == root,
+            budget,
+            &mut self.stats.scanned_edges,
+        )
     }
 
     /// Replaces the old component `root` by the strongly connected components of its surviving
