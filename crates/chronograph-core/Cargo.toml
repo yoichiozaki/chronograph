@@ -1,14 +1,20 @@
 [package]
 name = "chronograph-core"
-description = "Versioned graph storage with cheap branches, structural diffs and persistent incremental indexes."
+description = "Versioned graphs with O(1) branches, merges and exact incremental indexes; Cypher, SPARQL, Datalog, OWL 2 RL, SHACL and 300+ algorithms. No dependencies."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://yoichiozaki.github.io/chronograph/"
+documentation = "https://docs.rs/chronograph-core"
+# The crate is published as this directory is: `scripts/verify.py --profile dist` packs it, unpacks it
+# elsewhere and runs its tests there. So what the tests read lies here, third-party files with their
+# licenses, and LICENSE-MIT and LICENSE-APACHE are copies of those of the repository.
+readme = "README.md"
 publish.workspace = true
-keywords = ["graph", "persistent", "versioning", "dijkstra", "incremental"]
-categories = ["data-structures", "algorithms"]
+keywords = ["graph", "persistent", "versioning", "rdf", "incremental"]
+categories = ["data-structures", "algorithms", "database-implementations"]
 
 [lib]
 name = "chronograph_core"

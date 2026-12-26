@@ -21,7 +21,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "python" / "chronograph"
 BINDINGS = ROOT / "crates" / "chronograph-python" / "src"
-MODULES = ("chronograph", "algorithms", "generators", "rdf", "sparql", "shacl", "ontology")
+MODULES = ("chronograph", "algorithms", "generators", "rdf", "sparql", "shacl", "ontology", "typing")
 """The modules with a page, by the last part of their name."""
 
 

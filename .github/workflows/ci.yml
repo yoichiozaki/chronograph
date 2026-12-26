@@ -149,6 +149,8 @@ jobs:
         run: node tests/site/resilience_lab.mjs
       - name: Constellation's network on the engine, against independent computations (no browser)
         run: node tests/site/constellation.mjs
+      - name: Benchmarks of the demos refuse runs without work and wrong results
+        run: node tests/site/demo_benchmarks.mjs
 
   gpu:
     # Runners have no GPU, so the kernels run on Mesa's lavapipe, a conformant software Vulkan

@@ -1,6 +1,7 @@
-"""Runs every ``python`` code block of the README and of ``docs/*.md`` against the installed
-package. The blocks of one file share a namespace and run in order, like a notebook, so a page can
-build on its earlier examples. Tracebacks point at the Markdown line of the failing statement.
+"""Runs every ``python`` code block of the README, of ``docs/*.md`` and of the page on PyPI
+(``python/README.md``) against the installed package. The blocks of one file share a namespace and run
+in order, like a notebook, so a page can build on its earlier examples. Tracebacks point at the
+Markdown line of the failing statement.
 
 Blocks that import NetworkX are skipped when it is not installed, unless
 ``CHRONOGRAPH_REQUIRE_NETWORKX=1`` (set by ``scripts/verify.py`` and CI).
@@ -14,10 +15,12 @@ import io
 import os
 import re
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+PAGES = [ROOT / "README.md", ROOT / "python" / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 FENCE = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
 HAVE_NETWORKX = importlib.util.find_spec("networkx") is not None
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
@@ -30,9 +33,14 @@ def blocks(path: Path) -> list[tuple[int, str]]:
 
 class Documentation(unittest.TestCase):
     def test_pages_have_examples(self) -> None:
-        counts = {path.name: len(blocks(path)) for path in PAGES}
-        for page in ("README.md", "python-api.md", "recipes.md"):
-            self.assertGreater(counts.get(page, 0), 1, counts)
+        counts = {path.relative_to(ROOT).as_posix(): len(blocks(path)) for path in PAGES}
+        for page, least in {
+            "README.md": 2,
+            "python/README.md": 1,
+            "docs/python-api.md": 2,
+            "docs/recipes.md": 2,
+        }.items():
+            self.assertGreaterEqual(counts[page], least, counts)
 
     def test_library_page_lists_every_function(self) -> None:
         from chronograph import algorithms, generators
@@ -80,6 +88,80 @@ class Documentation(unittest.TestCase):
                 self.assertTrue(any(fits(documented, found) for found in actual), actual)
             checked += 1
         self.assertGreater(checked, 80)
+
+    def test_the_error_tables_have_every_error(self) -> None:
+        import chronograph as cg
+
+        def table(page: str) -> str:
+            text = (ROOT / "docs" / page).read_text(encoding="utf-8")
+            return text.split("\n## Errors\n")[1].split("\n## ")[0]
+
+        source = (ROOT / "crates" / "chronograph-core" / "src" / "error.rs").read_text(encoding="utf-8")
+        body = source.split("pub enum Error {\n")[1].split("\n}\n")[0]
+        variants = re.findall(r"^    (\w+)[,({ ]", body, re.MULTILINE)
+        self.assertGreater(len(variants), 40)
+        self.assertEqual([v for v in variants if not re.search(rf"`{v}\b", table("semantics.md"))], [])
+        members = {name: getattr(cg, name) for name in cg.__all__}
+        errors = [n for n, member in members.items() if isinstance(member, type) and issubclass(member, Exception)]
+        self.assertGreater(len(errors), 30)
+        for page in ("semantics.md", "python-api.md"):
+            self.assertEqual([name for name in errors if f"{name}`" not in table(page)], [], page)
+
+    def test_faq_says_where_every_index_can_move(self) -> None:
+        # The FAQ lists the factories whose indexes move to descendants only, and those whose indexes
+        # move everywhere. Here every public class with `at` has its factory, and is tried.
+        import inspect
+
+        import chronograph as cg
+        from chronograph import ontology, rdf, shacl
+
+        def root(directed: bool) -> cg.Snapshot:
+            return cg.from_edges([("a", "b", 1), ("b", "c", 2)], directed=directed)
+
+        shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . [] a sh:NodeShape ; sh:targetClass <http://e/A> ."
+        roads, arcs = root(False), root(True)
+        triples = rdf.parse("<http://e/a> a <http://e/A> .", "turtle")
+        indexes: dict[str, tuple[cg.Snapshot, Callable[[cg.Snapshot], Any]]] = {
+            "sssp": (roads, lambda s: cg.sssp(s, "a")),
+            "connectivity": (roads, cg.connectivity),
+            "strong_components": (arcs, cg.strong_components),
+            "triangles": (roads, cg.triangles),
+            "core_numbers": (roads, cg.core_numbers),
+            "max_flow": (arcs, lambda s: cg.max_flow(s, "a", "c")),
+            "spanning_forest": (roads, cg.spanning_forest),
+            "dominators": (arcs, lambda s: cg.dominators(s, "a")),
+            "datalog": (arcs, lambda s: cg.datalog(s, "next(X, Y) :- edge(X, Y, _).")),
+            "standing_query": (arcs, lambda s: cg.standing_query(s, "MATCH (a)-->(b) RETURN a, b")),
+            "ontology.reasoner": (triples, ontology.reasoner),
+            "shacl.validator": (triples, lambda s: shacl.validator(s, shacl.Shapes(shapes))),
+            "pagerank_index": (arcs, cg.pagerank_index),
+            "local_index": (arcs, lambda s: cg.local_index(s, lambda version, node: len(version.neighbors(node)))),
+        }
+        public = [getattr(module, name) for module in (cg, ontology, shacl) for name in module.__all__]
+        classes = {member for member in public if inspect.isclass(member) and hasattr(member, "at")}
+        everywhere: set[str] = set()
+        onward: set[str] = set()
+        for name, (base, build) in indexes.items():
+            index = build(base.branch().commit("left"))
+            classes.discard(type(index))
+            moves = []
+            for target in (base.branch().commit("right"), base):
+                try:
+                    moves.append(index.at(target).snapshot.version_id == target.version_id)
+                except cg.LineageError:
+                    moves.append(False)
+            self.assertEqual(len(set(moves)), 1, name)
+            (everywhere if moves[0] else onward).add(name)
+        self.assertEqual(classes, set(), "a public index class that this test and the FAQ do not know")
+
+        answer = re.search(
+            r"\*\*Can I move an index to a sibling.*?\n\n", (ROOT / "docs" / "faq.md").read_text("utf-8"), re.S
+        )
+        assert answer is not None
+        listed = re.search(r"persistent\s+indexes \((.*?)\)", answer[0], re.S)
+        assert listed is not None
+        self.assertEqual(set(re.findall(r"`([\w.]+)`", listed[1])), onward)
+        self.assertEqual({name for name in everywhere if f"`{name}`" in answer[0]}, everywhere)
 
     def test_python_blocks_run(self) -> None:
         for path in PAGES:

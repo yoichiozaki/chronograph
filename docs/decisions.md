@@ -1312,3 +1312,32 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **`quad(S, P, O, G)` is a relation of its own.** `triple` keeps the whole key, on which the
       reasoner's rules rely. `""` is the default graph, since no graph has an empty name. `quad` is not
       reserved, because programs that have nothing to do with RDF may use the name for their own facts.
+89. **A check looks at what it names, and a package stands on its own.** The review of 0.5 found checks
+    that passed without looking (a fingerprint without files, a benchmark that compared a replacement,
+    metadata that was searched for words) and packages that needed the repository around them.
+    - **The fingerprint is a list of inputs, and a test knows the rest.** Names below the checkout and raw
+      bytes decide, so the place, the operating system and the case of names do not. Everything that git
+      tracks would have been simpler, but then writing a result into `STATUS.md` would outdate it, and a
+      source archive has no git. Instead a self-test sorts every tracked file into the inputs or the few
+      that nothing reads. Line endings count: 74 files of the W3C suites have CRLF on purpose.
+    - **The core crate is published as its directory is**, with the vendored suites that its tests read, and
+      the dist profile runs all its tests from the packed archive. Rejected: leaving the conformance tests
+      out of the package (who packages the crate for a distribution could not check it, and other tests read
+      the same data), and a crate of its own for them, which would have to be published or left untested.
+    - **PyPI gets a page of its own.** Relative links are right in the README: they follow a branch or a
+      fork. On a registry they are dead. `python/README.md` is short, has absolute links and names no
+      version. Rejected: absolute links in the README, and rewriting it while building, for which maturin
+      has no step and which would put a page into the package that nobody has read.
+    - **Vendored suites change as a whole.** The refresh takes files only from a clone whose files are
+      those of its commit, prepares the new suite beside the old one and exchanges them by renaming.
+    - **A benchmark writes nothing until everything is measured and compared**, and compares the objects
+      that it timed, before it releases them. Constellation's reference is not the engine: the orbits give
+      the links of any moment, and Dijkstra's algorithm in JavaScript the routes. Comparing every version
+      would take more than a hundred times as long as making them, so the performance page says which are
+      compared.
+    - **`chronograph.typing`** has the types that annotations need, defined once and at run time; the stubs
+      import them. The package does not import it, because the name would hide the standard library's after
+      `from chronograph import *`. Rejected: 25 more names in `chronograph` itself, and names that exist
+      for type checkers only (`typing.get_type_hints` cannot resolve them).
+    - **Where the documentation says which version this is, a check compares it**, and `SECURITY.md` does
+      not say it: the same sentence had been wrong in two releases.

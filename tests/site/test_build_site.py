@@ -25,6 +25,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import build_site
 import third_party_notices
+import verify
 
 ROOT = build_site.ROOT
 
@@ -295,6 +296,25 @@ class Pages(unittest.TestCase):
                     self.assertTrue((self.out / target).is_file(), "no such file")
                     if fragment:
                         self.assertIn(fragment, ids[target])
+
+    def test_the_pages_of_the_packages_lead_here(self) -> None:
+        # What PyPI and crates.io show is not next to the files of the repository: its links are absolute,
+        # to pages of this site and to files that the repository has.
+        project = verify.project_table()
+        for source in (project["readme"], f"{verify.CORE}/README.md"):
+            text = (ROOT / source).read_text(encoding="utf-8")
+            self.assertEqual(verify.check_description(source, text), [])
+            targets = verify.link_targets(text)
+            self.assertGreater(len(targets), 10)
+            for target in (*targets, *project["urls"].values()):
+                page, _, fragment = target.removeprefix(f"{build_site.SITE}/").partition("#")
+                page += "index.html" if page.endswith("/") or not page else ""
+                with self.subTest(source=source, target=target):
+                    if target.startswith(f"{build_site.SITE}/"):
+                        self.assertTrue((self.out / page).is_file(), "no such page")
+                        self.assertTrue(not fragment or f' id="{fragment}"' in self.pages[page], "no such heading")
+                    elif target.startswith(f"{build_site.REPO}/blob/main/"):
+                        self.assertTrue((ROOT / target.removeprefix(f"{build_site.REPO}/blob/main/")).is_file())
 
     def test_every_page_can_be_reached_and_every_source_has_a_place(self) -> None:
         seen = {"index.html"}

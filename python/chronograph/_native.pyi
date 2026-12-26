@@ -14,7 +14,33 @@ from typing import Any, Literal, Never, Self, TypedDict, TypeVar, final, overloa
 
 from typing_extensions import Buffer
 
-from chronograph._types import AttrInput, AttrValue
+from chronograph._types import (
+    AttrInput,
+    AttrValue,
+    ColoringStrategy,
+    ComponentsStats,
+    CoreStats,
+    DatalogStats,
+    DatalogStep,
+    DegreeKind,
+    Direction,
+    DominatorStats,
+    FlowObjectiveKind,
+    FlowStats,
+    LinearProgramStats,
+    LocalIndexStats,
+    Mode,
+    MulticommodityStats,
+    PageRankIndexStats,
+    PathsStats,
+    Policy,
+    RelationKind,
+    SpanningForestStats,
+    StandingStats,
+    StrongStats,
+    TriangleStats,
+    TspMethod,
+)
 
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
@@ -484,137 +510,9 @@ __all__ = [
 __version__: str
 SNAPSHOT_FORMAT_VERSION: int
 
-Mode = Literal["build", "incremental", "rebuild"]
-Policy = Literal["conservative", "dynamic"]
-Direction = Literal["forward", "reverse"]
 Attrs = dict[str, AttrValue]
 AttrEvent = tuple[str, AttrValue | None, AttrValue | None]
 _D = TypeVar("_D")
-
-class PathsStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    successful_relaxations: int
-    changed_labels: int
-    seed_checks: int
-    heap_pushes: int
-    heap_pops: int
-    copied_blocks: int
-    invalidated_labels: int
-    densified: bool
-
-class ComponentsStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    added_nodes: int
-    removed_nodes: int
-    verified_removals: int
-    unions: int
-    find_steps: int
-    copied_blocks: int
-
-class StrongStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    added_nodes: int
-    removed_nodes: int
-    ordered_insertions: int
-    searched_insertions: int
-    merged_components: int
-    relabelled_components: int
-    verified_removals: int
-    tree_repairs: int
-    recomputed_components: int
-    find_steps: int
-    copied_blocks: int
-
-class TriangleStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    inserted_edges: int
-    removed_edges: int
-    changed_triangles: int
-    changed_nodes: int
-    copied_blocks: int
-
-class CoreStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    inserted_edges: int
-    removed_edges: int
-    candidates: int
-    promoted: int
-    demoted: int
-    relabeled_nodes: int
-    copied_blocks: int
-
-class FlowStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    phases: int
-    augmenting_paths: int
-    repaired_pairs: int
-    reused_cut: bool
-    copied_blocks: int
-
-class SpanningForestStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    tree_steps: int
-    inserted_edges: int
-    removed_edges: int
-    swapped_edges: int
-    reconnected_edges: int
-    copied_blocks: int
-
-class DominatorStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_edges: int
-    scanned_edges: int
-    searched_insertions: int
-    affected_nodes: int
-    moved_nodes: int
-    reached_nodes: int
-    recomputed_regions: int
-    recomputed_nodes: int
-    lost_nodes: int
-    copied_blocks: int
-
-class PageRankIndexStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    touched_nodes: int
-    pushes: int
-    cleanup: bool
-
-class LocalIndexStats(TypedDict):
-    mode: Mode
-    seeds: int
-    recomputed: int
-    removed: int
 
 @final
 class Graph:
@@ -1043,29 +941,6 @@ class Dominators:
 DatalogValue = bool | int | float | str | list[AttrValue | None] | dict[str, AttrValue | None]
 DatalogInput = bool | int | float | str | Sequence[AttrInput | None] | Mapping[str, AttrInput | None]
 
-class DatalogStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_facts: int
-    inserted_facts: int
-    deleted_facts: int
-    overdeleted_facts: int
-    rederived_facts: int
-    derivations: int
-    iterations: int
-    work: int
-    copied_blocks: int
-
-class DatalogStep(TypedDict):
-    relation: str
-    fact: tuple[DatalogValue, ...]
-    kind: Literal["snapshot", "fact", "rule"]
-    clause: int | None
-    text: str | None
-    bindings: dict[str, DatalogValue]
-    premises: list[int]
-
 @final
 class Datalog:
     """Immutable materialization of a Datalog program on one version."""
@@ -1305,20 +1180,6 @@ def _execute(
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
 
 # Standing queries (wrapped by chronograph.StandingQuery).
-
-class StandingStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_nodes: int
-    changed_edges: int
-    seeds: int
-    delta_rows: int
-    added_rows: int
-    removed_rows: int
-    affected_groups: int
-    work: int
-    copied_blocks: int
 
 StandingChanges = tuple[str, list[tuple[AttrValue | None, ...]], list[tuple[AttrValue | None, ...]]]
 
@@ -1597,18 +1458,6 @@ _L = TypeVar("_L", bound=Hashable)
 Path = list[str]
 Edge = tuple[str, str]
 Groups = list[list[str]]
-DegreeKind = Literal["in", "out", "in+out"]
-ColoringStrategy = Literal[
-    "largest_first",
-    "smallest_last",
-    "independent_set",
-    "random_sequential",
-    "connected_sequential",
-    "connected_sequential_bfs",
-    "connected_sequential_dfs",
-    "saturation_largest_first",
-    "DSATUR",
-]
 
 # Traversal
 def bfs_edges(
@@ -2103,23 +1952,6 @@ def min_cost_flow(
 
 # Exact linear programming and multicommodity flows
 ExactNumber = int | float | Fraction
-RelationKind = Literal["<=", "==", ">="]
-FlowObjectiveKind = Literal["max_total", "max_concurrent", "min_cost"]
-
-class LinearProgramStats(TypedDict):
-    float_pivots: int
-    exact_pivots: int
-    bland_pivots: int
-    factorizations: int
-    basis_repairs: int
-
-class MulticommodityStats(TypedDict):
-    rounds: int
-    exact_rounds: int
-    columns: int
-    rows: int
-    float_pivots: int
-    exact_pivots: int
 
 @final
 class LinearProgramResult:
@@ -2389,7 +2221,6 @@ def treewidth_min_fill_in(snapshot: Snapshot) -> TreeDecomposition: ...
 def treewidth_exact(snapshot: Snapshot) -> TreeDecomposition: ...
 
 # Traveling salesman, Hamiltonian paths and tournaments
-TspMethod = Literal["christofides", "greedy", "two_opt", "simulated_annealing", "threshold_accepting", "exact"]
 
 def path_weight(snapshot: Snapshot, path: Iterable[str], *, weighted: bool = True) -> int: ...
 def traveling_salesman_problem(

@@ -202,7 +202,8 @@ ranges show them.
   edits), `global` (one zero-cost shortcut from the source into a large subtree), `decrease` (halve
   random weights), `delete` (remove random edges, the first on the shortest-path tree) and `mixed`
   (three commits: local improvements, non-improving insertions, decreases, and with probability ½ one
-  weight increase). Connectivity uses undirected versions of the same workloads with `insert` and
+  weight increase, with a third of the edits each; a branch of one or two edits has only the first
+  one or two of them). Connectivity uses undirected versions of the same workloads with `insert` and
   `delete` cohorts. The realized affected fraction of every scenario is measured, not assumed.
 - **Methods**: **A** conventional independent copy of `Vec<Vec<(u32, u64)>>` adjacency lists +
   binary-heap Dijkstra (or BFS components) over integer IDs; **B** persistent branch + fresh index
@@ -2271,7 +2272,8 @@ forest uses graph edges with their weights once each, closes no cycle and spans 
 a matching uses graph edges that share no endpoint, and groups (components, communities, cliques)
 are compared with their multiplicities and never list a member twice; only then are weights or
 groups compared. A mismatch aborts the run, and the chronograph results of
-the default and the single-thread process must be identical. NetworkX runs its default code paths:
+the default and the single-thread process must be identical, for the same nonempty set of cases with
+every repetition; otherwise no report is written. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
 of every snapshot is built before timing; its one-time cost is the last line. The run below was
 checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score
@@ -2883,10 +2885,14 @@ The [Ontology Studio](ontology-studio.md)'s pipeline and interactive steps on it
 (seed 7: two ontologies of 323 and 316 classes, 160 case reports, 5,204 triples once integrated),
 with the WebAssembly module (`--profile wasm`). `node scripts/bench_ontology_studio.mjs` runs the
 studio's logic (`site/demo/ontology/studio.js`) 7 times after a warm-up, each time with a fresh
-module instance, and times every step around its engine calls with `performance.now()`. Outside
-the timed blocks it checks that the incremental reasoner and validator equal fresh ones, that the
-curation commits stayed incremental and that the merge finds the semantic conflict. The browser
-column is the page's own timing table (`window.studio.timings`) from three runs of
+module instance, and times every step around its engine calls with `performance.now()`. It checks that
+the curation commits stayed incremental and that the merge finds the semantic conflict. After the last
+timed step it compares the reasoner, the validator and the standing query of each of the 7 versions that
+the timed steps made with fresh ones (those of the table, where it has one): every entailed and every
+inferred triple, the unsatisfiable classes, the inconsistencies, every field of every validation result
+and every row. On the day of the figures below it compared less: the numbers of triples and of results of
+the integrated version, and the reasoner after the curation commits. A run with all 21 comparisons on
+2026-12-26 found no difference. The browser column is the page's own timing table (`window.studio.timings`) from three runs of
 `tests/site/ontology_studio_browser.mjs` in headless Chrome 159 on the built site. Windows 11,
 Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other builds were running on the
 machine, so the times are indicative. The raw output is under the ignored
@@ -2938,10 +2944,17 @@ machine, so the times are indicative. The raw output is under the ignored
 `node scripts/bench_constellation.mjs` runs its logic (`site/demo/constellation/network.js`) with the
 WebAssembly module (`--profile wasm`), 5 times with a fresh instance. Each repetition runs the
 network for 20 s of its time to warm up, then for 60 s flat out. The `advance` rows feed 20,000
-events to the engine alone, 1,000 per request. Outside the timed blocks every table is compared with
-one computed from scratch. Windows 11, Intel Core i7-12700K on its performance cores
+events to the engine alone, 1,000 per request. Windows 11, Intel Core i7-12700K on its performance cores
 (`start /high /affinity FFFF`), Node.js 26.15.1, Rust 1.100.1, 2026-12-25. The raw output is under
 the ignored `build/bench-constellation/`.
+
+Outside the timed blocks the script compares 80 of the tables that it timed, before they are released,
+with Dijkstra's algorithm in JavaScript on the links that the orbits give for the moment: the first
+table, the last ones of the run flat out, of each `advance` row, of the row with requests of its own and
+of the row computed anew, those of the 60 versions of the past, whose time and links it compares as well,
+and the last one of the network. The tables in between are not compared here. On the day of the figures
+below it compared fewer: those of the `advance` rows and the network's newest one. A repetition with all
+80 comparisons on 2026-12-26 found no difference.
 
 | Figure | Median of 5 | Range |
 |---|---:|---:|

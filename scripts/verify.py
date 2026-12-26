@@ -11,7 +11,8 @@ Profiles
          stress subprocesses, mutation controls, benchmark smoke.
   dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
          CPython version from outside the checkout (acceptance, API tests, examples, mypy
-         --strict typed consumer), sdist install, external Cargo consumer, SHA-256 sums.
+         --strict typed consumer), sdist install, the packed core crate (its files, its tests run
+         from the unpacked archive, an external Cargo consumer), SHA-256 sums.
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
@@ -25,8 +26,10 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime as _dt
+import email
 import hashlib
 import io
+import itertools
 import json
 import os
 import platform
@@ -39,17 +42,22 @@ import sysconfig
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
 # Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
-# The version whose installed-wheel tests require NumPy (requirements-test.txt installs it there).
+# The version whose installed-wheel tests require NumPy and SciPy (requirements-test.txt installs them
+# there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
+# What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
+# Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
+# every other file of the repository, so that a new input cannot be forgotten here.
 FINGERPRINT_INPUTS = (
     "Cargo.toml",
     "Cargo.lock",
@@ -57,17 +65,26 @@ FINGERPRINT_INPUTS = (
     "pyproject.toml",
     "requirements-dev.txt",
     "requirements-test.txt",
+    # What cargo and maturin leave out of the packages, and the line endings of what they pack.
+    ".gitignore",
+    ".gitattributes",
+    # tests/scripts/test_ci_matrix.py compares the workflows with the supported platforms.
+    ".github/workflows",
     "crates",
     "python",
     "acceptance",
     "examples",
     "scripts",
     "tests",
-    # README.md and these pages run as tests (tests/python/test_docs.py); README.md is also the
-    # package's long description, which fingerprint_inputs() adds from pyproject.toml.
-    "docs",
+    # The demos with their data: read by the site's tests and by those of the installed wheel.
+    "site",
 )
+# The ledger of the evidence: its links are checked with the other pages', but the fingerprint leaves
+# it out, because writing a result down would outdate it.
+LEDGER = "STATUS.md"
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
+# Written by file managers; git ignores them.
+SKIP_FILES = {".DS_Store", "Thumbs.db"}
 PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/site", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
@@ -128,6 +145,26 @@ class GpuTests(CargoTests):
                 f"no GPU adapter ({missing.group(1)}): {len(ignored)} kernel tests ignored (allowed platform skip)"
             )
         return "neither a GPU adapter nor a skip reason in the output (run with --nocapture)", ""
+
+
+# The tests of the core crate that read vendored suites (tests/data). A package without these files, or
+# without these tests, still compiles.
+CONFORMANCE_TESTS = ("opencypher_tck", "w3c_rdf_test_suites", "w3c_shacl_core_tests", "w3c_sparql11_suite")
+
+
+@dataclass(frozen=True)
+class PackageTests(CargoTests):
+    """The tests of a packed crate: the conformance tests must be among those that passed."""
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        problem, _ = super().check(counts, output)
+        if problem:
+            return problem, ""
+        passed = set(re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE))
+        absent = [name for name in CONFORMANCE_TESTS if name not in passed]
+        if absent:
+            return f"not among the tests that passed: {', '.join(absent)}", ""
+        return None, f"{counts['passed']} tests, {', '.join(CONFORMANCE_TESTS)} among them"
 
 
 @dataclass(frozen=True)
@@ -376,8 +413,9 @@ def unittest_counts(output: str) -> dict[str, int]:
 
 def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     """The files and directories (relative to ``root``) whose content the evidence fingerprint
-    covers: FINGERPRINT_INPUTS and the files that pyproject.toml packs into the distributions
-    (the readme and the license files)."""
+    covers: FINGERPRINT_INPUTS, the Markdown pages except the ledger (their links are checked, and
+    the examples of README.md and docs/ run) and the files that pyproject.toml packs into the
+    distributions (the readme and the license files)."""
     import tomllib
 
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
@@ -385,7 +423,7 @@ def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     extra = [readme["file"] if isinstance(readme, dict) else readme] if readme else []
     for pattern in project.get("license-files", []):
         extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
-    return sorted({*FINGERPRINT_INPUTS, *extra})
+    return sorted({*FINGERPRINT_INPUTS, *MARKDOWN_PAGES, *extra} - {LEDGER})
 
 
 def skip_reasons(output: str) -> list[str]:
@@ -399,22 +437,36 @@ def skip_reasons(output: str) -> list[str]:
     return reasons
 
 
-def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
-    digest = hashlib.sha256()
-    files = 0
+def fingerprint_files(root: Path = ROOT) -> list[str]:
+    """The files that the evidence fingerprint covers, relative to ``root``, in the order in which
+    they are hashed: those of fingerprint_inputs() and below them, without generated output
+    (SKIP_DIRS, SKIP_FILES). Only the part of a path below ``root`` counts, so it does not matter where the
+    checkout lies, and the order is that of the names (paths compare differently on Windows)."""
+
+    def unreadable(error: OSError) -> None:
+        raise error  # by default os.walk leaves such a directory out
+
+    found = set()
     for entry in fingerprint_inputs(root):
         path = root / entry
         if path.is_file():
-            candidates = [path]
-        elif path.exists():
-            candidates = sorted(p for p in path.rglob("*") if p.is_file() and not SKIP_DIRS.intersection(p.parts))
-        else:
-            candidates = []
-        for p in candidates:
-            digest.update(p.relative_to(root).as_posix().encode() + b"\0")
-            digest.update(p.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-            files += 1
-    info: dict[str, object] = {"sha256": digest.hexdigest(), "files": files}
+            found.add(entry)
+        elif path.is_dir():
+            for directory, below, names in os.walk(path, onerror=unreadable):
+                below[:] = [name for name in below if name not in SKIP_DIRS]
+                kept = [name for name in names if name not in SKIP_FILES]
+                found.update((Path(directory) / name).relative_to(root).as_posix() for name in kept)
+    return sorted(found)
+
+
+def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
+    """SHA-256 over the name and the content of every file of fingerprint_files(), byte for byte:
+    .gitattributes gives every checkout the same line endings, and some test files need theirs."""
+    digest = hashlib.sha256()
+    files = fingerprint_files(root)
+    for name in files:
+        digest.update(name.encode() + b"\0" + (root / name).read_bytes() + b"\0")
+    info: dict[str, object] = {"sha256": digest.hexdigest(), "files": len(files)}
     git = shutil.which("git")
     if git and (root / ".git").exists():
         head = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
@@ -556,7 +608,7 @@ MARKDOWN_PAGES = (
     "CONTRIBUTING.md",
     "CODE_OF_CONDUCT.md",
     "SECURITY.md",
-    "STATUS.md",
+    LEDGER,
     "docs",
 )
 
@@ -568,13 +620,29 @@ def heading_slug(text: str) -> str:
     return re.sub(r"\s", "-", text)
 
 
-def check_markdown_links() -> tuple[bool, str]:
-    """Every relative link in the documentation points to an existing file, and every anchor
-    into a Markdown file to an existing heading."""
+# An inline link or image, a link reference definition, and the attributes of HTML.
+LINK_TARGET = re.compile(
+    r"""\]\(\s*<?([^)\s>]+)|^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)|\b(?:src|href)\s*=\s*["']?([^"'\s>]+)""", re.MULTILINE
+)
+
+
+def link_targets(page: str) -> list[str]:
+    """What the links and images of a Markdown page point to, outside its code blocks."""
+    return ["".join(groups) for groups in LINK_TARGET.findall(re.sub(r"```.*?```", "", page, flags=re.DOTALL))]
+
+
+def markdown_pages() -> list[Path]:
     pages: list[Path] = []
     for entry in MARKDOWN_PAGES:
         path = ROOT / entry
         pages.extend(sorted(path.glob("*.md")) if path.is_dir() else [path])
+    return pages
+
+
+def check_markdown_links() -> tuple[bool, str]:
+    """Every relative link in the documentation points to an existing file, and every anchor
+    into a Markdown file to an existing heading."""
+    pages = markdown_pages()
     anchors: dict[Path, set[str]] = {}
 
     def anchors_of(path: Path) -> set[str]:
@@ -586,8 +654,7 @@ def check_markdown_links() -> tuple[bool, str]:
     problems = []
     checked = 0
     for page in pages:
-        text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.DOTALL)
-        for target in re.findall(r"\]\(([^)\s]+)\)", text):
+        for target in link_targets(page.read_text(encoding="utf-8")):
             if re.match(r"^[a-z]+:", target):
                 continue
             checked += 1
@@ -599,6 +666,69 @@ def check_markdown_links() -> tuple[bool, str]:
                 problems.append(f"{page.relative_to(ROOT)}: no heading for #{anchor} in {dest.relative_to(ROOT)}")
     summary = f"{checked} relative links in {len(pages)} pages"
     return not problems, summary + ("\n" + "\n".join(problems) if problems else "")
+
+
+def check_markdown_tables() -> tuple[bool, str]:
+    """Every row of a table has the cells of its header: a page does not show those beyond."""
+    problems = []
+    tables = 0
+    for page in markdown_pages():
+        text = re.sub(
+            r"```.*?```", lambda m: "\n" * m[0].count("\n"), page.read_text(encoding="utf-8"), flags=re.DOTALL
+        )
+        width = 0
+        for number, line in enumerate(text.splitlines(), 1):
+            cells = len(re.findall(r"(?<!\\)\|", line)) - 1 if line.startswith("|") else 0
+            if cells and width and cells != width:
+                problems.append(f"{page.relative_to(ROOT).as_posix()}:{number}: {cells} cells, the header has {width}")
+            tables += cells > 0 and width == 0
+            width = (width or cells) if cells else 0
+    return not problems, "\n".join(problems) or f"{tables} tables"
+
+
+# How the documentation names the version that it describes. A release changes these statements.
+CURRENT_VERSION = re.compile(
+    r"Status: (\d+\.\d+)|Chronograph (\d+\.\d+) is\b|contract of Chronograph (\d+\.\d+)"
+    r"|(\d+\.\d+) is an?\s+\**unreleased|At (\d+\.\d+) these are|chronograph_vg-(\d+\.\d+\.\d+)"
+)
+# Pages that tell the history, where other versions are current at their time.
+HISTORIES = {"CHANGELOG.md", LEDGER, "docs/decisions.md", "docs/research.md", "docs/performance.md"}
+
+
+def check_versions() -> tuple[bool, str]:
+    """The project has one version: that of pyproject.toml is in every Cargo manifest and heads the
+    changelog, and the documentation names no other as the current one."""
+    import tomllib
+
+    version = project_version()
+    minor = ".".join(version.split(".")[:2])
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    declared = {
+        "Cargo.toml [workspace.package]": workspace["package"]["version"],
+        "Cargo.toml [workspace.dependencies] chronograph-core": workspace["dependencies"]["chronograph-core"][
+            "version"
+        ],
+    }
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        own = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+        if own != {"workspace": True}:
+            declared[manifest.relative_to(ROOT).as_posix()] = own
+    changes = re.search(r"^## (\S+)", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.MULTILINE)
+    declared["CHANGELOG.md, first section"] = changes[1] if changes else None
+    problems = [
+        f"{where} says {found}, pyproject.toml {version}" for where, found in declared.items() if found != version
+    ]
+    statements = 0
+    for page in (*markdown_pages(), ROOT / project_table()["readme"]):
+        name = page.relative_to(ROOT).as_posix()
+        for match in CURRENT_VERSION.finditer(page.read_text(encoding="utf-8")) if name not in HISTORIES else ():
+            statements += 1
+            if match[match.lastindex or 0] not in (version, minor):
+                problems.append(f"{name}: {match[0]!r}, but this is {version}")
+    if not statements:
+        problems.append("the documentation does not name the current version")
+    note = f"{version} in {len(declared)} declarations, and in {statements} statements of the documentation"
+    return not problems, "\n".join(problems) or note
 
 
 BENCH_MANIFEST = ROOT / "crates" / "chronograph-bench" / "Cargo.toml"
@@ -680,6 +810,8 @@ def profile_quick(r: Runner) -> None:
         parse=unittest_counts,
     )
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
+    r.check("documentation tables (every row has the cells of its header)", check_markdown_tables)
+    r.check("one version (manifests, changelog, documentation)", check_versions)
     r.check("license metadata (every manifest, license files present)", check_license_metadata)
     r.run(
         "third-party notices match Cargo.lock (THIRD-PARTY-NOTICES.txt)",
@@ -701,13 +833,22 @@ ACCEPTANCE_TESTS = 8
 
 LICENSE_EXPRESSION = "MIT OR Apache-2.0"
 LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt")
+CORE = "crates/chronograph-core"
 
 
 def check_license_metadata() -> tuple[bool, str]:
-    """Every Cargo manifest and pyproject.toml declare the project license; the files exist."""
+    """Every Cargo manifest and pyproject.toml declare the project license, and the files exist: also
+    in the core crate, which is published on its own, and in each suite that its tests vendor."""
     import tomllib
 
     problems = [f"missing {name}" for name in LICENSE_FILES if not (ROOT / name).is_file()]
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        copy = ROOT / CORE / name
+        if not copy.is_file() or copy.read_bytes() != (ROOT / name).read_bytes():
+            problems.append(f"{CORE}/{name} is not a copy of {name}")
+    for suite in sorted(path for path in (ROOT / CORE / "tests" / "data").iterdir() if path.is_dir()):
+        if not any((suite / name).is_file() for name in ("LICENSE", "LICENSE.md")):
+            problems.append(f"{suite.relative_to(ROOT).as_posix()}: no license file")
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     if workspace["workspace"]["package"].get("license") != LICENSE_EXPRESSION:
         problems.append("Cargo.toml [workspace.package] license")
@@ -720,30 +861,80 @@ def check_license_metadata() -> tuple[bool, str]:
         problems.append(f"pyproject.toml: license {project.get('license')!r}")
     if sorted(project.get("license-files", [])) != sorted(LICENSE_FILES):
         problems.append(f"pyproject.toml: license-files {project.get('license-files')!r}")
-    note = f"{LICENSE_EXPRESSION} in Cargo.toml, every crate and pyproject.toml; {', '.join(LICENSE_FILES)} present"
+    note = (
+        f"{LICENSE_EXPRESSION} in Cargo.toml, every crate and pyproject.toml; {', '.join(LICENSE_FILES)} present; "
+        f"license files in {CORE} and in every suite of its tests/data"
+    )
     return not problems, "; ".join(problems) or note
 
 
 # ---------------------------------------------------------------- dist
 
-FORBIDDEN_IN_WHEEL = (
-    "CHRONOGRAPH.md",
-    "START_HERE.md",
-    "STATUS.md",
-    "acceptance/",
-    "benches/",
-    "build/",
-    "crates/",
-    "tests/",
-    "examples/",
-    "scripts/",
-)
+# The name on PyPI (docs/decisions.md, 37).
+DISTRIBUTION = "chronograph-vg"
+
+
+def project_table() -> dict[str, Any]:
+    """The [project] table of pyproject.toml."""
+    import tomllib
+
+    table: dict[str, Any] = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    return table
 
 
 def project_version() -> str:
-    import tomllib
+    return str(project_table()["version"])
 
-    return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+
+def release_name() -> str:
+    """How the file names of the wheels and of the source distribution begin."""
+    return f"{DISTRIBUTION.replace('-', '_')}-{project_version()}"
+
+
+def expected_metadata() -> dict[str, Sequence[str]]:
+    """The core metadata of the distributions: what pyproject.toml declares, with the name, the
+    license and the range of CPython versions that this script verifies."""
+    project = project_table()
+    return {
+        "Metadata-Version": ["2.4"],
+        "Name": [DISTRIBUTION],
+        "Version": [project["version"]],
+        "Summary": [project["description"]],
+        "Keywords": [",".join(project["keywords"])],
+        "Requires-Python": [f">={PYTHONS[0]}"],
+        "License-Expression": [LICENSE_EXPRESSION],
+        "License-File": LICENSE_FILES,
+        "Classifier": project["classifiers"],
+        "Project-URL": [f"{label}, {url}" for label, url in project["urls"].items()],
+        "Description-Content-Type": ["text/markdown; charset=UTF-8; variant=GFM"],
+        "Requires-Dist": project.get("dependencies", []),
+    }
+
+
+def check_headers(name: str, text: str, expected: Mapping[str, Sequence[str]]) -> list[str]:
+    """What is wrong with the metadata file ``name``: every header of ``expected`` must occur with
+    exactly these values, in any order, so another, a repeated and a missing one are problems."""
+    message = email.message_from_string(text)
+    problems = []
+    for header, values in expected.items():
+        found = [" ".join(str(value).split()) for value in message.get_all(header, [])]
+        if sorted(found) != sorted(values):
+            problems.append(f"{name}: {header} is {found}, expected {list(values)}")
+    return problems
+
+
+def description_of(metadata: str) -> str:
+    """The body of a METADATA or PKG-INFO file: the readme, as the page of the registry shows it."""
+    return str(email.message_from_string(metadata).get_payload())
+
+
+def check_description(name: str, description: str) -> list[str]:
+    """What is wrong with the description in the file ``name`` of a package. A registry shows it without
+    the files around it and without anchors at its headings, so a link that is not absolute is dead there."""
+    if not description.strip():
+        return [f"{name}: no description"]
+    relative = [target for target in link_targets(description) if not re.match(r"(?:https?|mailto):", target)]
+    return [f"{name}: relative link {target}" for target in relative]
 
 
 # Interpreter used to build each wheel family: the oldest supported CPython for the classic
@@ -772,13 +963,29 @@ def wheel_tag(family: str) -> str:
 
 
 def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
+    """Whether a wheel is what the project declares: the file name of its family, the same tags in
+    WHEEL, the metadata, a description that stands alone, the license files and the package without
+    anything else."""
+    release = release_name()
     with zipfile.ZipFile(wheel) as z:
         names = z.namelist()
-        meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
-        meta = z.read(meta_name).decode()
+        infos = sorted({n.split("/")[0] for n in names if ".dist-info/" in n})
+        info = infos[0] if infos else ""
+        text = {n: z.read(f"{info}/{n}").decode() if f"{info}/{n}" in names else "" for n in ("METADATA", "WHEEL")}
     problems = []
-    if wheel_tag(family) not in wheel.name:
-        problems.append(f"wheel tag is not {wheel_tag(family)!r}")
+    prefix = release + wheel_tag(family)
+    if not (wheel.name.startswith(prefix) and wheel.name.endswith(".whl")):
+        problems.append(f"file name {wheel.name} is not {prefix}<platform>.whl")
+    if infos != [f"{release}.dist-info"]:
+        problems.append(f"metadata in {infos}, not in {release}.dist-info")
+    problems += check_headers("METADATA", text["METADATA"], expected_metadata())
+    problems += check_description("METADATA", description_of(text["METADATA"]))
+    # A compressed tag set (cp315-abi3.abi3t-win_amd64) stands for every combination of its parts.
+    parts = [part.split(".") for part in wheel.name.removesuffix(".whl").split("-")[-3:]]
+    tags = ["-".join(tag) for tag in itertools.product(*parts)]
+    problems += check_headers(
+        "WHEEL", text["WHEEL"], {"Wheel-Version": ["1.0"], "Root-Is-Purelib": ["false"], "Tag": tags}
+    )
     required = [
         "chronograph/__init__.py",
         "chronograph/__main__.py",
@@ -786,36 +993,38 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
         "chronograph/_interop.py",
         "chronograph/_native.pyi",
         "chronograph/py.typed",
+        *(f"{info}/licenses/{name}" for name in LICENSE_FILES),
     ]
     for req in required:
         if req not in names:
             problems.append(f"missing {req}")
     if not any(re.match(r"chronograph/_native\.[^/]*(pyd|so)$", n) for n in names):
         problems.append("missing native extension module")
-    for n in names:
-        if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
-            problems.append(f"unexpected file {n}")
-    for field_ in (
-        "Name: chronograph-vg",
-        f"Version: {project_version()}",
-        "Requires-Python: >=3.11",
-        f"License-Expression: {LICENSE_EXPRESSION}",
-    ):
-        if field_ not in meta:
-            problems.append(f"metadata lacks {field_!r}")
-    for license_file in LICENSE_FILES:
-        if not any(n.endswith(f".dist-info/licenses/{license_file}") for n in names):
-            problems.append(f"missing .dist-info/licenses/{license_file}")
-    details = "files:\n  " + "\n  ".join(names) + "\nmetadata:\n" + meta
+    # Anything else would be installed next to the package, among the modules of other projects.
+    problems += [f"unexpected file {n}" for n in names if not n.startswith(("chronograph/", f"{info}/"))]
+    details = "files:\n  " + "\n  ".join(names) + "\n" + "\n".join(f"{n}:\n{t}" for n, t in text.items())
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
 
 
 def check_sdist(sdist: Path) -> tuple[bool, str]:
+    """Whether a source distribution is what the project declares: its file name, the metadata, a
+    description that stands alone, the license files and the sources (the whole core crate, so that its
+    tests run there too), all below one directory, without instruction files and output."""
     import tarfile
 
+    release = release_name()
     with tarfile.open(sdist) as t:
         names = t.getnames()
+        tops = sorted({n.split("/")[0] for n in names})
+        info = t.extractfile(f"{tops[0]}/PKG-INFO") if tops and f"{tops[0]}/PKG-INFO" in names else None
+        text = info.read().decode() if info else ""
     problems = []
+    if sdist.name != f"{release}.tar.gz":
+        problems.append(f"file name {sdist.name} is not {release}.tar.gz")
+    if tops != [release]:
+        problems.append(f"files below {tops}, not below {release}")
+    problems += check_headers("PKG-INFO", text, expected_metadata())
+    problems += check_description("PKG-INFO", description_of(text))
     for req in (
         "pyproject.toml",
         "Cargo.lock",
@@ -827,16 +1036,56 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         "python/chronograph/_interop.py",
         "python/chronograph/_native.pyi",
         "python/chronograph/py.typed",
-        "README.md",
+        project_table()["readme"],
         *LICENSE_FILES,
+        *(f"{CORE}/{name}" for name in sorted(core_files())),
     ):
-        if not any(n.endswith("/" + req) or n == req for n in names):
+        if not any(f"{top}/{req}" in names for top in tops):
             problems.append(f"missing {req}")
     for n in names:
         rel = n.split("/", 1)[1] if "/" in n else n
         if rel.startswith(("target/", "build/", ".git/", "CHRONOGRAPH.md", "STATUS.md", "START_HERE.md")):
             problems.append(f"unexpected {rel}")
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + "\n".join(names))
+
+
+def core_files() -> set[str]:
+    """The files of the core crate, relative to its directory."""
+    return {name.removeprefix(f"{CORE}/") for name in fingerprint_files() if name.startswith(f"{CORE}/")}
+
+
+# What cargo adds to an archive, and the size that crates.io accepts.
+CARGO_FILES = {"Cargo.toml.orig", "Cargo.lock", ".cargo_vcs_info.json"}
+CRATE_LIMIT = 10 * 1024 * 1024
+
+
+def check_crate(crate: Path) -> tuple[bool, str]:
+    """Whether the packed core crate is what the project declares and complete: the name and version,
+    the license, a readme that stands alone, every file of its directory, and nothing else."""
+    import tarfile
+    import tomllib
+
+    release = f"chronograph-core-{project_version()}"
+    with tarfile.open(crate) as t:
+        names = {member.name for member in t.getmembers() if member.isfile()}
+        text = {}
+        for name in ("Cargo.toml", "README.md"):
+            file = t.extractfile(f"{release}/{name}") if f"{release}/{name}" in names else None
+            text[name] = file.read().decode() if file else ""
+    package = tomllib.loads(text["Cargo.toml"]).get("package", {})
+    problems = []
+    if crate.name != f"{release}.crate" or crate.stat().st_size > CRATE_LIMIT:
+        problems.append(f"{crate.name} ({crate.stat().st_size} bytes) is not {release}.crate, or above {CRATE_LIMIT}")
+    declared = {"name": "chronograph-core", "license": LICENSE_EXPRESSION, "readme": "README.md"}
+    for field_, value in declared.items():
+        if package.get(field_) != value:
+            problems.append(f"Cargo.toml: {field_} is {package.get(field_)!r}, expected {value!r}")
+    problems += check_description("README.md", text["README.md"])
+    packed = {name.removeprefix(f"{release}/") for name in names}
+    problems += [f"not packed: {name}" for name in sorted((core_files() | {"Cargo.lock"}) - packed)]
+    problems += [f"unexpected {name}" for name in sorted(packed - core_files() - CARGO_FILES)]
+    listing = f"{len(names)} files, {crate.stat().st_size} bytes\n" + "\n".join(sorted(names))
+    return not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + listing
 
 
 PROVENANCE = (
@@ -1163,13 +1412,16 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             parse=unittest_counts,
             evidence=UnitTests(total=ACCEPTANCE_TESTS),
         )
-    # External Cargo consumer outside the workspace.
+    package = packed_crate(r, tmp)
+    if package is None:
+        r.skip("external Cargo consumer", "the core crate could not be packed", mandatory=True)
+        return
+    # External Cargo consumer outside the workspace, of the crate as it would be published.
     consumer = tmp / "cargo consumer"
     (consumer / "src").mkdir(parents=True)
-    core_path = (ROOT / "crates" / "chronograph-core").as_posix()
     (consumer / "Cargo.toml").write_text(
         '[package]\nname = "external-consumer"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
-        f'[dependencies]\nchronograph-core = {{ path = "{core_path}" }}\n\n[workspace]\n',
+        f'[dependencies]\nchronograph-core = {{ path = "{package.as_posix()}" }}\n\n[workspace]\n',
         encoding="utf-8",
     )
     (consumer / "src" / "main.rs").write_text(EXTERNAL_CONSUMER_MAIN, encoding="utf-8")
@@ -1199,6 +1451,40 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         ["cargo", "run", "--quiet", "--manifest-path", example / "Cargo.toml"],
         cwd=example,
     )
+
+
+def packed_crate(r: Runner, tmp: Path) -> Path | None:
+    """Packs the core crate as for crates.io, checks its files and runs its whole test suite from the
+    unpacked archive, where no other file of the repository is at hand. Returns that directory."""
+    import tarfile
+
+    argv = ["cargo", "package", "--locked", "--allow-dirty", "--no-verify", "-p", "chronograph-core"]
+    step = r.run("cargo package chronograph-core", [*argv, "--target-dir", tmp / "crate"])
+    crates = sorted((tmp / "crate" / "package").glob("*.crate"))
+    if step.status != "PASS" or not crates:
+        return None
+    r.check("crate contents and metadata", lambda: check_crate(crates[0]))
+    # A workspace of its own: cargo looks for one in every directory above a package, and the scratch
+    # directory may lie in a checkout.
+    workspace = tmp / "unpacked crate"
+    with tarfile.open(crates[0]) as t:
+        t.extractall(workspace, filter="data")
+    package = workspace / crates[0].stem
+    (workspace / "Cargo.toml").write_text(
+        f'[workspace]\nresolver = "3"\nmembers = ["{package.name}"]\n', encoding="utf-8"
+    )
+    shutil.copy2(package / "Cargo.lock", workspace / "Cargo.lock")
+    shutil.copy2(ROOT / "rust-toolchain.toml", workspace / "rust-toolchain.toml")
+    r.run(
+        "tests of the unpacked crate (all of them, outside the checkout)",
+        ["cargo", "test", "--locked"],
+        cwd=workspace,
+        env=dict(r.env, CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0"),
+        parse=cargo_test_counts,
+        evidence=PackageTests(),
+        timeout=3600,
+    )
+    return package
 
 
 def campaign_counts(output: str) -> dict[str, int]:

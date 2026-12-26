@@ -126,11 +126,63 @@ struct Args {
     edits: Option<usize>,
 }
 
+/// The commands with the flags that each of them reads. Any other flag is an error: a campaign must
+/// not run with a setting that it ignores.
+const COMMANDS: [(&str, &str); 4] = [
+    (
+        "run",
+        "--profile --workload --method --family --kind --rep --seed --scenarios --retain-limit \
+         --verify --cohorts --policy --generator --out",
+    ),
+    (
+        "export",
+        "--profile --workload --kind --cohorts --scenarios --seed --generator --out",
+    ),
+    (
+        "indexes",
+        "--profile --workload --index --rep --seed --scenarios --verify --generator --out",
+    ),
+    (
+        "storage",
+        "--profile --workload --kind --cohorts --scenarios --edits --seed --generator --out",
+    ),
+];
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Sssp => "sssp",
+            Kind::Conn => "conn",
+        }
+    }
+
+    /// The cohorts that plans of this kind can have.
+    fn cohorts(self) -> &'static [&'static str] {
+        match self {
+            Kind::Sssp => &workload::SSSP_COHORTS,
+            Kind::Conn => &workload::CONN_COHORTS,
+        }
+    }
+}
+
+/// A count of what is measured, which must be at least 1.
+fn positive(flag: &str, value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(0) => Err(format!("{flag} must be at least 1")),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!("{flag}: {e}")),
+    }
+}
+
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut it = args.into_iter();
     let command = it
         .next()
         .ok_or("missing command (run | export | indexes | storage)")?;
+    let &(_, flags) = COMMANDS
+        .iter()
+        .find(|(name, _)| *name == command)
+        .ok_or(format!("unknown command {command}"))?;
     let mut a = Args {
         command,
         profile: PROFILES[0],
@@ -151,6 +203,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         edits: None,
     };
     while let Some(flag) = it.next() {
+        let reads = |flags: &str| flags.split(' ').any(|f| f == flag);
+        if !reads(flags) {
+            return Err(if COMMANDS.iter().any(|(_, flags)| reads(flags)) {
+                format!("{} does not read {flag}", a.command)
+            } else {
+                format!("unknown flag {flag}")
+            });
+        }
         let val = it.next().ok_or(format!("missing value for {flag}"))?;
         match flag.as_str() {
             "--profile" => {
@@ -166,11 +226,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 a.workload = val
             }
             "--method" => {
-                a.method = val
-                    .chars()
-                    .next()
-                    .filter(|c| "ABC".contains(*c))
-                    .ok_or("method must be A, B or C")?
+                a.method = match val.as_str() {
+                    "A" => 'A',
+                    "B" => 'B',
+                    "C" => 'C',
+                    _ => return Err(format!("method must be A, B or C, not {val:?}")),
+                }
             }
             "--family" => {
                 a.family = match val.as_str() {
@@ -188,12 +249,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--rep" => a.rep = val.parse().map_err(|e| format!("--rep: {e}"))?,
             "--seed" => a.seed = val.parse().map_err(|e| format!("--seed: {e}"))?,
-            "--scenarios" => {
-                a.scenarios = Some(val.parse().map_err(|e| format!("--scenarios: {e}"))?)
-            }
-            "--retain-limit" => {
-                a.retain_limit = Some(val.parse().map_err(|e| format!("--retain-limit: {e}"))?)
-            }
+            "--scenarios" => a.scenarios = Some(positive(&flag, &val)?),
+            "--retain-limit" => a.retain_limit = Some(positive(&flag, &val)?),
             "--verify" => a.verify = Verify::parse(&val)?,
             "--cohorts" => a.cohorts = Some(val.split(',').map(str::to_string).collect()),
             "--out" => a.out = Some(val),
@@ -211,23 +268,31 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--generator" => a.generator = Generator::parse(&val)?,
-            "--edits" => {
-                let n: usize = val.parse().map_err(|e| format!("--edits: {e}"))?;
-                if n == 0 {
-                    return Err("--edits must be at least 1".into());
-                }
-                a.edits = Some(n)
-            }
-            other => return Err(format!("unknown flag {other}")),
+            // The other commands' plans keep the profile's edit count, which reports compare.
+            "--edits" => a.edits = Some(positive(&flag, &val)?),
+            other => unreachable!("{other} is a flag of {}", a.command),
         }
     }
     if a.command == "indexes" && a.verify == Verify::Sample {
         // Every incremental index result is compared with a fresh build as a whole.
         return Err("indexes: --verify must be all or none".into());
     }
-    if a.edits.is_some() && a.command != "storage" {
-        // The other commands' plans keep the profile's edit count, which reports compare.
-        return Err("--edits applies to the storage command only".into());
+    if a.retain_limit.is_some() && a.family != Family::Retain {
+        return Err("--retain-limit applies to --family retain only".into());
+    }
+    if let Some(chosen) = &a.cohorts {
+        let known = a.kind.cohorts();
+        let mut distinct = chosen.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() != chosen.len() || !chosen.iter().all(|c| known.contains(&c.as_str())) {
+            return Err(format!(
+                "--cohorts of --kind {} must be distinct names among {}, not {:?}",
+                a.kind.as_str(),
+                known.join(","),
+                chosen.join(",")
+            ));
+        }
     }
     Ok(a)
 }
@@ -802,16 +867,10 @@ fn run(a: &Args) -> Value {
     );
     let tree = workload::shortest_path_tree(&graph);
     let siblings = a.scenarios.unwrap_or(p.siblings);
-    let cohort_names: Vec<String> = a.cohorts.clone().unwrap_or_else(|| match a.kind {
-        Kind::Sssp => workload::SSSP_COHORTS
-            .iter()
-            .map(|c| c.to_string())
-            .collect(),
-        Kind::Conn => workload::CONN_COHORTS
-            .iter()
-            .map(|c| c.to_string())
-            .collect(),
-    });
+    let cohort_names: Vec<String> = a
+        .cohorts
+        .clone()
+        .unwrap_or_else(|| a.kind.cohorts().iter().map(|c| c.to_string()).collect());
     let plans: Vec<(String, Vec<Scenario>)> = cohort_names
         .iter()
         .map(|c| {
@@ -915,7 +974,7 @@ fn run(a: &Args) -> Value {
         "chronograph_core": chronograph_core::VERSION,
         "profile": p.name,
         "workload": a.workload,
-        "kind": match a.kind { Kind::Sssp => "sssp", Kind::Conn => "conn" },
+        "kind": a.kind.as_str(),
         "method": a.method.to_string(),
         "policy": a.policy.as_str(),
         "family": match a.family { Family::Stream => "stream", Family::Retain => "retain" },
@@ -959,10 +1018,14 @@ fn export(a: &Args) -> Value {
     );
     let tree = workload::shortest_path_tree(&graph);
     let siblings = a.scenarios.unwrap_or(p.siblings);
+    let default: &[&str] = match a.kind {
+        Kind::Sssp => &["local", "delete"],
+        Kind::Conn => a.kind.cohorts(),
+    };
     let cohorts: Vec<String> = a
         .cohorts
         .clone()
-        .unwrap_or_else(|| vec!["local".into(), "delete".into()]);
+        .unwrap_or_else(|| default.iter().map(|c| c.to_string()).collect());
     let edit = |e: &Edit| match *e {
         Edit::Add(u, v, w) => json!(["add", u, v, w]),
         Edit::Remove(u, v) => json!(["remove", u, v, 0]),
@@ -1050,13 +1113,7 @@ fn main() {
             args.edits,
             args.seed,
         ),
-        other => {
-            eprintln!(
-                "error: unknown command {other}\n{}",
-                include_str!("usage.txt")
-            );
-            std::process::exit(2);
-        }
+        other => unreachable!("{other} is a command"),
     };
     let text = doc.to_string();
     match &args.out {
@@ -1093,6 +1150,56 @@ mod tests {
         let v1 = args(&["run", "--generator", "gen-v1"]).unwrap().generator;
         assert_eq!(v1.as_str(), "gen-v1/splitmix64");
         assert!(args(&["run", "--generator", "gen-v3"]).is_err());
+    }
+
+    #[test]
+    fn settings_that_measure_nothing_or_something_else_are_refused() {
+        let _serial = serial();
+        for (list, reason) in [
+            (&["run", "--scenarios", "0"][..], "at least 1"),
+            (&["indexes", "--scenarios", "0"], "at least 1"),
+            (&["export", "--scenarios", "0"], "at least 1"),
+            (&["storage", "--scenarios", "0"], "at least 1"),
+            (&["run", "--scenarios", "-1"], "--scenarios"),
+            (
+                &["run", "--family", "retain", "--retain-limit", "0"],
+                "at least 1",
+            ),
+            (&["run", "--retain-limit", "5"], "--family retain only"),
+            (&["run", "--method", "BROKEN"], "A, B or C"),
+            (&["run", "--method", "a"], "A, B or C"),
+            (&["run", "--method", ""], "A, B or C"),
+            (&["run", "--cohorts", "insert"], "nonimproving,local"),
+            (&["run", "--cohorts", ""], "distinct names"),
+            (&["run", "--cohorts", "local,"], "distinct names"),
+            (&["run", "--cohorts", "local,local"], "distinct names"),
+            (
+                &["run", "--kind", "conn", "--cohorts", "local"],
+                "insert,delete",
+            ),
+            // The kind may follow the cohorts.
+            (
+                &["storage", "--cohorts", "mixed", "--kind", "conn"],
+                "insert,delete",
+            ),
+            (&["indexes", "--cohorts", "delete"], "does not read"),
+            (&["indexes", "--method", "B"], "does not read"),
+            (&["export", "--method", "A"], "does not read"),
+            (&["storage", "--index", "scc"], "does not read"),
+            (&["run", "--edits", "5"], "does not read"),
+            (&["storage", "--edits", "0"], "at least 1"),
+            (&["run", "--cohort", "local"], "unknown flag"),
+            (&["run", "--seed"], "missing value"),
+            (&["index"], "unknown command"),
+            (&[], "missing command"),
+        ] {
+            let error = args(list).err().unwrap_or_default();
+            assert!(error.contains(reason), "{list:?}: {error:?}");
+        }
+        let a = args(&["run", "--cohorts", "delete,insert", "--kind", "conn"]).unwrap();
+        assert_eq!(a.cohorts.unwrap(), ["delete", "insert"]);
+        let a = args(&["run", "--family", "retain", "--retain-limit", "1"]).unwrap();
+        assert_eq!(a.retain_limit, Some(1));
     }
 
     #[test]
@@ -1162,8 +1269,26 @@ mod tests {
                 );
             }
         }
-        assert!(args(&["run", "--edits", "5"]).is_err());
-        assert!(args(&["storage", "--edits", "0"]).is_err());
+        // A branch gets the requested number of edits, however few.
+        for edits in ["1", "2", "3", "4"] {
+            let a = args(&["storage", "--scenarios", "2", "--edits", edits]).unwrap();
+            let doc = storage::run(
+                a.generator,
+                a.profile,
+                &a.workload,
+                a.kind == Kind::Sssp,
+                a.cohorts.clone(),
+                a.scenarios,
+                a.edits,
+                a.seed,
+            );
+            for c in doc["cohorts"].as_array().unwrap() {
+                for r in c["records"].as_array().unwrap() {
+                    assert_eq!(r["edits"].to_string(), edits, "{}", c["cohort"]);
+                    assert_eq!(r["edits"], r["edits_requested"]);
+                }
+            }
+        }
     }
 
     #[test]

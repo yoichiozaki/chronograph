@@ -118,7 +118,7 @@ Versioned knowledge graphs, live queries and exact optimization
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
   `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
   others with reasons; a reference interpreter on map models checks random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
@@ -216,6 +216,10 @@ Versioned knowledge graphs, live queries and exact optimization
   the Python package: every public name with its signature, types, defaults, description and, for the
   algorithms, method and cost. Pages fit phones; links to sections land below the header.
 - **Pull requests build the site** and check its pages in a browser, as every deployment does.
+- **`chronograph.typing`** ([Python API](docs/python-api.md#typing)): public names for annotations, the
+  literal types of arguments and results (`Policy`, `Direction`, `Mode`, `TspMethod`, ...) and a
+  `TypedDict` for the `stats` of every index and exact solver. They were in the stubs of the private
+  `chronograph._native`, for type checkers only.
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
@@ -292,6 +296,36 @@ Versioned knowledge graphs, live queries and exact optimization
   the type of integral floats (`Float64` in the wrapper, as in change sets). A fact such as `r(1.0)`
   came back as `1`, which `index_read` and `explain` then denied, and a change from `1` to `1.0`
   looked like the same row removed and added (#342).
+
+### Fixed
+
+- **Packages that stand on their own**: the crate `chronograph-core` contains everything that its tests
+  read (`cargo test` failed in the packed crate for want of the openCypher scenarios), a readme and both
+  license files, and its tests run from the packed archive before a release. The Python package has a
+  description of its own for PyPI, with links that work there (79 links and pictures of the README were
+  relative), a summary of what 0.5 does, and links to the changelog and the issues; its notices of
+  third-party code list the openCypher scenarios of the source distribution.
+- **Evidence of verification runs**: the fingerprint of the sources no longer leaves out every file
+  below a directory when the checkout lies in a directory named `target`, `.venv` or like a cache, and
+  is the same on Windows as on Linux and macOS. It covers the demos with their data, the workflows and
+  every documentation page now. The check of the built wheels and source distribution compares their
+  metadata and compatibility tags with what the project declares, header by header. Refreshing a
+  vendored W3C test suite replaces it as a whole or not at all.
+- **Benchmarks no longer report what they did not measure**: `scripts/bench_library.py` refuses an
+  `--only` that names no case, and runs in which a process misses a case or a repetition.
+  `chronograph-bench storage --edits 1` applies one edit in the `mixed` cohort, not two, and the
+  command refuses settings that measure nothing (`--scenarios 0`) or something else than was asked for
+  (another method, cohorts of the other kind, flags that it ignores). The benchmarks of the demos refuse
+  counts and durations of zero, and replace a report only with a complete one; that of Constellation
+  compares the tables that it timed, those of the versions of the past included, with an independent
+  computation, where it had compared others computed in their place, and that of the Ontology Studio
+  compares every triple and every validation result, where it had compared their numbers.
+- **Documentation**: `SECURITY.md` described 0.4; it covers the parsers and the WebAssembly module of 0.5
+  now. The FAQ says which indexes follow the versions (minimum spanning forests do) and where each can
+  move, and recommends `without_history()` for a history that never ends. The error tables have
+  `NotInHistory` and `StandingQuery.changes`, and the README names the Unicode data in the wheels. The
+  quick profile compares the version that the documentation names as the current one with the project's.
+  The verification guide lists which interpreter needs which oracle, and what may skip there.
 
 ## 0.4.0 — unreleased
 

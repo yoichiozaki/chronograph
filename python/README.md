@@ -1,0 +1,104 @@
+<!-- The page of chronograph-vg on PyPI (`readme` in pyproject.toml). PyPI resolves no relative links and
+gives headings no anchors, so every link here is absolute; scripts/verify.py checks them. -->
+
+# Chronograph
+
+Versioned graphs for "what if" questions, as a typed Python package on a Rust core. Build a weighted
+graph, freeze immutable versions, branch from any of them in constant time, compare and merge them, and
+keep answers up to date from version to version: shortest paths, components, flows, rules, ontology
+reasoning, standing queries. Every exact incremental answer equals a fresh computation on the same
+version, and no answer depends on hash order or threads.
+
+[![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](https://yoichiozaki.github.io/chronograph/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
+
+[Constellation](https://yoichiozaki.github.io/chronograph/demo/constellation/), above, runs in your
+browser: every link that appears between its satellites, disappears or changes its latency is a version of
+the network, and the fastest routes are exact in each of them.
+
+[Documentation](https://yoichiozaki.github.io/chronograph/) ·
+[Playground](https://yoichiozaki.github.io/chronograph/playground/) ·
+[Changelog](https://yoichiozaki.github.io/chronograph/changelog.html) ·
+[Source](https://github.com/yoichiozaki/chronograph)
+
+## Install
+
+```bash
+pip install chronograph-vg
+```
+
+The distribution is `chronograph-vg` and the module `chronograph`. The project named `chronograph` on
+PyPI is an unrelated stopwatch library with a module of the same name: do not install both in one
+environment.
+
+The wheels need no other package. They cover CPython 3.11–3.15 and its free-threaded builds 3.14t and
+3.15t on Linux (glibc, x86_64 and aarch64), Windows (x86_64) and macOS (arm64); those for 3.15 need pip
+26.1 or newer, or a current uv. The source distribution builds with Rust 1.88 or newer.
+
+## Two what-if branches
+
+```python
+import chronograph as cg
+
+base = cg.from_edges(
+    [("Tokyo", "Nagoya", 3), ("Nagoya", "Osaka", 2), ("Tokyo", "Osaka", 9), ("Osaka", "Fukuoka", 4)],
+    directed=True,
+)
+paths = cg.sssp(base, "Tokyo", policy="dynamic")
+
+express = base.branch()  # shares all storage with `base`
+express.add_edge("Tokyo", "Fukuoka", 6)
+express = express.commit("new link")
+
+closure = base.branch()
+closure.remove_edge("Nagoya", "Osaka")
+closure = closure.commit("closure")
+
+faster, slower = paths.at(express), paths.at(closure)
+assert faster.mode == slower.mode == "incremental"  # neither was computed from scratch
+assert [p.distance_to("Fukuoka") for p in (paths, faster, slower)] == [9, 6, 13]
+assert paths.diff(slower) == {"Osaka": (5, 9), "Fukuoka": (9, 13)}
+
+both = cg.merge(express, closure, "both changes")
+links = cg.query(both, "MATCH (a)-[r]->(b) WHERE id(b) = 'Fukuoka' RETURN a, weight(r) AS hours ORDER BY hours")
+assert links.rows == (("Osaka", 4), ("Tokyo", 6))
+```
+
+The baseline stays as it is, and so does every other version. The
+[recipes](https://yoichiozaki.github.io/chronograph/docs/recipes.html) and the
+[Python guide](https://yoichiozaki.github.io/chronograph/docs/python-api.html) go on from here.
+
+## What you get
+
+- **Versions**: [diffs and three-way merges](https://yoichiozaki.github.io/chronograph/docs/semantics.html)
+  that report every conflict, time travel, `rebase`, `amend` and `revert`, multigraphs, typed attributes,
+  and [repositories](https://yoichiozaki.github.io/chronograph/docs/semantics.html#repositories) with
+  content-addressed commits that processes and machines share.
+- **Incremental indexes**: shortest paths, connectivity, strong components, triangles, core numbers,
+  maximum flow, minimum spanning forests, dominator trees and PageRank
+  ([how they work](https://yoichiozaki.github.io/chronograph/docs/algorithms.html)).
+- **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
+  updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
+  [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
+  [SPARQL 1.1](https://yoichiozaki.github.io/chronograph/docs/sparql.html).
+- **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html),
+  [RDFS and OWL 2 RL reasoning, ontology alignment and repair](https://yoichiozaki.github.io/chronograph/docs/ontology.html)
+  and [SHACL](https://yoichiozaki.github.io/chronograph/docs/shacl.html) validation.
+- **[More than 300 algorithms](https://yoichiozaki.github.io/chronograph/docs/library.html)** in the
+  spirit of NetworkX, conversions from and to NetworkX, and exact
+  [linear programming](https://yoichiozaki.github.io/chronograph/docs/linear-programming.html) with
+  verified certificates.
+- **Python**: type stubs, exceptions that are also the built-in ones, the GIL released during native work,
+  and workspaces that threads can share.
+
+Chronograph is alpha software: see what is
+[stable](https://yoichiozaki.github.io/chronograph/docs/stability.html), and the
+[FAQ](https://yoichiozaki.github.io/chronograph/docs/faq.html).
+
+## License
+
+Licensed under [MIT](https://github.com/yoichiozaki/chronograph/blob/main/LICENSE-MIT) OR
+[Apache-2.0](https://github.com/yoichiozaki/chronograph/blob/main/LICENSE-APACHE), at your option. The
+wheels also contain Rust code of the standard library, PyO3 and a few small crates (MIT OR Apache-2.0) and
+tables made from the Unicode Character Database (Unicode License v3); their notices are in
+[THIRD-PARTY-NOTICES.txt](https://github.com/yoichiozaki/chronograph/blob/main/THIRD-PARTY-NOTICES.txt),
+which every wheel and source distribution carries.

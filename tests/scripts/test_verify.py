@@ -1,16 +1,20 @@
-"""Self-tests of the evidence gates of scripts/verify.py: outputs that exit 0 without proving what
-a step promises must not pass. Fixture outputs follow cargo's and unittest's formats."""
+"""Self-tests of scripts/verify.py: outputs that exit 0 without proving what a step promises must not
+pass (fixture outputs follow cargo's and unittest's formats), the checks of the artifacts must refuse
+defective ones, and the evidence fingerprint must change with every input."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import types
 import unittest
 import zipfile
@@ -21,6 +25,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import verify
 
+REAL_ROOT = Path(__file__).resolve().parents[2]
 CARGO_ZERO = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out\n"
 CARGO_OK = (
     "running 2 tests\ntest a ... ok\ntest b ... ok\n\n"
@@ -137,6 +142,68 @@ class UnittestEvidence(unittest.TestCase):
         self.assertIn("scipy is not installed", verify.python_suite_skips(py))
 
 
+class TestRequirements(unittest.TestCase):
+    """The matrix of docs/verification.md against requirements-test.txt, the skips that the gate accepts
+    and those that the Python tests know."""
+
+    def setUp(self) -> None:
+        guide = (REAL_ROOT / "docs" / "verification.md").read_text(encoding="utf-8")
+        section = guide.split("\n### Test requirements by interpreter\n")[1].split("\n## ")[0]
+        table = [row.strip("|").split("|") for row in section.splitlines() if row.startswith("|")]
+        header, _, *self.rows = [[cell.strip() for cell in row] for row in table]
+        self.columns = {version: i for i, cell in enumerate(header) for version in re.findall(r"3\.\d+t?", cell)}
+
+    def test_every_interpreter_has_its_requirements_and_skips(self) -> None:
+        self.assertEqual(set(self.columns), set(verify.PYTHONS))
+        lines = (REAL_ROOT / "requirements-test.txt").read_text(encoding="utf-8").splitlines()
+        pin = re.compile(r'([\w-]+)==[\w.]+(?:; python_version (==|>=|<) "3\.(\d+)")?')
+        pins = [match.groups() for line in lines if line and not line.startswith("#") if (match := pin.fullmatch(line))]
+        self.assertEqual(len(pins), sum(bool(line) and not line.startswith("#") for line in lines))
+        holds = {"==": int.__eq__, ">=": int.__ge__, "<": int.__lt__}
+        for version, column in self.columns.items():
+            minor = int(version.removesuffix("t").split(".")[1])
+            installed = {name for name, test, bound in pins if test is None or holds[test](minor, int(bound))}
+            for row in self.rows:
+                for package in re.findall(r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy)\b", row[0]):
+                    with self.subTest(version, package=package):
+                        self.assertEqual(row[column] == "required", package.lower() in installed)
+            skips = {reason for row in self.rows for reason in re.findall(r"`([^`]+)`", row[column])}
+            with mock.patch.object(verify, "free_threaded", return_value=version.endswith("t")):
+                allowed = verify.python_suite_skips(Path("python"), numpy=version == verify.NUMPY_PYTHON)
+            self.assertEqual(skips, allowed, version)
+
+    def test_the_python_tests_skip_for_no_other_reason(self) -> None:
+        reasons = set()
+        for file in (REAL_ROOT / "tests" / "python").glob("*.py"):
+            skips = re.findall(r'\bskip(?:Test|If|Unless)?\((?:[^"]*, )?"([^"]+)"\)', file.read_text(encoding="utf-8"))
+            reasons.update(skips)
+        self.assertGreater(len(reasons), 6)
+        packages = {word.lower() for row in self.rows for word in re.findall(r"\w+", row[0])}
+        listed = {reason for row in self.rows for cell in row[1:] for reason in re.findall(r"`([^`]+)`", cell)}
+        for reason in sorted(reasons):
+            # The matrix has every package; where it requires one, its absence is no reason to skip.
+            package = reason.removesuffix(" is not installed")
+            self.assertIn(package, listed if package == reason else packages, reason)
+
+
+class Tables(unittest.TestCase):
+    def test_a_row_with_more_cells_than_its_header_is_reported(self) -> None:
+        table = "| a | b |\n|---|---|\n| 1 | `x \\| y` |\n"
+        for text, problem in (
+            (f"{table}\n```text\n| 1 | 2 | 3 |\n```\n\n| a |\n|---|\n| 1 |\n", "2 tables"),
+            (f"{table}| 1 | 2 | 3 |\n", "page.md:4: 3 cells, the header has 2"),
+            (f"{table}| 1 | |x| |\n", "page.md:4: 4 cells, the header has 2"),
+            (f"{table}| 1 |\n", "page.md:4: 1 cells, the header has 2"),
+        ):
+            with self.subTest(text), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "page.md").write_text(text, encoding="utf-8")
+                with (
+                    mock.patch.object(verify, "ROOT", Path(tmp)),
+                    mock.patch.object(verify, "MARKDOWN_PAGES", ("page.md",)),
+                ):
+                    self.assertEqual(verify.check_markdown_tables(), (problem == "2 tables", problem))
+
+
 class Interpreters(unittest.TestCase):
     def test_gil_builds_are_requested_explicitly_from_3_14(self) -> None:
         # uv may answer a plain 3.14+ request with a free-threaded build.
@@ -211,6 +278,393 @@ class InstalledArtifacts(unittest.TestCase):
                 verify.sdist_package_files(sdist),
                 {"chronograph/__init__.py": b"x = 1\n", "chronograph/py.typed": b""},
             )
+
+
+class ArtifactMetadata(unittest.TestCase):
+    """The wheel and the source distribution pass with the headers that maturin writes for this
+    project, and fail, naming the header, with any other, repeated or missing one."""
+
+    def setUp(self) -> None:
+        project = tomllib.loads((REAL_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.release = f"chronograph_vg-{project['version']}"
+        self.metadata = [
+            "Metadata-Version: 2.4",
+            "Name: chronograph-vg",
+            f"Version: {project['version']}",
+            *(f"Classifier: {classifier}" for classifier in project["classifiers"]),
+            *(f"License-File: {name}" for name in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt")),
+            f"Summary: {project['description']}",
+            f"Keywords: {','.join(project['keywords'])}",
+            "License-Expression: MIT OR Apache-2.0",
+            "Requires-Python: >=3.11",
+            "Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM",
+            *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
+        ]
+
+    def wheel(
+        self,
+        metadata: list[str] | None = None,
+        tags: tuple[str, ...] = ("cp311-abi3-win_amd64",),
+        name: str = "cp311-abi3-win_amd64",
+        family: str = "abi3",
+        info: str | None = None,
+        description: str | None = None,
+        extra: tuple[str, ...] = (),
+    ) -> str | None:
+        """The problems that check_wheel finds, None for a wheel that passes. The description says
+        everything that the headers must say: only headers count."""
+        info = info or f"{self.release}.dist-info"
+        file = io.BytesIO()
+        file.name = f"{self.release}-{name}.whl"
+        with zipfile.ZipFile(file, "w") as z:
+            for module in ("__init__.py", "__main__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed"):
+                z.writestr(f"chronograph/{module}", "")
+            for file_name in ("chronograph/_native.pyd", *extra):
+                z.writestr(file_name, "")
+            headers = "\n".join(self.metadata if metadata is None else metadata)
+            body = "\n".join(self.metadata) if description is None else description
+            z.writestr(f"{info}/METADATA", f"{headers}\n\n{body}\n")
+            wheel = ["Wheel-Version: 1.0", "Generator: maturin (1.16.0)", "Root-Is-Purelib: false"]
+            z.writestr(f"{info}/WHEEL", "\n".join([*wheel, *(f"Tag: {tag}" for tag in tags)]) + "\n")
+            for license_file in verify.LICENSE_FILES:
+                z.writestr(f"{info}/licenses/{license_file}", "")
+        return self.problems(verify.check_wheel(file, family))  # type: ignore[arg-type]
+
+    def problems(self, result: tuple[bool, str]) -> str | None:
+        ok, details = result
+        first = details.splitlines()[0]
+        self.assertEqual(ok, not first.startswith("PROBLEMS: "))
+        return None if ok else first
+
+    def test_every_other_header_is_a_problem_that_names_it(self) -> None:
+        self.assertIsNone(self.wheel())
+        for old, new in (
+            ("Name: ", "Name: chronograph-vg-test"),
+            ("Name: ", "Name: chronograph"),
+            ("Version: ", f"Version: {self.release.split('-')[1]}.post1"),
+            ("Requires-Python: ", "Requires-Python: >=3.11,<3.12"),
+            ("Requires-Python: ", "Requires-Python: >=3.10"),
+            ("License-Expression: ", "License-Expression: MIT OR Apache-2.0 OR BSD-3-Clause"),
+            ("License-File: LICENSE-MIT", "License-File: LICENSE"),
+            ("Summary: ", "Summary: Versioned graphs"),
+            ("Project-URL: Source", "Project-URL: Source, https://example.org/"),
+        ):
+            header = old.split(":")[0]
+            index = next(i for i, line in enumerate(self.metadata) if line.startswith(old))
+            changed = [*self.metadata[:index], new, *self.metadata[index + 1 :]]
+            missing = [*self.metadata[:index], *self.metadata[index + 1 :]]
+            for what, metadata in (("changed", changed), ("missing", missing), ("repeated", [*self.metadata, new])):
+                with self.subTest(header=header, what=what):
+                    self.assertRegex(self.wheel(metadata) or "", rf"PROBLEMS: METADATA: {header} is \[")
+                    self.assertRegex(self.sdist(metadata) or "", rf"PROBLEMS: PKG-INFO: {header} is \[")
+        self.assertIn("METADATA: Requires-Dist is", self.wheel([*self.metadata, "Requires-Dist: numpy"]) or "")
+
+    def test_the_tags_are_those_of_the_file_name(self) -> None:
+        abi3t, manylinux = "cp315-abi3.abi3t-win_amd64", "cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64"
+        both = ("cp315-abi3-win_amd64", "cp315-abi3t-win_amd64")
+        self.assertIsNone(self.wheel(tags=both, name=abi3t, family="abi3t"))
+        self.assertIsNone(self.wheel(tags=both[::-1], name=abi3t, family="abi3t"))
+        self.assertIsNone(self.wheel(tags=("cp314-cp314t-win_amd64",), name="cp314-cp314t-win_amd64", family="cp314t"))
+        expanded = tuple(f"cp311-abi3-{platform}" for platform in manylinux.split("-")[2].split("."))
+        self.assertIsNone(self.wheel(tags=expanded, name=manylinux))
+        for tags, name, family in (
+            (("cp312-cp312-win32",), "cp311-abi3-win_amd64", "abi3"),
+            (("cp311-abi3-win32",), "cp311-abi3-win_amd64", "abi3"),
+            ((), "cp311-abi3-win_amd64", "abi3"),
+            (("cp311-abi3-win_amd64",) * 2, "cp311-abi3-win_amd64", "abi3"),
+            (("cp311-abi3-win_amd64", "cp310-abi3-win_amd64"), "cp311-abi3-win_amd64", "abi3"),
+            (both[:1], abi3t, "abi3t"),
+            (("cp315-abi3.abi3t-win_amd64",), abi3t, "abi3t"),
+            (expanded[:1], manylinux, "abi3"),
+        ):
+            with self.subTest(tags=tags, name=name):
+                self.assertIn("WHEEL: Tag is", self.wheel(tags=tags, name=name, family=family) or "")
+        self.assertIn("file name", self.wheel(tags=both, name=abi3t) or "")
+
+    def test_another_release_is_named(self) -> None:
+        problems = self.wheel(info="chronograph_vg-0.4.0.dist-info") or ""
+        self.assertIn("metadata in ['chronograph_vg-0.4.0.dist-info']", problems)
+        self.assertNotIn("METADATA:", problems)
+        self.assertIn("files below ['chronograph_vg-0.4.0']", self.sdist(top="chronograph_vg-0.4.0") or "")
+
+    def test_the_description_stands_alone(self) -> None:
+        # On the page of the registry no files lie next to it, and its headings have no anchors.
+        page = (
+            '# Title\n<img src="https://e.org/icon.svg">\n[![a](https://e.org/a.png)](https://e.org/)\n'
+            "[b](https://e.org/b.html#c), [d][d]\n\n[d]: https://e.org/d\n\n```text\n[no link](docs/x.md)\n```\n"
+        )
+        self.assertIsNone(self.wheel(description=page))
+        self.assertIsNone(self.sdist(description=page))
+        for link, target in (
+            ("[guide](docs/python-api.md)", "docs/python-api.md"),
+            ('[guide](</docs/faq.md> "FAQ")', "/docs/faq.md"),
+            ("[![a](site/a.jpg)](https://e.org/)", "site/a.jpg"),
+            ("[license][l]\n\n[l]: LICENSE-MIT", "LICENSE-MIT"),
+            ("[below](#install)", "#install"),
+            ('<img src="site/icon.svg" alt="" width="9">', "site/icon.svg"),
+            ("<a href='STATUS.md'>status</a>", "STATUS.md"),
+        ):
+            with self.subTest(link):
+                problem = f"relative link {target}"
+                self.assertEqual(self.wheel(description=page + link), f"PROBLEMS: METADATA: {problem}")
+                self.assertEqual(self.sdist(description=page + link), f"PROBLEMS: PKG-INFO: {problem}")
+        self.assertEqual(self.wheel(description=""), "PROBLEMS: METADATA: no description")
+
+    def test_a_wheel_installs_nothing_next_to_the_package(self) -> None:
+        for stray in ("README.md", "tests/test_api.py", "chronograph.pth"):
+            with self.subTest(stray):
+                self.assertEqual(self.wheel(extra=(stray,)), f"PROBLEMS: unexpected file {stray}")
+
+    def sdist(
+        self,
+        metadata: list[str] | None = None,
+        top: str | None = None,
+        without: str = "",
+        description: str = "A page\n",
+    ) -> str | None:
+        """The problems that check_sdist finds in an archive with a file of each required name, and
+        with others of the same names further down."""
+        core = {"src/lib.rs", "tests/tck.rs", "tests/data/tck/LICENSE", "tests/data/tck/Match1.feature"}
+        files = ["pyproject.toml", "Cargo.lock", "Cargo.toml", "python/README.md", *verify.LICENSE_FILES]
+        files += ["crates/chronograph-python/src/lib.rs", *(f"crates/chronograph-core/{file}" for file in core)]
+        modules = ("__init__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed")
+        files += [f"python/chronograph/{module}" for module in modules]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=core):
+            path = Path(tmp) / f"{self.release}.tar.gz"
+            with tarfile.open(path, "w:gz") as t:
+                text = "\n".join(self.metadata if metadata is None else metadata) + f"\n\n{description}"
+                nested = [f"crates/chronograph-core/{file}" for file in files]
+                for name in ["PKG-INFO", *(file for file in files if file != without), *nested]:
+                    member = tarfile.TarInfo(f"{top or self.release}/{name}")
+                    data = text.encode() if name == "PKG-INFO" else b""
+                    member.size = len(data)
+                    t.addfile(member, io.BytesIO(data))
+            return self.problems(verify.check_sdist(path))
+
+    def test_a_file_of_the_same_name_further_down_does_not_count(self) -> None:
+        self.assertIsNone(self.sdist())
+        # A test of the core crate cannot run without its fixtures.
+        fixture = "crates/chronograph-core/tests/data/tck/Match1.feature"
+        for name in ("python/README.md", "LICENSE-MIT", "Cargo.toml", fixture):
+            with self.subTest(name):
+                self.assertEqual(self.sdist(without=name), f"PROBLEMS: missing {name}")
+
+
+class OneVersion(unittest.TestCase):
+    def check(self, **changed: str) -> tuple[bool, str]:
+        """check_versions on a small project at 0.5.0, with other texts for the files in ``changed``
+        (their names with ``_`` for every other character)."""
+        files = {
+            "pyproject.toml": '[project]\nname = "x"\nversion = "0.5.0"\nreadme = "python/README.md"\n',
+            "Cargo.toml": '[workspace.package]\nversion = "0.5.0"\n'
+            '[workspace.dependencies]\nchronograph-core = { path = "crates/core", version = "0.5.0" }\n',
+            "crates/core/Cargo.toml": "[package]\nversion.workspace = true\n",
+            "crates/bench/Cargo.toml": '[package]\nversion = "0.5.0"\n',
+            "CHANGELOG.md": "# Changelog\n\n## 0.5.0 — unreleased\n\n## 0.4.0\n\nChronograph 0.4 is the first.\n",
+            "README.md": "> **Status: 0.5, unreleased.** Install dist/chronograph_vg-0.5.0-*.whl\n",
+            "SECURITY.md": "Chronograph is unreleased.\n",
+            "docs/faq.md": "Note that 0.5 is an\nunreleased alpha. Chronograph 0.1\u20130.3 wrote version 1.\n",
+            "python/README.md": "A page.\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in files.items():
+                (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / name).write_text(changed.get(re.sub(r"\W", "_", name), text), encoding="utf-8")
+            pages = ("README.md", "CHANGELOG.md", "SECURITY.md", "docs")
+            with mock.patch.object(verify, "ROOT", Path(tmp)), mock.patch.object(verify, "MARKDOWN_PAGES", pages):
+                return verify.check_versions()
+
+    def test_every_place_that_names_the_current_version_agrees(self) -> None:
+        expected = "0.5.0 in 4 declarations, and in 3 statements of the documentation"
+        self.assertEqual(self.check(), (True, expected))
+        for name, text, problem in (
+            ("SECURITY_md", "Chronograph 0.4 is unreleased.\n", "SECURITY.md: 'Chronograph 0.4 is', but this is 0.5.0"),
+            ("README_md", "Status: 0.6, unreleased.\n", "README.md: 'Status: 0.6'"),
+            ("README_md", "pip install dist/chronograph_vg-0.4.1-x.whl\n", "README.md: 'chronograph_vg-0.4.1'"),
+            ("docs_faq_md", "Note that 0.4 is an\nunreleased alpha.\n", "docs/faq.md: '0.4 is an\\nunreleased'"),
+            ("python_README_md", "At 0.4 these are public.\n", "python/README.md: 'At 0.4 these are'"),
+            ("CHANGELOG_md", "# Changelog\n\n## 0.4.0\n", "CHANGELOG.md, first section says 0.4.0"),
+            ("crates_bench_Cargo_toml", '[package]\nversion = "0.4.0"\n', "crates/bench/Cargo.toml says 0.4.0"),
+        ):
+            with self.subTest(name, text=text):
+                ok, details = self.check(**{name: text})
+                self.assertFalse(ok)
+                self.assertIn(problem, details)
+                self.assertEqual(details.count("\n"), 0)
+        silent = self.check(README_md="A page.\n", docs_faq_md="Another.\n")
+        self.assertEqual(silent, (False, "the documentation does not name the current version"))
+
+
+class PackedCrate(unittest.TestCase):
+    """The crate that cargo packs is complete and declares what the project does, and its tests, those
+    of the vendored suites included, run from the archive."""
+
+    CORE = frozenset(
+        {"Cargo.toml", "README.md", "LICENSE-MIT", "src/lib.rs", "tests/tck.rs", "tests/data/tck/a.feature"}
+    )
+
+    def crate(
+        self,
+        files: set[str],
+        license_: str = "MIT OR Apache-2.0",
+        readme: str = '"README.md"',
+        page: str = "[a](https://e.org/)\n",
+    ) -> str:
+        """The first line that check_crate reports for an archive with these files."""
+        release = f"chronograph-core-{verify.project_version()}"
+        manifest = f'[package]\nname = "chronograph-core"\nlicense = "{license_}"\nreadme = {readme}\n'
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=set(self.CORE)):
+            path = Path(tmp) / f"{release}.crate"
+            with tarfile.open(path, "w:gz") as t:
+                for name in sorted(files):
+                    data = {"Cargo.toml": manifest, "README.md": page}.get(name, "").encode()
+                    member = tarfile.TarInfo(f"{release}/{name}")
+                    member.size = len(data)
+                    t.addfile(member, io.BytesIO(data))
+            ok, details = verify.check_crate(path)
+        self.assertEqual(ok, not details.startswith("PROBLEMS: "))
+        return details.splitlines()[0]
+
+    def test_the_archive_holds_the_whole_directory(self) -> None:
+        complete = {*self.CORE, *verify.CARGO_FILES}
+        self.assertRegex(self.crate(complete), r"^9 files, ")
+        self.assertEqual(self.crate(complete - {"LICENSE-MIT"}), "PROBLEMS: not packed: LICENSE-MIT")
+        # The crate as it was: a test without the files that it reads.
+        fixture = "tests/data/tck/a.feature"
+        self.assertEqual(self.crate(complete - {fixture}), f"PROBLEMS: not packed: {fixture}")
+        self.assertEqual(self.crate(complete - {"Cargo.lock"}), "PROBLEMS: not packed: Cargo.lock")
+        self.assertEqual(self.crate({*complete, "notes.txt"}), "PROBLEMS: unexpected notes.txt")
+        self.assertIn("license is 'GPL-3.0-only'", self.crate(complete, license_="GPL-3.0-only"))
+        self.assertIn("readme is False", self.crate(complete, readme="false"))
+        relative = self.crate(complete, page="[a](docs/a.md)\n")
+        self.assertEqual(relative, "PROBLEMS: README.md: relative link docs/a.md")
+
+    def test_the_conformance_tests_must_be_among_those_that_ran(self) -> None:
+        output = "".join(f"test {name} ... ok\n" for name in verify.CONFORMANCE_TESTS) + CARGO_OK
+        self.assertIsNone(check(verify.PackageTests(), output))
+        self.assertIn("not among the tests that passed: opencypher_tck", check(verify.PackageTests(), CARGO_OK) or "")
+        ignored = output.replace("test opencypher_tck ... ok", "test opencypher_tck ... ignored")
+        self.assertIn("opencypher_tck", check(verify.PackageTests(), ignored) or "")
+        self.assertIn("0 tests passed", check(verify.PackageTests(), CARGO_ZERO) or "")
+        # The names are those of tests in the crate.
+        tests = "\n".join(p.read_text(encoding="utf-8") for p in (REAL_ROOT / verify.CORE / "tests").glob("*.rs"))
+        self.assertEqual([name for name in verify.CONFORMANCE_TESTS if f"\nfn {name}() {{" not in tests], [])
+
+    def test_its_licenses_are_those_of_the_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "ROOT", Path(tmp)):
+            for name in ("Cargo.toml", "pyproject.toml", *verify.LICENSE_FILES, "crates/chronograph-core/Cargo.toml"):
+                (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / name).write_bytes((REAL_ROOT / name).read_bytes())
+            core = Path(tmp) / verify.CORE
+            suite = core / "tests" / "data" / "suite"
+            suite.mkdir(parents=True)
+            missing = "LICENSE-MIT is not a copy of LICENSE-MIT; crates/chronograph-core/LICENSE-APACHE is not a copy"
+            self.assertIn(missing, verify.check_license_metadata()[1])
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                (core / name).write_bytes((REAL_ROOT / name).read_bytes())
+            problem = "crates/chronograph-core/tests/data/suite: no license file"
+            self.assertEqual(verify.check_license_metadata(), (False, problem))
+            (suite / "LICENSE.md").touch()
+            self.assertTrue(verify.check_license_metadata()[0])
+            (core / "LICENSE-MIT").write_text("Copyright someone else\n", encoding="utf-8")
+            self.assertFalse(verify.check_license_metadata()[0])
+
+
+# A small checkout: inputs of the builds and checks, and what is none (generated output, the ledger).
+INPUTS = {
+    "pyproject.toml": '[project]\nname = "x"\nreadme = "README.md"\nlicense-files = ["LICENSE-*", "NOTICE.txt"]\n',
+    "README.md": "readme\n",
+    "LICENSE-MIT": "mit\n",
+    "LICENSE-APACHE": "apache\n",
+    "NOTICE.txt": "notices\n",
+    "requirements-test.txt": "networkx==3.7\n",
+    ".github/workflows/ci.yml": 'python: ["3.11", "3.15"]\n',
+    ".gitignore": "/build/\n",
+    "CHANGELOG.md": "changes\n",
+    "docs/page.md": "page\n",
+    "python/x.py": "x = 1\n",
+    "site/demo/constellation/earth.json": '{"cities": [["Tokyo", 35.68, 139.69]]}\n',
+    "site/demo/ontology/data/bundle.json": '{"seed": 7}\n',
+    "site/playground/index.html": "<!doctype html>\n",
+    "crates/a/src/lib.rs": "fn a() {}\n",
+    "crates/a/tests/data/CRLF.nt": "<s> <p> <o> .\r\n",
+}
+NO_INPUTS = (
+    "target/release/out",
+    "crates/a/target/debug/out",
+    "python/__pycache__/x.pyc",
+    "tests/.venv/lib/y.py",
+    "build/site/demo/ontology/data/bundle.json",
+    "dist/x.whl",
+    "site/.DS_Store",
+    "STATUS.md",
+)
+# The files of the repository that no build and no check reads: whoever adds a file elsewhere decides
+# whether it belongs here or to verify.FINGERPRINT_INPUTS.
+UNREAD = re.compile(
+    r"\.editorconfig|\.github/(CODEOWNERS|ISSUE_TEMPLATE/.*|PULL_REQUEST_TEMPLATE\.md|copilot-instructions\.md"
+    r"|dependabot\.yml)|CHRONOGRAPH\.md|START_HERE\.md|STATUS\.md"
+)
+
+
+class Fingerprint(unittest.TestCase):
+    """The evidence fingerprint changes with every input of the builds and the checks, and only with
+    those, wherever the checkout lies."""
+
+    def checkout(self, *above: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name, *above)
+        for name, text in {**INPUTS, **dict.fromkeys(NO_INPUTS, "generated\n")}.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(text.encode())
+        return root
+
+    def test_every_input_and_only_inputs_change_it(self) -> None:
+        first = verify.source_fingerprint(self.checkout())
+        self.assertEqual(first["files"], len(INPUTS))
+        for above in ((), ("target", "project"), (".venv",), ("__pycache__", "a", "b")):
+            root = self.checkout(*above)
+            self.assertEqual(verify.source_fingerprint(root), first, f"below {above}")
+            seen = {first["sha256"]}
+            for name, text in INPUTS.items():
+                with self.subTest(changed=name, below=above):
+                    (root / name).write_bytes(text.encode() + b"# changed\n")
+                    changed = verify.source_fingerprint(root)["sha256"]
+                    (root / name).write_bytes(text.encode())
+                    self.assertNotIn(changed, seen)
+                    seen.add(changed)
+            for name in NO_INPUTS:
+                (root / name).write_text("other output\n", encoding="utf-8")
+            self.assertEqual(verify.source_fingerprint(root), first)
+
+    def test_it_is_the_same_on_every_platform(self) -> None:
+        # Names in the order of their characters (upper case first, unlike paths on Windows) and
+        # bytes as they are: a test file that needs its CRLF is another input without them.
+        root = self.checkout()
+        names = sorted(INPUTS)
+        self.assertNotEqual(names, sorted(names, key=str.lower))
+        data = b"".join(name.encode() + b"\0" + INPUTS[name].encode() + b"\0" for name in names)
+        self.assertEqual(verify.source_fingerprint(root)["sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_every_file_of_the_repository_is_covered_or_known_to_be_unread(self) -> None:
+        listed = subprocess.run(["git", "ls-files", "-z"], cwd=REAL_ROOT, capture_output=True, check=True).stdout
+        tracked = {name for name in listed.decode().split("\0") if name and (REAL_ROOT / name).is_file()}
+        covered = set(verify.fingerprint_files(REAL_ROOT))
+        self.assertEqual(sorted(name for name in tracked - covered if not UNREAD.fullmatch(name)), [])
+        self.assertEqual(sorted(name for name in covered if UNREAD.fullmatch(name)), [])
+        self.assertEqual([name for name in verify.fingerprint_inputs(REAL_ROOT) if not (REAL_ROOT / name).exists()], [])
+
+    def test_a_directory_that_cannot_be_read_is_not_left_out(self) -> None:
+        scandir = os.scandir
+
+        def denied(path: str) -> Any:
+            if Path(path).name == "src":
+                raise PermissionError(path)
+            return scandir(path)
+
+        with mock.patch.object(os, "scandir", denied), self.assertRaises(PermissionError):
+            verify.source_fingerprint(self.checkout())
 
 
 class CampaignEvidence(unittest.TestCase):
@@ -304,9 +758,6 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(self.site_tests(skipped).status, "INCOMPLETE")
         failing = "    def test_page(self) -> None:\n        self.fail()\n"
         self.assertEqual(self.site_tests(failing).status, "FAIL")
-
-
-REAL_ROOT = Path(__file__).resolve().parents[2]
 
 
 class DependencyChecks(unittest.TestCase):

@@ -15,8 +15,9 @@ cost is measured separately, on fresh snapshots.
 
 The driver runs the cases in a child process with the default thread cap and, for chronograph
 only, in a second child with ``CHRONOGRAPH_NUM_THREADS=1``; it checks that both children got
-identical chronograph results and writes ``results.json`` and ``summary.md`` under
-``build/bench/<run-id>/``. NetworkX runs its default code paths (``pagerank`` uses SciPy when
+identical chronograph results of the same cases and writes ``results.json`` and ``summary.md`` under
+``build/bench/<run-id>/``; a run that measured nothing, or not the same on both sides, fails and
+writes neither. NetworkX runs its default code paths (``pagerank`` uses SciPy when
 installed); install ``networkx`` (and ``scipy``) next to the wheel being measured.
 
     python scripts/bench_library.py --profile smoke
@@ -453,12 +454,24 @@ def view_build(sizes: dict[str, int], seed: int, reps: int) -> dict[str, Any]:
     }
 
 
+def select(cases: list[Case], only: str | None) -> list[Case]:
+    """The cases whose names contain one of the comma-separated substrings ``only``; all without it.
+    Every substring must occur in a name: a misspelled one would measure less than was asked for."""
+    if only is None:
+        return cases
+    keys = [key.strip() for key in only.split(",")]
+    unmatched = [key for key in keys if not key or not any(key in case.name for case in cases)]
+    if unmatched:
+        names = "\n  ".join(case.name for case in cases)
+        raise SystemExit(f"--only: no case has {' or '.join(map(repr, unmatched))} in its name. The cases:\n  {names}")
+    return [case for case in cases if any(key in case.name for key in keys)]
+
+
 def child(args: argparse.Namespace) -> int:
     sizes = PROFILES[args.profile]
     reps = args.reps or sizes["reps"]
     cases, info = build_cases(sizes, args.seed)
-    if args.only:
-        cases = [c for c in cases if any(key in c.name for key in args.only.split(","))]
+    cases = select(cases, args.only)
     rows = []
     for case in cases:
         ours = case.ours()
@@ -503,11 +516,47 @@ def child(args: argparse.Namespace) -> int:
         "env": env,
         "reps": reps,
         "graphs": info,
+        "selection": [case.name for case in cases],
         "cases": rows,
         "view_build": view_build(sizes, args.seed, reps),
     }
     Path(args.out).write_text(json.dumps(doc, indent=1), encoding="utf-8")
     return 0
+
+
+def problems(default: dict[str, Any], single: dict[str, Any]) -> list[str]:
+    """Why the results of the two processes are not a matched comparison (nothing if they are): both
+    must hold the same cases, at least one and each once, with every repetition of every side, and
+    chronograph's results must not depend on the thread count."""
+    found = []
+    for process, doc, sides in (
+        ("the process with default threads", default, ("ours_ns", "theirs_ns")),
+        ("the process with one thread", single, ("ours_ns",)),
+    ):
+        names, reps = [row["name"] for row in doc["cases"]], doc["reps"]
+        if not names:
+            found.append(f"{process} measured no case")
+        if len(set(names)) != len(names):
+            found.append(f"{process} measured a case twice: {names}")
+        # Older runs did not record what they had selected.
+        if names != doc.get("selection", names):
+            found.append(f"{process} measured {names} of the selected {doc['selection']}")
+        for row in doc["cases"]:
+            for side in sides:
+                times = row.get(side, [])
+                if len(times) != reps or reps < 1 or not all(finite_real(t) and t > 0 for t in times):
+                    found.append(f"{row['name']}: {side} of {process} is {times}, not {reps} positive times")
+            if "theirs_ns" in sides and not row.get("check"):
+                found.append(f"{row['name']}: not compared with NetworkX")
+    many, one = ({row["name"]: row.get("digest") for row in doc["cases"]} for doc in (default, single))
+    if many.keys() != one.keys():
+        found.append(f"measured by one process only: {sorted(many.keys() ^ one.keys())}")
+    differ = [name for name in many if name in one and (many[name] is None or many[name] != one[name])]
+    if differ:
+        found.append(f"results depend on the thread count: {differ}")
+    if (default["reps"], default["graphs"]) != (single["reps"], single["graphs"]):
+        found.append("the processes measured other graphs or numbers of repetitions")
+    return found
 
 
 def ms(values: list[int]) -> float:
@@ -543,7 +592,7 @@ def summary(doc: dict[str, Any]) -> str:
     for row in default["cases"]:
         g = default["graphs"][row["graph"]]
         ours = ms(row["ours_ns"])
-        one = ms(singles[row["name"]]["ours_ns"]) if row["name"] in singles else float("nan")
+        one = ms(singles[row["name"]]["ours_ns"])
         theirs = ms(row["theirs_ns"])
         speed = f"{theirs / ours:,.1f}×"
         if row["parallel"]:
@@ -576,7 +625,7 @@ def driver(args: argparse.Namespace) -> int:
         argv = [sys.executable, __file__, "--child", "--profile", args.profile, "--seed", str(args.seed), "--out", path]
         if args.reps:
             argv += ["--reps", str(args.reps)]
-        if args.only:
+        if args.only is not None:
             argv += ["--only", args.only]
         if with_nx:
             argv.append("--with-networkx")
@@ -585,10 +634,7 @@ def driver(args: argparse.Namespace) -> int:
             print(f"[bench_library] the {label}-thread run failed", file=sys.stderr)
             return 1
         docs[label] = json.loads(path.read_text(encoding="utf-8"))
-    single = {row["name"]: row["digest"] for row in docs["single"]["cases"]}
-    differ = [row["name"] for row in docs["default"]["cases"] if single.get(row["name"]) != row["digest"]]
-    if differ:
-        print(f"[bench_library] results depend on the thread count: {differ}", file=sys.stderr)
+    if refused(docs):
         return 1
     meta = {
         "run_id": run_id,
@@ -609,8 +655,19 @@ def driver(args: argparse.Namespace) -> int:
     return report(out)
 
 
+def refused(doc: dict[str, Any]) -> bool:
+    """Whether the results of a run cannot be reported; prints the reasons."""
+    found = problems(doc["default"], doc["single"])
+    for problem in found:
+        print(f"[bench_library] {problem}", file=sys.stderr)
+    return bool(found)
+
+
 def report(out: Path) -> int:
-    text = summary(json.loads((out / "results.json").read_text(encoding="utf-8")))
+    doc = json.loads((out / "results.json").read_text(encoding="utf-8"))
+    if refused(doc):
+        return 1
+    text = summary(doc)
     (out / "summary.md").write_text(text, encoding="utf-8")
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -631,7 +688,7 @@ def git_commit() -> str | None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", choices=sorted(PROFILES), default="smoke")
-    ap.add_argument("--reps", type=int, default=0, help="timed repetitions per side (default: the profile's)")
+    ap.add_argument("--reps", type=int, help="timed repetitions per side, at least 1 (default: the profile's)")
     ap.add_argument("--seed", type=int, default=20261221)
     ap.add_argument("--run-id")
     ap.add_argument("--only", help="comma-separated substrings of case names to run")
@@ -640,6 +697,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--with-networkx", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--out", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    if args.reps is not None and args.reps < 1:
+        ap.error(f"--reps must be at least 1, not {args.reps}")
     if args.report is not None:
         return report(args.report)
     try:

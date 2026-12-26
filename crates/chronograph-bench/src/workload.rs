@@ -559,6 +559,18 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// The scenario of a plan for `requested` edits. The commits may hold fewer, never more: a run
+    /// would measure other work than it reports.
+    fn planned(commits: Vec<Vec<Edit>>, requested: usize) -> Self {
+        let scenario = Scenario { commits, requested };
+        let edits = scenario.edits().count();
+        assert!(
+            edits <= requested,
+            "{edits} edits planned, {requested} requested"
+        );
+        scenario
+    }
+
     pub fn edits(&self) -> impl Iterator<Item = &Edit> {
         self.commits.iter().flatten()
     }
@@ -881,19 +893,28 @@ pub fn sssp_plan(
                     }
                 }
                 "mixed" => {
+                    // One commit per phase: a third of the edits, a third, and the rest. Fewer than
+                    // three edits leave out the last phases, so a single one is a local improvement.
                     let third = (edits / 3).max(1);
-                    for _ in 0..third {
+                    let local = third.min(edits);
+                    let added = third.min(edits - local);
+                    let reweighted = edits - local - added;
+                    for _ in 0..local {
                         let e = (0..draws)
                             .find_map(|_| local_improvement(&mut rng, g, t, &ov, local_cap));
                         push(&mut ov, &mut commits, e);
                     }
-                    commits.push(Vec::new());
-                    for _ in 0..third {
+                    if added > 0 {
+                        commits.push(Vec::new());
+                    }
+                    for _ in 0..added {
                         let e = (0..draws).find_map(|_| nonimproving(&mut rng, g, t, &ov));
                         push(&mut ov, &mut commits, e);
                     }
-                    commits.push(Vec::new());
-                    for i in 0..edits.saturating_sub(2 * third) {
+                    if reweighted > 0 {
+                        commits.push(Vec::new());
+                    }
+                    for i in 0..reweighted {
                         let increase = i == 0 && rng.below(2) == 0;
                         let e = (0..draws).find_map(|_| {
                             if increase {
@@ -910,10 +931,7 @@ pub fn sssp_plan(
                 }
                 other => panic!("unknown cohort {other}"),
             }
-            Scenario {
-                commits,
-                requested: edits,
-            }
+            Scenario::planned(commits, edits)
         })
         .collect()
 }
@@ -951,13 +969,11 @@ pub fn conn_plan(
                     list.push(e);
                 }
             }
-            Scenario {
-                commits: vec![list],
-                requested: edits,
-            }
+            Scenario::planned(vec![list], edits)
         })
         .collect()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,6 +1073,69 @@ mod tests {
         for (old, new) in v1.iter().zip(&v2) {
             assert!(new.edits().count() >= old.edits().count());
             assert_eq!(new.edits().count() + new.missing_edits(), 30);
+        }
+    }
+
+    #[test]
+    fn plans_hold_exactly_the_requested_edits() {
+        let _serial = crate::serial();
+        for generator in [Generator::V1, Generator::V2] {
+            let g = generate(generator, "ring", 1_000, 5_000, 20261220, true);
+            let t = shortest_path_tree(&g);
+            let undirected = generate(generator, "ring", 1_000, 5_000, 20261220, false);
+            let sizes = (1..=7).chain(PROFILES.map(|p| p.edits));
+            for (edits, cohort) in sizes.flat_map(|n| SSSP_COHORTS.map(|c| (n, c))) {
+                for sc in sssp_plan(generator, &g, &t, cohort, 3, edits, 20261220) {
+                    let (n, missing) = (sc.edits().count(), sc.missing_edits());
+                    assert_eq!((n + missing, sc.requested), (edits, edits), "{cohort}");
+                    // gen-v1 drops an edit that its only draw does not find.
+                    assert!(missing == 0 || generator == Generator::V1, "{cohort}: {n}");
+                }
+            }
+            for (edits, cohort) in (1..=4).flat_map(|n| CONN_COHORTS.map(|c| (n, c))) {
+                for sc in conn_plan(generator, &undirected, cohort, 3, edits, 20261220) {
+                    assert_eq!(sc.edits().count(), edits, "{cohort}");
+                }
+            }
+            // The phases of the mixed cohort.
+            for (edits, phases) in [
+                (1, vec![1]),
+                (2, vec![1, 1]),
+                (3, vec![1, 1, 1]),
+                (4, vec![1, 1, 2]),
+                (5, vec![1, 1, 3]),
+                (30, vec![10, 10, 10]),
+            ] {
+                for sc in sssp_plan(generator, &g, &t, "mixed", 3, edits, 20261220) {
+                    let sizes: Vec<usize> = sc.commits.iter().map(Vec::len).collect();
+                    assert_eq!(sizes, phases, "{edits} edits");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_plans_of_the_profiles_are_reproduced_exactly() {
+        let _serial = crate::serial();
+        // Fingerprints of the smoke, standard and target sizes, computed before plans of fewer than
+        // three edits stopped at the requested number.
+        for (generator, digests) in [
+            (
+                Generator::V1,
+                ["743705775472ae23", "24733e6e117a4b0b", "e69da9201661a958"],
+            ),
+            (
+                Generator::V2,
+                ["4684c23cf41627c8", "d0baea54cf7cb2b3", "9e9ad19abd4c8674"],
+            ),
+        ] {
+            let g = generate(generator, "ring", 1_000, 5_000, 20261220, true);
+            let t = shortest_path_tree(&g);
+            for (profile, digest) in PROFILES.iter().zip(digests) {
+                let plan = sssp_plan(generator, &g, &t, "mixed", 4, profile.edits, 20261220);
+                let plan = [("mixed".to_string(), plan)];
+                assert_eq!(plan_digest(&g, &[], &plan), digest, "{}", profile.name);
+            }
         }
     }
 

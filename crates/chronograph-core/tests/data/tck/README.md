@@ -8,7 +8,8 @@ Chronograph's query language implements, unmodified.
   `677cbafabb8c3c5eed458fd3b1ec0daec8d67d23` (2026-03-20).
 - **License:** Apache License 2.0. [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) are copied
   verbatim from the root of that repository; every feature file keeps its license header. These
-  files are test data: they are not part of the wheels, the WebAssembly module or the crates.
+  files are test data: the source distribution and the crate carry them for their tests, nothing in
+  them is compiled into Chronograph or shipped in a wheel.
 - **Files:** `features/clauses/{create,delete,merge,remove,set,union,unwind,with,with-where,
   with-skip-limit,with-orderBy}/*.feature`, `features/clauses/match/Match7.feature` (`OPTIONAL
   MATCH`), `features/expressions/{conditional,existentialSubqueries,quantifier}/*.feature`,
@@ -25,4 +26,4 @@ temporal values, `rand()`, `split()`), the graph model (a simple graph holds one
 pair and direction; labels and relationship types are the attributes `label`, `labels` and
 `type`, which `keys()` and `properties()` therefore list; attributes may hold maps) and two
 documented grouping rules that are more permissive than the TCK. See
-[the query language](../../docs/query.md#conformance) for the summary.
+[the query language](https://yoichiozaki.github.io/chronograph/docs/query.html#conformance) for the summary.

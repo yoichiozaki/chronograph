@@ -59,7 +59,7 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 |---|---|
 | node lookup by ID | hash of the ID + `O(h)` trie walk |
 | adjacency iteration of `x` | `O(h + d(x))`, in ID order |
-| `has_edge` / `weight` | `O(h + log d · |id|)` (binary search, over the blocks first, with byte comparisons) |
+| `has_edge` / `weight` | `O(h + b log d)` for an ID of `b` bytes (binary search, over the blocks first, with byte comparisons) |
 | `add_edge` / `remove_edge` / `set_weight` | `O(h + c(u) + c(v))` plus `O(log d)` comparisons |
 | `remove_node(x)` | `O(Σ over incident edges (h + c(neighbor)))` |
 | `add_edges` (`k` edges) | `O(k log k + Σ touched bucket sizes + touched nodes · h)` |

@@ -1,6 +1,6 @@
-//! Runs the vendored subset of the openCypher Technology Compatibility Kit (`tests/tck`, see its
+//! Runs the vendored subset of the openCypher Technology Compatibility Kit (`tests/data/tck`, see its
 //! README) against [`execute`]: every scenario of every feature file, with the scenarios listed
-//! in `tests/tck/exclusions.txt` expected to fail (each with its reason). A scenario that is
+//! in `tests/data/tck/exclusions.txt` expected to fail (each with its reason). A scenario that is
 //! not excluded must pass and an excluded one must fail, so the list stays exact.
 //!
 //! The runner reads the Gherkin subset the TCK uses (scenarios and outlines, doc strings,
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use chronograph_core::{ExecuteResult, Graph, Result, Snapshot, Value, execute};
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/tck")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tck")
 }
 
 /// A value of the TCK's result and parameter tables.
@@ -736,7 +736,7 @@ fn excluded_by<'a>(
 
 fn feature_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .expect("tests/tck/features exists")
+        .expect("tests/data/tck/features exists")
         .map(|e| e.unwrap().path())
         .collect();
     entries.sort();

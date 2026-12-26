@@ -416,7 +416,7 @@ SUBJECTS = {
     "docs/sparql.md": ("sparql",),
     "docs/shacl.md": ("shacl",),
     "docs/ontology.md": ("ontology",),
-    "docs/python-api.md": ("chronograph",),
+    "docs/python-api.md": ("chronograph", "typing"),
 }
 
 

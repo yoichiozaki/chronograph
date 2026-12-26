@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-Chronograph 0.4 is unreleased: nothing is published to PyPI or crates.io yet, and only the
+Chronograph is unreleased: nothing is published to PyPI or crates.io yet, and only the
 `main` branch receives fixes. Once releases exist, the latest minor release receives security
-fixes (see [docs/stability.md](docs/stability.md)).
+fixes ([docs/stability.md](docs/stability.md) names the current version and the policy).
 
 ## Reporting a vulnerability
 
@@ -43,9 +43,25 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   input. The CRC-32 detects corruption, not tampering: authenticate untrusted data separately
   (for example with an HMAC). Unpickling is a separate concern: never unpickle untrusted data,
   whatever it contains.
-- `chronograph-core` forbids `unsafe` code; the Python bindings use PyO3's safe API only. The only
-  `unsafe` code in the repository is the counting allocator of the benchmark binary
-  (`crates/chronograph-bench/src/memory.rs`), which is never shipped.
+- **Untrusted texts.** RDF documents (N-Triples, N-Quads, Turtle, TriG) and SHACL shapes, Cypher and
+  SPARQL statements, Datalog programs and regular expressions are read by parsers of
+  `chronograph-core`. Nothing that a text names is fetched: SPARQL's `LOAD` and `SERVICE` are errors,
+  `FROM` names graphs of the snapshot, and `owl:imports` is not followed. A malformed text is an error
+  that says where or why, and a statement that fails changes nothing. A well-formed text can still ask
+  for more work than you want to give. These limits exist: `max_solutions` ([SPARQL](docs/sparql.md)),
+  `max_facts` and `max_work` ([Datalog](docs/datalog.md), [reasoners](docs/ontology.md)) and
+  `work_limit` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
+  time linear in the text that it is matched against. Cypher, SHACL validation, the algorithm library
+  and the exact solvers have none: evaluate what strangers write in a process of its own, with limits on
+  memory and time.
+- **WebAssembly.** The module has no imports: it reaches no file, network or clock, only the requests
+  that JavaScript passes in. A malformed request is an error that changes nothing. A trap (for example
+  when memory runs out) leaves the instance unusable, so make a new one, and a long computation blocks
+  its thread: run the module in a Web Worker, which the page can stop ([limits](docs/wasm.md#limits)).
+- `chronograph-core` forbids `unsafe` code, the Python bindings use PyO3's safe API only, and the
+  WebAssembly and GPU crates have no `unsafe` block. The only ones in the repository are those of the
+  counting allocator of the benchmark binary (`crates/chronograph-bench/src/memory.rs`), which is never
+  shipped.
 - Node IDs supplied by users are hashed with the standard library's randomized SipHash to limit
   hash-flooding.
 - Inputs are validated before any state changes; failing calls leave state untouched.

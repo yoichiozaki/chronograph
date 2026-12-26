@@ -1,37 +1,14 @@
 # Typing-only names defined in python/chronograph/_native.pyi without a runtime counterpart
 # (used by `mypy.stubtest`, see scripts/verify.py).
-chronograph._native.Mode
-chronograph._native.Policy
-chronograph._native.Direction
-chronograph._native.PathsStats
-chronograph._native.ComponentsStats
-chronograph._native.StrongStats
-chronograph._native.TriangleStats
-chronograph._native.CoreStats
-chronograph._native.FlowStats
-chronograph._native.SpanningForestStats
-chronograph._native.DominatorStats
-chronograph._native.PageRankIndexStats
-chronograph._native.LocalIndexStats
 chronograph._native.Path
 chronograph._native.Edge
 chronograph._native.Groups
-chronograph._native.DegreeKind
-chronograph._native.ColoringStrategy
 chronograph._native.TreeDecomposition
-chronograph._native.TspMethod
 chronograph._native.Position
 chronograph._native.Attrs
 chronograph._native.AttrEvent
 chronograph._native.Time
 chronograph._native.ExactNumber
-chronograph._native.RelationKind
-chronograph._native.FlowObjectiveKind
-chronograph._native.LinearProgramStats
-chronograph._native.MulticommodityStats
 chronograph._native.DatalogValue
 chronograph._native.DatalogInput
-chronograph._native.DatalogStats
-chronograph._native.DatalogStep
-chronograph._native.StandingStats
 chronograph._native.StandingChanges

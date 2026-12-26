@@ -1,12 +1,21 @@
 """Self-tests of the result checks of scripts/bench_library.py (no timing, no NetworkX needed):
-a result may enter the timing study only if it is valid and matches NetworkX."""
+a result may enter the timing study only if it is valid and matches NetworkX, and a run is reported
+only if both of its processes measured everything that was selected."""
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import io
 import itertools
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_library
@@ -108,6 +117,123 @@ class Structures(unittest.TestCase):
         ):
             with self.subTest(ours=ours, theirs=theirs), self.assertRaises(Mismatch):
                 same(ours, theirs)
+
+
+def results(*names: str, single: bool = False, reps: int = 2) -> dict[str, Any]:
+    """What a process of the benchmark writes for the cases `names`."""
+    rows = []
+    for name in names:
+        row: dict[str, Any] = {"name": name, "graph": "ba", "parallel": False, "digest": f"digest of {name}"}
+        row |= {"ours_ns": [1_000_000] * reps}
+        rows.append(row if single else {**row, "check": "equal", "theirs_ns": [2_000_000] * reps})
+    versions = {"python": "3.13.0", "chronograph": "0.5.0", "networkx": "3.7", "numpy": None, "scipy": None}
+    return {
+        "env": {**versions, "threads_var": "1" if single else None},
+        "reps": reps,
+        "graphs": {"ba": {"n": 2000, "m": 7984}},
+        "selection": list(names),
+        "cases": rows,
+        "view_build": {"graph": "ba", "cold_ms": 1.0, "warm_ms": 0.1},
+    }
+
+
+class Runs(unittest.TestCase):
+    """The driver and `--report`, with files in place of the two processes' work."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for patcher in (
+            mock.patch.object(bench_library, "ROOT", Path(tmp.name)),
+            mock.patch.object(bench_library.subprocess, "run", self.process),
+            mock.patch.object(bench_library, "git_commit", return_value="0" * 40),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.out = Path(tmp.name) / "build" / "bench" / "run"
+        self.docs = {"default": results("a", "b"), "single": results("a", "b", single=True)}
+
+    def process(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        path = Path(argv[argv.index("--out") + 1])
+        path.write_text(json.dumps(self.docs[path.stem]), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0)
+
+    def run_main(self, *argv: str) -> tuple[int, str]:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = bench_library.main(list(argv))
+        return code, err.getvalue()
+
+    def test_a_complete_run_is_reported(self) -> None:
+        self.assertEqual(self.run_main("--run-id", "run", "--only", "a,b")[0], 0)
+        self.assertIn("(identical results)", (self.out / "summary.md").read_text(encoding="utf-8"))
+        # One case is a run too, and runs of older versions, without their selection, are reported again.
+        self.docs = {"default": results("a"), "single": results("a", single=True)}
+        self.assertEqual(self.run_main("--run-id", "run")[0], 0)
+        doc = json.loads((self.out / "results.json").read_text(encoding="utf-8"))
+        del doc["default"]["selection"], doc["single"]["selection"]
+        (self.out / "results.json").write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(self.run_main("--report", str(self.out))[0], 0)
+
+    def test_incomplete_and_unequal_results_are_not_reported(self) -> None:
+        self.assertEqual(self.run_main("--run-id", "run")[0], 0)
+        before = {name: (self.out / name).read_bytes() for name in ("results.json", "summary.md")}
+        complete = self.docs
+
+        def broken(process: str, change: Any) -> dict[str, Any]:
+            docs = copy.deepcopy(complete)
+            change(docs[process])
+            return docs
+
+        empty = {process: {**doc, "cases": [], "selection": []} for process, doc in complete.items()}
+        for name, docs, reason in (
+            ("nothing measured", empty, "measured no case"),
+            ("no rows of one process", broken("single", lambda d: d["cases"].clear()), "measured no case"),
+            ("one row less", broken("single", lambda d: d["cases"].pop()), "measured by one process only: ['b']"),
+            ("fewer than selected", broken("default", lambda d: d["cases"].pop()), "of the selected ['a', 'b']"),
+            ("a case twice", broken("default", lambda d: d["cases"].append(d["cases"][0])), "a case twice"),
+            ("another result", broken("single", lambda d: d["cases"][1].update(digest="x")), "thread count: ['b']"),
+            ("no result", broken("single", lambda d: d["cases"][1].pop("digest")), "thread count: ['b']"),
+            ("a repetition less", broken("default", lambda d: d["cases"][0]["theirs_ns"].pop()), "a: theirs_ns of"),
+            ("a repetition less", broken("single", lambda d: d["cases"][0]["ours_ns"].pop()), "a: ours_ns of"),
+            ("no time", broken("default", lambda d: d["cases"][0].update(ours_ns=[0, 1])), "not 2 positive times"),
+            ("not compared", broken("default", lambda d: d["cases"][0].pop("check")), "not compared with NetworkX"),
+            ("no repetitions", {"default": results("a", reps=0), "single": results("a", single=True, reps=0)}, "not 0"),
+            ("other graphs", broken("single", lambda d: d["graphs"]["ba"].update(m=1)), "other graphs"),
+        ):
+            with self.subTest(name):
+                self.docs = docs
+                code, errors = self.run_main("--run-id", "run")
+                self.assertEqual(code, 1)
+                self.assertIn(reason, errors)
+                # The report of the earlier run stays as it was.
+                self.assertEqual({name: (self.out / name).read_bytes() for name in before}, before)
+                # `--report` applies the same rules to files that were changed or cut later.
+                results_file = {**json.loads(before["results.json"]), **docs}
+                (self.out / "results.json").write_text(json.dumps(results_file), encoding="utf-8")
+                code, errors = self.run_main("--report", str(self.out))
+                self.assertEqual(code, 1)
+                self.assertIn(reason, errors)
+                self.assertEqual((self.out / "summary.md").read_bytes(), before["summary.md"])
+                (self.out / "results.json").write_bytes(before["results.json"])
+
+    def test_every_part_of_a_selection_must_name_a_case(self) -> None:
+        def nothing() -> None: ...
+
+        cases = [bench_library.Case(name, "ba", nothing, nothing, bench_library.equal) for name in ("PageRank", "BFS")]
+        select = bench_library.select
+        self.assertEqual(select(cases, None), cases)
+        self.assertEqual([case.name for case in select(cases, "Rank")], ["PageRank"])
+        self.assertEqual([case.name for case in select(cases, "BFS, Page")], ["PageRank", "BFS"])
+        for only in ("no-such-algorithm", "PageRank,bfs", "", "BFS,", ","):
+            with self.subTest(only=only), self.assertRaisesRegex(SystemExit, "(?s)no case has .*PageRank\n  BFS"):
+                select(cases, only)
+
+    def test_a_repetition_is_needed(self) -> None:
+        for reps in ("0", "-1"):
+            with self.subTest(reps=reps), self.assertRaises(SystemExit) as caught:
+                self.run_main("--run-id", "run", "--reps", reps)
+            self.assertEqual(caught.exception.code, 2)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":
