@@ -22,7 +22,7 @@ const S = {
   check: null,
   repair: null,
   merge: null,
-  query: { backend: "cypher", example: 0, text: "", params: "{}", result: null, error: null, explained: null },
+  query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null },
   exported: null,
   diff: null,
 };
@@ -786,7 +786,13 @@ function renderQuery(panel) {
     q.params = JSON.stringify(examples[q.example].params ?? {}, null, 1);
   }
   const rec = viewed();
-  const result = q.result;
+  const { result } = studio;
+  /** Another language or example: the answer on display is not its answer. */
+  const choose = (chosen) => {
+    studio.forget();
+    S.query = { ...S.query, ...chosen, explained: null };
+    render();
+  };
   const updateMode = backend.id === "sparql" && examples[q.example]?.update;
   const watch = studio.watch;
   /** The query and its parameters as they stand in the form. */
@@ -803,16 +809,12 @@ function renderQuery(panel) {
       "div",
       { class: "box" },
       h("fieldset", { class: "row" }, h("legend", {}, "Language"),
-        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => {
-          S.query = { ...S.query, backend: b.id, example: 0, text: "", result: null, error: null, explained: null };
-          render();
-        } }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
+        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: "" }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
       h("div", { class: "row" },
         h("label", { for: "query-example" }, "Example "),
         h("select", { id: "query-example", onchange: (e) => {
           const i = Number(e.target.value);
-          S.query = { ...S.query, example: i, text: examples[i].text, params: JSON.stringify(examples[i].params ?? {}, null, 1), result: null, error: null, explained: null };
-          render();
+          choose({ example: i, text: examples[i].text, params: JSON.stringify(examples[i].params ?? {}, null, 1) });
         } }, examples.map((x, i) => h("option", { value: String(i), selected: i === q.example }, x.title))),
       ),
       h("label", { for: "query-text" }, "Text"),
@@ -825,14 +827,12 @@ function renderQuery(panel) {
             const { text } = typed();
             const example = examples[q.example];
             const out = studio.update("sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
-            S.query.result = null;
+            studio.forget();
             return `${committed(out)} · ${out.update.operations} operation(s), ${out.update.deleted} quads deleted, ${out.update.inserted} inserted in ${ms(out.update.ms)}`;
           }), { class: "act primary", id: "run-update" })
           : button(`Run on version ${rec.version}`, () => act(() => {
             const { text, params } = typed();
-            const out = studio.query(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
-            if (S.query.result?.index !== undefined) studio.cg.release([], [S.query.result.index]);
-            S.query.result = { ...out, version: rec.version, backend: backend.id };
+            const out = studio.ask(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
             S.query.explained = null;
             return `${plural(out.rows.length, "row")} in ${ms(out.ms)}.`;
           }), { class: "act primary", id: "run-query" }),

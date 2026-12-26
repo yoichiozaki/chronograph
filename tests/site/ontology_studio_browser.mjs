@@ -135,6 +135,31 @@ await browserChecks(page, async (t) => {
   const stands = await evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("alice").version, branch: document.getElementById("branch").value, commits: studio.order.length })`);
   check("of several commits, those before a failure stand and are shown", stands.commits === steps.commits + 2 && stands.viewed === stands.head && stands.branch === "alice" && (await alert()) !== "", `${JSON.stringify([steps, stands])} ${await alert()}`);
   await evaluate(`(() => { studio.m.scenario.alice.pop(); const s = document.getElementById("branch"); s.value = "main"; s.dispatchEvent(new Event("change")); })()`);
+  // Changing the language or the example lets go of the answer and its index; so does a failed export
+  // of the graph that it was to write.
+  await show("query");
+  const handles = () => evaluate(`JSON.stringify(studio.cg.call("handles"))`);
+  await language("cypher");
+  const idle = await handles();
+  for (let i = 0; i < 2; i++) {
+    await language("datalog");
+    await click("run-query");
+    await click("explain-0");
+    check("a Datalog answer explains its facts", (await evaluate(`document.querySelectorAll("#query .why li").length`)) > 1 && (await handles()) !== idle, await alert());
+    if (i) await language("cypher");
+    else await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = 1; s.dispatchEvent(new Event("change")); })()`);
+    check(`${i ? "another language" : "another example"} lets go of it`, (await handles()) === idle, await handles());
+  }
+  await update("INSERT DATA { GRAPH <urn:example> { <urn:s> <urn:p> <urn:o> . } }");
+  await show("export");
+  const whole = await handles();
+  await evaluate(`document.getElementById("export-inferred").checked = true`);
+  await click("run-export");
+  check("a failed export leaves nothing behind", /named graphs/.test(await alert()) && (await handles()) === whole, `${await alert()} ${await handles()}`);
+  await evaluate(`document.getElementById("export-inferred").checked = false`);
+
+  await show("query");
+  await update("DELETE DATA { GRAPH <urn:example> { <urn:s> <urn:p> <urn:o> . } }");
   await show("export");
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());

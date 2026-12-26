@@ -350,7 +350,13 @@ export const QUERY_BACKENDS = [
       const index = cg.call("index", { snapshot, kind: "datalog", program: text, policy: "dynamic" });
       const names = Object.keys(index.relations).sort();
       const relation = show && names.includes(show) ? show : names.at(-1);
-      const facts = relation === undefined ? [] : cg.call("index_read", { index: index.index, relation }).facts;
+      let facts = [];
+      try {
+        if (relation !== undefined) ({ facts } = cg.call("index_read", { index: index.index, relation }));
+      } catch (e) {
+        cg.release([], [index.index]);
+        throw e;
+      }
       const width = facts[0]?.length ?? 0;
       return {
         columns: Array.from({ length: width }, (_, i) => `${relation}[${i}]`),
@@ -418,6 +424,8 @@ export class Studio {
     this.candidates = [];
     this.reference = this.m.reference.map((r) => ({ ...r, confidence: 1, matcher: "reference" }));
     this.referenceKeys = new Set(this.reference.map(keyOf));
+    /** The answer on display in the Query view (`ask`). */
+    this.result = null;
     /** The watched query, and the last one if it ended with an error. */
     this.watch = null;
     this.stopped = null;
@@ -694,11 +702,14 @@ export class Studio {
     );
     const read = (index, query) => JSON.stringify(this.cg.call("index_read", { index, query }));
     const counts = ["facts", "triples", "inferred", "classes", "unsatisfiable", "inconsistencies"];
-    const equal =
-      counts.every((k) => fresh[k] === rec.reasoner[k]) &&
-      ["triples", "unsatisfiable", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
-    this.cg.release([], [fresh.index]);
-    return { equal, fresh, freshMs: ms, incremental: rec.reasoner, incrementalMs: rec.timing.reasoner };
+    try {
+      const equal =
+        counts.every((k) => fresh[k] === rec.reasoner[k]) &&
+        ["triples", "unsatisfiable", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
+      return { equal, fresh, freshMs: ms, incremental: rec.reasoner, incrementalMs: rec.timing.reasoner };
+    } finally {
+      this.cg.release([], [fresh.index]);
+    }
   }
 
   /** The OWL 2 RL rules with their tables and notes, by name. */
@@ -920,6 +931,22 @@ export class Studio {
     return { ...result, ms };
   }
 
+  /** Runs a query for the page and keeps its answer as `result`. A Datalog answer comes with an index,
+   * which `explainFact` reads: it lives until another answer, or none, takes its place. A query that
+   * fails leaves the last answer as it is. */
+  ask(backendId, version, ...query) {
+    const result = this.query(backendId, version, ...query);
+    this.forget();
+    this.result = { ...result, version, backend: backendId };
+    return this.result;
+  }
+
+  /** Lets go of the answer that `ask` kept. */
+  forget() {
+    if (this.result?.index !== undefined) this.cg.release([], [this.result.index]);
+    this.result = null;
+  }
+
   /** Applies an update request (SPARQL Update) to the head of `branch` as one commit: the new
    * version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
    * the request fails. */
@@ -933,7 +960,7 @@ export class Studio {
     return rec;
   }
 
-  /** Explains a fact of a Datalog result (the index kept by `query("datalog", ...)`). */
+  /** Explains a fact of a Datalog result, with the index that came with it. */
   explainFact(result, fact) {
     return this.cg.call("explain", { index: result.index, relation: result.relation, fact });
   }
@@ -983,17 +1010,17 @@ export class Studio {
   exportText(version, format = "turtle", inferred = false) {
     const rec = this.record(version);
     let made = null;
-    const [data, ms] = timed(() => {
-      if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
-      const snapshot = made ? made.snapshot : rec.snapshot;
-      return this.cg.call("rdf_serialize", { snapshot, format, prefixes: this.prefixes }).data;
-    }, this.now);
-    let triples = rec.triples;
-    if (made) {
-      triples = numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]);
-      this.cg.release([made.snapshot]);
+    try {
+      const [data, ms] = timed(() => {
+        if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
+        const snapshot = made ? made.snapshot : rec.snapshot;
+        return this.cg.call("rdf_serialize", { snapshot, format, prefixes: this.prefixes }).data;
+      }, this.now);
+      const triples = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
+      return { data, ms, triples, format, inferred };
+    } finally {
+      if (made) this.cg.release([made.snapshot]);
     }
-    return { data, ms, triples, format, inferred };
   }
 
   // ------------------------------------------------------------ history

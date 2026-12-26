@@ -435,13 +435,13 @@ const standing = () => ({
   handles: cg.call("handles"),
 });
 
-/** Runs `action` while the engine fails the `nth` call after its commit. */
-function broken(nth, action) {
+/** Runs `action` while the engine fails the `nth` call after its commit, or after another operation. */
+function broken(nth, action, after = ["commit", "sparql_update"]) {
   let left = null;
   const call = (op, fields) => {
     if (left !== null && --left === 0) throw new Error(`no ${op}`);
     const result = cg.call(op, fields);
-    if (op === "commit" || op === "sparql_update") left = nth;
+    if (after.includes(op)) left = nth;
     return result;
   };
   studio.cg = { call, query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }), content: (s) => cg.content(s), release: (...handles) => cg.release(...handles) };
@@ -505,6 +505,45 @@ check("a watched query that fails on new data ends, and the commit stands", () =
   studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
   studio.stopWatch();
   assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 3, indexes: handles.indexes + 9 });
+});
+
+check("answers and exports that are done with leave no handle behind", () => {
+  const v = main().version;
+  const [example, other] = studio.backends().find((b) => b.id === "datalog").examples;
+  const before = cg.call("handles");
+  const held = (indexes) => assert.deepEqual(cg.call("handles"), { snapshots: before.snapshots, indexes: before.indexes + indexes });
+  const explained = () => assert.equal(studio.explainFact(studio.result, studio.result.rows[0])[0].kind, "rule");
+  for (let i = 0; i < 3; i++) {
+    studio.ask("datalog", v, example.text, {}, example.show);
+    held(1);
+    explained();
+    studio.ask("datalog", v, other.text, {}, other.show);
+    held(1);
+    explained();
+    // A query that fails leaves the answer on display, and its explanations, as they are.
+    assert.throws(() => studio.ask("datalog", v, "a(X) :- b(X"), (e) => e.name === "QuerySyntaxError");
+    assert.throws(() => broken(1, () => studio.ask("datalog", v, example.text), ["index"]), { message: "no index_read" });
+    held(1);
+    explained();
+    studio.ask("cypher", v, "RETURN 1 AS one");
+    held(0);
+  }
+  studio.ask("datalog", v, example.text, {}, example.show);
+  studio.forget();
+  studio.forget();
+  held(0);
+  // A comparison and exports that fail half way.
+  assert.throws(() => broken(1, () => studio.checkReasoner(v), ["index"]), { message: "no index_read" });
+  assert.throws(() => broken(1, () => studio.exportText(v, "turtle", true), ["ontology_materialize"]), { message: "no rdf_serialize" });
+  held(0);
+  const named = studio.update("sparql", "main", "INSERT DATA { GRAPH <urn:example> { <urn:s> <urn:p> <urn:o> . } }");
+  const after = cg.call("handles");
+  for (const format of ["turtle", "ntriples"]) {
+    for (const inferred of [true, false]) assert.throws(() => studio.exportText(named.version, format, inferred), /named graphs/);
+  }
+  assert.ok(studio.exportText(named.version, "trig", true).triples > named.triples);
+  assert.deepEqual(cg.call("handles"), after);
+  studio.undo(named.version);
 });
 
 check("exports keep the provenance and read back to the same content", () => {

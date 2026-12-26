@@ -161,18 +161,23 @@ commits, found by following the recorded parents and merged versions from the br
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query`;
-Datalog builds a `datalog` index and keeps it for `explain`; SPARQL is enabled when the engine
-has the `sparql_query` operation, reads its JSON results back into node IDs, and commits
-`sparql_update` requests on the selected branch (the update examples repair the malformed case
-IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A new language
-is one more entry. The parameters of a query are a JSON object that is read as exactly as the
-literals in its text: integers keep every digit, also beyond JavaScript's 2^53, `1.0` is a float,
-and a repeated name is an error.
+Datalog builds a `datalog` index and keeps it for `explain` while its answer is on display; SPARQL
+is enabled when the engine has the `sparql_query` operation, reads its JSON results back into node
+IDs, and commits `sparql_update` requests on the selected branch (the update examples repair the
+malformed case IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A
+new language is one more entry. The parameters of a query are a JSON object that is read as exactly
+as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53, `1.0` is a
+float, and a repeated name is an error.
 
 A watched Cypher query is one more standing query, which every later commit on the branch moves. It
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
 the commit stands and is shown, the watch ends at the last version it could follow, and the page
 says where and why.
+
+**Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
+live as long as the page. Everything else is released when it is done with, after an error too: the
+index of a Datalog answer that makes way for another one, a watched query, the scratch version of a
+repair, the closure that an export writes.
 
 The pipeline that runs when the page opens (load, align, integrate) runs on the page's thread in
 three steps, with the page updated between them, and takes about a second.
@@ -216,7 +221,7 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, query parameters as exact as literals, a watched query and its end by an error, a failure of every engine call after a commit (nothing may stay behind), lossless exports (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, query parameters as exact as literals, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
 | `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls, and what the page shows when an action fails; no request leaves the local server, none fails, no script error; accessible names (by hand, when a browser is installed) |
 

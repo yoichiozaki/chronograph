@@ -275,7 +275,8 @@ Versioned knowledge graphs, live queries and exact optimization
   in its text do; integers beyond 2^53 were rounded (#400). A commit is recorded whole or not at
   all, and what is recorded is shown: when a watched query failed on new data, the page reported an
   error and kept the old version on display although the branch had moved. The watch now ends there
-  and says why, and the commit stands (#402).
+  and says why, and the commit stands (#402). Datalog answers that make way for others and exports
+  that fail release their indexes and graphs (#401).
 
 ## 0.4.0 — unreleased
 
