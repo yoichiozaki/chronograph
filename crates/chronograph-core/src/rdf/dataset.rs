@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::canon::{self, Budget, HashAlgorithm, default_work_limit};
 use super::term::{Quad, Term, Triple, write_quad};
+use crate::cancel;
 use crate::error::Result;
 use crate::sha256::{Sha256, hex};
 
@@ -26,7 +27,7 @@ impl Dataset {
     /// The dataset of `quads` (duplicates are merged).
     pub fn from_quads<I: IntoIterator<Item = Quad>>(quads: I) -> Dataset {
         let mut quads: Vec<Quad> = quads.into_iter().collect();
-        quads.sort_unstable();
+        cancel::sort(&mut quads);
         quads.dedup();
         Dataset { quads }
     }
@@ -50,6 +51,7 @@ impl Dataset {
     pub fn merge(self, other: Dataset) -> Dataset {
         let mut taken: HashSet<Arc<str>> = HashSet::new();
         for q in &self.quads {
+            cancel::poll();
             for_each_blank(q, &mut |label| {
                 taken.insert(label.clone());
             });
@@ -57,6 +59,7 @@ impl Dataset {
         let mut names: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut clashes: Vec<Arc<str>> = Vec::new();
         for q in &other.quads {
+            cancel::poll();
             for_each_blank(q, &mut |label| {
                 if names.insert(label.clone(), label.clone()).is_none() && taken.contains(label) {
                     clashes.push(label.clone());
@@ -67,6 +70,7 @@ impl Dataset {
         if !clashes.is_empty() {
             taken.extend(names.keys().cloned());
             for label in clashes {
+                cancel::poll();
                 let fresh = (1..)
                     .map(|n| Arc::<str>::from(format!("{label}m{n}")))
                     .find(|fresh| taken.insert(fresh.clone()))
@@ -74,7 +78,7 @@ impl Dataset {
                 names.insert(label, fresh);
             }
             theirs = theirs.iter().map(|q| relabel_quad(q, &names)).collect();
-            theirs.sort_unstable();
+            cancel::sort(&mut theirs);
         }
         Dataset {
             quads: union_sorted(self.quads.into_iter(), theirs),
@@ -104,7 +108,7 @@ impl Dataset {
     /// The names of the named graphs, sorted.
     pub fn graph_names(&self) -> Vec<&Term> {
         let mut names: Vec<&Term> = self.quads.iter().filter_map(|q| q.graph.as_ref()).collect();
-        names.sort_unstable();
+        cancel::sort(&mut names);
         names.dedup();
         names
     }
@@ -117,17 +121,11 @@ impl Dataset {
     /// The dataset in canonical N-Quads syntax with its own blank node labels: one quad per line,
     /// lines in code point order, each ending with a line feed.
     pub fn to_nquads(&self) -> String {
-        let mut lines: Vec<String> = self
-            .quads
-            .iter()
-            .map(|q| {
-                let mut line = String::new();
-                write_quad(&mut line, q);
-                line
-            })
-            .collect();
-        lines.sort_unstable();
-        lines.concat()
+        sorted_lines(self.quads.iter().map(|q| {
+            let mut line = String::new();
+            write_quad(&mut line, q);
+            line
+        }))
     }
 
     /// RDFC-1.0 canonicalization. `LimitExceeded` when the work limit is reached.
@@ -148,6 +146,7 @@ impl Dataset {
             .labels
             .iter()
             .map(|l| {
+                cancel::poll();
                 (
                     l.clone(),
                     Arc::from(format!("c14n{}", labeling.canonical[index[l]])),
@@ -159,6 +158,7 @@ impl Dataset {
             .order
             .iter()
             .map(|&b| {
+                cancel::poll();
                 (
                     labeling.labels[b].to_string(),
                     format!("c14n{}", labeling.canonical[b]),
@@ -181,6 +181,13 @@ impl Dataset {
         }
         Ok(self.canonicalize(options)?.nquads == other.canonicalize(options)?.nquads)
     }
+}
+
+/// The text of `lines` in code point order.
+pub(crate) fn sorted_lines(lines: impl Iterator<Item = String>) -> String {
+    let mut lines: Vec<String> = lines.inspect(|_| cancel::poll()).collect();
+    cancel::sort(&mut lines);
+    lines.concat()
 }
 
 /// Options of [`Dataset::canonicalize`].
@@ -267,6 +274,7 @@ fn union_sorted(a: impl Iterator<Item = Quad>, b: Vec<Quad>) -> Vec<Quad> {
     let mut out = Vec::with_capacity(a.size_hint().0 + b.len());
     let mut b = b.into_iter().peekable();
     for q in a {
+        cancel::poll();
         while let Some(r) = b.next_if(|r| *r < q) {
             out.push(r);
         }
@@ -279,6 +287,7 @@ fn union_sorted(a: impl Iterator<Item = Quad>, b: Vec<Quad>) -> Vec<Quad> {
 
 /// `q` with blank node labels replaced through `names`.
 pub(crate) fn relabel_quad(q: &Quad, names: &HashMap<Arc<str>, Arc<str>>) -> Quad {
+    cancel::poll();
     Quad {
         subject: relabel_term(&q.subject, names),
         predicate: q.predicate.clone(),
@@ -347,6 +356,7 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
     let mut quad_node: Vec<usize> = Vec::with_capacity(quads.len());
     let mut labels = Vec::new();
     for q in quads {
+        cancel::poll();
         labels.clear();
         quad_labels(q, &mut labels);
         let mut first: Option<usize> = None;
@@ -377,6 +387,7 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
     let mut component_of_root: HashMap<usize, usize> = HashMap::new();
     let mut components: Vec<(Option<&Arc<str>>, Vec<&Quad>)> = Vec::new();
     for (q, &n) in quads.iter().zip(&quad_node) {
+        cancel::poll();
         let root = find(&mut parent, n);
         let c = *component_of_root.entry(root).or_insert_with(|| {
             components.push(((size[root] == 1).then(|| nodes[root]), Vec::new()));
@@ -386,6 +397,7 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
     }
     let mut done = Vec::with_capacity(components.len());
     for (single, quads) in &components {
+        cancel::poll_by(4);
         let labeling = match single {
             Some(label) => canon::Labeling::single((*label).clone()),
             None => canon::label(quads, HashAlgorithm::Sha256, &mut budget)?,
@@ -476,6 +488,7 @@ pub(crate) fn stable_labels(
             d.key()
         };
         for (label, n) in &d.nodes {
+            cancel::poll();
             let n = (d.nodes.len() > 1).then_some(*n);
             out.insert(label.clone(), Arc::from(stable_label(key, copy, n)));
         }
@@ -522,6 +535,7 @@ pub(crate) fn labels_apart(
 ) -> HashMap<Arc<str>, Arc<str>> {
     let mut components: BTreeMap<(&str, u64), ComponentLabels<'_>> = BTreeMap::new();
     for label in labels {
+        cancel::poll();
         let (base, copy, rest) = split_label(label);
         let nodes = components.entry((base, copy)).or_default();
         nodes.push((label, rest));
@@ -537,6 +551,7 @@ pub(crate) fn labels_apart(
             *copy += 1;
             let new: Vec<Arc<str>> = nodes
                 .iter()
+                .inspect(|_| cancel::poll())
                 .map(|(_, rest)| format!("{base}x{copy}{rest}").into())
                 .collect();
             if new
@@ -582,6 +597,12 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
+/// The quads that mention blank nodes, and the others.
+fn split_blank(quads: &[Quad]) -> (Vec<&Quad>, Vec<&Quad>) {
+    let quads = quads.iter().inspect(|_| cancel::poll());
+    quads.partition(|q| quad_has_blank(q))
+}
+
 /// A dataset whose blank nodes have stable labels, in two sorted parts without duplicates.
 pub(crate) struct Labelled<'q> {
     /// The quads without blank nodes, which are as they were.
@@ -593,17 +614,21 @@ pub(crate) struct Labelled<'q> {
 impl<'q> Labelled<'q> {
     /// Labels the blank nodes of `quads` (sorted, without duplicates; see [`stable_labels`]).
     pub(crate) fn new(quads: &'q [Quad], work_limit: Option<u64>) -> Result<Labelled<'q>> {
-        let (blank, ground): (Vec<&Quad>, _) = quads.iter().partition(|q| quad_has_blank(q));
+        let (blank, ground) = split_blank(quads);
         let names = stable_labels(&blank, work_limit)?;
         let mut blank: Vec<Quad> = blank.iter().map(|q| relabel_quad(q, &names)).collect();
-        blank.sort_unstable();
+        cancel::sort(&mut blank);
         Ok(Labelled { ground, blank })
     }
 
     /// The parts of `quads` (sorted, without duplicates), whose blank nodes keep their labels.
     pub(crate) fn as_they_are(quads: &'q [Quad]) -> Labelled<'q> {
-        let (blank, ground): (Vec<&Quad>, _) = quads.iter().partition(|q| quad_has_blank(q));
-        let blank = blank.into_iter().cloned().collect();
+        let (blank, ground) = split_blank(quads);
+        let blank = blank
+            .into_iter()
+            .inspect(|_| cancel::poll())
+            .cloned()
+            .collect();
         Labelled { ground, blank }
     }
 

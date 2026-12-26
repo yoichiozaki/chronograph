@@ -64,7 +64,7 @@ mod watch;
 #[path = "cancel/abort.rs"]
 mod watch;
 
-pub(crate) use watch::{Ticker, check, inherit, poll_by, shield};
+pub(crate) use watch::{Aside, Ticker, check, inherit, poll_by};
 
 /// `items.sort_unstable()` with polls.
 pub(crate) fn sort<T: Ord>(items: &mut [T]) {
@@ -235,6 +235,14 @@ fn before(token: &CancelToken) -> Result<()> {
         None => Ok(()),
         Some(timed_out) => Err(Error::Cancelled { timed_out }),
     }
+}
+
+/// Calls `f`, which no token around it stops: it finishes, and only what follows can stop again.
+/// For changes that have to be made as a whole, and for calls into code that must not be unwound,
+/// such as that of an interpreter. A call of [`run`] in `f` is as good as any other.
+pub fn shield<T>(f: impl FnOnce() -> T) -> T {
+    let _aside = Aside::new();
+    f()
 }
 
 /// Stops here if the computation that this code belongs to is cancelled (see [`run`]): then the

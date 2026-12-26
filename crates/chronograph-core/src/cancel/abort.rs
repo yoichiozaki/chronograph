@@ -33,8 +33,12 @@ impl Ticker {
     pub(crate) fn tick_by(&self, _: usize) {}
 }
 
-pub(crate) fn shield<T>(f: impl FnOnce() -> T) -> T {
-    f()
+pub(crate) struct Aside;
+
+impl Aside {
+    pub(crate) fn new() -> Aside {
+        Aside
+    }
 }
 
 pub(crate) struct Inherited;

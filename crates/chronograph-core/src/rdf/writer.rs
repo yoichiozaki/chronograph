@@ -13,6 +13,7 @@ use super::term::{
     Term, write_escaped,
 };
 use super::xsd;
+use crate::cancel;
 use crate::error::{Error, Result};
 
 /// Canonical N-Triples: `InvalidArgument` if the dataset has named graphs.
@@ -232,6 +233,7 @@ impl<'d> Writer<'d> {
 
     /// The object of quad `qi` with its annotations.
     fn object(&mut self, qi: usize, level: usize) {
+        cancel::poll();
         let o = &self.quads[qi].object;
         self.term_at(o, level);
         if let Some(reifiers) = self.annotations.get(&qi).cloned() {
@@ -283,6 +285,7 @@ impl<'d> Writer<'d> {
                 let items = self.lists[b].clone();
                 self.out.push('(');
                 for item in items {
+                    cancel::poll();
                     self.out.push(' ');
                     self.term_at(item, level + 1);
                 }
@@ -345,6 +348,7 @@ fn analyse<'d>(writer: &mut Writer<'d>) {
         }
     }
     for (i, q) in quads.iter().enumerate() {
+        cancel::poll();
         if let Some(b) = blank(&q.subject) {
             usage.entry(b).or_default().subject_of.push(i);
         }
@@ -365,8 +369,9 @@ fn analyse<'d>(writer: &mut Writer<'d>) {
     let mut shapes: HashMap<&'d str, Shape> = HashMap::new();
     let mut annotations: HashMap<usize, Vec<&'d str>> = HashMap::new();
     let mut labels: Vec<&'d str> = usage.keys().copied().collect();
-    labels.sort_unstable();
+    cancel::sort(&mut labels);
     for &b in &labels {
+        cancel::poll();
         let u = &usage[b];
         if u.elsewhere || !u.object_of.is_empty() || u.subject_of.is_empty() {
             continue;
@@ -426,6 +431,7 @@ fn analyse<'d>(writer: &mut Writer<'d>) {
     };
     let mut lists: HashMap<&'d str, Vec<&'d Term>> = HashMap::new();
     for &b in &labels {
+        cancel::poll();
         let Some(_) = is_cell(b, &shapes) else {
             continue;
         };
@@ -441,6 +447,7 @@ fn analyse<'d>(writer: &mut Writer<'d>) {
         let mut cur = b;
         let mut seen: HashSet<&str> = HashSet::new();
         let valid = loop {
+            cancel::poll();
             if !seen.insert(cur) {
                 break false;
             }
@@ -472,6 +479,7 @@ fn analyse<'d>(writer: &mut Writer<'d>) {
     }
     // Inline blank nodes: referenced once (or never: free), in the graph of their triples.
     for &b in &labels {
+        cancel::poll();
         if shapes.contains_key(b) {
             continue;
         }
@@ -513,6 +521,7 @@ fn bound_nesting<'d>(w: &mut Writer<'d>, labels: &[&'d str]) {
     let mut depth: HashMap<&'d str, usize> = HashMap::new();
     let mut stack: Vec<(&'d str, usize)> = Vec::new();
     for rows in all.chunk_by(|&a, &b| quads[a].subject == quads[b].subject) {
+        cancel::poll_by(rows.len());
         let subject = &quads[rows[0]].subject;
         // The brackets of a free blank node are a level of their own.
         let level = match (w.shape(subject), blank(subject)) {
@@ -551,6 +560,7 @@ fn explore<'d>(
     depth: &mut HashMap<&'d str, usize>,
 ) {
     while let Some((b, d)) = stack.pop() {
+        cancel::poll();
         if depth.contains_key(b) {
             continue;
         }

@@ -93,9 +93,7 @@ pub fn maximum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let mut edges = g.edge_list();
-    cancel::sort_by(&mut edges, |a, b| {
-        (b.2, a.0, a.1).cmp(&(a.2, b.0, b.1))
-    });
+    cancel::sort_by(&mut edges, |a, b| (b.2, a.0, a.1).cmp(&(a.2, b.0, b.1)));
     Ok(to_weighted(&g, kruskal(g.n(), edges)))
 }
 

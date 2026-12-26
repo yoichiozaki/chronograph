@@ -173,17 +173,11 @@ impl Drop for Ticker {
     }
 }
 
-/// Calls `f`, which has to finish once it has begun: no token stops it.
-pub(crate) fn shield<T>(f: impl FnOnce() -> T) -> T {
-    let _aside = Aside::new();
-    f()
-}
-
-/// The scopes of this thread, put aside until this is dropped.
-struct Aside(Scopes);
+/// The scopes of this thread, put aside until this is dropped: no token stops it meanwhile.
+pub(crate) struct Aside(Scopes);
 
 impl Aside {
-    fn new() -> Aside {
+    pub(crate) fn new() -> Aside {
         PACE.with(|pace| pace.restart(IDLE));
         Aside(SCOPES.take())
     }

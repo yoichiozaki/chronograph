@@ -3,6 +3,7 @@
 
 use super::lex::{Interner, Lexer};
 use super::term::{Iri, Quad, Term};
+use crate::cancel;
 use crate::error::Result;
 
 /// Parses an N-Triples (`quads == false`) or N-Quads document, calling `sink` with each quad in
@@ -14,6 +15,7 @@ where
     let mut lx = Lexer::document(text);
     let format = if quads { "N-Quads" } else { "N-Triples" };
     loop {
+        cancel::poll();
         // White space, blank lines and comments between statements.
         loop {
             match lx.peek() {
@@ -49,6 +51,7 @@ where
 }
 
 fn skip_comment(lx: &mut Lexer<'_>) {
+    cancel::poll();
     while !matches!(lx.peek(), None | Some(b'\r' | b'\n')) {
         lx.pos += 1;
     }

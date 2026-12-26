@@ -8,6 +8,7 @@
 //! clauses, patterns and their steps are lists.
 
 use crate::attrs::Value;
+use crate::cancel::poll;
 use crate::error::{Error, Result};
 
 /// The most levels that a statement may nest, and that lists and maps it builds may nest: a
@@ -293,6 +294,7 @@ impl<'a> Lexer<'a> {
         let mut lx = Lexer { src, pos: 0 };
         let mut out = Vec::new();
         loop {
+            poll();
             lx.skip_space()?;
             let start = lx.pos;
             let Some(c) = lx.peek() else {
@@ -1570,6 +1572,7 @@ impl Parser<'_> {
 
     /// Signs and the operand after them.
     fn unary(&mut self) -> Result<Expr> {
+        poll();
         let depth = self.depth;
         let (negations, literal) = self.signs()?;
         let atom = match literal {

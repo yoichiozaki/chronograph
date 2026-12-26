@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use super::sha384::Sha384;
 use super::term::{Quad, Term, write_iri, write_literal};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::sha256::Sha256;
 
@@ -100,6 +101,7 @@ impl Budget {
     }
 
     fn charge(&mut self, n: u64) -> Result<()> {
+        cancel::poll_by(n as usize);
         self.used = self.used.saturating_add(n);
         if self.used > self.limit {
             return Err(Error::LimitExceeded(format!(
@@ -256,12 +258,13 @@ impl Labeling {
         let mut lines: Vec<String> = quads
             .iter()
             .map(|q| {
+                cancel::poll();
                 let mut line = String::new();
                 write_quad_mapped(&mut line, q, &name);
                 line
             })
             .collect();
-        lines.sort_unstable();
+        cancel::sort(&mut lines);
         lines.dedup();
         lines.concat()
     }
@@ -307,6 +310,7 @@ impl<'q> State<'q> {
         let mut mentions: Vec<Vec<usize>> = Vec::new();
         let mut occurrences = Vec::with_capacity(quads.len());
         for (qi, q) in quads.iter().enumerate() {
+            cancel::poll();
             let mut occ = Vec::new();
             for_each_blank(q, |position, predicates, label| {
                 let node = *index.entry(label.clone()).or_insert_with(|| {
@@ -356,12 +360,13 @@ impl<'q> State<'q> {
         let mut lines: Vec<String> = self.mentions[n]
             .iter()
             .map(|&qi| {
+                cancel::poll();
                 let mut line = String::new();
                 write_quad_mapped(&mut line, self.quads[qi], &name);
                 line
             })
             .collect();
-        lines.sort_unstable();
+        cancel::sort(&mut lines);
         self.hash.hex(lines.concat().as_bytes())
     }
 
@@ -478,6 +483,7 @@ impl<'q> State<'q> {
         loop {
             let depth = stack.len();
             let f = stack.last_mut().expect("nonempty stack");
+            cancel::poll_by(1 + f.path.len() / 1024);
             if let Some((hash, child_issuer)) = returned.take() {
                 // Step 5.4.5: continue after the recursive call for recursion[next].
                 let r = f.recursion[f.next];
@@ -625,6 +631,7 @@ pub(crate) fn label(quads: &[&Quad], hash: HashAlgorithm, budget: &mut Budget) -
 pub(crate) fn count_blank_nodes<'q>(quads: impl IntoIterator<Item = &'q Quad>) -> usize {
     let mut seen = std::collections::HashSet::new();
     for q in quads {
+        cancel::poll();
         for_each_blank(q, |_, _, l| {
             seen.insert(l.clone());
         });

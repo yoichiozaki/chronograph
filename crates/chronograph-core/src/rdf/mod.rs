@@ -345,9 +345,7 @@ pub fn serialize(snapshot: &Snapshot, format: Format, prefixes: &Prefixes) -> Re
                 q.graph.as_ref().expect("a graph name")
             )));
         }
-        let mut lines: Vec<String> = quads.iter().map(Quad::to_nquads).collect();
-        lines.sort_unstable();
-        return Ok(lines.concat());
+        return Ok(dataset::sorted_lines(quads.iter().map(Quad::to_nquads)));
     }
     let dataset = to_dataset(snapshot)?;
     let mut all = default_prefixes();

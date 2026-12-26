@@ -348,7 +348,6 @@ impl Rows {
             self.out(v).len() + usize::from(self.has_self_loop(v))
         }
     }
-
 }
 
 /// The methods of [`Rows`] that read lists, with a poll (more than one for a long list).

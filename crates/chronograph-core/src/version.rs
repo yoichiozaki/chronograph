@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::attrs::Value;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::lookup::Recent;
 use crate::symbols::{Handle, SymbolTable};
@@ -235,6 +236,7 @@ impl CommitDelta {
 
     /// The delta that leads back: every change from its result to what was there before.
     pub(crate) fn inverse(&self) -> Self {
+        let ticker = Ticker::new();
         let nodes = self.nodes.iter().map(|c| NodeChange {
             before: c.after,
             after: c.before,
@@ -245,13 +247,15 @@ impl CommitDelta {
             after: c.before,
             ..*c
         });
-        let node_attrs = self.node_attrs().iter().map(|c| NodeAttrChange {
+        let node_attrs = self.node_attrs().iter().inspect(|_| ticker.tick());
+        let node_attrs = node_attrs.map(|c| NodeAttrChange {
             node: c.node,
             key: c.key.clone(),
             before: c.after.clone(),
             after: c.before.clone(),
         });
-        let edge_attrs = self.edge_attrs().iter().map(|c| EdgeAttrChange {
+        let edge_attrs = self.edge_attrs().iter().inspect(|_| ticker.tick());
+        let edge_attrs = edge_attrs.map(|c| EdgeAttrChange {
             u: c.u,
             v: c.v,
             key: c.key.clone(),
@@ -385,8 +389,10 @@ pub(crate) fn descendant_path<'a>(
     to: &'a VersionMeta,
 ) -> Option<Vec<&'a VersionMeta>> {
     let mut path = Vec::with_capacity(to.depth.saturating_sub(from.depth) as usize);
+    let ticker = Ticker::new();
     let mut cur = to;
     let found = loop {
+        ticker.tick();
         if std::ptr::eq(cur, from) {
             break true;
         }
@@ -414,8 +420,10 @@ pub(crate) fn descendant_path<'a>(
 /// depth(from))` time at most and constant space. Ancestors are older, so the walk also ends at
 /// the first version older than `from`.
 pub(crate) fn is_descendant(from: &VersionMeta, to: &VersionMeta) -> bool {
+    let ticker = Ticker::new();
     let mut cur = to;
     while cur.depth > from.depth && cur.seq > from.seq {
+        ticker.tick();
         let Some(parent) = cur.parent.as_deref() else {
             return false;
         };
@@ -440,8 +448,10 @@ pub(crate) fn walk_back<'a>(
     b: &'a VersionMeta,
     mut passed: impl FnMut(bool, &'a VersionMeta),
 ) -> Option<&'a VersionMeta> {
+    let ticker = Ticker::new();
     let (mut x, mut y) = (a, b);
     while !std::ptr::eq(x, y) {
+        ticker.tick();
         let of_a = x.seq > y.seq;
         let newer = if of_a { &mut x } else { &mut y };
         passed(of_a, newer);
@@ -539,7 +549,9 @@ pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&Versio
     let mut cur = tip;
     // A version reached through several links comes out once per link, in a row.
     let mut last = None;
+    let ticker = Ticker::new();
     loop {
+        ticker.tick();
         if last != Some(cur.seq) {
             last = Some(cur.seq);
             #[cfg(test)]
@@ -578,7 +590,9 @@ pub(crate) fn contained_until(
     let mut frontier = BinaryHeap::from([Newest(tip)]);
     // A version reached through several links comes out once per link, in a row.
     let mut last = None;
+    let ticker = Ticker::new();
     while let Some(Newest(version)) = frontier.pop() {
+        ticker.tick();
         if last.replace(version.seq) == Some(version.seq) || stop(version) {
             continue;
         }
@@ -593,7 +607,9 @@ pub(crate) fn contained_until(
 /// their lowest common ancestor, each once: `O(r log k)` for `r` such versions and `k` given ones.
 pub(crate) fn have_one_root<'a>(versions: impl Iterator<Item = &'a Arc<VersionMeta>>) -> bool {
     let mut frontier: BinaryHeap<Newest> = versions.map(Newest).collect();
+    let ticker = Ticker::new();
     while let Some(Newest(version)) = frontier.pop() {
+        ticker.tick();
         match (frontier.peek(), &version.parent) {
             (None, _) => break,
             // A version that several others descend from comes out once for each, in a row.
@@ -620,7 +636,9 @@ pub(crate) fn kept_beyond<'a>(
     let mut frontier = BinaryHeap::from([(Newest(tip), false), (Newest(base), true)]);
     // Entries of the frontier that only links from `tip` led to.
     let mut open = 1;
+    let ticker = Ticker::new();
     while open > 0 {
+        ticker.tick();
         let (Newest(version), mut held) = frontier.pop().expect("an open entry is left");
         open -= usize::from(!held);
         // Entries for one version come out in a row.
