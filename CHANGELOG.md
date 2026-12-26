@@ -170,17 +170,17 @@ Versioned knowledge graphs, live queries and exact optimization
   `scripts/bench_ontology_studio.mjs` measures the pipeline
   ([performance](docs/performance.md#ontology-studio-05)).
 - **`revert` undoes commits that a merge brought in**
-  ([corrections](docs/semantics.md#corrections-rebase-amend-and-revert);
-  [decision 73](docs/decisions.md); #268). A merge commit records the version it merged (in
-  memory; its single parent, ancestry and commit ID are unchanged), and `revert(snapshot,
-  version_id)` accepts every commit that `snapshot` contains: itself, an ancestor, or a commit in
-  the history of a version merged into it or into one of its ancestors, recursively. It applies
-  the inverse of the commit's own changes, `diff(commit, parent)`, with the three-way rule, as
-  for an ancestor; finding the commit visits each contained version newer than it once. `rebase`
-  and `amend` replay merge commits with their records. The Ontology Studio's undo is now plain
-  `revert` and offers exactly the commits it accepts. A property test on random histories with
-  merges checks `revert` against `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the cost
-  ([performance](docs/performance.md#revert-of-merged-commits-05)).
+  ([corrections](docs/semantics.md#corrections-rebase-amend-and-revert); [decision
+  73](docs/decisions.md); #268). A merge commit records the version it merged (its single parent and
+  its ancestry are unchanged), and `revert(snapshot, version_id)` accepts every commit that
+  `snapshot` contains: itself, an ancestor, or a commit in the history of a version merged into it
+  or into one of its ancestors, recursively. It applies the inverse of the commit's own changes,
+  `diff(commit, parent)`, with the three-way rule, as for an ancestor; finding the commit visits
+  each contained version newer than it once. `rebase` and `amend` replay merge commits with their
+  records. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
+  accepts. A property test on random histories with merges checks `revert` against
+  `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
+  cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
 - **The Resilience Lab plays its simulation along a time axis**
   ([docs](docs/resilience-lab.md#watching-it); [decision 74](docs/decisions.md);
   [#270](https://github.com/yoichiozaki/chronograph/issues/270)). The page opens on a replay of
@@ -272,6 +272,17 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- **A repository keeps both sides of a merge** ([semantics](docs/semantics.md#repositories);
+  [format](docs/format.md#repositories); [decision 97](docs/decisions.md);
+  [#461](https://github.com/yoichiozaki/chronograph/issues/461), #269). The commit of a merge names
+  the version it merged, whose history is stored, copied and kept with it. So `revert` undoes what a
+  merge brought in after a reload, in every clone and over HTTP. `log` lists the merged commits,
+  with the new `CommitInfo.merged`, and `is_ancestor` finds them. A ref can move to every commit
+  that holds its own through a merge: `push` accepts `merge(local, remote_tip)`, too, and `publish`
+  replays nothing that the tip has merged. **The commit ID of a merge covers both histories, so it
+  is another one than in 0.4**, and 0.4 cannot read such merges: update every program that shares a
+  repository. All other commits keep their IDs, and merges that 0.4 stored load as the ordinary
+  commits they were. Rust: `CommitInfo` is `#[non_exhaustive]`.
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module

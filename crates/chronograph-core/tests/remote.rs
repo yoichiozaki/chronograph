@@ -225,6 +225,7 @@ fn read_tokens_read_and_cannot_write() {
         format!("GET /chain/{v1}/5"),
         format!("HEAD /objects/{v1}"),
         format!("GET /objects/{v1}"),
+        "POST /chain/5".to_string(),
         "POST /objects/has".to_string(),
         "POST /objects/batch".to_string(),
     ] {

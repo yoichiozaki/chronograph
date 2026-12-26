@@ -169,10 +169,10 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 
 - A commit has exactly one parent (or none for the root) and any number of children: the versions
   of a lineage form a tree (several of them once `without_history`, below, starts another root).
-  Merges (below) create ordinary single-parent commits that also record the version they
-  merged; ancestry, histories, diffs, time travel and commit IDs ignore that record, which only
-  lets `revert` find the commits a merge brought in
-  ([corrections](#corrections-rebase-amend-and-revert)). Commit order is discrete version
+  Merges (below) create commits with a single parent, too, that also record the version they
+  merged. Ancestry, histories, diffs and time travel ignore that record. It lets `revert` find the
+  commits a merge brought in ([corrections](#corrections-rebase-amend-and-revert)), and a
+  [repository](#repositories) stores and copies what it leads to. Commit order is discrete version
   history; Chronograph never reads a clock, but commits may carry caller-supplied timestamps
   (below).
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
@@ -285,11 +285,13 @@ were, so the uncorrected and the corrected history can be compared with `diff`.
   - **Cost.** Every link leads to an older commit, so the search visits the versions that
     `snapshot` contains that are newer than the commit, newest first and each once, whatever
     the number of merges; then the revert costs what `apply_diff` of the commit's changes costs.
-  - **Where the record lives.** The merge record is in-memory metadata, like the version ID: it
-    is not part of the commit ID, the snapshot format or a repository's objects. A history
-    rebuilt from a repository's objects (in another process, or through a handle that does not
-    remember the version) has no merge records; there, a commit that came in through a merge is
-    undone with `apply_diff(diff(commit, parent))`, which applies the same change set.
+  - **Where the record lives.** It is a part of the merge's commit ID, and a
+    [repository](#repositories) stores it, with the history of the merged version. So a merge can be
+    taken apart in every process that loads it, also from a copy of the repository: load the tip and
+    the commit to undo through one handle, then
+    `revert(tip, repo.load(commit_id).version_id)`. The snapshot format has no history and no
+    record, and neither has a merge that version 0.4 stored. A commit that came in with such a merge
+    is undone with `apply_diff(diff(commit, parent))`, which applies the same change set.
 
 ```python
 import chronograph as cg
@@ -820,40 +822,49 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 - `Snapshot.commit_id` is the content-addressed ID (SHA-256, 64 lowercase hex digits) of a
   version **and its whole history**: the root content and every commit's message, timestamp and
-  changes. Equal histories have equal commit IDs in every process and on every platform; any
-  difference anywhere in the history changes the ID. Version IDs stay process-local. A merge
-  commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`,
-  and its record of the merged version is not stored (a history rebuilt from objects has no merge
-  records; see [corrections](#corrections-rebase-amend-and-revert)).
+  changes, those of merged versions included. Equal histories have equal commit IDs in every process
+  and on every platform; any difference anywhere in the history changes the ID. Version IDs stay
+  process-local.
+- **The history of a commit** is, wherever a repository speaks of one, the commit itself, the
+  history of its parent and, for a merge, the history of the version that it merged (`theirs`).
+  Whatever keeps or copies a commit therefore keeps and copies what was merged into it, and
+  [`revert`](#corrections-rebase-amend-and-revert) can undo it everywhere. In memory nothing
+  changes: `Snapshot.history`, `is_ancestor_of`, `as_of`, `ancestor`, `common_ancestor` and `diff`
+  follow the parents, for a loaded version as for any other.
 - `Repository.init(path)` creates a repository (or opens the one at `path`); `Repository(path)`
   opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). A
   relative `path` is resolved against the working directory when the handle is created:
   `repo.path` is absolute, and the handle, its pickles and its servers keep addressing that
   directory when the working directory changes. The
   [layout and object encoding](format.md#repositories) are documented.
-- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks,
-  ancestors first, each as an immutable object file named by its commit ID, and returns the commit
-  ID. `load(commit_id)` reads a version back, checking every object it reads against its ID and
-  every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
+- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks, each
+  after those it builds on, as an immutable object file named by its commit ID, and returns the
+  commit ID. `load(commit_id)` reads a version back, checking every object it reads against its ID
+  and every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
   `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember (see
   below): a version stored or loaded through the handle is returned from memory, and a history is
   read back only to the newest remembered version, so `store(s)` followed by `load(s.commit_id)` on
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
-  is on disk. `log(commit_id)` reads and checks every object of a history, oldest first;
-  `is_ancestor(a, b)` compares two stored commits by reading only the headers of the objects in
-  between, without checking their hashes; headers that lead round in circles, which only corruption
-  can make them do, raise `SnapshotFormatError` here, in replication and from a server. Objects are
-  never modified, and only [garbage collection](#garbage-collection) deletes them.
-- A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
-  loading a version that shares a stored commit with a remembered one continues the remembered
-  lineage (newer commits are rebuilt on it), so versions loaded through one handle can be diffed,
-  merged and rebased with each other and with the snapshots of that lineage stored through it. A
-  snapshot of a lineage built independently with equal commits (two `Graph().commit("root")` calls
-  give equal commit IDs) is stored as given, but loading its commits returns versions of the
-  remembered lineage. `publish` and `update` compare commits, so they take either; `merge`,
-  `rebase` and `diff` compare versions, so load what they combine through one handle. Loads that
-  run at the same time through one handle return the same lineage. Other handles and processes
-  build their own lineages. `forget()` drops the memory.
+  is on disk. `log(commit_id)` reads and checks every object of a history and lists each commit
+  once, oldest first: for a merge the history of its parent, then what the merge brought in, then
+  the merge, whose `CommitInfo.merged` names the version merged. `is_ancestor(a, b)` tells whether
+  the history of `b` holds `a`, by reading only the headers of the objects in between, without
+  checking their hashes; headers that lead round in circles, which only corruption can make them do,
+  raise `SnapshotFormatError` here, in replication and from a server. Objects are never modified,
+  and only [garbage collection](#garbage-collection) deletes them.
+- A handle remembers the versions it stored or loaded and keeps **one lineage per history**: loading
+  a version that shares a stored commit with a remembered one continues the remembered lineage
+  (newer commits are rebuilt on it), so versions loaded through one handle can be diffed, merged and
+  rebased with each other and with the snapshots of that lineage stored through it. A snapshot of a
+  lineage built independently with equal commits (two `Graph().commit("root")` calls give equal
+  commit IDs) is stored as given, but loading its commits returns versions of the remembered
+  lineage. The same goes for a history that holds two versions of one commit (the same change made
+  twice on one version, both of them continued and then merged): a handle has one version of every
+  commit, so it returns another version than the one stored, with the same commit ID and in the same
+  lineage. `publish` and `update` compare commits, so they take either; `merge`, `rebase` and `diff`
+  compare versions, so load what they combine through one handle. Loads that run at the same time
+  through one handle return the same lineage. Other handles and processes build their own lineages.
+  `forget()` drops the memory.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
   and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
   most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one
@@ -874,21 +885,23 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   deleted by hand. Reading refs and objects takes no lock.
 - `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
   the snapshot was built from) to it. If another writer moved the ref first, the writer's own
-  commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is
-  retried: disjoint changes combine, identical changes agree, conflicting changes raise
-  `ReplayConflictError`, and no update is lost. Its own commits are those after `base` that the
-  tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
-  remote tip, say), those after the newest commit that both histories hold. They are compared by
-  **commit ID**: nothing that `base` or the tip holds is ever replayed, so what other writers took
-  back stays taken back, whichever version of the base the snapshot was built from. A tip that
-  shares no commit with the snapshot raises `LineageError`. If the ref was **deleted**, there is no
-  tip to replay on: `publish` raises `RefConflictError` with the `base` given as `.expected` and
-  `.actual` `None`, and the ref stays deleted until someone publishes with `base=None`.
-- `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next
-  version built from the tip (`None` if the ref does not exist; returning the tip itself writes
-  nothing), and if the ref moved meanwhile `edit` runs again on the new tip. Every update sees all
-  earlier ones, so counters and checks across the whole graph are safe; with `publish`, two
-  concurrent increments of the same value would agree and collapse into one.
+  commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is retried:
+  disjoint changes combine, identical changes agree, conflicting changes raise
+  `ReplayConflictError`, and no update is lost. Its own commits are those after `base`, from parent
+  to parent, that the tip's history does not hold; for a snapshot that does not descend from `base`
+  (a merge into the remote tip, say), those after the newest one that the tip's history holds. A
+  merge among them is replayed as a merge of the same version, and a snapshot that has merged the
+  tip is published as it is. Commits are compared by **commit ID**: nothing that `base` or the tip
+  holds is ever replayed, so what other writers took back stays taken back, whichever version of the
+  base the snapshot was built from. A tip that shares no commit with the snapshot raises
+  `LineageError`. If the ref was **deleted**, there is no tip to replay on: `publish` raises
+  `RefConflictError` with the `base` given as `.expected` and `.actual` `None`, and the ref stays
+  deleted until someone publishes with `base=None`.
+- `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next version
+  built from the tip, by commits on it or by merging it (`None` if the ref does not exist; returning
+  the tip itself writes nothing), and if the ref moved meanwhile `edit` runs again on the new tip.
+  Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
+  `publish`, two concurrent increments of the same value would agree and collapse into one.
 - `transaction(name, *, message="", timestamp=None, directed=None)` is a context manager around
   `publish`: the block edits a workspace branched from the tip (a new lineage if the ref does not
   exist), which is committed and published on a normal exit. Nothing is written if nothing changed
@@ -907,11 +920,13 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   The remote is another `Repository` (a directory on a local, shared or network file system) or
   a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
   object is checked against its ID and against the history the source listed, and objects
-  arrive ancestors first. A move that is not a fast-forward raises `NotFastForwardError`
-  (`.current`, `.new`): load the fetched tip, then `merge(remote_tip, local)` (which descends
-  from the remote tip) or `rebase(local, remote_tip)`, publish and push again. Concurrent pushes
-  to one ref never lose a commit: each is either a fast-forward of the tip it finds or a
-  `NotFastForwardError`.
+  arrive after those they build on. A ref moves only to a commit whose history holds the one it
+  points to (a **fast-forward**), so nothing that was published gets lost; any other move raises
+  `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then merge the two or
+  `rebase(local, remote_tip)`, publish and push again. `merge(remote_tip, local)` is a child of the
+  remote tip, so indexes of that version can move on to it with `at`; `merge(local, remote_tip)` is
+  one of the local version. Concurrent pushes to one ref never lose a commit: each is either a
+  fast-forward of the tip it finds or a `NotFastForwardError`.
 - **Cloning into a repository that exists** opens it and brings its refs up to date. All commits
   are copied first, then every move is checked, then the refs move one by one. So a ref that
   diverged (`NotFastForwardError` naming it), or a name that cannot be created beside the refs
@@ -925,8 +940,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
   ref; a write or deletion is reported as done only once these syncs succeed, and a failed sync
-  raises `RepositoryError` (the change may or may not survive a crash). Objects are written
-  ancestors first, each durable before the next, so a crash leaves whole files and every stored
+  raises `RepositoryError` (the change may or may not survive a crash). Objects are written after
+  those they build on, each durable before the next, so a crash leaves whole files and every stored
   commit's history present. Windows offers no directory sync through the standard library, so
   there the file system's metadata journal is relied upon. An object that another process is
   still writing when this one finds it already stored is made durable by that process. The
@@ -946,13 +961,14 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
   would delete. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
-- **What stays.** The histories of all refs and of `keep_commits` stay, and so does every commit
-  younger than `min_age_seconds`, with its history. The age of a commit counts from when it was
-  last stored or fetched (also when it was there already), or from when a ref let go of it. It
-  protects commits that are held by their IDs alone: between `store` and `update_ref`, between
-  `fetch` and the merge of what it brought, during an upload, or while somebody reads on in the
-  history of a ref that has moved. Choose a minimum age longer than such pauses. With `0`, a commit
-  that no ref reaches can be gone at any moment; it can be stored again and has the same ID.
+- **What stays.** The histories of all refs and of `keep_commits` stay, with all that was merged
+  into them, and so does every commit younger than `min_age_seconds`, with its history. The age of a
+  commit counts from when it was last stored or fetched (also when it was there already), or from
+  when a ref let go of it. It protects commits that are held by their IDs alone: between `store` and
+  `update_ref`, between `fetch` and the merge of what it brought, during an upload, or while
+  somebody reads on in the history of a ref that has moved. Choose a minimum age longer than such
+  pauses. With `0`, a commit that no ref reaches can be gone at any moment; it can be stored again
+  and has the same ID.
 - **Others can read and write during a collection**, in all threads and processes and with any
   minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
   `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred
@@ -972,13 +988,16 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   delete the older commits. The version before the last `keep_last` commits becomes the root of a
   new history, with its content, message and time
   ([`without_history`](#endless-histories-without_history)). The last commits are made again on it
-  with their changes, messages and timestamps, and the ref moves to the new tip by
-  compare-and-swap; if another writer was faster, everything starts again on that writer's tip. A
-  commit ID covers the whole history, so all these commits have **new IDs**: no ID ever stands for
-  a history that is not there. Whoever works on the old history is cut off from the new one: a
-  `publish` based on it raises `LineageError`, and in a copy of the repository `pull` raises
-  `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until `gc`
-  deletes them, and as long as another ref reaches them.
+  with their changes, messages and timestamps, and the ref moves to the new tip by compare-and-swap;
+  if another writer was faster, everything starts again on that writer's tip. The last commits are
+  counted from parent to parent. Branches that began after the new root and were merged since are
+  made again, too, with their merges. A branch that began earlier belongs to the old history: the
+  commit that merged it keeps its changes and becomes an ordinary one, so that a collection can
+  delete the branch. A commit ID covers the whole history, so all these commits have **new IDs**: no
+  ID ever stands for a history that is not there. Whoever works on the old history is cut off from
+  the new one: a `publish` based on it raises `LineageError`, and in a copy of the repository `pull`
+  raises `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until
+  `gc` deletes them, and as long as another ref reaches them.
 - **To remove data for good**, for example a dataset committed by mistake: commit its removal,
   shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same
   in every copy of the repository. This deletes files and does not overwrite the storage they were
@@ -1023,22 +1042,23 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   accepts](format.md#replication-protocol)). A pickled `RemoteRepository` contains its token in
   plain text (a worker process could not use it otherwise), so keep such pickles as secret as the
   token, or create the object where it is used.
-- The server checks every object it receives exactly like a local repository (its content must
-  hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
-  under the same lock files as local writers, so local processes and remote clients can write to
-  one repository at the same time.
+- The server checks every object it receives exactly like a local repository (its content must hash
+  to its ID and decode, and the commits it builds on must be stored) and moves refs only by
+  fast-forward, under the same lock files as local writers, so local processes and remote clients
+  can write to one repository at the same time.
 - A transfer lists the source's history in pages of 16, 32, 64, ... commits, doubling up to 4096,
-  until it meets a commit the destination stores, then copies the missing commits, ancestors first,
-  in batches of at most 4096 objects. A listing that names a commit twice, or a page that ends
-  before it is full although commits follow, cannot be a history and raises `SnapshotFormatError`
-  at once; one transfer copies at most 2²⁴ (16,777,216) commits (`LimitExceededError`), so a source
-  whose listing never ends is given up. A batch read stops once it holds 64 MiB of objects, so its
-  last object can take it past 64 MiB; an upload stays within about 64 MiB, objects and their
-  framing included, and an object larger than that travels alone. Each page and each batch is a
-  request to the remote side, so the number of requests grows with the history copied: the first 9
-  pages list 8,176 commits and every further page 4,096, and copying takes at least one batch per
-  4,096 commits, more when the objects are large (a million missing commits take 252 pages and at
-  least 245 batches). The [protocol](format.md#replication-protocol) gives the exact rules.
+  until every line of descent has met a commit the destination stores, then copies the missing
+  commits, each after those it builds on, in batches of at most 4096 objects. A page that names a
+  commit twice, or ends before it is full although commits follow, cannot belong to a history and
+  raises `SnapshotFormatError` at once; one transfer copies at most 2²⁴ (16,777,216) commits
+  (`LimitExceededError`), so a source whose listing never ends is given up. A batch read stops once
+  it holds 64 MiB of objects, so its last object can take it past 64 MiB; an upload stays within
+  about 64 MiB, objects and their framing included, and an object larger than that travels alone.
+  Each page and each batch is a request to the remote side, so the number of requests grows with the
+  history copied: the first 9 pages list 8,176 commits and every further page 4,096, and copying
+  takes at least one batch per 4,096 commits, more when the objects are large (a million missing
+  commits take 252 pages and at least 245 batches). After merges, pages can overlap and there may be
+  a few more. The [protocol](format.md#replication-protocol) gives the exact rules.
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can

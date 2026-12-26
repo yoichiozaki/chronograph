@@ -186,9 +186,10 @@ files. Everybody else follows these rules:
 
 - An object is stored while a file exists under either name. A reader looks for `cdef…`, then for
   `cdef….trash`, and then once more for `cdef…`.
-- A writer first creates its temporary file, then makes sure that the commit its object or ref
-  builds on exists under its own name (if it is only in a `.trash` file, by storing it again,
-  ancestors first), and then renames the temporary file. If that is gone, the writer starts again.
+- A writer first creates its temporary file, then makes sure that the commits its object or ref
+  links to exist under their own names (one that is only in a `.trash` file it stores again, after
+  those that it links to itself), and then renames the temporary file. If that is gone, the writer
+  starts again.
 - Only a collection creates or deletes `.trash` files.
 
 So at every moment, and after a crash at any point, the whole history of every object that has its
@@ -197,27 +198,32 @@ file was last modified tells the age of an object: storing an object again, or m
 from it, sets that time to now.
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
-a *string* is a varint byte length followed by UTF-8 bytes.
+a *string* is a varint byte length followed by UTF-8 bytes. A change commit links to its parent, a
+merge commit (made by `merge`) to its parent and to the version that it merged. The **history** of a
+commit is everything that these links lead to: the commit itself, the history of its parent and, for
+a merge, the history of the merged version.
 
 | Field | Encoding |
 |---|---|
 | magic | 8 bytes, ASCII `CHRCOMIT` |
-| format | `u16` little-endian, `1` |
-| kind | 1 byte: `0` root commit, `1` change commit |
-| parent (change commits) | the parent's 32-byte commit ID |
+| format | `u16` little-endian: `1` for root and change commits, `2` for merge commits |
+| kind | 1 byte: `0` root commit, `1` change commit, `2` merge commit |
+| parent (change and merge commits) | the parent's 32-byte commit ID |
+| merged (merge commits) | the 32-byte commit ID of the version that was merged |
 | message | string |
 | timestamp | 1 byte `0` (none), or `1` followed by the zigzag-encoded timestamp |
-| root payload | varint length, then the [snapshot encoding](#layout) of the root version (`to_bytes`) |
-| change payload | the commit's net changes in seven sections, each a varint count followed by its entries in diff order (sorted as by `diff`): added nodes (string), removed nodes (string), added edges and removed edges (`u`, `v` as strings, then the weight as a varint), weight changes (`u`, `v`, old weight, new weight), node-attribute changes (node, key, old, new) and edge-attribute changes (`u`, `v`, key, old, new); an old or new attribute value is `0` (not set) or `1` followed by the value as in the snapshot format |
+| root payload (root commits) | varint length, then the [snapshot encoding](#layout) of the root version (`to_bytes`) |
+| change payload (change and merge commits) | the commit's net changes relative to its parent in seven sections, each a varint count followed by its entries in diff order (sorted as by `diff`): added nodes (string), removed nodes (string), added edges and removed edges (`u`, `v` as strings, then the weight as a varint), weight changes (`u`, `v`, old weight, new weight), node-attribute changes (node, key, old, new) and edge-attribute changes (`u`, `v`, key, old, new); an old or new attribute value is `0` (not set) or `1` followed by the value as in the snapshot format |
 
-The **commit ID** is the SHA-256 of the object. Because a change commit's object contains its
-parent's ID, the ID covers the whole history, and because the changes are net and sorted, it does
+The **commit ID** is the SHA-256 of the object. Because an object contains the IDs of the commits it
+links to, the ID covers the whole history, and because the changes are net and sorted, it does
 not depend on the order of the edits inside a commit. `Repository.load` rejects
 (`SnapshotFormatError`) an object it reads whose SHA-256 is not its file name, any violation of
-the encoding above (unknown magic, format, kind or presence byte, truncation, trailing bytes,
-invalid UTF-8 or values), a root whose content does not reproduce its message, timestamp and ID,
-and a change that does not apply to its parent, has a timestamp earlier than its parent's time
-or does not reproduce its ID. It reads only the
+the encoding above (unknown magic, format, kind or presence byte, a kind that does not belong to
+the format, truncation, trailing bytes, invalid UTF-8 or values), a root whose content does not
+reproduce its message, timestamp and ID, a change or merge that does not apply to its parent, has a
+timestamp earlier than its parent's time or does not reproduce its ID, and a history that has more
+than one root. It reads only the
 objects of commits its handle does not remember already (see
 [semantics](semantics.md#repositories)); a fresh handle reads the whole history. A ref file that
 does not hold a commit ID is reported the same way.
@@ -233,8 +239,9 @@ hex digits; *ID lists* are IDs one per line.
 |---|---|---|
 | `GET /refs` | | `200`: one `name id` line per ref, sorted by name |
 | `GET /refs/<name>` | | `200`: the commit ID and a newline; `404` `RefNotFound` |
-| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` |
-| `GET /chain/<id>/<limit>` | | `200`: `id` and up to `limit - 1` of its ancestors (`1 ≤ limit ≤ 4096`), newest first, one per line, then `next <id>` (the parent of the last one) unless the root was listed |
+| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit, whose history must hold the ref's, under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` |
+| `GET /chain/<id>/<limit>` | | `200`: up to `limit` commits (`1 ≤ limit ≤ 4096`) of the history of `id`, each on a line with the commits that it links to: `id`, `id parent` or `id parent merged`. `id` comes first, then those that it links to, then those that these link to, and so on, every commit once. There are fewer than `limit` only where the history ends |
+| `POST /chain/<limit>` | an ID list (at most `limit`) | `200`: the same for the histories of several commits together, which come first |
 | `POST /objects/has` | an ID list (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order, then a newline |
 | `POST /objects/batch` | an ID list (at most 4096) | `200`: the objects in order, each an 8-byte little-endian length and the object; once the objects sent total 64 MiB or more the rest is left out (at least one object is sent, and the last one sent can take the total past 64 MiB) |
 | `POST /objects` | objects, each a 32-byte binary commit ID, an 8-byte little-endian length and the object | `201` once every object is stored, in order |
@@ -243,15 +250,23 @@ hex digits; *ID lists* are IDs one per line.
 | `PUT /objects/<id>` | an object | `201` once stored |
 | `GET /healthz`, `HEAD /healthz` | | needs no token. `200` and `ok` if the server takes the request and can read its repository; `503` if it cannot, has no free connection or is shutting down |
 
-A received object must hash to its ID, decode as a commit object, and have its parent stored
-already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
+Every request of a client says which format of commit objects is the newest that it reads:
+`Chronograph-Object-Format: 2`. A client that does not say so (one of version 0.4) does not know
+merges. It gets the answer to `GET /chain` that it expects: `id` and up to `limit - 1` of its
+ancestors from parent to parent, one per line, then `next <id>` (the parent of the last one) unless
+the root was listed. In a history without merges that is everything, and the object of a merge it
+refuses as an unknown format. A server of version 0.4 always answers so, and clients that know
+merges understand it.
+
+A received object must hash to its ID, decode as a commit object, and have the commits that it links
+to stored already (or earlier in the same batch): `400` `InvalidFormat` or `404` `CommitNotFound`
 otherwise, and the object is not stored. Error replies are `text/plain`: the error kind on the
 first line and its fields on the following ones, which clients turn back into the same errors:
 
 | Status | First line | Cause |
 |---|---|---|
 | `400` | `BadRequest` | malformed HTTP: request line, header line or `Content-Length`, request line or headers over the limits below, a body shorter than declared, a `/chain` path without a limit or with a limit outside `1..=4096` |
-| `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one |
+| `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one, more IDs for a page of a history than it can list |
 | `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server, object headers on the server that lead round in circles |
 | `401` | `Unauthorized` | missing or wrong `Authorization: Bearer <token>` (with `WWW-Authenticate: Bearer`) |
 | `403` | `Forbidden` | `POST /refs/<name>`, `POST /objects` or `PUT /objects/<id>` with the token that allows reading only |
@@ -272,22 +287,27 @@ ref already holds changes nothing), so clients send a request again after `503` 
 connection that breaks before the response is complete, up to five attempts with pauses of 50,
 100, 200 and 400 ms.
 
-A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with `/chain` pages
-of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with `/objects/has` until it
-reaches a commit the destination stores (or the root). A page starts with the commit asked for and
-is full unless it ends at the root, and no commit comes twice; a client rejects any other listing,
-and one of more than 2²⁴ missing commits. It then copies the missing commits, ancestors first, in
-batches of at most 4096: each batch is read from the source by the rule of `/objects/batch` (the
-objects stop once they total 64 MiB or more) and written to the destination. A client writes with
-`POST /objects` requests of at most 4096 objects, adding an object while the body so far plus the
-object's bytes stays within 64 MiB (each object also takes 40 bytes of framing: its ID and its
-length); an object larger than that is sent alone, up to the 4 GiB body limit. One side of a
-transfer is local, so a fetch sends one `/chain` request per page and one `/objects/batch` request
-per batch, and a push one `/objects/has` request per page and at least one `POST /objects` request
-per batch. The number of requests therefore grows with the history copied: finding `n` missing
-commits takes 9 pages for the first 8,176 commits listed and one more page per further 4,096, and
-copying them takes at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million
-missing commits take 252 pages and at least 245 batches).
+A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with `/chain` pages of
+16, 32, 64, ... commits, doubling up to 4096, and checks each page with `/objects/has`. It does not
+go past a commit that the destination stores, because the history of that one is there, too, and
+ends when every line of descent has reached such a commit or the root. Each page begins where the
+ones before it ended. That is one commit (`GET /chain`) as long as there are no merges, and can be
+several afterwards (`POST /chain`). A client rejects a page that begins otherwise than asked for,
+names a commit twice or one that nothing on the page links to, or is not full although commits
+follow. It rejects a history that leads round in circles, one of more than 2²⁴ missing commits, and
+pages that go on repeating what others have shown. The missing commits are then copied, each after
+those that it links to, in batches of at most 4096: each batch is read from the source by the rule
+of `/objects/batch` (the objects stop once they total 64 MiB or more) and written to the
+destination. A client writes with `POST /objects` requests of at most 4096 objects, adding an object
+while the body so far plus the object's bytes stays within 64 MiB (each object also takes 40 bytes
+of framing: its ID and its length); an object larger than that is sent alone, up to the 4 GiB body
+limit. One side of a transfer is local, so a fetch sends one `/chain` request per page and one
+`/objects/batch` request per batch, and a push one `/objects/has` request per page and at least one
+`POST /objects` request per batch. The number of requests therefore grows with the history copied:
+finding `n` missing commits takes 9 pages for the first 8,176 commits listed and one more page per
+further 4,096, and copying them takes at least `⌈n / 4096⌉` batches, more when a batch reaches 64
+MiB first (a million missing commits take 252 pages and at least 245 batches). After merges the
+pages can overlap, so there may be more of them.
 
 Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
 them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that
@@ -349,3 +369,11 @@ identifies content but authenticates nothing.
   number; readers reject versions they do not know instead of guessing.
 - The encoding of a given content never changes within a format version, so stored bytes,
   hashes and deduplication keys stay valid across releases.
+- **Repositories.** The marker, and the objects and IDs of root and change commits, are those of
+  version 0.4. Merge commits have objects of format 2 since 0.5. Version 0.4 stored a merge as a
+  change commit, which does not tell what was merged. Such commits stay readable and keep their IDs;
+  the same merge made now has another ID.
+- Version 0.4 can share a repository as long as it holds no object of format 2. It refuses such an
+  object, and with it every version that builds on it, as an unsupported format
+  (`SnapshotFormatError`), over HTTP as well. So update every program that works on a repository or
+  on a copy of it before one of them stores a merge.
