@@ -447,7 +447,8 @@ weighted_only!(
     effective_graph_resistance
 );
 weighted_only!(
-    /// Kemeny's constant of the random walk on the graph.
+    /// Kemeny's constant of the random walk on the graph: the mean number of steps to a node drawn
+    /// from the stationary distribution, with a small relative error at any weight scale.
     kemeny_constant
 );
 

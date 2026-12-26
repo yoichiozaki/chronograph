@@ -565,16 +565,27 @@ pub fn communicability(snapshot: &Snapshot) -> Result<NodeMap<NodeMap<f64>>> {
     ))
 }
 
-/// Dense conductances of a connected undirected graph's edges (`1 / weight`, or 1), self-loops
-/// dropped, with node `ground` removed: node `order[i]` becomes index `i`. Returns the `k x k`
-/// conductances between the other nodes (row-major) and each one's conductance to `ground`.
-/// `InvalidArgument` for a zero resistance (weight 0) when `weighted`.
+/// The conductance of an edge by its weight: the inverse of the resistance that the weight is, or
+/// 1 unless `weighted`. `InvalidArgument` if some edge has no resistance (weight 0).
+fn conductances_of_resistors(g: &Frozen, weighted: bool) -> Result<impl Fn(u64) -> f64> {
+    if weighted && g.edge_list().iter().any(|&(u, v, w)| u != v && w == 0) {
+        return Err(Error::InvalidArgument(
+            "a zero resistance (weight 0) is not allowed".into(),
+        ));
+    }
+    Ok(move |w| if weighted { 1.0 / w as f64 } else { 1.0 })
+}
+
+/// Dense conductances of a connected undirected graph's edges (`conductance` of their weights),
+/// self-loops dropped, with node `ground` removed: node `order[i]` becomes index `i`. Returns the
+/// `k x k` conductances between the other nodes (row-major) and each one's conductance to
+/// `ground`.
 fn grounded_conductances(
     g: &Frozen,
-    weighted: bool,
+    conductance: impl Fn(u64) -> f64,
     ground: usize,
     order: &[usize],
-) -> Result<(Vec<f64>, Vec<f64>)> {
+) -> (Vec<f64>, Vec<f64>) {
     let k = order.len();
     let mut pos = vec![usize::MAX; g.n()];
     for (i, &v) in order.iter().enumerate() {
@@ -586,16 +597,7 @@ fn grounded_conductances(
         if u == v {
             continue;
         }
-        let x = if weighted {
-            if w == 0 {
-                return Err(Error::InvalidArgument(
-                    "a zero resistance (weight 0) is not allowed".into(),
-                ));
-            }
-            1.0 / w as f64
-        } else {
-            1.0
-        };
+        let x = conductance(w);
         if u == ground {
             to_ground[pos[v]] += x;
         } else if v == ground {
@@ -606,7 +608,7 @@ fn grounded_conductances(
             c[j * k + i] += x;
         }
     }
-    Ok((c, to_ground))
+    (c, to_ground)
 }
 
 /// Gaussian elimination of a grounded Laplacian `diag(s) - C` (`s_i` the sum of node `i`'s
@@ -667,54 +669,32 @@ pub fn resistance_distance(snapshot: &Snapshot, u: &str, v: &str, weighted: bool
         .filter(|&x| x != a && x != b)
         .chain([a])
         .collect();
-    let (mut c, mut to_ground) = grounded_conductances(&g, weighted, b, &order)?;
+    let conductance = conductances_of_resistors(&g, weighted)?;
+    let (mut c, mut to_ground) = grounded_conductances(&g, conductance, b, &order);
     let pivots = grounded_elimination(&mut c, &mut to_ground);
     Ok(1.0 / pivots[order.len() - 1])
 }
 
-/// Effective graph resistance (Kirchhoff index): the sum of resistance distances over all
-/// unordered pairs, `n * trace(M) - sum(M)` for the inverse `M` of the Laplacian grounded at
-/// the node with the largest total conductance, computed from the subtraction-free elimination
-/// of [`resistance_distance`] with nonnegative sums only (`O(n^3)`); infinite for a disconnected
-/// graph.
-pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
-    let g = snapshot.frozen();
-    require_undirected(&g)?;
-    require_nodes(&g, "the effective graph resistance")?;
-    if weak_components(&g).len() > 1 {
-        return Ok(f64::INFINITY);
-    }
-    let n = g.n();
-    let strength = |x: usize| -> f64 {
-        g.out(x)
-            .iter()
-            .zip(g.out_w(x))
-            .filter(|&(&y, _)| y as usize != x)
-            .map(|(_, &w)| {
-                if weighted && w > 0 {
-                    1.0 / w as f64
-                } else {
-                    1.0
-                }
-            })
-            .sum()
-    };
-    let ground = (0..n)
-        .map(|x| (x, strength(x)))
-        .fold((0, f64::NEG_INFINITY), |best, (x, s)| {
-            if s > best.1 { (x, s) } else { best }
-        })
-        .0;
-    let order: Vec<usize> = (0..n).filter(|&x| x != ground).collect();
+/// `sum a_i a_j R_ij` over the unordered pairs of nodes of a connected network, `R` the
+/// resistance distances for the given conductances and `a` nonnegative factors.
+///
+/// With `M` the inverse of the Laplacian grounded at a node, `R_ij = M_ii + M_jj - 2 M_ij`, so the
+/// sum is `sum(a) sum_i(a_i M_ii) - a^T M a`. Both terms are sums of nonnegative numbers from
+/// the subtraction-free elimination of [`resistance_distance`], and the second is at most
+/// `1 - a_ground / sum(a)` of the first: `ground` must have one of the largest factors, so that
+/// their difference loses a factor of `n` in accuracy at worst. `O(n^3)`.
+fn resistance_sum(g: &Frozen, conductance: impl Fn(u64) -> f64, a: &[f64], ground: usize) -> f64 {
+    let order: Vec<usize> = (0..g.n()).filter(|&x| x != ground).collect();
     let k = order.len();
-    let (mut c, mut to_ground) = grounded_conductances(&g, weighted, ground, &order)?;
+    let (mut c, mut to_ground) = grounded_conductances(g, conductance, ground, &order);
     let pivots = grounded_elimination(&mut c, &mut to_ground);
-    // M = Y^T D^-1 Y with Y = (I - N)^-1, lower triangular and nonnegative: trace(M) sums the
-    // squares of Y's entries and sum(M) the squares of its row sums, each over the pivots.
-    let mut trace = 0.0;
+    // M = Y^T D^-1 Y with Y = (I - N)^-1, lower triangular and nonnegative: the first term sums
+    // the squares of Y's entries and a^T M a the squares of its row sums, each over the pivots.
+    let mut diagonal = 0.0;
     let mut row_sums = vec![0.0; k];
     let mut y = vec![0.0; k];
     for q in 0..k {
+        let factor = a[order[q]];
         y[q] = 1.0;
         for i in q + 1..k {
             let mut x = 0.0;
@@ -724,12 +704,40 @@ pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result
             y[i] = x;
         }
         for l in q..k {
-            trace += y[l] * y[l] / pivots[l];
-            row_sums[l] += y[l];
+            diagonal += factor * y[l] * y[l] / pivots[l];
+            row_sums[l] += factor * y[l];
         }
     }
     let total: f64 = (0..k).map(|l| row_sums[l] * row_sums[l] / pivots[l]).sum();
-    Ok(n as f64 * trace - total)
+    a.iter().sum::<f64>() * diagonal - total
+}
+
+/// The first position of the largest number.
+fn largest(x: &[f64]) -> usize {
+    (1..x.len()).fold(0, |best, i| if x[i] > x[best] { i } else { best })
+}
+
+/// Effective graph resistance (Kirchhoff index): the sum of resistance distances over all
+/// unordered pairs, with a small relative error at any weight scale (one subtraction-free
+/// elimination, `O(n^3)`); infinite for a disconnected graph.
+pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
+    let g = snapshot.frozen();
+    require_undirected(&g)?;
+    require_nodes(&g, "the effective graph resistance")?;
+    if weak_components(&g).len() > 1 {
+        return Ok(f64::INFINITY);
+    }
+    let n = g.n();
+    let conductance = conductances_of_resistors(&g, weighted)?;
+    let strength: Vec<f64> = (0..n)
+        .map(|x| {
+            let edges = g.out(x).iter().zip(g.out_w(x));
+            let others = edges.filter(|&(&y, _)| y as usize != x);
+            others.map(|(_, &w)| conductance(w)).sum()
+        })
+        .collect();
+    let ones = vec![1.0; n];
+    Ok(resistance_sum(&g, conductance, &ones, largest(&strength)))
 }
 
 /// Kemeny's constant: the expected number of steps of a random walk to a target drawn from
@@ -737,45 +745,30 @@ pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result
 /// `D^-1/2 A D^-1/2` (weights as strengths when `weighted`). `NotConnected` unless the walk is
 /// irreducible: the graph must be connected, by edges of positive weight when `weighted` (a
 /// zero weight is a transition that never happens). A single node gives 0.
+///
+/// An eigenvalue close to 1 cannot be told from 1 in floating point, as in a walk that seldom
+/// leaves its heavy self-loops, so no eigenvalue is computed. A walk from `i` to `j` and back takes
+/// `sum(d) R_ij` steps on average, with `d` the total weights of the nodes and `R` the
+/// resistance distances for the weights as conductances; so the constant is
+/// `sum_{i<j} d_i d_j R_ij / sum(d)`, which the elimination of [`resistance_distance`] gives with a
+/// small relative error at any weight scale. `O(n^3)`.
 pub fn kemeny_constant(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     require_nodes(&g, "Kemeny's constant")?;
-    if weak_components(&g).len() > 1 {
-        return Err(not_connected(&g));
+    require_linked(&g, weighted)?;
+    if g.n() == 1 {
+        return Ok(0.0);
     }
-    let n = g.n();
-    if weighted && n > 1 {
-        // Search the walk's support: edges of positive weight between distinct nodes.
-        let mut seen = vec![false; n];
-        let mut stack = vec![0];
-        seen[0] = true;
-        let mut count = 1;
-        while let Some(v) = stack.pop() {
-            for (&u, &w) in g.out(v).iter().zip(g.out_w(v)) {
-                let u = u as usize;
-                if w > 0 && !seen[u] {
-                    seen[u] = true;
-                    count += 1;
-                    stack.push(u);
-                }
+    let d: Vec<f64> = (0..g.n())
+        .map(|v| {
+            if weighted {
+                g.out_w(v).iter().map(|&w| u128::from(w)).sum::<u128>() as f64
+            } else {
+                g.out(v).len() as f64
             }
-        }
-        if count < n {
-            return Err(Error::NotConnected(
-                "the edges of positive weight do not connect the graph".into(),
-            ));
-        }
-    }
-    let a = adjacency(&g, weighted);
-    let deg: Vec<f64> = (0..n).map(|i| a[i * n..(i + 1) * n].iter().sum()).collect();
-    let mut h = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let s = (deg[i] * deg[j]).sqrt();
-            h[i * n + j] = if s > 0.0 { a[i * n + j] / s } else { 0.0 };
-        }
-    }
-    let (vals, _) = symmetric_eigen(&h, n);
-    Ok(vals[..n - 1].iter().map(|&l| 1.0 / (1.0 - l)).sum())
+        })
+        .collect();
+    let steps = resistance_sum(&g, |w| weight(weighted, w), &d, largest(&d));
+    Ok(steps / d.iter().sum::<f64>())
 }

@@ -746,6 +746,89 @@ fn repeated_eigenvalues_have_one_fiedler_vector() {
     );
 }
 
+/// Two states that change with probability `1 / (w + 1)`: the walk waits `w + 1` steps on
+/// average, and half of the targets are the start. The eigenvalue `1 - 2 / (w + 1)` rounds to
+/// 1 beyond `w = 2^53`, which once made the constant infinite.
+#[test]
+fn kemeny_constant_of_sticky_walks_is_finite() {
+    for k in 0..64 {
+        let w = 1u64 << k;
+        let s = weighted(2, &[(0, 0, w), (1, 1, w), (0, 1, 1)]);
+        let want = (w as f64 + 1.0) / 2.0;
+        assert_close(kemeny_constant(&s, true).unwrap(), want, 1e-15);
+        // Two heavy pairs joined by a unit edge: by symmetry four hitting times.
+        let s = weighted(4, &[(0, 1, w), (1, 2, 1), (2, 3, w)]);
+        let edges = [(0, 1, w), (1, 2, 1), (2, 3, w)];
+        assert_close(
+            kemeny_constant(&s, true).unwrap(),
+            exact_kemeny(4, &edges),
+            1e-14,
+        );
+    }
+}
+
+/// Kemeny's constant from the hitting-time equations `h_i = 1 + sum_k p_ik h_k`, solved for every
+/// target in exact arithmetic. The start does not matter, which is checked as well.
+fn exact_kemeny(n: usize, edges: &[(usize, usize, u64)]) -> f64 {
+    let mut a = vec![vec![Rational::zero(); n]; n];
+    for &(u, v, w) in edges {
+        a[u][v] = Rational::from(w);
+        a[v][u] = Rational::from(w);
+    }
+    let degree: Vec<Rational> = a
+        .iter()
+        .map(|row| row.iter().fold(Rational::zero(), |sum, x| &sum + x))
+        .collect();
+    let total = degree.iter().fold(Rational::zero(), |sum, x| &sum + x);
+    let mut from = vec![Rational::zero(); n];
+    for target in 0..n {
+        // d_i h_i - sum_k a_ik h_k = d_i over the other nodes, with the right side as column n.
+        let mut m: Vec<Vec<Rational>> = (0..n)
+            .map(|i| {
+                let mut row: Vec<Rational> = a[i].iter().map(|x| -x).collect();
+                row[i] = &row[i] + &degree[i];
+                row.push(degree[i].clone());
+                row
+            })
+            .collect();
+        let others: Vec<usize> = (0..n).filter(|&i| i != target).collect();
+        for &p in &others {
+            for &i in &others {
+                if i != p {
+                    let factor = &m[i][p] / &m[p][p];
+                    for j in 0..=n {
+                        m[i][j] = &m[i][j] - &(&factor * &m[p][j]);
+                    }
+                }
+            }
+        }
+        let share = &degree[target] / &total;
+        for &i in &others {
+            from[i] = &from[i] + &(&share * &(&m[i][n] / &m[i][i]));
+        }
+    }
+    assert!(from.iter().all(|x| *x == from[0]), "{from:?}");
+    from[0].to_f64()
+}
+
+#[test]
+fn kemeny_constant_solves_the_hitting_time_equations_at_any_scale() {
+    let mut rng = Rng::new(285);
+    let mut solved = 0;
+    for round in 0..120 {
+        let n = 2 + round % 4;
+        let edges = mixed_edges(&mut rng, n);
+        let got = kemeny_constant(&weighted(n, &edges), true);
+        if parts(n, &edges).len() > 1 {
+            assert!(matches!(got, Err(Error::NotConnected(_))));
+            continue;
+        }
+        solved += 1;
+        assert_close(got.unwrap(), exact_kemeny(n, &edges), 1e-13);
+    }
+    assert!(solved > 40, "{solved}");
+}
+
 /// The coordinates of a disconnected graph are the components: 0 is a repeated eigenvalue.
 #[test]
 fn spectral_layout_separates_components() {

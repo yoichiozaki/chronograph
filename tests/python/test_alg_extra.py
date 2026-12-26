@@ -485,6 +485,26 @@ class HashingTests(OracleCase):
         self.assertEqual(alg.weisfeiler_lehman_graph_hash(s), alg.weisfeiler_lehman_graph_hash(t))
 
 
+def hitting_time_constant(n: int, edges: list[tuple[int, int, int]]) -> Fraction:
+    """Kemeny's constant from the exact mean hitting times h_i = 1 + sum_k p_ik h_k of every
+    target, weighted by the stationary distribution, for a walk from node 0."""
+    a = [[Fraction(0)] * n for _ in range(n)]
+    for i, j, w in edges:
+        a[i][j] = a[j][i] = Fraction(w)
+    degree = [sum(row, Fraction(0)) for row in a]
+    total = Fraction(0)
+    for target in range(1, n):
+        others = [i for i in range(n) if i != target]
+        m = {i: [(degree[i] if i == j else 0) - a[i][j] for j in range(n)] + [degree[i]] for i in others}
+        for p in others:
+            for i in others:
+                if i != p:
+                    f = m[i][p] / m[p][p]
+                    m[i] = [x - f * y for x, y in zip(m[i], m[p], strict=True)]
+        total += degree[target] / sum(degree) * m[0][n] / m[0][0]
+    return total
+
+
 class SpectralTests(unittest.TestCase):
     def cases(self) -> list[cg.Snapshot]:
         out = [gen.petersen_graph(), gen.path_graph(7), gen.star_graph(5), gen.karate_club_graph(weighted=True)]
@@ -625,6 +645,23 @@ class SpectralTests(unittest.TestCase):
                 vals = jacobi_eigenvalues(h)
                 want = sum(1 / (1 - x) for x in vals[:-1])
                 self.assertAlmostEqual(alg.kemeny_constant(s, weighted=weighted), want, places=7)
+
+    def test_kemeny_constant_solves_the_hitting_time_equations(self) -> None:
+        # A walk that stays with probability w / (w + 1): the eigenvalue rounds to 1.
+        for k in range(64):
+            w = 2**k
+            s = cg.from_edges([("a", "a", w), ("b", "b", w), ("a", "b", 1)], directed=False)
+            self.assertEqual(alg.kemeny_constant(s, weighted=True), (w + 1) / 2)
+        rng = random.Random(285)
+        for _ in range(40):
+            # Two groups of heavy edges and loops, joined by a light edge.
+            n = rng.randint(3, 6)
+            heavy = [2 ** rng.randint(40, 63) + rng.randint(0, 9) for _ in range(20)]
+            edges = [(i, j, rng.choice(heavy)) for i in range(n) for j in range(i, n) if (i < n // 2) == (j < n // 2)]
+            edges.append((0, n - 1, rng.randint(1, 5)))
+            s = cg.from_edges([(f"v{i}", f"v{j}", w) for i, j, w in edges], directed=False)
+            want = hitting_time_constant(n, edges)
+            self.assertAlmostEqual(alg.kemeny_constant(s, weighted=True) / float(want), 1.0, places=12)
 
     def test_light_edges_keep_their_effect_next_to_heavy_ones(self) -> None:
         # a - b - c - d with weights w, 1, w: the second eigenvalue is 2w / (w + 1 + sqrt(w^2 + 1)),

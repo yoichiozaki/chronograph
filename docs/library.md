@@ -240,7 +240,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `efficiency`, `global_efficiency`, `local_efficiency` | Inverse distances (hops) | `O(n m)`, local: `O(Σ d(v) m)` |
 | `neighborhood_function`, `effective_diameter` | Exact BFS from every node, or HyperANF (HyperLogLog counters, seeded) | exact `O(n m)`; HyperANF `O(2^log2m · m · diameter)` |
 | `resistance_distance`, `effective_graph_resistance` | Gaussian elimination of the grounded Laplacian without subtractions (the star-mesh transform), so results keep a small relative error at any weight scale | `O(n^3)` |
-| `kemeny_constant` | Eigenvalues of `D^-1/2 A D^-1/2` from a dense eigen-decomposition | `O(n^3)` |
+| `kemeny_constant` | `Σ d(u) d(v) R(u, v) / Σ d(v)` over the pairs of nodes, with the total weights `d` and the resistance distances `R` for the weights as conductances, from the same elimination. An eigenvalue formula would subtract from 1 what rounding cannot tell from 1 when the walk seldom leaves a node or a group | `O(n^3)` |
 
 ## Components and connectivity
 
