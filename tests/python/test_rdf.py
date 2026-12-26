@@ -232,6 +232,8 @@ class Mapping(unittest.TestCase):
         rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", weight=2), "weight")
         rejected(lambda w: w.add_parallel_edge(EX + "a", EX + "b", key="no IRI"), "no IRI")
         rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", attrs={"tags": ["x"]}), "tags")
+        reifies = rdf.RDF + "reifies"
+        rejected(lambda w: w.set_parallel_edge(EX + "a", EX + "b", EX + "p", attrs={reifies: 1}), "reserved")
         rejected(lambda w: w.add_parallel_edge(label, EX + "b", key=EX + "p"), "subject")
         simple = cg.Graph(directed=True)
         simple.add_nodes(["http://a", "http://b"])

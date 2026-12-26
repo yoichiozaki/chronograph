@@ -364,6 +364,48 @@ fn snapshots_rdf_cannot_represent_are_rejected_with_a_reason() {
 }
 
 #[test]
+fn the_property_of_reifiers_is_no_attribute_key() {
+    let annotated = |key: &str| {
+        let mut g = multigraph();
+        g.add_nodes([ex("a"), ex("b")]).unwrap();
+        g.add_parallel_edge(
+            &ex("a"),
+            &ex("b"),
+            Some(&ex("p")),
+            1,
+            [(key, Value::from("note"))],
+        )
+        .unwrap();
+        g.commit("")
+    };
+    // Every other absolute IRI is the key of an attribute, also in the same namespace.
+    for key in [
+        rdf::RDF_TYPE,
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies2",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#Reifies",
+    ] {
+        assert_round_trips(&annotated(key));
+    }
+    // The reifier would have two values of rdf:reifies, which are not read as an annotation.
+    let s = annotated(RDF_REIFIES);
+    let mut errors: Vec<Error> = [
+        Format::NTriples,
+        Format::NQuads,
+        Format::Turtle,
+        Format::TriG,
+    ]
+    .iter()
+    .map(|&f| rdf::serialize(&s, f, &Prefixes::new()).unwrap_err())
+    .collect();
+    errors.push(rdf::to_dataset(&s).unwrap_err());
+    errors.push(rdf::canonicalize(&s, &CanonicalOptions::default()).unwrap_err());
+    for e in errors {
+        let e = e.to_string();
+        assert!(e.contains(&ex("p")) && e.contains("is reserved"), "{e}");
+    }
+}
+
+#[test]
 fn snapshots_built_with_the_graph_api_round_trip() {
     let mut g = multigraph();
     let (a, b, lit) = (ex("a"), "_:b1", "\"Grüße\\n\"@de");

@@ -284,7 +284,9 @@ Versioned knowledge graphs, live queries and exact optimization
   blank node whose brackets would take a triple term beyond the limit of 64 levels gets its label.
   The level that an annotation adds counts, when reading and when writing. `rdf.parse_dataset` keeps
   every blank node label of a document: `[]` could take the label `_:g0` before the document used it,
-  and the node that the document called `_:g0` got another one.
+  and the node that the document called `_:g0` got another one. An edge attribute with the key
+  `rdf:reifies` is refused with the reason: it was written, but read back as separate triples, also by
+  an unrelated SPARQL update.
 
 ## 0.4.0 — unreleased
 

@@ -125,14 +125,17 @@ lexical forms as value objects. When a snapshot is written, edge attributes beco
 again (with reifier labels `r` and 32 hexadecimal digits derived from the triple, so writing is
 deterministic), and the rules above apply in reverse: a key is an absolute IRI or a name for the
 attribute namespace, and a value must be one of the forms in the table. Lists, other maps, NaN
-payloads and values that are not in normal form are rejected.
+payloads and values that are not in normal form are rejected, and so is the key `rdf:reifies`,
+which links the reifier to the triple: to say something else with it, add a reifier with its
+triples instead of the attribute.
 
 **Rejected snapshots.** `serialize` and `canonicalize` reject (`GraphKindError` or
 `InvalidValueError`, with the reason) snapshots that are not directed multigraphs, node
 attributes, isolated nodes, weights other than 1, keys that are not predicate IRIs (or
 `predicate graph` pairs), literal or triple-term subjects, node IDs that are not canonical terms,
-attribute values without a literal form, attributes on a triple whose object already nests 64
-levels of triple terms (the reifier would need one more), and named graphs in N-Triples or Turtle.
+attribute values without a literal form, the attribute key `rdf:reifies`, attributes on a triple
+whose object already nests 64 levels of triple terms (the reifier would need one more), and named
+graphs in N-Triples or Turtle.
 Nothing is ever dropped silently.
 
 **Blank nodes.** Blank node labels are local to a document, so the parser replaces them with

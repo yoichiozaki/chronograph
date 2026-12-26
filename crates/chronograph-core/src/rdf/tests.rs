@@ -86,6 +86,18 @@ fn annotations_that_would_lose_values_stay_triples() {
 }
 
 #[test]
+fn attributes_that_would_not_fold_back_are_rejected() {
+    // The reifier of the triple would relate to two things.
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["http://ex/a", "http://ex/b"]).unwrap();
+    let attrs = [(RDF_REIFIES, crate::Value::from("note"))];
+    g.add_parallel_edge("http://ex/a", "http://ex/b", Some("http://ex/p"), 1, attrs)
+        .unwrap();
+    let e = to_dataset(&g.commit("")).unwrap_err();
+    assert!(e.to_string().contains("is reserved"), "{e}");
+}
+
+#[test]
 fn reimports_remove_dropped_triples_between_kept_nodes() {
     let v1 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n<http://ex/s> <http://ex/q> <http://ex/o> .\n";
     let v2 = "<http://ex/s> <http://ex/p> <http://ex/o> .\n";

@@ -54,8 +54,15 @@ pub(crate) fn iri_to_key(property: &str) -> String {
 }
 
 /// The annotation property of an attribute key: the key itself if it is an absolute IRI,
-/// otherwise the key percent-encoded in [`ATTRIBUTE_NAMESPACE`].
+/// otherwise the key percent-encoded in [`ATTRIBUTE_NAMESPACE`]. Keys that [`fold`] would not
+/// read back are rejected.
 pub(crate) fn key_to_iri(key: &str) -> Result<String> {
+    if key == RDF_REIFIES {
+        return Err(invalid(format!(
+            "attribute key {key:?} is reserved: rdf:reifies links the reifier of an annotation to \
+             its triple; add a reifier of your own with its triples instead of the attribute"
+        )));
+    }
     if iri::is_absolute(key) {
         let short = key
             .strip_prefix(ATTRIBUTE_NAMESPACE)

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Error, Graph, Snapshot};
+use chronograph_core::{Error, Graph, Snapshot, Value};
 
 const EX: &str = "http://example.org/";
 
@@ -707,6 +707,27 @@ fn a_failing_update_changes_nothing() {
         &UpdateOptions::default(),
     )
     .unwrap();
+    // An attribute that no annotation can stand for is refused, not turned into triples.
+    let pending = || {
+        let mut g = base.branch();
+        let (flu, virus) = ("http://example.org/flu", "http://example.org/virus");
+        let attrs = [(rdf::RDF_REIFIES, Value::from("note"))];
+        g.set_parallel_edge(flu, virus, "http://example.org/causedBy", 1, attrs)
+            .unwrap();
+        g
+    };
+    let mut g = pending();
+    let e = sparql::update(
+        &mut g,
+        "INSERT DATA { [] <http://example.org/p> 2 }",
+        &UpdateOptions::default(),
+    );
+    assert!(e.unwrap_err().to_string().contains("is reserved"));
+    let after = g.commit("after");
+    let expected = pending().commit("expected");
+    assert_eq!(after.content_digest(), expected.content_digest());
+    let e = sparql::query(&after, "SELECT * { ?s ?p ?o }", &QueryOptions::default());
+    assert!(e.unwrap_err().to_string().contains("is reserved"));
 }
 
 #[test]

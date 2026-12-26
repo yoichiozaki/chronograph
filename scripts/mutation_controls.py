@@ -685,6 +685,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "an attribute with the key rdf:reifies is written, and read back as triples",
+        RDF_MAPPING,
+        "    if key == RDF_REIFIES {",
+        "    if false {",
+        "rdf::tests::attributes_that_would_not_fold_back_are_rejected",
+        target="lib",
+    ),
+    Mutation(
         "a re-import keeps the triples a release dropped between nodes that stay",
         RDF_MAPPING,
         "removed_records.push((u, v, k.clone()));",
