@@ -80,9 +80,11 @@ SHACL Core is implemented in full:
   says (SHACL instances of `sh:NodeShape` or `sh:PropertyShape`, subjects of targets and of
   constraint parameters, and the shapes other shapes refer to). Shapes without targets are
   validated only when another shape refers to them.
-- **Paths.** Predicate, inverse (`sh:inversePath`), sequence (an RDF list), alternative
-  (`sh:alternativePath`), `sh:zeroOrMorePath`, `sh:oneOrMorePath` and `sh:zeroOrOnePath`, nested
-  in any way.
+- **Paths.** Predicate, inverse (`sh:inversePath`), sequence (an RDF list of at least two paths),
+  alternative (`sh:alternativePath` with a list of at least two), `sh:zeroOrMorePath`,
+  `sh:oneOrMorePath` and `sh:zeroOrOnePath`, nested in any way. The blank node of an operator has
+  that triple and no other, so a path never reads in two ways; the blank node of a sequence may
+  have more, which are ignored.
 - **Every Core constraint component**, with severities (`sh:severity`, `sh:Violation` by default),
   messages (`sh:message`, copied into every result of the shape) and `sh:deactivated`:
 
@@ -273,8 +275,9 @@ patterns and texts.
   the validation of the candidates: tiny for a change that few focus nodes depend on, and as
   large as the number of focus nodes that read the changed triples — a node that thousands of
   others refer to, or a class whose hierarchy changes.
-- Recursive shapes are rejected, and so are shapes nested more than 256 levels deep;
-  SHACL-SPARQL is not implemented, and `sh:datatype` checks the lexical forms of the XSD
+- Recursive shapes are rejected, and so are shapes nested more than 256 levels deep and paths
+  nested more than 64 levels deep or of more than 10,000 steps (nodes that a path uses twice count
+  twice); SHACL-SPARQL is not implemented, and `sh:datatype` checks the lexical forms of the XSD
   datatypes the RDF module knows (see above).
 - On 131,364 triples (20,000 people and 50 organizations against four shapes with classes,
   patterns, ranges, a sequence and an inverse path), a fresh validation took 176 ms; inserting or

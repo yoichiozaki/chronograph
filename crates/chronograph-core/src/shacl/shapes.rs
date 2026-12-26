@@ -49,14 +49,18 @@ impl Triples {
         t
     }
 
+    /// The triples with subject `s` as `(predicate, object)`, sorted.
+    pub(crate) fn triples_of(&self, s: &str) -> &[(Arc<str>, Arc<str>)] {
+        self.out.get(s).map_or(&[], Vec::as_slice)
+    }
+
     /// The objects of `(s, p, ?)`, sorted.
     pub(crate) fn objects(&self, s: &str, p: &str) -> Vec<Arc<str>> {
-        self.out.get(s).map_or_else(Vec::new, |v| {
-            v.iter()
-                .filter(|(q, _)| &**q == p)
-                .map(|(_, o)| o.clone())
-                .collect()
-        })
+        self.triples_of(s)
+            .iter()
+            .filter(|(q, _)| &**q == p)
+            .map(|(_, o)| o.clone())
+            .collect()
     }
 
     /// The subjects of `(?, p, o)`, sorted.
@@ -372,7 +376,7 @@ impl Compiler<'_> {
             messages.push(m);
         }
         let path = match self.one(node, PATH)? {
-            Some(p) => Some(Arc::new(path::parse(g, &p, 0)?)),
+            Some(p) => Some(Arc::new(path::parse(g, &p).map_err(|e| invalid(node, e))?)),
             None => None,
         };
         let targets = targets(g, node)?;

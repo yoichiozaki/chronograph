@@ -269,6 +269,13 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **SHACL reads a shapes graph as the Recommendation's syntax rules do** ([SHACL](docs/shacl.md)) and
+  refuses the others with the shape and the reason, instead of validating something else. Property
+  paths: a sequence or an alternative needs two members, and the blank node of a path operator has
+  no other triples.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

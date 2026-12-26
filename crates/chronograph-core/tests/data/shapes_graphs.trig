@@ -1,0 +1,92 @@
+# Shapes graphs that are well-formed or not, one named graph each, for the tests of the SHACL
+# compiler (`tests/shacl.rs`) and their comparison with pyshacl (`tests/python/test_shacl.py`).
+# The local names start with the syntax rule of Appendix B of the SHACL Recommendation (20 July
+# 2017) that a graph follows or breaks.
+#
+# ok:      well-formed.
+# ill:     ill-formed, and the W3C's shapes graph for shapes graphs ("SHACL for SHACL", vendored
+#          as tests/data/shacl/core/complex/shacl-shacl-data-shapes.ttl) finds it too.
+# beyond:  rejected for a rule that the W3C's shapes graph does not check.
+
+@prefix ok: <http://example.org/well-formed/> .
+@prefix ill: <http://example.org/ill-formed/> .
+@prefix beyond: <http://example.org/beyond/> .
+@prefix ex: <http://example.org/> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+# Property paths (section 2.3.1).
+
+ok:path-nested {
+    ex:S sh:targetNode ex:x ; sh:minCount 1 ;
+        sh:path ( ex:p [ sh:alternativePath ( ex:q ( ex:r [ sh:inversePath ex:s ] ) ) ] ) .
+}
+ok:path-operators-nested {
+    ex:S sh:targetNode ex:x ; sh:minCount 1 ;
+        sh:path [ sh:inversePath ( [ sh:zeroOrOnePath [ sh:oneOrMorePath ex:p ] ] [ sh:zeroOrMorePath ex:q ] ) ] .
+}
+ok:path-sequence-with-other-triples {
+    ex:S sh:targetNode ex:x ; sh:minCount 1 ;
+        sh:path [ rdf:first ex:p ; rdf:rest ( ex:q ) ; rdfs:comment "a list" ; sh:inversePath ex:r ] .
+}
+ok:path-shared-node {
+    ex:S sh:targetNode ex:x ; sh:minCount 1 ; sh:path ( _:inverse _:inverse ) .
+    _:inverse sh:inversePath ex:p .
+}
+ok:path-unused {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    _:one sh:alternativePath ( ex:p ) .
+    _:loop sh:zeroOrMorePath _:loop .
+}
+ill:path-sequence-of-one { ex:S sh:targetNode ex:x ; sh:path ( ex:p ) ; sh:minCount 1 . }
+ill:path-sequence-of-one-with-operator {
+    ex:S sh:targetNode ex:x ; sh:minCount 1 ;
+        sh:path [ rdf:first ex:p ; rdf:rest () ; sh:inversePath ex:p ] .
+}
+ill:path-sequence-unterminated {
+    ex:S sh:targetNode ex:x ; sh:minCount 1 ;
+        sh:path [ rdf:first ex:p ; rdf:rest [ rdf:first ex:q ] ] .
+}
+ill:path-sequence-member { ex:S sh:targetNode ex:x ; sh:path ( ex:p [ ex:q ex:r ] ) ; sh:minCount 1 . }
+ill:path-sequence-nested-of-one {
+    ex:S sh:targetNode ex:x ; sh:path ( ex:p [ sh:zeroOrMorePath ( ex:q ) ] ) ; sh:minCount 1 .
+}
+ill:path-alternative-of-one {
+    ex:S sh:targetNode ex:x ; sh:path [ sh:alternativePath ( ex:p ) ] ; sh:minCount 1 .
+}
+ill:path-alternative-empty {
+    ex:S sh:targetNode ex:x ; sh:path [ sh:alternativePath () ] ; sh:minCount 1 .
+}
+ill:path-alternative-no-list {
+    ex:S sh:targetNode ex:x ; sh:path [ sh:alternativePath ex:p ] ; sh:minCount 1 .
+}
+ill:path-inverse-and-zero-or-more {
+    ex:S sh:targetNode ex:x ; sh:path [ sh:inversePath ex:p ; sh:zeroOrMorePath ex:q ] ; sh:minCount 1 .
+}
+ill:path-inverse-with-comment {
+    ex:S sh:targetNode ex:x ; sh:path [ sh:inversePath ex:p ; rdfs:comment "x" ] ; sh:minCount 1 .
+}
+ill:path-one-or-more-twice {
+    ex:S sh:targetNode ex:x ; sh:path [ sh:oneOrMorePath ex:p , ex:q ] ; sh:minCount 1 .
+}
+ill:path-metarule-no-operator { ex:S sh:targetNode ex:x ; sh:path [ ex:p ex:q ] ; sh:minCount 1 . }
+ill:path-metarule-literal { ex:S sh:targetNode ex:x ; sh:path "p" ; sh:minCount 1 . }
+ill:SHACL-list-cycle {
+    ex:S sh:targetNode ex:x ; sh:path _:a ; sh:minCount 1 .
+    _:a rdf:first ex:p ; rdf:rest _:b .
+    _:b rdf:first ex:q ; rdf:rest _:a .
+}
+ill:SHACL-list-nil-with-a-member {
+    ex:S sh:targetNode ex:x ; sh:path ( ex:p ex:q ) ; sh:minCount 1 .
+    rdf:nil rdf:first ex:r .
+}
+beyond:path-non-recursive {
+    ex:S sh:targetNode ex:x ; sh:path _:loop ; sh:minCount 1 .
+    _:loop sh:inversePath _:loop .
+}
+beyond:path-non-recursive-in-a-list {
+    ex:S sh:targetNode ex:x ; sh:path _:loop ; sh:minCount 1 .
+    _:loop sh:zeroOrOnePath ( ex:p _:loop ) .
+}

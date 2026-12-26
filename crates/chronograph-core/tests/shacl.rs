@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use chronograph_core::rdf::{self, Format, ParseOptions};
+use chronograph_core::rdf::{self, Dataset, Format, ParseOptions, Quad};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy};
 
@@ -693,6 +693,67 @@ fn results_carry_paths_severities_and_messages() {
         view.quads_with_predicate(&sh("conforms"))[0].object(),
         "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
     );
+}
+
+/// The named graphs of `tests/data/shapes_graphs.trig` by their names (`"ok/..."`, `"ill/..."`
+/// or `"beyond/..."`, see the file), each as the default graph of a dataset of its own.
+fn syntax_cases() -> Vec<(String, Dataset)> {
+    let text = include_str!("data/shapes_graphs.trig");
+    let all = rdf::parse_dataset(text, Format::TriG, None).expect("the cases");
+    all.graph_names()
+        .into_iter()
+        .map(|name| {
+            let local = name.as_iri().and_then(|i| i.strip_prefix(EX)).unwrap();
+            let local = local
+                .replace("well-formed/", "ok/")
+                .replace("ill-formed/", "ill/");
+            let quads = all.quads().iter().filter(|q| q.graph() == Some(name));
+            let graph = quads.map(|q| {
+                let (s, p, o) = (q.subject(), q.predicate(), q.object());
+                Quad::new(s.clone(), p.clone(), o.clone(), None).unwrap()
+            });
+            (local, Dataset::from_quads(graph))
+        })
+        .collect()
+}
+
+#[test]
+fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
+    // The W3C's shapes graph for shapes graphs states most of the rules independently.
+    let w3c = include_str!("data/shacl/core/complex/shacl-shacl-data-shapes.ttl");
+    let w3c = Shapes::parse(w3c, Format::Turtle, None).unwrap();
+    let cases = syntax_cases();
+    for (name, case) in &cases {
+        let snapshot = rdf::from_dataset(case, None, name).unwrap();
+        let report = Validator::build(&snapshot, &w3c).unwrap();
+        assert_eq!(report.conforms(), !name.starts_with("ill/"), "{name}");
+        for compiled in [Shapes::from_dataset(case), Shapes::from_snapshot(&snapshot)] {
+            match compiled {
+                Ok(_) => assert!(name.starts_with("ok/"), "{name} is accepted"),
+                Err(e) => {
+                    assert!(!name.starts_with("ok/"), "{name}: {e}");
+                    assert!(matches!(e, Error::InvalidArgument(_)), "{name}: {e}");
+                    assert!(e.to_string().contains(&ex("S")), "{name}: {e}");
+                }
+            }
+        }
+    }
+    let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
+    assert_eq!((count("ok/"), count("ill/"), count("beyond/")), (5, 15, 2));
+}
+
+#[test]
+fn a_path_that_grows_without_bound_is_refused() {
+    // Every level refers to the next one twice: 30 levels describe a path of 2^30 steps.
+    let levels: String = (0..30)
+        .map(|i| format!("_:p{i} sh:inversePath ( _:p{0} _:p{0} ) .\n", i + 1))
+        .collect();
+    let ttl = format!(
+        "{PREFIXES}{levels} _:p30 sh:inversePath ex:p .
+         ex:S sh:targetNode ex:x ; sh:path _:p0 ; sh:minCount 1 ."
+    );
+    let e = Shapes::parse(&ttl, Format::Turtle, None).unwrap_err();
+    assert!(e.to_string().contains("more than 10000 steps"), "{e}");
 }
 
 #[test]
