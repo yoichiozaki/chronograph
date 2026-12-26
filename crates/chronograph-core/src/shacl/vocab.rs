@@ -103,6 +103,10 @@ sh! {
     IN_COMPONENT = "InConstraintComponent";
 }
 
+/// The RDF terms `true` and `false`.
+pub(crate) const TRUE: &str = "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+pub(crate) const FALSE: &str = "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>";
+
 pub(crate) const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 pub(crate) const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
@@ -142,6 +146,46 @@ pub(crate) const PARAMETERS: &[&str] = &[
     IGNORED_PROPERTIES,
     HAS_VALUE,
     IN,
+];
+
+/// The properties of which a shape has at most one value (the `-maxCount` rules of Appendix B of
+/// the Recommendation, and `multiple-parameters` for the parameters of a component that has
+/// several). Each value of the others declares a constraint of its own.
+pub(crate) const SINGLE_VALUED: &[&str] = &[
+    PATH,
+    SEVERITY,
+    DEACTIVATED,
+    DATATYPE,
+    NODE_KIND,
+    MIN_COUNT,
+    MAX_COUNT,
+    MIN_EXCLUSIVE,
+    MIN_INCLUSIVE,
+    MAX_EXCLUSIVE,
+    MAX_INCLUSIVE,
+    MIN_LENGTH,
+    MAX_LENGTH,
+    PATTERN,
+    FLAGS,
+    LANGUAGE_IN,
+    UNIQUE_LANG,
+    QUALIFIED_VALUE_SHAPE,
+    QUALIFIED_MIN_COUNT,
+    QUALIFIED_MAX_COUNT,
+    QUALIFIED_VALUE_SHAPES_DISJOINT,
+    CLOSED,
+    IGNORED_PROPERTIES,
+    IN,
+];
+
+/// The parameters that a node shape cannot have (the `-scope` rules of Appendix B).
+pub(crate) const PROPERTY_SHAPES_ONLY: &[&str] = &[
+    MIN_COUNT,
+    MAX_COUNT,
+    UNIQUE_LANG,
+    LESS_THAN,
+    LESS_THAN_OR_EQUALS,
+    QUALIFIED_VALUE_SHAPE,
 ];
 
 /// The target predicates.

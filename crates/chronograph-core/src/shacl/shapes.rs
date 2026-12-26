@@ -8,7 +8,7 @@ use super::path::{self, Automaton, Path, Step, read_list};
 use super::vocab::*;
 use crate::error::{Error, Result};
 use crate::rdf::xsd;
-use crate::rdf::{RDF_TYPE, TermRef};
+use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
 use crate::regex::Regex;
 
 /// Pairs of node IDs by node ID: `(predicate, object)` by subject, `(predicate, subject)` by
@@ -231,24 +231,24 @@ fn is_resource(id: &str) -> bool {
     !id.starts_with('"') && !id.starts_with("<<(")
 }
 
-/// A non-negative integer parameter (values beyond `u64` saturate: no count reaches them).
+/// A non-negative `xsd:integer` parameter (values beyond `u64` saturate: no count reaches them).
 fn count(node: &str, param: &str, value: &str) -> Result<u64> {
     let bad = || {
         invalid(
             node,
-            format!("the value {value} of <{param}> is not a non-negative integer"),
+            format!("the value {value} of <{param}> is not a non-negative integer (xsd:integer)"),
         )
     };
     let (lexical, datatype) = literal_parts(value).ok_or_else(bad)?;
     match xsd::parse(&lexical, &datatype) {
-        Some(Ok(xsd::Value::Integer(d))) if !d.is_negative() => {
+        Some(Ok(xsd::Value::Integer(d))) if !d.is_negative() && datatype == xsd::INTEGER => {
             Ok(d.canonical().parse::<u64>().unwrap_or(u64::MAX))
         }
         _ => Err(bad()),
     }
 }
 
-/// A boolean parameter: SHACL activates `sh:uniqueLang`, `sh:closed`, `sh:deactivated` and
+/// A boolean parameter: SHACL activates `sh:uniqueLang`, `sh:closed` and
 /// `sh:qualifiedValueShapesDisjoint` only with the term `true`, so `"1"^^xsd:boolean` is
 /// false (W3C test uniqueLang-002); a value that is no boolean is an error.
 fn boolean(node: &str, param: &str, value: &str) -> Result<bool> {
@@ -287,6 +287,9 @@ fn iri(node: &str, param: &str, value: &Arc<str>) -> Result<Arc<str>> {
 
 struct Compiler<'g> {
     g: &'g Triples,
+    /// The SHACL instances of `sh:NodeShape` and of `sh:PropertyShape`.
+    node_shapes: BTreeSet<Arc<str>>,
+    property_shapes: BTreeSet<Arc<str>>,
     shapes: Vec<Shape>,
     ids: HashMap<Arc<str>, ShapeId>,
     /// Shapes being compiled (for recursion), in order.
@@ -355,11 +358,48 @@ impl Compiler<'_> {
         Ok(id)
     }
 
+    /// Checks that `node` is either a node shape or a property shape, with no more values than
+    /// allowed and only parameters of its kind.
+    fn check_kind(&self, node: &Arc<str>) -> Result<()> {
+        for p in SINGLE_VALUED {
+            self.one(node, p)?;
+        }
+        if !self.g.objects(node, PATH).is_empty() {
+            if self.node_shapes.contains(node) {
+                return Err(invalid(node, "it is a sh:NodeShape, but it has an sh:path"));
+            }
+            return Ok(());
+        }
+        if self.property_shapes.contains(node) {
+            return Err(invalid(
+                node,
+                "it is a sh:PropertyShape, but it has no sh:path",
+            ));
+        }
+        for p in PROPERTY_SHAPES_ONLY {
+            if !self.g.objects(node, p).is_empty() {
+                return Err(invalid(
+                    node,
+                    format!("only property shapes have <{p}>, and it has no sh:path"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn compile(&mut self, node: &Arc<str>) -> Result<Shape> {
         let g = self.g;
+        self.check_kind(node)?;
         let deactivated = match self.one(node, DEACTIVATED)? {
-            Some(v) => boolean(node, DEACTIVATED, &v)?,
             None => false,
+            Some(v) if &*v == TRUE => true,
+            Some(v) if &*v == FALSE => false,
+            Some(v) => {
+                return Err(invalid(
+                    node,
+                    format!("its sh:deactivated {v} is neither true nor false"),
+                ));
+            }
         };
         let severity = match self.one(node, SEVERITY)? {
             Some(v) => iri(node, SEVERITY, &v)?,
@@ -367,10 +407,11 @@ impl Compiler<'_> {
         };
         let mut messages = Vec::new();
         for m in g.objects(node, MESSAGE) {
-            if !m.starts_with('"') {
+            let text = [xsd::STRING, RDF_LANG_STRING, RDF_DIR_LANG_STRING];
+            if !literal_parts(&m).is_some_and(|(_, datatype)| text.contains(&&*datatype)) {
                 return Err(invalid(
                     node,
-                    format!("its sh:message {m} is not a literal"),
+                    format!("its sh:message {m} is neither a string nor a language-tagged string"),
                 ));
             }
             messages.push(m);
@@ -406,15 +447,45 @@ impl Compiler<'_> {
         Ok(shape)
     }
 
-    fn link(&mut self, from: u32, to: ShapeId) {
-        let entry = self.shapes[to as usize].entry;
+    /// The shape `value` that `node` refers to with `param`; nodes in state `from` are checked
+    /// against it.
+    fn refer(
+        &mut self,
+        node: &Arc<str>,
+        param: &str,
+        value: &Arc<str>,
+        from: u32,
+    ) -> Result<ShapeId> {
+        if !is_resource(value) {
+            return Err(invalid(
+                node,
+                format!("{value} in <{param}> is not a shape (an IRI or a blank node)"),
+            ));
+        }
+        let property_shape = !self.g.objects(value, PATH).is_empty();
+        if param == NODE && property_shape {
+            return Err(invalid(
+                node,
+                format!("its sh:node {value} is not a node shape (it has an sh:path)"),
+            ));
+        }
+        if param == PROPERTY && !property_shape {
+            return Err(invalid(
+                node,
+                format!("its sh:property {value} is not a property shape (it has no sh:path)"),
+            ));
+        }
+        let id = self.shape(value)?;
+        let entry = self.shapes[id as usize].entry;
         self.access.edge(from, Step::Eps, entry);
+        Ok(id)
     }
 
     fn constraints(&mut self, node: &Arc<str>, entry: u32, value: u32) -> Result<Vec<Constraint>> {
         let g = self.g;
         let mut out = Vec::new();
         for c in g.objects(node, CLASS) {
+            let c = iri(node, CLASS, &c)?;
             self.classes.insert(c.clone());
             self.reads_at(value).types = true;
             out.push(Constraint::Class(c));
@@ -499,9 +570,7 @@ impl Compiler<'_> {
             }
         }
         for s in g.objects(node, NOT) {
-            let id = self.shape(&s)?;
-            self.link(value, id);
-            out.push(Constraint::Not(id));
+            out.push(Constraint::Not(self.refer(node, NOT, &s, value)?));
         }
         for (param, make) in [
             (AND, Constraint::And as fn(Vec<ShapeId>) -> Constraint),
@@ -511,44 +580,33 @@ impl Compiler<'_> {
             for list in g.objects(node, param) {
                 let mut ids = Vec::new();
                 for member in self.list(node, &list)? {
-                    let id = self.shape(&member)?;
-                    self.link(value, id);
-                    ids.push(id);
+                    ids.push(self.refer(node, param, &member, value)?);
                 }
                 out.push(make(ids));
             }
         }
         for s in g.objects(node, NODE) {
-            let id = self.shape(&s)?;
-            self.link(value, id);
-            out.push(Constraint::Node(id));
+            out.push(Constraint::Node(self.refer(node, NODE, &s, value)?));
         }
         for s in g.objects(node, PROPERTY) {
-            if g.objects(&s, PATH).is_empty() {
-                return Err(invalid(
-                    node,
-                    format!("its sh:property {s} is not a property shape (it has no sh:path)"),
-                ));
-            }
-            let id = self.shape(&s)?;
-            self.link(value, id);
-            out.push(Constraint::Property(id));
+            out.push(Constraint::Property(self.refer(node, PROPERTY, &s, value)?));
         }
         self.qualified(node, value, &mut out)?;
+        let mut ignored = Vec::new();
+        if let Some(list) = self.one(node, IGNORED_PROPERTIES)? {
+            for p in self.list(node, &list)? {
+                ignored.push(iri(node, IGNORED_PROPERTIES, &p)?);
+            }
+        }
         if let Some(c) = self.one(node, CLOSED)?
             && boolean(node, CLOSED, &c)?
         {
-            let mut allowed = BTreeSet::new();
+            let mut allowed = BTreeSet::from_iter(ignored);
             for p in g.objects(node, PROPERTY) {
                 for path in g.objects(&p, PATH) {
                     if is_resource(&path) && !path.starts_with("_:") {
                         allowed.insert(path);
                     }
-                }
-            }
-            if let Some(list) = self.one(node, IGNORED_PROPERTIES)? {
-                for item in self.list(node, &list)? {
-                    allowed.insert(item);
                 }
             }
             self.closed = true;
@@ -567,10 +625,6 @@ impl Compiler<'_> {
     /// `sh:qualifiedValueShape` with `sh:qualifiedMinCount` and/or `sh:qualifiedMaxCount`.
     fn qualified(&mut self, node: &Arc<str>, value: u32, out: &mut Vec<Constraint>) -> Result<()> {
         let g = self.g;
-        let shapes = g.objects(node, QUALIFIED_VALUE_SHAPE);
-        if shapes.is_empty() {
-            return Ok(());
-        }
         let min = match self.one(node, QUALIFIED_MIN_COUNT)? {
             Some(v) => Some(count(node, QUALIFIED_MIN_COUNT, &v)?),
             None => None,
@@ -583,6 +637,9 @@ impl Compiler<'_> {
             Some(v) => boolean(node, QUALIFIED_VALUE_SHAPES_DISJOINT, &v)?,
             None => false,
         };
+        let Some(shape) = self.one(node, QUALIFIED_VALUE_SHAPE)? else {
+            return Ok(());
+        };
         // Sibling shapes: the qualified value shapes of the other property shapes of the shapes
         // that have this one as a property.
         let mut siblings: BTreeSet<Arc<str>> = BTreeSet::new();
@@ -592,33 +649,26 @@ impl Compiler<'_> {
                     siblings.extend(g.objects(&p, QUALIFIED_VALUE_SHAPE));
                 }
             }
-            for s in &shapes {
-                siblings.remove(s);
-            }
+            siblings.remove(&shape);
         }
         let mut sibling_ids = Vec::new();
         for s in &siblings {
-            let id = self.shape(s)?;
-            self.link(value, id);
-            sibling_ids.push(id);
+            sibling_ids.push(self.refer(node, QUALIFIED_VALUE_SHAPE, s, value)?);
         }
-        for s in &shapes {
-            let id = self.shape(s)?;
-            self.link(value, id);
-            if let Some(count) = min {
-                out.push(Constraint::QualifiedMin {
-                    shape: id,
-                    count,
-                    siblings: sibling_ids.clone(),
-                });
-            }
-            if let Some(count) = max {
-                out.push(Constraint::QualifiedMax {
-                    shape: id,
-                    count,
-                    siblings: sibling_ids.clone(),
-                });
-            }
+        let shape = self.refer(node, QUALIFIED_VALUE_SHAPE, &shape, value)?;
+        if let Some(count) = min {
+            out.push(Constraint::QualifiedMin {
+                shape,
+                count,
+                siblings: sibling_ids.clone(),
+            });
+        }
+        if let Some(count) = max {
+            out.push(Constraint::QualifiedMax {
+                shape,
+                count,
+                siblings: sibling_ids,
+            });
         }
         Ok(())
     }
@@ -629,6 +679,16 @@ fn targets(g: &Triples, node: &Arc<str>) -> Result<Targets> {
         nodes: g.objects(node, TARGET_NODE),
         ..Targets::default()
     };
+    if let Some(v) = t
+        .nodes
+        .iter()
+        .find(|v| v.starts_with("_:") || v.starts_with("<<("))
+    {
+        return Err(invalid(
+            node,
+            format!("its sh:targetNode {v} is neither an IRI nor a literal"),
+        ));
+    }
     for (param, list) in [
         (TARGET_CLASS, &mut t.classes),
         (TARGET_SUBJECTS_OF, &mut t.subjects_of),
@@ -673,6 +733,8 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
     roots_nodes.extend(implicit.iter().cloned());
     let mut c = Compiler {
         g,
+        node_shapes: g.instances(NODE_SHAPE),
+        property_shapes: g.instances(PROPERTY_SHAPE),
         shapes: Vec::new(),
         ids: HashMap::new(),
         active: Vec::new(),
@@ -686,6 +748,12 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         let id = c.shape(node)?;
         let shape = &mut c.shapes[id as usize];
         if implicit.contains(node) {
+            if node.starts_with("_:") {
+                return Err(invalid(
+                    node,
+                    "it is also a class, whose instances it targets, so it must be an IRI",
+                ));
+            }
             shape.targets.classes.push(node.clone());
         }
         if !shape.deactivated && !shape.targets.is_empty() {

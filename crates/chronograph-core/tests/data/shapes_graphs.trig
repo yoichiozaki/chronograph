@@ -90,3 +90,141 @@ beyond:path-non-recursive-in-a-list {
     ex:S sh:targetNode ex:x ; sh:path _:loop ; sh:minCount 1 .
     _:loop sh:zeroOrOnePath ( ex:p _:loop ) .
 }
+
+# Kinds of shapes, numbers of values and types of parameters (sections 2.1 to 2.3 and 4).
+
+ok:kinds-inferred {
+    ex:S sh:targetNode ex:x ; sh:property ex:P ; sh:node ex:N ; sh:class ex:C ; sh:pattern "x" .
+    ex:P sh:path ex:p ; sh:minCount 1 ; sh:maxCount 2 ; sh:uniqueLang true ; sh:lessThan ex:q ;
+        sh:lessThanOrEquals ex:r ; sh:qualifiedValueShape [ sh:class ex:C ] ; sh:qualifiedMinCount 1 .
+    ex:N sh:nodeKind sh:IRI ; sh:equals ex:p ; sh:disjoint ex:q .
+}
+ok:kinds-declared {
+    ex:Kind rdfs:subClassOf sh:PropertyShape .
+    ex:S a sh:NodeShape ; sh:targetNode ex:x ; sh:property ex:P , ex:Q .
+    ex:P a sh:PropertyShape ; sh:path ex:p ; sh:minCount 1 .
+    ex:Q a ex:Kind ; sh:path ex:q ; sh:minCount 1 .
+}
+ok:parameters-that-repeat {
+    ex:S sh:targetNode ex:x , "x" , ex:y ; sh:targetClass ex:C , ex:D ; sh:targetSubjectsOf ex:p , ex:q ;
+        sh:targetObjectsOf ex:p , ex:q ; sh:class ex:C , ex:D ; sh:hasValue ex:x , ex:y ;
+        sh:equals ex:p , ex:q ; sh:disjoint ex:r , ex:s ;
+        sh:not [ sh:class ex:E ] , [ sh:class ex:F ] ; sh:node ex:N , ex:O ;
+        sh:and ( ex:N ) , ( ex:O ) ; sh:or ( ex:N ex:O ) , ( ex:O ) ; sh:xone ( ex:N ) , ( ex:O ) ;
+        sh:property [ sh:path ex:p ; sh:lessThan ex:q , ex:r ; sh:lessThanOrEquals ex:q , ex:r ] ,
+            [ sh:path ex:q ; sh:minCount 1 ] ;
+        sh:message "a message" , "a message"@en , "un message"@fr .
+    ex:N sh:nodeKind sh:IRI .
+    ex:O sh:nodeKind sh:BlankNodeOrIRI .
+}
+ok:parameters-without-effect {
+    ex:S sh:targetNode ex:x ; sh:qualifiedMinCount 5 ; sh:qualifiedMaxCount 2 ;
+        sh:qualifiedValueShapesDisjoint "1"^^xsd:boolean ; sh:closed "0"^^xsd:boolean ;
+        sh:ignoredProperties ( rdf:type ) ; sh:flags "i" ; sh:deactivated false .
+}
+ill:targetNode-nodeKind { ex:S sh:targetNode _:b ; sh:class ex:C . }
+ill:targetClass-nodeKind { ex:S sh:targetClass "C" ; sh:class ex:C . }
+ill:targetSubjectsOf-nodeKind { ex:S sh:targetSubjectsOf _:b ; sh:class ex:C . }
+ill:targetObjectsOf-nodeKind { ex:S sh:targetObjectsOf "p" ; sh:class ex:C . }
+ill:implicit-targetClass-nodeKind {
+    ex:S sh:targetNode ex:x ; sh:node _:class .
+    _:class a rdfs:Class , sh:NodeShape ; sh:class ex:C .
+}
+ill:severity-maxCount { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:severity sh:Info , sh:Warning . }
+ill:severity-nodeKind { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:severity "high" . }
+ill:message-datatype-integer { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:message 1 . }
+ill:message-datatype-iri { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:message ex:m . }
+ill:deactivated-maxCount { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:deactivated true , false . }
+ill:deactivated-datatype { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:deactivated "yes" . }
+ill:deactivated-datatype-one { ex:S sh:targetNode ex:x ; sh:class ex:C ; sh:deactivated "1"^^xsd:boolean . }
+beyond:NodeShape-path-maxCount { ex:S a sh:NodeShape ; sh:targetNode ex:x ; sh:path ex:p ; sh:minCount 1 . }
+beyond:NodeShape-path-maxCount-subclass {
+    ex:Kind rdfs:subClassOf sh:NodeShape .
+    ex:S a ex:Kind ; sh:targetNode ex:x ; sh:path ex:p ; sh:minCount 1 .
+}
+beyond:PropertyShape-path-minCount { ex:S a sh:PropertyShape ; sh:targetNode ex:x ; sh:class ex:C . }
+ill:path-maxCount { ex:S sh:targetNode ex:x ; sh:path ex:p , ex:q ; sh:class ex:C . }
+ill:class-nodeKind-literal { ex:S sh:targetNode ex:x ; sh:class "person" . }
+ill:class-nodeKind-blank { ex:S sh:targetNode ex:x ; sh:class _:b . }
+ill:datatype-nodeKind { ex:S sh:targetNode ex:x ; sh:datatype "string" . }
+ill:datatype-maxCount { ex:S sh:targetNode ex:x ; sh:datatype xsd:string , xsd:integer . }
+ill:nodeKind-in { ex:S sh:targetNode ex:x ; sh:nodeKind ex:Other . }
+ill:nodeKind-maxCount { ex:S sh:targetNode ex:x ; sh:nodeKind sh:IRI , sh:Literal . }
+ill:minCount-scope { ex:S sh:targetNode ex:x ; sh:minCount 1 . }
+ill:minCount-maxCount { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount 1 , 2 . }
+ill:minCount-datatype-string { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount "1" . }
+ill:minCount-datatype-decimal { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount 1.0 . }
+ill:minCount-datatype-derived { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount "1"^^xsd:int . }
+ill:minCount-datatype-ill-typed { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount "one"^^xsd:integer . }
+beyond:minCount-negative { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:minCount -1 . }
+ill:maxCount-scope { ex:S sh:targetNode ex:x ; sh:maxCount 1 . }
+ill:maxCount-maxCount { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:maxCount 1 , 2 . }
+ill:maxCount-datatype { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:maxCount true . }
+ill:minExclusive-nodeKind { ex:S sh:targetNode ex:x ; sh:minExclusive ex:one . }
+ill:minExclusive-maxCount { ex:S sh:targetNode ex:x ; sh:minExclusive 1 , 2 . }
+ill:minInclusive-nodeKind { ex:S sh:targetNode ex:x ; sh:minInclusive ex:one . }
+ill:minInclusive-maxCount { ex:S sh:targetNode ex:x ; sh:minInclusive 1 , 2 . }
+ill:maxExclusive-nodeKind { ex:S sh:targetNode ex:x ; sh:maxExclusive ex:one . }
+ill:maxExclusive-maxCount { ex:S sh:targetNode ex:x ; sh:maxExclusive 1 , 2 . }
+ill:maxInclusive-nodeKind { ex:S sh:targetNode ex:x ; sh:maxInclusive ex:one . }
+ill:maxInclusive-maxCount { ex:S sh:targetNode ex:x ; sh:maxInclusive 1 , 2 . }
+ill:minLength-datatype { ex:S sh:targetNode ex:x ; sh:minLength "1" . }
+ill:minLength-maxCount { ex:S sh:targetNode ex:x ; sh:minLength 1 , 2 . }
+ill:maxLength-datatype { ex:S sh:targetNode ex:x ; sh:maxLength 1.5 . }
+ill:maxLength-maxCount { ex:S sh:targetNode ex:x ; sh:maxLength 1 , 2 . }
+ill:pattern-datatype { ex:S sh:targetNode ex:x ; sh:pattern "a"@en . }
+beyond:pattern-regex { ex:S sh:targetNode ex:x ; sh:pattern "[" . }
+ill:pattern-multiple-parameters { ex:S sh:targetNode ex:x ; sh:pattern "a" , "b" . }
+ill:flags-datatype { ex:S sh:targetNode ex:x ; sh:pattern "a" ; sh:flags 1 . }
+beyond:flags-unknown { ex:S sh:targetNode ex:x ; sh:pattern "a" ; sh:flags "g" . }
+ill:flags-multiple-parameters { ex:S sh:targetNode ex:x ; sh:pattern "a" ; sh:flags "i" , "s" . }
+ill:languageIn-node { ex:S sh:targetNode ex:x ; sh:languageIn "en" . }
+ill:languageIn-members-datatype { ex:S sh:targetNode ex:x ; sh:languageIn ( "en" ex:fr ) . }
+ill:languageIn-maxCount { ex:S sh:targetNode ex:x ; sh:languageIn ( "en" ) , ( "fr" ) . }
+ill:uniqueLang-datatype { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:uniqueLang "true" . }
+ill:uniqueLang-maxCount { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:uniqueLang true , false . }
+ill:uniqueLang-scope { ex:S sh:targetNode ex:x ; sh:uniqueLang true . }
+ill:equals-nodeKind { ex:S sh:targetNode ex:x ; sh:equals "p" . }
+ill:disjoint-nodeKind { ex:S sh:targetNode ex:x ; sh:disjoint _:b . }
+ill:lessThan-nodeKind { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:lessThan 1 . }
+ill:lessThan-scope { ex:S sh:targetNode ex:x ; sh:lessThan ex:p . }
+ill:lessThanOrEquals-nodeKind { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:lessThanOrEquals _:b . }
+ill:lessThanOrEquals-scope { ex:S sh:targetNode ex:x ; sh:lessThanOrEquals ex:p . }
+beyond:not-node { ex:S sh:targetNode ex:x ; sh:not "a shape" . }
+ill:and-node { ex:S sh:targetNode ex:x ; sh:and ex:N . ex:N sh:class ex:C . }
+beyond:and-members-node { ex:S sh:targetNode ex:x ; sh:and ( "a shape" ) . }
+ill:or-node { ex:S sh:targetNode ex:x ; sh:or "a list" . }
+ill:or-members-node { ex:S sh:targetNode ex:x ; sh:or ( ex:N ) . ex:N sh:class "C" . }
+ill:xone-node { ex:S sh:targetNode ex:x ; sh:xone [ rdf:first ex:N ] . ex:N sh:class ex:C . }
+beyond:node-node-literal { ex:S sh:targetNode ex:x ; sh:node "a shape" . }
+ill:node-node-property-shape { ex:S sh:targetNode ex:x ; sh:node [ sh:path ex:p ; sh:minCount 1 ] . }
+ill:property-node-literal { ex:S sh:targetNode ex:x ; sh:property "a shape" . }
+ill:property-node-node-shape { ex:S sh:targetNode ex:x ; sh:property [ sh:class ex:C ] . }
+beyond:qualifiedValueShape-node { ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:qualifiedValueShape 1 . }
+ill:qualifiedValueShape-scope { ex:S sh:targetNode ex:x ; sh:qualifiedValueShape [ sh:class ex:C ] . }
+ill:qualifiedValueShape-multiple-parameters {
+    ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:qualifiedMinCount 1 ;
+        sh:qualifiedValueShape [ sh:class ex:C ] , [ sh:class ex:D ] .
+}
+ill:qualifiedValueShapesDisjoint-datatype {
+    ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:qualifiedMinCount 1 ;
+        sh:qualifiedValueShape [ sh:class ex:C ] ; sh:qualifiedValueShapesDisjoint "true" .
+}
+ill:qualifiedMinCount-datatype { ex:S sh:targetNode ex:x ; sh:qualifiedMinCount "1" . }
+ill:qualifiedMinCount-multiple-parameters { ex:S sh:targetNode ex:x ; sh:qualifiedMinCount 1 , 2 . }
+ill:qualifiedMaxCount-datatype { ex:S sh:targetNode ex:x ; sh:qualifiedMaxCount ex:one . }
+ill:qualifiedMaxCount-multiple-parameters { ex:S sh:targetNode ex:x ; sh:qualifiedMaxCount 1 , 2 . }
+ill:closed-datatype { ex:S sh:targetNode ex:x ; sh:closed "true" . }
+ill:closed-multiple-parameters { ex:S sh:targetNode ex:x ; sh:closed true , false . }
+ill:ignoredProperties-node { ex:S sh:targetNode ex:x ; sh:closed true ; sh:ignoredProperties rdf:type . }
+ill:ignoredProperties-members-nodeKind {
+    ex:S sh:targetNode ex:x ; sh:closed true ; sh:ignoredProperties ( rdf:type "p" ) .
+}
+ill:ignoredProperties-members-nodeKind-not-closed {
+    ex:S sh:targetNode ex:x ; sh:closed false ; sh:ignoredProperties ( _:b ) .
+}
+ill:ignoredProperties-multiple-parameters {
+    ex:S sh:targetNode ex:x ; sh:closed true ; sh:ignoredProperties ( rdf:type ) , ( ex:p ) .
+}
+ill:in-node { ex:S sh:targetNode ex:x ; sh:in "a" . }
+ill:in-maxCount { ex:S sh:targetNode ex:x ; sh:in ( "a" ) , ( "b" ) . }

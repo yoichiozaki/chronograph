@@ -17,6 +17,7 @@ import random
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from typing import cast
 
 import chronograph as cg
@@ -92,6 +93,19 @@ ex:Off a sh:NodeShape ; sh:targetClass ex:Person ; sh:deactivated true ;
 )
 
 INTEGER = "<http://www.w3.org/2001/XMLSchema#integer>"
+
+# Shapes graphs that are well-formed or not, one named graph each (the Rust tests compare them with
+# the W3C's shapes graph for shapes graphs).
+SYNTAX_CASES = pathlib.Path(__file__).resolve().parents[2] / "crates/chronograph-core/tests/data/shapes_graphs.trig"
+# Those that pyshacl accepts although they break a rule.
+PYSHACL_ACCEPTS = {
+    "beyond/not-node",  # a literal is no shape
+    "beyond/and-members-node",
+    "beyond/node-node-literal",
+    "beyond/flags-unknown",  # not a flag of SPARQL's REGEX
+    "beyond/NodeShape-path-maxCount-subclass",  # an instance of a subclass of sh:NodeShape
+    "beyond/path-non-recursive-in-a-list",
+}
 
 
 def random_triples(rnd: random.Random) -> list[str]:
@@ -271,7 +285,7 @@ class ShaclApiTests(unittest.TestCase):
         with self.assertRaises(cg.RdfSyntaxError):
             shacl.Shapes("ex:A sh:targetNode ex:x .")
         # Shapes from a snapshot, bytes or a path compile alike.
-        text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:minCount 1 ."
+        text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:nodeKind sh:IRI ."
         from_snapshot = shacl.Shapes(rdf.parse(text, "turtle"))
         self.assertEqual(from_snapshot.targeted_shapes, [EX + "A"])
         self.assertEqual(shacl.Shapes(text.encode()).targeted_shapes, [EX + "A"])
@@ -426,6 +440,38 @@ class PyshaclOracleTests(unittest.TestCase):
                 )
             ] += 1
         return bool(conforms), rows
+
+    def test_pyshacl_agrees_on_the_syntax_rules(self) -> None:
+        assert rdflib is not None and pyshacl is not None
+        logging.disable(logging.CRITICAL)  # pyshacl logs a report for every ill-formed one
+        self.addCleanup(logging.disable, logging.NOTSET)
+        cases = rdflib.Dataset()
+        with unittest.mock.patch.object(rdflib, "NORMALIZE_LITERALS", False):  # "1" is not true
+            cases.parse(SYNTAX_CASES, format="trig")
+        counts: collections.Counter[tuple[str, bool]] = collections.Counter()
+        for case in cases.graphs():
+            if not str(case.identifier).startswith(EX):
+                continue  # the default graph, which is empty
+            name = str(case.identifier).removeprefix(EX)
+            graph = rdflib.Graph()
+            for triple in case:
+                graph.add(triple)
+            text = graph.serialize(format="nt")
+            try:
+                shacl.Shapes(text, "nt")
+                accepted = True
+            except cg.InvalidValueError:
+                accepted = False
+            self.assertEqual(accepted, name.startswith("well-formed/"), name)
+            try:
+                outcome = pyshacl.validate(rdflib.Graph(), shacl_graph=graph, meta_shacl=True)[1]
+                theirs = not isinstance(outcome, Exception)
+            except Exception:
+                theirs = False
+            self.assertEqual(theirs, accepted or name in PYSHACL_ACCEPTS, name)
+            counts[name.split("/")[0], theirs] += 1
+        self.assertEqual(sum(counts.values()), 114)
+        self.assertEqual((counts["ill-formed", True], counts["beyond", True]), (0, len(PYSHACL_ACCEPTS)))
 
     def test_pyshacl_agrees_on_random_data(self) -> None:
         assert rdflib is not None

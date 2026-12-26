@@ -271,10 +271,11 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Fixed
 
-- **SHACL reads a shapes graph as the Recommendation's syntax rules do** ([SHACL](docs/shacl.md)) and
-  refuses the others with the shape and the reason, instead of validating something else. Property
-  paths: a sequence or an alternative needs two members, and the blank node of a path operator has
-  no other triples.
+- **SHACL refuses a shapes graph that breaks a syntax rule of the Recommendation**
+  ([SHACL](docs/shacl.md)), with the shape and the reason, instead of validating something else:
+  shapes of the wrong kind (`sh:minCount` without a path, a `sh:NodeShape` with one), second values
+  of parameters that have only one, values of the wrong type (`sh:class "Person"`,
+  `sh:message 1`), property paths with a list of one member or several operators.
 
 ## 0.4.0 — unreleased
 

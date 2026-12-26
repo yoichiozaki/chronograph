@@ -723,23 +723,25 @@ fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
     let w3c = include_str!("data/shacl/core/complex/shacl-shacl-data-shapes.ttl");
     let w3c = Shapes::parse(w3c, Format::Turtle, None).unwrap();
     let cases = syntax_cases();
+    let mut wrong: Vec<String> = Vec::new();
     for (name, case) in &cases {
         let snapshot = rdf::from_dataset(case, None, name).unwrap();
-        let report = Validator::build(&snapshot, &w3c).unwrap();
-        assert_eq!(report.conforms(), !name.starts_with("ill/"), "{name}");
+        if Validator::build(&snapshot, &w3c).unwrap().conforms() == name.starts_with("ill/") {
+            wrong.push(format!("{name}: the W3C's shapes graph disagrees"));
+        }
         for compiled in [Shapes::from_dataset(case), Shapes::from_snapshot(&snapshot)] {
             match compiled {
-                Ok(_) => assert!(name.starts_with("ok/"), "{name} is accepted"),
-                Err(e) => {
-                    assert!(!name.starts_with("ok/"), "{name}: {e}");
-                    assert!(matches!(e, Error::InvalidArgument(_)), "{name}: {e}");
-                    assert!(e.to_string().contains(&ex("S")), "{name}: {e}");
-                }
+                Ok(_) if name.starts_with("ok/") => {}
+                Ok(_) => wrong.push(format!("{name} is accepted")),
+                Err(Error::InvalidArgument(why))
+                    if !name.starts_with("ok/") && why.contains("not well-formed: shape ") => {}
+                Err(e) => wrong.push(format!("{name}: {e}")),
             }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
-    assert_eq!((count("ok/"), count("ill/"), count("beyond/")), (5, 15, 2));
+    assert_eq!((count("ok/"), count("ill/"), count("beyond/")), (9, 93, 12));
 }
 
 #[test]
@@ -769,12 +771,12 @@ fn ill_formed_shapes_graphs_are_rejected() {
             "recursive",
         ),
         (
-            "ex:A sh:targetNode ex:x ; sh:minCount \"x\" .",
+            "ex:A sh:targetNode ex:x ; sh:path ex:p ; sh:minCount \"x\" .",
             "not a non-negative integer",
         ),
         (
-            "ex:A sh:targetNode ex:x ; sh:minCount -1 .",
-            "not a non-negative integer",
+            "ex:A sh:targetNode ex:x ; sh:minCount 1 .",
+            "only property shapes have",
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:pattern \"(a\" .",
@@ -793,7 +795,7 @@ fn ill_formed_shapes_graphs_are_rejected() {
             "not a node kind",
         ),
         (
-            "ex:A sh:targetNode ex:x ; sh:in ( ex:a ex:b ) ; sh:in ex:notAList .",
+            "ex:A sh:targetNode ex:x ; sh:in ex:notAList .",
             "well-formed RDF list",
         ),
         ("ex:A sh:targetClass \"C\" .", "not an IRI"),

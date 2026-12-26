@@ -100,13 +100,29 @@ SHACL Core is implemented in full:
 | Other | `sh:closed` with `sh:ignoredProperties`, `sh:hasValue`, `sh:in` |
 
 A shapes graph that is not well-formed raises `InvalidValueError` (Rust
-`Error::InvalidArgument`) naming the shape and the reason: a parameter with the wrong kind of
-value (`sh:minCount "x"`, a `sh:class` that is not an IRI), an ill-formed list or path, a
-`sh:property` without `sh:path`, an invalid `sh:pattern` or flag. **Recursive shapes** — a shape
-that refers to itself through `sh:node`, `sh:property`, `sh:not`, `sh:and`, `sh:or`, `sh:xone` or
-`sh:qualifiedValueShape` — are rejected the same way, because SHACL leaves their meaning
-undefined. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL Advanced Features are not
-implemented: their triples are ignored.
+`Error::InvalidArgument`) naming the shape and the reason. The
+[syntax rules](https://www.w3.org/TR/shacl/#syntax-rules) of the Recommendation for SHACL Core
+decide:
+
+- **Kinds.** A shape with `sh:path` is a property shape, any other one a node shape, declared or
+  not. An instance of `sh:NodeShape` has no path and an instance of `sh:PropertyShape` has one;
+  `sh:node` refers to node shapes and `sh:property` to property shapes. Only property shapes have
+  `sh:minCount`, `sh:maxCount`, `sh:uniqueLang`, `sh:lessThan`, `sh:lessThanOrEquals` and
+  `sh:qualifiedValueShape`.
+- **Numbers of values.** The targets, `sh:message`, `sh:class`, `sh:hasValue`, the property pairs,
+  `sh:node`, `sh:property`, `sh:not`, `sh:and`, `sh:or` and `sh:xone` may repeat; each value of a
+  parameter is a constraint of its own. Every other property has at most one value: two
+  `sh:minCount`, or two `sh:pattern` in one shape, are an error.
+- **Types.** Counts and lengths are `xsd:integer` literals (and not negative), bounds are literals,
+  `sh:pattern` and `sh:flags` are strings and valid; messages are strings, with or without a
+  language tag; classes, datatypes, the predicates of property pairs, ignored properties and
+  severities are IRIs; a target node is an IRI or a literal; `sh:deactivated` is `true` or `false`;
+  lists and paths are well-formed.
+
+**Recursive shapes** — a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
+`sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape` — are rejected the same way, because SHACL
+leaves their meaning undefined. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL
+Advanced Features are not implemented: their triples are ignored.
 
 Points where the Recommendation leaves room, or where implementations differ:
 
@@ -118,10 +134,9 @@ Points where the Recommendation leaves room, or where implementations differ:
 - **`sh:datatype`** accepts a literal of that datatype whose lexical form is valid, for the XSD
   datatypes the [RDF module](rdf.md#terms-and-values) knows (`xsd:integer`, `xsd:dateTime`,
   `xsd:byte`, ...); literals of other datatypes are taken as well-formed.
-- **Boolean parameters** (`sh:closed`, `sh:uniqueLang`, `sh:deactivated`,
-  `sh:qualifiedValueShapesDisjoint`) are on only for the lexical form `true`: `"1"^^xsd:boolean`
-  is off, as the W3C test `uniqueLang-002` expects, and a value that is not an `xsd:boolean` is
-  an error.
+- **Boolean parameters** (`sh:closed`, `sh:uniqueLang`, `sh:qualifiedValueShapesDisjoint`) are on
+  only for the lexical form `true`: `"1"^^xsd:boolean` is off, as the W3C test `uniqueLang-002`
+  expects, and a value that is not an `xsd:boolean` is an error.
 - **Results are a multiset**, not deduplicated: a value that fails `sh:lessThan` against two
   values of the other property gives two results, as do the results of a property shape that two
   node shapes share for the same focus node.
@@ -258,8 +273,11 @@ are not a claim of conformance.
 [pyshacl](https://github.com/RDFLib/pySHACL) 0.40.2, a pinned test dependency
 (`requirements-test.txt`), is an independent oracle: on 60 random data graphs validated against a
 shapes graph that uses every Core component, the 2,553 results agree as multisets of (focus node,
-path, value, source shape, component, severity), and so does `conforms`. The test is skipped
-without pyshacl; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
+path, value, source shape, component, severity), and so does `conforms`. The syntax rules have a
+file of shapes graphs of their own, 9 well-formed and 105 not, at least one per rule
+(`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for shapes graphs and
+pyshacl must agree on each, except on the listed rules that the other two do not check. The
+comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
 from the root of its history, and 72 versions in Python — are checked against a fresh validation
 of every version, and nine [mutation controls](verification.md#mutation-controls) cover the
