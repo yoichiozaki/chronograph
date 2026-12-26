@@ -2677,7 +2677,8 @@ how they fare on ontologies that people wrote. `scripts/alignment_eval.py` downl
 to redistribute them, so they are not in the repository) and scores `align` at its default threshold,
 which was not tuned on them. *Anatomy* aligns 2,744 classes of the mouse anatomy with 3,304 classes of
 the human anatomy; *Conference* is 21 pairs of small ontologies about conferences, with the public
-reference `ra1`. 2026-12-26, on the machine above:
+reference `ra1`. 2026-12-26, on the machine above (a run of 2026-12-27, which read nothing but the archives
+whose SHA-256 its report names, gave the same precision, recall and counts):
 
 | Track | Matchers | Precision | Recall | F1 | Found | Right | Reference | Seconds |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
