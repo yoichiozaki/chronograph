@@ -1717,11 +1717,12 @@ impl<'a> Parser<'a> {
     fn triples_block(&mut self, out: &mut Vec<TriplePattern>, paths: bool) -> Result<()> {
         loop {
             self.triples_same_subject(out, paths)?;
-            if !self.eat(".")? {
-                return Ok(());
-            }
+            let dot = self.eat(".")?;
             if !self.starts_triples() {
                 return Ok(());
+            }
+            if !dot {
+                return self.unexpected("'.' before the next triple");
             }
         }
     }

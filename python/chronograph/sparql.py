@@ -93,8 +93,9 @@ class Solutions:
     def to_csv(self) -> str:
         """The solutions in the SPARQL 1.1 CSV format: a header line with the variables, then
         one line per solution, every line ending in CRLF. Values are plain strings: IRIs and
-        lexical forms without datatype or language, ``_:label`` for a blank node, nothing for an
-        unbound variable. The format cannot tell them apart; :meth:`to_tsv` can."""
+        lexical forms without datatype or language, ``_:label`` for a blank node,
+        ``<<( s p "o" )>>`` for a triple term, nothing for an unbound variable. The format cannot
+        tell them apart; :meth:`to_tsv` can."""
         lines = [self.variables, *(["" if t is None else _plain(t) for t in row] for row in self.rows)]
         return "".join(",".join(map(_csv_field, line)) + "\r\n" for line in lines)
 
@@ -203,11 +204,22 @@ def _json_term(node_id: str) -> dict[str, Any]:
 def _plain(node_id: str) -> str:
     """A term as a string of the CSV format."""
     t = rdf.term(node_id)
-    return t.value if t.kind == "literal" else node_id
+    if t.kind != "triple":
+        return t.value if t.kind == "literal" else node_id
+    # The parts are fields of their own, and a literal is always in quotation marks there. A triple term
+    # inside is not quoted again: `<<( )>>` holds it together.
+    assert t.subject is not None and t.predicate is not None and t.object is not None
+    kind, text = rdf.term(t.object).kind, _plain(t.object)
+    last = _quoted(text) if kind == "literal" else text if kind == "triple" else _csv_field(text)
+    return f"<<( {_csv_field(t.subject)} {_csv_field(t.predicate)} {last} )>>"
+
+
+def _quoted(text: str) -> str:
+    return '"' + text.replace('"', '""') + '"'
 
 
 def _csv_field(text: str) -> str:
-    return '"' + text.replace('"', '""') + '"' if re.search('[",\r\n]', text) else text
+    return _quoted(text) if re.search('[",\r\n]', text) else text
 
 
 _BARE = {

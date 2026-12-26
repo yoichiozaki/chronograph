@@ -493,10 +493,11 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
     }
 }
 
-/// Basic language range matching (RFC 4647 section 3.3.1), case-insensitive.
+/// Basic language range matching (RFC 4647 section 3.3.1), case-insensitive. No range matches the
+/// empty tag, and the empty range no tag.
 fn lang_matches(tag: &str, range: &str) -> bool {
-    if range == "*" {
-        return !tag.is_empty();
+    if tag.is_empty() || range.is_empty() || range == "*" {
+        return !tag.is_empty() && !range.is_empty();
     }
     let (tag, range) = (tag.to_ascii_lowercase(), range.to_ascii_lowercase());
     tag == range || (tag.starts_with(&range) && tag.as_bytes().get(range.len()) == Some(&b'-'))

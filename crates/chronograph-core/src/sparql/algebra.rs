@@ -60,8 +60,9 @@ pub(crate) enum Atom {
     Triple(TriplePat),
     Path(PTerm, PathOp, PTerm),
     /// The hidden variable stands for the triple term with these parts. It is a position of
-    /// another atom or a part of another triple term, which binds it if its parts do not.
-    Term(Slot, [PTerm; 3]),
+    /// another atom or a part of another triple term, which binds it if its parts do not. The flag
+    /// tells that it is the object of a triple pattern, so that only objects of the data match.
+    Term(Slot, [PTerm; 3], bool),
 }
 
 impl Atom {
@@ -69,7 +70,7 @@ impl Atom {
         match self {
             Atom::Triple(t) => vec![t.s, t.p, t.o],
             Atom::Path(s, _, o) => vec![*s, *o],
-            Atom::Term(t, [s, p, o]) => vec![PTerm::Var(*t), *s, *p, *o],
+            Atom::Term(t, [s, p, o], _) => vec![PTerm::Var(*t), *s, *p, *o],
         }
     }
 }
@@ -522,16 +523,22 @@ impl<'s> Translator<'s> {
         }
         // A triple term is matched together with the atoms, unless only a union binds it.
         let mut bound: HashSet<PTerm> = HashSet::new();
+        let mut objects: HashSet<PTerm> = HashSet::new();
         if !terms.list.is_empty() {
             bound.extend(atoms.iter().flat_map(Atom::terms));
+            objects.extend(atoms.iter().filter_map(|a| match a {
+                Atom::Triple(t) => Some(t.o),
+                _ => None,
+            }));
         }
         let mut late = Vec::new();
         for (slot, parts) in terms.list.into_iter().rev() {
+            let atom = Atom::Term(slot, parts, objects.contains(&PTerm::Var(slot)));
             if bound.contains(&PTerm::Var(slot)) {
                 bound.extend(parts);
-                atoms.push(Atom::Term(slot, parts));
+                atoms.push(atom);
             } else {
-                late.push(Atom::Term(slot, parts));
+                late.push(atom);
             }
         }
         if !late.is_empty() {

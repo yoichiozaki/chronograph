@@ -544,11 +544,15 @@ impl Store {
         Ok(Some(parts.map(|part| self.intern_id(part))))
     }
 
-    /// The triple term with these parts, if a triple of the data can have it as its object.
-    pub(crate) fn triple(&mut self, parts: [Tid; 3]) -> Result<Option<Tid>> {
+    /// The triple term with these parts; `None` if RDF has no such term or, for an `object` of a
+    /// triple pattern, if no triple of the data has it as its object.
+    pub(crate) fn triple(&mut self, parts: [Tid; 3], object: bool) -> Result<Option<Tid>> {
         let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
             return Ok(None);
         };
+        if !object {
+            return Ok(Some(self.intern_id(&id)));
+        }
         if let Some(h) = self.src.find(&id) {
             return Ok(Some(Tid::node(h)));
         }

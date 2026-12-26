@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term};
+use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
 use chronograph_core::{Error, Graph, Snapshot, Value, diff};
 
@@ -450,6 +450,15 @@ fn from_equals_the_merge_written_out() {
         "?x :p ?y MINUS { ?x :q ?z }",
         "?x rdf:reifies ?y OPTIONAL { ?x :since ?z }",
         "?x rdf:reifies ?y . ?z rdf:reifies ?y",
+        // Triple terms that the pattern takes apart, and those that it puts together.
+        "?x rdf:reifies <<( ?y ?w ?z )>>",
+        "?x rdf:reifies <<( ?y ?w ?z )>> . ?y :p ?v",
+        "?x :p ?y . ?z rdf:reifies <<( ?x :p ?y )>>",
+        "?x ?w ?y ~ ?z {| :since ?v |}",
+        "?x :q ?y . << ?y ?w ?z >> :since ?v",
+        "?x :p ?y FILTER NOT EXISTS { ?x :p ?y ~ [] }",
+        "?x ?w ?y BIND(TRIPLE(?x, ?w, ?y) AS ?t) ?z rdf:reifies ?t",
+        "?z rdf:reifies ?t BIND(SUBJECT(?t) AS ?x) ?x :q ?y",
         "GRAPH ?z { ?x :p ?y }",
         "?x :p ?y GRAPH ?z { ?x ?w ?y }",
         "?x :p ?y GRAPH :k { ?y :q ?z }",
@@ -513,7 +522,843 @@ fn from_equals_the_merge_written_out() {
             }
         }
     }
-    assert!(found > 600, "{found}");
+    assert!(found > 1_000, "{found}");
+}
+
+// ----- triple terms (SPARQL 1.2) -----
+
+/// A part of a pattern: a variable (one that begins with `_:` is a blank node of the query), a
+/// term or a triple term.
+#[derive(Clone, Debug)]
+enum Part {
+    Var(String),
+    Term(Term),
+    Triple(Box<[Part; 3]>),
+}
+
+type Binding = BTreeMap<String, Term>;
+
+impl Part {
+    fn text(&self) -> String {
+        match self {
+            Part::Var(v) if v.starts_with("_:") => v.clone(),
+            Part::Var(v) => format!("?{v}"),
+            Part::Term(t) => t.to_string(),
+            Part::Triple(t) => {
+                let [s, p, o] = t.each_ref().map(Part::text);
+                format!("<<( {s} {p} {o} )>>")
+            }
+        }
+    }
+
+    /// Whether this is `t` for some values of the variables without one in `row`, which get them.
+    fn unify(&self, t: &Term, row: &mut Binding) -> bool {
+        match (self, t) {
+            (Part::Var(v), t) => row.entry(v.clone()).or_insert_with(|| t.clone()) == t,
+            (Part::Term(x), t) => x == t,
+            (Part::Triple(of), Term::Triple(t)) => {
+                let terms = [
+                    t.subject().clone(),
+                    t.predicate().clone().into(),
+                    t.object().clone(),
+                ];
+                of.iter().zip(&terms).all(|(p, t)| p.unify(t, row))
+            }
+            (Part::Triple(_), _) => false,
+        }
+    }
+
+    /// `t` itself, or something that it matches. A variable stands for one of the terms in `of`
+    /// where possible, so that most patterns have a solution.
+    fn of(rng: &mut Rng, t: &Term, of: &mut Vec<Term>) -> Part {
+        let names = ["a", "b", "c", "d", "e", "f", "_:x", "_:y"];
+        match t {
+            Term::Triple(t) if rng.below(4) > 0 => {
+                Part::Triple(Box::new(Part::of_triple(rng, t, of)))
+            }
+            Term::Iri(_) | Term::Literal(_) if rng.below(2) == 0 => Part::Term(t.clone()),
+            _ if rng.below(8) == 0 => Part::Var(rng.pick(&names).into()),
+            _ => {
+                let i = of.iter().position(|x| x == t).unwrap_or(of.len());
+                if i == of.len() {
+                    of.push(t.clone());
+                }
+                Part::Var(names[i % names.len()].into())
+            }
+        }
+    }
+
+    fn of_triple(rng: &mut Rng, t: &Triple, of: &mut Vec<Term>) -> [Part; 3] {
+        let subject = Part::of(rng, t.subject(), of);
+        let predicate = Part::of_predicate(rng, t.predicate());
+        [subject, predicate, Part::of(rng, t.object(), of)]
+    }
+
+    /// (No blank node stands for a predicate.)
+    fn of_predicate(rng: &mut Rng, p: &rdf::Iri) -> Part {
+        if rng.below(2) == 0 {
+            Part::Term(p.clone().into())
+        } else {
+            Part::Var(rng.pick(&["a", "p", "q", "r"]).into())
+        }
+    }
+}
+
+/// The solutions of triple patterns in `triples` that extend `row`, by trying every triple for
+/// every pattern.
+fn search(patterns: &[[Part; 3]], triples: &[Triple], row: &Binding, out: &mut Vec<Binding>) {
+    let Some(([s, p, o], rest)) = patterns.split_first() else {
+        out.push(row.clone());
+        return;
+    };
+    for t in triples {
+        let mut row = row.clone();
+        if s.unify(t.subject(), &mut row)
+            && p.unify(&t.predicate().clone().into(), &mut row)
+            && o.unify(t.object(), &mut row)
+        {
+            search(rest, triples, &row, out);
+        }
+    }
+}
+
+/// Triples with triple terms in triple terms, reifiers of asserted and of other triples, and
+/// annotations, in two graphs.
+fn triples_about_triples(rng: &mut Rng) -> String {
+    fn object(rng: &mut Rng, depth: usize) -> String {
+        if depth > 0 && rng.below(3) == 0 {
+            return format!("<<( {} )>>", triple(rng, depth - 1));
+        }
+        let simple = ["<urn:a>", "<urn:b>", "_:x", "\"1\"", "\"x\"@en--ltr"];
+        rng.pick(&simple).into()
+    }
+    fn triple(rng: &mut Rng, depth: usize) -> String {
+        let subject = rng.pick(&["<urn:a>", "<urn:b>", "_:x", "_:y"]);
+        let predicate = rng.pick(&["<urn:p>", "<urn:q>"]);
+        format!("{subject} {predicate} {}", object(rng, depth))
+    }
+    let mut doc = String::new();
+    for i in 0..10 {
+        let g = rng.pick(&["", "", "<urn:g>"]);
+        let t = triple(rng, 2);
+        if rng.below(3) > 0 {
+            doc += &format!("{t} {g} .\n");
+        }
+        if rng.below(2) == 0 {
+            let r = [format!("_:r{i}"), "_:s".into(), "<urn:r>".into()][rng.below(3)].clone();
+            doc += &format!("{r} {REIFIES} <<( {t} )>> {g} .\n");
+            for _ in 0..rng.below(3) {
+                let p = rng.pick(&["<urn:p>", "<urn:since>"]);
+                doc += &format!("{r} {p} {} {g} .\n", object(rng, 1));
+            }
+        }
+    }
+    doc
+}
+
+/// Statements that some of `triples` match, each in one of the ways to write it, and the triple
+/// patterns that they stand for.
+fn random_statements(rng: &mut Rng, triples: &[Triple]) -> (String, Vec<[Part; 3]>) {
+    let reifies = Part::Term(Term::iri(rdf::RDF_REIFIES).unwrap());
+    let (mut text, mut patterns) = (String::new(), Vec::new());
+    let mut terms = Vec::new();
+    for i in 0..1 + rng.below(3) {
+        let t = &triples[rng.below(triples.len())];
+        let way = rng.below(5);
+        let reified = match t.object() {
+            Term::Triple(of) if t.predicate().as_str() == rdf::RDF_REIFIES && way > 0 => of,
+            _ => {
+                let of = Part::of_triple(rng, t, &mut terms);
+                let [s, p, o] = of.each_ref().map(Part::text);
+                text += &format!("{s} {p} {o} . ");
+                patterns.push(of);
+                continue;
+            }
+        };
+        let of = Part::of_triple(rng, reified, &mut terms);
+        let [s, p, o] = of.each_ref().map(Part::text);
+        // A reifier without a name is a blank node of the query.
+        let named = rng.below(2) == 0;
+        let (r, name) = if named {
+            let r = Part::of(rng, t.subject(), &mut terms);
+            let name = format!("~ {}", r.text());
+            (r, name)
+        } else {
+            (Part::Var(format!("_:r{i}")), String::new())
+        };
+        let others = triples
+            .iter()
+            .filter(|x| x.subject() == t.subject() && *x != t);
+        let others: Vec<&Triple> = others.collect();
+        let about = (!others.is_empty()).then(|| {
+            let x = others[rng.below(others.len())];
+            [
+                Part::of_predicate(rng, x.predicate()),
+                Part::of(rng, x.object(), &mut terms),
+            ]
+        });
+        let more = about
+            .as_ref()
+            .map(|[p, o]| format!("{} {}", p.text(), o.text()));
+        patterns.push([
+            r.clone(),
+            reifies.clone(),
+            Part::Triple(Box::new(of.clone())),
+        ]);
+        patterns.extend(about.map(|[p, o]| [r, p, o]));
+        if way < 3 {
+            let more = more.unwrap_or_default();
+            text += &format!("<< {s} {p} {o} {name} >> {more} . ");
+        } else {
+            patterns.push(of);
+            text += &match more {
+                Some(more) => format!("{s} {p} {o} {name} {{| {more} |}} . "),
+                None if named => format!("{s} {p} {o} {name} . "),
+                None => format!("{s} {p} {o} ~ . "),
+            };
+        }
+    }
+    (text, patterns)
+}
+
+#[test]
+fn patterns_match_triple_terms_like_a_search_through_all_triples() {
+    let mut rng = Rng(450);
+    let (mut queries, mut found) = (0, 0);
+    for round in 0..700 {
+        let doc = triples_about_triples(&mut rng);
+        let s = parse(&doc, Format::NQuads);
+        let graph = ["", "", "<urn:g>"][rng.below(3)];
+        let name = (!graph.is_empty()).then(|| Term::iri("urn:g").unwrap());
+        let dataset = rdf::to_dataset(&s).unwrap().into_quads();
+        let quads = dataset.into_iter().filter(|q| q.graph() == name.as_ref());
+        let triples = quads.map(|q| {
+            let (s, p, o) = (q.subject(), q.predicate(), q.object());
+            Triple::new(s.clone(), p.clone(), o.clone()).unwrap()
+        });
+        let triples: Vec<Triple> = triples.collect();
+        if triples.is_empty() {
+            continue;
+        }
+        let (mut text, patterns) = random_statements(&mut rng, &triples);
+        if !graph.is_empty() {
+            text = format!("GRAPH {graph} {{ {text} }}");
+        }
+        // Values for two of the variables: terms that a query can name.
+        let terms = triples.iter().map(|t| t.object());
+        let terms: Vec<&Term> = terms.filter(|t| !t.to_string().contains("_:")).collect();
+        let values: Vec<Binding> = (0..3)
+            .map(|_| {
+                let mut row = Binding::new();
+                for v in ["a", "b"] {
+                    if !terms.is_empty() && rng.below(3) > 0 {
+                        row.insert(v.into(), terms[rng.below(terms.len())].clone());
+                    }
+                }
+                row
+            })
+            .collect();
+        let cell = |row: &Binding, v: &str| row.get(v).map_or("UNDEF".into(), Term::to_string);
+        let rows = values
+            .iter()
+            .map(|r| format!("({} {}) ", cell(r, "a"), cell(r, "b")));
+        let rows = format!("VALUES (?a ?b) {{ {}}}", rows.collect::<String>());
+
+        for (query, optional, exists) in [
+            (text.clone(), false, false),
+            (format!("{rows} OPTIONAL {{ {text} }}"), true, false),
+            (format!("{rows} FILTER EXISTS {{ {text} }}"), false, true),
+        ] {
+            let starts = if optional || exists {
+                values.clone()
+            } else {
+                vec![Binding::new()]
+            };
+            let mut expected = Vec::new();
+            for start in starts {
+                let mut matches = Vec::new();
+                search(&patterns, &triples, &start, &mut matches);
+                if exists && !matches.is_empty() || optional && matches.is_empty() {
+                    matches = vec![start];
+                }
+                expected.extend(matches);
+            }
+            for row in &mut expected {
+                row.retain(|v, _| !v.starts_with("_:"));
+            }
+            expected.sort();
+            let query = format!("SELECT * {{ {query} }}");
+            let r = sparql::query(&s, &query, &QueryOptions::default());
+            let r = r.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let r = r.solutions().unwrap();
+            let solution = |row: &Vec<Option<Term>>| -> Binding {
+                let cells = r.variables().iter().zip(row);
+                cells
+                    .filter_map(|(v, t)| Some((v.clone(), t.clone()?)))
+                    .collect()
+            };
+            let mut got: Vec<Binding> = r.rows().iter().map(solution).collect();
+            got.sort();
+            assert_eq!(got, expected, "round {round}: {query}\n{doc}");
+            queries += 1;
+            found += usize::from(!optional && !expected.is_empty());
+        }
+    }
+    assert!(queries > 1_800 && found > 500, "{found} of {queries}");
+}
+
+#[test]
+fn shorthands_are_the_triples_they_stand_for() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :alice :age 34 {| :source :census ; :year 2020 |} ~ :r1 {| :source :guess |} .
+         :bob :age 27 . << :bob :age 28 ~ :r2 >> :source :guess .
+         :r3 :says <<( :bob :knows <<( :alice :age 34 )>> )>> .
+         :x a :T {| :source :census |} .",
+        Format::Turtle,
+    );
+    let prologue = "PREFIX : <http://example.org/>
+                    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+    for (short, long, solutions) in [
+        // Reified triples (section 4.2.4 of SPARQL 1.2) as subjects, as objects and alone.
+        (
+            "<< ?who :age ?age >> :source ?source",
+            "_:r rdf:reifies <<( ?who :age ?age )>> . _:r :source ?source",
+            3,
+        ),
+        (
+            "<< ?who :age ?age ~ ?r >> :source :guess",
+            "?r rdf:reifies <<( ?who :age ?age )>> . ?r :source :guess",
+            2,
+        ),
+        (
+            "<< ?who :age ?age ~ :r2 >>",
+            ":r2 rdf:reifies <<( ?who :age ?age )>>",
+            1,
+        ),
+        (
+            "<< ?who a ?c >> .",
+            "[] rdf:reifies <<( ?who rdf:type ?c )>>",
+            1,
+        ),
+        // Annotations: on a triple that must hold, unlike that of :r2.
+        (
+            "?who :age ?age {| :source ?source |}",
+            "?who :age ?age . _:r rdf:reifies <<( ?who :age ?age )>> . _:r :source ?source",
+            2,
+        ),
+        (
+            "?who :age ?age ~ ?r",
+            "?who :age ?age . ?r rdf:reifies <<( ?who :age ?age )>>",
+            2,
+        ),
+        (
+            "?who :age ?age {| :source ?x |} {| :source ?y |}",
+            "?who :age ?age . _:r rdf:reifies <<( ?who :age ?age )>> . _:r :source ?x .
+             _:s rdf:reifies <<( ?who :age ?age )>> . _:s :source ?y",
+            4,
+        ),
+        (
+            "?who :age ?age ~ ?r {| :source ?x |} ~ :r1 {| :source ?y |}",
+            "?who :age ?age . ?r rdf:reifies <<( ?who :age ?age )>> . ?r :source ?x .
+             :r1 rdf:reifies <<( ?who :age ?age )>> . :r1 :source ?y",
+            2,
+        ),
+        (
+            ":alice :age ?age ~ ?r ~ {| :year ?y |}",
+            ":alice :age ?age . ?r rdf:reifies <<( :alice :age ?age )>> .
+             _:s rdf:reifies <<( :alice :age ?age )>> . _:s :year ?y",
+            2,
+        ),
+        (
+            "?x a :T {| :source ?y |} , ?c",
+            "?x a :T . _:r rdf:reifies <<( ?x a :T )>> . _:r :source ?y . ?x a ?c",
+            1,
+        ),
+        // A path as the predicate of an annotation, and triple terms in triple terms.
+        (
+            "?who :age ?age {| (:source|:year) ?y |}",
+            "?who :age ?age . ?r rdf:reifies <<( ?who :age ?age )>> . ?r (:source|:year) ?y",
+            3,
+        ),
+        (
+            "?r :says <<( ?who ?knows <<( ?a ?p ?age )>> )>>",
+            "?r :says ?t FILTER(isTRIPLE(?t)) BIND(SUBJECT(?t) AS ?who)
+             BIND(PREDICATE(?t) AS ?knows) BIND(OBJECT(?t) AS ?o) BIND(SUBJECT(?o) AS ?a)
+             BIND(PREDICATE(?o) AS ?p) BIND(OBJECT(?o) AS ?age) FILTER(BOUND(?age))",
+            1,
+        ),
+    ] {
+        let rows = |pattern: &str| -> Vec<Vec<String>> {
+            let q = format!("{prologue} SELECT * {{ {pattern} }}");
+            let r = sparql::query(&s, &q, &QueryOptions::default());
+            let r = r.unwrap_or_else(|e| panic!("{q}: {e}"));
+            let r = r.solutions().unwrap();
+            let mut names: Vec<&String> = r.variables().iter().collect();
+            names.retain(|v| short.contains(&format!("?{v}")));
+            names.sort();
+            let cell = |i, v: &str| r.get(i, v).map_or("-".into(), Term::to_string);
+            let row = |i| {
+                names
+                    .iter()
+                    .map(|v| format!("{v}={}", cell(i, v)))
+                    .collect()
+            };
+            let mut rows: Vec<Vec<String>> = (0..r.len()).map(row).collect();
+            rows.sort();
+            rows
+        };
+        let got = rows(short);
+        assert_eq!(got, rows(long), "{short}");
+        assert_eq!(got.len(), solutions, "{short}: {got:?}");
+    }
+    // A subject that no triple can have makes a pattern without solutions, not an error.
+    for pattern in [
+        "<<( :bob :age 27 )>> ?p ?o",
+        "<<( ?s ?p ?o )>> ?q ?z",
+        "27 ?p ?o",
+        "?r rdf:reifies <<( 27 ?p ?o )>>",
+    ] {
+        let q = format!("{prologue} ASK {{ {pattern} }}");
+        let r = sparql::query(&s, &q, &QueryOptions::default());
+        let r = r.unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(r.boolean(), Some(false), "{pattern}");
+    }
+}
+
+#[test]
+fn paths_end_at_triple_terms() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :r :says <<( :a :b 1 )>> . :s :denies <<( :a :b 2 )>> . :x :p :y .",
+        Format::Turtle,
+    );
+    for (pattern, solutions) in [
+        // An alternative is a union, whose triple terms are matched after it.
+        ("?r (:says|:denies) <<( ?a ?b ?c )>>", 2),
+        (
+            "?r :says <<( ?a :b ?c )>> ; (:says|:denies) <<( :a ?b ?c )>>",
+            1,
+        ),
+        ("?r !:p <<( ?a ?b ?c )>>", 2),
+        // :r and the two terms themselves.
+        ("?r :says? <<( ?a ?b ?c )>>", 3),
+        ("?r :says* <<( :a :b 2 )>>", 1),
+        // A path of length zero leads from a term to itself, whether the data has it or not, also
+        // if the values of its parts come first.
+        ("<<( :x :b 3 )>> :says? <<( ?a ?b ?c )>>", 1),
+        ("?a :p :y . <<( :x :b 3 )>> :says? <<( ?a ?b ?c )>>", 1),
+        (
+            "VALUES (?a ?b ?c) { (:x :b 3) (:x :b 4) } <<( :x :b 3 )>> :says? <<( ?a ?b ?c )>>",
+            1,
+        ),
+    ] {
+        let q = format!("PREFIX : <http://example.org/> SELECT * {{ {pattern} }}");
+        let rows = select(&s, &q);
+        assert_eq!(rows.len(), solutions, "{pattern}: {rows:?}");
+    }
+}
+
+#[test]
+fn functions_take_triple_terms_and_base_directions() {
+    let s = parse("", Format::Turtle);
+    for (expression, expected) in [
+        // $t is a triple term, $n(x) one with the object x.
+        ("$t", "<<( <urn:s> <urn:p> \"o\" )>>"),
+        (
+            "<<( <urn:s> <urn:p> 'o' )>>",
+            "<<( <urn:s> <urn:p> \"o\" )>>",
+        ),
+        ("SUBJECT($t)", "<urn:s>"),
+        ("PREDICATE($t)", "<urn:p>"),
+        ("OBJECT($t)", "\"o\""),
+        ("OBJECT(OBJECT($n($t)))", "\"o\""),
+        ("isBLANK(SUBJECT(TRIPLE(BNODE(), <urn:p>, $t)))", "true"),
+        ("sameTerm($t, <<( <urn:s> <urn:p> 'o' )>>)", "true"),
+        ("isTRIPLE($t)", "true"),
+        ("isTRIPLE('<<( <urn:s> <urn:p> 1 )>>')", "false"),
+        ("isTRIPLE(<urn:s>)", "false"),
+        ("isTRIPLE(?none)", "-"),
+        (
+            "isIRI($t) || isBLANK($t) || isLITERAL($t) || isNUMERIC($t)",
+            "false",
+        ),
+        // The subject is an IRI or a blank node, the predicate an IRI; otherwise it is an error.
+        ("TRIPLE('s', <urn:p>, 'o')", "-"),
+        ("TRIPLE($t, <urn:p>, 'o')", "-"),
+        ("TRIPLE(<urn:s>, 'p', 'o')", "-"),
+        ("TRIPLE(<urn:s>, BNODE(), 'o')", "-"),
+        ("TRIPLE(<urn:s>, <urn:p>, ?none)", "-"),
+        ("<<( <urn:s> ?none 'o' )>>", "-"),
+        ("SUBJECT(<urn:s>)", "-"),
+        ("PREDICATE('p')", "-"),
+        ("OBJECT(BNODE())", "-"),
+        ("STR($t)", "-"),
+        ("!$t", "-"),
+        // `=` compares part by part; what cannot be compared matters if the rest is equal.
+        ("$n(1) = $n(1.0)", "true"),
+        ("$n(1) != $n(2)", "true"),
+        ("$n($n(1)) = $n($n(1.0))", "true"),
+        ("$n(1) = $n('1')", "false"),
+        ("$n('1'^^<urn:d>) = $n('2'^^<urn:d>)", "-"),
+        ("$n('1'^^<urn:d>) = $n('1'^^<urn:d>)", "true"),
+        (
+            "TRIPLE(<urn:x>, <urn:p>, '1'^^<urn:d>) = $n('2'^^<urn:d>)",
+            "false",
+        ),
+        ("$n(0e0/0) = $n(0e0/0)", "false"),
+        ("sameTerm($n(0e0/0), $n(0e0/0))", "true"),
+        ("$t = 'o'", "false"),
+        ("$t = <urn:s>", "false"),
+        ("$t IN (1, <urn:s>, $t)", "true"),
+        ("$t < $t", "-"),
+        // Base directions.
+        ("LANG('abc'@en--ltr)", "\"en\""),
+        ("LANGDIR('abc'@en--rtl)", "\"rtl\""),
+        ("LANGDIR('abc'@en)", "\"\""),
+        ("LANGDIR(1)", "\"\""),
+        ("LANGDIR(<urn:s>)", "-"),
+        ("LANGDIR($t)", "-"),
+        (
+            "hasLANG('abc'@en--ltr) && hasLANG('abc'@en) && hasLANGDIR('abc'@en--ltr)",
+            "true",
+        ),
+        (
+            "hasLANG('abc') || hasLANG(<urn:s>) || hasLANGDIR('abc'@en) || hasLANGDIR(1)",
+            "false",
+        ),
+        ("STRLANGDIR('abc', 'en', 'ltr')", "\"abc\"@en--ltr"),
+        ("STRLANGDIR('abc', 'en', 'LTR')", "-"),
+        ("STRLANGDIR('abc', 'en', '')", "-"),
+        ("STRLANGDIR('abc', '', 'ltr')", "-"),
+        ("STRLANGDIR('abc'@en, 'en', 'ltr')", "-"),
+        ("STRLANGDIR(123, 'en', 'ltr')", "-"),
+        ("sameTerm('abc'@EN--ltr, 'abc'@en--ltr)", "true"),
+        ("'abc'@en--ltr = 'abc'@en--ltr", "true"),
+        ("sameTerm('abc'@en--ltr, 'abc'@en--rtl)", "false"),
+        ("STR('abc'@en--ltr)", "\"abc\""),
+        (
+            "DATATYPE('abc'@en--ltr)",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>",
+        ),
+        ("SUBSTR('foobar'@en--ltr, 4)", "\"bar\"@en--ltr"),
+        ("CONCAT('foo'@en--ltr, 'bar'@en--ltr)", "\"foobar\"@en--ltr"),
+        ("CONCAT('foo'@en--ltr, 'bar'@en)", "\"foobar\""),
+        ("CONTAINS('abc'@en--ltr, 'b')", "true"),
+        ("CONTAINS('abc'@en--ltr, 'b'@en)", "-"),
+        // No range matches the empty tag, and the empty range no tag.
+        ("langMatches('en-GB', 'EN')", "true"),
+        ("langMatches('en', '')", "false"),
+        ("langMatches('', '')", "false"),
+        ("langMatches(LANG('abc'), '*')", "false"),
+        // Any number of `!`.
+        ("!!'x'", "true"),
+        ("!!!0", "true"),
+        ("!!!!0", "false"),
+        ("!!?none", "-"),
+    ] {
+        let t = "TRIPLE(<urn:s>, <urn:p>, 'o')";
+        let expression = expression.replace("$t", t);
+        let expression = expression.replace("$n(", "TRIPLE(<urn:s>, <urn:p>, ");
+        let expected = match expected {
+            "true" | "false" => format!("\"{expected}\"^^<boolean>"),
+            other => other.into(),
+        };
+        assert_eq!(value(&s, &expression), expected, "{expression}");
+    }
+    // A term that no snapshot can hold is an error of the query, not one of the expression, which
+    // `COALESCE` or an unbound variable would hide.
+    let nested = |n: usize| {
+        let bind = |i| format!("BIND(TRIPLE(<urn:s>, <urn:p>, ?t{}) AS ?t{i})", i - 1);
+        let binds: String = (1..=n).map(bind).collect();
+        format!("SELECT ?t{n} {{ VALUES ?t0 {{ 1 }} {binds} }}")
+    };
+    let deepest = &select(&s, &nested(64))[0][0];
+    assert_eq!(deepest.matches("<<(").count(), 64);
+    let r = sparql::query(&s, &nested(65), &QueryOptions::default());
+    assert!(matches!(r, Err(Error::LimitExceeded(_))), "{r:?}");
+}
+
+#[test]
+fn triple_terms_are_ordered_by_their_parts() {
+    // From the first to the last: by the subject, the predicate, then the object, each as if it
+    // were alone.
+    let ordered = [
+        "<urn:z>",
+        "'z'",
+        "<<( _:b <urn:p> 1 )>>",
+        "<<( <urn:s> <urn:a> 9 )>>",
+        "<<( <urn:s> <urn:p> <urn:o> )>>",
+        "<<( <urn:s> <urn:p> 9 )>>",
+        "<<( <urn:s> <urn:p> 10.0 )>>",
+        "<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> 9 )>> )>>",
+        "<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> 10 )>> )>>",
+        "<<( <urn:s1> <urn:p> 1 )>>",
+    ];
+    let mut doc = String::new();
+    for (i, t) in ordered.iter().enumerate().rev() {
+        doc += &format!("<urn:x{i}> <urn:v> {t} .\n");
+    }
+    let s = parse(&doc, Format::Turtle);
+    let subjects = |order: &str| -> Vec<String> {
+        let q = format!("SELECT ?x {{ ?x <urn:v> ?v }} ORDER BY {order}(?v)");
+        select(&s, &q).concat()
+    };
+    let mut expected: Vec<String> = (0..ordered.len()).map(|i| format!("<urn:x{i}>")).collect();
+    assert_eq!(subjects("ASC"), expected);
+    expected.reverse();
+    assert_eq!(subjects("DESC"), expected);
+    let q = "SELECT ?x { { SELECT (MAX(?w) AS ?v) { ?y <urn:v> ?w } } ?x <urn:v> ?v }";
+    assert_eq!(select(&s, q), [["<urn:x9>"]]);
+}
+
+#[test]
+fn templates_make_triple_terms() {
+    let prologue = "PREFIX : <http://example.org/>
+                    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :a :p :b {| :since 1 |} . :a :p 2 . :c :q [ :p 3 ] .",
+        Format::Turtle,
+    );
+    for (query, expected) in [
+        (
+            "CONSTRUCT { << ?s ?p ?o >> :from :here } WHERE { ?s ?p ?o FILTER(isIRI(?s)) }",
+            "<< :a :p :b >> :from :here . << :a :p 2 >> :from :here .
+             << :c :q _:x >> :from :here .",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o ~ ?r {| :year ?y |} } WHERE { ?s ?p ?o ~ ?r {| :since ?y |} }",
+            ":a :p :b {| :year 1 |} .",
+        ),
+        // The blank nodes of a template are new in every solution, also in triple terms.
+        (
+            "CONSTRUCT { _:x :says <<( _:x :p ?o )>> } WHERE { :a :p ?o }",
+            "_:1 :says <<( _:1 :p :b )>> . _:2 :says <<( _:2 :p 2 )>> .",
+        ),
+        // What is no triple term leaves out the triple that it is in, and only that one.
+        (
+            "CONSTRUCT { :x :says <<( ?o :p ?s )>> , <<( ?s ?o ?s )>> , <<( ?s :p ?none )>> , ?s }
+             WHERE { ?s :p ?o FILTER(isIRI(?s)) }",
+            ":x :says <<( :b :p :a )>> , <<( :a :b :a )>> , :a .",
+        ),
+        // The short form is the long one, and its blank nodes are new ones too.
+        (
+            "CONSTRUCT WHERE { ?s ?p ?o {| ?q ?z |} }",
+            ":a :p :b {| :since 1 |} . :a :p :b ~ _:other .",
+        ),
+        (
+            "CONSTRUCT WHERE { :c :q _:x . _:x :p ?o }",
+            ":c :q [ :p 3 ] .",
+        ),
+        (
+            "CONSTRUCT WHERE { ?s ?p [] }",
+            ":a :p [] , [] . :c :q [] . [] :p [] . [] :since [] ; rdf:reifies [] .",
+        ),
+    ] {
+        let q = format!("{prologue} {query}");
+        let r = sparql::query(&s, &q, &QueryOptions::default());
+        let got = r.unwrap_or_else(|e| panic!("{q}: {e}"));
+        let got = got.to_dataset().unwrap();
+        let expected = format!("{prologue} {expected}");
+        let expected = rdf::parse_dataset(&expected, Format::Turtle, None).unwrap();
+        assert!(
+            got.is_isomorphic(&expected, &Default::default()).unwrap(),
+            "{query}\n{}",
+            got.to_nquads()
+        );
+    }
+    // A template cannot make a term that no snapshot can hold.
+    let deep = "<<( <urn:s> <urn:p> ".repeat(64) + "1" + &" )>>".repeat(64);
+    let s = parse(&format!("<urn:a> <urn:b> {deep} ."), Format::Turtle);
+    let q = "CONSTRUCT { ?s ?p <<( ?s ?p ?o )>> } WHERE { ?s ?p ?o }";
+    let r = sparql::query(&s, q, &QueryOptions::default());
+    assert!(matches!(r, Err(Error::LimitExceeded(_))), "{r:?}");
+}
+
+#[test]
+fn errors_in_triple_terms_have_a_position() {
+    // (`§` marks where the error is reported.)
+    for (text, cause) in [
+        ("ASK { ?s ?p ?o ~ ?r §?q }", "expected '.'"),
+        ("ASK { ?s ?p ?o §?q ?r ?z }", "expected '.'"),
+        ("ASK { << ?s ?p ?o §; >> }", "expected '>>'"),
+        ("ASK { ?s <urn:p>/<urn:q> ?o §{| <urn:r> 1 |} }", "path"),
+        ("ASK { ?s <urn:p>* ?o §~ <urn:r> }", "path"),
+        ("ASK { ?s ?p ?o {| §|} }", "expected"),
+        ("ASK { ?s ?p <<( ?s §[] ?o )>> }", "expected"),
+        ("ASK { ?s ?p <<( ?s ?p §<< ?s ?p ?o >> )>> }", "expected"),
+        ("ASK { << ?s ?p §[ ?p ?o ] >> }", "expected"),
+        ("ASK { VALUES ?t { <<( §?s <urn:p> 1 )>> } }", "expected"),
+        (
+            "ASK { VALUES ?t { <<( <urn:s> <urn:p> §_:b )>> } }",
+            "expected",
+        ),
+        ("ASK { BIND(<<( §_:b ?p ?o )>> AS ?t) }", "expected"),
+        ("ASK { BIND(§<< ?s ?p ?o >> AS ?t) }", "expected"),
+        ("VERSION §\"1.3\" ASK {}", "version"),
+        ("VERSION §\"\"\"1.2\"\"\" ASK {}", "version"),
+        ("ASK { ?s ?p 'x'§@en--up }", "direction"),
+        ("ASK { ?s ?p §\u{2192} }", "unexpected character"),
+        ("ASK { ?s ?p <<( ?s ?p ?o §)}", "expected ')>>'"),
+        // An update cannot delete what a new blank node reifies: no such triple is there.
+        (
+            "DELETE { ?s ?p ?o §{| ?q ?z |} } WHERE { ?s ?p ?o }",
+            "~ ?r",
+        ),
+        ("DELETE DATA { §<< <urn:s> <urn:p> 1 >> <urn:q> 2 }", "~ ?r"),
+        ("DELETE WHERE { ?s ?p ?o §~ }", "~ ?r"),
+        (
+            "INSERT DATA { <urn:s> <urn:p> <<( <urn:s> <urn:p> §?o )>> }",
+            "variable",
+        ),
+    ] {
+        let at = text.find('§').unwrap();
+        let marked = text.replace('§', "");
+        let update = ["DELETE", "INSERT"].iter().any(|k| text.starts_with(k));
+        let r = if update {
+            Update::parse(&marked, None).map(|_| ())
+        } else {
+            Query::parse(&marked, None).map(|_| ())
+        };
+        match r {
+            Err(Error::QuerySyntax { message, position }) => {
+                assert_eq!(position, at, "{text}: {message}");
+                assert!(message.contains(cause), "{text}: {message}");
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    for text in [
+        "VERSION '1.2-basic' PREFIX : <urn:> VERSION \"1.1\" ASK {}",
+        "ASK { ?s ?p ?o~?r{|?q ?z|}~<urn:r>. ?r?p<<(?s?p?o)>> }",
+        "ASK { <<?s ?p 1>>?q<<<urn:s><urn:p><urn:o>>> }",
+        // Where an operator can stand, `<<` is `<` before an IRI, as in SPARQL 1.1.
+        "ASK { ?s ?p ?o FILTER(?o<<http://www.w3.org/2001/XMLSchema#integer>('5')) }",
+        "ASK { ?s ?p ?o FILTER(?o=<<(<urn:s> <urn:p> 1)>>) }",
+    ] {
+        let r = Query::parse(text, None);
+        assert!(r.is_ok(), "{text}: {r:?}");
+    }
+    // Triple terms nest as deep as in RDF.
+    let nested =
+        |n: usize, inner: &str| "<<( <urn:s> <urn:p> ".repeat(n) + inner + &" )>>".repeat(n);
+    for inner in ["1", "?x"] {
+        let r = Query::parse(&format!("ASK {{ ?s ?p {} }}", nested(64, inner)), None);
+        assert!(r.is_ok(), "{r:?}");
+        for text in [
+            format!("ASK {{ ?s ?p {} }}", nested(65, inner)),
+            format!("ASK {{ ?s ?p {} ~ ?r }}", nested(64, inner)),
+            format!("ASK {{ << ?s ?p {} >> }}", nested(64, inner)),
+        ] {
+            match Query::parse(&text, None) {
+                Err(Error::QuerySyntax { message, .. }) => {
+                    assert!(message.contains("64 levels"), "{message}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn no_text_stops_the_parser() {
+    let fragments = [
+        "ASK",
+        "SELECT",
+        "*",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<<",
+        ">>",
+        "<<(",
+        ")>>",
+        "{|",
+        "|}",
+        "~",
+        "<urn:a>",
+        "?x",
+        "$",
+        "?",
+        "_:b",
+        "_:",
+        "a",
+        "a:b",
+        ":",
+        "'x'",
+        "\"",
+        "'''",
+        "\\",
+        "@en",
+        "@en--ltr",
+        "@",
+        "--",
+        "^",
+        "^^",
+        "1",
+        "1.",
+        "1e",
+        ".",
+        ",",
+        ";",
+        "|",
+        "||",
+        "&",
+        "&&",
+        "=",
+        "!",
+        "<",
+        ">",
+        "<=",
+        "+",
+        "-",
+        "/",
+        "%",
+        "#",
+        "\n",
+        "WHERE",
+        "FILTER",
+        "BIND",
+        "AS",
+        "INSERT",
+        "DATA",
+        "DELETE",
+        "VALUES",
+        "VERSION",
+        "é",
+        "→",
+        "\u{1F600}",
+        "\u{0}",
+        "\\u0041",
+        "\\uD800",
+    ];
+    let mut rng = Rng(12);
+    for _ in 0..20_000 {
+        let starts = ["", "ASK { ", "ASK { ?s ?p ", "INSERT DATA { ", "SELECT ("];
+        let mut text = String::from(rng.pick(&starts));
+        for _ in 0..rng.below(12) {
+            text += rng.pick(&fragments);
+            text += rng.pick(&["", " "]);
+        }
+        for position in [
+            Query::parse(&text, None).err(),
+            Update::parse(&text, None).err(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match position {
+                Error::QuerySyntax { position, .. } => {
+                    assert!(text.is_char_boundary(position), "{text:?}");
+                }
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -855,6 +1700,24 @@ const NESTED: &[(&str, &str, &str, &str, &str, usize, usize)] = &[
     ("ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1),
     ("ASK { ", "( ", "1", " )", " }", 1, 1),
     (
+        "ASK { ",
+        "<< ",
+        "<http://ex/a>",
+        " <http://ex/p> 1 >>",
+        " }",
+        1,
+        1,
+    ),
+    (
+        "ASK { <http://ex/a> <http://ex/p> 1 ",
+        "{| <http://ex/p> 1 ",
+        "",
+        "|} ",
+        "}",
+        1,
+        1,
+    ),
+    (
         "CONSTRUCT { ",
         "[ <http://ex/p> ",
         "1",
@@ -885,7 +1748,10 @@ fn nesting_is_limited_to_128_levels() {
                 // The first delimiter beyond the limit.
                 let at = text
                     .char_indices()
-                    .filter(|&(i, c)| i >= t.0.len() && "({[".contains(c))
+                    .filter(|&(i, c)| {
+                        let opens = "({[".contains(c) || text[i..].starts_with("<< ");
+                        i >= t.0.len() && opens
+                    })
                     .nth(128 - t.5)
                     .unwrap()
                     .0;
@@ -933,6 +1799,7 @@ fn long_texts_cost_no_stack() {
             ("1", " +1", "", integer(N + 1)),
             ("200000", " - 1", "", integer(N)),
             ("1", " * 1", "", integer(1)),
+            ("", "!", "false", boolean(false)),
             ("true", " && true", "", boolean(true)),
             ("false", " || false", "", boolean(false)),
             ("1 IN (1", ", 0", ")", boolean(true)),
@@ -955,6 +1822,10 @@ fn long_texts_cost_no_stack() {
         let filters = "FILTER(true) ".repeat(N);
         let text = format!("SELECT * {{ OPTIONAL {{ ?s ?p ?o {filters} }} }}");
         assert_eq!(select(&s, &text).len(), 1);
+        // (All of them reify the same triple term.)
+        let reifiers = "~ <http://ex/r> {| <http://ex/p> 1 |} ".repeat(N / 10);
+        let text = format!("SELECT * {{ ?s ?p ?o {reifiers} }}");
+        assert_eq!(select(&s, &text).len(), 0);
         let path = "<http://ex/p>|".repeat(N);
         for (path, solutions) in [
             (format!("({path}<http://ex/p>)"), N + 1),
@@ -2218,8 +3089,8 @@ fn a_reifier_with_more_than_rdf_stays_a_node() {
     }
 }
 
-/// A quad of a template: variables, blank nodes and terms in the syntax of N-Triples, and the name
-/// of the graph, empty for the default graph.
+/// A quad of a template: variables, blank nodes, terms in the syntax of N-Triples and triple terms
+/// of these, and the name of the graph, empty for the default graph.
 type Template = [&'static str; 4];
 
 /// Patterns with templates for `DELETE` and `INSERT`.
@@ -2241,6 +3112,40 @@ const PATTERNS: &[(&str, &[Template], &[Template])] = &[
             ["?o", "<urn:q>", "?s", ""],
             ["?s", "?p", "?o", ""],
             ["?s", "?p", "?o", "<urn:g>"],
+            // An annotation of the triple, and new blank nodes inside a triple term.
+            ["_:n", REIFIES, "<<( ?s ?p ?o )>>", ""],
+            ["_:n", "<urn:q>", "\"note\"", ""],
+            ["?s", "<urn:q>", "<<( _:n <urn:p> _:m )>>", ""],
+        ],
+    ),
+    // Annotations and reified triples, written as such.
+    (
+        "?s ?p ?o ~ ?r {| ?q ?z |}",
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?r", REIFIES, "<<( ?s ?p ?o )>>", ""],
+            ["?r", "?q", "?z", ""],
+        ],
+        &[
+            ["?r", "?q", "?s", ""],
+            ["_:n", REIFIES, "<<( ?s ?p ?o )>>", ""],
+            ["_:n", "?q", "?z", ""],
+            ["?r", REIFIES, "<<( ?r ?q ?z )>>", ""],
+            ["?s", "<urn:q>", "\"noted\"", ""],
+        ],
+    ),
+    (
+        "<< ?s ?p ?o ~ ?r >> .",
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?r", REIFIES, "<<( ?s ?p ?o )>>", ""],
+        ],
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?s", "?p", "?r", ""],
+            ["?r", "<urn:q>", "\"note\"", ""],
+            ["?r", REIFIES, "<<( ?o ?p ?s )>>", ""],
+            ["?r", REIFIES, "<<( ?s ?p ?o )>>", "<urn:g>"],
         ],
     ),
     (
@@ -2326,6 +3231,8 @@ const PATTERNS: &[(&str, &[Template], &[Template])] = &[
             ["_:n", "<urn:p>", "_:m", ""],
             ["_:m", "<urn:p>", "_:n", ""],
             ["_:n", "<urn:q>", "<urn:a>", "<urn:g>"],
+            ["_:n", REIFIES, "<<( <urn:a> <urn:p> \"1\" )>>", ""],
+            ["_:n", "<urn:q>", "<<( _:m <urn:p> <urn:a> )>>", ""],
         ],
     ),
 ];
@@ -2428,11 +3335,24 @@ fn random_update(rng: &mut Rng, s: &Snapshot, quads: &Quads) -> (String, Option<
         let rows = solutions.as_ref()?.solutions().unwrap();
         let mut out = Quads::new();
         for i in 0..rows.len() {
-            let value = |t: &str| match t.split_at(1) {
+            let simple = |t: &str| match t.split_at(1) {
                 ("?", name) => rows.get(i, name).cloned(),
                 ("_", _) => Some(Term::blank(&format!("new-{i}-{}", &t[2..])).unwrap()),
                 ("<", _) => iri(&t[1..t.len() - 1]),
                 _ => Some(Term::from_node_id(t).unwrap()),
+            };
+            let value = |t: &str| {
+                let Some(parts) = t.strip_prefix("<<( ") else {
+                    return simple(t);
+                };
+                let mut parts = parts.split(' ').map(simple);
+                let mut next = || parts.next().unwrap();
+                match (next(), next(), next()) {
+                    (Some(s), Some(Term::Iri(p)), Some(o)) => {
+                        Triple::new(s, p, o).ok().map(Term::from)
+                    }
+                    _ => None,
+                }
             };
             for [s, p, o, g] in templates {
                 let graph = if g.is_empty() { None } else { value(g) };

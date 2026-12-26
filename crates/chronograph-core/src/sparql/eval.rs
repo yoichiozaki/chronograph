@@ -599,7 +599,7 @@ impl<'a> Eval<'a> {
                     rank(5, 0, 0)
                 }
             }
-            Atom::Term(t, parts) => {
+            Atom::Term(t, parts, _) => {
                 if is_bound(&PTerm::Var(*t)) || parts.iter().all(is_bound) {
                     rank(0, 0, 0)
                 } else {
@@ -687,8 +687,8 @@ impl<'a> Eval<'a> {
                 }
                 Ok(())
             }
-            Atom::Term(t, parts) => {
-                out.extend(self.triple_term(*t, parts, row)?);
+            Atom::Term(t, parts, object) => {
+                out.extend(self.triple_term(*t, parts, *object, row)?);
                 Ok(())
             }
         }
@@ -696,12 +696,18 @@ impl<'a> Eval<'a> {
 
     /// `row` with the triple term in slot `t` and its parts in theirs, if they fit together: a
     /// bound triple term is taken apart, and an unbound one put together from its parts.
-    fn triple_term(&mut self, t: Slot, parts: &[PTerm; 3], row: &Row) -> Result<Option<Row>> {
+    fn triple_term(
+        &mut self,
+        t: Slot,
+        parts: &[PTerm; 3],
+        object: bool,
+        row: &Row,
+    ) -> Result<Option<Row>> {
         let mut new = row.renewed();
         let value = self.lookup(row, t);
         if !value.is_bound() {
             let parts = parts.map(|p| self.resolve(row, p).expect("the parts are bound"));
-            let Some(value) = self.store.triple(parts)? else {
+            let Some(value) = self.store.triple(parts, object)? else {
                 return Ok(None);
             };
             new[t] = value;
