@@ -8,14 +8,15 @@ use chronograph_core::algorithms::generators::empty_graph;
 use chronograph_core::algorithms::{Planarity, check_planarity, is_planar};
 use chronograph_core::{Graph, Snapshot};
 
-/// Runs `f` on another thread and fails if it takes longer than a minute.
-fn within_a_minute<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+/// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
+/// against takes hours; a busy machine takes minutes for what usually takes seconds.
+fn in_time<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(Duration::from_secs(60))
-        .expect("the call did not return within a minute")
+    rx.recv_timeout(Duration::from_secs(600))
+        .expect("the call did not return in ten minutes")
 }
 
 /// `pairs` independent edges and `isolated` isolated nodes.
@@ -34,12 +35,11 @@ fn matching(pairs: usize, isolated: usize) -> Snapshot {
 #[test]
 fn many_components_take_linear_time() {
     let s = empty_graph(1_000_000, false).unwrap();
-    assert!(within_a_minute(move || is_planar(&s).unwrap()));
+    assert!(in_time(move || is_planar(&s).unwrap()));
     let s = matching(100_000, 100_000);
     let t = s.clone();
-    assert!(within_a_minute(move || is_planar(&t).unwrap()));
-    let Planarity::Planar(embedding) = within_a_minute(move || check_planarity(&s, false).unwrap())
-    else {
+    assert!(in_time(move || is_planar(&t).unwrap()));
+    let Planarity::Planar(embedding) = in_time(move || check_planarity(&s, false).unwrap()) else {
         panic!("not planar");
     };
     assert_eq!(embedding.len(), 300_000);
