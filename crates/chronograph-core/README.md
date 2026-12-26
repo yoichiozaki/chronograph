@@ -42,7 +42,7 @@ fn main() -> Result<(), Error> {
   paths, connectivity, strong components, triangles, core numbers, maximum flow, spanning forests,
   dominator trees and PageRank, and an
   [extension API](https://yoichiozaki.github.io/chronograph/docs/extension.html) for your own.
-- **Queries**: a [Cypher](https://yoichiozaki.github.io/chronograph/docs/query.html) subset with
+- **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
   updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
   [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
   [SPARQL 1.1](https://yoichiozaki.github.io/chronograph/docs/sparql.html).

@@ -8,7 +8,9 @@ Chronograph is unreleased. Before any public package release:
    check that both names are still free (registries reserve nothing before an upload) and set
    `publish = true` for `chronograph-core` only. Nothing else is missing in the crate: its directory
    has its readme, copies of both license files (the quick profile compares them) and the test data,
-   and the dist profile runs its tests from the packed archive.
+   and the dist profile runs its tests from the packed archive. The page on PyPI is
+   `python/README.md`; read it and the summary in `pyproject.toml` again before the upload, because a
+   published version keeps them.
 2. `python scripts/verify.py --profile quick`, `--profile full` and `--profile dist` pass locally
    (on a Windows host without the MSVC tools, `full` reports coverage as UNAVAILABLE; the CI job
    `full profile` must then be green for the release commit).

@@ -1,6 +1,7 @@
-"""Runs every ``python`` code block of the README and of ``docs/*.md`` against the installed
-package. The blocks of one file share a namespace and run in order, like a notebook, so a page can
-build on its earlier examples. Tracebacks point at the Markdown line of the failing statement.
+"""Runs every ``python`` code block of the README, of ``docs/*.md`` and of the page on PyPI
+(``python/README.md``) against the installed package. The blocks of one file share a namespace and run
+in order, like a notebook, so a page can build on its earlier examples. Tracebacks point at the
+Markdown line of the failing statement.
 
 Blocks that import NetworkX are skipped when it is not installed, unless
 ``CHRONOGRAPH_REQUIRE_NETWORKX=1`` (set by ``scripts/verify.py`` and CI).
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+PAGES = [ROOT / "README.md", ROOT / "python" / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 FENCE = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
 HAVE_NETWORKX = importlib.util.find_spec("networkx") is not None
 REQUIRE_NETWORKX = os.environ.get("CHRONOGRAPH_REQUIRE_NETWORKX") == "1"
@@ -32,9 +33,14 @@ def blocks(path: Path) -> list[tuple[int, str]]:
 
 class Documentation(unittest.TestCase):
     def test_pages_have_examples(self) -> None:
-        counts = {path.name: len(blocks(path)) for path in PAGES}
-        for page in ("README.md", "python-api.md", "recipes.md"):
-            self.assertGreater(counts.get(page, 0), 1, counts)
+        counts = {path.relative_to(ROOT).as_posix(): len(blocks(path)) for path in PAGES}
+        for page, least in {
+            "README.md": 2,
+            "python/README.md": 1,
+            "docs/python-api.md": 2,
+            "docs/recipes.md": 2,
+        }.items():
+            self.assertGreaterEqual(counts[page], least, counts)
 
     def test_library_page_lists_every_function(self) -> None:
         from chronograph import algorithms, generators

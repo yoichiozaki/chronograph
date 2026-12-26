@@ -7,14 +7,31 @@ build-backend = "maturin"
 # `chronograph` belongs to an unrelated project (see docs/decisions.md).
 name = "chronograph-vg"
 version = "0.5.0"
-description = "Versioned graphs with cheap branches, structural and distance diffs, and persistent incremental shortest paths and connectivity."
-readme = "README.md"
+description = "Versioned graphs with O(1) branches, merges, repositories and exact incremental indexes; Cypher, SPARQL, Datalog, RDF, OWL 2 RL, SHACL and 300+ algorithms."
+# The page on PyPI: it has no files next to it, so its links are absolute (README.md has relative ones).
+readme = "python/README.md"
 license = "MIT OR Apache-2.0"
 # THIRD-PARTY-NOTICES.txt covers the Rust code compiled into the extension module
 # (regenerate with scripts/third_party_notices.py).
 license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt"]
 requires-python = ">=3.11"
-keywords = ["graph", "versioning", "persistent", "dijkstra", "incremental", "what-if"]
+keywords = [
+    "graph",
+    "graph-algorithms",
+    "versioning",
+    "persistent",
+    "incremental",
+    "what-if",
+    "dijkstra",
+    "knowledge-graph",
+    "cypher",
+    "sparql",
+    "rdf",
+    "owl",
+    "shacl",
+    "datalog",
+    "linear-programming",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -35,6 +52,8 @@ classifiers = [
 [project.urls]
 Source = "https://github.com/yoichiozaki/chronograph"
 Documentation = "https://yoichiozaki.github.io/chronograph/"
+Changelog = "https://yoichiozaki.github.io/chronograph/changelog.html"
+Issues = "https://github.com/yoichiozaki/chronograph/issues"
 
 [tool.maturin]
 manifest-path = "crates/chronograph-python/Cargo.toml"

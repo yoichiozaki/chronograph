@@ -246,6 +246,8 @@ class ArtifactMetadata(unittest.TestCase):
         name: str = "cp311-abi3-win_amd64",
         family: str = "abi3",
         info: str | None = None,
+        description: str | None = None,
+        extra: tuple[str, ...] = (),
     ) -> str | None:
         """The problems that check_wheel finds, None for a wheel that passes. The description says
         everything that the headers must say: only headers count."""
@@ -255,9 +257,11 @@ class ArtifactMetadata(unittest.TestCase):
         with zipfile.ZipFile(file, "w") as z:
             for module in ("__init__.py", "__main__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed"):
                 z.writestr(f"chronograph/{module}", "")
-            z.writestr("chronograph/_native.pyd", "")
+            for file_name in ("chronograph/_native.pyd", *extra):
+                z.writestr(file_name, "")
             headers = "\n".join(self.metadata if metadata is None else metadata)
-            z.writestr(f"{info}/METADATA", headers + "\n\n" + "\n".join(self.metadata) + "\n")
+            body = "\n".join(self.metadata) if description is None else description
+            z.writestr(f"{info}/METADATA", f"{headers}\n\n{body}\n")
             wheel = ["Wheel-Version: 1.0", "Generator: maturin (1.16.0)", "Root-Is-Purelib: false"]
             z.writestr(f"{info}/WHEEL", "\n".join([*wheel, *(f"Tag: {tag}" for tag in tags)]) + "\n")
             for license_file in verify.LICENSE_FILES:
@@ -321,18 +325,52 @@ class ArtifactMetadata(unittest.TestCase):
         self.assertNotIn("METADATA:", problems)
         self.assertIn("files below ['chronograph_vg-0.4.0']", self.sdist(top="chronograph_vg-0.4.0") or "")
 
-    def sdist(self, metadata: list[str] | None = None, top: str | None = None, without: str = "") -> str | None:
+    def test_the_description_stands_alone(self) -> None:
+        # On the page of the registry no files lie next to it, and its headings have no anchors.
+        page = (
+            '# Title\n<img src="https://e.org/icon.svg">\n[![a](https://e.org/a.png)](https://e.org/)\n'
+            "[b](https://e.org/b.html#c), [d][d]\n\n[d]: https://e.org/d\n\n```text\n[no link](docs/x.md)\n```\n"
+        )
+        self.assertIsNone(self.wheel(description=page))
+        self.assertIsNone(self.sdist(description=page))
+        for link, target in (
+            ("[guide](docs/python-api.md)", "docs/python-api.md"),
+            ('[guide](</docs/faq.md> "FAQ")', "/docs/faq.md"),
+            ("[![a](site/a.jpg)](https://e.org/)", "site/a.jpg"),
+            ("[license][l]\n\n[l]: LICENSE-MIT", "LICENSE-MIT"),
+            ("[below](#install)", "#install"),
+            ('<img src="site/icon.svg" alt="" width="9">', "site/icon.svg"),
+            ("<a href='STATUS.md'>status</a>", "STATUS.md"),
+        ):
+            with self.subTest(link):
+                problem = f"relative link {target}"
+                self.assertEqual(self.wheel(description=page + link), f"PROBLEMS: METADATA: {problem}")
+                self.assertEqual(self.sdist(description=page + link), f"PROBLEMS: PKG-INFO: {problem}")
+        self.assertEqual(self.wheel(description=""), "PROBLEMS: METADATA: no description")
+
+    def test_a_wheel_installs_nothing_next_to_the_package(self) -> None:
+        for stray in ("README.md", "tests/test_api.py", "chronograph.pth"):
+            with self.subTest(stray):
+                self.assertEqual(self.wheel(extra=(stray,)), f"PROBLEMS: unexpected file {stray}")
+
+    def sdist(
+        self,
+        metadata: list[str] | None = None,
+        top: str | None = None,
+        without: str = "",
+        description: str = "A page\n",
+    ) -> str | None:
         """The problems that check_sdist finds in an archive with a file of each required name, and
         with others of the same names further down."""
         core = {"src/lib.rs", "tests/tck.rs", "tests/data/tck/LICENSE", "tests/data/tck/Match1.feature"}
-        files = ["pyproject.toml", "Cargo.lock", "Cargo.toml", "README.md", *verify.LICENSE_FILES]
+        files = ["pyproject.toml", "Cargo.lock", "Cargo.toml", "python/README.md", *verify.LICENSE_FILES]
         files += ["crates/chronograph-python/src/lib.rs", *(f"crates/chronograph-core/{file}" for file in core)]
         modules = ("__init__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed")
         files += [f"python/chronograph/{module}" for module in modules]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=core):
             path = Path(tmp) / f"{self.release}.tar.gz"
             with tarfile.open(path, "w:gz") as t:
-                text = "\n".join(self.metadata if metadata is None else metadata) + "\n\n"
+                text = "\n".join(self.metadata if metadata is None else metadata) + f"\n\n{description}"
                 nested = [f"crates/chronograph-core/{file}" for file in files]
                 for name in ["PKG-INFO", *(file for file in files if file != without), *nested]:
                     member = tarfile.TarInfo(f"{top or self.release}/{name}")
@@ -345,7 +383,7 @@ class ArtifactMetadata(unittest.TestCase):
         self.assertIsNone(self.sdist())
         # A test of the core crate cannot run without its fixtures.
         fixture = "crates/chronograph-core/tests/data/tck/Match1.feature"
-        for name in ("README.md", "LICENSE-MIT", "Cargo.toml", fixture):
+        for name in ("python/README.md", "LICENSE-MIT", "Cargo.toml", fixture):
             with self.subTest(name):
                 self.assertEqual(self.sdist(without=name), f"PROBLEMS: missing {name}")
 
@@ -358,7 +396,13 @@ class PackedCrate(unittest.TestCase):
         {"Cargo.toml", "README.md", "LICENSE-MIT", "src/lib.rs", "tests/tck.rs", "tests/data/tck/a.feature"}
     )
 
-    def crate(self, files: set[str], license_: str = "MIT OR Apache-2.0", readme: str = '"README.md"') -> str:
+    def crate(
+        self,
+        files: set[str],
+        license_: str = "MIT OR Apache-2.0",
+        readme: str = '"README.md"',
+        page: str = "[a](https://e.org/)\n",
+    ) -> str:
         """The first line that check_crate reports for an archive with these files."""
         release = f"chronograph-core-{verify.project_version()}"
         manifest = f'[package]\nname = "chronograph-core"\nlicense = "{license_}"\nreadme = {readme}\n'
@@ -366,7 +410,7 @@ class PackedCrate(unittest.TestCase):
             path = Path(tmp) / f"{release}.crate"
             with tarfile.open(path, "w:gz") as t:
                 for name in sorted(files):
-                    data = manifest.encode() if name == "Cargo.toml" else b""
+                    data = {"Cargo.toml": manifest, "README.md": page}.get(name, "").encode()
                     member = tarfile.TarInfo(f"{release}/{name}")
                     member.size = len(data)
                     t.addfile(member, io.BytesIO(data))
@@ -385,6 +429,8 @@ class PackedCrate(unittest.TestCase):
         self.assertEqual(self.crate({*complete, "notes.txt"}), "PROBLEMS: unexpected notes.txt")
         self.assertIn("license is 'GPL-3.0-only'", self.crate(complete, license_="GPL-3.0-only"))
         self.assertIn("readme is False", self.crate(complete, readme="false"))
+        relative = self.crate(complete, page="[a](docs/a.md)\n")
+        self.assertEqual(relative, "PROBLEMS: README.md: relative link docs/a.md")
 
     def test_the_conformance_tests_must_be_among_those_that_ran(self) -> None:
         output = "".join(f"test {name} ... ok\n" for name in verify.CONFORMANCE_TESTS) + CARGO_OK

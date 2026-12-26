@@ -619,6 +619,17 @@ def heading_slug(text: str) -> str:
     return re.sub(r"\s", "-", text)
 
 
+# An inline link or image, a link reference definition, and the attributes of HTML.
+LINK_TARGET = re.compile(
+    r"""\]\(\s*<?([^)\s>]+)|^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)|\b(?:src|href)\s*=\s*["']?([^"'\s>]+)""", re.MULTILINE
+)
+
+
+def link_targets(page: str) -> list[str]:
+    """What the links and images of a Markdown page point to, outside its code blocks."""
+    return ["".join(groups) for groups in LINK_TARGET.findall(re.sub(r"```.*?```", "", page, flags=re.DOTALL))]
+
+
 def check_markdown_links() -> tuple[bool, str]:
     """Every relative link in the documentation points to an existing file, and every anchor
     into a Markdown file to an existing heading."""
@@ -637,8 +648,7 @@ def check_markdown_links() -> tuple[bool, str]:
     problems = []
     checked = 0
     for page in pages:
-        text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.DOTALL)
-        for target in re.findall(r"\]\(([^)\s]+)\)", text):
+        for target in link_targets(page.read_text(encoding="utf-8")):
             if re.match(r"^[a-z]+:", target):
                 continue
             checked += 1
@@ -789,20 +799,6 @@ def check_license_metadata() -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- dist
 
-FORBIDDEN_IN_WHEEL = (
-    "CHRONOGRAPH.md",
-    "START_HERE.md",
-    "STATUS.md",
-    "acceptance/",
-    "benches/",
-    "build/",
-    "crates/",
-    "tests/",
-    "examples/",
-    "scripts/",
-)
-
-
 # The name on PyPI (docs/decisions.md, 37).
 DISTRIBUTION = "chronograph-vg"
 
@@ -856,6 +852,20 @@ def check_headers(name: str, text: str, expected: Mapping[str, Sequence[str]]) -
     return problems
 
 
+def description_of(metadata: str) -> str:
+    """The body of a METADATA or PKG-INFO file: the readme, as the page of the registry shows it."""
+    return str(email.message_from_string(metadata).get_payload())
+
+
+def check_description(name: str, description: str) -> list[str]:
+    """What is wrong with the description in the file ``name`` of a package. A registry shows it without
+    the files around it and without anchors at its headings, so a link that is not absolute is dead there."""
+    if not description.strip():
+        return [f"{name}: no description"]
+    relative = [target for target in link_targets(description) if not re.match(r"(?:https?|mailto):", target)]
+    return [f"{name}: relative link {target}" for target in relative]
+
+
 # Interpreter used to build each wheel family: the oldest supported CPython for the classic
 # Stable ABI, free-threaded 3.15 for abi3t (one wheel for GIL-enabled and free-threaded 3.15+).
 FAMILY_BUILD_PYTHON = {"abi3": "3.11", "abi3t": "3.15t"}
@@ -883,7 +893,8 @@ def wheel_tag(family: str) -> str:
 
 def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     """Whether a wheel is what the project declares: the file name of its family, the same tags in
-    WHEEL, the metadata, the license files and the package without anything else."""
+    WHEEL, the metadata, a description that stands alone, the license files and the package without
+    anything else."""
     release = release_name()
     with zipfile.ZipFile(wheel) as z:
         names = z.namelist()
@@ -897,6 +908,7 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     if infos != [f"{release}.dist-info"]:
         problems.append(f"metadata in {infos}, not in {release}.dist-info")
     problems += check_headers("METADATA", text["METADATA"], expected_metadata())
+    problems += check_description("METADATA", description_of(text["METADATA"]))
     # A compressed tag set (cp315-abi3.abi3t-win_amd64) stands for every combination of its parts.
     parts = [part.split(".") for part in wheel.name.removesuffix(".whl").split("-")[-3:]]
     tags = ["-".join(tag) for tag in itertools.product(*parts)]
@@ -917,17 +929,16 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
             problems.append(f"missing {req}")
     if not any(re.match(r"chronograph/_native\.[^/]*(pyd|so)$", n) for n in names):
         problems.append("missing native extension module")
-    for n in names:
-        if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
-            problems.append(f"unexpected file {n}")
+    # Anything else would be installed next to the package, among the modules of other projects.
+    problems += [f"unexpected file {n}" for n in names if not n.startswith(("chronograph/", f"{info}/"))]
     details = "files:\n  " + "\n  ".join(names) + "\n" + "\n".join(f"{n}:\n{t}" for n, t in text.items())
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
 
 
 def check_sdist(sdist: Path) -> tuple[bool, str]:
-    """Whether a source distribution is what the project declares: its file name, the metadata, the
-    license files and the sources (the whole core crate, so that its tests run there too), all below
-    one directory, without instruction files and output."""
+    """Whether a source distribution is what the project declares: its file name, the metadata, a
+    description that stands alone, the license files and the sources (the whole core crate, so that its
+    tests run there too), all below one directory, without instruction files and output."""
     import tarfile
 
     release = release_name()
@@ -942,6 +953,7 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
     if tops != [release]:
         problems.append(f"files below {tops}, not below {release}")
     problems += check_headers("PKG-INFO", text, expected_metadata())
+    problems += check_description("PKG-INFO", description_of(text))
     for req in (
         "pyproject.toml",
         "Cargo.lock",
@@ -953,7 +965,7 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         "python/chronograph/_interop.py",
         "python/chronograph/_native.pyi",
         "python/chronograph/py.typed",
-        "README.md",
+        project_table()["readme"],
         *LICENSE_FILES,
         *(f"{CORE}/{name}" for name in sorted(core_files())),
     ):
@@ -978,15 +990,18 @@ CRATE_LIMIT = 10 * 1024 * 1024
 
 def check_crate(crate: Path) -> tuple[bool, str]:
     """Whether the packed core crate is what the project declares and complete: the name and version,
-    the license, the readme, every file of its directory, and nothing else."""
+    the license, a readme that stands alone, every file of its directory, and nothing else."""
     import tarfile
     import tomllib
 
     release = f"chronograph-core-{project_version()}"
     with tarfile.open(crate) as t:
         names = {member.name for member in t.getmembers() if member.isfile()}
-        manifest = t.extractfile(f"{release}/Cargo.toml") if f"{release}/Cargo.toml" in names else None
-        package = tomllib.loads(manifest.read().decode())["package"] if manifest else {}
+        text = {}
+        for name in ("Cargo.toml", "README.md"):
+            file = t.extractfile(f"{release}/{name}") if f"{release}/{name}" in names else None
+            text[name] = file.read().decode() if file else ""
+    package = tomllib.loads(text["Cargo.toml"]).get("package", {})
     problems = []
     if crate.name != f"{release}.crate" or crate.stat().st_size > CRATE_LIMIT:
         problems.append(f"{crate.name} ({crate.stat().st_size} bytes) is not {release}.crate, or above {CRATE_LIMIT}")
@@ -994,6 +1009,7 @@ def check_crate(crate: Path) -> tuple[bool, str]:
     for field_, value in declared.items():
         if package.get(field_) != value:
             problems.append(f"Cargo.toml: {field_} is {package.get(field_)!r}, expected {value!r}")
+    problems += check_description("README.md", text["README.md"])
     packed = {name.removeprefix(f"{release}/") for name in names}
     problems += [f"not packed: {name}" for name in sorted((core_files() | {"Cargo.lock"}) - packed)]
     problems += [f"unexpected {name}" for name in sorted(packed - core_files() - CARGO_FILES)]

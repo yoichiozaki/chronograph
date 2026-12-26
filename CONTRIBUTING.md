@@ -53,7 +53,8 @@ build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
   something reported as incremental.
 - No `unsafe` in the library or bindings (`#![forbid(unsafe_code)]` in the core).
 - Tests compare against independent oracles, never only against the production code.
-- Every `python` block in the README and `docs/*.md` must run (`tests/python/test_docs.py`); use a
+- Every `python` block in the README, `docs/*.md` and the page on PyPI (`python/README.md`, with
+  absolute links only) must run (`tests/python/test_docs.py`); use a
   `text` block for output or pseudo-code.
 - Benchmarks: never edit raw results; regenerate tables with `scripts/bench_report.py`; report
   adverse cases.

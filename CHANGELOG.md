@@ -273,7 +273,10 @@ Versioned knowledge graphs, live queries and exact optimization
 
 - **Packages that stand on their own**: the crate `chronograph-core` contains everything that its tests
   read (`cargo test` failed in the packed crate for want of the openCypher scenarios), a readme and both
-  license files, and its tests run from the packed archive before a release.
+  license files, and its tests run from the packed archive before a release. The Python package has a
+  description of its own for PyPI, with links that work there (79 links and pictures of the README were
+  relative), a summary of what 0.5 does, and links to the changelog and the issues; its notices of
+  third-party code list the openCypher scenarios of the source distribution.
 - **Evidence of verification runs**: the fingerprint of the sources no longer leaves out every file
   below a directory when the checkout lies in a directory named `target`, `.venv` or like a cache, and
   is the same on Windows as on Linux and macOS. It covers the demos with their data, the workflows and
