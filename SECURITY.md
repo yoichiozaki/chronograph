@@ -47,8 +47,10 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   SPARQL statements, Datalog programs and regular expressions are read by parsers of
   `chronograph-core`. Nothing that a text names is fetched: SPARQL's `LOAD` and `SERVICE` are errors,
   `FROM` names graphs of the snapshot, and `owl:imports` is not followed. A malformed text is an error
-  that says where or why, and a statement that fails changes nothing. A well-formed text can still ask
-  for more work than you want to give. These limits exist: `max_solutions` ([SPARQL](docs/sparql.md)),
+  that says where or why, and a statement that fails changes nothing. Statements, rules and patterns that
+  nest more than 128 levels deep are errors too (64 in RDF documents), and nothing else recurses on a
+  text, so none can overflow the stack. A well-formed text can still ask for more work than you want to
+  give. These limits exist: `max_solutions` ([SPARQL](docs/sparql.md)),
   `max_facts` and `max_work` ([Datalog](docs/datalog.md), [reasoners](docs/ontology.md)) and
   `work_limit` ([RDF canonicalization](docs/rdf.md#canonicalization)); and a regular expression takes
   time linear in the text that it is matched against. Cypher, SHACL validation, the algorithm library
