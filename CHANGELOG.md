@@ -282,7 +282,9 @@ Versioned knowledge graphs, live queries and exact optimization
   that diverged no longer leaves the others half updated (#293). Histories that lead round in
   circles, listed by a hostile server or made of corrupted object headers, raise
   `SnapshotFormatError` instead of keeping `fetch`, `clone_from`, `is_ancestor`, `push` or a
-  server busy forever, and one transfer copies at most 2²⁴ commits (#427).
+  server busy forever, and one transfer copies at most 2²⁴ commits (#427). `RemoteRepository`
+  rejects URLs whose host holds control characters, spaces, a query or a fragment, which it used
+  to put into the `Host` header (#448).
 
 ## 0.4.0 — unreleased
 

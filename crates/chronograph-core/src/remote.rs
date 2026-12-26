@@ -277,8 +277,9 @@ impl fmt::Debug for RemoteRepository {
 }
 
 impl RemoteRepository {
-    /// The repository served at `url`: `http://host[:port][/prefix]` (port 80 by default; IPv6
-    /// hosts in brackets). `InvalidArgument` for anything else, including `https://` (put a
+    /// The repository served at `url`: `http://host[:port][/prefix]` (port 80 by default). The
+    /// host is a name or IPv4 address of ASCII letters, digits, `.`, `-` and `_`, or an IPv6
+    /// address in brackets. `InvalidArgument` for anything else, including `https://` (put a
     /// TLS-terminating proxy or an SSH tunnel in front of the server instead).
     pub fn new(url: &str) -> Result<RemoteRepository> {
         let bad = |why: &str| Error::InvalidArgument(format!("{url:?} is not a usable URL: {why}"));
@@ -292,27 +293,40 @@ impl RemoteRepository {
         if authority.is_empty() || authority.contains('@') {
             return Err(bad("missing host, or user information"));
         }
+        // The authority travels in the `Host` header, so nothing else may be in it.
         let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
             let (h, after) = inner
                 .split_once(']')
                 .ok_or_else(|| bad("unclosed IPv6 bracket"))?;
-            let port = match after {
-                "" => 80,
-                p => p
-                    .strip_prefix(':')
-                    .and_then(|p| p.parse().ok())
-                    .ok_or_else(|| bad("invalid port"))?,
-            };
-            (h.to_string(), port)
-        } else {
-            match authority.rsplit_once(':') {
-                Some((h, p)) => (h.to_string(), p.parse().map_err(|_| bad("invalid port"))?),
-                None => (authority.to_string(), 80),
+            if h.parse::<Ipv6Addr>().is_err() {
+                return Err(bad("brackets hold an IPv6 address"));
             }
+            let port = match after {
+                "" => None,
+                p => Some(p.strip_prefix(':').ok_or_else(|| bad("invalid port"))?),
+            };
+            (h, port)
+        } else {
+            let (h, port) = match authority.rsplit_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            };
+            let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+            if h.is_empty() || !h.bytes().all(allowed) {
+                return Err(bad(
+                    "the host may contain only letters, digits, '.', '-' and '_' (an IPv6 address \
+                     goes in brackets)",
+                ));
+            }
+            (h, port)
         };
-        if host.is_empty() {
-            return Err(bad("missing host"));
-        }
+        let port = match port {
+            None => 80,
+            Some(p) => Some(p)
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse().ok())
+                .ok_or_else(|| bad("invalid port"))?,
+        };
         let prefix = path.trim_end_matches('/').to_string();
         if prefix
             .bytes()
@@ -324,7 +338,7 @@ impl RemoteRepository {
         }
         Ok(RemoteRepository {
             authority: authority.to_string(),
-            host,
+            host: host.to_string(),
             port,
             prefix,
             token: None,
@@ -1485,6 +1499,15 @@ mod tests {
         let v6 = RemoteRepository::new("http://[::1]:9000").unwrap();
         assert_eq!((v6.host.as_str(), v6.port), ("::1", 9000));
         assert_eq!(RemoteRepository::new("http://host").unwrap().port, 80);
+        for good in [
+            "http://127.0.0.1",
+            "http://my_service:9000",
+            "http://xn--bcher-kva.example./x",
+            "http://[2001:DB8::1]",
+            "http://[::ffff:192.0.2.1]:65535",
+        ] {
+            assert_eq!(RemoteRepository::new(good).unwrap().url(), good);
+        }
         for bad in [
             "https://host",
             "host:1",
@@ -1492,11 +1515,42 @@ mod tests {
             "http://:80",
             "http://u@host",
             "http://host:x",
+            "http://host:",
+            "http://host:+80",
+            "http://host:65536",
             "http://[::1",
+            "http://[::1]x",
+            "http://[::1]:+80",
+            "http://[]",
+            "http://::1",
             "http://host/a b",
             "http://host/a?b",
+            // The host: header injection, queries, fragments, spaces, other characters.
+            "http://127.0.0.1\r\nX-Injected",
+            "http://127.0.0.1\r\nX-Injected: 1\r\n\r\n:80",
+            "http://127.0.0.1?query",
+            "http://127.0.0.1#frag",
+            "http://127.0.0.1?query/path",
+            "http://127.0.0.1 ",
+            "http:// 127.0.0.1",
+            "http://a b",
+            "http://a\tb",
+            "http://a\0b",
+            "http://a\u{7f}b",
+            "http://a%20b",
+            "http://a\\b",
+            "http://bücher.example",
+            // What brackets may not hold.
+            "http://[bad host]:80/",
+            "http://[127.0.0.1]:80",
+            "http://[::1\r\nX-Injected]:80",
+            "http://[fe80::1%25eth0]:80",
+            "http://a[::1]",
         ] {
-            assert!(RemoteRepository::new(bad).is_err(), "{bad}");
+            assert!(
+                matches!(RemoteRepository::new(bad), Err(Error::InvalidArgument(_))),
+                "{bad:?}"
+            );
         }
         let shown = format!("{:?}", r.clone().with_token("secret").unwrap());
         assert!(!shown.contains("secret"), "{shown}");

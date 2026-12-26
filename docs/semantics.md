@@ -924,12 +924,13 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   variable `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process
   listings.
 - `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
-  (`http://host[:port][/prefix]`); it connects only when used, and every `push`, `fetch`, `pull`
-  and `clone_from` accepts it in place of a `Repository`. `refs()` and `get_ref(name)` read the
-  remote refs. Network failures, a wrong token and unexpected replies raise `RepositoryError`;
-  errors the server reports (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`,
-  `RepositoryLockedError`, ...) arrive as themselves. `timeout` bounds connecting and every read
-  and write.
+  (`http://host[:port][/prefix]`; the host is a name or IPv4 address of ASCII letters, digits, `.`,
+  `-` and `_`, or an IPv6 address in brackets, and anything else raises `InvalidValueError`); it
+  connects only when used, and every `push`, `fetch`, `pull` and `clone_from` accepts it in place
+  of a `Repository`. `refs()` and `get_ref(name)` read the remote refs. Network failures, a wrong
+  token and unexpected replies raise `RepositoryError`; errors the server reports
+  (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
+  arrive as themselves. `timeout` bounds connecting and every read and write.
 - The server checks every object it receives exactly like a local repository (its content must
   hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
   under the same lock files as local writers, so local processes and remote clients can write to

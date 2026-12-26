@@ -871,7 +871,17 @@ class RemoteReplication(RepoTest):
 
     def test_arguments_are_validated(self) -> None:
         repo = self.repo()
-        for url in ["https://host", "host:1", "http://", "http://host/a b"]:
+        for url in [
+            "https://host",
+            "host:1",
+            "http://",
+            "http://host/a b",
+            "http://127.0.0.1\r\nX-Injected",
+            "http://127.0.0.1?query",
+            "http://127.0.0.1#frag",
+            "http://127.0.0.1 ",
+            "http://[bad host]:80/",
+        ]:
             with self.subTest(url=url), self.assertRaises(cg.InvalidValueError):
                 cg.RemoteRepository(url)
         with self.assertRaises(cg.InvalidValueError):
