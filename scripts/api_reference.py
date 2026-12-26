@@ -457,8 +457,9 @@ def _prose(doc: str, links: dict[str, str]) -> str:
 def _signature_html(signature: str, links: dict[str, str]) -> str:
     name = re.match(r"\w+", signature)
     start = name.end() if name else 0
+    # A name with its module is one name: `rdflib.Graph` is not the `Graph` of this package.
     rest = re.sub(
-        r"\b[A-Z]\w+\b",
+        r"\b(?:\w+\.)*[A-Z]\w+\b",
         lambda m: f'<a href="{links[m[0]]}">{m[0]}</a>' if m[0] in links else m[0],
         html.escape(signature[start:], quote=False),
     )

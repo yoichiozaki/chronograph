@@ -112,6 +112,29 @@ class ApiReference(unittest.TestCase):
             with self.subTest(name):
                 self.assertLessEqual(set(re.findall(r":attr:`(\w+)`", entry.doc)), details(name))
 
+    def test_types_lead_to_their_own_description(self) -> None:
+        reference = generator()
+        pages = reference.collect()
+        qualified = 0
+        for page in pages:
+            body, _ = reference.render(page, pages, {}, {})
+            # A link holds the whole name, with the module in front if the signature has one.
+            self.assertEqual(re.findall(r"\w+\.<a [^>]*>\w+</a>", body), [], page.name)
+            for target, name in re.findall(r'<a href="([^"]*)">((?:\w+\.)+\w+)</a>', body):
+                self.assertEqual(target, f"{name.split('.')[0]}.html#{name}")
+                qualified += 1
+        self.assertGreater(qualified, 2)
+        main, rdf = (reference.render(page, pages, {}, {})[0] for page in pages if page.name in ("chronograph", "rdf"))
+        for body, outside, own in (
+            (main, "nx.Graph", '<a href="#Graph">Graph</a>'),
+            (main, "pa.Table", '<a href="#Snapshot">Snapshot</a>'),
+            (rdf, "rdflib.Graph", '<a href="chronograph.html#Graph">Graph</a>'),
+            (rdf, "rdflib.Dataset", '<a href="#rdf.Term">Term</a>'),
+        ):
+            with self.subTest(outside):
+                self.assertRegex(body, rf"[ \[(]{re.escape(outside)}\b")
+                self.assertIn(own, body)
+
     def assert_shown(self, taken: list[tuple[str, Any, object]], signatures: list[str]) -> None:
         """What a function takes is what its signature shows, or one of its overloads, which leave out defaults."""
         if len(signatures) == 1:

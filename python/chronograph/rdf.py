@@ -328,7 +328,7 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
 
 
 def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
-    """The snapshot of an rdflib ``Graph``, whose triples become the default graph, or of a
+    """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of a
     ``Dataset`` with its named graphs: the root of a new lineage, committed with ``message``. It
     has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
     that depend on what is said about them, not those of rdflib. Prefixes are not kept, nor are
@@ -351,7 +351,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: Literal[True]) -> rdflib.Dataset: 
 @overload
 def to_rdflib(snapshot: Snapshot, *, dataset: bool) -> rdflib.Graph: ...
 def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
-    """The RDF a snapshot holds as a new rdflib ``Graph`` or, with ``dataset=True``, as a ``Dataset``
+    """The RDF a snapshot holds as a new ``rdflib.Graph`` or, with ``dataset=True``, as a ``Dataset``
     with the named graphs: the triples that :func:`serialize` writes, added in sorted order, with
     the labels of the blank nodes and the lexical forms of the literals as they are. Requires
     ``rdflib``.

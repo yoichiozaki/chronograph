@@ -397,6 +397,17 @@ class Pages(unittest.TestCase):
         for name in re.findall(r"^\| `(\w+)`", (ROOT / "docs" / "library.md").read_text(encoding="utf-8"), re.M):
             self.assertRegex(library, rf'href="../docs/reference/algorithms.html#algorithms.{name}"')
 
+    def test_names_of_other_libraries_do_not_lead_here(self) -> None:
+        # "an rdflib `Graph`" led to the Graph of this package: such names need their module in front.
+        name = re.compile(
+            r"\b(?:rdflib|NetworkX|PyArrow|Polars|pandas|SciPy|NumPy|owlrl|pyshacl)(?:'s|&#x27;s)?\s+"
+            r'<a [^>]*href="[^"]*"[^>]*><code>[\w.]+',
+            re.IGNORECASE,
+        )
+        found = {page: names for page, text in self.pages.items() if (names := name.findall(text))}
+        self.assertEqual(found, {})
+        self.assertIn("rdflib.Graph", self.pages["docs/reference/rdf.html"])
+
     def test_the_rust_api_uses_the_icon_of_this_site(self) -> None:
         for page, text in self.pages.items():
             if page.startswith("rustdoc/chronograph_core/") or page == "rustdoc/help.html":

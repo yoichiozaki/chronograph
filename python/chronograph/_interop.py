@@ -278,7 +278,7 @@ def from_networkx(
     attributes: bool = False,
     message: str = "",
 ) -> Snapshot:
-    """Builds the root snapshot of a new lineage from a NetworkX ``Graph`` or ``DiGraph``.
+    """Builds the root snapshot of a new lineage from a ``networkx.Graph`` or ``networkx.DiGraph``.
 
     Edge weights are read from the ``weight`` attribute (``default_weight`` where it is absent;
     ``weight=None`` ignores it and uses ``default_weight`` for every edge) and must be integers in
@@ -348,7 +348,7 @@ def from_networkx(
 
 
 def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Graph[str]:
-    """Returns a new NetworkX ``DiGraph`` (or ``Graph`` if undirected; ``MultiDiGraph`` or
+    """Returns a new ``networkx.DiGraph`` (or ``networkx.Graph`` if undirected; ``MultiDiGraph`` or
     ``MultiGraph`` with the parallel edges and their keys for a multigraph) with the snapshot's
     nodes, edges and attributes; weights are stored in the ``weight`` edge attribute
     (``weight=None`` leaves them out). :class:`~chronograph.InvalidValueError` if an edge has an
