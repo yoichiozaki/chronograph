@@ -170,7 +170,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 - A commit has exactly one parent (or none for the root) and any number of children: the versions
   of a lineage form a tree (several of them once `without_history`, below, starts another root).
   Merges (below) create commits with a single parent, too, that also record the version they
-  merged. Ancestry, histories, diffs and time travel ignore that record. It lets `revert` find the
+  merged. Ancestry, histories, diffs and time travel ignore that record. It tells the next
+  [merge](#changes-and-merges) what both sides have in common already, it lets `revert` find the
   commits a merge brought in ([corrections](#corrections-rebase-amend-and-revert)), and a
   [repository](#repositories) stores and copies what it leads to. Commit order is discrete version
   history; Chronograph never reads a clock, but commits may carry caller-supplied timestamps
@@ -186,7 +187,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   It is metadata only: ancestor graph states are not retained, but `ancestor` rebuilds them (below).
 - `a.is_ancestor_of(b)` is true when `a` is `b` or one of its ancestors (false across lineages).
 - `common_ancestor(a, b)` returns the version ID of the lowest common ancestor (one of the two if
-  one descends from the other).
+  one descends from the other). It knows parents only: `merge_bases` ([below](#changes-and-merges))
+  follows merges, too.
 - `snapshot.node_history(id)` lists every change of one node on the path from the root to the
   snapshot as `(version_id, was_present, is_present)`, oldest first; `edge_history(u, v)` does
   the same for one edge with weights, `(version_id, old, new)`, `None` meaning absent (`(v, u)`
@@ -258,13 +260,14 @@ returns the same content as the root of a history of its own, in `O(1)` and shar
 History is append-only: corrections create new commits and leave the original versions as they
 were, so the uncorrected and the corrected history can be compared with `diff`.
 
-- `rebase(snapshot, onto)` replays the commits made on `snapshot` since its lowest common
-  ancestor with `onto` on top of `onto`, oldest first: each commit's own changes are applied with
-  the three-way rule of `apply_diff` and committed with the original message and timestamp (a
-  replayed merge commit records the same merged version). It
-  returns the new tip (`onto` itself when there is nothing to replay). `ReplayConflictError`
-  (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first commit that does
-  not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
+- `rebase(snapshot, onto)` replays the commits of `snapshot` that `onto` does not contain on top of
+  `onto`, oldest first: those after the lowest common ancestor of the two, without the ones that
+  `onto` has got through a [merge](#changes-and-merges). Each commit's own changes are applied with
+  the three-way rule of `apply_diff` and committed with the original message and timestamp. A merge
+  is made again, with the same merged version: it brings what the new base does not have of that
+  version yet. The call returns the new tip (`onto` itself when there is nothing to replay).
+  `ReplayConflictError` (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first
+  commit that does not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
 - `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
   included): a new commit on top of `version_id` applies the change set `changes`, and the later
   commits up to `snapshot` are replayed on it with `rebase`. Every replayed version therefore
@@ -337,7 +340,8 @@ It is computed from the deltas on the two paths from the lowest common ancestor,
 scanning graphs (without a common ancestor, by comparing the contents); see
 [algorithms](algorithms.md#structural-diff) for the cost.
 `diff_since_common_ancestor(ours, theirs)` is the diff from the lowest common ancestor to
-`theirs`: exactly the changes a merge of `theirs` into `ours` applies.
+`theirs`. What a merge of `theirs` into `ours` changes is `merge_changes(ours, theirs)`
+([below](#changes-and-merges)).
 
 `diff_by_content(old, new)` compares the contents of any two snapshots of the same graph kind,
 even from different lineages (for example a snapshot and its reloaded copy): it sorts their node
@@ -415,17 +419,66 @@ undo.apply_diff(cg.diff(start, applied).inverse())  # the actual change: "y" onl
 assert undo.commit().nodes() == start.nodes() == ["x"]
 ```
 
-`merge(ours, theirs, message="")` is a **three-way merge**: it applies
-`diff_since_common_ancestor(ours, theirs)` to a branch of `ours` and commits the result, a new
+`merge(ours, theirs, message="")` is a **three-way merge**: it applies what `theirs` has changed
+since the version that both have in common to a branch of `ours` and commits the result, a new
 snapshot whose only parent is `ours`. A node, edge or attribute changed on one side only takes
 that side's value; one changed identically on both sides is fine; one changed differently on both
 sides is a conflict, as is a combination that is not a valid graph. Attributes merge key by key,
 so different keys of one element changed on the two sides combine. Merging an ancestor of `ours`
 changes nothing; merging a descendant yields the descendant's content. `merge(a, b)` and
-`merge(b, a)` have the same content when both succeed. The merge commit records `theirs` as the
-version it merged, so that `revert` can undo the commits it brought in
-([corrections](#corrections-rebase-amend-and-revert)); the record does not change later merges,
-whose base is still the lowest common ancestor in the tree.
+`merge(b, a)` have the same content when both succeed.
+
+**What two versions have in common.** The merge commit records `theirs` as the version it merged. A
+version *contains* itself, the history of its parent and, for a merge, the history of the version
+that it merged. The **base** of a merge is the version that both sides contain and that contains
+every other such version. Without earlier merges, that is the lowest common ancestor in the tree.
+So a branch can be merged again and again. Each time only what is new comes, a change that one
+side alone has made since is no conflict, and what `ours` has undone since stays undone:
+
+```python
+import chronograph as cg
+
+g = cg.Graph()
+g.add_nodes(["a", "b"])
+g.add_edge("a", "b", 1)
+main = g.commit("root")
+branch = main.branch()
+branch.set_weight("a", "b", 2)
+first = branch.commit("slower")
+main = cg.merge(main, first, "merge the branch")
+main = cg.revert(main, first.version_id, "not slower after all")
+branch.add_node("c")
+second = branch.commit("another node")
+
+assert cg.merge_bases(main, second) == [first.version_id]
+changes = cg.merge_changes(main, second)                 # look at a merge before making it
+assert changes.added_nodes == ["c"] and changes.weight_changes == []
+merged = cg.merge(main, second, "merge the branch again")
+assert cg.diff(main, merged) == changes
+assert merged.weight("a", "b") == 1                      # nobody has changed it since
+slower = cg.revert(merged, main.version_id, "slower after all")
+assert slower.weight("a", "b") == 2                      # to have it back, undo the undoing
+```
+
+- `merge_changes(ours, theirs)` tells what a merge changes in `ours`, without making it: the change
+  set equals `diff(ours, merge(ours, theirs))`. What the merge cannot decide is in it, too, as a
+  change from the base, which is not the value in `ours`. So `apply_diff` of it on a branch of
+  `ours` gives the content of the merge or raises its conflicts. (`common_ancestor` and
+  `diff_since_common_ancestor` follow parents only: after a merge they name an older version, and
+  more changes.)
+- `merge_bases(a, b)` lists the version that a merge of the two starts from. There can be
+  **several**, newest first, none of which contains the others, for example after two branches have
+  merged each other at the same time. Then every node, weight and attribute has a base of its own,
+  namely what a merge of these versions would give it:
+  - As a rule, one of them contains all commits that have changed the element, and its value is the
+    base. The older values of the others do not count, but a commit that has undone a change does.
+  - If each of two has such a commit that the other one lacks, the three-way rule decides, with
+    what these two have in common.
+  - Where that is a conflict, the element has no base, and it is a conflict again unless both
+    sides have the same value. `base` is then a value that neither side has: the last one that
+    they had in common, if there is one.
+- Versions without a common ancestor, for example on both sides of a
+  [cut](#endless-histories-without_history), have no base (`LineageError`).
 
 ## Traversals, shortest paths and structure
 
@@ -938,7 +991,7 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `ReplayConflictError`, and no update is lost. Its own commits are those after `base`, from parent
   to parent, that the tip's history does not hold; for a snapshot that does not descend from `base`
   (a merge into the remote tip, say), those after the newest one that the tip's history holds. A
-  merge among them is replayed as a merge of the same version, and a snapshot that has merged the
+  merge among them is made again with the same merged version, and a snapshot that has merged the
   tip is published as it is. Commits are compared by **commit ID**: nothing that `base` or the tip
   holds is ever replayed, so what other writers took back stays taken back, whichever version of the
   base the snapshot was built from. A tip that shares no commit with the snapshot raises

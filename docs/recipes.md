@@ -184,8 +184,8 @@ assert ["r0c0"] in step.components()
 
 ## Combine independent projects with a merge
 
-Two teams branch from the same baseline. `merge` applies the other side's changes since the
-common ancestor; changes to the same road that disagree are reported, not overwritten.
+Two teams branch from the same baseline. `merge` applies what the other side has changed since;
+changes to the same road that disagree are reported, not overwritten.
 
 ```python
 team_a = base.branch()
@@ -211,6 +211,18 @@ except cg.MergeConflictError as exc:
 
 To resolve a conflict, edit one side (for example accept the other value with `set_weight`),
 commit, and merge again.
+
+Team B goes on, and its branch is merged again. A merge starts from what was merged before, so it
+brings only what is new. `merge_changes` shows that before anything is committed:
+
+```python
+team_b.set_weight("harbor", "airport", 2)
+plan_b2 = team_b.commit("faster airport access")
+review = cg.merge_changes(combined, plan_b2)
+assert review.weight_changes == [("airport", "harbor", 3, 2)] and len(review) == 1
+updated = cg.merge(combined, plan_b2, "team B, second part")
+assert cg.diff(combined, updated) == review
+```
 
 ## Cherry-pick and revert
 

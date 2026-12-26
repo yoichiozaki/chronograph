@@ -109,11 +109,11 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     not tampering. Snapshots pickle through this encoding; `Graph` and indexes do not pickle
     (indexes are cheap to rebuild and their sharing cannot be serialized meaningfully).
 23. **Merges keep lineages trees.** `merge(ours, theirs)` commits theirs' changes since the lowest
-    common ancestor as an ordinary child of `ours` (single parent). A DAG of versions would break
-    the descendant paths that `at()` and `diff` rely on; with single-parent merge commits, indexes
-    on `ours` advance into merges incrementally. Conflicts follow the standard per-key three-way
-    rule plus graph validity (dangling edges), are all reported at once, and nothing changes on
-    failure.
+    common ancestor (changed by 101) as an ordinary child of `ours` (single parent). A DAG of
+    versions would break the descendant paths that `at()` and `diff` rely on; with single-parent
+    merge commits, indexes on `ours` advance into merges incrementally. Conflicts follow the
+    standard per-key three-way rule plus graph validity (dangling edges), are all reported at once,
+    and nothing changes on failure.
 24. **Batch error precedence.** Batches report the first problem in input order (for example, in
     `remove_edges` a missing endpoint, a missing edge or a repeat of an earlier pair, whichever
     occurs first). Duplicate detection uses a stable radix sort, so the rule costs no extra pass.
@@ -1106,8 +1106,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     leads from a snapshot to the metadata of a commit off its first-parent chain, so the commit
     could not even be found from its version ID.
     - **The record.** A merge commit keeps its single parent `ours` and also links to `theirs`,
-      in memory like the parent link. Ancestry, histories, time travel, diffs, later merges and
-      commit IDs ignore the link, so the lineage stays a tree and no other result changes.
+      in memory like the parent link. Ancestry, histories, time travel, diffs, later merges (changed
+      by 101) and commit IDs (changed by 97) ignore the link, so the lineage stays a tree and no
+      other result changes.
       `rebase` and `amend` replay a merge commit with the same record.
     - **The rule.** `snapshot` contains a commit when the commit is reached from it through
       parents and merge records: an ancestor, or recursively a version in the history of a
@@ -1838,7 +1839,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       writes it, also a merged side that nobody had stored; `log`, `is_ancestor`, collections,
       clones and pushes go by it. A stored commit still implies its whole history, without a third
       state between present and missing. In memory a version keeps one parent. Indexes, `as_of`,
-      diffs and merge bases follow the parents, so a merge changes no result there.
+      diffs and merge bases (changed by 101) follow the parents, so a merge changes no result there.
     - **A fast-forward loses nothing**, and that is all it means. A ref can move to every commit
       whose history holds its own, whichever side of a merge it is on. `publish` in turn replays
       only what the tip does not hold on either side.
@@ -1866,3 +1867,66 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       without its commits (a revert would fail exactly where it is needed, on another machine); a
       new format of the whole repository (it locks out 0.4 where nothing has changed for it); two
       parents in memory (decision 73).
+101. **A merge starts from what both sides contain, and commits decide where that is not one version
+    (issue #462).** `merge` started from the lowest common ancestor in the tree of parents (decision
+    23), also when the two versions had been merged before. What `ours` had undone since came back
+    without a word, and what one side alone had changed again was a conflict. The records that know
+    better had been there since decision 73, and decision 97 made them last.
+    - **The base** is the version that both sides contain, parents and merged versions included, and
+      that contains every other such version. If nothing has been merged in between, that is the
+      lowest common ancestor, at the same cost. The tree keeps its place: ancestry, paths, diffs,
+      time travel and indexes follow the parents, and `common_ancestor` and
+      `diff_since_common_ancestor` mean what they did. What a merge starts from and what it changes
+      have names of their own: `merge_bases`, and `merge_changes`, which is the difference between
+      `ours` and the merge.
+    - **Several bases.** Branches that have merged each other, neither with the other one's merge,
+      have several best common ancestors. Every element then has the base that a merge of these
+      versions would give it. That is the idea of Git's recursive merge, element by element and
+      without a virtual version. A conflict among the ancestors concerns the element that has it and
+      nothing else, and it is gone when both sides have settled on one value.
+    - **The commits tell who has changed an element, not the values.** Of two versions with
+      different values, the one without a commit of its own that has changed the element is out of
+      date if the other one has such a commit. Only where both have one, the values decide, by the
+      three-way rule. With one base, that is the usual rule. The issue had proposed to call a side
+      unchanged if it has the value of any of the bases. That loses an undoing: both sides contain a
+      commit that changed a weight from 1 to 2, one side sets it back to 1, the other one sets it to
+      3. The base without that commit has the weight 1, too, so the result would be 3 without a
+      conflict. In 6,000 random histories, 33,292 elements differed in a merge with several bases.
+      The proposal decided 980 of the 2,228 conflicts silently, and reported 8,428 others, in 7,434
+      of which one side alone had changed the element. A recursion on the values alone differs in 12
+      cases only. But it goes back through every round in which an element has changed, for two
+      branches that merge each other every night through their whole history.
+    - **`Conflict.base`** is the base of the element. If it has none, it is a value that neither
+      side has, from as near as possible in the common history. A change set can state a conflict
+      only like this, so `apply_diff(merge_changes(ours, theirs))` gives what the merge gives,
+      conflicts included.
+    - **Commits that are made again.** `rebase` leaves out what the new base has got through a
+      merge, and `rebase`, `amend` and `publish` make a merge again as a merge. They replayed the
+      changes of the merge commit, which brought back what the new base had undone, and was a
+      conflict where the new base was a later version of the branch merged. What the original had of
+      the merged version counts as known, because the commits before it are made again, too.
+      `compact_ref` keeps every content, so a merge whose base it drops keeps its changes.
+    - **Work.** A merge visits the versions later than the base, and reads the commits that one side
+      alone contains, latest first and only as far as it has to
+      ([algorithms](algorithms.md#change-sets-and-merges)). It takes the same steps after 400 rounds
+      as after 40: 8 where one branch merges the other, 11 where they do so in turn, 26 where they
+      merge each other at the same time, and 90 where both merge a third one as well. A first
+      version that compared values took 24,078 and 27,056 steps in the last two cases after 1,000
+      rounds. 10,000 branches of one version, merged one after another, take 0.6 to 0.8 s instead of
+      0.25 to 0.4 s, because their merges are followed now. A load, which makes the merges again,
+      takes as long as before.
+    - **Later is not what was made last.** The walk goes by a number that is greater than those of
+      all versions contained. The number of a version would do in memory. But a program that loads
+      `dev` and then `main` has all of `main` after every commit of `dev`, and each merge would walk
+      through the whole of `main`, both a new one and each stored one that the load makes again. So
+      a version has another number for this, which stays near those of its two links whatever is
+      loaded first. It takes the room that the time of a version had wasted.
+    - **What it rests on.** A merge has no change of its own if it is what `merge` makes of its two
+      versions. A version knows whether it is, and a repository finds it out by making the merge
+      again. A merge that something else has written to a repository counts as a commit that can
+      have changed everything: its content stays, and later merges compare the values.
+    - Rejected: one of several bases, or the lowest common ancestor instead of them (the result
+      would depend on the order of the commits, or bring back what was undone); a virtual base
+      version (a graph with conflicts in it, at the cost of its size); two parents in memory
+      (decision 73); a merge that leaves out what a side has undone only on request (nobody expects
+      it to come back).
