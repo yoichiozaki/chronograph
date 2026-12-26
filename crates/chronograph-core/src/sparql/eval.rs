@@ -23,6 +23,7 @@ use super::ast::{AggFunc, DatasetClause};
 use super::expr::{Fail, Val, too_deep};
 use super::pipeline::Cursor;
 use super::store::{GraphSel, Store, Tid, UNBOUND};
+use crate::cancel;
 use crate::error::Error;
 use crate::rdf::{self, Iri, Literal, Term, Triple};
 
@@ -324,7 +325,10 @@ impl<'a> Eval<'a> {
         if left.len() == 1 {
             return 0;
         }
-        let scores = left.iter().map(|&k| self.score(&atoms[k], bound, row));
+        let scores = left.iter().map(|&k| {
+            self.store.tick();
+            self.score(&atoms[k], bound, row)
+        });
         let scores: Vec<u64> = scores.collect();
         let best = *scores.iter().min().expect("an atom is left");
         let equal: Vec<usize> = (0..left.len()).filter(|&i| scores[i] == best).collect();
@@ -468,6 +472,7 @@ impl<'a> Eval<'a> {
         } else {
             let mut index: HashMap<Vec<Tid>, usize> = HashMap::new();
             for (i, row) in rows.iter().enumerate() {
+                self.store.tick();
                 let key: Vec<Tid> = keys.iter().map(|&s| self.lookup(row, s)).collect();
                 match index.get(&key) {
                     Some(&g) => groups[g].1.push(i),
@@ -480,6 +485,7 @@ impl<'a> Eval<'a> {
         }
         let mut out = Vec::with_capacity(groups.len());
         for (key, members) in groups {
+            self.store.tick();
             let mut row = self.unit();
             for (&s, &t) in keys.iter().zip(&key) {
                 row[s] = t;
@@ -501,7 +507,10 @@ impl<'a> Eval<'a> {
             Over::Values(e) => e,
             Over::Solutions(slots) => {
                 let n = if agg.distinct {
-                    let solution = |&i: &usize| slots.iter().map(|&s| rows[i][s]).collect();
+                    let solution = |&i: &usize| {
+                        self.store.tick();
+                        slots.iter().map(|&s| rows[i][s]).collect()
+                    };
                     let distinct: HashSet<Vec<Tid>> = members.iter().map(solution).collect();
                     distinct.len()
                 } else {
@@ -513,6 +522,7 @@ impl<'a> Eval<'a> {
         let mut values: Vec<Tid> = Vec::with_capacity(members.len());
         let mut errors = 0usize;
         for &i in members {
+            self.store.tick();
             match self.value_tid(expr, &mut rows[i])? {
                 Some(t) => values.push(t),
                 None => errors += 1,
@@ -520,7 +530,10 @@ impl<'a> Eval<'a> {
         }
         if agg.distinct {
             let mut seen = HashSet::new();
-            values.retain(|t| seen.insert(*t));
+            values.retain(|t| {
+                self.store.tick();
+                seen.insert(*t)
+            });
         }
         Ok(match agg.func {
             AggFunc::Count => Some(self.integer(values.len() as u64)),
@@ -533,6 +546,7 @@ impl<'a> Eval<'a> {
                 }
                 let mut total = Val::integer(0);
                 for &t in &values {
+                    self.store.tick();
                     match self.add_values(&total, &Val::Id(t)) {
                         Ok(v) => total = v,
                         Err(Fail::Expr) => return Ok(None),
@@ -552,6 +566,7 @@ impl<'a> Eval<'a> {
             AggFunc::Min | AggFunc::Max => {
                 let mut best: Option<Tid> = None;
                 for &t in &values {
+                    self.store.tick();
                     best = Some(match best {
                         None => t,
                         Some(b) => {
@@ -571,6 +586,7 @@ impl<'a> Eval<'a> {
             AggFunc::GroupConcat => {
                 let mut parts = Vec::with_capacity(values.len());
                 for &t in &values {
+                    self.store.tick();
                     match self.string_of(t) {
                         Some(s) => parts.push(s),
                         None => return Ok(None),
@@ -587,6 +603,7 @@ impl<'a> Eval<'a> {
     pub(super) fn order(&mut self, rows: Vec<Row>, conds: &[(CExpr, bool)]) -> Result<Vec<Row>> {
         let mut keyed: Vec<(Vec<Option<Tid>>, Row)> = Vec::with_capacity(rows.len());
         for mut row in rows {
+            self.store.tick();
             let mut key = Vec::with_capacity(conds.len());
             for (e, _) in conds {
                 key.push(self.value_tid(e, &mut row)?);
@@ -595,6 +612,7 @@ impl<'a> Eval<'a> {
         }
         let mut sort_keys: HashMap<Tid, super::expr::SortKey> = HashMap::new();
         for (key, _) in &keyed {
+            self.store.tick();
             for t in key.iter().flatten() {
                 if !sort_keys.contains_key(t) {
                     let k = self.sort_key(*t);
@@ -602,7 +620,7 @@ impl<'a> Eval<'a> {
                 }
             }
         }
-        keyed.sort_by(|(a, _), (b, _)| {
+        cancel::stable_sort_by(&mut keyed, |(a, _), (b, _)| {
             for ((x, y), (_, descending)) in a.iter().zip(b).zip(conds) {
                 let c =
                     super::expr::compare_keys(x.map(|t| &sort_keys[&t]), y.map(|t| &sort_keys[&t]));

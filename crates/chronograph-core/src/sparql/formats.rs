@@ -4,6 +4,7 @@
 //! (CSV and TSV of 19 November 2026, XML of 10 December 2026, JSON of 17 December 2026).
 
 use super::results::{QueryResult, Solutions};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::rdf::{Literal, Term, xsd};
 
@@ -30,6 +31,7 @@ impl Solutions {
         };
         line(&mut self.variables.iter().cloned());
         for row in &self.rows {
+            cancel::poll();
             line(
                 &mut row
                     .iter()
@@ -48,6 +50,7 @@ impl Solutions {
         out.push_str(&header.join("\t"));
         out.push('\n');
         for row in &self.rows {
+            cancel::poll();
             for (i, t) in row.iter().enumerate() {
                 if i > 0 {
                     out.push('\t');
@@ -72,7 +75,8 @@ impl Solutions {
     /// The solutions in the SPARQL Query Results XML Format. `InvalidArgument` for a value with
     /// a character that no XML 1.0 document can hold (most control characters).
     pub fn to_xml(&self) -> Result<String> {
-        let directions = self.rows.iter().flatten().flatten().any(has_direction);
+        let rows = self.rows.iter().inspect(|_| cancel::poll());
+        let directions = rows.flatten().flatten().any(has_direction);
         let mut out = xml_start(directions);
         for v in &self.variables {
             out.push_str("<variable name=\"");
@@ -81,6 +85,7 @@ impl Solutions {
         }
         out.push_str("</head>\n<results>");
         for row in &self.rows {
+            cancel::poll();
             out.push_str("\n<result>");
             for (v, t) in self.variables.iter().zip(row) {
                 let Some(t) = t else { continue };

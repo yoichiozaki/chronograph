@@ -17,6 +17,7 @@ use super::change::{change, new_label};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::rdf::mapping::require_rdf_graph;
@@ -182,9 +183,12 @@ fn effect(
                 deleted = quads_of(store, &[selection(to)])?;
             }
             let graph = to.as_ref().map(|name| Term::Iri(name.clone()));
-            inserted.extend(source.iter().map(|q| Quad {
-                graph: graph.clone(),
-                ..q.clone()
+            inserted.extend(source.iter().map(|q| {
+                store.tick();
+                Quad {
+                    graph: graph.clone(),
+                    ..q.clone()
+                }
             }));
             if *kind == TransferKind::Move {
                 deleted.extend(source);
@@ -283,6 +287,7 @@ fn ground_quads(quads: &[QuadPattern], fresh: &mut u64) -> Result<Vec<Quad>> {
     let mut out = Vec::with_capacity(quads.len());
     let mut seen: HashSet<Quad> = HashSet::with_capacity(quads.len());
     for q in quads {
+        cancel::poll();
         let (Some(s), Some(p), Some(o)) = (
             term(&q.triple.subject),
             term(&q.triple.predicate),
@@ -352,6 +357,7 @@ fn instantiate(
     let mut out = Vec::new();
     let mut seen: HashSet<Quad> = HashSet::new();
     for row in rows {
+        ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
         let mut blank = |_: &mut Eval<'_>, b: &Arc<str>| {
             blanks_allowed.then(|| self::blank(&mut blanks, b, fresh))

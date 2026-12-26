@@ -575,14 +575,16 @@ impl PyGraph {
         f: impl FnOnce(&mut core::Graph) -> PyResult<T>,
     ) -> PyResult<T> {
         /// Puts the workspace back, whatever happens.
-        struct Back<'a>(&'a PyGraph, Option<Box<core::Graph>>);
-        impl Drop for Back<'_> {
+        struct Back<'a, 'py>(&'a PyGraph, Python<'py>, Option<Box<core::Graph>>);
+        impl Drop for Back<'_, '_> {
             fn drop(&mut self) {
-                let workspace = match self.1.take() {
+                let workspace = match self.2.take() {
                     Some(graph) if !thread::panicking() => Workspace::Here(graph),
                     _ => Workspace::Lost,
                 };
-                *(self.0.inner.lock()).unwrap_or_else(PoisonError::into_inner) = workspace;
+                // (Whoever has the lock may be waiting for the interpreter.)
+                *(self.0.inner.lock_py_attached(self.1)).unwrap_or_else(PoisonError::into_inner) =
+                    workspace;
                 self.0.back.notify_all();
             }
         }
@@ -592,9 +594,9 @@ impl PyGraph {
             unreachable!("the workspace is there")
         };
         drop(locked);
-        let mut back = Back(self, Some(graph));
+        let mut back = Back(self, py, Some(graph));
         f(back
-            .1
+            .2
             .as_mut()
             .expect("the workspace, until it is put back"))
     }

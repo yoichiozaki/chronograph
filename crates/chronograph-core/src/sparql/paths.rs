@@ -6,6 +6,7 @@ use super::Boxed as Result;
 use super::algebra::{PTerm, PathOp};
 use super::eval::{Eval, Row};
 use super::store::{Scan, Tid};
+use crate::cancel::Ticker;
 
 /// The matches of a path pattern, found one after the other, as pairs of a start and an end. The
 /// operators that stay paths are sets, so each pair comes once (but see [`Links`]).
@@ -77,6 +78,7 @@ pub(super) struct Nodes<'q> {
 impl Nodes<'_> {
     fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<[Tid; 2]>> {
         loop {
+            ev.store.tick();
             let Some((node, ends)) = &mut self.current else {
                 let Some(node) = self.others.next() else {
                     return Ok(None);
@@ -333,8 +335,12 @@ fn ends(node: Tid, forward: bool) -> (Option<Tid>, Option<Tid>) {
 /// The items without repetitions, in the order of their first occurrence.
 fn unique(mut items: Vec<Tid>) -> Vec<Tid> {
     if items.len() > 1 {
+        let ticker = Ticker::new();
         let mut seen = HashSet::with_capacity(items.len());
-        items.retain(|t| seen.insert(*t));
+        items.retain(|t| {
+            ticker.tick();
+            seen.insert(*t)
+        });
     }
     items
 }

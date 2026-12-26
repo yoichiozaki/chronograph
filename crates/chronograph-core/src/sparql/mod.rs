@@ -296,6 +296,7 @@ fn run_query(
             let solutions = solutions.rest(&mut ev).map_err(unbox)?;
             let mut rows = Vec::with_capacity(solutions.len());
             for row in solutions {
+                ev.store.tick();
                 let mut r = Vec::with_capacity(columns.len());
                 for (_, s) in columns {
                     let t = row[*s];
@@ -343,6 +344,7 @@ fn construct(
     let mut out = Vec::new();
     let mut seen: HashSet<Triple> = HashSet::new();
     for row in rows {
+        ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
         let mut blank = |ev: &mut Eval<'_>, label: &Arc<str>| {
             let term = blanks.entry(label.clone());
@@ -382,6 +384,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
             }
             TPos::Var(s) => {
                 for row in rows {
+                    ev.store.tick();
                     let v = row[*s];
                     if v.is_bound() && listed.insert(v) {
                         resources.push(v);

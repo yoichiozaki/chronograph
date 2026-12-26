@@ -16,9 +16,11 @@ use std::sync::{Arc, OnceLock};
 
 use crate::adjacency::{Bucket, Place};
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{Ticker, poll_by, sort, sort_by};
 use crate::error::{Error, Result};
 use crate::graph::{EdgeAttrBucket, Graph, GraphState, Snapshot, edge_attrs_to};
 use crate::multi::decode_record;
+use crate::once::Once;
 use crate::rdf::mapping::{mark_blanks, reifier, split_key};
 use crate::rdf::{Iri, Quad, Term, Triple};
 use crate::symbols::{Handle, NamesView};
@@ -155,8 +157,8 @@ impl Source {
         let mut hs: Vec<Handle> = Vec::with_capacity(self.state.node_count());
         self.state.nodes.for_each(|h, _| hs.push(h as Handle));
         match self.state.ranks(&self.lineage.symbols, true) {
-            Some(ranks) => hs.sort_unstable_by_key(|&h| ranks[h as usize]),
-            None => hs.sort_unstable_by(|&a, &b| self.names.get(a).cmp(self.names.get(b))),
+            Some(ranks) => sort_by(&mut hs, |&a, &b| ranks[a as usize].cmp(&ranks[b as usize])),
+            None => sort_by(&mut hs, |&a, &b| self.names.get(a).cmp(self.names.get(b))),
         }
         hs
     }
@@ -201,7 +203,7 @@ pub(crate) struct Index {
     hidden: HashSet<Arc<str>>,
     pub(crate) annotations: std::result::Result<Annotations, Error>,
     /// See [`Index::shared_blanks`].
-    shared: OnceLock<HashMap<Arc<str>, Vec<usize>>>,
+    shared: Once<HashMap<Arc<str>, Vec<usize>>>,
 }
 
 impl std::fmt::Debug for Index {
@@ -225,7 +227,9 @@ impl Index {
         let mut annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)> = Vec::new();
         let mut hidden: HashSet<Arc<str>> = HashSet::new();
         let state = &src.state;
+        let ticker = Ticker::new();
         for h in src.sorted_nodes() {
+            ticker.tick();
             let id = src.names.get(h);
             if id.starts_with("<<(")
                 && let Ok(t) = Term::from_node_id(id)
@@ -237,6 +241,7 @@ impl Index {
                     continue;
                 };
                 for (key, rec) in records.iter() {
+                    ticker.tick();
                     match by_key.get_mut(&**key) {
                         Some(list) => list.push((h, a.node)),
                         None => {
@@ -252,14 +257,15 @@ impl Index {
             }
         }
         let mut keys: Vec<Arc<str>> = by_key.keys().cloned().collect();
-        keys.sort_unstable();
+        sort(&mut keys);
         let mut keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>> = HashMap::new();
         for k in &keys {
+            ticker.tick();
             let g = split_key(k).1.map(Arc::<str>::from);
             keys_by_graph.entry(g).or_default().push(k.clone());
         }
         let mut graphs: Vec<Arc<str>> = keys_by_graph.keys().flatten().cloned().collect();
-        graphs.sort_unstable();
+        sort(&mut graphs);
         let blank = graphs.iter().filter_map(|g| g.strip_prefix("_:"));
         hidden.extend(blank.map(Arc::<str>::from));
         let annotations = build_annotations(src, annotated, &mut hidden);
@@ -270,7 +276,7 @@ impl Index {
             graphs,
             hidden,
             annotations,
-            shared: OnceLock::new(),
+            shared: Once::default(),
         }
     }
 
@@ -278,6 +284,7 @@ impl Index {
     /// terms, with the positions of these graphs in `graphs`; computed on first use.
     fn shared_blanks(&self, src: &Source) -> &HashMap<Arc<str>, Vec<usize>> {
         self.shared.get_or_init(|| {
+            let ticker = Ticker::new();
             let mut graphs_of: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
             for (i, g) in self.graphs.iter().enumerate() {
                 let mut add = |blank: &str| match graphs_of.get_mut(blank) {
@@ -294,6 +301,7 @@ impl Index {
                     .flatten()
                 {
                     for &(s, o) in &*self.by_key[key] {
+                        ticker.tick();
                         for id in [src.names.get(s), src.names.get(o)] {
                             if id.starts_with("_:") {
                                 add(id);
@@ -337,7 +345,9 @@ fn build_annotations(
     let no_rdf =
         |why: String| Error::InvalidArgument(format!("the snapshot does not hold RDF: {why}"));
     let term = |id: &str| Term::from_node_id(id).map_err(|e| no_rdf(e.to_string()));
+    let ticker = Ticker::new();
     for (h, v, key, attrs) in annotated {
+        ticker.tick_by(8);
         let (s, o) = (src.names.get(h), src.names.get(v));
         let (predicate, graph) = split_key(&key);
         let quad = Quad {
@@ -443,6 +453,7 @@ pub(crate) struct Store {
     merge: Option<Merge>,
     /// Work counter: quads produced by pattern matching (for limits and stats).
     pub(crate) matched: u64,
+    ticker: Ticker,
 }
 
 impl std::fmt::Debug for Store {
@@ -474,7 +485,15 @@ impl Store {
             recent: Vec::new(),
             merge: None,
             matched: 0,
+            ticker: Ticker::new(),
         }
+    }
+
+    /// Stops the evaluation here if it is cancelled: once for each quad that is read and for each
+    /// solution that an operator handles.
+    #[inline]
+    pub(super) fn tick(&self) {
+        self.ticker.tick();
     }
 
     /// The index of the data, built on first use (and kept with the snapshot).
@@ -688,6 +707,7 @@ impl Store {
         let index = self.index();
         let dataset: HashSet<&Arc<str>> = graphs.iter().chain(named).collect();
         let shared = index.shared_blanks(&self.src).iter().filter(|(_, list)| {
+            self.tick();
             let of_dataset = list.iter().filter(|&&g| dataset.contains(&index.graphs[g]));
             of_dataset.count() > 1
         });
@@ -868,11 +888,15 @@ impl Store {
     /// The pairs of several lists, once each, in node ID order.
     fn merged_pairs(&self, lists: &[&Arc<Pairs>]) -> Pairs {
         let mut pairs: Pairs = lists.iter().flat_map(|list| list.iter().copied()).collect();
+        poll_by(pairs.len());
         match self.src.state.ranks(&self.src.lineage.symbols, true) {
-            Some(r) => pairs.sort_unstable_by_key(|&(a, b)| (r[a as usize], r[b as usize])),
+            Some(r) => {
+                let ranks = |(a, b): (Handle, Handle)| (r[a as usize], r[b as usize]);
+                sort_by(&mut pairs, |&x, &y| ranks(x).cmp(&ranks(y)));
+            }
             None => {
                 let ids = |(a, b)| (self.src.names.get(a), self.src.names.get(b));
-                pairs.sort_unstable_by(|&x, &y| ids(x).cmp(&ids(y)));
+                sort_by(&mut pairs, |&x, &y| ids(x).cmp(&ids(y)));
             }
         }
         pairs.dedup();
@@ -895,7 +919,7 @@ impl Store {
             add(o, &mut out);
         }
         let mut ids: Vec<(Arc<str>, Tid)> = out.iter().map(|&t| (self.id_arc(t), t)).collect();
-        ids.sort_unstable();
+        sort(&mut ids);
         Ok(ids.into_iter().map(|(_, t)| t).collect())
     }
 
@@ -914,6 +938,7 @@ impl Store {
         if let Some(h) = t.handle() {
             let state = &self.src.state;
             let in_sel = |edge: (Handle, Handle)| {
+                self.tick();
                 let records = state.edge_attr_map(edge);
                 records.is_some_and(|r| r.keys().any(|key| sel.admits(split_key(key).1)))
             };
@@ -1076,6 +1101,7 @@ impl Scan {
     /// The next match, as `[subject, predicate, object]`.
     #[inline]
     pub(crate) fn next(&mut self, store: &mut Store) -> Result<Option<[Tid; 3]>> {
+        store.tick();
         // The case that long scans are in. (Only the edges of nodes leave something in `more`.)
         if let Part::Keys(keys) = &mut self.part
             && let Some(quad) = keys.next_pair()
@@ -1093,6 +1119,7 @@ impl Scan {
         }
         let (p, sel, more) = (self.pattern[1], &self.sel, &mut self.more);
         loop {
+            store.tick();
             let found = match &mut self.part {
                 Part::Node(edges) => match edges.bucket.next(&mut edges.place) {
                     Some(other) => match &edges.records {
@@ -1268,6 +1295,7 @@ impl Candidates {
     ) -> Option<[Tid; 3]> {
         let ann = index.annotations.as_ref().ok()?;
         loop {
+            store.tick();
             let (i, j) = match self {
                 Candidates::Items { items, quad } => {
                     let i = items.start;

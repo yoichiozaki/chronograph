@@ -25,6 +25,7 @@ use std::sync::Arc;
 use super::places::Places;
 use super::store::{Source, Store};
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{poll, poll_by, sort};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::multi::{decode_record, record};
@@ -55,7 +56,8 @@ fn is_new(label: &str) -> bool {
 /// of the document are new ones. All or nothing.
 pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>) -> Result<()> {
     let new = |label: &Arc<str>| Term::blank_unchecked(format!("new {label}").into());
-    let quads = document.quads().iter().map(|q| replace_blanks(q, &new));
+    let quads = document.quads().iter().inspect(|_| poll());
+    let quads = quads.map(|q| replace_blanks(q, &new));
     let quads: Vec<Quad> = quads.collect();
     g.transaction(|g| {
         let store = Store::of_graph(g);
@@ -81,6 +83,7 @@ pub(super) fn change(
     let deleted = deleted.iter().filter(|q| !kept.contains(q));
     let changes = deleted.map(|q| (q, false));
     for (q, there) in changes.chain(inserted.iter().map(|q| (q, true))) {
+        poll_by(4);
         let edge = edge_of(q);
         let rec = store.src.record(&edge.0, &edge.1, &edge.2);
         if store.has_annotation(q).unwrap_or(rec.is_some()) == there {
@@ -112,6 +115,7 @@ pub(super) fn change(
         let places = places.insert(Places::of(&store.src));
         let mut region = Region::new(store, places, work_limit);
         for (q, _) in &concerned {
+            poll_by(4);
             region.concern(q)?;
         }
         region.read_blanks();
@@ -268,6 +272,7 @@ impl<'a> Region<'a> {
             return;
         };
         for a in src.state.inc(t) {
+            poll();
             let records = src.state.edge_attr_map((a.node, t));
             if let Some(label) = src.names.get(a.node).strip_prefix("_:")
                 && records.is_some_and(|r| r.contains_key(&*key))
@@ -314,6 +319,7 @@ impl<'a> Region<'a> {
     fn read_blanks(&mut self) {
         let (src, places) = (&self.store.src, self.places);
         while let Some(label) = self.queue.pop() {
+            poll();
             let id = format!("_:{label}");
             let mut carries = false;
             for h in src.find(&id).into_iter().chain(places.terms(src, &label)) {
@@ -351,6 +357,7 @@ impl<'a> Region<'a> {
 
     /// Reads a parallel edge, its annotation and what its quad leads to. `false` if it is no triple.
     fn read_edge(&mut self, s: Handle, o: Handle, key: &Arc<str>, rec: &Value) -> bool {
+        poll_by(4);
         let id = (s, o, key.clone());
         if let Some(known) = self.read.get(&id) {
             return known.is_some();
@@ -419,6 +426,7 @@ impl<'a> Region<'a> {
     fn edits(mut self, changes: Vec<(&Quad, bool)>) -> Result<Edits> {
         let mut quads = std::mem::take(&mut self.quads);
         for (q, there) in changes {
+            poll();
             let q = replace_blanks(q, &|label| {
                 Term::blank_unchecked(self.reifiers.get(label).unwrap_or(label).clone())
             });
@@ -447,12 +455,13 @@ impl<'a> Region<'a> {
         let mut quads: Vec<Quad> = quads
             .iter()
             .map(|q| {
+                poll();
                 replace_blanks(q, &|label| {
                     Term::blank_unchecked(names.get(label).unwrap_or(label).clone())
                 })
             })
             .collect();
-        quads.sort_unstable();
+        sort(&mut quads);
         // Attributes have no room for what a reifier or its triples have beside RDF, nor for a second
         // annotation of the triple.
         let heavy = kept.iter().filter(|e| e.weight != 1);
@@ -472,6 +481,7 @@ impl<'a> Region<'a> {
         let mut held: HashSet<Edge> = HashSet::new();
         let mut edits = Edits::new();
         for e in &new.edges {
+            poll();
             let (s, o) = (&new.nodes[e.u as usize], &new.nodes[e.v as usize]);
             for (key, rec) in e.attrs.iter().flat_map(|records| records.iter()) {
                 let old = self.store.src.record(s, o, key);
@@ -549,12 +559,14 @@ impl<'a> Region<'a> {
 
         let mut names = HashMap::new();
         for (key, family) in &families {
+            poll();
             if family.components.is_empty() {
                 continue;
             }
             let more = (self.copies(key, family.node)..).filter(|n| !family.free.contains(n));
             let mut numbers = family.free.iter().copied().chain(more);
             for c in &family.components {
+                poll_by(4);
                 let label = |copy: usize, n: usize| -> Arc<str> {
                     stable_label(key, copy, family.node.map(|_| n)).into()
                 };
@@ -587,6 +599,7 @@ impl<'a> Region<'a> {
         }
         let mut occurrences: HashMap<&Arc<str>, Vec<&Quad>> = HashMap::new();
         for q in quads {
+            poll();
             let mut labels = Vec::new();
             quad_labels(q, &mut labels);
             for label in labels {
@@ -594,6 +607,7 @@ impl<'a> Region<'a> {
             }
         }
         while let Some(label) = queue.pop() {
+            poll();
             if found.insert(label) {
                 for q in occurrences.remove(label).unwrap_or_default() {
                     quad_labels(q, &mut queue);
@@ -612,6 +626,7 @@ impl<'a> Region<'a> {
     ) -> Result<Vec<Component>> {
         let mut open: Vec<Quad> = Vec::new();
         for q in quads {
+            poll();
             let mut labels = Vec::new();
             quad_labels(q, &mut labels);
             if labels.iter().any(|label| !fixed.contains(*label)) {
@@ -625,7 +640,7 @@ impl<'a> Region<'a> {
                 }));
             }
         }
-        open.sort_unstable();
+        sort(&mut open);
         let open: Vec<&Quad> = open.iter().collect();
         match components(&open, self.work_limit) {
             // The limit of loading a dataset grows with all of its blank nodes.
@@ -705,6 +720,7 @@ fn write(g: &mut Graph, edits: Edits) -> Result<()> {
     type Records = BTreeMap<Arc<str>, Option<Value>>;
     let mut pairs: Vec<(Arc<str>, Arc<str>, Records)> = Vec::new();
     for ((s, o, key), rec) in edits {
+        poll();
         let i = *index.entry((s.clone(), o.clone())).or_insert_with(|| {
             pairs.push((s, o, Records::new()));
             pairs.len() - 1
@@ -725,6 +741,7 @@ fn write(g: &mut Graph, edits: Edits) -> Result<()> {
     let mut removed: Vec<(&str, &str, Arc<str>)> = Vec::new();
     let mut set: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
     for (s, o, records) in &pairs {
+        poll_by(1 + records.len());
         let (s, o) = (&**s, &**o);
         let ends = g.find(s).zip(g.find(o));
         let old = ends.and_then(|e| g.state.edge_attr_map(e));
@@ -769,6 +786,7 @@ fn write(g: &mut Graph, edits: Edits) -> Result<()> {
     let mut left: Vec<&str> = Vec::new();
     let mut leaving: HashSet<&str> = HashSet::new();
     for n in gone.iter().flat_map(|&(s, o)| [s, o]) {
+        poll();
         if last(n) && leaving.insert(n) {
             left.push(n);
         }

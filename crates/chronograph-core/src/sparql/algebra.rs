@@ -554,6 +554,7 @@ impl<'s> Translator<'s> {
             .rows
             .iter()
             .map(|row| {
+                self.store.tick();
                 row.iter()
                     .map(|t| t.as_ref().map_or(UNBOUND, |t| self.store.intern(t)))
                     .collect()
@@ -569,6 +570,7 @@ impl<'s> Translator<'s> {
         let mut extra = Vec::new();
         let mut terms = TripleTerms::default();
         for t in ts {
+            self.store.tick();
             let s = self.pterm(&t.subject, &mut terms)?;
             let o = self.pterm(&t.object, &mut terms)?;
             // "A triple pattern that has another triple pattern in its subject position will fail

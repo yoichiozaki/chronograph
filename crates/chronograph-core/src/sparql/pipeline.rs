@@ -132,6 +132,7 @@ fn fill_from(
         }
         let mut kept = start;
         for i in start..out.len() {
+            ev.store.tick();
             if keep(&mut out[i], ev)? {
                 out.swap(kept, i);
                 kept += 1;
@@ -212,6 +213,7 @@ fn table(
     ev: &Eval<'_>,
 ) {
     let row = |values: &Vec<Tid>| {
+        ev.store.tick();
         let mut row = ev.unit();
         for (&s, &t) in slots.iter().zip(values) {
             // Under an EXISTS substitution, rows must agree with it.
@@ -363,6 +365,7 @@ impl<'q> Graphs<'q> {
         let graphs = &self.index.graphs;
         let named = ev.dataset.named.as_ref();
         loop {
+            ev.store.tick();
             self.done += 1;
             let name = match &self.only {
                 None => graphs.get(self.done - 1)?,
@@ -403,6 +406,7 @@ impl<'q> Steps<'q> {
     fn fill(&mut self, want: usize, out: &mut Vec<Row>, ev: &mut Eval<'_>) -> Result<()> {
         let end = out.len().saturating_add(want);
         while out.len() < end {
+            ev.store.tick();
             if self.busy == self.stages.len() {
                 self.stages[self.busy - 1].fill(end - out.len(), out, ev)?;
                 if out.len() < end {
@@ -441,6 +445,7 @@ fn step_by_step(first: &Op, steps: &[Step], ev: &mut Eval<'_>) -> Result<Vec<Row
         let mut stage = Stage::new(step);
         let mut out = Vec::new();
         for row in rows {
+            ev.store.tick();
             stage.start(row, ev)?;
             stage.fill(usize::MAX, &mut out, ev)?;
         }
@@ -506,7 +511,7 @@ impl<'q> Stage<'q> {
                     if let Step::Minus(_) = self.step {
                         kept.read_all(ev)?;
                     }
-                    kept.look_up(&row);
+                    kept.look_up(&row, ev);
                 }
             }
         }
@@ -521,7 +526,7 @@ impl<'q> Stage<'q> {
         match self.step {
             Step::Join(_) => self.joined(want, out, ev)?,
             Step::LeftJoin(_, f) => self.optional(f.as_ref(), want, out, ev)?,
-            Step::Minus(_) => out.extend(self.not_removed()),
+            Step::Minus(_) => out.extend(self.not_removed(ev)),
             Step::Extend(items) => {
                 if let Some(row) = self.left.take() {
                     out.extend(ev.extend(row, items)?);
@@ -541,6 +546,7 @@ impl<'q> Stage<'q> {
                 while out.len() < end
                     && let Some(i) = kept.next(end - out.len(), ev)?
                 {
+                    ev.store.tick();
                     out.extend(merge(left, &kept.rows[i]));
                 }
             }
@@ -568,6 +574,7 @@ impl<'q> Stage<'q> {
             if let Some(f) = f {
                 let mut kept = start;
                 for i in start..out.len() {
+                    ev.store.tick();
                     if ev.ebv_of(f, &mut out[i])? {
                         out.swap(kept, i);
                         kept += 1;
@@ -581,12 +588,13 @@ impl<'q> Stage<'q> {
     }
 
     /// `left`, unless a right solution agrees with it and binds one of its variables.
-    fn not_removed(&mut self) -> Option<Row> {
+    fn not_removed(&mut self, ev: &Eval<'_>) -> Option<Row> {
         let left = self.left.take()?;
         let Some(Right::Kept(kept)) = &mut self.right else {
             unreachable!("the right side of MINUS is kept");
         };
         while let Some(i) = kept.next_known() {
+            ev.store.tick();
             let mut shared = false;
             let mut both = left.iter().zip(kept.rows[i].iter());
             let agrees = both.all(|(a, b)| {
@@ -653,7 +661,7 @@ impl<'q> Kept<'q> {
     }
 
     /// Goes to the first row that can agree with `left`.
-    fn look_up(&mut self, left: &Row) {
+    fn look_up(&mut self, left: &Row, ev: &Eval<'_>) {
         if self.source.is_some() {
             return;
         }
@@ -661,13 +669,18 @@ impl<'q> Kept<'q> {
         if self.keys.as_ref().is_none_or(missing) {
             // A key loses its variables one by one, so this happens once for each at most.
             let mut keys = self.keys.take().unwrap_or_else(|| {
-                let certain = |s: &Slot| self.rows.iter().all(|r| r[*s].is_bound());
+                let bound = |row: &Row, s: Slot| {
+                    ev.store.tick();
+                    row[s].is_bound()
+                };
+                let certain = |s: &Slot| self.rows.iter().all(|r| bound(r, *s));
                 (0..left.len()).filter(certain).collect()
             });
             keys.retain(|&s| left[s].is_bound());
             self.first.clear();
             self.after = vec![NONE; self.rows.len()];
             for (i, row) in self.rows.iter().enumerate().rev() {
+                ev.store.tick();
                 let key = keys.iter().map(|&s| row[s]).collect();
                 self.after[i] = self.first.insert(key, i).unwrap_or(NONE);
             }

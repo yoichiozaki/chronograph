@@ -1,6 +1,7 @@
 //! Query results: solutions as typed rows of RDF terms, booleans and graphs, and the SPARQL 1.1
 //! Query Results JSON Format (the other formats are in `formats`).
 
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::{self, Dataset, Literal, Quad, Term, Triple};
@@ -51,6 +52,7 @@ impl Solutions {
         }
         out.push_str("]},\"results\":{\"bindings\":[");
         for (i, row) in self.rows.iter().enumerate() {
+            cancel::poll();
             if i > 0 {
                 out.push(',');
             }
@@ -129,7 +131,8 @@ impl QueryResult {
                 "only CONSTRUCT and DESCRIBE results are graphs".into(),
             ));
         };
-        Ok(Dataset::from_quads(triples.iter().map(|t| Quad {
+        let triples = triples.iter().inspect(|_| cancel::poll());
+        Ok(Dataset::from_quads(triples.map(|t| Quad {
             subject: t.subject().clone(),
             predicate: t.predicate().clone(),
             object: t.object().clone(),
