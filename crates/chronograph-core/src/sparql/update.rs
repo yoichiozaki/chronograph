@@ -26,15 +26,16 @@ use crate::multi::decode_record;
 use crate::rdf::mapping::{edge_key, require_rdf_graph};
 use crate::rdf::{Iri, Quad, Term, Triple};
 
-/// What an update request changed: quads (triples in a graph) removed and added, net of
-/// quads that were deleted and inserted again.
+/// What an update request changed: the quads (triples in a graph) that each operation removed
+/// from the dataset and added to it, summed over the operations. A quad that one operation
+/// deletes and inserts again is neither removed nor added.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpdateStats {
     /// Operations executed.
     pub operations: usize,
-    /// Quads removed from the dataset.
+    /// Quads that an operation removed.
     pub deleted: usize,
-    /// Quads added to the dataset.
+    /// Quads that an operation added.
     pub inserted: usize,
 }
 
@@ -623,16 +624,18 @@ fn remap(
 ) -> Result<()> {
     let quads = dataset_quads(g)?;
     let mut set: HashSet<Quad> = quads.into_iter().collect();
-    for q in deleted {
-        if set.remove(q) {
-            stats.deleted += 1;
-        }
-    }
+    let mut removed: HashSet<&Quad> = deleted.iter().filter(|q| set.remove(q)).collect();
+    let mut added = 0;
     for q in inserted {
-        if set.insert(q.clone()) {
-            stats.inserted += 1;
+        if set.insert(q.clone()) && !removed.remove(q) {
+            added += 1;
         }
     }
+    if removed.is_empty() && added == 0 {
+        return Ok(());
+    }
+    stats.deleted += removed.len();
+    stats.inserted += added;
     let dataset = crate::rdf::Dataset::from_quads(set);
     let content = crate::rdf::content_of(dataset, None)?;
     crate::rdf::mapping::replace_content(g, &content)

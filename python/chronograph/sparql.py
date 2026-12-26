@@ -155,8 +155,9 @@ QueryResult: TypeAlias = "Solutions | bool | Triples"
 
 @dataclass(frozen=True)
 class UpdateResult:
-    """What an update request changed: the operations it ran and the quads (triples in a graph)
-    it removed and added."""
+    """What an update request changed: the operations it ran, and the quads (triples in a graph)
+    that each of them removed from the dataset and added to it, summed over the operations. A quad
+    that one operation deletes and inserts again counts as neither."""
 
     operations: int
     deleted: int

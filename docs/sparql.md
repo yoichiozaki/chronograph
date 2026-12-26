@@ -206,8 +206,10 @@ pattern is compiled once per query.
 
 `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an
 update request to a workspace (a directed multigraph) and returns an `UpdateResult` with the
-number of `operations` and the quads (triples in a graph) `deleted` and `inserted`. The request
-is all or nothing: if any operation fails, the workspace and its pending changes are unchanged.
+number of `operations` and the quads (triples in a graph) `deleted` and `inserted`: those that
+each operation removed from the dataset and added to it, summed over the operations. A quad that
+one operation deletes and inserts again counts as neither. The request is all or nothing: if any
+operation fails, the workspace and its pending changes are unchanged.
 Each operation sees the workspace as the operations before it left it, and within one
 `DELETE` / `INSERT ... WHERE` the `WHERE` clause is evaluated first, then every deletion is
 applied, then every insertion. `BASE` and `PREFIX` hold for the operations after them, until they

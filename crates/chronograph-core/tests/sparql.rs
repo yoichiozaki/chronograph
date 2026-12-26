@@ -1923,6 +1923,93 @@ fn operations_of_a_request_see_each_other() {
 }
 
 #[test]
+fn stats_count_the_net_effect_of_each_operation() {
+    // Ground quads are changed in place; blank nodes and annotations take the other path.
+    for object in [":o", "[]", ":o {| :since 1 |}", "[ :q :r ] {| :since 1 |}"] {
+        let doc = format!(
+            "PREFIX : <http://example.org/> :s :p {object} . :g1 {{ :s :p {object} . :s :q 1, 2 }}
+             :g2 {{ :s :q 2, 3 }}"
+        );
+        let s = parse(&doc, Format::TriG);
+        let update = |text: &str| {
+            let mut g = s.branch();
+            let text = format!("PREFIX : <http://example.org/> {text}");
+            let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+            let changed = g.has_uncommitted_edits();
+            (
+                (stats.deleted, stats.inserted),
+                changed,
+                nquads(&g.commit("")),
+            )
+        };
+        let same = "DELETE { :s :p ?x } INSERT { :s :p ?x } WHERE { :s :p ?x }";
+        assert_eq!(update(same), ((0, 0), false, nquads(&s)), "{object}");
+        let graphs = "DELETE { GRAPH ?g { ?s ?p ?o } } INSERT { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } }";
+        assert_eq!(update(graphs), ((0, 0), false, nquads(&s)), "{object}");
+        // One more quad, inserted twice, and one that was not there to delete.
+        let more =
+            "DELETE { :s :p ?x . :s :none ?x } INSERT { :s :p ?x . :s :new 1 } WHERE { :s :p ?x }";
+        let (stats, changed, _) = update(more);
+        assert_eq!((stats, changed), ((0, 1), true), "{object}");
+        // Operations are summed, even when one undoes the other.
+        let undone =
+            "INSERT DATA { :s :new [] } ; DELETE { ?s ?p ?o } WHERE { ?s :new ?o ; ?p ?o }";
+        assert_eq!(update(undone).0, (1, 1), "{object}");
+        // Graphs that overlap, against the operations on sets of quads.
+        let before = nquads(&s);
+        for kind in ["ADD", "COPY", "MOVE"] {
+            for (from, to) in [
+                ("g1", "g2"),
+                ("g2", "g1"),
+                ("g1", ""),
+                ("", "g1"),
+                ("g1", "g1"),
+            ] {
+                let end = |graph: &str| match graph {
+                    "" => " .\n".to_string(),
+                    g => format!(" <{EX}{g}> .\n"),
+                };
+                let of = |graph: &str| -> Vec<&String> {
+                    let in_graph = |q: &&String| match graph {
+                        "" => !["g1", "g2"].iter().any(|g| q.ends_with(&end(g))),
+                        g => q.ends_with(&end(g)),
+                    };
+                    before.iter().filter(in_graph).collect()
+                };
+                let mut after = before.clone();
+                if from != to {
+                    let doomed = [("COPY", vec![to]), ("MOVE", vec![to, from])];
+                    let doomed = doomed
+                        .iter()
+                        .filter(|(k, _)| *k == kind)
+                        .flat_map(|(_, g)| g);
+                    for quad in doomed.flat_map(|g| of(g)) {
+                        after.remove(quad);
+                    }
+                    let source = of(from).into_iter();
+                    after.extend(
+                        source.map(|q| q.strip_suffix(&end(from)).unwrap().to_string() + &end(to)),
+                    );
+                }
+                let expected = (
+                    before.difference(&after).count(),
+                    after.difference(&before).count(),
+                );
+                let name = |g: &str| {
+                    if g.is_empty() {
+                        "DEFAULT".into()
+                    } else {
+                        format!(":{g}")
+                    }
+                };
+                let text = format!("{kind} {} TO {}", name(from), name(to));
+                assert_eq!(update(&text).0, expected, "{text} with {object}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_request_has_one_sequence_of_random_values() {
     let mint = |function: &str| {
         format!("INSERT {{ <urn:a> <urn:p> ?id }} WHERE {{ BIND({function} AS ?id) }}")
