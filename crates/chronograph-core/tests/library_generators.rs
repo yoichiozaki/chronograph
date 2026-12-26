@@ -113,6 +113,39 @@ fn every_new_node_of_a_powerlaw_cluster_graph_gets_m_edges() {
     }
 }
 
+/// Pairing stubs at random hardly ever fills a dense graph: 1,000 attempts once failed for a
+/// degree of 38 on 40 nodes and called the degree invalid.
+#[test]
+fn random_regular_graphs_exist_for_every_feasible_degree() {
+    let mut cases: Vec<(usize, usize)> =
+        (1..=11).flat_map(|n| (0..n).map(move |d| (n, d))).collect();
+    cases.extend([
+        (40, 19),
+        (40, 36),
+        (40, 37),
+        (40, 38),
+        (40, 39),
+        (61, 58),
+        (61, 30),
+    ]);
+    for (n, d) in cases {
+        for seed in 0..5 {
+            let made = random_regular_graph(d, n, seed);
+            if n * d % 2 == 1 {
+                assert!(matches!(made, Err(Error::InvalidArgument(_))));
+                continue;
+            }
+            let s = made.unwrap();
+            assert_eq!((s.node_count(), s.edge_count()), (n, n * d / 2));
+            assert!(no_self_loops(&s));
+            for v in s.nodes() {
+                assert_eq!(s.neighbors(&v).unwrap().len(), d, "{d} on {n}, seed {seed}");
+            }
+            assert_eq!(s.edges(), random_regular_graph(d, n, seed).unwrap().edges());
+        }
+    }
+}
+
 /// Impossible sizes once wrapped to empty graphs or panicked while reserving memory; they must
 /// raise size errors before anything is enumerated. One version holds `2^32 - 2` nodes, one less
 /// than a lineage has names for.

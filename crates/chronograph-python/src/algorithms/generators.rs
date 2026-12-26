@@ -254,7 +254,7 @@ fn newman_watts_strogatz_graph(
     ))
 }
 
-/// A random ``d``-regular graph on ``n`` nodes.
+/// A random ``d``-regular graph on ``n`` nodes, all of them (almost exactly) equally likely.
 #[pyfunction]
 #[pyo3(signature = (d, n, *, seed = 0))]
 fn random_regular_graph(py: Python<'_>, d: usize, n: usize, seed: u64) -> PyResult<PySnapshot> {

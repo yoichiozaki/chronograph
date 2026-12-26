@@ -71,6 +71,7 @@ BIGINT = "crates/chronograph-core/src/bigint.rs"
 LP = "crates/chronograph-core/src/lp/mod.rs"
 SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
+GENERATORS = "crates/chronograph-core/src/algorithms/generators.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
@@ -561,6 +562,14 @@ MUTATIONS = [
         "            len[e as usize] = len[e as usize].plus(&price);",
         "            let _ = (&price, e);",
         "multicommodity_pricing_uses_the_edge_prices",
+    ),
+    Mutation(
+        "random regular graphs come straight from the pairing (some are likelier than others)",
+        GENERATORS,
+        "        for _ in 0..4 * edges.len() {",
+        "        for _ in 0..0 * edges.len() {",
+        "algorithms::generators::tests::regular_graphs_are_equally_likely",
+        target="lib",
     ),
     Mutation(
         "long division never adds the divisor back after an overestimated quotient digit",

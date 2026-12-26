@@ -532,6 +532,9 @@ inputs with a sensible answer, or has a bug:
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,
   `m=3` and `p=0.5` miss edges.
+- `random_regular_graph` follows the random pairing of edge ends with random switches of edges,
+  because the pairing alone prefers some graphs (on 6 nodes with `d=2`, two triangles 31% of the
+  time instead of 14%).
 - `gnm_random_graph` raises when `m` exceeds the possible edges (NetworkX returns a complete
   graph); `leiden_communities` supports undirected graphs; `greedy_modularity_communities` with
   `weighted=True` returns singletons when every weight is 0, whatever `best_n` (NetworkX

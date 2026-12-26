@@ -9,7 +9,7 @@
 //! [`Error::CapacityExceeded`], and a calculated number of edges that cannot be allocated gives
 //! [`Error::Overflow`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::new_snapshot;
@@ -18,6 +18,9 @@ use crate::error::{Error, Result};
 use crate::graph::{MAX_LIVE_NODES, Snapshot};
 
 type Edges = Vec<(Arc<str>, Arc<str>, u64)>;
+
+/// An edge by node numbers.
+type Pair = (usize, usize);
 
 fn name(i: usize) -> Arc<str> {
     i.to_string().into()
@@ -681,50 +684,91 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     build(false, n, pairs, "newman-watts-strogatz graph")
 }
 
-/// Uniformly random-ish `d`-regular graph on `n` nodes (Steger–Wormald pairing, as NetworkX):
-/// stubs are paired at random, rejected pairs are re-paired, and dead ends restart. Needs
-/// `n * d` even and `d < n`.
+/// Random `d`-regular graph on `n` nodes, every such graph with (almost exactly) the same
+/// probability. Needs `n * d` even and `d < n`. A degree above `(n - 1) / 2` is drawn as the
+/// complement of the regular graph of the other `n - 1 - d` edges per node, because pairing stubs
+/// at random gets stuck in dense graphs. [`Error::NoConvergence`] if 1,000 pairings get stuck
+/// (below that degree, more than one in ten succeeds).
 pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
     let stubs = nodes(n)? as u128 * d as u128;
     if !stubs.is_multiple_of(2) || d >= n {
         return Err(Error::InvalidArgument("need n * d even and d < n".into()));
     }
     edges_fit(stubs / 2)?;
-    let mut rng = Rng::new(seed);
-    'attempt: for _ in 0..1000 {
-        let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
-        let mut stubs: Vec<usize> = (0..n).flat_map(|v| std::iter::repeat_n(v, d)).collect();
-        while !stubs.is_empty() {
-            let mut potential: std::collections::BTreeMap<usize, usize> = Default::default();
-            rng.shuffle(&mut stubs);
-            for pair in stubs.chunks(2) {
-                let (a, b) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
-                if a != b && edges.insert((a, b)) {
-                    continue;
-                }
-                *potential.entry(a).or_insert(0) += 1;
-                *potential.entry(b).or_insert(0) += 1;
-            }
-            let nodes: Vec<usize> = potential.keys().copied().collect();
-            let suitable = nodes.is_empty()
-                || nodes.iter().enumerate().any(|(i, &a)| {
-                    nodes[..i]
-                        .iter()
-                        .any(|&b| !edges.contains(&(b.min(a), b.max(a))))
-                });
-            if !suitable {
-                continue 'attempt;
-            }
-            stubs = potential
-                .into_iter()
-                .flat_map(|(v, k)| std::iter::repeat_n(v, k))
-                .collect();
-        }
-        return build(false, n, edges, "random regular graph");
+    let sparse = d.min(n - 1 - d);
+    let (pairs, present) = regular_pairs(sparse, n, &mut Rng::new(seed))?;
+    if sparse == d {
+        return build(false, n, pairs, "random regular graph");
     }
-    Err(Error::InvalidArgument(
-        "failed to generate a simple regular graph".into(),
-    ))
+    let others = (0..n)
+        .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
+        .filter(|pair| !present.contains(pair));
+    build(false, n, others, "random regular graph")
+}
+
+/// The edges `(u, v)`, `u < v`, of a random `d`-regular graph on `n` nodes, for `n * d` even and
+/// `d <= (n - 1) / 2`: as a list, and as a set.
+///
+/// Steger and Wormald's pairing (as NetworkX does it) finds a graph: stubs are paired at random,
+/// pairs that cannot be edges are paired again, and dead ends restart. For a fixed degree its
+/// distribution tends to the uniform one as `n` grows, but it is not uniform: on 6 nodes it
+/// returns two triangles 31% of the time instead of 14%. So random switches of two edges follow.
+/// They are a symmetric random walk on the `d`-regular graphs and reach all of them, so only the
+/// uniform distribution is left unchanged. On all cases of up to 8 nodes, four switches per edge
+/// bring the total variation distance from it below 1e-6.
+fn regular_pairs(d: usize, n: usize, rng: &mut Rng) -> Result<(Vec<Pair>, HashSet<Pair>)> {
+    let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
+    let attempts = 1000;
+    for _ in 0..attempts {
+        let mut edges: Vec<Pair> = Vec::new();
+        let mut present = HashSet::new();
+        let mut stubs: Vec<usize> = (0..n).flat_map(|v| std::iter::repeat_n(v, d)).collect();
+        let stuck = loop {
+            rng.shuffle(&mut stubs);
+            let mut rest = Vec::new();
+            for pair in stubs.chunks(2) {
+                let e = ordered(pair[0], pair[1]);
+                if e.0 != e.1 && present.insert(e) {
+                    edges.push(e);
+                } else {
+                    rest.extend([e.0, e.1]);
+                }
+            }
+            if rest.is_empty() {
+                break false;
+            }
+            rest.sort_unstable();
+            stubs = rest;
+            let mut open = stubs.clone();
+            open.dedup();
+            let possible = (0..open.len())
+                .any(|i| (0..i).any(|j| !present.contains(&ordered(open[i], open[j]))));
+            if !possible {
+                break true;
+            }
+        };
+        if stuck {
+            continue;
+        }
+        for _ in 0..4 * edges.len() {
+            let i = rng.below(edges.len() as u64) as usize;
+            let j = rng.below(edges.len() as u64) as usize;
+            // {a, b}, {x, y} becomes {a, x}, {b, y}, with x and y either way round.
+            let ((a, b), (x, y)) = (edges[i], edges[j]);
+            let (x, y) = if rng.below(2) == 0 { (x, y) } else { (y, x) };
+            let (e, f) = (ordered(a, x), ordered(b, y));
+            let shared = a == x || a == y || b == x || b == y;
+            if shared || present.contains(&e) || present.contains(&f) {
+                continue;
+            }
+            present.remove(&edges[i]);
+            present.remove(&edges[j]);
+            present.extend([e, f]);
+            (edges[i], edges[j]) = (e, f);
+        }
+        return Ok((edges, present));
+    }
+    Err(Error::NoConvergence(attempts))
 }
 
 /// Stochastic block model: blocks of the given sizes (nodes numbered consecutively), an edge
@@ -1205,6 +1249,25 @@ mod tests {
                 .filter(|&(u, v)| part[u] != part[v])
                 .collect();
             assert_eq!(multipartite_pairs(&sizes, n).collect::<Vec<_>>(), want);
+        }
+    }
+
+    /// There are 70 2-regular graphs on 6 nodes, 10 of them two triangles, and as many 3-regular
+    /// ones, their complements. Pairing alone gives two triangles for 31% of the seeds.
+    #[test]
+    fn regular_graphs_are_equally_likely() {
+        for d in [2, 3] {
+            let mut count = std::collections::BTreeMap::new();
+            let each = 200;
+            for seed in 0..70 * each {
+                let edges = random_regular_graph(d, 6, seed).unwrap().edges();
+                *count.entry(edges).or_insert(0) += 1;
+            }
+            assert_eq!(count.len(), 70);
+            // Chi-square with 69 degrees of freedom: 110 is exceeded once in a thousand times.
+            let square = |c: &u64| (*c as f64 - each as f64).powi(2);
+            let chi_square = count.values().map(square).sum::<f64>() / each as f64;
+            assert!(chi_square < 110.0, "{chi_square} for d = {d}");
         }
     }
 

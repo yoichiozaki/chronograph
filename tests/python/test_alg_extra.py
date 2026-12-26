@@ -847,6 +847,16 @@ def growth_by_degree(n: int, m: int, p: float) -> dict[Edges, Fraction]:
     return graphs
 
 
+def regular_graphs(d: int, n: int) -> dict[Edges, Fraction]:
+    """The uniform distribution on the d-regular graphs with nodes 0 to n - 1."""
+    found = [
+        frozenset(edges)
+        for edges in itertools.combinations(itertools.combinations(range(n), 2), n * d // 2)
+        if all(sum(v in edge for edge in edges) == d for v in range(n))
+    ]
+    return {edges: Fraction(1, len(found)) for edges in found}
+
+
 class RandomGeneratorDistributions(unittest.TestCase):
     def check(self, make: Callable[..., cg.Snapshot], args: tuple[float, ...], want: dict[Edges, Fraction]) -> None:
         """Pearson's chi-square test on the graphs of 20 seeds for each graph that is possible."""
@@ -869,6 +879,10 @@ class RandomGeneratorDistributions(unittest.TestCase):
     def test_growth_by_degree(self) -> None:
         for args in ((6, 2, 0.0), (6, 3, 0.0), (6, 2, 0.5), (6, 3, 0.5), (6, 3, 1.0), (7, 2, 0.25)):
             self.check(gen.powerlaw_cluster_graph, args, growth_by_degree(*args))
+
+    def test_regular_graphs(self) -> None:
+        for args in ((1, 6), (2, 6), (3, 6), (2, 7), (4, 7)):
+            self.check(gen.random_regular_graph, args, regular_graphs(*args))
 
 
 @needs_networkx
@@ -933,8 +947,10 @@ class GeneratorTests(OracleCase):
             dense_graph = gen.gnm_random_graph(12, 60, seed=seed, directed=True)
             self.assertEqual(dense_graph.edge_count, 60)
             self.assertEqual(gen.gnm_random_graph(10, 45, seed=seed).edge_count, 45)
-            r = gen.random_regular_graph(3, 20, seed=seed)
-            self.assertTrue(all(r.out_degree(v) == 3 for v in r.nodes()))
+            for d, n in ((3, 20), (0, 5), (19, 40), (36, 40), (37, 40), (38, 40), (39, 40)):
+                r = gen.random_regular_graph(d, n, seed=seed)
+                self.assertEqual({r.out_degree(v) for v in r.nodes()}, {d})
+                self.assertEqual((r.node_count, r.edge_count), (n, n * d // 2))
             tree = gen.random_labeled_tree(25, seed=seed)
             self.assertTrue(alg.is_tree(tree))
             ba = gen.barabasi_albert_graph(40, 3, seed=seed)
