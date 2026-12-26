@@ -812,6 +812,65 @@ def nx_to(g: Any, directed: bool) -> cg.Snapshot:
     return out.commit("from networkx")
 
 
+Edges = frozenset[tuple[int, int]]
+
+
+def attachments(near: dict[int, set[int]], m: int, p: Fraction) -> list[tuple[frozenset[int], Fraction]]:
+    """The nodes that a new node joins in Holme-Kim growth, every way to choose them with its
+    probability. The first node is drawn by degree. Each other one is with probability p a neighbor
+    of the node drawn last, and otherwise another drawn node; no node is chosen twice."""
+    ways: list[tuple[frozenset[int], int | None, Fraction]] = [(frozenset(), None, Fraction(1))]
+    for _ in range(m):
+        longer: list[tuple[frozenset[int], int | None, Fraction]] = []
+        for joined, drawn, q in ways:
+            triangle = near[drawn] - joined if drawn is not None else set()
+            by_degree = q * (1 - p) if triangle else q
+            longer += [(joined | {v}, drawn, q * p / len(triangle)) for v in triangle]
+            degrees = {v: len(near[v]) for v in near if v not in joined}
+            longer += [(joined | {v}, v, by_degree * d / sum(degrees.values())) for v, d in degrees.items()]
+        ways = [way for way in longer if way[2]]
+    return [(joined, q) for joined, _, q in ways]
+
+
+def growth_by_degree(n: int, m: int, p: float) -> dict[Edges, Fraction]:
+    """The probability of every graph that Holme-Kim growth can give (Barabasi-Albert for p = 0),
+    starting with node m joined to the nodes 0 to m - 1."""
+    graphs: dict[Edges, Fraction] = {frozenset((i, m) for i in range(m)): Fraction(1)}
+    for new in range(m + 1, n):
+        grown: dict[Edges, Fraction] = {}
+        for edges, probability in graphs.items():
+            near = {v: {a + b - v for a, b in edges if v in (a, b)} for v in range(new)}
+            for joined, q in attachments(near, m, Fraction(p)):
+                graph = edges | {(v, new) for v in joined}
+                grown[graph] = grown.get(graph, Fraction(0)) + probability * q
+        graphs = grown
+    return graphs
+
+
+class RandomGeneratorDistributions(unittest.TestCase):
+    def check(self, make: Callable[..., cg.Snapshot], args: tuple[float, ...], want: dict[Edges, Fraction]) -> None:
+        """Pearson's chi-square test on the graphs of 20 seeds for each graph that is possible."""
+        self.assertEqual(sum(want.values()), 1)
+        seeds = 20 * len(want)
+        counts = dict.fromkeys(want, 0)
+        for seed in range(seeds):
+            edges = [sorted((int(u), int(v))) for u, v, _ in make(*args, seed=seed).edges()]
+            counts[frozenset((u, v) for u, v in edges)] += 1
+        # Rare graphs share a cell, so that every cell expects at least five.
+        rare = {graph for graph, p in want.items() if p * seeds < 5}
+        cells = [(counts[graph], float(p * seeds)) for graph, p in want.items() if graph not in rare]
+        if rare:
+            expected = sum((want[graph] for graph in rare), Fraction(0)) * seeds
+            cells.append((sum(counts[graph] for graph in rare), float(expected)))
+        chi_square = sum((got - expected) ** 2 / expected for got, expected in cells)
+        freedom = len(cells) - 1
+        self.assertLess(chi_square, freedom + 4 * math.sqrt(2 * freedom), args)
+
+    def test_growth_by_degree(self) -> None:
+        for args in ((6, 2, 0.0), (6, 3, 0.0), (6, 2, 0.5), (6, 3, 0.5), (6, 3, 1.0), (7, 2, 0.25)):
+            self.check(gen.powerlaw_cluster_graph, args, growth_by_degree(*args))
+
+
 @needs_networkx
 class GeneratorTests(OracleCase):
     def test_deterministic_generators_match_networkx(self) -> None:
@@ -880,13 +939,12 @@ class GeneratorTests(OracleCase):
             self.assertTrue(alg.is_tree(tree))
             ba = gen.barabasi_albert_graph(40, 3, seed=seed)
             self.assertEqual(ba.edge_count, 3 * (40 - 3))
-            # A triangle step may pick a node that a later attachment step picks again (as in
-            # NetworkX), so a new node adds at most m edges.
-            hk = gen.powerlaw_cluster_graph(40, 3, 0.5, seed=seed)
-            self.assertLessEqual(hk.edge_count, 3 * (40 - 3))
-            self.assertGreater(hk.edge_count, 2 * (40 - 3))
-            self.assertTrue(alg.is_connected(hk))
-            self.assertEqual(gen.powerlaw_cluster_graph(40, 3, 0.0, seed=seed).edge_count, 3 * (40 - 3))
+            # Every new node gets m edges (in NetworkX fewer when a triangle reached the node that
+            # an attachment draws).
+            for p in (0.0, 0.5, 1.0):
+                hk = gen.powerlaw_cluster_graph(40, 3, p, seed=seed)
+                self.assertEqual(hk.edge_count, 3 * (40 - 3))
+                self.assertTrue(alg.is_connected(hk))
             ws = gen.watts_strogatz_graph(30, 4, 0.3, seed=seed)
             self.assertEqual(ws.edge_count, 30 * 2)
             nws = gen.newman_watts_strogatz_graph(30, 4, 0.3, seed=seed)

@@ -83,6 +83,36 @@ fn geometric_graphs_join_points_two_narrow_cells_apart() {
     }
 }
 
+/// A node reached by a triangle was once counted again when an attachment drew it, so a new node
+/// got fewer than `m` edges.
+#[test]
+fn every_new_node_of_a_powerlaw_cluster_graph_gets_m_edges() {
+    for (n, m) in [
+        (3, 3),
+        (4, 3),
+        (5, 3),
+        (8, 4),
+        (10, 5),
+        (30, 5),
+        (60, 1),
+        (100, 10),
+    ] {
+        for p in [0.0, 0.3, 0.5, 1.0] {
+            for seed in 0..10 {
+                let s = powerlaw_cluster_graph(n, m, p, seed).unwrap();
+                let mut earlier = vec![0; n];
+                for (u, v, _) in s.edges() {
+                    let (u, v): (usize, usize) = (u.parse().unwrap(), v.parse().unwrap());
+                    assert_ne!(u, v);
+                    earlier[u.max(v)] += 1;
+                }
+                let want: Vec<usize> = (0..n).map(|v| if v < m { 0 } else { m }).collect();
+                assert_eq!(earlier, want, "n = {n}, m = {m}, p = {p}, seed {seed}");
+            }
+        }
+    }
+}
+
 /// Impossible sizes once wrapped to empty graphs or panicked while reserving memory; they must
 /// raise size errors before anything is enumerated. One version holds `2^32 - 2` nodes, one less
 /// than a lineage has names for.

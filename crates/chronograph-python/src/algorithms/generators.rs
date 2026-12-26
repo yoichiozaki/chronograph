@@ -205,7 +205,8 @@ fn barabasi_albert_graph(py: Python<'_>, n: usize, m: usize, seed: u64) -> PyRes
     ))
 }
 
-/// Holme-Kim powerlaw cluster graph.
+/// Holme-Kim powerlaw cluster graph: each new node gets ``m`` edges by preferential attachment,
+/// those after the first closing a triangle with probability ``p``.
 #[pyfunction]
 #[pyo3(signature = (n, m, p, *, seed = 0))]
 fn powerlaw_cluster_graph(

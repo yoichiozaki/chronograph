@@ -527,9 +527,15 @@ pub fn barabasi_albert_graph(n: usize, m: usize, seed: u64) -> Result<Snapshot> 
     build(false, n, pairs, "barabasi-albert graph")
 }
 
-/// Holme–Kim powerlaw cluster graph (as NetworkX's): Barabási–Albert growth from `m`
-/// isolated nodes where, after each preferential attachment, a triangle is closed with
-/// probability `p` instead of the next attachment.
+/// Holme–Kim powerlaw cluster graph: growth from `m` isolated nodes, all of which the first new
+/// node joins. Every later node gets `m` edges to distinct earlier nodes. The first one goes to a
+/// node drawn with probability proportional to its degree. Each other one closes a triangle with
+/// probability `p`: it goes to a random neighbor of the node drawn last. Otherwise, or if the new
+/// node has joined all those neighbors, it goes to another drawn node. `p = 0` is
+/// Barabási–Albert growth.
+///
+/// NetworkX counts a node as joined again when a triangle has already reached it, so its graphs
+/// miss edges, and it counts the `m` initial nodes once more than their degrees.
 pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<Snapshot> {
     check_p(p)?;
     if m < 1 || n < m {
@@ -537,54 +543,46 @@ pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<S
     }
     edges_fit(m as u128 * (nodes(n)? - m) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
-    let mut repeated: Vec<usize> = (0..m).collect();
+    let mut nbrs: Vec<Vec<usize>> = per_node(n, Vec::new())?;
+    // The latest node to join each node.
+    let mut joined_by: Vec<usize> = per_node(n, usize::MAX)?;
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    // Both ends of every edge: each node as often as its degree.
+    let mut ends: Vec<usize> = Vec::new();
     for source in m..n {
-        let mut possible: BTreeSet<usize> = BTreeSet::new();
-        while possible.len() < m {
-            possible.insert(repeated[rng.below(repeated.len() as u64) as usize]);
-        }
-        let mut target = possible.pop_last().unwrap_or(0);
-        adj[source].insert(target);
-        adj[target].insert(source);
-        repeated.push(target);
-        let mut count = 1;
-        while count < m {
-            if rng.unit() < p {
-                let options: Vec<usize> = adj[target]
+        let first = pairs.len();
+        let mut drawn = None;
+        while pairs.len() < first + m {
+            let next = pairs.len() - first;
+            let triangle = drawn.filter(|_| rng.unit() < p).and_then(|v: usize| {
+                let open: Vec<usize> = nbrs[v]
                     .iter()
                     .copied()
-                    .filter(|&x| x != source && !adj[source].contains(&x))
+                    .filter(|&x| joined_by[x] != source)
                     .collect();
-                if !options.is_empty() {
-                    let nbr = options[rng.below(options.len() as u64) as usize];
-                    adj[source].insert(nbr);
-                    adj[nbr].insert(source);
-                    repeated.push(nbr);
-                    count += 1;
-                    continue;
-                }
-            }
-            let Some(next) = possible.pop_last() else {
-                break;
+                (!open.is_empty()).then(|| open[rng.below(open.len() as u64) as usize])
+            });
+            let target = match triangle {
+                Some(x) => x,
+                // The first new node has no degrees to go by and joins the isolated nodes.
+                None if source == m => next,
+                None => loop {
+                    let v = ends[rng.below(ends.len() as u64) as usize];
+                    if joined_by[v] != source {
+                        drawn = Some(v);
+                        break v;
+                    }
+                },
             };
-            target = next;
-            adj[source].insert(target);
-            adj[target].insert(source);
-            repeated.push(target);
-            count += 1;
+            joined_by[target] = source;
+            pairs.push((target, source));
         }
-        repeated.extend(std::iter::repeat_n(source, m));
+        for &(target, source) in &pairs[first..] {
+            nbrs[target].push(source);
+            nbrs[source].push(target);
+            ends.extend([target, source]);
+        }
     }
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| {
-            adj[u]
-                .iter()
-                .filter(move |&&v| u < v)
-                .map(move |&v| (u, v))
-                .collect::<Vec<_>>()
-        })
-        .collect();
     build(false, n, pairs, "powerlaw cluster graph")
 }
 

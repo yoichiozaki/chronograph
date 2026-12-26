@@ -528,6 +528,10 @@ inputs with a sensible answer, or has a bug:
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one
   for unreachable pairs.
+- `powerlaw_cluster_graph` gives every node after the first `m` its `m` edges and draws their other
+  ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
+  node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,
+  `m=3` and `p=0.5` miss edges.
 - `gnm_random_graph` raises when `m` exceeds the possible edges (NetworkX returns a complete
   graph); `leiden_communities` supports undirected graphs; `greedy_modularity_communities` with
   `weighted=True` returns singletons when every weight is 0, whatever `best_n` (NetworkX
