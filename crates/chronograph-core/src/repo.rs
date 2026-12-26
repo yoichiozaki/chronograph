@@ -1216,7 +1216,9 @@ impl Repository {
         loaded.get(&known_id(tip)).cloned()
     }
 
-    /// Forgets the remembered versions (see the type documentation), releasing their memory.
+    /// Forgets the remembered versions (see the type documentation), releasing their memory. What is
+    /// loaded afterwards need not belong together with what was loaded before, or with what a load
+    /// returns that was running meanwhile.
     pub fn forget(&self) {
         self.loaded().clear();
     }
