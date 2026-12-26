@@ -509,8 +509,8 @@ struct Parser<'a> {
     closing: Vec<usize>,
     i: usize,
     read_only: bool,
-    /// Whether the expression being parsed belongs to a `WHERE` condition, the only place where
-    /// a bare pattern is a predicate.
+    /// Whether the expression being parsed belongs to a `WHERE` condition (of a clause, a
+    /// comprehension or a quantifier), the only place where a bare pattern is a predicate.
     in_where: bool,
     /// The levels of nesting around the current token.
     depth: usize,
@@ -867,10 +867,15 @@ impl Parser<'_> {
         if !self.eat_keyword("where") {
             return Ok(None);
         }
+        self.condition().map(Some)
+    }
+
+    /// The condition after `WHERE`, the only place for a bare pattern.
+    fn condition(&mut self) -> Result<Expr> {
         let outer = std::mem::replace(&mut self.in_where, true);
         let condition = self.expr()?;
         self.in_where = outer;
-        Ok(Some(condition))
+        Ok(condition)
     }
 
     fn unwind(&mut self) -> Result<ClauseKind> {
@@ -1681,11 +1686,7 @@ impl Parser<'_> {
         self.i += 1;
         if self.key_at(self.i) && self.keyword_at(1, "in") {
             let (var, list) = self.binding_in()?;
-            let filter = if self.eat_keyword("where") {
-                Some(Box::new(self.expr()?))
-            } else {
-                None
-            };
+            let filter = self.where_condition()?.map(Box::new);
             let map = if self.eat("|") {
                 Some(Box::new(self.expr()?))
             } else {
@@ -1728,7 +1729,7 @@ impl Parser<'_> {
         {
             let (var, list) = self.binding_in()?;
             self.expect_keyword("where")?;
-            let pred = self.expr()?;
+            let pred = self.condition()?;
             self.expect(")")?;
             return Ok(Expr::Quantified {
                 kind,

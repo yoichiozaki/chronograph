@@ -152,12 +152,14 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   are optional); `all(x IN list WHERE p)`, `any(...)`, `none(...)` and `single(...)` test the
   elements with three-valued logic (`null` when elements for which `p` is `null` decide).
 - **Labels and patterns**: `n:City` (or `n:City:Port`) is whether node `n` has the labels. In
-  `WHERE`, a pattern such as `(a)-[:ROAD]->(b)` or `(a)-->()` is whether it has a match for the
-  row; `exists((a)-->(b))` is the same anywhere, and `exists(n.key)` whether the property is
-  set. A bare pattern outside `WHERE` is a `QuerySyntaxError`. These patterns use only variables
-  already bound (and anonymous elements); with new variables write a subquery,
-  `EXISTS { MATCH pattern [WHERE condition] }` (it may also end with `RETURN`), which reads the
-  graph with the row's variables and is whether it has a row.
+  `WHERE` (of a clause, a comprehension or a quantifier), a pattern such as `(a)-[:ROAD]->(b)` or
+  `(a)-->()` is whether it has a match for the row; `exists((a)-->(b))` is the same anywhere, and
+  `exists(n.key)` whether the property is set. A bare pattern outside `WHERE` is a
+  `QuerySyntaxError`. These patterns use only variables already bound (and anonymous elements);
+  with new variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also
+  end with `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  Both see the variables of the comprehensions and quantifiers around them:
+  `[x IN ns WHERE (x)-->()]`.
 
 | Functions | |
 |---|---|

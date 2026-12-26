@@ -174,6 +174,17 @@ class Semantics(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(cg.query(s, f"MATCH (n) WHERE {text} RETURN count(*)").value(), 2)
 
+    def test_subqueries_read_the_variables_of_comprehensions(self) -> None:
+        s = cg.from_edges([("a", "b")], nodes=["a", "b", "c"])
+        for test in ("EXISTS { MATCH (x)-->() }", "exists((x)-->())", "(x)-->()"):
+            with self.subTest(test=test):
+                r = cg.query(
+                    s,
+                    f"MATCH (n) WITH collect(n) AS ns RETURN [x IN ns WHERE {test} | id(x)], "
+                    f"all(x IN ns WHERE {test}), any(x IN ns WHERE {test}), single(x IN ns WHERE {test})",
+                )
+                self.assertEqual(r.rows, ((["a"], False, True, True),))
+
     def test_column_names_are_unique(self) -> None:
         for text in ("RETURN 1 AS c, 2 AS c", "RETURN 1, 1", "MATCH (n) RETURN n, n.x AS n"):
             with self.subTest(text=text), self.assertRaisesRegex(cg.InvalidValueError, "named `"):

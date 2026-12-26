@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use super::QueryResult;
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, mentioned, missing_param, no_aggregates, subqueries,
+    check_functions, free_vars, has_aggregate, mentioned, missing_param, no_aggregates, parts,
     to_columns, ungrouped,
 };
 use super::eval::{Cx, Scope};
@@ -329,10 +329,10 @@ fn page_count(
 pub(crate) struct Planner<'q, 'p> {
     pub(crate) stmt: &'q Statement,
     pub(crate) params: &'p BTreeMap<String, Value>,
-    /// The outer variables each subquery reads (once an expression that tests it was checked).
+    /// The outer variables each subquery reads (once the expression that tests it was checked):
+    /// those of the rows, and those of the comprehensions around it.
     pub(crate) imports: Vec<Vec<String>>,
-    /// The subqueries found in expressions, and those of them that are still to be planned.
-    found: Vec<bool>,
+    /// The subqueries found in expressions that are still to be planned.
     pending: VecDeque<usize>,
 }
 
@@ -358,7 +358,6 @@ pub(crate) fn plan<'q>(
         stmt,
         params,
         imports: vec![Vec::new(); stmt.subqueries.len()],
-        found: vec![false; stmt.subqueries.len()],
         pending: VecDeque::new(),
     };
     let mut parts = Vec::with_capacity(stmt.parts.len());
@@ -505,31 +504,6 @@ impl<'q> Planner<'q, '_> {
         Ok(Some(plan.layouts[seg.layout].declare(v)))
     }
 
-    /// Notes the subqueries `e` tests, which see the variables `visible`, to be planned later.
-    /// Pattern predicates may not introduce variables.
-    fn find_subqueries(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
-        let mut found = Vec::new();
-        subqueries(e, &mut found);
-        for k in found {
-            if std::mem::replace(&mut self.found[k], true) {
-                continue;
-            }
-            let mut names = BTreeSet::new();
-            mentioned(&self.stmt.subqueries[k], &self.stmt.subqueries, &mut names);
-            if self.stmt.predicates[k]
-                && let Some(v) = names.iter().find(|n| !visible.has(n))
-            {
-                return Err(err(format!(
-                    "a pattern predicate cannot introduce the variable `{v}`; bind it before, or \
-                     use EXISTS {{ MATCH ... }}"
-                )));
-            }
-            self.imports[k] = names.into_iter().filter(|v| visible.has(v)).collect();
-            self.pending.push_back(k);
-        }
-        Ok(())
-    }
-
     /// Checks an expression outside a projection: it reads only the names `visible`, and has no
     /// aggregate, whether or not a row will reach it.
     pub(crate) fn check_expr(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
@@ -539,17 +513,48 @@ impl<'q> Planner<'q, '_> {
 
     /// Checks that `e` reads only the names `visible`, and notes its subqueries.
     fn check_names(&mut self, e: &Expr, visible: Names<'_>) -> Result<()> {
-        self.find_subqueries(e, visible)?;
-        let mut unknown = None;
-        free_vars(e, &self.imports, &mut |v| {
-            if unknown.is_none() && !visible.has(v) {
-                unknown = Some(v);
+        self.check_within(e, visible, &mut Vec::new())
+    }
+
+    /// [`Planner::check_names`] for a part of an expression inside comprehensions and quantifiers
+    /// that bind the variables `locals`.
+    fn check_within<'e>(
+        &mut self,
+        e: &'e Expr,
+        visible: Names<'_>,
+        locals: &mut Vec<&'e str>,
+    ) -> Result<()> {
+        let known = |v: &str| locals.contains(&v) || visible.has(v);
+        match e {
+            Expr::Var(v) if !known(v) => Err(err(format!("unknown variable `{v}`"))),
+            Expr::Exists(k) => self.note_subquery(*k, &known),
+            _ => {
+                for (var, x) in parts(e) {
+                    locals.extend(var);
+                    self.check_within(x, visible, locals)?;
+                    locals.truncate(locals.len() - usize::from(var.is_some()));
+                }
+                Ok(())
             }
-        });
-        match unknown {
-            Some(v) => Err(err(format!("unknown variable `{v}`"))),
-            None => Ok(()),
         }
+    }
+
+    /// Notes subquery `k` to be planned later. It reads the variables around it for which `known`
+    /// holds; a pattern predicate may not introduce others.
+    fn note_subquery(&mut self, k: usize, known: &dyn Fn(&str) -> bool) -> Result<()> {
+        let names = mentioned(&self.stmt.subqueries[k], &self.stmt.subqueries);
+        if self.stmt.predicates[k]
+            && let Some(v) = names.iter().find(|v| !known(v))
+        {
+            return Err(err(format!(
+                "a pattern predicate cannot introduce the variable `{v}`; bind it before, or use \
+                 EXISTS {{ MATCH ... }}"
+            )));
+        }
+        let read = names.into_iter().filter(|v| known(v));
+        self.imports[k] = read.map(str::to_owned).collect();
+        self.pending.push_back(k);
+        Ok(())
     }
 
     /// [`Planner::check_expr`] for a `WHERE` condition, which must not be a node, a relationship

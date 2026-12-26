@@ -1434,6 +1434,158 @@ fn multigraph_relationships_are_projected_edges() {
     );
 }
 
+/// A subquery inside a comprehension or quantifier reads its variable: the same tests as for the
+/// variable of a row, and as brute force on the arcs.
+#[test]
+fn subqueries_read_the_variables_of_comprehensions() {
+    let names = |ids: Vec<&String>| Value::from(ids.into_iter().map(|x| s(x)).collect::<Vec<_>>());
+    for seed in 0..60 {
+        let snap = random_graph(1_000 + seed);
+        let arcs = arcs(&snap);
+        let ids: Vec<String> = snap.nodes().iter().map(|n| n.to_string()).collect();
+        let leads = |a: &str, b: &str| arcs.iter().any(|(u, v, _)| u == a && v == b);
+        let starts = |a: &str| arcs.iter().any(|(u, ..)| u == a);
+        let out: Vec<&String> = ids.iter().filter(|a| starts(a)).collect();
+        let ask = |text: &str| {
+            let r = run(&snap, &format!("MATCH (n) WITH collect(n) AS ns {text}"));
+            r.rows[0][0].clone()
+        };
+        assert_eq!(
+            ask(
+                "UNWIND ns AS x WITH x WHERE EXISTS { MATCH (x)-->() } RETURN collect(id(x)) AS ids"
+            ),
+            names(out.clone())
+        );
+        for test in [
+            "EXISTS { MATCH (x)-->() }",
+            "EXISTS { MATCH (a)-->() WHERE a = x }",
+            "EXISTS { MATCH (a) WHERE a = x AND EXISTS { MATCH (x)-->(b) WHERE a = x } }",
+            "exists((x)-->())",
+            "(x)-->()",
+        ] {
+            assert_eq!(
+                ask(&format!("RETURN [x IN ns WHERE {test} | id(x)]")),
+                names(out.clone()),
+                "seed {seed}: {test}"
+            );
+            for (quantifier, holds) in [
+                ("all", out.len() == ids.len()),
+                ("any", !out.is_empty()),
+                ("none", out.is_empty()),
+                ("single", out.len() == 1),
+            ] {
+                assert_eq!(
+                    ask(&format!("RETURN {quantifier}(x IN ns WHERE {test})")),
+                    Value::Bool(holds),
+                    "seed {seed}: {quantifier} {test}"
+                );
+            }
+        }
+        let flags: Vec<Value> = ids.iter().map(|a| Value::Bool(starts(a))).collect();
+        assert_eq!(
+            ask("RETURN [x IN ns | EXISTS { MATCH (x)-->() }]"),
+            Value::from(flags)
+        );
+        // Comprehensions inside each other, on either side of a subquery.
+        let adjacency: Vec<Value> = ids
+            .iter()
+            .map(|a| names(ids.iter().filter(|b| leads(a, b)).collect()))
+            .collect();
+        for text in [
+            "RETURN [x IN ns | [y IN ns WHERE EXISTS { MATCH (x)-->(y) } | id(y)]]",
+            "RETURN [x IN ns | [y IN ns WHERE EXISTS { MATCH (a) WHERE a = x AND (a)-->(y) } | id(y)]]",
+            "RETURN [x IN ns | [y IN ns WHERE EXISTS { MATCH (a)-->(b) \
+             WHERE all(z IN [a, x] WHERE z = x) AND b = y } | id(y)]]",
+        ] {
+            assert_eq!(
+                ask(text),
+                Value::from(adjacency.clone()),
+                "seed {seed}: {text}"
+            );
+        }
+        // The variable hides one of the same name, only in the condition and the result: the list
+        // is outside, where `x` is the row's, or a new variable of the subquery.
+        for row in run(
+            &snap,
+            "MATCH (n) WITH collect(n) AS ns MATCH (x) RETURN id(x), exists((x)-->()), \
+             [x IN ns WHERE EXISTS { MATCH (x)-->() } | id(x)], \
+             [x IN [y IN ns WHERE EXISTS { MATCH (x)-->(y) }] | id(x)]",
+        )
+        .rows
+        {
+            let x = row[0].as_str().unwrap();
+            let next = ids.iter().filter(|b| leads(x, b)).collect();
+            assert_eq!(
+                row[1..],
+                [Value::Bool(starts(x)), names(out.clone()), names(next)],
+                "seed {seed}: {x}"
+            );
+        }
+        let entered = ids.iter().filter(|b| arcs.iter().any(|(_, v, _)| v == *b));
+        assert_eq!(
+            ask("RETURN [x IN [y IN ns WHERE EXISTS { MATCH (x)-->(y) }] | id(x)]"),
+            names(entered.collect())
+        );
+        // In the condition of a MATCH, with an aggregate as the list, and as an aggregate's
+        // argument.
+        let got = run(
+            &snap,
+            "MATCH (a), (b) WHERE any(x IN [a, b] WHERE EXISTS { MATCH (x)-->(a) }) \
+             RETURN id(a), id(b)",
+        );
+        let pairs = ids.iter().flat_map(|a| ids.iter().map(move |b| (a, b)));
+        let expected: Vec<Vec<Value>> = pairs
+            .filter(|(a, b)| leads(a, a) || leads(b, a))
+            .map(|(a, b)| vec![s(a), s(b)])
+            .collect();
+        assert_eq!(got.rows, expected, "seed {seed}");
+        let got = run(
+            &snap,
+            "MATCH (n) RETURN all(x IN collect(n) WHERE (x)-->()), \
+             collect(size([x IN [n] WHERE (x)-->()]))",
+        );
+        let sizes: Vec<Value> = ids.iter().map(|a| Value::Int(starts(a).into())).collect();
+        assert_eq!(
+            got.rows,
+            [[Value::Bool(out.len() == ids.len()), Value::from(sizes)]]
+        );
+        // The rows that a write goes through.
+        let mut g = snap.branch();
+        let text = "MATCH (n) WITH collect(n) AS ns \
+                    FOREACH (x IN [n IN ns WHERE NOT (n)--()] | DELETE x)";
+        execute(&mut g, text, &BTreeMap::new()).unwrap();
+        let lonely = |a: &String| !arcs.iter().any(|(u, v, _)| u == a || v == a);
+        let left: Vec<&String> = ids.iter().filter(|a| !lonely(a)).collect();
+        assert_eq!(g.node_count(), left.len());
+        assert!(left.iter().all(|a| g.has_node(a)));
+    }
+    let empty = Graph::directed().commit("");
+    let text = "MATCH (n) WITH collect(n) AS ns RETURN [x IN ns WHERE EXISTS { MATCH (x)-->() }]";
+    assert_eq!(run(&empty, text).rows, [[Value::from(vec![])]]);
+    // Values other than nodes, too.
+    let snap = one_edge();
+    let text = "RETURN [x IN ['b', 'c'] WHERE EXISTS { MATCH (n) WHERE id(n) = x }]";
+    assert_eq!(run(&snap, text).rows, [[names(vec![&"b".to_string()])]]);
+    for (text, why) in [
+        (
+            "MATCH (n) RETURN [x IN [n] WHERE (x)-->(y)]",
+            "cannot introduce the variable `y`",
+        ),
+        (
+            "RETURN [x IN [1] WHERE EXISTS { MATCH (n) WHERE n.k = y }]",
+            "unknown variable `y`",
+        ),
+        ("MATCH (n) RETURN [x IN [n] | (x)-->()]", "only in WHERE"),
+        (
+            "RETURN [x IN [1] WHERE EXISTS { MATCH (x)-->() }]",
+            "variable `x` is a integer, not a node",
+        ),
+    ] {
+        let e = query(&snap, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(why), "{text}: {e}");
+    }
+}
+
 /// A random expression in parentheses, written with every parenthesis (first) and with only those
 /// that the documented precedence of the operators needs, and how tightly the latter binds.
 fn random_expression(rng: &mut Rng, depth: u32) -> (String, String, u32) {
