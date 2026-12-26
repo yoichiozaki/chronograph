@@ -675,33 +675,36 @@ where
         let mut triple: Option<Term> = None;
         loop {
             self.ws();
-            if self.lx.peek() == Some(b'~') {
+            let bare = self.lx.peek() == Some(b'~');
+            if !bare && !self.lx.starts_with("{|") {
+                return Ok(());
+            }
+            let tt = match &triple {
+                Some(tt) => tt.clone(),
+                None => {
+                    // The triple term of the reifier is one level deeper than the object.
+                    self.deeper(o.nesting())?;
+                    let tt = Term::from(Triple::unchecked(s.clone(), p.clone(), o.clone()));
+                    triple.insert(tt).clone()
+                }
+            };
+            if bare {
                 self.lx.pos += 1;
                 self.ws();
                 let r = match self.iri_or_blank()? {
                     Some(r) => r,
                     None => self.fresh(),
                 };
-                let tt = triple
-                    .get_or_insert_with(|| {
-                        Term::from(Triple::unchecked(s.clone(), p.clone(), o.clone()))
-                    })
-                    .clone();
                 let reifies = self.rdf(RDF_REIFIES);
                 self.emit(r.clone(), reifies, tt)?;
                 reifier = Some(r);
-            } else if self.lx.starts_with("{|") {
+            } else {
                 let d = self.deeper(depth)?;
                 self.lx.pos += 2;
                 let r = match reifier.take() {
                     Some(r) => r,
                     None => {
                         let r = self.fresh();
-                        let tt = triple
-                            .get_or_insert_with(|| {
-                                Term::from(Triple::unchecked(s.clone(), p.clone(), o.clone()))
-                            })
-                            .clone();
                         let reifies = self.rdf(RDF_REIFIES);
                         self.emit(r.clone(), reifies, tt)?;
                         r
@@ -711,8 +714,6 @@ where
                 self.predicate_object_list(&r, d)?;
                 self.ws();
                 self.expect("|}")?;
-            } else {
-                return Ok(());
             }
         }
     }

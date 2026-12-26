@@ -637,6 +637,130 @@ fn nesting_is_bounded_without_recursion_trouble() {
     assert_round_trips(&s);
 }
 
+/// A triple term of `levels` levels in N-Triples (0: an IRI).
+fn nested_term(levels: usize) -> String {
+    format!(
+        "{}<http://ex/o>{}",
+        "<<( <http://ex/s> <http://ex/p> ".repeat(levels),
+        " )>>".repeat(levels)
+    )
+}
+
+#[test]
+fn everything_written_at_the_nesting_limit_can_be_read() {
+    let rdf_ns = |local: &str| format!("<http://www.w3.org/1999/02/22-rdf-syntax-ns#{local}>");
+    let mut documents = 0;
+    for levels in [1, 32, 62, 63, 64] {
+        for brackets in [0, 1, 2, 31, 32, 33] {
+            // The blank nodes on the way to the triple term: property lists, lists, or both.
+            for lists in [[false, false], [true, true], [false, true]] {
+                for start in ["<http://ex/a>", "_:free", "_:annotation"] {
+                    let named = documents % 2 == 1;
+                    let graph = if named { " <http://ex/g>" } else { "" };
+                    let mut doc = String::new();
+                    let mut add = |s: &str, p: &str, o: &str| {
+                        doc.push_str(&format!("{s} {p} {o}{graph} .\n"));
+                    };
+                    if start == "_:annotation" {
+                        add("<http://ex/a>", "<http://ex/b>", "<http://ex/c>");
+                        let triple = "<<( <http://ex/a> <http://ex/b> <http://ex/c> )>>";
+                        add(start, &rdf_ns("reifies"), triple);
+                    }
+                    let (mut node, mut is_list) = (start.to_string(), false);
+                    for i in 0..=brackets {
+                        let object = if i < brackets {
+                            format!("_:n{i}")
+                        } else {
+                            nested_term(levels)
+                        };
+                        if is_list {
+                            // ( "i" object )
+                            let cell = format!("_:c{i}");
+                            add(&node, &rdf_ns("first"), &format!("\"{i}\""));
+                            add(&node, &rdf_ns("rest"), &cell);
+                            add(&cell, &rdf_ns("first"), &object);
+                            add(&cell, &rdf_ns("rest"), &rdf_ns("nil"));
+                        } else {
+                            add(&node, "<http://ex/n>", &format!("\"{i}\""));
+                            add(&node, "<http://ex/q>", &object);
+                        }
+                        (node, is_list) = (object, lists[i % 2]);
+                    }
+                    let format = if named { Format::TriG } else { Format::Turtle };
+                    let s = parse(&doc, Format::NQuads);
+                    let text = rdf::serialize(&s, format, &Prefixes::new()).unwrap();
+                    assert_eq!(
+                        parse(&text, format).content_digest(),
+                        s.content_digest(),
+                        "{text}"
+                    );
+                    documents += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(documents, 5 * 6 * 3 * 3);
+    // A blank node keeps its brackets as long as they fit.
+    let turtle = |levels: usize| {
+        let s = parse(
+            &format!("_:x <http://ex/p> {} .", nested_term(levels)),
+            Format::NTriples,
+        );
+        rdf::serialize(&s, Format::Turtle, &Prefixes::new()).unwrap()
+    };
+    assert!(turtle(63).contains("\n[\n    <http://ex/p> <<( "));
+    assert!(turtle(64).contains("\n_:b") && !turtle(64).contains('['));
+}
+
+#[test]
+fn annotations_count_the_level_of_their_triple_term() {
+    // A reifier relates to `<<( s p o )>>`, which has one level more than `o`.
+    for note in [
+        "{| <http://ex/q> 1 |}",
+        "~",
+        "~ <http://ex/r> {| <http://ex/q> 1 |}",
+    ] {
+        let doc = |levels: usize| {
+            format!(
+                "<http://ex/a>\n<http://ex/b> {}\n  {note} .",
+                nested_term(levels)
+            )
+        };
+        assert_round_trips(&parse(&doc(63), Format::Turtle));
+        let e = rdf::parse_dataset(&doc(64), Format::Turtle, None).unwrap_err();
+        assert!(
+            e.to_string().contains("nesting deeper than 64 levels"),
+            "{e}"
+        );
+        assert_eq!(e.rdf_position().map(|p| (p.0, p.1)), Some((3, 3)), "{note}");
+    }
+    // An annotated edge of the graph API is refused instead of written so that nothing reads it.
+    let annotated = |levels: usize| {
+        let object = nested_term(levels);
+        let mut g = multigraph();
+        g.add_nodes([ex("a"), object.clone()]).unwrap();
+        g.add_parallel_edge(
+            &ex("a"),
+            &object,
+            Some(&ex("p")),
+            1,
+            [("k", Value::from("v"))],
+        )
+        .unwrap();
+        g.commit("")
+    };
+    assert_round_trips(&annotated(63));
+    let s = annotated(64);
+    for f in [Format::NQuads, Format::Turtle] {
+        let e = rdf::serialize(&s, f, &Prefixes::new()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("nests 64 levels deep cannot have an annotation"),
+            "{e}"
+        );
+    }
+}
+
 #[test]
 fn poison_datasets_stop_at_the_work_limit() {
     // A clique of blank nodes: RDFC-1.0 explores permutations of every neighbourhood, so the

@@ -476,6 +476,17 @@ impl Term {
         }
     }
 
+    /// How many levels of triple terms this term has: 0 if it is not one.
+    pub(crate) fn nesting(&self) -> usize {
+        let mut levels = 0;
+        let mut term = self;
+        while let Term::Triple(t) = term {
+            levels += 1;
+            term = &t.object;
+        }
+        levels
+    }
+
     /// The node ID of this term (see the [module documentation](crate::rdf)).
     pub fn to_node_id(&self) -> String {
         match self {
@@ -541,13 +552,7 @@ impl Triple {
                 "the subject of a triple must be an IRI or a blank node, not {subject}"
             )));
         }
-        let mut depth = 1;
-        let mut inner = &object;
-        while let Term::Triple(t) = inner {
-            depth += 1;
-            inner = &t.object;
-        }
-        if depth > MAX_NESTING {
+        if object.nesting() >= MAX_NESTING {
             return Err(invalid(format!(
                 "triple terms are nested more than {MAX_NESTING} levels deep"
             )));

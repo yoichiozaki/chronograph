@@ -280,6 +280,9 @@ Versioned knowledge graphs, live queries and exact optimization
   in one pass (`a.*b|a` read the rest of the text again after each). `(\w{1000}){99}` took 700 MB for
   copies of one character class. Errors in a pattern with the `x` flag name the right character: the
   position did not count the white space before it.
+- **RDF round trips.** Every document that Turtle and TriG serialization writes can be read again: a
+  blank node whose brackets would take a triple term beyond the limit of 64 levels gets its label.
+  The level that an annotation adds counts, when reading and when writing.
 
 ## 0.4.0 — unreleased
 

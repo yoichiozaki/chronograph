@@ -80,6 +80,7 @@ RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
 RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
+RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
@@ -720,6 +721,14 @@ MUTATIONS = [
         "const H14: i128 = 14 * 3600;",
         "const H14: i128 = 0;",
         "rdf::xsd::tests::dates_and_times_follow_the_partial_order",
+        target="lib",
+    ),
+    Mutation(
+        "the Turtle writer nests brackets and triple terms deeper together than the parser reads",
+        RDF_WRITER,
+        "        if d > MAX_INLINE || d + w.term_levels(b) > MAX_NESTING {",
+        "        if d > MAX_INLINE {",
+        "rdf::tests::documents_at_the_nesting_limit_can_be_read_back",
         target="lib",
     ),
     Mutation(

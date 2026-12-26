@@ -74,6 +74,14 @@ class Parsing(unittest.TestCase):
             with self.subTest(fmt=fmt):
                 text = rdf.serialize(s, fmt)
                 self.assertEqual(rdf.parse(text, fmt).content_digest(), s.content_digest())
+        # Also at the limit of 64 levels, where a blank node cannot be written in brackets.
+        for levels in (63, 64):
+            term = "<<( <urn:s> <urn:p> " * levels + "<urn:o>" + " )>>" * levels
+            deep = rdf.parse(f"_:x <urn:p> {term} .", "ntriples")
+            for fmt in ("ntriples", "nquads", "turtle", "trig"):
+                with self.subTest(fmt=fmt, levels=levels):
+                    text = rdf.serialize(deep, fmt)
+                    self.assertEqual(rdf.parse(text, fmt).content_digest(), deep.content_digest())
         nt = rdf.serialize(s, "ntriples")
         self.assertEqual(nt.splitlines(), sorted(nt.splitlines()))
         self.assertEqual(rdf.serialize(rdf.parse(nt, "ntriples"), "ntriples"), nt)

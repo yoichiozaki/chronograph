@@ -131,8 +131,9 @@ payloads and values that are not in normal form are rejected.
 `InvalidValueError`, with the reason) snapshots that are not directed multigraphs, node
 attributes, isolated nodes, weights other than 1, keys that are not predicate IRIs (or
 `predicate graph` pairs), literal or triple-term subjects, node IDs that are not canonical terms,
-attribute values without a literal form, and named graphs in N-Triples or Turtle. Nothing is ever
-dropped silently.
+attribute values without a literal form, attributes on a triple whose object already nests 64
+levels of triple terms (the reifier would need one more), and named graphs in N-Triples or Turtle.
+Nothing is ever dropped silently.
 
 **Blank nodes.** Blank node labels are local to a document, so the parser replaces them with
 **stable labels**: blank nodes that share a triple form a component, each component is
@@ -184,14 +185,16 @@ sorted, so the output is byte-for-byte deterministic. Turtle and TriG are writte
 prefixes compacted (only the prefixes used are declared; `rdf`, `rdfs`, `xsd`, `owl` and `attr`
 are known without being given), triples grouped by subject, `a` for `rdf:type`, numbers and
 booleans as shorthand when their lexical form is canonical (so readers that normalize numerals
-keep them exact), collections, blank nodes inline where they occur once, annotation blocks, and
-`VERSION "1.2"` only when RDF 1.2 features are used.
+keep them exact), collections, blank nodes inline where they occur once (with their label where
+the brackets would nest too deep), annotation blocks, and `VERSION "1.2"` only when RDF 1.2
+features are used.
 
 **Not supported**, each rejected with an error that names it: RDF/XML, JSON-LD and other
 syntaxes; generalized RDF (literals or blank nodes as predicates, literals as subjects); the
 pre-standard RDF-star syntax `<< s p o >>` as a term in N-Triples and N-Quads (RDF 1.2 writes
 triple terms as `<<( s p o )>>`); nesting of triple terms, collections, blank node property
-lists or annotations deeper than 64 levels (`MAX_NESTING`).
+lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple term of an
+annotated or reified triple counts too.
 
 ## Canonicalization
 

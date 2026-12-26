@@ -132,6 +132,21 @@ fn language_tags_are_case_insensitive() {
 }
 
 #[test]
+fn documents_at_the_nesting_limit_can_be_read_back() {
+    // The parser counts the brackets of a blank node and the triple terms inside them together.
+    let mut object = "<http://ex/o>".to_string();
+    for _ in 0..MAX_NESTING {
+        object = format!("<<( <http://ex/s> <http://ex/p> {object} )>>");
+    }
+    let doc = format!("<http://ex/a> <http://ex/q> _:b .\n_:b <http://ex/q> {object} .\n");
+    let s = snap(&doc, Format::NTriples);
+    for format in [Format::Turtle, Format::TriG] {
+        let text = serialize(&s, format, &Prefixes::new()).unwrap();
+        assert_eq!(snap(&text, format).content_digest(), s.content_digest());
+    }
+}
+
+#[test]
 fn the_work_limit_stops_canonicalization() {
     let mut doc = String::new();
     for i in 0..5 {

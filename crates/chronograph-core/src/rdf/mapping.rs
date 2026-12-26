@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use super::ATTRIBUTE_NAMESPACE;
 use super::iri;
 use super::lex::Interner;
-use super::term::{Iri, Literal, Quad, RDF_REIFIES, Term, Triple};
+use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use super::xsd;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
@@ -607,6 +607,13 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
         }
         generated.insert(label.clone());
         let r = Term::blank_unchecked(label.into());
+        if quad.object.nesting() >= MAX_NESTING {
+            return Err(invalid(format!(
+                "a triple whose object nests {MAX_NESTING} levels deep cannot have an annotation, \
+                 because the triple term of its reifier would be deeper: {}",
+                quad.to_nquads().trim_end()
+            )));
+        }
         let triple = Term::from(Triple::unchecked(
             quad.subject.clone(),
             quad.predicate.clone(),

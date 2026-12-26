@@ -318,6 +318,7 @@ mutant and requires its named test to fail:
 | language tags keep the case they were written in (one literal, two nodes) | `rdf::tests::language_tags_are_case_insensitive` (core unit) |
 | relative references resolve `/../` without removing a segment | `rdf::iri::tests::rfc3986_reference_resolution_examples` (core unit) |
 | a time without a time zone is compared as if it were UTC | `rdf::xsd::tests::dates_and_times_follow_the_partial_order` (core unit) |
+| the Turtle writer nests brackets and triple terms deeper together than the parser reads | `rdf::tests::documents_at_the_nesting_limit_can_be_read_back` (core unit) |
 | a standing query looks for the matches an update loses in the target version | `standing_lost_matches_are_found_on_the_previous_version` |
 | a standing query seeds delta queries at changed nodes only (changed edges seed nothing) | `standing_new_edges_between_existing_nodes_seed_matches` |
 | a standing query's prefixes may bind changed edges (a match with two changed edges counts twice) | `standing_a_triangle_closed_by_two_new_edges_counts_once` |
