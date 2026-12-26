@@ -291,6 +291,15 @@ mod tests {
             r#"{"op":"index","snapshot":1,"kind":"shacl","shapes":1,"policy":"eager"}"#,
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+        for graph in [r#""http://ex/g ""#, r#""\"http://ex/g\"""#] {
+            for op in [
+                r#""op":"index","snapshot":1,"kind":"shacl""#,
+                r#""op":"shacl_validate","data":1"#,
+            ] {
+                let e = err(&mut s, &format!(r#"{{{op},"shapes":1,"graph":{graph}}}"#));
+                assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
+            }
+        }
         ok(
             &mut s,
             r#"{"op":"create","directed":false,"edits":[{"op":"add_node","id":"a"}]}"#,

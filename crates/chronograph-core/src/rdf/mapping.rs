@@ -42,6 +42,19 @@ pub(crate) fn split_key(key: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The graph name a node ID denotes: `InvalidArgument` unless it is an IRI or a blank node, since
+/// no other term names a graph.
+pub(crate) fn graph_name(id: &str) -> Result<Term> {
+    Term::from_node_id(id)
+        .ok()
+        .filter(Term::is_resource)
+        .ok_or_else(|| {
+            invalid(format!(
+                "a graph name must be an IRI or a blank node, not {id:?}"
+            ))
+        })
+}
+
 /// The attribute key of an annotation property.
 pub(crate) fn iri_to_key(property: &str) -> String {
     if let Some(rest) = property.strip_prefix(ATTRIBUTE_NAMESPACE)
@@ -563,15 +576,12 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
                     Some(g) => Some(match graphs.get(g) {
                         Some(t) => t.clone(),
                         None => {
-                            let t = Term::from_node_id(g)
-                                .ok()
-                                .filter(Term::is_resource)
-                                .ok_or_else(|| {
-                                    invalid(format!(
-                                        "parallel edge ({u:?}, {v:?}) has key {key:?}, whose \
-                                         graph name {g:?} is not an IRI or a blank node"
-                                    ))
-                                })?;
+                            let t = graph_name(g).map_err(|_| {
+                                invalid(format!(
+                                    "parallel edge ({u:?}, {v:?}) has key {key:?}, whose graph \
+                                     name {g:?} is not an IRI or a blank node"
+                                ))
+                            })?;
                             if let Term::BlankNode(b) = &t {
                                 blank_labels.insert(b.label().to_string());
                             }

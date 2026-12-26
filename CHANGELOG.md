@@ -280,6 +280,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **`inserted_results` and `removed_results` count the results that changed** also when a SHACL
   validator rebuilds: a rebuild reported every old result as removed and every new one as
   inserted.
+- **A SHACL validator refuses a `graph` that cannot name a graph** (a literal, an IRI with a
+  space) instead of finding nothing to validate.
 
 ## 0.4.0 — unreleased
 

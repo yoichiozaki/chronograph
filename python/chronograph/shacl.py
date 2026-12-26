@@ -264,10 +264,11 @@ def validator(
     """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
     snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
     follows versions with :meth:`Validator.at`. The data graph is the default graph of ``data``,
-    or the named graph whose node ID is ``graph``.
+    or the named graph whose node ID is ``graph``; a graph that ``data`` does not hold is empty.
 
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
-    :class:`~chronograph.InvalidValueError` for an unknown policy or an ill-formed shapes graph."""
+    :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
+    IRI nor a blank node, or an ill-formed shapes graph."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
     return Validator(_shacl_validator(data, shapes._native, policy, graph))

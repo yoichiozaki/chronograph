@@ -312,6 +312,10 @@ class ShaclApiTests(unittest.TestCase):
         named = shacl.validator(data, self.shapes, graph=EX + "g")
         self.assertEqual(named.graph, EX + "g")
         self.assertEqual([r.focus_node for r in named.results], [EX + "a"])
+        self.assertEqual(shacl.validator(data, self.shapes, graph=EX + "absent").focus_node_count, 0)
+        for wrong in (EX + "g ", f'"{EX}g"', "_:bad?", rdf.triple_term(EX + "a", EX + "p", EX + "b")):
+            with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+                shacl.validator(data, self.shapes, graph=wrong)
 
     def test_validators_are_shared_by_threads(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)

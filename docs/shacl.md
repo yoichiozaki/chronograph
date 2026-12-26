@@ -153,8 +153,10 @@ Points where the Recommendation leaves room, or where implementations differ:
 ## The data graph
 
 The data graph is the set of triples of one graph of the snapshot (see [the mapping](rdf.md#the-mapping)):
-the default graph, or with `graph=` the named graph whose node ID is given. Annotations that the
-mapping folds into edge attributes are not triples of the data graph, and neither are the
+the default graph, or with `graph=` the named graph whose node ID is given. A graph that the
+snapshot does not hold is empty, and `at` follows what later versions put into it; a string that
+cannot name a graph (a literal, an IRI with a space) raises `InvalidValueError`. Annotations that
+the mapping folds into edge attributes are not triples of the data graph, and neither are the
 triples of other graphs. Validators read the snapshot's persistent adjacency directly, so no
 version needs an index of its own. Validating a snapshot that is not a directed multigraph raises
 `GraphKindError`.

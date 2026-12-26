@@ -630,13 +630,18 @@ impl Validator {
     }
 
     /// [`Validator::build`] with an update policy and a data graph: `graph` is the node ID of a
-    /// named graph of the snapshot, `None` for the default graph.
+    /// named graph, `None` for the default graph. `InvalidArgument` unless it is an IRI or a
+    /// blank node. A graph that the snapshot does not hold is empty, and [`Validator::at`] follows
+    /// what later versions put into it.
     pub fn build_with(
         snapshot: &Snapshot,
         shapes: &Shapes,
         policy: UpdatePolicy,
         graph: Option<&str>,
     ) -> Result<Validator> {
+        if let Some(g) = graph {
+            rdf::mapping::graph_name(g)?;
+        }
         let (store, work) = fresh(shapes, snapshot, graph)?;
         let mut stats = ShaclStats::new(UpdateMode::Build);
         stats.validated_focus_nodes = store.focus_count;

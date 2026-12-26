@@ -732,6 +732,36 @@ fn named_graphs_are_validated_on_their_own() {
         default.at(v2.snapshot()).unwrap().stats().changed_triples,
         0
     );
+    // A graph the snapshot does not hold (yet) is empty, and updates follow what it gets.
+    for absent in [ex("later"), "_:later".into()] {
+        let v = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&absent)).unwrap();
+        assert_eq!(v.focus_node_count(), 0);
+        assert_eq!(v.at(v2.snapshot()).unwrap().focus_node_count(), 0);
+    }
+    let v = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&ex("later"))).unwrap();
+    let mut b = v1.branch();
+    let first = doc.lines().next().unwrap().replace("/g>", "/later>");
+    let more = format!("{doc}\n{first}");
+    rdf::load_into(&mut b, &more, Format::NQuads, &ParseOptions::default()).unwrap();
+    let v = v.at(&b.commit("later")).unwrap();
+    assert_eq!(v.mode(), UpdateMode::Incremental);
+    assert_eq!(summary(&v), summary(&named));
+    // What cannot name a graph is an error, not an empty graph.
+    for wrong in [
+        "",
+        "g",
+        "http://example.org/g ",
+        "\"http://example.org/g\"",
+        "_:bad?",
+        "<<( http://example.org/a http://example.org/p http://example.org/b )>>",
+        "<<( <http://example.org/a> <http://example.org/p> <http://example.org/b> )>>",
+    ] {
+        let e = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(wrong)).unwrap_err();
+        assert!(
+            matches!(&e, Error::InvalidArgument(m) if m.contains("a graph name must be")),
+            "{wrong}: {e}"
+        );
+    }
 }
 
 #[test]
