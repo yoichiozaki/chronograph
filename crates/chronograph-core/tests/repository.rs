@@ -876,6 +876,65 @@ fn relative_paths_are_resolved_when_a_handle_is_created() {
 }
 
 #[test]
+fn a_clone_into_an_existing_repository_moves_all_refs_or_none() {
+    let tmp = TempDir::new("clone-all");
+    let origin = Repository::init(tmp.path("origin")).unwrap();
+    let root = Graph::directed().commit("root");
+    let id = |s: &Snapshot| Some(s.commit_id());
+    let add = |repo: &Repository, name: &str, message: &str| {
+        let tip = repo.checkout(name).unwrap();
+        let next = commit(&tip, message, |_| {});
+        repo.publish(name, &next, id(&tip)).unwrap().commit_id()
+    };
+    for name in ["a", "b", "c"] {
+        origin.publish(name, &root, None).unwrap();
+    }
+    let copy = origin.clone_to(tmp.path("copy")).unwrap();
+    // `a` and `c` could move, but `b` diverged.
+    let new_a = add(&origin, "a", "new a");
+    let new_b = add(&origin, "b", "new b");
+    let new_c = add(&origin, "c", "new c");
+    let local = add(&copy, "b", "local b");
+    let before = copy.refs().unwrap();
+    for _ in 0..2 {
+        match origin.clone_to(tmp.path("copy")) {
+            Err(Error::NotFastForward { name, current, new }) => assert_eq!(
+                (name, current, new),
+                ("b".to_string(), local.to_string(), new_b.to_string())
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(copy.refs().unwrap(), before);
+    }
+    // Once `b` is resolved, the same call completes the copy.
+    copy.update_ref("b", Some(root.commit_id()), Some(local))
+        .unwrap();
+    origin.clone_to(tmp.path("copy")).unwrap();
+    assert_eq!(
+        copy.refs().unwrap(),
+        [("a", new_a), ("b", new_b), ("c", new_c)].map(|(n, i)| (n.to_string(), i))
+    );
+    // A name that cannot be created here keeps the others back, too.
+    let later = add(&origin, "a", "later a");
+    for (theirs, ours) in [("x", "x/y"), ("z/y", "z"), ("Main", "main")] {
+        origin.publish(theirs, &root, None).unwrap();
+        copy.publish(ours, &root, None).unwrap();
+        assert!(
+            matches!(
+                origin.clone_to(tmp.path("copy")),
+                Err(Error::Io { .. } | Error::InvalidArgument(_))
+            ),
+            "{theirs}"
+        );
+        assert_eq!(copy.get_ref("a").unwrap(), Some(new_a), "{theirs}");
+        copy.update_ref(ours, None, id(&root)).unwrap();
+        origin.clone_to(tmp.path("copy")).unwrap();
+        assert_eq!(copy.get_ref("a").unwrap(), Some(later), "{theirs}");
+        copy.update_ref("a", Some(new_a), Some(later)).unwrap();
+    }
+}
+
+#[test]
 fn clones_use_the_lock_timeout_of_the_destination_handle() {
     let tmp = TempDir::new("clone-lock");
     let source = Repository::init(tmp.path("source"))
@@ -1099,6 +1158,16 @@ fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
         repo.update_ref("main", Some(ids[0]), None),
         Err(Error::InvalidArgument(_))
     ));
+    // Both cannot be copied: the copy may be on a file system that ignores case.
+    std::fs::write(refs.join("main"), format!("{}\n", ids[0])).unwrap();
+    match repo.clone_to(tmp.path("copy")) {
+        Err(Error::InvalidArgument(m)) => {
+            assert!(m.contains("\"MAIN\" and \"main\""), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let copy = Repository::open(tmp.path("copy")).unwrap();
+    assert_eq!(copy.refs().unwrap(), []);
 }
 
 #[test]

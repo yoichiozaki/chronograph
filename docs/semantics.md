@@ -885,6 +885,15 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   from the remote tip) or `rebase(local, remote_tip)`, publish and push again. Concurrent pushes
   to one ref never lose a commit: each is either a fast-forward of the tip it finds or a
   `NotFastForwardError`.
+- **Cloning into a repository that exists** opens it and brings its refs up to date. All commits
+  are copied first, then every move is checked, then the refs move one by one. So a ref that
+  diverged (`NotFastForwardError` naming it), or a name that cannot be created beside the refs
+  that are there, leaves **every** ref where it was; only commits were added. The moves are
+  atomic one by one but not together: if another writer moves a ref between the check and the
+  moves, or the process stops, some refs may have moved and others not. Each of them holds a
+  whole history all the same: look at `refs()`, resolve what diverged and clone again, which
+  continues where it stopped. To switch between complete copies, clone into a fresh directory and
+  switch directories.
 - Durability: objects and refs are written to a temporary file, synced and renamed into place.
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted

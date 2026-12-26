@@ -278,6 +278,8 @@ Versioned knowledge graphs, live queries and exact optimization
   again that was deleted meanwhile, but raises `RefConflictError` (#296). Ref names that differ
   only in letter case no longer overwrite or delete each other on Windows and macOS: names are
   compared exactly, and on every platform a ref cannot be created beside such a name (#447).
+  Cloning into a repository that exists checks every ref before it moves the first one, so a ref
+  that diverged no longer leaves the others half updated (#293).
 
 ## 0.4.0 — unreleased
 

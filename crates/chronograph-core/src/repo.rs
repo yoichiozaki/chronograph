@@ -1102,8 +1102,9 @@ impl Repository {
 
     /// Checks that ref `name` can be created: no ref, and no directory of refs, may have the same
     /// name in other letters' case, because many file systems take the two for one file. The rule
-    /// is the same on every file system, so that a repository can be copied to any other. An empty
-    /// directory left behind is no obstacle and is removed.
+    /// is the same on every file system, so that a repository can be copied to any other
+    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`). An empty directory left
+    /// behind is no obstacle and is removed.
     fn check_new_ref(&self, name: &str) -> Result<()> {
         let refuse = |why: String| {
             Err(Error::InvalidArgument(format!(
@@ -1116,13 +1117,20 @@ impl Repository {
         {
             return refuse("names ending with \".lock\" are lock files".into());
         }
-        let mut dir = self.root.join("refs");
+        let nested = |path: &Path, while_what: String| {
+            Err(Error::Io {
+                path: path.display().to_string(),
+                message: format!("ref {name:?} cannot be created while {while_what}"),
+            })
+        };
+        let mut path = self.root.join("refs");
         let mut above = String::new();
         for part in name.split('/') {
-            for found in names_in(&dir).map_err(|e| io_error(&dir, e))? {
+            for found in names_in(&path).map_err(|e| io_error(&path, e))? {
                 if found != part
                     && found.eq_ignore_ascii_case(part)
-                    && remove_empty_dirs(&dir.join(&found)).is_err()
+                    && remove_empty_dirs(&path.join(&found)).is_err()
+                    && path.join(&found).exists()
                 {
                     return refuse(format!(
                         "\"{above}{}\" exists, and names that differ only in letter case are the \
@@ -1131,9 +1139,17 @@ impl Repository {
                     ));
                 }
             }
-            dir.push(part);
+            path.push(part);
             above.push_str(part);
-            above.push('/');
+            if above != name {
+                if path.is_file() {
+                    return nested(&path, format!("ref {above:?} exists"));
+                }
+                above.push('/');
+            }
+        }
+        if path.is_dir() && remove_empty_dirs(&path).is_err() && path.is_dir() {
+            return nested(&path, "refs nested below it exist".into());
         }
         Ok(())
     }
@@ -1258,18 +1274,7 @@ impl Repository {
             }
         }
         match new {
-            Some(id) => {
-                if path.is_dir() {
-                    // Left by nested refs that no longer exist: reclaim it if it holds no file.
-                    remove_empty_dirs(&path).map_err(|_| Error::Io {
-                        path: path.display().to_string(),
-                        message: format!(
-                            "ref {name:?} cannot be created while refs nested below it exist"
-                        ),
-                    })?;
-                }
-                write_atomic(&path, format!("{id}\n").as_bytes(), false)
-            }
+            Some(id) => write_atomic(&path, format!("{id}\n").as_bytes(), false),
             None => {
                 match fs::remove_file(&path) {
                     Ok(()) => {
@@ -1478,24 +1483,32 @@ impl Repository {
         Ok(self.read_object(id)?.0)
     }
 
+    /// The commit ref `name` holds, after checking that moving the ref to `id` is a fast-forward:
+    /// `NotFastForward` if it holds a commit from which `id` does not descend.
+    fn check_fast_forward(&self, name: &str, id: CommitId) -> Result<Option<CommitId>> {
+        let current = self.get_ref(name)?;
+        if let Some(c) = current
+            && c != id
+            && !self.is_ancestor(c, id)?
+        {
+            return Err(Error::NotFastForward {
+                name: name.into(),
+                current: c.to_string(),
+                new: id.to_string(),
+            });
+        }
+        Ok(current)
+    }
+
     /// Moves ref `name` of `repo` to `id` if that is a fast-forward (the ref is absent or `id`
     /// descends from it). If another writer moves the ref meanwhile, the check is repeated
     /// against the new tip, so concurrent pushes see `NotFastForward`, never a conflict.
     pub(crate) fn fast_forward(repo: &Repository, name: &str, id: CommitId) -> Result<CommitId> {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
-            let current = repo.get_ref(name)?;
+            let current = repo.check_fast_forward(name, id)?;
             if current == Some(id) {
                 return Ok(id);
-            }
-            if let Some(c) = current
-                && !repo.is_ancestor(c, id)?
-            {
-                return Err(Error::NotFastForward {
-                    name: name.into(),
-                    current: c.to_string(),
-                    new: id.to_string(),
-                });
             }
             match repo.update_ref(name, Some(id), current) {
                 Ok(()) => return Ok(id),
@@ -1539,7 +1552,8 @@ impl Repository {
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref with its history into
-    /// it (fast-forward only). The new handle has this handle's lock timeout, which already
+    /// it, fast-forward only (see [`Repository::copy_refs_from`] for what a failure leaves in a
+    /// repository that exists). The new handle has this handle's lock timeout, which already
     /// applies to the ref updates of the copy.
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<Repository> {
         let dest = Repository::init(path)?.with_lock_timeout(self.lock_timeout);
@@ -1548,7 +1562,8 @@ impl Repository {
     }
 
     /// Creates (or opens) the repository at `path` and copies every ref of `remote` with its
-    /// history into it (fast-forward only) — for example from a [`crate::RemoteRepository`].
+    /// history into it, fast-forward only (see [`Repository::copy_refs_from`] for what a failure
+    /// leaves in a repository that exists) — for example from a [`crate::RemoteRepository`].
     /// The ref updates use the default lock timeout; to choose another, open the destination
     /// with [`Repository::with_lock_timeout`] and call [`Repository::copy_refs_from`].
     pub fn clone_from<R: Remote + ?Sized>(
@@ -1560,16 +1575,56 @@ impl Repository {
         Ok(dest)
     }
 
-    /// Copies every ref of `remote` with its history into this repository, fast-forward only
-    /// (`NotFastForward` for a ref that diverged here), with this handle's lock timeout for the
-    /// ref updates. [`Repository::clone_from`] is [`Repository::init`] followed by this.
+    /// Copies every ref of `remote` with its history into this repository, fast-forward only,
+    /// with this handle's lock timeout for the ref updates. [`Repository::clone_from`] is
+    /// [`Repository::init`] followed by this.
+    ///
+    /// All commits are copied first and every move is checked before the first one is made, so
+    /// a ref that diverged here (`NotFastForward`), or one that cannot be created beside the
+    /// refs that exist, leaves every ref where it was. The moves themselves are atomic one by
+    /// one, not together: if another writer gets in between, or the process stops, some refs may
+    /// have moved. Every ref then still holds a whole history, and calling this again continues.
     pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
-        for (name, id) in remote.remote_refs()? {
-            transfer(remote, self, id)?;
-            Repository::fast_forward(self, &name, id)?;
+        let refs = remote.remote_refs()?;
+        for (_, id) in &refs {
+            transfer(remote, self, *id)?;
+        }
+        let mut new = Vec::new();
+        for (name, id) in &refs {
+            if self.check_fast_forward(name, *id)?.is_none() {
+                self.check_new_ref(name)?;
+                new.push(name.as_str());
+            }
+        }
+        check_new_refs(&new)?;
+        for (name, id) in &refs {
+            Repository::fast_forward(self, name, *id)?;
         }
         Ok(())
     }
+}
+
+/// Checks that `names` can be created side by side (see [`Repository::check_new_ref`]).
+fn check_new_refs(names: &[&str]) -> Result<()> {
+    // Every name and every directory of one, by its lowercase form: its spelling, and whether it
+    // is a ref.
+    let mut seen: HashMap<String, (&str, bool)> = HashMap::new();
+    for name in names {
+        for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
+            let (part, is_ref) = (&name[..end], end == name.len());
+            if let Some((other, other_is_ref)) =
+                seen.insert(part.to_ascii_lowercase(), (part, is_ref))
+                && (other != part || is_ref || other_is_ref)
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "the refs {other:?} and {part:?} of the source cannot be created together: \
+                     names that differ only in letter case are the same file on many systems, and \
+                     a ref cannot be nested below another (delete or rename one of them there)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks that `bytes` is a well-formed commit object whose ID is `id`; returns its parent.

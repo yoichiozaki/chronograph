@@ -734,6 +734,38 @@ class Replication(RepoTest):
         with self.assertRaises(cg.RefNotFoundError):
             mine.push(origin, "missing")
 
+    def test_a_clone_into_an_existing_repository_moves_all_refs_or_none(self) -> None:
+        origin = self.repo("origin")
+        root = cg.Graph().commit("root")
+        for name in ("a", "b"):
+            origin.publish(name, root, base=None)
+
+        def add(repo: cg.Repository, name: str, node: str) -> str:
+            with repo.transaction(name, message=node) as g:
+                g.add_node(node)
+            tip = repo.get_ref(name)
+            assert tip is not None
+            return tip
+
+        with origin.serve() as server:
+            for source in (origin, cg.RemoteRepository(server.url)):
+                with self.subTest(source=source):
+                    dest = self.root / f"dest-{type(source).__name__}"
+                    copy = cg.Repository.clone_from(source, dest)
+                    # Both refs moved on, and the second one diverged.
+                    new = {name: add(origin, name, f"{dest.name}-{name}") for name in ("a", "b")}
+                    local = add(copy, "b", "local")
+                    before = copy.refs()
+                    with self.assertRaises(cg.NotFastForwardError) as caught:
+                        cg.Repository.clone_from(source, dest)
+                    err = caught.exception
+                    self.assertEqual((err.name, err.current, err.new), ("b", local, new["b"]))
+                    self.assertEqual(copy.refs(), before)
+                    # The commits are there: merge or drop the local work, then clone again.
+                    self.assertIn(new["b"], copy)
+                    copy.update_ref("b", new["b"], expected=local)
+                    self.assertEqual(cg.Repository.clone_from(source, dest).refs(), new)
+
     def test_clones_apply_the_lock_timeout_while_copying(self) -> None:
         origin = self.repo("origin", lock_timeout=0)
         g = cg.Graph()

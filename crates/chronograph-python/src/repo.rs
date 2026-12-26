@@ -387,7 +387,9 @@ impl PyRepository {
 
     /// Creates (or opens) a repository at ``path`` and copies every ref with its history into
     /// it (fast-forward only); returns it, with this handle's lock timeout, which already
-    /// applies to the ref updates of the copy.
+    /// applies to the ref updates of the copy. In a repository that exists, every move is checked
+    /// before the first one is made: a ref that diverged there (NotFastForwardError) leaves all
+    /// refs where they were. The moves are atomic one by one, not together.
     fn clone_to(&self, py: Python<'_>, path: PathBuf) -> PyResult<PyRepository> {
         let repo = &self.inner;
         let inner = py.detach(move || repo.clone_to(path)).py()?;
@@ -398,7 +400,8 @@ impl PyRepository {
     }
 
     /// Creates (or opens) a repository at ``path`` and copies every ref of ``remote`` (a
-    /// Repository or a RemoteRepository) with its history into it (fast-forward only).
+    /// Repository or a RemoteRepository) with its history into it (fast-forward only; see
+    /// ``clone_to`` for what a failure leaves in a repository that exists).
     /// ``lock_timeout`` applies to the ref updates of the copy and to the returned handle.
     #[staticmethod]
     #[pyo3(signature = (remote, path, *, lock_timeout = 10.0))]
