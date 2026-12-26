@@ -53,7 +53,8 @@ Versioned knowledge graphs, live queries and exact optimization
   can join on the subject or object of an annotated triple. New functions: `TRIPLE`, `SUBJECT`,
   `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG` and `hasLANGDIR`. Triple terms are
   equal if their parts are, and `ORDER BY` sorts them by their parts. Queries of SPARQL 1.1 keep their
-  answers. The 271 W3C tests of SPARQL 1.2 are vendored and pass (#450).
+  answers. The 271 W3C tests of SPARQL 1.2 are vendored and pass, one of them with the values of SPARQL
+  1.1 (#450).
 - **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
