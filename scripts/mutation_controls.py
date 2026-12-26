@@ -57,6 +57,7 @@ class Mutation:
 
 SSSP = "crates/chronograph-core/src/sssp.rs"
 CONN = "crates/chronograph-core/src/connectivity.rs"
+DSU = "crates/chronograph-core/src/dsu.rs"
 MERGE = "crates/chronograph-core/src/merge.rs"
 STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
@@ -92,6 +93,7 @@ ISOMORPHISM = "crates/chronograph-core/src/algorithms/isomorphism.rs"
 STATS = "crates/chronograph-core/src/algorithms/stats.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
+DATALOG_CHANGES = "crates/chronograph-core/src/datalog/changes.rs"
 DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
@@ -116,6 +118,7 @@ SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
+SHACL_DATA = "crates/chronograph-core/src/shacl/data.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
@@ -229,6 +232,14 @@ MUTATIONS = [
         "        let next = usize::from(false && after[1] < after[0]);",
         "a_removal_costs_the_same_whatever_other_branches_interned",
         target="dynamic_connectivity",
+    ),
+    Mutation(
+        "a difference of components reads the larger one of two components that share a renamed node",
+        DSU,
+        "if size(new, y) < size(old, x) {",
+        "if size(new, y) > size(old, x) {",
+        "tests::differences_after_one_edge_read_little_of_indexes_of_a_large_graph",
+        target="lib",
     ),
     Mutation(
         "merge drops edges left dangling by a removed node (no node-in-use check)",
@@ -933,6 +944,14 @@ MUTATIONS = [
         target="datalog",
     ),
     Mutation(
+        "Datalog change feeds take the numbers of values in two versions for the values",
+        DATALOG_CHANGES,
+        "Some(same) if same == term => Some(id),",
+        "Some(_) => Some(id),",
+        "datalog::tests::the_dictionary_holds_the_values_of_the_facts",
+        target="lib",
+    ),
+    Mutation(
         "RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path",
         RDF_CANON,
         "if !f.skipped && f.chosen.as_ref().is_none_or(|(c, _)| f.path < *c) {",
@@ -1175,8 +1194,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, target, &path, graphs)",
-        "first_removal(c, target, &path, graphs).filter(|_| false)",
+        "first_removal(c, to, &path, graphs)",
+        "first_removal(c, to, &path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -1298,6 +1317,30 @@ MUTATIONS = [
         "        if src.state.places.is_none() {\n            places.move_to(src);\n        }\n",
         "sparql::places::tests::a_moved_index_equals_a_new_one",
         target="lib",
+    ),
+    Mutation(
+        "a validator of entailments ignores the triples that are not entailed any more",
+        SHACL_API,
+        "        .changed_triples(new)?\n        .into_iter()\n",
+        "        .changed_triples(new)?\n        .into_iter()\n        .filter(|(_, is_new)| *is_new)\n",
+        "validations_of_entailments_equal_those_of_materialized_snapshots",
+        target="shacl",
+    ),
+    Mutation(
+        "a validator of entailments takes a literal that has a class by entailment for a focus node",
+        SHACL_DATA,
+        "        out.retain(|s| is_rdf(s, p));\n",
+        "",
+        "validations_of_entailments_equal_those_of_materialized_snapshots",
+        target="shacl",
+    ),
+    Mutation(
+        "a validator of entailments looks at every node whose types change",
+        SHACL_API,
+        "true => classes.contains(&ch.o),",
+        "true => !classes.is_empty(),",
+        "updates_of_entailed_validations_follow_the_changed_entailments",
+        target="shacl",
     ),
     Mutation(
         "regular expressions let $ match before a final newline (Perl rather than XPath)",

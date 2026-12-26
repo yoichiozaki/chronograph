@@ -2587,6 +2587,11 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             InvalidValue,
             "different directions",
         ),
+        (
+            Error::IndexMismatch("different sinks".into()),
+            InvalidValue,
+            "indexes do not match: different sinks",
+        ),
         (Error::RequiresDirected, InvalidValue, "directed graphs"),
         (
             Error::NotAcyclic {
@@ -3454,6 +3459,147 @@ fn a_reused_cut_grows_by_path_copying() {
         assert_eq!(grown.source_side().len(), 2_002);
         for (y, _) in &siblings {
             assert_eq!(grown.on_source_side(y).unwrap(), x == y);
+        }
+    }
+}
+
+/// Compares an index of `base` with the ones moved to its children, both ways, and those with each
+/// other: the number of changes listed, and the most work that one difference took.
+fn index_differences<I, C>(
+    base: Result<I>,
+    children: &[Snapshot],
+    at: impl Fn(&I, &Snapshot) -> Result<I>,
+    diff: impl Fn(&I, &I) -> Result<Vec<C>>,
+) -> (usize, usize) {
+    use crate::graph::work::{DIFF_WORK, take};
+    let mut all = vec![base.unwrap()];
+    for child in children {
+        all.push(at(&all[0], child).unwrap());
+    }
+    let (mut changes, mut work) = (0, 0);
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            take(&DIFF_WORK);
+            changes += diff(a, b).unwrap().len();
+            let read = take(&DIFF_WORK);
+            assert!(
+                i != j || read == 0,
+                "an index shares everything with itself"
+            );
+            work = work.max(read);
+        }
+    }
+    (changes, work)
+}
+
+#[test]
+fn differences_after_one_edge_read_little_of_indexes_of_a_large_graph() {
+    let n = 10_000;
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i:05}")).collect();
+    let id = |i: usize| ids[i].as_str();
+    let policy = UpdatePolicy::Dynamic;
+    // A tree with four children per node; behind its last leaf p and q, which end a flow.
+    let mut g = Graph::undirected();
+    g.add_nodes(&ids).unwrap();
+    g.add_nodes(["p", "q", "single"]).unwrap();
+    g.add_edges((1..n).map(|i| (id((i - 1) / 4), id(i), 5)))
+        .unwrap();
+    g.add_edges([(id(n - 1), "p", 2), ("p", "q", 3)]).unwrap();
+    let base = g.commit("tree");
+    let child = |edit: &dyn Fn(&mut Graph) -> Result<()>| {
+        let mut w = base.branch();
+        edit(&mut w).unwrap();
+        w.commit("one edge")
+    };
+    let children = [
+        child(&|w| w.add_edge(id(9_001), id(9_002), 1)), // two leaves of one parent
+        child(&|w| w.add_edge(id((7_000 - 5) / 16), id(7_000), 1)), // a leaf and its grandparent
+        child(&|w| w.add_edge(id(123), "single", 1)),
+        child(&|w| w.set_weight(id(n - 1), "p", 4)),
+    ];
+    let options = SsspOptions::new().with_policy(policy);
+    let weak = ConnectivityOptions::new().with_policy(policy);
+    let paths = ShortestPaths::build_with(&base, id(0), options);
+    let paths = index_differences(paths, &children, ShortestPaths::at, ShortestPaths::diff);
+    let tree = Dominators::build_with(&base, id(0), policy);
+    let tree = index_differences(tree, &children, Dominators::at, Dominators::diff);
+    let flow = MaxFlow::build_with(&base, id(0), "q", policy);
+    let flow = index_differences(flow, &children, MaxFlow::at, MaxFlow::diff);
+    let components = Components::build_with(&base, weak);
+    let components = index_differences(components, &children, Components::at, Components::diff);
+    let forest = SpanningForest::build_with(&base, policy);
+    let forest = index_differences(forest, &children, SpanningForest::at, SpanningForest::diff);
+    let triangles = Triangles::build_with(&base, policy);
+    let triangles = index_differences(triangles, &children, Triangles::at, Triangles::diff);
+    let cores = CoreNumbers::build_with(&base, policy);
+    let cores = index_differences(cores, &children, CoreNumbers::at, CoreNumbers::diff);
+    // Rings of 100 nodes, two of them with an arc to a third: an arc back merges two rings.
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.add_edges((0..n).map(|i| (id(i), id(i / 100 * 100 + (i + 1) % 100), 1)))
+        .unwrap();
+    g.add_edges([(id(300), id(7_000), 1), (id(500), id(7_000), 1)])
+        .unwrap();
+    let base = g.commit("rings");
+    let children = [300, 500].map(|v| {
+        let mut w = base.branch();
+        w.add_edge(id(7_000), id(v), 1).unwrap();
+        w.commit("one arc")
+    });
+    let rings = StrongComponents::build_with(&base, policy);
+    let rings = index_differences(
+        rings,
+        &children,
+        StrongComponents::at,
+        StrongComponents::diff,
+    );
+    for (what, (changes, work)) in [
+        ("paths", paths),
+        ("dominators", tree),
+        ("flow", flow),
+        ("components", components),
+        ("forest", forest),
+        ("triangles", triangles),
+        ("cores", cores),
+        ("strong", rings),
+    ] {
+        let read = format!("{what}: {changes} changes, {work} slots and entries read");
+        assert!(changes > 0 && (1..=1_000).contains(&work), "{read}");
+    }
+}
+
+#[test]
+fn changes_of_a_validation_read_little_of_many_results() {
+    use crate::graph::work::{DIFF_WORK, take};
+    use crate::shacl::{Shapes, Validator};
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix : <http://ex/> .
+        :S sh:targetClass :P ; sh:property [ sh:path :name ; sh:minCount 1 ] .";
+    let shapes = Shapes::parse(shapes, rdf::Format::Turtle, None).unwrap();
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["http://ex/P", "\"name\""]).unwrap();
+    let ids: Vec<String> = (0..5_000).map(|i| format!("http://ex/n{i}")).collect();
+    g.add_nodes(&ids).unwrap();
+    let none = std::iter::empty::<(&str, Value)>;
+    for id in &ids {
+        g.add_parallel_edge(id, "http://ex/P", Some(rdf::RDF_TYPE), 1, none())
+            .unwrap();
+    }
+    let base = Validator::build(&g.commit("no names"), &shapes).unwrap();
+    let children = [7, 4_321].map(|i: usize| {
+        let mut w = base.snapshot().branch();
+        w.add_parallel_edge(&ids[i], "\"name\"", Some("http://ex/name"), 1, none())
+            .unwrap();
+        base.at(&w.commit("one name")).unwrap()
+    });
+    let versions = [&base, &children[0], &children[1]];
+    for (i, a) in versions.into_iter().enumerate() {
+        for (j, b) in versions.into_iter().enumerate() {
+            take(&DIFF_WORK);
+            let feed = a.changes(b).unwrap();
+            let read = take(&DIFF_WORK);
+            let named = |k: usize| usize::from(k > 0 && i != j);
+            assert_eq!((feed.added.len(), feed.removed.len()), (named(i), named(j)));
+            assert!(read <= 300, "read {read} of 5,000 results");
         }
     }
 }

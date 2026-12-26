@@ -425,7 +425,17 @@ fn pagerank_validation_and_reasoning_follow_across_cuts() {
         &format!("<http://e/A> {sub} <http://e/B> .\n<http://e/B> {sub} <http://e/C> .\n"),
     );
     let two = g.commit("two");
+    // At most one superclass for e:A: its second one is entailed only.
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix e: <http://e/> .\n\
+                  @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                  e:S sh:targetNode e:A ; sh:property [ sh:path rdfs:subClassOf ; sh:maxCount 1 ] .";
+    let shapes = Shapes::parse(shapes, Format::Turtle, None).unwrap();
+    let validator = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic).unwrap();
+    let across = validator.at(&cut).unwrap();
+    assert_eq!((across.result_count(), across.snapshot().depth()), (0, 0));
+    assert_eq!(across.at(&two).unwrap().result_count(), 1);
     let reasoner = reasoner.at(&cut).unwrap().at(&two).unwrap();
+    assert_eq!(validator.at_reasoner(&reasoner).unwrap().result_count(), 1);
     let inferred = (
         "http://e/A",
         "http://www.w3.org/2000/01/rdf-schema#subClassOf",

@@ -26,6 +26,7 @@ fn check(model: &Model, index: &StrongComponents, ctx: &str) {
     for component in &expected {
         for n in component {
             assert_eq!(index.component_size(n).unwrap(), component.len(), "{ctx}");
+            assert_eq!(*index.representative(n).unwrap(), component[0], "{ctx}");
         }
     }
     let reach: Vec<(String, std::collections::BTreeSet<String>)> = model

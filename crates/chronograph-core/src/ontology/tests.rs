@@ -1457,9 +1457,33 @@ fn assert_same_facts(x: &Reasoner, y: &Reasoner, what: &str) {
     assert_eq!(x.inconsistencies(), y.inconsistencies(), "{what}");
 }
 
+/// `changes` between two versions, both ways, lists what `triples`, `unsatisfiable_classes` and
+/// `inconsistencies` list for one of them only. Returns the number of changes.
+fn assert_changes(a: &Reasoner, b: &Reasoner, what: &str) -> usize {
+    fn only<T: Clone + Ord>(of: &[T], not: &[T]) -> Vec<T> {
+        let gone = |x: &&T| not.binary_search(x).is_err();
+        of.iter().filter(gone).cloned().collect()
+    }
+    let all = |r: &Reasoner| (r.triples(), r.unsatisfiable_classes(), r.inconsistencies());
+    let mut changes = 0;
+    for (old, new) in [(a, b), (b, a)] {
+        let (was, is) = (all(old), all(new));
+        let feed = old.changes(new).unwrap();
+        for (side, of, not) in [(&feed.added, &is, &was), (&feed.removed, &was, &is)] {
+            assert_eq!(side.triples, only(&of.0, &not.0), "{what}");
+            assert_eq!(side.unsatisfiable_classes, only(&of.1, &not.1), "{what}");
+            assert_eq!(side.inconsistencies, only(&of.2, &not.2), "{what}");
+        }
+        assert_eq!(feed.version_id, new.version_id());
+        changes += feed.added.unsatisfiable_classes.len() + feed.added.inconsistencies.len();
+    }
+    changes
+}
+
 #[test]
 fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     let mut updates = [0u32; 3];
+    let mut changes = 0;
     for seed in 0..10u64 {
         for profile in [Profile::Rdfs, Profile::OwlRl] {
             let mut rng = Rng::new(1000 + seed);
@@ -1490,11 +1514,26 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
                         g.remove_parallel_edge(&s, &o, &p).unwrap();
                     }
                 }
+                // A sibling of the next version.
+                let mut other = tip.branch();
+                let (s, p, o) = random_triple(&mut rng);
+                put(&mut other, &s, &p, &o);
+                let sibling = dynamic.at(&other.commit("sibling")).unwrap();
                 tip = g.commit("step");
                 let fresh = Reasoner::build(&tip, profile).unwrap();
+                let parents = (dynamic.clone(), conservative.clone());
                 dynamic = dynamic.at(&tip).unwrap();
                 conservative = conservative.at(&tip).unwrap();
                 let what = format!("seed {seed} {profile:?} step {step}");
+                for (old, new) in [
+                    (&parents.0, &dynamic),
+                    (&parents.1, &conservative),
+                    (&sibling, &dynamic),
+                    (&from_root, &dynamic),
+                    (&sibling, &fresh),
+                ] {
+                    changes += assert_changes(old, new, &what);
+                }
                 assert_same(&dynamic, &fresh, &format!("{what} dynamic"));
                 assert_same(&conservative, &fresh, &format!("{what} conservative"));
                 assert_same(
@@ -1510,6 +1549,50 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     }
     // The histories exercise incremental updates under both policies and rebuilds.
     assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
+    assert!(
+        changes > 50,
+        "{changes} classes and inconsistencies changed"
+    );
+}
+
+#[test]
+fn changes_after_one_triple_read_little_of_many_entailments() {
+    use crate::graph::work::{DIFF_WORK, take};
+    let mut g = Graph::new_multi(true);
+    for i in 1..500 {
+        let (class, above) = (id(&format!(":C{i}")), id(&format!(":C{}", i / 2)));
+        put(&mut g, &class, &id("rdfs:subClassOf"), &above);
+    }
+    for i in 0..2_000 {
+        put(
+            &mut g,
+            &id(&format!(":i{i}")),
+            &id("rdf:type"),
+            &id(&format!(":C{}", i % 500)),
+        );
+    }
+    let base = g.commit("a tree of classes with instances");
+    let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let r = Reasoner::build_with(&base, profile, options).unwrap();
+        let mut w = r.snapshot().branch();
+        put(&mut w, &id(":new"), &id("rdf:type"), &id(":C100"));
+        let next = r.at(&w.commit("one instance")).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        let mut other = r.snapshot().branch();
+        other
+            .remove_parallel_edge(&id(":i7"), &id(":C7"), &id("rdf:type"))
+            .unwrap();
+        let other = r.at(&other.commit("one instance less")).unwrap();
+        for (a, b) in [(&r, &next), (&next, &r), (&other, &next)] {
+            take(&DIFF_WORK);
+            let feed = a.changes(b).unwrap();
+            let read = take(&DIFF_WORK);
+            assert!(!feed.added.triples.is_empty() || !feed.removed.triples.is_empty());
+            assert!(read < 2_000, "read {read} of {} facts", r.fact_count());
+        }
+        assert!(r.fact_count() > 10_000);
+    }
 }
 
 /// The names of the graphs in the tests of selections (`None` is the default graph).
@@ -1652,6 +1735,20 @@ fn moves_are_checked_and_leave_the_reasoner_unchanged() {
     let r = reason(&s, Profile::OwlRl);
     let other = snapshot(&[(":A", "rdfs:subClassOf", ":B")], &[]);
     assert!(matches!(r.at(&other), Err(crate::Error::UnrelatedLineage)));
+    let foreign = r.changes(&reason(&other, Profile::OwlRl));
+    assert!(matches!(foreign, Err(crate::Error::UnrelatedLineage)));
+    let named = Graphs::named("urn:g").unwrap();
+    let options = DatalogOptions::new();
+    for other in [
+        reason(&s, Profile::Rdfs),
+        Reasoner::build_on(&s, &named, Profile::OwlRl, options).unwrap(),
+    ] {
+        let e = r.changes(&other).unwrap_err();
+        assert!(
+            matches!(&e, crate::Error::IndexMismatch(m) if m.contains("profiles")),
+            "{e}"
+        );
+    }
     let mut g = s.branch();
     add(&mut g, ":B", "rdfs:subClassOf", ":C");
     let child = g.commit("child");

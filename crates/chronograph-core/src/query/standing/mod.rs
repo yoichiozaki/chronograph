@@ -745,7 +745,7 @@ impl StandingQuery {
     /// floats by their bits) and are listed in the fixed order of [`QueryChanges`], so a row
     /// that only moves within an ordered result is not a change; for a query with `SKIP` or
     /// `LIMIT` the results are its pages. `other` must be a version of the same query (text
-    /// and parameters; `InvalidArgument` otherwise) in the same lineage (`UnrelatedLineage`):
+    /// and parameters; `IndexMismatch` otherwise) in the same lineage (`UnrelatedLineage`):
     /// any version, sibling or ancestor. `O(c log c)` for `c` changed rows from a version to
     /// one that [`StandingQuery::at`] derived from it or back, `O(r log r)` for `r` rows
     /// otherwise.
@@ -755,10 +755,8 @@ impl StandingQuery {
             return Err(Error::UnrelatedLineage);
         }
         if a.query.text != b.query.text || a.query.params != b.query.params {
-            return Err(Error::InvalidArgument(
-                "changes() compares two versions of one standing query: the texts or the \
-                 parameters differ"
-                    .into(),
+            return Err(Error::IndexMismatch(
+                "the texts or the parameters of the queries differ".into(),
             ));
         }
         let names = b.snapshot.names();

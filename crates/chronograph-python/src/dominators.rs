@@ -4,7 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::{IntoPyResult, PySnapshot, check_id, parse_policy};
+use crate::{IntoPyResult, PySnapshot, changes_to_dict, check_id, parse_policy};
 
 fn dominator_stats<'py>(py: Python<'py>, s: &core::DominatorStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -123,6 +123,19 @@ impl PyDominators {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyDominators { inner })
+    }
+
+    /// Changed immediate dominators {node: (old, new)} versus another index with the same root
+    /// and lineage (siblings allowed), as answered by idom() (None: unreachable), for nodes
+    /// present in both versions, sorted by node ID.
+    fn diff<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyDominators>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let changes = py.detach(move || a.diff(&b)).py()?;
+        changes_to_dict(py, changes, |idom| idom.map(|d| d.to_string()))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

@@ -2,9 +2,12 @@
 
 pyshacl is the independent oracle: random data graphs validated against shapes that use every
 SHACL Core component must give the same multiset of results (focus node, path, value, source
-shape, component, severity) and the same ``conforms``. Random version histories check that a
-validator moved with ``at`` (both policies, from the root and from the previous version) always
-equals a fresh validation.
+shape, component, severity) and the same ``conforms``, and the change feed between two of them the
+difference of pyshacl's reports. Random version histories check that a validator moved with ``at``
+(both policies, from the root and from the previous version) always equals a fresh validation, and
+that the feed between any two versions is the difference of their results. A validator of a
+reasoner's entailments is compared with pyshacl on owlrl's closure, and with a validation of the
+snapshot that has the entailments written down.
 """
 
 from __future__ import annotations
@@ -18,10 +21,11 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+from collections.abc import Iterable
 from typing import cast
 
 import chronograph as cg
-from chronograph import rdf, shacl
+from chronograph import ontology, rdf, shacl
 
 try:
     import pyshacl
@@ -164,13 +168,38 @@ def random_triples(rnd: random.Random) -> list[str]:
     return lines
 
 
+def axiom(s: str, p: str, o: str) -> str:
+    return f"<{EX}{s}> <{p}> <{o if ':' in o else EX + o}> ."
+
+
+# Axioms by which the triples of random_triples entail more types and more triples, some under
+# OWL 2 RL only.
+AXIOMS = [
+    axiom("Student", rdf.RDFS + "subClassOf", "Person"),
+    axiom("worksFor", rdf.RDFS + "domain", "Person"),
+    axiom("worksFor", rdf.RDFS + "range", "Company"),
+    axiom("knows", rdf.RDFS + "range", "Person"),  # also of a literal, which is no focus node
+    axiom("friend", rdf.RDFS + "subPropertyOf", "knows"),
+    axiom("nick", rdf.RDFS + "subPropertyOf", "label"),
+    axiom("Human", rdf.OWL + "equivalentClass", "Person"),
+    axiom("p1", RDF_TYPE, "Human"),
+    axiom("employs", rdf.OWL + "inverseOf", "worksFor"),
+    axiom("parent", RDF_TYPE, rdf.OWL + "TransitiveProperty"),
+    axiom("friend", RDF_TYPE, rdf.OWL + "SymmetricProperty"),
+]
+PROFILES: tuple[ontology.Profile, ...] = ("rdfs", "owl-rl")
+
 Row = tuple[str, str | None, str | None, str, str, str]
 
 
-def ours(v: shacl.Validator) -> collections.Counter[Row]:
+def rows_of(results: Iterable[shacl.ValidationResult]) -> collections.Counter[Row]:
     return collections.Counter(
-        (r.focus_node, r.path, r.value, r.source_shape, r.constraint_component, r.severity) for r in v.results
+        (r.focus_node, r.path, r.value, r.source_shape, r.constraint_component, r.severity) for r in results
     )
+
+
+def ours(v: shacl.Validator) -> collections.Counter[Row]:
+    return rows_of(v.results)
 
 
 def assert_fresh(case: unittest.TestCase, v: shacl.Validator, what: str) -> None:
@@ -178,6 +207,17 @@ def assert_fresh(case: unittest.TestCase, v: shacl.Validator, what: str) -> None
     case.assertEqual(v.results, fresh.results, f"{what}: {v.stats}")
     case.assertEqual(v.focus_node_count, fresh.focus_node_count, what)
     case.assertEqual(v.conforms, fresh.conforms, what)
+
+
+def assert_changes(case: unittest.TestCase, old: shacl.Validator, new: shacl.Validator) -> shacl.ValidationChanges:
+    """The feed is the multiset difference of the results, in their order."""
+    changes = old.changes(new)
+    before, after = collections.Counter(old.results), collections.Counter(new.results)
+    case.assertEqual(changes.version_id, new.version_id)
+    for listed, rest, order in ((changes.added, after - before, new), (changes.removed, before - after, old)):
+        case.assertEqual(collections.Counter(listed), rest)
+        case.assertEqual(sorted(listed, key=order.results.index), list(listed))
+    return changes
 
 
 class ShaclApiTests(unittest.TestCase):
@@ -254,6 +294,11 @@ class ShaclApiTests(unittest.TestCase):
         self.assertIn("Validator(", repr(v2))
         self.assertIs(copy.copy(v2), v2)
         self.assertIs(copy.deepcopy(v2), v2)
+        # The violation is resolved, and the warning is new.
+        changes = v1.changes(v2)
+        self.assertEqual(changes, shacl.ValidationChanges(v2.version_id, tuple(v2.results), (r,)))
+        self.assertEqual(v2.changes(v1), shacl.ValidationChanges(v1.version_id, (r,), tuple(v2.results)))
+        self.assertEqual(v2.changes(v2), shacl.ValidationChanges(v2.version_id, (), ()))
 
     def test_policies_lineages_and_errors(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
@@ -272,6 +317,16 @@ class ShaclApiTests(unittest.TestCase):
         sibling = base.branch().commit("sibling")
         with self.assertRaises(cg.LineageError):
             moved.at(sibling)
+        # Versions of one validation compare on any branch and under any policy.
+        self.assertEqual(len(moved.changes(v.with_policy("dynamic").at(sibling)).removed), 1)
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different shapes"):
+            moved.changes(shacl.validator(base, shacl.Shapes("")))
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different graphs"):
+            moved.changes(shacl.validator(base, self.shapes, graph="urn:other"))
+        with self.assertRaises(cg.LineageError):
+            moved.changes(shacl.validator(rdf.parse("", "turtle"), self.shapes))
+        with self.assertRaisesRegex(TypeError, "other must be a Validator, not Snapshot"):
+            moved.changes(sibling)  # type: ignore[arg-type]
         with self.assertRaises(cg.LineageError):
             v.at(rdf.parse("<http://a> <http://b> <http://c> .", "ntriples"))
         with self.assertRaises(cg.GraphKindError):
@@ -397,6 +452,8 @@ class ShaclIncrementalTests(unittest.TestCase):
     def test_random_histories_equal_fresh_validation(self) -> None:
         shapes = shacl.Shapes(SHAPES)
         rnd = random.Random(20261222)
+        others = random.Random(20261227)
+        listed = 0
         modes: collections.Counter[str] = collections.Counter()
         for _ in range(6):
             pool = random_triples(rnd) + random_triples(rnd)
@@ -423,7 +480,102 @@ class ShaclIncrementalTests(unittest.TestCase):
                 snapshots.append(snap)
                 models.append(model)
                 validators.append(cast(tuple[shacl.Validator, shacl.Validator], moved))
+                # From the parent, and between any two versions, on one branch or on two.
+                pairs = [(validators[parent], moved), (others.choice(validators), others.choice(validators))]
+                for old, new in pairs:
+                    changes = assert_changes(self, others.choice(old), others.choice(new))
+                    listed += len(changes.added) + len(changes.removed)
         self.assertGreater(modes["incremental"], 80, modes)
+        self.assertGreater(listed, 250)
+
+
+class EntailmentTests(unittest.TestCase):
+    def test_validators_of_reasoners(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES + "ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] ."
+        )
+        doc = f"{PREFIXES} ex:teaches rdfs:domain ex:Person . ex:ann ex:teaches ex:logic ."
+        first = rdf.parse(doc, "turtle")
+        self.assertTrue(shacl.validator(first, shapes).conforms)  # no triple says that Ann is a person
+        r = ontology.reasoner(first, "rdfs", policy="dynamic")
+        v = shacl.validator(r, shapes, policy="dynamic")
+        self.assertEqual([x.focus_node for x in v.results], [EX + "ann"])
+        assert v.reasoner is not None
+        self.assertEqual((v.reasoner.profile, v.reasoner.triples()), ("rdfs", r.triples()))
+        self.assertEqual((v.version_id, v.snapshot.version_id, v.graph), (first.version_id, first.version_id, None))
+        self.assertEqual(shacl.validator(r.materialize(), shapes).results, v.results)
+        # The validator moves its reasoner along, or follows one that has moved already.
+        g = first.branch()
+        rdf.load_into(g, doc + 'ex:ann ex:name "Ann" . ex:bob ex:teaches ex:law .', "turtle")
+        second = g.commit("a name, and another teacher")
+        moved = v.at(second)
+        self.assertEqual([x.focus_node for x in moved.results], [EX + "bob"])
+        self.assertEqual((moved.mode, moved.stats["affected_focus_nodes"]), ("incremental", 2))
+        assert moved.reasoner is not None
+        self.assertEqual((moved.reasoner.version_id, moved.reasoner.mode), (second.version_id, "incremental"))
+        ahead = r.at(second)
+        self.assertEqual(moved.stats["changed_triples"], len(r.changes(ahead).added.triples))
+        followed = v.at(ahead)
+        self.assertEqual((followed.results, followed.stats), (moved.results, moved.stats))
+        self.assertEqual([x.focus_node for x in v.changes(followed).removed], [EX + "ann"])
+        # With another policy the reasoner of the same version takes the place of the first one.
+        kept = v.at(r.with_policy("conservative")).reasoner
+        assert kept is not None
+        self.assertEqual(kept.policy, "conservative")
+
+        asserted = shacl.validator(first, shapes)
+        self.assertIsNone(asserted.reasoner)
+        with self.assertRaisesRegex(cg.IndexMismatchError, "only one of them"):
+            asserted.at(ahead)
+        with self.assertRaisesRegex(cg.IndexMismatchError, "only one of them"):
+            asserted.changes(v)
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different profiles"):
+            v.at(ontology.reasoner(second, "owl-rl"))
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different graphs"):
+            v.at(ontology.reasoner(second, "rdfs", graph="urn:g"))
+        with self.assertRaises(cg.LineageError):
+            moved.at(r)
+        with self.assertRaises(cg.LineageError):
+            v.at(ontology.reasoner(rdf.parse(doc, "turtle"), "rdfs"))
+        with self.assertRaisesRegex(cg.InvalidValueError, "leave graph out"):
+            shacl.validator(r, shapes, graph="urn:g")
+        with self.assertRaises(cg.InvalidValueError):
+            shacl.validator(r, shapes, policy="eager")  # type: ignore[arg-type]
+        for wrong in (v, shapes, None):
+            with self.assertRaises(TypeError):
+                v.at(wrong)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                shacl.validator(wrong, shapes)  # type: ignore[arg-type]
+
+    def test_random_histories_equal_the_validation_of_materialized_snapshots(self) -> None:
+        shapes = shacl.Shapes(SHAPES)
+        rnd = random.Random(452)
+        modes: collections.Counter[str] = collections.Counter()
+        listed = 0
+        for profile in PROFILES * 2:
+            pool = random_triples(rnd) + random_triples(rnd)
+            root = cg.Graph(directed=True, multigraph=True).commit("empty")
+            versions: list[tuple[shacl.Validator, set[str]]] = []
+            for policy in ("dynamic", "conservative"):
+                r = ontology.reasoner(root, profile, policy=policy)
+                versions.append((shacl.validator(r, shapes, policy=policy), set()))
+            for step in range(12):
+                old, model = rnd.choice(versions[-3:])
+                model = model.symmetric_difference(rnd.sample(pool + AXIOMS, 12 if step < 4 else 3))
+                g = old.snapshot.branch()
+                rdf.load_into(g, "\n".join(sorted(model)) + "\n", "ntriples")
+                v = old.at(g.commit(str(step)))
+                assert v.reasoner is not None
+                written = shacl.validator(v.reasoner.materialize(), shapes)
+                self.assertEqual(v.results, written.results, (profile, step, v.stats))
+                self.assertEqual(v.focus_node_count, written.focus_node_count)
+                versions.append((v, model))
+                modes[v.mode] += 1
+                for other in (old, rnd.choice(versions)[0]):
+                    changes = assert_changes(self, other, v)
+                    listed += len(changes.added) + len(changes.removed)
+        self.assertGreater(modes["incremental"], 20, modes)
+        self.assertGreater(listed, 200)
 
 
 def _term(t: object) -> str:
@@ -471,13 +623,15 @@ def _path_text(g: rdflib.Graph, p: object, nested: bool = False) -> str:
 
 @unittest.skipIf(pyshacl is None, "pyshacl is not installed")
 class PyshaclOracleTests(unittest.TestCase):
-    def oracle(self, data: str, shapes_graph: rdflib.Graph) -> tuple[bool, collections.Counter[Row]]:
+    def oracle(
+        self, data: str, shapes_graph: rdflib.Graph, inference: str = "none"
+    ) -> tuple[bool, collections.Counter[Row]]:
         assert rdflib is not None and pyshacl is not None
         sh = rdflib.Namespace(shacl.SH)
         g = rdflib.Graph()
         g.parse(data=data, format="nt")
         conforms, report, _ = pyshacl.validate(
-            g, shacl_graph=shapes_graph, inference="none", allow_infos=True, allow_warnings=True
+            g, shacl_graph=shapes_graph, inference=inference, allow_infos=True, allow_warnings=True
         )
         assert isinstance(report, rdflib.Graph)
         root = report.value(predicate=rdflib.RDF.type, object=sh.ValidationReport)
@@ -552,6 +706,68 @@ class PyshaclOracleTests(unittest.TestCase):
         self.assertGreater(results, 1000)
         # Every component of SHACL Core but sh:property (whose results are its shapes') occurs.
         self.assertEqual(len(components), 28, sorted(components))
+
+    def test_pyshacl_agrees_on_the_entailments_of_random_data(self) -> None:
+        """pyshacl extends the data by owlrl's closure and validates that."""
+        assert rdflib is not None
+        logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
+        shapes_graph = rdflib.Graph()
+        shapes_graph.parse(data=SHAPES, format="turtle")
+        shapes = shacl.Shapes(SHAPES)
+        rnd = random.Random(13)
+        more = 0
+        for profile, inference in zip(PROFILES, ("rdfs", "owlrl"), strict=True):
+            for _ in range(3):
+                pool = random_triples(rnd)
+                model = set(rnd.sample(pool, len(pool) // 2)).union(rnd.sample(AXIOMS, 8))
+                v: shacl.Validator | None = None
+                snapshot = cg.Graph(directed=True, multigraph=True).commit("empty")
+                for _ in range(3):
+                    data = "\n".join(sorted(model)) + "\n"
+                    g = snapshot.branch()
+                    rdf.load_into(g, data, "ntriples")
+                    snapshot = g.commit("")
+                    if v is None:
+                        r = ontology.reasoner(snapshot, profile, policy="dynamic")
+                        v = shacl.validator(r, shapes, policy="dynamic")
+                    else:
+                        v = v.at(snapshot)
+                    theirs = self.oracle(data, shapes_graph, inference)[1]
+                    # The range of ex:knows gives a literal a class in owlrl's graph, but a triple with a
+                    # literal as its subject is no RDF.
+                    theirs = collections.Counter({row: n for row, n in theirs.items() if row[0] != '"someone"'})
+                    self.assertEqual(ours(v), theirs, f"{profile}\n{data}")
+                    more += v.results != shacl.validator(snapshot, shapes).results
+                    model = model.symmetric_difference(rnd.sample(pool + AXIOMS, 5))
+        self.assertGreater(more, 15)  # the entailments matter
+
+    def test_changes_equal_the_differences_of_pyshacl_reports(self) -> None:
+        assert rdflib is not None
+        logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
+        shapes_graph = rdflib.Graph()
+        shapes_graph.parse(data=SHAPES, format="turtle")
+        rnd = random.Random(12)
+        listed = 0
+        for _ in range(4):
+            lines = set(random_triples(rnd))
+            pool = sorted(lines.union(random_triples(rnd)))
+            root = cg.Graph(directed=True, multigraph=True)
+            rdf.load_into(root, "\n".join(sorted(lines)) + "\n", "ntriples")
+            v = shacl.validator(root.commit(""), shacl.Shapes(SHAPES), policy="dynamic")
+            versions = [(v, lines, self.oracle("\n".join(sorted(lines)) + "\n", shapes_graph)[1])]
+            for _ in range(6):
+                old, model, _ = rnd.choice(versions)  # the last one, or another branch
+                model = model.symmetric_difference(rnd.sample(pool, 6))
+                g = old.snapshot.branch()
+                data = "\n".join(sorted(model)) + "\n"
+                rdf.load_into(g, data, "ntriples")
+                versions.append((old.at(g.commit("")), model, self.oracle(data, shapes_graph)[1]))
+                for (a, _, before), (b, _, after) in ((rnd.choice(versions), versions[-1]), rnd.sample(versions, 2)):
+                    changes = a.changes(b)
+                    self.assertEqual(rows_of(changes.added), after - before)
+                    self.assertEqual(rows_of(changes.removed), before - after)
+                    listed += len(changes.added) + len(changes.removed)
+        self.assertGreater(listed, 300)
 
 
 if __name__ == "__main__":

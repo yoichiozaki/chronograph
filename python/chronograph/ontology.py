@@ -53,6 +53,8 @@ __all__ = [
     "SKOS",
     "Conflict",
     "Correspondence",
+    "EntailmentChanges",
+    "Entailments",
     "Evaluation",
     "ExplanationStep",
     "Inconsistency",
@@ -98,6 +100,40 @@ class Inconsistency(NamedTuple):
     """The rule, for example ``"cax-dw"`` (an individual in two disjoint classes)."""
     terms: tuple[str, ...]
     """The node IDs that violate it, in the order :func:`rules` documents for the rule."""
+
+
+@dataclass(frozen=True)
+class Entailments:
+    """What a reasoner derives, or a part of it (see :class:`EntailmentChanges`)."""
+
+    triples: tuple[Triple, ...]
+    """Entailed RDF triples, asserted ones included, as :meth:`Reasoner.triples` lists them."""
+    unsatisfiable_classes: tuple[str, ...]
+    """As :meth:`Reasoner.unsatisfiable_classes` lists them."""
+    inconsistencies: tuple[Inconsistency, ...]
+    """As :meth:`Reasoner.inconsistencies` lists them."""
+
+
+@dataclass(frozen=True)
+class EntailmentChanges:
+    """The entailments that appeared (``added``) and disappeared (``removed``) between two versions
+    of a reasoner (see :meth:`Reasoner.changes`). ``version_id`` is the version the changes lead
+    to."""
+
+    version_id: str
+    added: Entailments
+    removed: Entailments
+
+
+def _entailments(
+    raw: tuple[list[tuple[str, str, str]], list[str], list[tuple[str, list[str]]]],
+) -> Entailments:
+    triples, classes, inconsistencies = raw
+    return Entailments(
+        tuple(Triple(*t) for t in triples),
+        tuple(classes),
+        tuple(Inconsistency(rule, tuple(terms)) for rule, terms in inconsistencies),
+    )
 
 
 @dataclass(frozen=True)
@@ -288,6 +324,17 @@ class Reasoner:
         change) and rebuilt otherwise, with the reason in ``stats``.
         :class:`~chronograph.LineageError` for other snapshots."""
         return Reasoner(self._native.at(target))
+
+    def changes(self, other: Reasoner) -> EntailmentChanges:
+        """The entailments that appear and disappear from this version to ``other``: triples,
+        unsatisfiable classes and inconsistencies. ``other`` must be a reasoner with the same
+        profile over the same graphs (:class:`~chronograph.IndexMismatchError` otherwise) in the
+        same lineage (:class:`~chronograph.LineageError`): a descendant, an ancestor or a sibling.
+        The cost follows the facts that :meth:`at` changed between the two, not all of them."""
+        if not isinstance(other, Reasoner):
+            raise TypeError(f"other must be a Reasoner, not {type(other).__name__}")
+        version, added, removed = self._native.changes(other._native)
+        return EntailmentChanges(version, _entailments(added), _entailments(removed))
 
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Reasoner:
         """The same reasoner with another update policy for future :meth:`at` calls."""

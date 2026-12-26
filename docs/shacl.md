@@ -210,6 +210,57 @@ result of any severity. `report()` returns the report graph (`sh:ValidationRepor
 `sh:conforms` and one `sh:ValidationResult` per result, paths written as SHACL paths) as the
 root snapshot of a new lineage, to serialize with `rdf.serialize`.
 
+## Validating what an ontology entails
+
+Of an ontology, SHACL reads the class hierarchy only: `rdfs:subClassOf`, for `sh:targetClass` and
+`sh:class`. A node that is a person by `owl:equivalentClass`, by the domain of one of its properties or
+by an inverse property is none for the shapes. Give `validator` an
+[`ontology.Reasoner`](ontology.md#reasoning) instead of a snapshot to validate everything that the
+reasoner entails under its profile, asserted triples included:
+
+```python
+from chronograph import ontology
+
+school = """
+PREFIX ex: <http://example.org/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+ex:teaches rdfs:domain ex:Person ; owl:inverseOf ex:taughtBy .
+ex:logic ex:taughtBy ex:ann .
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, school, "turtle")
+term1 = g.commit("Ann teaches logic")
+assert shacl.validator(term1, shapes).conforms  # no triple says that Ann is a person
+
+reasoner = ontology.reasoner(term1, "owl-rl", policy="dynamic")
+entailed = shacl.validator(reasoner, shapes, policy="dynamic")
+assert [(r.focus_node, r.path) for r in entailed.results] == [(EX + "ann", EX + "name")]
+
+rdf.load_into(g, school + 'ex:ann ex:name "Ann" .', "turtle")
+moved = entailed.at(g.commit("Ann has a name"))         # moves the reasoner along
+assert moved.conforms and moved.mode == "incremental" and moved.reasoner.mode == "incremental"
+assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).results
+```
+
+- **The results** are those of validating the snapshot that
+  [`materialize`](ontology.md#reasoning) makes, for every version. That snapshot is not made: it would
+  be a child of its version, on a branch that no later version descends from, so that a validator could
+  not follow. The validator reads the triples from the relation in which the reasoner holds them.
+- **Updates** start from the entailed triples that changed, and look for the focus nodes that they can
+  affect as [below](#incremental-validation). `at` takes a snapshot and moves the validator's
+  `reasoner`, or it takes a reasoner that has moved already, so that several validators, or a validator
+  and your own code, share one: `v.at(reasoner.at(target))`.
+- **Two policies.** The reasoner maintains or rebuilds its entailments under its own policy. That of the
+  validator says what it does with their changes: `"conservative"` rebuilds when a triple that the
+  shapes read is not entailed any more. A change of the class hierarchy needs no rebuild here, because
+  the types that nodes gain or lose by it are among the changed triples.
+- **Closed shapes** (`sh:closed`) see every entailment: under OWL 2 RL that includes
+  `x owl:sameAs x` for every node, which `sh:ignoredProperties` can allow.
+- The reasoner has the graphs that it was made for, so `validator` takes no `graph` with it, and
+  `Validator.graph` returns them. `Validator.reasoner` is `None` for a validation of a snapshot.
+  `at` and `changes` need the same profile and graphs (`IndexMismatchError` otherwise).
+
 ## Incremental validation
 
 The validation of a focus node against a shape reads the triples along the shape's paths, the
@@ -237,7 +288,8 @@ shares every tree node its update did not rewrite with the version it came from
 change can reach an unbounded number of focus nodes:
 
 - an `rdfs:subClassOf` change alters the subclasses of a class the shapes use (a class target or
-  a `sh:class` value): every instance of the class can gain or lose the target or the type;
+  a `sh:class` value): every instance of the class can gain or lose the target or the type (a
+  validator of a [reasoner's entailments](#validating-what-an-ontology-entails) knows which do);
 - the update's work exceeds half the work of the last full validation in the validator's
   history, and at least 4,096 units ([work budgets](semantics.md#work-budgets));
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
@@ -260,13 +312,37 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 |---|---|
 | `mode`, `reason` | `"build"`, `"incremental"` or `"rebuild"`; the rebuild reason or `None` |
 | `version_steps` | commits between the previous version and the target (0 for a build) |
-| `changed_triples` | triples of the data graph added or removed between the two versions (net), also when the validator rebuilds |
+| `changed_triples` | triples of the data graph, or entailed triples, added or removed between the two versions (net), also when the validator rebuilds |
 | `affected_focus_nodes` | candidates: (shape, focus node) pairs whose targets or reads the change touches |
 | `validated_focus_nodes` | (shape, focus node) pairs validated: the candidates that are focus nodes in the target, or every pair for a build |
 | `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse, as multisets: a result that stays counts in neither, whether the version was updated or rebuilt (every result for a build) |
 | `search_steps` | (node, state) pairs the dependency searches visited |
-| `work` | work units: adjacency entries the validation and the searches examined, plus search steps |
+| `work` | work units: adjacency entries (or facts of the reasoner) the validation and the searches examined, plus search steps |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
+
+### New and resolved violations
+
+`changes(other)` lists the results that `stats` counts, and between any two versions: a
+`ValidationChanges` with `version_id` (`other`'s), `added` (the results of `other` that this version
+does not have) and `removed` (the results of this version that `other` does not have). A gate can so
+reject the violations that a change introduces and let those pass that were there before:
+
+```python
+release3 = release2.replace("ex:knows ex:bob", "ex:knows ex:bob, ex:carol")
+work = v2.snapshot.branch()
+rdf.load_into(work, release3, "turtle")
+v3 = v2.at(work.commit("release 3"))
+(new,) = v2.changes(v3).added
+assert (new.focus_node, new.value) == (EX + "alice", EX + "carol")      # not a person
+since_release1 = v.changes(v3)
+assert since_release1.added == (new,) and list(since_release1.removed) == [missing, malformed]
+```
+
+The feed is the difference of two multisets, each sorted like `results`. `other` validates the same
+data graph against the same shapes (`IndexMismatchError` otherwise) anywhere in the lineage, so a
+branch compares with the version that it leaves. Two compilations of one shapes graph are the same
+shapes, and so are those of two documents that say the same with the same node IDs. The cost follows
+the results that `at` replaced between the two versions, not the number of all results.
 
 ## Regular expressions
 
@@ -318,11 +394,14 @@ pyshacl must agree on each, except on the listed rules that the other two do not
 comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
 from the root of its history, and 72 versions in Python — are checked against a fresh validation
-of every version, and eleven [mutation controls](verification.md#mutation-controls) cover the
+of every version, and fourteen [mutation controls](verification.md#mutation-controls) cover the
 dependency search (inverse steps, nested shapes), target and class-hierarchy changes, the
 conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified value
-shapes and the regular-expression engine. Selections of graphs are checked against snapshots that
-hold the same triples in their default graph, version by version under both policies.
+shapes, entailments that go or are no RDF, and the regular-expression engine. Selections of graphs are checked against snapshots that
+hold the same triples in their default graph, version by version under both policies. Validators of
+entailments are checked at every version of random histories of data and axioms, under both profiles and
+policies, against the snapshot that has the entailments written down, and in Python against pyshacl on
+the closure that owlrl computes (`inference="rdfs"` and `"owlrl"`).
 The regular-expression engine is also checked against a backtracking reference matcher on random
 patterns and texts.
 
@@ -346,13 +425,15 @@ patterns and texts.
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and two operations:
+The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "shacl"` | `snapshot`, `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy` ("conservative"), `graph` | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, stats}` (`results` is the number of results) |
-| `index_at`, `index_read` | `index_read`: `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages}]}`, sorted; the results of the focus node `node` only if given |
-| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}`: a one-shot validation |
+| `index` with `kind: "shacl"` | `snapshot` and `graph`, or `reasoner` (an index, whose entailments are validated); `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`; `shapes_graph`, `policy` ("conservative") | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, profile, stats}` (`results` is the number of results, `profile` that of the reasoner or `null`) |
+| `index_at` | `index`, and `snapshot` or, for a validator of entailments, `reasoner` | the summary of the moved index |
+| `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages}]}`, sorted; the results of the focus node `node` only if given |
+| `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
+| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
 
 `graph` selects the data graph and `shapes_graph` the shapes graph: the node ID of a named graph,
@@ -375,7 +456,10 @@ for r in v.results().iter() {
 }
 let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
 let of_graphs = Validator::build_on(&dataset, &graphs, &shapes, UpdatePolicy::Dynamic)?;
+let entailed = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic)?;   // an ontology::Reasoner
+let next = entailed.at_reasoner(&reasoner.at(&later)?)?;              // or entailed.at(&later)?
 let moved = v.at(&later)?;                                           // stats(), mode(), results_for()
+let feed = v.changes(&moved)?;                                       // ValidationChanges { version_id, added, removed }
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport
 let re = Regex::new(r"^\p{Lu}\w*$", "")?;                            // is_match, find, replace

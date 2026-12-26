@@ -5,9 +5,9 @@
 use chronograph_core as core;
 use core::datalog::DatalogOptions;
 use core::ontology::{
-    AlignOptions, Correspondence, EntityKind, Explanation, Inconsistency, IntegrateOptions,
-    PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod, RepairOptions, Vocabulary,
-    align, evaluate, generate_pair, integrate, repair, rule_table,
+    AlignOptions, Correspondence, Entailments, EntityKind, Explanation, Inconsistency,
+    IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod,
+    RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -34,6 +34,18 @@ type StepTuple = (
     Vec<usize>,
 );
 
+/// `(triples, unsatisfiable classes, inconsistencies)`.
+type EntailmentTuple = (Vec<Triple>, Vec<String>, Vec<(String, Vec<String>)>);
+
+fn inconsistency_tuples(found: Vec<Inconsistency>) -> Vec<(String, Vec<String>)> {
+    found.into_iter().map(|i| (i.rule, i.terms)).collect()
+}
+
+fn entailment_tuple(e: Entailments) -> EntailmentTuple {
+    let inconsistencies = inconsistency_tuples(e.inconsistencies);
+    (e.triples, e.unsatisfiable_classes, inconsistencies)
+}
+
 fn steps(e: Option<Explanation>) -> Option<Vec<StepTuple>> {
     e.map(|steps| {
         steps
@@ -46,7 +58,7 @@ fn steps(e: Option<Explanation>) -> Option<Vec<StepTuple>> {
 /// The native reasoner (see ``chronograph.ontology.Reasoner``).
 #[pyclass(name = "_Reasoner", module = "chronograph._native", frozen, weakref)]
 pub(crate) struct PyReasoner {
-    inner: Reasoner,
+    pub(crate) inner: Reasoner,
 }
 
 #[pymethods]
@@ -142,12 +154,22 @@ impl PyReasoner {
 
     fn inconsistencies(&self, py: Python<'_>) -> Vec<(String, Vec<String>)> {
         let me = self.inner.clone();
-        py.detach(move || {
-            me.inconsistencies()
-                .into_iter()
-                .map(|i| (i.rule, i.terms))
-                .collect()
-        })
+        py.detach(move || inconsistency_tuples(me.inconsistencies()))
+    }
+
+    /// ``(version_id, added, removed)`` from this version to ``other``.
+    fn changes(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyReasoner>,
+    ) -> PyResult<(String, EntailmentTuple, EntailmentTuple)> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let c = py.detach(move || a.changes(&b)).py()?;
+        Ok((
+            c.version_id.to_string(),
+            entailment_tuple(c.added),
+            entailment_tuple(c.removed),
+        ))
     }
 
     fn explain(

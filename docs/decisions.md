@@ -1786,3 +1786,37 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       up the ends and the edge again for each of them. A batch is now ordered by edge with the radix sort
       that finds repeated edges, instead of a hash set and a map of lists, and every importer is
       faster. Rejected: a second path for tables only (two sets of rules for one result).
+93. **Every index says what changed (issues #449, #452, #460).** `Paths.diff` and
+    `StandingQuery.changes` compared two versions of an index in time that follows the change. The other
+    indexes made their callers read two whole results.
+    - **The same two shapes everywhere.** An index with an answer per node (or edge) has `diff`: `{node:
+      (old, new)}` for the nodes of both versions. One that holds sets has `changes`: what was added and
+      removed. Both take any two versions of a lineage in any order, because the persistent structures
+      of siblings share blocks as well as those of a version and its child, and both refuse indexes
+      that answer different questions (`IndexMismatchError`).
+    - **A component is named by its smallest ID.** Component indexes have no answer per node of their
+      own, so `diff` needed a name for a component that depends on the version alone. The root of the
+      union-find keeps it in the field that held the root itself, without more memory. Rejected: the
+      changed components as lists of nodes (one node that joins would list the largest component
+      twice), and lists of children in the union-find, which would find the renamed nodes without
+      reading a component but double the index.
+    - **No `diff` for PageRank.** Its scores are approximations, and every update moves nearly all of
+      them by less than the error bound; the difference would say nothing.
+    - **Feeds come from the trees, not from a log.** Datalog, SHACL and the reasoner compare the
+      persistent trees of their two versions and skip the nodes that both have. A standing query
+      records the rows of its last update instead, which costs memory in every version and knows only
+      the step from a version to its child. Datalog numbers values per version, and a number whose value
+      is gone goes to the next new value, so facts compare by value and not by number.
+    - **The questions are compared, not the objects.** Two validators have the same shapes when their
+      compiled shapes are equal, not only when they share one `Shapes`: a process that loads the shapes
+      again can compare with a validator that it made before.
+    - **A validator reads a reasoner's relation, not a materialized snapshot.** `materialize` makes a
+      child on a side branch, so a validator of the closures could not follow the versions (decision
+      72). The entailed triples have the column orders that validation needs, because the rules for
+      subclasses join in them, so a second way to read triples was all that validation needed; the
+      difference of the relation is the change that starts an update. Class membership is one lookup
+      there: the closure has the types of the superclasses. So a change of the class hierarchy is a set
+      of changed types, and the rebuild that asserted triples need after it falls away. Rejected: a
+      snapshot of the closure per version in a lineage of its own (it writes the entailments twice and
+      needs the same difference to be made), and class membership through the reasoner's class-level
+      relations (they answer for classes, not for paths).

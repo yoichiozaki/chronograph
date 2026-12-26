@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chronograph_core::datalog::DatalogOptions;
+use chronograph_core::ontology::{Profile, Reasoner};
 use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value};
@@ -15,6 +17,7 @@ const PREFIXES: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
 ";
 
 fn shapes(ttl: &str) -> Shapes {
@@ -70,21 +73,37 @@ fn check_equal_to_fresh(v: &Validator, what: &str) {
     assert_eq!(v.result_count(), fresh.result_count(), "{what}");
 }
 
-/// The counters of an update against a count of the results of both versions.
-fn check_counters(before: &Validator, after: &Validator, what: &str) {
+/// `changes` between two versions, both ways, against a count of the results of both. Returns the
+/// numbers of results that `b` has gained and lost.
+fn check_changes(a: &Validator, b: &Validator, what: &str) -> (u64, u64) {
     let mut change: BTreeMap<ValidationResult, i64> = BTreeMap::new();
-    for r in after.results().iter() {
+    for r in b.results().iter() {
         *change.entry(r.clone()).or_default() += 1;
     }
-    for r in before.results().iter() {
+    for r in a.results().iter() {
         *change.entry(r.clone()).or_default() -= 1;
     }
-    let gained: i64 = change.values().filter(|n| **n > 0).sum();
-    let lost: i64 = change.values().filter(|n| **n < 0).sum();
+    let more = |sign: i64| -> Vec<ValidationResult> {
+        let times = |(r, n): (&ValidationResult, &i64)| {
+            std::iter::repeat_n(r.clone(), (n * sign).max(0) as usize)
+        };
+        change.iter().flat_map(times).collect()
+    };
+    let (gained, lost) = (more(1), more(-1));
+    for (old, new, added, removed) in [(a, b, &gained, &lost), (b, a, &lost, &gained)] {
+        let feed = old.changes(new).unwrap();
+        assert_eq!((&feed.added, &feed.removed), (added, removed), "{what}");
+        assert_eq!(feed.version_id, new.version_id());
+    }
+    (gained.len() as u64, lost.len() as u64)
+}
+
+/// The counters of an update against the results that changed.
+fn check_counters(before: &Validator, after: &Validator, what: &str) {
     let st = after.stats();
     assert_eq!(
-        (st.inserted_results as i64, st.removed_results as i64),
-        (gained, -lost),
+        (st.inserted_results, st.removed_results),
+        check_changes(before, after, what),
         "{what}: {st:?}"
     );
 }
@@ -279,7 +298,7 @@ fn random_histories_match_fresh_validation() {
     let shapes = shapes(RICH);
     let pool = pool();
     let mut rng = Rng(0x5EED_5EED_1234_5678);
-    let (mut incremental, mut rebuilds, mut versions) = (0, 0, 0);
+    let (mut incremental, mut rebuilds, mut versions, mut changes) = (0, 0, 0, 0);
     let mut reasons: BTreeSet<String> = BTreeSet::new();
     for history in 0..24 {
         let root = Graph::new_multi(true).commit("empty");
@@ -331,6 +350,12 @@ fn random_histories_match_fresh_validation() {
                 &format!("history {history} step {step} from the root"),
             );
             assert_eq!(jumped.stats().changed_triples, changed(&models[0]));
+            // Any other version: an ancestor, a sibling, a cousin.
+            let [old, _] = &validators[rng.below(validators.len())];
+            for v in next.iter().chain([&jumped]) {
+                let (gained, lost) = check_changes(old, v, "any two versions");
+                changes += gained + lost;
+            }
             versions += 1;
             models.push(model);
             snapshots.push(snap);
@@ -343,6 +368,463 @@ fn random_histories_match_fresh_validation() {
     assert_eq!(versions, 720);
     assert!(incremental > 800, "{incremental} incremental updates");
     assert!(rebuilds > 20, "{rebuilds} rebuilds");
+    assert!(changes > 5_000, "{changes} changed results");
+}
+
+const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+const OWL: &str = "http://www.w3.org/2002/07/owl#";
+
+/// Axioms that give the data of [`pool`] more types and more triples, some under OWL 2 RL only.
+fn axioms() -> Vec<Triple> {
+    let (rdfs, owl) = (
+        |p: &str| format!("{RDFS}{p}"),
+        |p: &str| format!("{OWL}{p}"),
+    );
+    let typed = |x: &str, class: &str| (ex(x), rdf::RDF_TYPE.to_string(), owl(class));
+    vec![
+        (ex("Student"), rdfs("subClassOf"), ex("Person")),
+        (ex("Company"), rdfs("subClassOf"), ex("Thing")),
+        (ex("Person"), rdfs("subClassOf"), ex("Thing")),
+        (ex("worksFor"), rdfs("domain"), ex("Person")),
+        (ex("worksFor"), rdfs("range"), ex("Company")),
+        (ex("school"), rdfs("domain"), ex("Student")),
+        // Also of a literal, which is no person all the same: that triple is no RDF.
+        (ex("knows"), rdfs("range"), ex("Person")),
+        (ex("friend"), rdfs("subPropertyOf"), ex("knows")),
+        (ex("nick"), rdfs("subPropertyOf"), ex("label")),
+        (ex("Human"), owl("equivalentClass"), ex("Person")),
+        (ex("p1"), rdf::RDF_TYPE.to_string(), ex("Human")),
+        (ex("employs"), owl("inverseOf"), ex("worksFor")),
+        (ex("likes"), owl("equivalentProperty"), ex("friend")),
+        (ex("p0"), owl("sameAs"), ex("p5")),
+        typed("parent", "TransitiveProperty"),
+        typed("friend", "SymmetricProperty"),
+        typed("email", "InverseFunctionalProperty"),
+    ]
+}
+
+/// The validation of a reasoner's entailments against one of the snapshot that has them written
+/// down, and against one that starts from a new reasoner.
+fn check_equal_to_materialized(v: &Validator, what: &str) {
+    let r = v.reasoner().expect("a validation of entailments");
+    assert_eq!(r.version_id(), v.version_id());
+    // Next to what the reasoner reads, in the same graph if it is one.
+    let written = if r.graphs().iter().count() == 1 {
+        let closed = r.materialize("closure").unwrap();
+        Validator::build_on(&closed, r.graphs(), v.shapes(), v.policy())
+    } else {
+        let closure = Some("urn:closure");
+        let closed = r.materialize_into(closure, "closure").unwrap();
+        let graphs = Graphs::union(r.graphs().iter().chain([closure])).unwrap();
+        Validator::build_on(&closed, &graphs, v.shapes(), v.policy())
+    };
+    let options = DatalogOptions::new();
+    let again = Reasoner::build_on(v.snapshot(), r.graphs(), r.profile(), options).unwrap();
+    let again = Validator::from_reasoner(&again, v.shapes(), v.policy());
+    for other in [written, again] {
+        let other = other.expect("fresh validation");
+        assert_eq!(v.results(), other.results(), "{what}: {:?}", v.stats());
+        assert_eq!(v.focus_node_count(), other.focus_node_count(), "{what}");
+        assert_eq!(v.conforms(), other.conforms(), "{what}");
+    }
+}
+
+/// Validators of entailments along random histories of data and axioms, each moved under both
+/// policies from its parent and from the root, by the snapshot and by a reasoner that moved first.
+#[test]
+fn validations_of_entailments_equal_those_of_materialized_snapshots() {
+    let shapes = shapes(RICH);
+    let (pool, axioms) = (pool(), axioms());
+    let mut rng = Rng(0x0452_1DEA_5EED_7777);
+    let (mut incremental, mut rebuilds, mut entailed, mut changes) = (0, 0, 0, 0);
+    let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+    for history in 0..6 {
+        let profile = [Profile::OwlRl, Profile::Rdfs][history % 2];
+        let mut models: Vec<BTreeSet<Triple>> = vec![axioms.iter().cloned().collect()];
+        let root = commit(&Graph::new_multi(true).commit(""), &models[0], "axioms");
+        let mut versions: Vec<[Validator; 2]> = vec![policies.map(|p| {
+            let options = DatalogOptions::new().with_policy(p);
+            let r = Reasoner::build_with(&root, profile, options).unwrap();
+            Validator::from_reasoner(&r, &shapes, p).unwrap()
+        })];
+        for step in 0..16 {
+            let parent = match rng.below(4) {
+                0 => rng.below(versions.len()),
+                _ => versions.len() - 1,
+            };
+            let mut model = models[parent].clone();
+            for _ in 0..1 + rng.below(if step < 3 { 30 } else { 4 }) {
+                let from = if rng.below(8) == 0 { &axioms } else { &pool };
+                let t = &from[rng.below(from.len())];
+                if !model.remove(t) {
+                    model.insert(t.clone());
+                }
+            }
+            let what = format!("{profile:?} history {history} step {step}");
+            let snapshot = commit(versions[parent][0].snapshot(), &model, &what);
+            let next = [0, 1].map(|i| {
+                let before = &versions[parent][i];
+                let moved = before.at(&snapshot).unwrap();
+                check_equal_to_materialized(&moved, &what);
+                check_counters(before, &moved, &what);
+                // The changed triples are those that the reasoner reports.
+                let (old, new) = (before.reasoner().unwrap(), moved.reasoner().unwrap());
+                let feed = old.changes(new).unwrap();
+                let changed = (feed.added.triples.len() + feed.removed.triples.len()) as u64;
+                assert_eq!(moved.stats().changed_triples, changed, "{what}");
+                assert_eq!(new.policy(), old.policy());
+                let given = before.at_reasoner(&old.at(&snapshot).unwrap()).unwrap();
+                assert_eq!(given.results(), moved.results(), "{what}");
+                assert_eq!(given.stats(), moved.stats(), "{what}");
+                entailed += changed;
+                match moved.mode() {
+                    UpdateMode::Incremental => incremental += 1,
+                    _ => rebuilds += 1,
+                }
+                moved
+            });
+            assert_eq!(next[0].results(), next[1].results(), "{what}");
+            let [first, _] = &versions[0];
+            check_equal_to_materialized(&first.at(&snapshot).unwrap(), "from the root");
+            let other = &versions[rng.below(versions.len())][step % 2];
+            let (gained, lost) = check_changes(other, &next[0], "any two versions");
+            changes += gained + lost;
+            models.push(model);
+            versions.push(next);
+        }
+    }
+    println!("{incremental} incremental updates, {rebuilds} rebuilds, {entailed} changed triples");
+    assert!(incremental > 100, "{incremental} incremental updates");
+    assert!(rebuilds > 20, "{rebuilds} rebuilds");
+    assert!(entailed > 1_000 && changes > 1_000, "{entailed}, {changes}");
+}
+
+/// What follows from an axiom alone is validated like what is asserted, and a validator of the
+/// asserted triples does not see it.
+#[test]
+fn every_kind_of_axiom_reaches_the_shapes() {
+    let person = shapes(
+        "ex:Named sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .",
+    );
+    let class = shapes("ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:p ; sh:class ex:C ] .");
+    let path = shapes("ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:q ; sh:maxCount 1 ] .");
+    let owl = [Profile::OwlRl].as_slice();
+    let both = [Profile::Rdfs, Profile::OwlRl].as_slice();
+    // Shapes, axioms, data, how many results the entailments have, and the profiles that have them.
+    for (shapes, axioms, data, results, profiles) in [
+        (
+            &person,
+            "ex:Human owl:equivalentClass ex:Person .",
+            "ex:a a ex:Human .",
+            1,
+            owl,
+        ),
+        (
+            &person,
+            "ex:teaches rdfs:domain ex:Person .",
+            "ex:a ex:teaches ex:b .",
+            1,
+            both,
+        ),
+        (
+            &person,
+            "ex:teaches rdfs:range ex:Person .",
+            "ex:a ex:teaches ex:b .",
+            1,
+            both,
+        ),
+        (
+            &person,
+            "ex:teaches rdfs:domain ex:Person ; owl:inverseOf ex:taughtBy .",
+            "ex:a ex:taughtBy ex:b .",
+            1,
+            owl,
+        ),
+        (
+            &person,
+            "ex:Parent owl:onProperty ex:child ; owl:someValuesFrom owl:Thing ;
+                 rdfs:subClassOf ex:Person .",
+            "ex:a ex:child ex:b . ex:b a owl:Thing .",
+            1,
+            owl,
+        ),
+        // The value is an instance by its range, so there is a result without the axiom.
+        (
+            &class,
+            "ex:p rdfs:range ex:C .",
+            "ex:a ex:p ex:b .",
+            0,
+            both,
+        ),
+        (
+            &path,
+            "ex:q a owl:TransitiveProperty .",
+            "ex:a ex:q ex:b . ex:b ex:q ex:c .",
+            1,
+            owl,
+        ),
+        (
+            &path,
+            "ex:r rdfs:subPropertyOf ex:q .",
+            "ex:a ex:q ex:b ; ex:r ex:c .",
+            1,
+            both,
+        ),
+        (
+            &path,
+            "ex:q owl:propertyChainAxiom ( ex:r ex:r ) .",
+            "ex:a ex:r ex:b ; ex:q ex:a . ex:b ex:r ex:c .",
+            1,
+            owl,
+        ),
+    ] {
+        let mut g = Graph::new_multi(true);
+        load(&mut g, data);
+        let plain = g.commit("the data");
+        load(&mut g, &format!("{axioms} {data}"));
+        let whole = g.commit("the axiom");
+        let asserted = Validator::build(&whole, shapes).unwrap();
+        let without = 1 - results;
+        assert_eq!(asserted.result_count(), without, "{axioms}");
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let expected = if profiles.contains(&profile) {
+                results
+            } else {
+                without
+            };
+            let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+            let r = Reasoner::build_with(&plain, profile, options).unwrap();
+            let v = Validator::from_reasoner(&r, shapes, UpdatePolicy::Dynamic).unwrap();
+            assert_eq!(v.result_count(), without, "{data}");
+            let moved = v.at(&whole).unwrap();
+            assert_eq!(moved.result_count(), expected, "{profile:?}: {axioms}");
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{axioms}");
+            check_equal_to_materialized(&moved, axioms);
+            // And back: the entailments go with their axiom.
+            let mut back = whole.branch();
+            load(&mut back, data);
+            let gone = moved.at(&back.commit("without the axiom")).unwrap();
+            assert_eq!(gone.result_count(), without, "{profile:?}: {axioms}");
+            assert_eq!(gone.mode(), UpdateMode::Incremental, "{axioms}");
+        }
+    }
+}
+
+/// An update looks at the focus nodes that the changed entailments concern and at no others, also
+/// when an axiom changes the types of every node.
+#[test]
+fn updates_of_entailed_validations_follow_the_changed_entailments() {
+    let shapes = shapes(
+        "ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] ;
+             sh:property [ sh:path ex:knows ; sh:class ex:Person ] .",
+    );
+    let person = |i: usize| format!("ex:n{i} ex:teaches ex:s{i} ; ex:knows ex:n{} . ", i / 2);
+    let people: String = (0..2_000).map(person).collect();
+    let axioms = "ex:teaches rdfs:domain ex:Person .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, &format!("{axioms} {people}"));
+    let dynamic = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let base = Reasoner::build_with(&g.commit("base"), profile, dynamic).unwrap();
+        let base = Validator::from_reasoner(&base, &shapes, UpdatePolicy::Dynamic).unwrap();
+        assert_eq!(
+            (base.focus_node_count(), base.result_count()),
+            (2_000, 2_000)
+        );
+        let update = |ttl: &str| {
+            let mut w = base.snapshot().branch();
+            load(&mut w, ttl);
+            let moved = base.at(&w.commit("update")).unwrap();
+            assert_eq!(moved.mode(), UpdateMode::Incremental, "{:?}", moved.stats());
+            check_equal_to_materialized(&moved, "large");
+            moved.stats().clone()
+        };
+        // A name: one focus node reads it.
+        let named = update(&format!("{axioms} {people} ex:n1999 ex:name \"N\" ."));
+        assert_eq!((named.affected_focus_nodes, named.removed_results), (1, 1));
+        assert!(named.work < 100, "{named:?}");
+        // A teacher without students is no person any more, nor for the one who knows them.
+        let retired = update(
+            &format!("{axioms} {people}").replace("ex:n999 ex:teaches ex:s999 ;", "ex:n999"),
+        );
+        assert_eq!((retired.inserted_results, retired.removed_results), (2, 1));
+        assert!(retired.affected_focus_nodes <= 4, "{retired:?}");
+        assert!(retired.work < 200, "{retired:?}");
+        // Everybody gets a type that no shape asks for.
+        let more = update(&format!(
+            "{axioms} ex:teaches rdfs:domain ex:Teacher . {people}"
+        ));
+        assert!(more.changed_triples >= 2_000, "{more:?}");
+        assert_eq!((more.affected_focus_nodes, more.search_steps), (0, 0));
+    }
+}
+
+/// The conservative policy, the graphs of a dataset, and the errors for what is no version of the
+/// same validation.
+#[test]
+fn entailed_validations_follow_their_reasoner() {
+    let shapes =
+        shapes("ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .");
+    let trig = |data: &str| {
+        format!(
+            "{PREFIXES} <urn:onto> {{ ex:teaches rdfs:domain ex:Person . }} <urn:data> {{ {data} }}
+             ex:z ex:teaches ex:y ."
+        )
+    };
+    let mut g = Graph::new_multi(true);
+    let mut version = |data: &str| {
+        rdf::load_into(&mut g, &trig(data), Format::TriG, &ParseOptions::default()).unwrap();
+        g.commit(data)
+    };
+    let first = version("ex:a ex:teaches ex:b .");
+    let second = version("ex:a ex:teaches ex:b ; ex:name \"A\" . ex:c ex:teaches ex:b .");
+    let third = version("ex:c ex:teaches ex:b .");
+    let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")]).unwrap();
+    let reasoner = |s: &Snapshot, graphs: &Graphs, profile| {
+        Reasoner::build_on(s, graphs, profile, DatalogOptions::new()).unwrap()
+    };
+    let r = reasoner(&first, &graphs, Profile::OwlRl);
+    let v = Validator::from_reasoner(&r, &shapes, UpdatePolicy::Conservative).unwrap();
+    assert_eq!((v.graphs(), v.result_count()), (&graphs, 1)); // not for ex:z
+    let grown = v.at(&second).unwrap();
+    assert_eq!(
+        (grown.mode(), grown.result_count()),
+        (UpdateMode::Incremental, 1)
+    );
+    check_equal_to_materialized(&grown, "union");
+    let shrunk = grown.at(&third).unwrap();
+    let reason = shrunk.stats().reason.clone().unwrap();
+    assert!(
+        reason.contains("is not entailed any more in version"),
+        "{reason}"
+    );
+    check_equal_to_materialized(&shrunk, "union");
+    // The validator's policy does not depend on the reasoner's, which rebuilds here.
+    let kept = grown.with_policy(UpdatePolicy::Dynamic).at(&third).unwrap();
+    assert_eq!(kept.mode(), UpdateMode::Incremental);
+    assert_eq!(kept.reasoner().unwrap().mode(), UpdateMode::Rebuild);
+    assert_eq!(kept.results(), shrunk.results());
+    // At its own version the validator takes over the given reasoner, and nothing else changes.
+    let same = v
+        .at_reasoner(&r.with_policy(UpdatePolicy::Dynamic))
+        .unwrap();
+    assert_eq!((same.results(), same.stats()), (v.results(), v.stats()));
+    let moved = same.at(&second).unwrap().at(&third).unwrap();
+    assert_eq!(moved.reasoner().unwrap().mode(), UpdateMode::Incremental);
+
+    let mismatch = |result: Result<Validator, Error>| match result.map(|v| v.result_count()) {
+        Err(Error::IndexMismatch(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    let asserted = Validator::build_on(&first, &graphs, &shapes, UpdatePolicy::Dynamic).unwrap();
+    assert!(asserted.reasoner().is_none());
+    for (v, target, why) in [
+        (
+            &asserted,
+            reasoner(&second, &graphs, Profile::OwlRl),
+            "only one of them",
+        ),
+        (
+            &v,
+            reasoner(&second, &graphs, Profile::Rdfs),
+            "different profiles",
+        ),
+        (
+            &v,
+            reasoner(&second, &Graphs::default(), Profile::OwlRl),
+            "different graphs",
+        ),
+        (
+            &v,
+            reasoner(&first, &graphs, Profile::Rdfs),
+            "different profiles",
+        ),
+    ] {
+        let found = mismatch(v.at_reasoner(&target));
+        assert!(found.contains(why), "{found}");
+    }
+    let mixed = asserted.changes(&v).unwrap_err();
+    assert!(matches!(mixed, Error::IndexMismatch(_)), "{mixed}");
+    let rdfs = reasoner(&first, &graphs, Profile::Rdfs);
+    let rdfs = Validator::from_reasoner(&rdfs, &shapes, UpdatePolicy::Dynamic).unwrap();
+    assert!(matches!(
+        v.changes(&rdfs).unwrap_err(),
+        Error::IndexMismatch(_)
+    ));
+    let back = grown.at_reasoner(&r).map(|_| ()).unwrap_err();
+    assert!(matches!(back, Error::NotDescendant { .. }), "{back}");
+    let other = reasoner(&Graph::new_multi(true).commit(""), &graphs, Profile::OwlRl);
+    let other = v.at_reasoner(&other).map(|_| ()).unwrap_err();
+    assert!(matches!(other, Error::UnrelatedLineage), "{other}");
+}
+
+#[test]
+fn change_feeds_list_the_results_that_are_new_and_those_that_are_resolved() {
+    // A bound that is no number and an expression: shapes compiled twice are the same shapes.
+    let text = "ex:S sh:targetClass ex:P ;
+        sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:pattern \"^[A-Z]\" ] ;
+        sh:property [ sh:path ex:age ; sh:minInclusive 0 ;
+                      sh:maxInclusive \"NaN\"^^xsd:double ] .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a a ex:P . ex:b a ex:P ; ex:name \"B\" .");
+    let base = Validator::build(&g.commit("base"), &shapes(text)).unwrap();
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:name \"A\" . ex:b a ex:P ; ex:name \"b\" .",
+    );
+    let fixed = base.at(&g.commit("a named, b renamed")).unwrap();
+    let results = |changes: &[ValidationResult]| -> Vec<(String, String)> {
+        let short = |c: &str| c.strip_prefix(SH).unwrap().to_string();
+        let row = |r: &ValidationResult| (r.focus_node().into(), short(r.constraint_component()));
+        changes.iter().map(row).collect()
+    };
+    let feed = base.changes(&fixed).unwrap();
+    assert_eq!(
+        results(&feed.added),
+        [(ex("b"), "PatternConstraintComponent".into())]
+    );
+    assert_eq!(
+        results(&feed.removed),
+        [(ex("a"), "MinCountConstraintComponent".into())]
+    );
+    let mut other = base.snapshot().branch();
+    load(
+        &mut other,
+        "ex:c a ex:P . ex:a a ex:P . ex:b a ex:P ; ex:name \"B\" .",
+    );
+    let sibling = Validator::build(&other.commit("c without a name"), &shapes(text)).unwrap();
+    let feed = fixed.changes(&sibling).unwrap();
+    let missing = "MinCountConstraintComponent";
+    assert_eq!(
+        results(&feed.added),
+        [(ex("a"), missing.into()), (ex("c"), missing.into())]
+    );
+    assert_eq!(
+        results(&feed.removed),
+        [(ex("b"), "PatternConstraintComponent".into())]
+    );
+    // Other shapes, another data graph, another lineage.
+    let mismatch = |v: Validator| match base.changes(&v).unwrap_err() {
+        Error::IndexMismatch(why) => why,
+        e => panic!("{e}"),
+    };
+    for (old, new) in [
+        ("\"^[A-Z]\"", "\"^[A-Z]+\""),
+        ("minInclusive 0", "minInclusive 1"),
+        ("ex:S", "ex:T"),
+    ] {
+        let v = Validator::build(base.snapshot(), &shapes(&text.replace(old, new))).unwrap();
+        assert!(mismatch(v).contains("shapes"), "{new}");
+    }
+    let policy = UpdatePolicy::Conservative;
+    let named = Validator::build_with(base.snapshot(), base.shapes(), policy, Some(&ex("g")));
+    assert!(mismatch(named.unwrap()).contains("graphs"));
+    let foreign = Graph::new_multi(true).commit("");
+    let foreign = Validator::build(&foreign, base.shapes()).unwrap();
+    assert!(matches!(
+        base.changes(&foreign),
+        Err(Error::UnrelatedLineage)
+    ));
 }
 
 #[test]

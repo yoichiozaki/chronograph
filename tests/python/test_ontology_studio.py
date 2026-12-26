@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -122,6 +123,20 @@ class BundledData(unittest.TestCase):
         }
         warnings = {x.focus_node for x in after.results if x.severity == shacl.WARNING}
         self.assertEqual(warnings, unlabeled)
+
+    def test_entailed_subclasses_spare_the_shapes_the_walk_over_the_alignment(self) -> None:
+        b = self.b
+        walk = (
+            r"\[ sh:zeroOrMorePath \[ sh:alternativePath \(\s*"
+            r"rdfs:subClassOf owl:equivalentClass \[ sh:inversePath owl:equivalentClass \] \) \] \]"
+        )
+        text = (DATA / b.m["files"]["shapes"]).read_text(encoding="utf-8")
+        direct, count = re.subn(walk, "rdfs:subClassOf", text)
+        self.assertEqual(count, 3)
+        v = shacl.validator(ontology.reasoner(b.cases), shacl.Shapes(direct))
+        for snapshot in (b.cases, b.integrated.snapshot):
+            v = v.at(snapshot)
+            self.assertEqual(b.violating(v), b.violating(shacl.validator(snapshot, b.shapes)))
 
     def test_the_curators_scenario(self) -> None:
         b = self.b

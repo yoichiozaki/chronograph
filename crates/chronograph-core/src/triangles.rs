@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::pvec::{CopyStats, PVec};
@@ -485,6 +485,19 @@ impl Triangles {
             .into_iter()
             .map(|h| (names.arc(h), self.count_of(h)))
             .collect()
+    }
+
+    /// The nodes whose triangle count differs from `self` to `other`: `(node, old, new)` for the
+    /// nodes of both versions, sorted by ID. The indexes may describe any two versions of one
+    /// lineage (siblings included); `UnrelatedLineage` otherwise. Cost: the regions of the
+    /// per-node trie that the indexes do not share (all of it when one was rebuilt).
+    pub fn diff(&self, other: &Triangles) -> Result<Vec<ValueChange<u64>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        changed_values(
+            (&a.snapshot, &a.per_node),
+            (&b.snapshot, &b.per_node),
+            |count| count.copied().flatten().unwrap_or(0),
+        )
     }
 
     /// Version this index describes.

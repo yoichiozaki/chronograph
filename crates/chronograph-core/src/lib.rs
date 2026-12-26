@@ -73,6 +73,7 @@ mod cores;
 pub mod datalog;
 mod diff;
 mod dominators;
+mod dsu;
 mod error;
 mod extension;
 mod flow;
@@ -110,9 +111,9 @@ pub use bigint::BigInt;
 pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use cores::{CoreNumbers, CoreStats, core_numbers};
-pub use datalog::{Datalog, DatalogOptions, DatalogStats, datalog};
+pub use datalog::{Datalog, DatalogChanges, DatalogOptions, DatalogStats, datalog};
 pub use diff::{
-    EdgeAttrDiff, GraphDiff, NodeAttrDiff, common_ancestor, diff, diff_by_content,
+    EdgeAttrDiff, GraphDiff, NodeAttrDiff, ValueChange, common_ancestor, diff, diff_by_content,
     diff_since_common_ancestor,
 };
 pub use dominators::{DominatorStats, Dominators, dominators};
@@ -125,7 +126,7 @@ pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageFootprint, StorageStats};
 pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
 pub use merge::{Conflict, merge, merge_at};
-pub use msf::{SpanningForest, SpanningForestStats, spanning_forest};
+pub use msf::{ForestChange, SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};

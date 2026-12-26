@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
@@ -1197,6 +1197,45 @@ impl Dominators {
         });
         out.sort_unstable();
         out
+    }
+
+    /// The nodes whose immediate dominator differs from `self` to `other`: `(node, old, new)`
+    /// with the answers of [`Dominators::idom`] (`None` for a node that is unreachable), for the
+    /// nodes of both versions, sorted by ID. Changes of a node's depth only are skipped. The
+    /// indexes may describe any two versions of one lineage (siblings included;
+    /// `UnrelatedLineage` otherwise) and must have the same root (`SourceMismatch`). Cost: the
+    /// regions of the tree's trie that the indexes do not share (all of it when one was rebuilt).
+    ///
+    /// ```
+    /// use chronograph_core::{Dominators, Graph};
+    ///
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["r", "a", "b", "c"])?;
+    /// g.add_edges([("r", "a", 1), ("a", "b", 1), ("b", "c", 1)])?;
+    /// let before = Dominators::build(&g.commit("chain"), "r")?;
+    /// g.add_edge("r", "b", 1)?;
+    /// let after = before.at(&g.commit("shortcut"))?;
+    /// assert_eq!(before.diff(&after)?, [("b".into(), Some("a".into()), Some("r".into()))]);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn diff(&self, other: &Dominators) -> Result<Vec<ValueChange<Option<Arc<str>>>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        if !a.snapshot.same_lineage(&b.snapshot) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if a.root != b.root {
+            return Err(Error::SourceMismatch {
+                left: self.root().to_string(),
+                right: other.root().to_string(),
+            });
+        }
+        let names = a.snapshot.names();
+        let name = |h: Option<Handle>| h.map(|h| names.arc(h));
+        let changes = changed_values((&a.snapshot, &a.nodes), (&b.snapshot, &b.nodes), |n| {
+            n.filter(|n| n.depth > 0).map(|n| n.idom)
+        })?;
+        let named = |(node, x, y)| (node, name(x), name(y));
+        Ok(changes.into_iter().map(named).collect())
     }
 
     /// Version this index describes.

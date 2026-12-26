@@ -65,6 +65,49 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 //!
+//! # Entailments
+//!
+//! Of an ontology, a validator of asserted triples follows `rdfs:subClassOf` alone, for class
+//! targets and `sh:class`, as SHACL says. [`Validator::from_reasoner`] validates everything that a
+//! [`Reasoner`] entails: `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
+//! constructs of its profile. The results are those of a validation of the snapshot that
+//! [`Reasoner::materialize`] makes, but nothing is written: the validator reads the reasoner's
+//! persistent relation of triples, and an update starts from the entailments that changed.
+//!
+//! ```
+//! use chronograph_core::datalog::DatalogOptions;
+//! use chronograph_core::ontology::{Profile, Reasoner};
+//! use chronograph_core::rdf::{self, Format, ParseOptions};
+//! use chronograph_core::shacl::{Shapes, Validator};
+//! use chronograph_core::{UpdateMode, UpdatePolicy};
+//!
+//! let shapes = Shapes::parse(r#"
+//!     PREFIX : <http://example.org/>
+//!     PREFIX sh: <http://www.w3.org/ns/shacl#>
+//!     :Named sh:targetClass :Person ; sh:property [ sh:path :name ; sh:minCount 1 ] .
+//! "#, Format::Turtle, None)?;
+//! let doc = r#"
+//!     PREFIX : <http://example.org/>
+//!     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+//!     :teaches rdfs:domain :Person . :ann :teaches :logic .
+//! "#;
+//! let mut g = chronograph_core::Graph::new_multi(true);
+//! rdf::load_into(&mut g, doc, Format::Turtle, &ParseOptions::default())?;
+//! let v1 = g.commit("v1");
+//! assert!(Validator::build(&v1, &shapes)?.conforms()); // no triple says that ann is a person
+//!
+//! let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+//! let reasoner = Reasoner::build_with(&v1, Profile::Rdfs, options)?;
+//! let v = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic)?;
+//! assert_eq!(v.results()[0].focus_node(), "http://example.org/ann");
+//!
+//! let named = format!("{doc} :ann :name 'Ann' .");
+//! rdf::load_into(&mut g, &named, Format::Turtle, &ParseOptions::default())?;
+//! let next = v.at(&g.commit("v2"))?; // moves the reasoner as well
+//! assert_eq!((next.mode(), next.conforms()), (UpdateMode::Incremental, true));
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
+//!
 //! # Limits
 //!
 //! Recursive shapes (a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
@@ -90,12 +133,13 @@ use crate::datalog::tree::Tree;
 use crate::diff::compose_all;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::ontology::Reasoner;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
 use crate::version::{VersionId, VersionMeta, descendant_path};
 
-use data::Data;
+use data::{Asserted, Data, Entailed};
 use eval::Eval;
 use shapes::{Compiled, Triples};
 
@@ -189,6 +233,13 @@ impl Shapes {
     /// to.
     pub fn shape_count(&self) -> usize {
         self.inner.compiled.shapes.len()
+    }
+
+    /// Whether both were compiled to the same shapes, with the same node IDs (from one shapes
+    /// graph, or from two that differ in other triples only).
+    fn same_as(&self, other: &Shapes) -> bool {
+        let (a, b) = (&self.inner.compiled, &other.inner.compiled);
+        Arc::ptr_eq(&self.inner, &other.inner) || (&a.shapes, &a.roots) == (&b.shapes, &b.roots)
     }
 
     /// The node IDs of the shapes with targets that are not deactivated, sorted.
@@ -313,6 +364,19 @@ impl ValidationReport {
     }
 }
 
+/// The results that appeared and disappeared between two versions of a validation, as a multiset
+/// difference (see [`Validator::changes`]), both sorted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ValidationChanges {
+    /// The version the changes lead to.
+    pub version_id: VersionId,
+    /// Results of the newer version that the older one lacks: violations that are new.
+    pub added: Vec<ValidationResult>,
+    /// Results of the older version that the newer one lacks: violations that are resolved.
+    pub removed: Vec<ValidationResult>,
+}
+
 /// Counters describing how one [`Validator`] version was produced. For a rebuild after an
 /// abandoned update the counters of work add up both.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,7 +388,8 @@ pub struct ShaclStats {
     pub reason: Option<String>,
     /// Commits between the previous version and the target (0 for a build).
     pub version_steps: u64,
-    /// Triples of the data graph added or removed between the two versions (net).
+    /// Triples of the data graph, or entailed triples, added or removed between the two versions
+    /// (net).
     pub changed_triples: u64,
     /// (shape, focus node) pairs whose targets or reads the change touches: the candidates
     /// validated again.
@@ -338,8 +403,8 @@ pub struct ShaclStats {
     pub removed_results: u64,
     /// (node, state) pairs visited by the dependency searches.
     pub search_steps: u64,
-    /// Work units: adjacency entries examined by validation and searches, plus search steps.
-    /// Budgets count these.
+    /// Work units: adjacency entries (or facts of a reasoner) examined by validation and searches,
+    /// plus search steps. Budgets count these.
     pub work: u64,
     /// Storage nodes of the result map an update copied or allocated; every other node is
     /// shared with the previous version. 0 for builds and rebuilds.
@@ -423,22 +488,28 @@ impl Store {
         }
     }
 
-    /// The results that `self` and the `old` store do not have in common.
+    /// The results that this store and the `old` one, both of the same shapes, do not have in
+    /// common. Reads the parts of the two trees that they do not share.
     fn churn(&self, old: &Store) -> Churn {
+        fn of<'a>(bucket: Option<&'a Bucket>, focus: &str) -> &'a [ValidationResult] {
+            let mut pairs = bucket.into_iter().flat_map(|b| b.iter());
+            pairs.find(|(f, _)| &**f == focus).map_or(&[], |(_, r)| r)
+        }
         let mut churn = Churn::default();
-        self.results.scan(&[], &mut |k, bucket| {
-            for (f, after) in bucket.iter() {
-                churn.add(old.get(k[0] as usize, f).map_or(&[], |r| r), after);
+        old.results.diff(&self.results, |_, before, after| {
+            if let (Some(before), Some(after)) = (before, after)
+                && Arc::ptr_eq(before, after)
+            {
+                return;
             }
-            true
-        });
-        old.results.scan(&[], &mut |k, bucket| {
-            for (f, before) in bucket.iter() {
-                if self.get(k[0] as usize, f).is_none() {
-                    churn.add(before, &[]);
+            for (f, results) in after.into_iter().flat_map(|b| b.iter()) {
+                churn.add(of(before, f), results);
+            }
+            for (f, results) in before.into_iter().flat_map(|b| b.iter()) {
+                if of(after, f).is_empty() {
+                    churn.add(results, &[]);
                 }
             }
-            true
         });
         churn
     }
@@ -474,22 +545,79 @@ impl Churn {
         self.gained.len() + self.lost.len() > known
     }
 
-    /// The numbers of results gained and lost. A result that one pair lost and another one gained
-    /// (root shapes can share a property shape) is in both versions, so it counts as neither.
-    fn counts(mut self) -> (u64, u64) {
+    /// The results gained and lost, sorted. A result that one pair lost and another one gained
+    /// (root shapes can share a property shape) is in both versions, so it is neither.
+    fn net(mut self) -> Churn {
         self.gained.sort();
         self.lost.sort();
         let mut net = Churn::default();
         net.add(&self.lost, &self.gained);
+        net
+    }
+
+    /// The numbers of results gained and lost.
+    fn counts(self) -> (u64, u64) {
+        let net = self.net();
         (net.gained.len() as u64, net.lost.len() as u64)
     }
 }
 
-/// A fresh validation of `snapshot`: the store and the work.
-fn fresh(shapes: &Shapes, snapshot: &Snapshot, graphs: &Graphs) -> Result<(Store, u64)> {
-    RdfView::new(snapshot)?;
+/// What a validation reads in one version.
+#[derive(Clone)]
+enum Source {
+    /// The triples of graphs of a snapshot.
+    Asserted(Snapshot, Graphs),
+    /// What a reasoner entails from the graphs that it reads.
+    Entailed(Reasoner),
+}
+
+impl Source {
+    fn data(&self) -> Data<'_> {
+        match self {
+            Source::Asserted(s, graphs) => Data::Asserted(Asserted::new(s, graphs)),
+            Source::Entailed(r) => Data::Entailed(Entailed::new(r)),
+        }
+    }
+
+    fn snapshot(&self) -> &Snapshot {
+        match self {
+            Source::Asserted(s, _) => s,
+            Source::Entailed(r) => r.snapshot(),
+        }
+    }
+
+    fn graphs(&self) -> &Graphs {
+        match self {
+            Source::Asserted(_, graphs) => graphs,
+            Source::Entailed(r) => r.graphs(),
+        }
+    }
+
+    /// `UnrelatedLineage` or `IndexMismatch` unless both are versions of one data graph.
+    fn check_same(&self, other: &Source) -> Result<()> {
+        if !self.snapshot().same_lineage(other.snapshot()) {
+            return Err(Error::UnrelatedLineage);
+        }
+        let why = match (self, other) {
+            (Source::Entailed(a), Source::Entailed(b)) if a.profile() != b.profile() => {
+                "they validate the entailments of different profiles"
+            }
+            (Source::Entailed(_), Source::Asserted(..))
+            | (Source::Asserted(..), Source::Entailed(_)) => {
+                "only one of them validates the entailments of a reasoner"
+            }
+            _ if self.graphs() != other.graphs() => "they validate different graphs",
+            _ => return Ok(()),
+        };
+        Err(Error::IndexMismatch(why.into()))
+    }
+}
+
+/// A fresh validation of `source`: the store and the work.
+fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
+    RdfView::new(source.snapshot())?;
     let c = &shapes.inner.compiled;
-    let mut ev = Eval::new(c, Data::new(snapshot, graphs));
+    let mut ev = Eval::new(c, source.data());
     let mut entries: Vec<([u32; 3], Arc<str>, Results)> = Vec::new();
     let mut focus_count = 0u64;
     let mut result_count = 0u64;
@@ -535,6 +663,8 @@ struct Change {
     s: Arc<str>,
     p: Arc<str>,
     o: Arc<str>,
+    /// Whether the older version has it.
+    gone: bool,
 }
 
 /// The triples of the data graph added or removed from `old` to `new` (net), sorted. Only the
@@ -558,28 +688,53 @@ fn changed_triples(
         }
     }
     let names = new.names();
-    let (before, after) = (Data::new(old, graphs), Data::new(new, graphs));
+    let (before, after) = (Asserted::new(old, graphs), Asserted::new(new, graphs));
     let mut out = Vec::new();
     for (u, v) in edges {
         let was = before.predicates_between(u, v);
         let is = after.predicates_between(u, v);
-        for p in was.iter().filter(|p| is.binary_search(p).is_err()) {
-            out.push(Change {
-                s: names.arc(u),
-                p: p.clone(),
-                o: names.arc(v),
-            });
-        }
-        for p in is.iter().filter(|p| was.binary_search(p).is_err()) {
-            out.push(Change {
-                s: names.arc(u),
-                p: p.clone(),
-                o: names.arc(v),
-            });
+        for (here, there, gone) in [(&was, &is, true), (&is, &was, false)] {
+            for p in here.iter().filter(|p| there.binary_search(p).is_err()) {
+                out.push(Change {
+                    s: names.arc(u),
+                    p: p.clone(),
+                    o: names.arc(v),
+                    gone,
+                });
+            }
         }
     }
     out.sort_by(|a, b| (&a.s, &a.p, &a.o).cmp(&(&b.s, &b.p, &b.o)));
     out
+}
+
+/// The entailed triples that only one of two versions has, sorted. Reads the parts of the two
+/// relations that the versions do not share.
+fn changed_entailments(old: &Reasoner, new: &Reasoner) -> Result<Vec<Change>> {
+    let mut out: Vec<Change> = old
+        .changed_triples(new)?
+        .into_iter()
+        .map(|([s, p, o], is_new)| Change {
+            s,
+            p,
+            o,
+            gone: !is_new,
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.s, &a.p, &a.o).cmp(&(&b.s, &b.p, &b.o)));
+    Ok(out)
+}
+
+/// Why the conservative policy rebuilds: a triple that the shapes read went away.
+fn removal(s: &str, p: &str, o: &str, how: &str, version: VersionId) -> String {
+    let term =
+        |id: &str| rdf::Term::from_node_id(id).map_or_else(|_| id.to_string(), |t| t.to_ntriples());
+    format!(
+        "triple {} <{p}> {} {how} in version {version} (the conservative policy rebuilds after \
+         removals the shapes read)",
+        term(s),
+        term(o)
+    )
 }
 
 /// The first commit on the way that removes a triple the shapes read (the conservative policy
@@ -599,18 +754,9 @@ fn first_removal(
             let Some(p) = graphs.predicate_of(&ch.key) else {
                 continue;
             };
-            if c.closed || c.predicates.contains(p) {
-                let term = |id: &str| {
-                    crate::rdf::Term::from_node_id(id)
-                        .map_or_else(|_| id.to_string(), |t| t.to_ntriples())
-                };
-                return Some(format!(
-                    "triple {} <{p}> {} removed in version {} (the conservative policy \
-                     rebuilds after removals the shapes read)",
-                    term(names.get(ch.u)),
-                    term(names.get(ch.v)),
-                    meta.id()
-                ));
+            if c.reads_predicate(p) {
+                let (s, o) = (names.get(ch.u), names.get(ch.v));
+                return Some(removal(s, p, o, "removed", meta.id()));
             }
         }
     }
@@ -621,11 +767,11 @@ fn first_removal(
 /// much.
 const MIN_BUDGET: u64 = 4096;
 
+#[derive(Clone)]
 struct Inner {
     shapes: Shapes,
-    snapshot: Snapshot,
+    source: Source,
     policy: UpdatePolicy,
-    graphs: Graphs,
     store: Store,
     stats: ShaclStats,
     /// Work of the last full validation in this index's history (the update budget is half).
@@ -679,7 +825,28 @@ impl Validator {
         shapes: &Shapes,
         policy: UpdatePolicy,
     ) -> Result<Validator> {
-        let (store, work) = fresh(shapes, snapshot, graphs)?;
+        let source = Source::Asserted(snapshot.clone(), graphs.clone());
+        Validator::build_from(source, shapes, policy)
+    }
+
+    /// Validates what `reasoner` entails: the RDF triples of [`Reasoner::triples`], asserted ones
+    /// included. The results equal a validation of the snapshot that [`Reasoner::materialize`]
+    /// makes, which is not made: the validator keeps the reasoner (`O(1)`) and reads its triples.
+    ///
+    /// [`Validator::at`] moves the reasoner along, and [`Validator::at_reasoner`] takes one that has
+    /// moved already. The reasoner keeps its own policy; `policy` says how the validator follows the
+    /// entailments. A closed shape sees every entailment, for example `x owl:sameAs x` under OWL 2
+    /// RL.
+    pub fn from_reasoner(
+        reasoner: &Reasoner,
+        shapes: &Shapes,
+        policy: UpdatePolicy,
+    ) -> Result<Validator> {
+        Validator::build_from(Source::Entailed(reasoner.clone()), shapes, policy)
+    }
+
+    fn build_from(source: Source, shapes: &Shapes, policy: UpdatePolicy) -> Result<Validator> {
+        let (store, work) = fresh(shapes, &source)?;
         let mut stats = ShaclStats::new(UpdateMode::Build);
         stats.validated_focus_nodes = store.focus_count;
         stats.inserted_results = store.result_count;
@@ -687,9 +854,8 @@ impl Validator {
         Ok(Validator {
             inner: Arc::new(Inner {
                 shapes: shapes.clone(),
-                snapshot: snapshot.clone(),
+                source,
                 policy,
-                graphs: graphs.clone(),
                 store,
                 stats,
                 fresh_work: work,
@@ -700,7 +866,7 @@ impl Validator {
 
     fn derive(
         &self,
-        snapshot: &Snapshot,
+        source: Source,
         store: Store,
         stats: ShaclStats,
         fresh_work: u64,
@@ -709,9 +875,8 @@ impl Validator {
         Validator {
             inner: Arc::new(Inner {
                 shapes: inner.shapes.clone(),
-                snapshot: snapshot.clone(),
+                source,
                 policy: inner.policy,
-                graphs: inner.graphs.clone(),
                 store,
                 stats,
                 fresh_work,
@@ -720,13 +885,8 @@ impl Validator {
         }
     }
 
-    fn rebuild(
-        &self,
-        target: &Snapshot,
-        mut stats: ShaclStats,
-        reason: String,
-    ) -> Result<Validator> {
-        let (store, work) = fresh(&self.inner.shapes, target, &self.inner.graphs)?;
+    fn rebuild(&self, target: Source, mut stats: ShaclStats, reason: String) -> Result<Validator> {
+        let (store, work) = fresh(&self.inner.shapes, &target)?;
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
         stats.validated_focus_nodes += store.focus_count;
@@ -748,34 +908,79 @@ impl Validator {
     /// changed triple touches, in either version. It rebuilds with the reason when
     /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, or when its
     /// work exceeds half the work of the last full validation (at least 4,096 units).
+    ///
+    /// A validator of a reasoner's entailments moves its reasoner with [`Reasoner::at`] and
+    /// follows it as [`Validator::at_reasoner`] says.
     pub fn at(&self, target: &Snapshot) -> Result<Validator> {
+        self.follow(match &self.inner.source {
+            Source::Asserted(_, graphs) => Source::Asserted(target.clone(), graphs.clone()),
+            Source::Entailed(reasoner) => Source::Entailed(reasoner.at(target)?),
+        })
+    }
+
+    /// The validation of what `target` entails, for a validator made by
+    /// [`Validator::from_reasoner`]: `target` is a reasoner with the same profile over the same
+    /// graphs (`IndexMismatch` otherwise, also if this validator reads no reasoner) at the same
+    /// version or a strict descendant (`UnrelatedLineage` / `NotDescendant` otherwise).
+    ///
+    /// The update starts from the entailed triples that only one of the two versions has, whether
+    /// the reasoner was updated or rebuilt between them, and goes on as in [`Validator::at`]. The
+    /// conservative policy rebuilds if a triple that the shapes read is not entailed any more. A
+    /// change of the class hierarchy needs no rebuild, because the types that it gives or takes are
+    /// among those triples.
+    pub fn at_reasoner(&self, target: &Reasoner) -> Result<Validator> {
+        self.follow(Source::Entailed(target.clone()))
+    }
+
+    fn follow(&self, target: Source) -> Result<Validator> {
         let inner = &self.inner;
-        let me = &inner.snapshot;
-        if !me.same_lineage(target) {
-            return Err(Error::UnrelatedLineage);
+        inner.source.check_same(&target)?;
+        let (me, to) = (inner.source.snapshot(), target.snapshot());
+        if me.same_version(to) {
+            return Ok(match target {
+                Source::Asserted(..) => self.clone(),
+                // The reasoner may have another policy than the one before.
+                Source::Entailed(_) => Validator {
+                    inner: Arc::new(Inner {
+                        source: target,
+                        ..(**inner).clone()
+                    }),
+                },
+            });
         }
-        if me.same_version(target) {
-            return Ok(self.clone());
-        }
-        let path =
-            descendant_path(me.meta(), target.meta()).ok_or_else(|| Error::NotDescendant {
-                from: me.version_id().to_string(),
-                to: target.version_id().to_string(),
-            })?;
+        let path = descendant_path(me.meta(), to.meta()).ok_or_else(|| Error::NotDescendant {
+            from: me.version_id().to_string(),
+            to: to.version_id().to_string(),
+        })?;
         let c = &inner.shapes.inner.compiled;
         let ix = &inner.shapes.inner.index;
-        let graphs = &inner.graphs;
         let mut stats = ShaclStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
-        let changes = changed_triples(me, target, &path, graphs);
+        let changes = match (&inner.source, &target) {
+            (Source::Entailed(a), Source::Entailed(b)) => changed_entailments(a, b)?,
+            _ => changed_triples(me, to, &path, target.graphs()),
+        };
         stats.changed_triples = changes.len() as u64;
-        if inner.policy == UpdatePolicy::Conservative
-            && let Some(reason) = first_removal(c, target, &path, graphs)
-        {
-            return self.rebuild(target, stats, reason);
+        if inner.policy == UpdatePolicy::Conservative {
+            let reason = match &target {
+                Source::Asserted(_, graphs) => first_removal(c, to, &path, graphs),
+                Source::Entailed(_) => {
+                    let gone = changes
+                        .iter()
+                        .find(|ch| ch.gone && c.reads_predicate(&ch.p));
+                    let how = "is not entailed any more";
+                    gone.map(|ch| removal(&ch.s, &ch.p, &ch.o, how, to.version_id()))
+                }
+            };
+            if let Some(reason) = reason {
+                return self.rebuild(target, stats, reason);
+            }
         }
-        let mut old = Eval::new(c, Data::new(me, graphs));
-        let mut new = Eval::new(c, Data::new(target, graphs));
+        // Entailed types are closed under `rdfs:subClassOf`: a node is an instance of the classes
+        // that it has as types, and of no others.
+        let closed = matches!(target, Source::Entailed(_));
+        let mut old = Eval::new(c, inner.source.data());
+        let mut new = Eval::new(c, target.data());
         if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {
             for class in &c.classes {
                 if old.subclasses(class) != new.subclasses(class) {
@@ -803,10 +1008,18 @@ impl Validator {
         let mut found = deps::Found::default();
         let mut seeds = Vec::new();
         for ch in &changes {
-            ix.seeds(&ch.s, &ch.p, &ch.o, &mut seeds);
+            // Whether the change can make `s` an instance of one of the classes, or stop it.
+            let types = |classes: &[Arc<str>]| {
+                &*ch.p == RDF_TYPE
+                    && match closed {
+                        true => classes.contains(&ch.o),
+                        false => !classes.is_empty(),
+                    }
+            };
+            ix.seeds(&ch.s, &ch.p, &ch.o, types(&c.classes), &mut seeds);
             for (i, &root) in c.roots.iter().enumerate() {
                 let t = &c.shapes[root as usize].targets;
-                if &*ch.p == RDF_TYPE && !t.classes.is_empty() || t.subjects_of.contains(&ch.p) {
+                if types(&t.classes) || t.subjects_of.contains(&ch.p) {
                     found.pairs.insert((i, ch.s.clone()));
                 }
                 if t.objects_of.contains(&ch.p) {
@@ -854,19 +1067,35 @@ impl Validator {
         Ok(self.derive(target, store, stats, inner.fresh_work))
     }
 
+    /// The results that appeared (`added`) and disappeared (`removed`) from this version to
+    /// `other`, a multiset difference like the results themselves. `other` must validate the same
+    /// data graph, or the entailments of the same profile over it, against the same shapes
+    /// (`IndexMismatch` otherwise; policies may differ) in the same lineage (`UnrelatedLineage`):
+    /// any version, sibling or ancestor. Cost: the nodes of the result trees that the two versions
+    /// do not share, so it follows the changes between a version and one that [`Validator::at`]
+    /// made from it, and the results of both when one of them was rebuilt.
+    pub fn changes(&self, other: &Validator) -> Result<ValidationChanges> {
+        let (a, b) = (&self.inner, &other.inner);
+        a.source.check_same(&b.source)?;
+        if !a.shapes.same_as(&b.shapes) {
+            return Err(Error::IndexMismatch(
+                "they validate against different shapes".into(),
+            ));
+        }
+        let net = b.store.churn(&a.store).net();
+        Ok(ValidationChanges {
+            version_id: other.version_id(),
+            added: net.gained,
+            removed: net.lost,
+        })
+    }
+
     /// The same validator with another update policy for future [`Validator::at`] calls. `O(1)`.
     pub fn with_policy(&self, policy: UpdatePolicy) -> Validator {
-        let inner = &self.inner;
         Validator {
             inner: Arc::new(Inner {
-                shapes: inner.shapes.clone(),
-                snapshot: inner.snapshot.clone(),
                 policy,
-                graphs: inner.graphs.clone(),
-                store: inner.store.clone(),
-                stats: inner.stats.clone(),
-                fresh_work: inner.fresh_work,
-                sorted: OnceLock::new(),
+                ..(*self.inner).clone()
             }),
         }
     }
@@ -929,9 +1158,19 @@ impl Validator {
         &self.inner.shapes
     }
 
-    /// The graphs of the snapshot that make up the data graph.
+    /// The graphs of the snapshot that make up the data graph, or that its entailments follow
+    /// from.
     pub fn graphs(&self) -> &Graphs {
-        &self.inner.graphs
+        self.inner.source.graphs()
+    }
+
+    /// The reasoner whose entailments are validated, at this version; `None` for a validation of
+    /// asserted triples.
+    pub fn reasoner(&self) -> Option<&Reasoner> {
+        match &self.inner.source {
+            Source::Asserted(..) => None,
+            Source::Entailed(reasoner) => Some(reasoner),
+        }
     }
 
     /// Update policy.
@@ -941,12 +1180,12 @@ impl Validator {
 
     /// Version this validation describes.
     pub fn version_id(&self) -> VersionId {
-        self.inner.snapshot.version_id()
+        self.snapshot().version_id()
     }
 
     /// Snapshot this validation describes.
     pub fn snapshot(&self) -> &Snapshot {
-        &self.inner.snapshot
+        self.inner.source.snapshot()
     }
 
     /// How this validation was produced.

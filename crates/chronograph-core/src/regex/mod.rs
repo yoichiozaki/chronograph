@@ -93,6 +93,15 @@ pub struct Regex {
     program: Program,
 }
 
+/// Expressions are equal if they were compiled from the same pattern with the same flags.
+impl PartialEq for Regex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern && self.flags == other.flags
+    }
+}
+
+impl Eq for Regex {}
+
 impl fmt::Debug for Regex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Regex")

@@ -146,6 +146,10 @@ impl SpanningForestStats {
     }
 }
 
+/// An edge whose place in the forest differs between two versions: `(u, v, old weight, new
+/// weight)`, `None` = not in the forest.
+pub type ForestChange = (Arc<str>, Arc<str>, Option<u64>, Option<u64>);
+
 struct ForestInner {
     snapshot: Snapshot,
     policy: UpdatePolicy,
@@ -978,6 +982,69 @@ impl SpanningForest {
         let (hu, hv) = (snap.resolve(u)?, snap.resolve(v)?);
         let parent = |h: Handle| self.inner.links.get(h as usize).map(|l| l.parent);
         Ok(hu != hv && (parent(hu) == Some(hv) || parent(hv) == Some(hu)))
+    }
+
+    /// The edges whose place in the forest differs from `self` to `other`: `(u, v, old, new)`
+    /// with `u <= v` and the weights in the two forests (`None`: not in the forest), sorted by
+    /// `(u, v)`. Edges of nodes that only one version has are included. The indexes may describe
+    /// any two versions of one lineage (siblings included); `UnrelatedLineage` otherwise. Cost:
+    /// the regions of the trie of parent links that the indexes do not share (all of it when one
+    /// was rebuilt).
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, SpanningForest};
+    /// use std::sync::Arc;
+    ///
+    /// let mut g = Graph::undirected();
+    /// g.add_nodes(["a", "b", "c"])?;
+    /// g.add_edges([("a", "b", 4), ("b", "c", 5)])?;
+    /// let before = SpanningForest::build(&g.commit("path"))?;
+    /// g.add_edge("a", "c", 1)?;
+    /// let after = before.at(&g.commit("triangle"))?;
+    /// let [a, b, c]: [Arc<str>; 3] = ["a", "b", "c"].map(Arc::from);
+    /// let swap = [(a, c.clone(), None, Some(1)), (b, c, Some(5), None)];
+    /// assert_eq!(before.diff(&after)?, swap);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn diff(&self, other: &SpanningForest) -> Result<Vec<ForestChange>> {
+        let (a, b) = (&self.inner, &other.inner);
+        if !a.snapshot.same_lineage(&b.snapshot) {
+            return Err(Error::UnrelatedLineage);
+        }
+        // A re-rooted path holds its edges at their other ends, so the two weights of an edge may
+        // come from different slots.
+        let mut edges: HashMap<(Handle, Handle), (Option<u64>, Option<u64>)> = HashMap::new();
+        a.links.diff_with(&b.links, |i, old, new| {
+            if old == new {
+                return;
+            }
+            let h = i as Handle;
+            let edge = |l: Option<&Link>| {
+                l.filter(|l| l.parent != h)
+                    .map(|l| (key(h, l.parent), l.weight()))
+            };
+            if let Some((e, w)) = edge(old) {
+                edges.entry(e).or_default().0 = Some(w);
+            }
+            if let Some((e, w)) = edge(new) {
+                edges.entry(e).or_default().1 = Some(w);
+            }
+        });
+        let names = a.snapshot.names();
+        let mut out: Vec<ForestChange> = edges
+            .into_iter()
+            .filter(|(_, (old, new))| old != new)
+            .map(|((x, y), (old, new))| {
+                let (x, y) = (names.arc(x), names.arc(y));
+                if x <= y {
+                    (x, y, old, new)
+                } else {
+                    (y, x, old, new)
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        Ok(out)
     }
 
     /// Version this index describes.

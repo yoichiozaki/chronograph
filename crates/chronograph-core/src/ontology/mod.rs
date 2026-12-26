@@ -54,8 +54,10 @@ pub use generate::{NAMESPACE_A, NAMESPACE_B, PairOptions, SyntheticPair, generat
 pub use integrate::{
     IntegrateOptions, Integration, IntegrationReport, PROVENANCE_ATTRIBUTES, integrate,
 };
+pub(crate) use reasoner::is_rdf;
 pub use reasoner::{
-    Explanation, ExplanationKind, ExplanationStep, INFERRED_ATTRIBUTE, Inconsistency, Reasoner,
+    EntailmentChanges, Entailments, Explanation, ExplanationKind, ExplanationStep,
+    INFERRED_ATTRIBUTE, Inconsistency, Reasoner,
 };
 pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair};
 pub use rules::{RuleInfo, RuleTable, rule_table};

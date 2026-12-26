@@ -13,6 +13,9 @@ leave out what owlrl does differently by design or by mistake, each checked sepa
   len(zis) - 1)``), so the generator avoids those constructs and the tests check that
   chronograph's results are closed under the rules as the specification states them.
 
+The change feeds between versions of a reasoner are the differences of owlrl's closures, and of
+what the reasoners list.
+
 The alignment, repair and integration tests use the seeded generator's reference alignments,
 an enumeration of every subset of small alignments, and RDF round trips.
 """
@@ -382,6 +385,54 @@ class AgainstOwlrl(unittest.TestCase):
         # The generator makes both consistent and inconsistent ontologies.
         self.assertTrue(20 < inconsistent < 130, inconsistent)
 
+    def test_changes_equal_the_differences_of_owlrl_closures(self) -> None:
+        resource = RDFS + "Resource"
+
+        def theirs(text: str, profile: ontology.Profile) -> tuple[set[Triple3], set[tuple[str, object]]]:
+            triples, errors = owlrl_closure(text, profile)
+            if profile == "rdfs":  # owlrl types only the terms of its first round as resources
+                triples = {t for t in triples if not (t[1] == TYPE and t[2] == resource)}
+            return triples, owlrl_inconsistencies(errors)
+
+        # The axioms and assertions that come and go. Declarations, lists and restrictions stay whole:
+        # owlrl reads broken ones differently.
+        axioms = {RDFS + name for name in ("subClassOf", "subPropertyOf", "domain", "range")}
+        axioms |= {OWL + name for name in ("equivalentClass", "equivalentProperty", "inverseOf", "disjointWith")}
+        axioms |= {OWL + "sameAs", OWL + "differentFrom"}
+        listed = violations = 0
+        for seed in range(12):
+            profile: ontology.Profile = ("rdfs", "owl-rl")[seed % 2]
+            rnd = random.Random(seed)
+            whole = generate(seed, profile)
+            pool = sorted(
+                (s, p, o) for s, p, o in whole if p in axioms or p.startswith(EX) or (p == TYPE and o.startswith(EX))
+            )
+            model = whole.difference(rnd.sample(pool, len(pool) // 2))
+            text = ntriples(model)
+            r = ontology.reasoner(rdf.parse(text, "ntriples"), profile, policy="dynamic")
+            versions = [(r, model, *theirs(text, profile))]
+            for _ in range(4):
+                parent, model, _, _ = rnd.choice(versions)
+                model = model.symmetric_difference(rnd.sample(pool, min(3, len(pool))))
+                text = ntriples(model)
+                g = parent.snapshot.branch()
+                rdf.load_into(g, text, "ntriples")
+                versions.append((parent.at(g.commit()), model, *theirs(text, profile)))
+                for old, new in ((rnd.choice(versions), versions[-1]), rnd.sample(versions, 2)):
+                    changes = old[0].changes(new[0])
+                    sides = ((changes.added, new, old), (changes.removed, old, new))
+                    for part, here, there in sides:
+                        triples = {t for t in part.triples if profile != "rdfs" or t[1:] != (TYPE, resource)}
+                        self.assertEqual(triples, here[2] - there[2], seed)
+                        # One of owlrl's messages can stand for several of the rules' inconsistencies.
+                        found = our_inconsistencies(list(part.inconsistencies))
+                        self.assertLessEqual(here[3] - there[3], found, seed)
+                        self.assertLessEqual(found, here[3], seed)
+                        listed += len(triples)
+                        violations += len(found)
+        self.assertGreater(listed, 500)
+        self.assertGreater(violations, 10)
+
     def fresh_individuals(self, t: set[Triple3], classes: list[str]) -> dict[str, tuple[set[str], bool]]:
         """owlrl's types of a fresh instance of each class, and whether it clashes, from one
         closure with a fresh individual per class (they cannot interact without values)."""
@@ -598,6 +649,20 @@ PREFIX rdfs: <{RDFS}>
             r.at(rdf.parse(self.doc, "turtle"))
         with self.assertRaises(cg.LineageError):
             moved.at(self.s)
+        # The feeds compare any two versions of one reasoner, whatever their policies.
+        kitty = (EX + "kitty", TYPE, EX + "Animal")
+        self.assertIn(kitty, r.changes(moved).added.triples)
+        self.assertEqual(moved.changes(dynamic), moved.changes(rebuilt))
+        self.assertIn(kitty, moved.changes(dynamic).removed.triples)
+        nothing = ontology.Entailments((), (), ())
+        self.assertEqual(dynamic.changes(rebuilt), ontology.EntailmentChanges(v3.version_id, nothing, nothing))
+        for other in (ontology.reasoner(self.s, "rdfs"), ontology.reasoner(self.s, graph="urn:other")):
+            with self.assertRaisesRegex(cg.IndexMismatchError, "different profiles or read different graphs"):
+                r.changes(other)
+        with self.assertRaises(cg.LineageError):
+            r.changes(ontology.reasoner(rdf.parse(self.doc, "turtle")))
+        with self.assertRaisesRegex(TypeError, "other must be a Reasoner, not Snapshot"):
+            r.changes(v3)  # type: ignore[arg-type]
         simple = cg.Graph(directed=True)
         simple.add_node("a")
         with self.assertRaises(cg.GraphKindError):
@@ -651,6 +716,18 @@ PREFIX rdfs: <{RDFS}>
         with self.assertRaisesRegex(cg.InvalidValueError, "at least one graph"):
             ontology.reasoner(v1, graph=())
 
+    def assert_changes(self, old: ontology.Reasoner, new: ontology.Reasoner) -> None:
+        """The feed lists what only one of the versions lists, in its order."""
+        changes = old.changes(new)
+        self.assertEqual(changes.version_id, new.version_id)
+        for part, here, there in ((changes.added, new, old), (changes.removed, old, new)):
+            for listed, mine, others in (
+                (part.triples, here.triples(), set(there.triples())),
+                (part.unsatisfiable_classes, here.unsatisfiable_classes(), set(there.unsatisfiable_classes())),
+                (part.inconsistencies, here.inconsistencies(), set(there.inconsistencies())),
+            ):
+                self.assertEqual(listed, tuple(x for x in mine if x not in others))
+
     def test_incremental_reasoning_equals_fresh_reasoning(self) -> None:
         rnd = random.Random(5)
         pool = sorted(generate(3, "owl-rl") | generate(4, "owl-rl"))
@@ -660,6 +737,7 @@ PREFIX rdfs: <{RDFS}>
             dynamic = ontology.reasoner(base, profile, policy="dynamic")
             conservative = ontology.reasoner(base, profile)
             tip = base
+            versions = [dynamic]
             for _ in range(8):
                 for _ in range(3):
                     if rnd.random() < 0.6:
@@ -671,6 +749,14 @@ PREFIX rdfs: <{RDFS}>
                 tip = g.commit()
                 fresh = ontology.reasoner(tip, profile)
                 dynamic, conservative = dynamic.at(tip), conservative.at(tip)
+                for old in (versions[-1], rnd.choice(versions)):
+                    self.assert_changes(old, dynamic)
+                    self.assert_changes(conservative, old)
+                # A version on another branch.
+                g = tip.branch()
+                rdf.load_into(g, ntriples(set(rnd.sample(sorted(current), len(current) // 2))), "ntriples")
+                self.assert_changes(dynamic.at(g.commit()), rnd.choice(versions))
+                versions.append(dynamic)
                 for r in (dynamic, conservative):
                     self.assertEqual(r.triples(), fresh.triples())
                     self.assertEqual(r.unsatisfiable_classes(), fresh.unsatisfiable_classes())

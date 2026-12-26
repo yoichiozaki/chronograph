@@ -1320,7 +1320,7 @@ fn change_feeds_compare_versions_of_one_query_in_one_lineage() {
     let base = g.commit("");
     let sq = standing(&base, "MATCH (x)-->(y) RETURN x, y", UpdatePolicy::Dynamic);
     let other = standing(&base, "MATCH (x)-->(y) RETURN y, x", UpdatePolicy::Dynamic);
-    assert!(matches!(sq.changes(&other), Err(Error::InvalidArgument(_))));
+    assert!(matches!(sq.changes(&other), Err(Error::IndexMismatch(_))));
     let mut g2 = Graph::directed();
     g2.add_nodes(["a", "b"]).unwrap();
     let elsewhere = standing(
