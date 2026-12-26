@@ -785,8 +785,9 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 ## SPARQL: `chronograph.sparql`
 
 `chronograph.sparql` runs SPARQL 1.1 queries on snapshots that hold RDF and SPARQL 1.1 Update
-requests on workspaces, reading the RDF mapping directly; see [SPARQL](sparql.md) for the
-supported language, the order of solutions and the update semantics.
+requests on workspaces, both with the triple terms and annotations of SPARQL 1.2, reading the RDF
+mapping directly; see [SPARQL](sparql.md) for the supported language, the order of solutions and the
+update semantics.
 
 ```python
 from chronograph import sparql

@@ -1751,3 +1751,33 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **Oracles.** rdflib shares some of these mistakes, so section 18.4 is transcribed as Python for
       the multisets of paths, and updates are compared with sets of quads that are loaded afresh. The
       harness of the W3C suite now compares the variables of a result too (#371).
+95. **SPARQL reaches inside triple terms (0.5, #450).** The RDF 1.2 terms were there, in the data and in
+    results. What was missing is the part of SPARQL 1.2 that asks for them.
+    - **A hidden variable for every triple term.** `?r rdf:reifies <<( ?s ?p ?o )>>` is the triple pattern
+      `?r rdf:reifies ?t` and a step that relates `?t` to its parts. The step takes a term apart or puts
+      one together, whichever side is known, so the planner runs it as soon as one side is, and never
+      before. The node ID of a triple term contains those of its parts, so neither direction needs an
+      index. The parser writes reified triples and annotations out as triple patterns, and the rest of the
+      engine knows one form only. Rejected: matching the parts while the triples are read (every kind of
+      scan would need it, and paths and unions as well).
+    - **A term is looked up before it is made.** Joining `?x :p ?y` with `?r rdf:reifies <<( ?x :p ?y )>>`
+      makes a term for every `:p` triple, and most have no reifier. For the object of a triple pattern the
+      nodes and the annotations tell whether the data has it, and the others are not kept. A term inside
+      another one is always made: no triple needs to have it.
+    - **The working draft, but not where it changes SPARQL 1.1.** The drafts of 22 December 2026 are the
+      specification of everything new. Where they give an old query another answer (conditions that are
+      strings with a language or ill-typed literals, and the definition of `EXISTS`), the Recommendation
+      decides: working queries would fail otherwise, and a draft can change again. The harness of the W3C
+      suite pins the one test that this concerns.
+    - **Texts of SPARQL 1.1 keep their meaning.** `<<` is a new token, but `?x <<http://ex/f>(1)` is a
+      comparison. Where an operator can stand, the tokenizer reads `<` and the start of an IRI.
+    - **No term that nothing can hold.** RDF documents nest triple terms 64 levels deep. A template or an
+      expression that makes a deeper one ends the query with a `LimitExceededError`. An error of the
+      expression alone would leave a variable unbound and hide it.
+    - **Deleting needs a name.** `DELETE { ?s ?p ?o {| :source ?x |} }` stands for a reifier that is a new
+      blank node, which matches nothing. The grammar forbids it, and the message says what to write
+      instead.
+    - **Oracles.** The W3C suite of the draft, a search that tries every triple for every pattern, and
+      rdflib on a copy of the data in which each triple term is an IRI described with RDF 1.1. The search
+      found a mistake that the suite does not: a triple term inside another one had to be the object of a
+      triple as well.

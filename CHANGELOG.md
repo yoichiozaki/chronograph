@@ -46,6 +46,14 @@ Versioned knowledge graphs, live queries and exact optimization
   update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
+- **Triple terms and annotations in SPARQL** ([docs](docs/sparql.md#triple-terms-and-annotations);
+  [decision 95](docs/decisions.md)): what SPARQL 1.2 adds for RDF 1.2, after its working draft of
+  22 December 2026. Patterns, templates and update data can have triple terms `<<( s p o )>>`, reified
+  triples `<< s p o ~ r >>` and annotations `s p o ~ r {| p o |}` with variables in every part, so a query
+  can join on the subject or object of an annotated triple. New functions: `TRIPLE`, `SUBJECT`,
+  `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG` and `hasLANGDIR`. Triple terms are
+  equal if their parts are, and `ORDER BY` sorts them by their parts. Queries of SPARQL 1.1 keep their
+  answers. The 271 W3C tests of SPARQL 1.2 are vendored and pass (#450).
 - **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
@@ -231,7 +239,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `chronograph._native`, for type checkers only.
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
-  524 vendored W3C tests pass now, those of the CSV format included.
+  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -766,6 +774,9 @@ Versioned knowledge graphs, live queries and exact optimization
   - `NaN` is not equal to itself (`?x = ?x`, `!=`, `IN`, `NOT IN`); `sameTerm` still holds.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
+  - `langMatches("", "")` is false: no range matches the empty tag, and the empty range no tag.
+  - A dot is needed between two triples; `?s ?p ?o ?x ?y ?z` was read as two. A character beyond ASCII
+    where no name can start (`→`) is a `QuerySyntaxError`; it raised a `PanicException`.
 - **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
   - An update that inserted or deleted a blank node or an annotation wrote the whole workspace anew
     from its triples: every weight became 1, and attributes of nodes, nodes without triples and edges

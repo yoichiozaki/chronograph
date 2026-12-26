@@ -1,4 +1,5 @@
-//! SPARQL 1.1: queries over snapshots that hold RDF, and updates of workspaces.
+//! SPARQL 1.1 with the triple terms and annotations of SPARQL 1.2: queries over snapshots that
+//! hold RDF, and updates of workspaces.
 //!
 //! Queries read the RDF mapping of [`crate::rdf`] directly: a triple pattern with a bound
 //! subject reads that node's outgoing parallel edges, with a bound object its incoming ones,
@@ -15,8 +16,13 @@
 //! `GROUP_CONCAT`; `ORDER BY`, `DISTINCT`, `REDUCED`, `LIMIT` and `OFFSET`; `FROM`,
 //! `FROM NAMED` and `GRAPH`; the built-in functions of section 17.4 (`REGEX` and `REPLACE` on
 //! the XPath regular expressions of [`crate::regex`]) and the XSD casts. Not supported:
-//! `SERVICE` (federation), `LOAD`, entailment regimes, and the SPARQL 1.2 syntax (triple terms
-//! and annotations in patterns).
+//! `SERVICE` (federation), `LOAD` and entailment regimes.
+//!
+//! From SPARQL 1.2 (the working draft of 22 December 2026) come triple terms `<<( s p o )>>`,
+//! reified triples `<< s p o ~ r >>` and annotations `s p o {| p o |}` in patterns and templates,
+//! the functions `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`,
+//! `hasLANG` and `hasLANGDIR`, and `VERSION`. Where the draft gives a query of SPARQL 1.1 another
+//! answer than the Recommendation, the Recommendation decides.
 //!
 //! Without `ORDER BY` the order of solutions is still deterministic: it depends only on the
 //! query, its options and the content of the snapshot.
@@ -50,6 +56,14 @@
 //!     &Default::default(),
 //! )?;
 //! assert_eq!((stats.deleted, stats.inserted), (2, 2));
+//!
+//! // Statements about triples: the pattern reaches inside the annotation.
+//! let claims = "PREFIX : <http://ex/> :flu :causedBy :virus {| :source :icd |} .";
+//! let s = rdf::parse(claims, Format::Turtle, &ParseOptions::default(), "claims")?;
+//! let who = "PREFIX : <http://ex/> SELECT ?cause { << :flu :causedBy ?cause >> :source :icd }";
+//! let result = sparql::query(&s, who, &QueryOptions::default())?;
+//! let cause = result.solutions().unwrap().get(0, "cause").unwrap();
+//! assert_eq!(cause.to_string(), "<http://ex/virus>");
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
@@ -154,7 +168,7 @@ fn settings(
     })
 }
 
-/// Runs a SPARQL 1.1 query on a snapshot that holds RDF (a directed multigraph, see
+/// Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
 /// [`crate::rdf`]). Errors: `QuerySyntax` (with the byte offset) for malformed or invalid
 /// queries, `RequiresDirected` / `RequiresMultigraph` for other snapshots, `InvalidArgument`
 /// for unsupported features and data that is not RDF, `LimitExceeded` beyond
@@ -394,7 +408,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
     Ok(out)
 }
 
-/// Runs a SPARQL 1.1 Update request on a workspace that holds RDF (a directed multigraph),
+/// Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
 /// all or nothing: on error the workspace and its pending changes are unchanged. Supported:
 /// `INSERT DATA`, `DELETE DATA`, `DELETE WHERE`, `DELETE` / `INSERT ... WHERE` (with `WITH`
 /// and `USING`), `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY`; `LOAD` is refused (it

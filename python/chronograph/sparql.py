@@ -1,11 +1,13 @@
-"""SPARQL 1.1: queries over snapshots that hold RDF, and updates of workspaces.
+"""SPARQL 1.1 with the triple terms and annotations of SPARQL 1.2: queries over snapshots that
+hold RDF, and updates of workspaces.
 
 Queries read the RDF mapping of :mod:`chronograph.rdf` directly: terms are node IDs (an IRI as
-it is, ``_:label`` for a blank node, the canonical N-Triples form of a literal), named graphs
-are the graph part of edge keys, and annotations stored as edge attributes are queried as the
-reifier triples :func:`chronograph.rdf.serialize` writes for them. Without ``ORDER BY`` the
-order of solutions is still deterministic: it depends only on the query, its options and the
-content of the snapshot. See ``docs/sparql.md``.
+it is, ``_:label`` for a blank node, the canonical N-Triples form of a literal or a triple term),
+named graphs are the graph part of edge keys, and annotations stored as edge attributes are queried
+as the reifier triples :func:`chronograph.rdf.serialize` writes for them
+(``?s ?p ?o {| :source ?x |}`` matches both). Without ``ORDER BY`` the order of solutions is still
+deterministic: it depends only on the query, its options and the content of the snapshot. See
+``docs/sparql.md``.
 
 Example::
 
@@ -299,7 +301,7 @@ def query(
     seed: int = 0,
     max_solutions: int | None = None,
 ) -> QueryResult:
-    """Runs a SPARQL 1.1 query on a snapshot that holds RDF (a directed multigraph, see
+    """Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
     :mod:`chronograph.rdf`).
 
     ``params`` binds variables (names without ``?``) before evaluation: their values form the
@@ -365,7 +367,7 @@ def update(
     seed: int = 0,
     max_solutions: int | None = None,
 ) -> UpdateResult:
-    """Runs a SPARQL 1.1 Update request on a workspace that holds RDF (a directed multigraph),
+    """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
     all or nothing: on error ``graph`` and its pending changes are unchanged. Each operation
     reads the workspace as the operations before it left it. Supported: ``INSERT DATA``,
     ``DELETE DATA``, ``DELETE WHERE``, ``DELETE`` / ``INSERT ... WHERE`` (with ``WITH`` and

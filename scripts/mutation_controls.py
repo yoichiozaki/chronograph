@@ -1252,6 +1252,22 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
+        SPARQL_STORE,
+        "        if !object {",
+        "        if false && !object {",
+        "patterns_match_triple_terms_like_a_search_through_all_triples",
+        target="sparql",
+    ),
+    Mutation(
+        "a triple term that a SPARQL query puts together misses the blank nodes that a merge has renamed",
+        SPARQL_STORE,
+        "            match self.restore_blanks(&term, i)? {",
+        "            match Some(term) {",
+        "from_equals_the_merge_written_out",
+        target="sparql",
+    ),
+    Mutation(
         "a SPARQL update renames blank nodes with attributes (the attributes are lost)",
         SPARQL_CHANGE,
         "            if carries {\n",
