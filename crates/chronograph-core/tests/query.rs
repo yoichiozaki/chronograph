@@ -2057,7 +2057,8 @@ fn statements_nest_at_most_128_levels() {
                 128,
                 None,
             ),
-            // Every precedence of operators at every level.
+            // Operators of every precedence at every level, also around the constructs that take
+            // the most stack.
             (
                 "RETURN ",
                 "false OR false XOR true AND true = 1 IN [1, 2] + 1 * CASE WHEN ",
@@ -2065,6 +2066,24 @@ fn statements_nest_at_most_128_levels() {
                 " THEN 1 END",
                 128,
                 yes.clone(),
+            ),
+            (
+                "RETURN ",
+                "false OR false XOR true AND true = 1 IN [1, 2] + 1 * \
+                 EXISTS { MATCH (n)-[{k: ",
+                "1",
+                "}]->() }",
+                128,
+                None,
+            ),
+            (
+                "RETURN ",
+                "false OR false XOR true AND true = 1 IN [1, 2] + 1 * \
+                 EXISTS { MATCH (n) WITH n ORDER BY n WHERE ",
+                "true",
+                " }",
+                128,
+                None,
             ),
             (
                 "RETURN ",

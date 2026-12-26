@@ -82,6 +82,85 @@ impl<'r> Scope<'r> {
     }
 }
 
+/// A chain of operators at work (an [`Expr::Chain`] or an [`Expr::Compare`]).
+struct Operands<'e> {
+    /// What the operands so far give; for comparisons the last of them, and at the end whether
+    /// all are related.
+    value: V,
+    /// For comparisons, whether the neighbors so far are related.
+    related: Option<bool>,
+    comparison: bool,
+    /// The operator before the operand that is evaluated now, unless that is the first one.
+    op: Option<BinOp>,
+    /// The operators and operands after it.
+    rest: &'e [(BinOp, Expr)],
+}
+
+impl<'e> Operands<'e> {
+    /// The start of the chain `e` and its first operand, if `e` is a chain.
+    fn of(e: &'e Expr) -> Option<(Self, &'e Expr)> {
+        let (first, rest) = match e {
+            Expr::Chain(first, rest) | Expr::Compare(first, rest) => (first, rest),
+            _ => return None,
+        };
+        let start = Operands {
+            value: V::Null,
+            related: Some(true),
+            comparison: matches!(e, Expr::Compare(..)),
+            op: None,
+            rest,
+        };
+        Some((start, first))
+    }
+
+    /// Whether no operand of this chain, which begins with `first`, has parts of its own.
+    fn flat(&self, first: &Expr) -> bool {
+        let simple = |e: &Expr| match e {
+            Expr::Prop(x, _) => matches!(**x, Expr::Var(_)),
+            _ => matches!(e, Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_)),
+        };
+        simple(first) && self.rest.iter().all(|(_, x)| simple(x))
+    }
+
+    /// Takes the value of the operand that was evaluated and returns the next one to evaluate,
+    /// or `None` once `value` is the value of the chain. An operand is skipped if the value
+    /// before it decides the result.
+    #[inline(never)]
+    fn take(&mut self, operand: V) -> Result<Option<&'e Expr>> {
+        let op = self.op.take();
+        if self.comparison {
+            match op.map_or(Some(true), |op| related(op, &self.value, &operand)) {
+                Some(true) => {}
+                Some(false) => {
+                    self.value = V::Bool(false);
+                    return Ok(None);
+                }
+                None => self.related = None,
+            }
+            self.value = operand;
+        } else {
+            self.value = match op {
+                None => operand,
+                Some(op) => {
+                    let before = std::mem::replace(&mut self.value, V::Null);
+                    combined(op, before, operand)?
+                }
+            };
+        }
+        while let Some(((op, next), rest)) = self.rest.split_first() {
+            self.rest = rest;
+            if self.comparison || !decides(*op, &self.value)? {
+                self.op = Some(*op);
+                return Ok(Some(next));
+            }
+        }
+        if self.comparison {
+            self.value = bool_or_null(self.related);
+        }
+        Ok(None)
+    }
+}
+
 /// `x[from..to]` on values.
 #[inline(never)]
 fn sliced(x: V, from: Option<V>, to: Option<V>) -> Result<V> {
@@ -178,8 +257,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::Map(items) => self.map(items, scope, group),
             Expr::Neg(x) => self.neg(x, scope, group),
             Expr::Not(x) => self.not(x, scope, group),
-            Expr::Chain(first, rest) => self.chain(first, rest, scope, group),
-            Expr::Compare(first, rest) => self.compared(first, rest, scope, group),
+            Expr::Chain(..) | Expr::Compare(..) => self.operators(e, scope, group),
             Expr::IsNull(x, negated) => self.is_null(x, *negated, scope, group),
             Expr::HasLabels(x, wanted) => self.has_labels(x, wanted, scope, group),
             Expr::Call {
@@ -332,48 +410,37 @@ impl<'a, G: GraphView> Cx<'a, G> {
         Ok(bool_or_null(truth(&x, "NOT")?.map(|b| !b)))
     }
 
-    /// `first op operand op operand ...`, from left to right. An operand is evaluated only if the
-    /// value before it leaves the result open.
+    /// The value of a chain of operators (`e` is one), from left to right.
+    ///
+    /// An operand is often another chain, of operators that bind tighter. The chains around it
+    /// wait in `outer` instead of on the stack, so that a level of nesting takes the same stack
+    /// whatever operators it has.
     #[inline(never)]
-    fn chain(
-        &self,
-        first: &Expr,
-        rest: &[(BinOp, Expr)],
-        scope: &Scope<'_>,
-        group: Group<'_>,
-    ) -> Result<V> {
-        let mut value = self.eval(first, scope, group)?;
-        for (op, operand) in rest {
-            if !decides(*op, &value)? {
-                let operand = self.eval(operand, scope, group)?;
-                value = combined(*op, value, operand)?;
+    fn operators(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let mut outer: Vec<Operands<'_>> = Vec::new();
+        let (mut chain, mut operand) = Operands::of(e).expect("called for chains");
+        loop {
+            // (A chain that nests no deeper is cheaper to evaluate by a call.)
+            if let Some((inner, first)) = Operands::of(operand)
+                && !inner.flat(first)
+            {
+                outer.push(std::mem::replace(&mut chain, inner));
+                operand = first;
+                continue;
+            }
+            let mut value = self.eval(operand, scope, group)?;
+            loop {
+                if let Some(next) = chain.take(value)? {
+                    operand = next;
+                    break;
+                }
+                value = std::mem::replace(&mut chain.value, V::Null);
+                match outer.pop() {
+                    Some(around) => chain = around,
+                    None => return Ok(value),
+                }
             }
         }
-        Ok(value)
-    }
-
-    /// `first op operand op operand ...` for comparisons: true if every neighboring pair is
-    /// related, like the pairs joined with `AND`.
-    #[inline(never)]
-    fn compared(
-        &self,
-        first: &Expr,
-        rest: &[(BinOp, Expr)],
-        scope: &Scope<'_>,
-        group: Group<'_>,
-    ) -> Result<V> {
-        let mut all = Some(true);
-        let mut left = self.eval(first, scope, group)?;
-        for (op, operand) in rest {
-            let right = self.eval(operand, scope, group)?;
-            match related(*op, &left, &right) {
-                Some(true) => {}
-                Some(false) => return Ok(V::Bool(false)),
-                None => all = None,
-            }
-            left = right;
-        }
-        Ok(bool_or_null(all))
     }
 
     #[inline(never)]

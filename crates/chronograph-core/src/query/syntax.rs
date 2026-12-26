@@ -265,6 +265,10 @@ enum Tok {
     End,
 }
 
+// Errors are built out of line, here and below: the parser's functions contain each other, and what
+// they inline counts once per level of nesting.
+#[cold]
+#[inline(never)]
 pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error {
     Error::QuerySyntax {
         message: message.into(),
@@ -587,6 +591,8 @@ impl Parser<'_> {
         self.i.checked_sub(1).map_or(0, |last| self.toks[last].2)
     }
 
+    #[cold]
+    #[inline(never)]
     fn error<T>(&self, expected: &str) -> Result<T> {
         let found = match self.tok() {
             Tok::End => "the end of the query".to_owned(),
@@ -648,12 +654,19 @@ impl Parser<'_> {
     /// Refuses a level of nesting more than [`MAX_DEPTH`] below `depth`.
     fn check_depth(&self, depth: usize) -> Result<()> {
         if depth <= MAX_DEPTH {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(self.too_deep())
         }
-        Err(syntax_error(
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_deep(&self) -> Error {
+        syntax_error(
             format!("nested more than {MAX_DEPTH} levels deep"),
             self.pos(),
-        ))
+        )
     }
 
     /// Enters a level of nesting; whoever enters one lowers `depth` again behind it (an error
@@ -819,7 +832,7 @@ impl Parser<'_> {
     /// Adds the next clause to `clauses`; `false` if the current token does not start one.
     ///
     /// Clauses and expressions contain each other, so every kind of clause has a function of its
-    /// own: a level of nesting takes the stack of one of them, not of all.
+    /// own, which is not inlined: a level of nesting takes the stack of one of them, not of all.
     fn clause(&mut self, context: Context, clauses: &mut Vec<Clause>) -> Result<bool> {
         let at = self.pos();
         let Some(word) = self.clause_word() else {
@@ -852,6 +865,7 @@ impl Parser<'_> {
         self.match_clause(true)
     }
 
+    #[inline(never)]
     fn match_clause(&mut self, optional: bool) -> Result<ClauseKind> {
         let patterns = self.patterns()?;
         let filter = self.where_condition()?;
@@ -878,6 +892,7 @@ impl Parser<'_> {
         Ok(condition)
     }
 
+    #[inline(never)]
     fn unwind(&mut self) -> Result<ClauseKind> {
         let expr = self.expr()?;
         self.expect_keyword("as")?;
@@ -893,10 +908,12 @@ impl Parser<'_> {
         self.projection(false).map(ClauseKind::Return)
     }
 
+    #[inline(never)]
     fn create(&mut self) -> Result<ClauseKind> {
         self.patterns().map(ClauseKind::Create)
     }
 
+    #[inline(never)]
     fn merge(&mut self) -> Result<ClauseKind> {
         let pattern = self.pattern()?;
         let (mut on_create, mut on_match) = (Vec::new(), Vec::new());
@@ -922,6 +939,7 @@ impl Parser<'_> {
         self.set_items().map(ClauseKind::Set)
     }
 
+    #[inline(never)]
     fn remove(&mut self) -> Result<ClauseKind> {
         let mut items = vec![self.remove_item()?];
         while self.eat(",") {
@@ -935,6 +953,7 @@ impl Parser<'_> {
         self.delete(true)
     }
 
+    #[inline(never)]
     fn delete(&mut self, detach: bool) -> Result<ClauseKind> {
         let mut targets = vec![self.expr()?];
         while self.eat(",") {
@@ -944,6 +963,7 @@ impl Parser<'_> {
     }
 
     /// `(name IN list | clause ...)`, one level of nesting.
+    #[inline(never)]
     fn foreach(&mut self, context: Context) -> Result<ClauseKind> {
         self.enter()?;
         self.expect("(")?;
@@ -1128,6 +1148,7 @@ impl Parser<'_> {
 
     /// `expr.key`: an atom followed by at least one property lookup; the last key is returned
     /// separately from the expression of the element it belongs to.
+    #[inline(never)]
     fn property_target(&mut self) -> Result<(Expr, String)> {
         self.deepest = self.depth;
         let mut target = self.atom()?;
@@ -1446,6 +1467,7 @@ impl Parser<'_> {
     }
 
     /// `IS NULL` or `IS NOT NULL` after an operand.
+    #[inline(never)]
     fn null_test(&mut self, open: &mut Vec<Open>, operand: Expr) -> Result<Expr> {
         let operand = self.close(open, Some(Level::Comparison), operand);
         self.wrap()?;
@@ -1457,6 +1479,7 @@ impl Parser<'_> {
 
     /// Puts `operand` and the operator `op` of level `level` after it on the open chain of that
     /// level, or on a new one.
+    #[inline(never)]
     fn join(&mut self, open: &mut Vec<Open>, level: Level, op: BinOp, operand: Expr) {
         let operand = self.close(open, Some(level), operand);
         match open.last_mut() {
@@ -1503,6 +1526,7 @@ impl Parser<'_> {
     /// than `tightest`. The string and list predicates bind tighter than comparisons, as in
     /// openCypher: `a = x IN list` is `a = (x IN list)`; so does `IS NULL`: `x IN list IS NULL`
     /// is `(x IN list) IS NULL`.
+    #[inline(never)]
     fn operator(&mut self, tightest: Level) -> Result<Option<(Level, BinOp)>> {
         let found = match self.tok() {
             Tok::Sym(s) => match *s {
@@ -1559,6 +1583,7 @@ impl Parser<'_> {
 
     /// Signs, each a level of nesting: the number of negations, and the literal that the last one
     /// negates (so that -9223372036854775808 is representable).
+    #[inline(never)]
     fn signs(&mut self) -> Result<(usize, Option<Value>)> {
         let mut negations = 0;
         loop {
@@ -1582,6 +1607,7 @@ impl Parser<'_> {
     }
 
     /// Property lookups, indexes, slices and label predicates after an atom.
+    #[inline(never)]
     fn postfix_of(&mut self, mut e: Expr) -> Result<Expr> {
         loop {
             let labels = self.sym(":") && self.key_at(self.i + 1);
@@ -1629,6 +1655,8 @@ impl Parser<'_> {
         Ok((var, self.expr()?))
     }
 
+    /// An expression without operators around it. (Those with parts have functions of their own,
+    /// which are not inlined: a level of nesting takes the stack of one of them, not of all.)
     fn atom(&mut self) -> Result<Expr> {
         let literal = match self.tok() {
             Tok::Int(n) => Expr::Lit(Value::Int(*n)),
@@ -1663,6 +1691,7 @@ impl Parser<'_> {
     }
 
     /// A parenthesized expression, or a pattern as a predicate.
+    #[inline(never)]
     fn parenthesis(&mut self) -> Result<Expr> {
         let start = self.pos();
         if let Some(pattern) = self.relationship_pattern()? {
@@ -1682,6 +1711,7 @@ impl Parser<'_> {
     }
 
     /// A list, or a list comprehension (`[x IN list ...]` is one, as in openCypher).
+    #[inline(never)]
     fn list(&mut self) -> Result<Expr> {
         self.i += 1;
         if self.key_at(self.i) && self.keyword_at(1, "in") {
@@ -1714,6 +1744,7 @@ impl Parser<'_> {
     }
 
     /// `name(...)`: `exists(...)`, a quantifier or a function call.
+    #[inline(never)]
     fn call(&mut self) -> Result<Expr> {
         let Tok::Ident(name) = self.tok() else {
             return self.error("a function name");

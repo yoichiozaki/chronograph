@@ -212,6 +212,11 @@ check("statements nest up to the limit on the module's 1 MiB stack", () => {
   assert.equal(value(`RETURN ${nest("EXISTS { MATCH (n) WITH n ORDER BY n WHERE ", "true", " }", 128)}`), true);
   const all = "false OR false XOR true AND true = 1 IN [1, 2] + 1 * CASE WHEN ";
   assert.equal(value(`RETURN ${nest(all, "true", " THEN 1 END", 128)}`), true);
+  // (These multiply by a boolean, which is an error, but only once the innermost level has a value.)
+  const operators = "false OR false XOR true AND true = 1 IN [1, 2] + 1 * ";
+  for (const [open, inner, close] of [["EXISTS { MATCH (n)-[{k: ", "1", "}]->() }"], ["EXISTS { MATCH (n) WITH n ORDER BY n WHERE ", "true", " }"]]) {
+    assert.throws(() => value(`RETURN ${nest(operators + open, inner, close, 128)}`), (e) => e.name === "InvalidValueError" && /cannot apply Mul/.test(e.message));
+  }
   const loops = Array.from({ length: 127 }, (_, i) => `FOREACH (x${i} IN [1] | `).join("");
   assert.equal(cg.execute(base.snapshot, `${loops}CREATE (:T)${")".repeat(127)}`).counters.nodes_created, 1);
   for (const [open, inner, close] of [["(", "1", ")"], ["[", "1", "]"], ["{k: ", "1", "}"], ["NOT ", "true", ""], [all, "true", " THEN 1 END"]]) {

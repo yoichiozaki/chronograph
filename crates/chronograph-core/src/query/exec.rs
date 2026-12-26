@@ -102,6 +102,8 @@ impl<'n> Names<'n> {
     }
 
     /// The error for `name`, which is not among them.
+    #[cold]
+    #[inline(never)]
     fn unknown(&self, name: &str) -> Error {
         if self.is_column(name) {
             err(format!(
@@ -574,6 +576,7 @@ impl<'q> Planner<'q, '_> {
 
     /// Notes subquery `k` to be planned later. It reads the variables around it for which `known`
     /// holds; a pattern predicate may not introduce others.
+    #[inline(never)]
     fn note_subquery(&mut self, k: usize, known: &dyn Fn(&str) -> bool) -> Result<()> {
         let names = mentioned(&self.stmt.subqueries[k].clauses, &self.stmt.subqueries);
         if self.stmt.predicates[k]
