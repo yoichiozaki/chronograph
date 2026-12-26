@@ -489,7 +489,7 @@ function renderReasoning(panel) {
   const check = S.check && S.check.version === rec.version ? S.check : null;
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "Reasoning"),
-    h("p", {}, "An OWL 2 RL reasoner (Datalog rules from the specification) built once on the clinic's ontology follows every version with index_at: insertions and deletions are maintained incrementally, and a change too large for its work budget rebuilds with the reason recorded. Class-level rules decide which named classes can have no instance."),
+    h("p", {}, "An OWL 2 RL reasoner (Datalog rules from the specification) built once on the clinic's ontology follows every version with index_at: insertions and deletions are maintained incrementally, and a change that undoes too much of the result rebuilds with the reason recorded. Class-level rules decide which named classes can have no instance."),
     h(
       "div",
       { class: "grid2" },

@@ -238,8 +238,9 @@ change can reach an unbounded number of focus nodes:
 
 - an `rdfs:subClassOf` change alters the subclasses of a class the shapes use (a class target or
   a `sh:class` value): every instance of the class can gain or lose the target or the type;
-- the update's work exceeds half the work of the last full validation in the validator's
-  history, and at least 4,096 units ([work budgets](semantics.md#work-budgets));
+- the search takes more than half the work of a full validation, and at least 4,096 units ([work
+  budgets](semantics.md#work-budgets)). The candidates that it finds are validated however many they
+  are, since a full validation validates them as well;
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
   predicate the shapes read (any triple if a shape is closed) from a graph of the data graph.
   `"dynamic"` maintains insertions and removals alike.

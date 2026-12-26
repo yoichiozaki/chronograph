@@ -687,8 +687,8 @@ MUTATIONS = [
     Mutation(
         "a Datalog update goes on however much of a recursive relation it undoes",
         DATALOG_FORECAST,
-        "        if rest / 5 > left / 4 {",
-        "        if false && rest / 5 > left / 4 {",
+        "        if rest > left || spent > self.forecast.after(0, 0) {",
+        "        if false && rest > left {",
         "an_update_that_undoes_most_of_a_result_gives_up_early",
         target="datalog",
     ),

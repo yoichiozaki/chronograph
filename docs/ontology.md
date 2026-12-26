@@ -298,7 +298,9 @@ triples stay as they are.
 **Versions.** `at(target)` moves the reasoner to a descendant version through
 [incremental Datalog maintenance](datalog.md#incremental-maintenance): the `"conservative"`
 policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the
-`"dynamic"` policy maintains both. The result always equals a fresh reasoner on the target;
+`"dynamic"` policy maintains both, and rebuilds when the entailments that go are expected to cost
+more than a fresh reasoner ([when an update gives up](datalog.md#when-an-update-gives-up)). The result
+always equals a fresh reasoner on the target;
 [performance](performance.md#ontology-reasoning-alignment-and-repair-05) has measurements.
 
 ### Named graphs

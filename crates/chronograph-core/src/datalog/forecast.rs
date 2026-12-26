@@ -7,15 +7,15 @@
 //!
 //! Costs are counted, not timed, so the decision depends on the versions alone. A cost is a number of
 //! work units ([`Counters::work`]) and a weight for every fact that enters or leaves a persistent
-//! relation by itself. The constants are round numbers that fit the times of a grid of batches on
-//! ten programs (docs/performance.md, "When an update gives up").
+//! relation by itself. The constants are round numbers that fit the times of ten programs on a grid of
+//! batches (docs/performance.md, "When an update gives up").
 
 use super::eval::{Counters, R, Stop};
 
 /// The weight of a fact that a full evaluation writes to a recursive relation.
 const WRITTEN: u64 = 4;
 /// The weight of a fact that an update deletes, and perhaps puts back later.
-const DELETED: u64 = 16;
+const DELETED: u64 = 28;
 /// The cost of a changed snapshot fact: finding the change and applying it.
 const CHANGED: u64 = 20;
 /// The cost of checking a fact in doubt before any was, in costs of a fact in a full evaluation: what
@@ -149,7 +149,9 @@ impl Deletions {
             (self.first, self.before) = (doubted, *c);
         }
         let deleted = c.overdeleted - self.before.overdeleted;
-        let spent = c.work - self.before.work + DELETED * deleted;
+        // Most of this work is reading along a relation, which takes half as long as the average unit
+        // of a full evaluation.
+        let spent = (c.work - self.before.work) / 2 + DELETED * deleted;
         let known = checked + doubted;
         let seen = checked + SAMPLE;
         // Each fact checked has put `brought / seen` others in doubt. If that goes on, as many follow
@@ -162,12 +164,12 @@ impl Deletions {
             u64::MAX
         };
         let all = known + more.min(known).min(self.facts.saturating_sub(known));
-        // The rest costs what the others did on average, and is deleted like them. The estimate is
-        // rough, so it has to be a quarter more than a full evaluation.
+        // The rest costs what the others did on average, and is deleted like them.
         let supposed = DOUBTED * self.forecast.full.cost(SAMPLE);
         let rest = mul_div(spent + supposed, all - checked, seen);
         let left = self.forecast.after(mul_div(all, deleted + SAMPLE, seen), 0);
-        if rest / 5 > left / 4 {
+        // Whatever is expected, no more than the cost of a full evaluation is spent on losses.
+        if rest > left || spent > self.forecast.after(0, 0) {
             return Err(Stop::Rebuild(format!(
                 "deleting facts of a recursive relation is expected to cost more than a full \
                  evaluation ({known} of its {} facts have lost a derivation so far)",

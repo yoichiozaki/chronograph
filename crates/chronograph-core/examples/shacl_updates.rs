@@ -10,11 +10,11 @@
 //! fortieth email is malformed, every fiftieth person has no name, and so on, so the base
 //! version has results. Every fourth person knows person 0.
 //!
-//! Batches of 1, 10 and 100 random triple insertions or deletions, each over 5 scenarios (3
-//! with `--quick`; sibling branches of one base version), and three single-triple scenarios
-//! that reach further (an organization's name, person 0's email, the subclass axiom) are
-//! timed with `Validator::at` from the base validator (dynamic and conservative policies) and
-//! a fresh `Validator::build_with` on the same target. Outside the timed sections, every
+//! Batches of 1 to 10,000 random triple insertions or deletions (at most an eighth of the
+//! triples), each over 5 scenarios (3 with `--quick`; sibling branches of one base version), and
+//! three single-triple scenarios that reach further (an organization's name, person 0's email, the
+//! subclass axiom) are timed with `Validator::at` from the base validator (dynamic and conservative
+//! policies) and a fresh `Validator::build_with` on the same target. Outside the timed sections, every
 //! update is checked against the fresh validation. Medians over the scenarios; the ratio is
 //! the fresh time divided by the dynamic update's time; `affected` counts the (shape, focus
 //! node) pairs revalidated, `results` the results gained or lost, `copied` the result-map
@@ -431,7 +431,10 @@ fn main() {
     let mut rng = Rng(0x5AC1_1E57);
     let mut fresh = 0;
     for insert in [true, false] {
-        for size in [1usize, 10, 100] {
+        for size in [1usize, 10, 100, 1_000, 10_000] {
+            if size > base.triples.len() / 8 {
+                continue;
+            }
             let mut row = Row::new();
             for _ in 0..scenarios {
                 let target = base.batch(insert, size, &mut rng, &mut fresh);

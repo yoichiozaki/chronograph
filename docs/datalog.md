@@ -232,9 +232,9 @@ Policies:
   removing an edge without attributes no `eattr` fact.
 - `"dynamic"` maintains every change incrementally.
 
-Under both policies, an update whose work would exceed its budget — half the work of the last
-full evaluation in the index's history, at least 4,096 units and at most `max_work` — stops and
-rebuilds with the reason ([work budgets](semantics.md#work-budgets)).
+Under both policies an update rebuilds, with the reason, once what the new version loses is
+expected to cost it more than a full evaluation ([when an update gives
+up](#when-an-update-gives-up)), or when its work exceeds `max_work`.
 
 ```python
 c = cg.datalog(v1, program)                     # conservative, with negation and an aggregate
@@ -259,6 +259,30 @@ abandoned update, both):
 | `iterations` | semi-naive rounds of the recursive strata |
 | `work` | work units: tuples read by scans, probes of negated atoms and of aggregate groups, facts written |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
+
+### When an update gives up
+
+What a version gains costs a full evaluation as much work as an update, so it is no reason to stop,
+however much it is. What a version loses costs only the update something: it goes through the
+derivations that go, where a full evaluation goes through those that stay. An update therefore
+estimates what its losses will still cost, and rebuilds when that is more than a full evaluation:
+
+- **Before it starts**, by the number of snapshot facts that change. Applying one takes about 20
+  units of work, and for a deleted one another 20 are expected for what was derived from it.
+- **In a recursive relation**, by the facts *in doubt*, which have lost a derivation and are not
+  checked yet. Each fact checked so far has put some others in doubt, on average. As many are
+  expected to follow each of the rest, and each of those in turn, but no more than are known by now,
+  because waves of deletions die down. All of them are expected to cost what the checked ones did.
+  Whatever is expected, the losses never take more than a full evaluation.
+- **In a relation without recursion**, by the changed premises that are done. Their share of the work
+  says what undoing all lost derivations will take, and a full evaluation saves about that much.
+
+The other side of the comparison is the last full evaluation in the index's history, scaled to the
+number of facts that the version before the update has, less those that are expected to go. It counts
+as at least 4,096 units, so small updates never give up. All of this is counted, not timed: the same
+versions always take the same way. A wrong estimate costs time, never a result.
+[Performance](performance.md#when-an-update-gives-up-05) shows what the estimates are worth for batches
+of up to 10,000 changes.
 
 ## Explanations
 
@@ -306,9 +330,9 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 - An update costs the derivations it gains or loses, the checks of the facts that lost one, and
   the rederivation and insertion of facts, plus `O(log n)` tree nodes copied per fact written.
   It is cheap when a change touches few derivations, such as inserting or deleting a few arcs of
-  a large closure, and expensive when a change touches most of the result: deleting arcs that
-  hold up most of a transitive closure deletes and rechecks most facts. The budget bounds the
-  work wasted before such an update rebuilds.
+  a large closure, and expensive when a change undoes most of the result: deleting arcs that
+  hold up most of a transitive closure deletes and rechecks most facts. Such an update [gives
+  up](#when-an-update-gives-up) after some of them and rebuilds.
 - Counting stores one count per non-recursive fact, and ranks one integer per recursive fact.
 - An index holds every value once, and only while a fact of its version or the program holds it: a
   replaced attribute value or a computed one goes with the last version that has it. An index that

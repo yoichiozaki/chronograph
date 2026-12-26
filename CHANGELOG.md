@@ -55,8 +55,10 @@ Versioned knowledge graphs, live queries and exact optimization
   `Datalog` index (`relation`, `count`, `contains`, `relations`, `explain`, `at`, `with_policy`,
   `mode`, `stats`, `version_id`, `snapshot`). `at(target)` equals a fresh evaluation: counting
   for non-recursive relations, delete-and-rederive in rank order for recursive ones, recomputed
-  groups for aggregates, with persistent state shared between versions, work budgets and rebuild
-  reasons. `explain` returns a well-founded derivation down to snapshot facts. Rust
+  groups for aggregates, with persistent state shared between versions. An update rebuilds, with the
+  reason, when what the version loses is expected to cost more than a fresh evaluation
+  ([decision 100](docs/decisions.md), #269).
+  `explain` returns a well-founded derivation down to snapshot facts. Rust
   `chronograph_core::datalog` (`Datalog`, `DatalogOptions`, `DatalogStats`, `Step`, `StepKind`,
   `Term`) and `Error::LimitExceeded`; WebAssembly `index` kind `datalog`, `explain` and
   `datalog` operations.
@@ -92,7 +94,7 @@ Versioned knowledge graphs, live queries and exact optimization
   named graph or a union, so ontology, shapes and data can share one versioned dataset.
   `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
   whose targets or reads the commits' changes touch, found by a backward search along the
-  shapes' paths; class-hierarchy changes that matter and updates over their work budget rebuild
+  shapes' paths; class-hierarchy changes that matter and searches over their work budget rebuild
   with a reason, and results live in a persistent tree shared between versions. `sh:pattern`
   uses the new std-only `chronograph_core::regex`: XML Schema / XPath regular expressions (flags
   `s`, `m`, `i`, `x`, `q`, Unicode 18.0 categories and blocks, `fn:replace`) matched in linear

@@ -644,7 +644,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     (at least 4,096 units, at most `max_work`), because a unit of incremental deletion work cost
     about twice a unit of evaluation in the benchmark: with the full work as the budget, the two
     adverse deletion batches of the quick benchmark took 3.8 and 7.2 times as long as a fresh
-    evaluation of their target, with half of it 2.1 and 3.9 times. Explanations take the first
+    evaluation of their target, with half of it 2.1 and 3.9 times. (Decision 100 replaced this
+    budget by an estimate.) Explanations take the first
     rule in program order with an instance whose premises in the stratum have lower ranks
     (smallest bindings first), which makes them well-founded; they may differ from those of a
     fresh evaluation.
@@ -860,8 +861,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       triples, present in the target. An `rdfs:subClassOf` change that alters the subclasses of
       a class the shapes use can change the instances of that class without bound, so it
       rebuilds with the reason; the budget is half the work of the last full validation (at
-      least 4,096 units), as for Datalog; the conservative policy rebuilds when a commit removes
-      a triple whose predicate the shapes read (any triple if a shape is closed), naming it.
+      least 4,096 units; since decision 100 for the search only); the conservative policy
+      rebuilds when a commit removes a triple whose predicate the shapes read (any triple if a
+      shape is closed), naming it.
       Rejected: revalidating every focus node of a shape that reads a changed predicate (one
       changed email would revalidate every person), recording what each validation read (memory
       for everything read, rewritten by every update), and a second search over the previous
