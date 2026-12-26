@@ -243,10 +243,9 @@ fn random_version_trees_match_traversal_for_every_policy() {
 
 #[test]
 fn reconnection_searches_charge_every_entry_they_examine() {
-    // Removing every hub -> leaf arc of a reciprocal star: each search from the hub meets the
-    // leaf partway through the hub's 1,200 incoming arcs. Charged in full, successful searches
-    // exhaust the shared budget of max(1024, (bound + m) / 4) = 1,024 entries after a few
-    // removals and the index rebuilds, instead of scanning about 1,200² / 2 entries.
+    // Removing every hub -> leaf arc of a reciprocal star: each search finds the leaf's arc to the
+    // hub, its only entry, before it touches the hub's 1,200. The successful searches count too,
+    // so 1,200 of them exhaust the shared budget of max(1024, (bound + m) / 4) = 1,024 entries.
     let leaves: Vec<String> = (0..1200).map(|i| format!("{i:04}")).collect();
     let mut g = Graph::directed();
     g.add_node("hub").unwrap();
@@ -270,11 +269,11 @@ fn reconnection_searches_charge_every_entry_they_examine() {
     // The searches examined exactly the budget; the rebuild then read every entry once.
     assert_eq!(stats.scanned_edges, 1024 + fresh.stats().scanned_edges);
     assert_eq!(moved.components(), fresh.components());
-    // 400 triangles losing one edge each: every search succeeds after 3 entries (1 from one
-    // endpoint, then 2 from the third node), within the budget alone but not all together.
+    // 600 triangles losing one edge each: every search succeeds after 2 entries (the third node
+    // from both endpoints), within the budget alone but not all together.
     let mut g = Graph::undirected();
     let mut triangles = Vec::new();
-    for i in 0..400 {
+    for i in 0..600 {
         let (a, b, c) = (format!("a{i:03}"), format!("b{i:03}"), format!("c{i:03}"));
         g.add_nodes([&a, &b, &c]).unwrap();
         g.add_edges([(&*a, &*b, 1), (&*b, &*c, 1), (&*a, &*c, 1)])
@@ -283,18 +282,18 @@ fn reconnection_searches_charge_every_entry_they_examine() {
     }
     let base = g.commit("triangles");
     let index = Components::build_with(&base, opts(UpdatePolicy::Dynamic, false)).unwrap();
-    for (a, b) in &triangles[..300] {
+    for (a, b) in &triangles[..500] {
         g.remove_edge(a, b).unwrap();
     }
-    let fits = g.commit("300 removals");
+    let fits = g.commit("500 removals");
     let kept = index.at(&fits).unwrap();
     assert_eq!(kept.mode(), UpdateMode::Incremental);
-    assert_eq!(kept.stats().verified_removals, 300);
-    assert_eq!(kept.stats().scanned_edges, 900);
-    for (a, b) in &triangles[300..] {
+    assert_eq!(kept.stats().verified_removals, 500);
+    assert_eq!(kept.stats().scanned_edges, 1000);
+    for (a, b) in &triangles[500..] {
         g.remove_edge(a, b).unwrap();
     }
-    let all = g.commit("400 removals");
+    let all = g.commit("600 removals");
     let moved = index.at(&all).unwrap();
     assert_eq!(moved.mode(), UpdateMode::Rebuild);
     let reason = moved.stats().reason.as_deref().unwrap_or("");
@@ -304,6 +303,99 @@ fn reconnection_searches_charge_every_entry_they_examine() {
     assert_eq!(
         moved.stats().scanned_edges,
         1024 + fresh.stats().scanned_edges
+    );
+}
+
+#[test]
+fn a_removal_costs_the_same_whatever_other_branches_interned() {
+    // The edge between a hub of 1,102 neighbors and a leaf goes; the way around it is leaf - z -
+    // hub. The search reads the leaf's list and finds the hub in that of z, both after dropped
+    // siblings that saw the two endpoints in either order and in a loaded copy.
+    let leaves: Vec<String> = (0..1100).map(|i| i.to_string()).collect();
+    for order in [["hub", "leaf"], ["leaf", "hub"]] {
+        let root = Graph::undirected().commit("root");
+        root.branch().add_nodes(order).unwrap();
+        let mut g = root.branch();
+        g.add_nodes(["hub", "leaf", "z"]).unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edges(leaves.iter().map(|l| ("hub", l.as_str(), 1)))
+            .unwrap();
+        g.add_edges([("hub", "leaf", 1), ("hub", "z", 1), ("leaf", "z", 1)])
+            .unwrap();
+        let base = g.commit("base");
+        let loaded = Snapshot::from_bytes(&base.to_bytes()).unwrap();
+        for base in [base, loaded] {
+            let index = Components::build_with(&base, opts(UpdatePolicy::Dynamic, false)).unwrap();
+            let mut w = base.branch();
+            w.remove_edge("hub", "leaf").unwrap();
+            let moved = index.at(&w.commit("cut")).unwrap();
+            let s = moved.stats();
+            assert_eq!(
+                (s.mode, s.scanned_edges, s.verified_removals),
+                (UpdateMode::Incremental, 2, 1),
+                "{order:?}: {s:?}"
+            );
+            assert_eq!(moved.component_count(), 1);
+        }
+    }
+    // Of several removals that need a rebuild, the reason names the first one in ID order: an
+    // arc from tail to head, an edge with its smaller ID first.
+    for order in [["a", "b", "c", "d"], ["d", "c", "b", "a"]] {
+        for directed in [true, false] {
+            let mut g = Graph::new(directed);
+            g.add_nodes(order).unwrap();
+            g.add_edges([("d", "c", 1), ("b", "a", 1)]).unwrap();
+            let policy = opts(UpdatePolicy::Dynamic, directed);
+            let index = Components::build_with(&g.commit("two edges"), policy).unwrap();
+            let mut w = g.commit("").branch();
+            w.remove_edges([("d", "c"), ("b", "a")]).unwrap();
+            let moved = index.at(&w.commit("no edges")).unwrap();
+            let edge = if directed {
+                r#"("b", "a")"#
+            } else {
+                r#"("a", "b")"#
+            };
+            let expected = format!("removing edge {edge} disconnected its component");
+            assert_eq!(moved.stats().reason, Some(expected));
+            g.remove_nodes(["d", "a"]).unwrap();
+            let moved = index.at(&g.commit("two nodes")).unwrap();
+            let expected = r#"node "a" with incident edges removed"#;
+            assert_eq!(moved.stats().reason.as_deref(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn a_search_from_a_bridge_costs_at_most_twice_the_smaller_side() {
+    // A path of 100 nodes hangs on a clique of 60. The search from the path's end empties its
+    // side, 198 entries, before the clique's side has examined more than that.
+    let mut g = Graph::undirected();
+    let clique: Vec<String> = (0..60).map(|i| format!("k{i:02}")).collect();
+    let path: Vec<String> = (0..100).map(|i| format!("p{i:02}")).collect();
+    g.add_nodes(clique.iter().chain(&path)).unwrap();
+    for (i, u) in clique.iter().enumerate() {
+        g.add_edges(clique[..i].iter().map(|v| (u.as_str(), v.as_str(), 1)))
+            .unwrap();
+    }
+    g.add_edges(path.windows(2).map(|p| (p[0].as_str(), p[1].as_str(), 1)))
+        .unwrap();
+    g.add_edge("k00", "p00", 1).unwrap();
+    let base = g.commit("connected");
+    let index = Components::build_with(&base, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    g.remove_edge("k00", "p00").unwrap();
+    let target = g.commit("apart");
+    let moved = index.at(&target).unwrap();
+    let fresh = Components::build_with(&target, opts(UpdatePolicy::Dynamic, false)).unwrap();
+    let searched = moved.stats().scanned_edges - fresh.stats().scanned_edges;
+    assert!((198..=2 * 198).contains(&searched), "{searched}");
+    assert_eq!(moved.component_count(), 2);
+    assert!(
+        moved
+            .stats()
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("disconnected")
     );
 }
 

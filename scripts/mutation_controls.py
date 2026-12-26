@@ -186,11 +186,11 @@ MUTATIONS = [
     Mutation(
         "dynamic connectivity trusts every removal (no reconnection search)",
         CONN,
-        "                                Reach::Connected => stats.verified_removals += 1,\n"
-        "                                Reach::Disconnected => {",
-        "                                Reach::Connected | Reach::Disconnected => stats.verified_removals += 1,\n"
-        "                                #[allow(unreachable_patterns)]\n"
-        "                                Reach::Disconnected => {",
+        "                        Reach::Connected => stats.verified_removals += 1,\n"
+        "                        Reach::Disconnected => {",
+        "                        Reach::Connected | Reach::Disconnected => stats.verified_removals += 1,\n"
+        "                        #[allow(unreachable_patterns)]\n"
+        "                        Reach::Disconnected => {",
         "dynamic_connectivity_detects_a_disconnecting_removal",
     ),
     Mutation(

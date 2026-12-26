@@ -529,10 +529,14 @@ of guessing between weak and strong connectivity.
   rules as `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search), and a removed node does if it was isolated in the
+  target (verified by a bounded search from both of them, which always continues on the side that
+  has read less, so removing an edge at a hub is no dearer than at its other end), and a removed
+  node does if it was isolated in the
   previous version (no edge to another node; a self-loop does not count). A removal that
   disconnects a component, a removed node with an edge to another node, or searches that exceed
-  their [work budget](#work-budgets) rebuild with a reason.
+  their [work budget](#work-budgets) rebuild with a reason. Removals are checked in ID order, so
+  apart from `bound` in the budget neither the work nor the reason depends on which IDs other
+  branches of the lineage interned first.
 
 ### Analytics indexes
 

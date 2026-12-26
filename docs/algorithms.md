@@ -350,10 +350,15 @@ dynamic policy keeps the update incremental when it can prove the components are
 removals: every removed node must have been isolated (alone in its old component, which the
 union-find answers in `O(log n)` finds without reading the node's adjacency; a self-loop does not
 count), and for every removed edge a
-**bidirectional BFS** in the target version (expanding the smaller frontier, sharing one budget of
+**bidirectional BFS** in the target version (sharing one budget of
 `max(1024, (bound + m) / 4)` adjacency entries per update; every entry examined is charged, also by
 searches that succeed, and a search stops at the first entry that meets the other side) must
-reconnect its endpoints.
+reconnect its endpoints. The search expands one node at a time, on the side that will have examined
+fewer entries after it. No side examines more than all entries of the other side's component, so
+removing the only edge between a small part and the rest costs at most twice the small part, and
+the search for an edge between a hub and a leaf starts at the leaf. Ties go to the endpoint with
+the smaller ID and removed edges are checked in ID order, because handles would make the work
+depend on what other branches interned first.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the

@@ -282,6 +282,10 @@ Versioned knowledge graphs, live queries and exact optimization
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+- Dynamic `connectivity` updates search for another way around a removed edge from the cheaper end.
+  Which end of an edge between a hub and a leaf was searched first depended on the order in which
+  other branches had interned the two, so the same removal cost two adjacency entries or a rebuild
+  (#295).
 - `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
   an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
   one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and
