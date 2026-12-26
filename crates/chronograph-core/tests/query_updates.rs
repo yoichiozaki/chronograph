@@ -593,6 +593,95 @@ fn set_is_atomic_and_refuses_conflicts() {
     }
 }
 
+/// `x = map` also sets the properties that the map leaves out, to null: whether that conflicts
+/// with another item, or another row, does not depend on what the element has.
+#[test]
+fn replacing_maps_conflict_on_what_they_leave_out() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 3).unwrap();
+    g.set_node_attr("a", "label", "L").unwrap();
+    g.set_edge_attr("a", "b", "type", "T").unwrap();
+    let base = g.commit("base");
+    // The properties of node `a` or of the relationship, without the label or type.
+    let props = |g: &Graph, on: &str| -> Vec<(String, Value)> {
+        let attrs = match on {
+            "n" => g.node_attrs("a").unwrap(),
+            _ => g.edge_attrs("a", "b").unwrap(),
+        };
+        let own = attrs.iter().filter(|(k, _)| k.len() == 1);
+        own.map(|(k, v)| (k.to_string(), v.clone())).collect()
+    };
+    for on in ["n", "r"] {
+        for before in [&[][..], &["x"], &["y"], &["x", "y", "z"]] {
+            let start = || {
+                let mut g = base.branch();
+                for k in before {
+                    g.set_node_attr("a", k, 0).unwrap();
+                    g.set_edge_attr("a", "b", k, 0).unwrap();
+                }
+                g
+            };
+            let run = |g: &mut Graph, rows: &str, set: &str| {
+                let text = format!("{rows} MATCH (n)-[r]->(m) SET {}", set.replace('@', on));
+                (execute(g, &text, &BTreeMap::new()), text)
+            };
+            for (rows, set) in [
+                ("UNWIND [{x: 1}, {y: 2}] AS v", "@ = v"),
+                ("UNWIND [{x: 1}, {x: 1, y: 2}] AS v", "@ = v"),
+                ("UNWIND [{x: 1, y: 2}, {x: 1, y: null}] AS v", "@ = v"),
+                ("UNWIND [{}, {x: 1}] AS v", "@ = v"),
+                ("", "@ = {x: 1}, @.y = 2"),
+                ("", "@.y = 2, @ = {x: 1}"),
+                ("", "@ = {x: 1}, @ += {y: 2}"),
+                ("", "@ += {y: 2, x: 1}, @ = {x: 1}"),
+                ("", "@ = {x: 1}, @ = {y: 2}"),
+            ] {
+                let mut g = start();
+                match run(&mut g, rows, set) {
+                    (Err(Error::InvalidArgument(m)), text) => {
+                        assert!(m.contains("conflicting SET"), "{text}: {m}");
+                    }
+                    other => panic!("{before:?}: {other:?}"),
+                }
+                assert_eq!(props(&g, on), props(&start(), on), "{before:?} {on} {set}");
+            }
+            // What agrees is no conflict: equal maps, null for what is left out, and items on
+            // the labels, the type and the weight, which are not left out but kept.
+            let kept = match on {
+                "n" => "@ = {x: 1}, @:M, @.label = 'L'",
+                _ => "@ = {x: 1}, @.weight = 3, @.type = 'T'",
+            };
+            for (rows, set) in [
+                ("UNWIND [{x: 1}, {x: 1}] AS v", "@ = v"),
+                ("UNWIND [{x: 1}, {x: 1, y: null}] AS v", "@ = v"),
+                ("", "@ = {x: 1}, @.x = 1"),
+                ("", "@ = {x: 1}, @.y = null"),
+                ("", "@.y = null, @ = {x: 1}"),
+                ("", kept),
+            ] {
+                let mut g = start();
+                let (result, text) = run(&mut g, rows, set);
+                assert!(result.is_ok(), "{before:?} {text}: {result:?}");
+                assert_eq!(props(&g, on), [("x".into(), i(1))], "{before:?} {text}");
+                assert_eq!(g.weight("a", "b").unwrap(), 3);
+            }
+            // Maps that only add still merge.
+            let mut g = start();
+            let (result, text) = run(&mut g, "UNWIND [{x: 1}, {y: 2}] AS v", "@ += v");
+            assert!(result.is_ok(), "{text}: {result:?}");
+            let merged = props(&g, on);
+            assert_eq!(merged[..2], [("x".into(), i(1)), ("y".into(), i(2))]);
+        }
+    }
+    // The same in the actions of MERGE.
+    let mut g = Graph::directed();
+    x(&mut g, "CREATE (:N {k: 1})");
+    for (k, action) in [(1, "ON MATCH"), (2, "ON CREATE")] {
+        let text = format!("MERGE (n:N {{k: {k}}}) {action} SET n = {{k: {k}}}, n.y = 2");
+        assert!(execute(&mut g, &text, &BTreeMap::new()).is_err(), "{text}");
+    }
+}
 #[test]
 fn relationship_weights_and_properties() {
     let mut g = Graph::directed();

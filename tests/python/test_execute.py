@@ -97,6 +97,20 @@ class Writes(unittest.TestCase):
         self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
         self.assertEqual(g.node_count, 5_003)
 
+    def test_replacing_maps_conflict_whatever_the_node_has(self) -> None:
+        for attrs in ({}, {"x": 2}, {"y": 0, "z": 1}):
+            g = cg.Graph()
+            g.add_node("a", attrs)
+            for text in ("UNWIND [{x: 1}, {y: 2}] AS v MATCH (n) SET n = v", "MATCH (n) SET n = {x: 1}, n.y = 2"):
+                with self.subTest(attrs=attrs, text=text):
+                    with self.assertRaisesRegex(cg.InvalidValueError, "conflicting SET"):
+                        cg.execute(g, text)
+                    self.assertEqual(g.node_attrs("a"), attrs)
+            cg.execute(g, "UNWIND [{x: 1}, {x: 1}] AS v MATCH (n) SET n = v")
+            self.assertEqual(g.node_attrs("a"), {"x": 1})
+            cg.execute(g, "UNWIND [{y: 1}, {z: 2}] AS v MATCH (n) SET n += v")
+            self.assertEqual(g.node_attrs("a"), {"x": 1, "y": 1, "z": 2})
+
     def test_relationship_copies_keep_the_weight(self) -> None:
         s = cg.from_edges([("a", "b", 4, {"type": "T", "weight": 7, "cost": 3})])
         for clause, weight, attrs, changes in [

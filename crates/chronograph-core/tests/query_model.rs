@@ -382,27 +382,18 @@ impl Interp {
         1
     }
 
-    /// One atomic SET (or ON CREATE / ON MATCH SET) over `rows`.
+    /// One atomic SET (or ON CREATE / ON MATCH SET) over `rows`: what every item demands of the
+    /// properties of an element, then for each property whether all demands agree.
     fn set(&mut self, items: &[SetI], rows: &[Row]) -> Result<(), Fail> {
-        // (element, key) -> value (None removes); labels to add per node.
-        let mut writes: BTreeMap<(Mv2, String), Option<Value>> = BTreeMap::new();
+        #[derive(Default)]
+        struct Demands {
+            /// Properties set one by one (`None`: to null).
+            single: Vec<(String, Option<Value>)>,
+            /// Maps that replace every property.
+            whole: Vec<BTreeMap<String, Option<Value>>>,
+        }
+        let mut demands: BTreeMap<Mv2, Demands> = BTreeMap::new();
         let mut labels: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        let mut assign = |e: &Mv2, k: &str, v: Option<Value>| -> Result<(), Fail> {
-            if let Mv2::Edge(..) = e
-                && k == "weight"
-                && !matches!(v, Some(Value::Int(w)) if w >= 0)
-            {
-                return Err(Fail("invalid weight".into()));
-            }
-            match writes.get(&(e.clone(), k.to_string())) {
-                Some(old) if *old != v => Err(Fail("conflicting SET".into())),
-                Some(_) => Ok(()),
-                None => {
-                    writes.insert((e.clone(), k.to_string()), v);
-                    Ok(())
-                }
-            }
-        };
         for row in rows {
             for item in items {
                 let var = match item {
@@ -415,22 +406,18 @@ impl Interp {
                 let Some(e) = Mv2::of(&row[var]) else {
                     continue;
                 };
-                let value = |x: Mv| match x {
+                let value = |x: &Ex| match self.eval(x, row) {
                     Mv::Int(k) => Some(Value::Int(k)),
                     _ => None,
                 };
-                // The map of a `+=` or `=`, and whether it replaces every property.
-                let (map, replaces): (Vec<(String, Option<Value>)>, bool) = match item {
-                    SetI::Prop(_, k, x) => {
-                        assign(&e, k, value(self.eval(x, row)))?;
-                        continue;
-                    }
-                    SetI::Plus(_, map) | SetI::Replace(_, map) => (
-                        map.iter()
-                            .map(|(k, x)| (k.to_string(), value(self.eval(x, row))))
-                            .collect(),
-                        matches!(item, SetI::Replace(..)),
-                    ),
+                let written = |map: &[(&'static str, Ex)]| -> BTreeMap<String, Option<Value>> {
+                    map.iter().map(|(k, x)| (k.to_string(), value(x))).collect()
+                };
+                let of = demands.entry(e.clone()).or_default();
+                match item {
+                    SetI::Prop(_, k, x) => of.single.push((k.to_string(), value(x))),
+                    SetI::Plus(_, map) => of.single.extend(written(map)),
+                    SetI::Replace(_, map) => of.whole.push(written(map)),
                     SetI::Copy(_, source, plus) => {
                         // Labels, types and weights are no properties to copy; an attribute
                         // that happens to be called `weight` is one for a node only, since the
@@ -447,10 +434,12 @@ impl Interp {
                             (None, _) => return Err(Fail("SET = null".into())),
                         };
                         let copied = attrs.iter().filter(|(k, _)| !skip.contains(&k.as_str()));
-                        (
-                            copied.map(|(k, v)| (k.clone(), Some(v.clone()))).collect(),
-                            !plus,
-                        )
+                        let copied = copied.map(|(k, v)| (k.clone(), Some(v.clone())));
+                        if *plus {
+                            of.single.extend(copied);
+                        } else {
+                            of.whole.push(copied.collect());
+                        }
                     }
                     SetI::Label(_, l) => {
                         let Mv2::Node(id) = &e else {
@@ -460,26 +449,54 @@ impl Interp {
                         if !list.contains(l) {
                             list.push(l);
                         }
-                        continue;
                     }
+                }
+            }
+        }
+        // (element, key) -> value (None removes).
+        let mut writes: Vec<((Mv2, String), Option<Value>)> = Vec::new();
+        for (e, Demands { single, whole }) in demands {
+            let (current, kept): (&Props, &[&str]) = match &e {
+                Mv2::Node(id) => (&self.m.nodes[id], &["label", "labels"]),
+                Mv2::Edge(a, b) => (
+                    &self.m.edges[&(a.clone(), b.clone())].1,
+                    &["type", "weight"],
+                ),
+            };
+            let mut keys: BTreeSet<&String> = single.iter().map(|(k, _)| k).collect();
+            keys.extend(whole.iter().flat_map(|m| m.keys()));
+            if !whole.is_empty() {
+                keys.extend(current.keys());
+            }
+            for k in keys {
+                let mut wanted: Vec<Option<Value>> = Vec::new();
+                wanted.extend(
+                    single
+                        .iter()
+                        .filter(|(x, _)| x == k)
+                        .map(|(_, v)| v.clone()),
+                );
+                for map in &whole {
+                    match map.get(k) {
+                        Some(v) => wanted.push(v.clone()),
+                        // Left out: null, unless it is no property.
+                        None if !kept.contains(&k.as_str()) => wanted.push(None),
+                        None => {}
+                    }
+                }
+                let Some(first) = wanted.first() else {
+                    continue;
                 };
-                if replaces {
-                    let (current, kept): (&Props, &[&str]) = match &e {
-                        Mv2::Node(id) => (&self.m.nodes[id], &["label", "labels"]),
-                        Mv2::Edge(a, b) => (
-                            &self.m.edges[&(a.clone(), b.clone())].1,
-                            &["type", "weight"],
-                        ),
-                    };
-                    for k in current.keys() {
-                        if !kept.contains(&k.as_str()) && !map.iter().any(|(m, _)| m == k) {
-                            assign(&e, k, None)?;
-                        }
-                    }
+                if matches!(e, Mv2::Edge(..))
+                    && k == "weight"
+                    && !matches!(first, Some(Value::Int(w)) if *w >= 0)
+                {
+                    return Err(Fail("invalid weight".into()));
                 }
-                for (k, v) in map {
-                    assign(&e, &k, v)?;
+                if wanted.iter().any(|v| v != first) {
+                    return Err(Fail("conflicting SET".into()));
                 }
+                writes.push(((e.clone(), k.clone()), first.clone()));
             }
         }
         for ((e, k), v) in writes {

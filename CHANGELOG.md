@@ -279,6 +279,9 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - Replacing the properties of one element with different maps in one `SET` (`SET n = v` on
+    several rows) is a conflict whatever the element has. If it had none of the properties, the
+    maps were merged into a record that no row asked for.
   - `SET r = s` and `SET r += s` between relationships, or of one to itself, never change the edge
     weight. If the edge had an ordinary attribute called `weight`, its value became the weight,
     and `SET r = {...}` without a weight failed.

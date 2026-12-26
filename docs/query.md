@@ -350,7 +350,9 @@ order.
   `null` removes it; `x = map` replaces all properties (keeping the `label` and `labels` of a
   node, the `type` and weight of a relationship) and `x += map` updates the properties the map
   names; `n:Label` adds labels. The map may be a node or a relationship, whose properties are
-  copied without its labels, type and weight. Properties are applied before labels.
+  copied without its labels, type and weight. Replacing sets every property that the map leaves
+  out to `null`, whether or not the element has it, so `SET x = {a: 1}, x.b = 2` is a conflict on
+  `b`, and so is `SET x = {b: 2}` for another row. Properties are applied before labels.
 - `REMOVE` removes the properties and labels it names, at once.
 - `DELETE` deletes the nodes and relationships its expressions give (lists included; `null` is
   ignored), at once. A node that still has a relationship that the clause does not delete is

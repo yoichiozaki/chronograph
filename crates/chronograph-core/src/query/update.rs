@@ -458,6 +458,9 @@ type PropWrite = (Arc<str>, Option<Value>);
 struct Changes {
     /// New property values (`None` removes the property), by element and key.
     props: BTreeMap<(Elem, Arc<str>), Option<Value>>,
+    /// The elements that a map replaced every property of. A property of one of them that is not
+    /// in `props` was left out by that map, which is the same as setting it to null.
+    replaced: BTreeSet<Elem>,
     /// Labels to add and to remove, per node, in order of first mention.
     add: BTreeMap<u32, Vec<Arc<str>>>,
     remove: BTreeMap<u32, Vec<Arc<str>>>,
@@ -535,12 +538,21 @@ impl Changes {
                 weight_of(&value)?;
             }
         }
-        match self.props.get(&(e, Arc::from(key))) {
+        let previous = match self.props.get(&(e, Arc::from(key))) {
+            None if self.replaced.contains(&e) && !e.kept().contains(&key) => Some(&None),
+            recorded => recorded,
+        };
+        match previous {
             Some(previous) if *previous != value => {
                 let show = |v: &Option<Value>| v.as_ref().map_or("null".into(), Value::to_string);
+                let replaced = if previous.is_none() || value.is_none() {
+                    "; a map that replaces every property sets those it leaves out to null"
+                } else {
+                    ""
+                };
                 Err(err(format!(
                     "conflicting SET: property `{key}` of {} is set to {} and to {} in one clause \
-                     (a clause's assignments happen at once, so they must agree)",
+                     (a clause's assignments happen at once, so they must agree{replaced})",
                     describe(store, e),
                     show(previous),
                     show(&value)
@@ -596,25 +608,33 @@ impl Changes {
                     }
                 };
                 if !merge {
-                    // Every property the map does not name is removed.
+                    // Every property that the map leaves out is set to null: those that the
+                    // element has here, and those that other items set. (For those that later
+                    // items set, see `replaced`.)
                     let attrs = match e {
                         Elem::Node(n) => store.node_attrs(n),
                         Elem::Edge(a, b) => store.edge_attrs(a, b),
                     };
-                    let stale: Vec<Arc<str>> = attrs
+                    let set = self.props.range((e, Arc::from(""))..);
+                    let set = set.take_while(|((x, _), _)| *x == e).map(|((_, k), _)| k);
+                    let named: BTreeSet<&str> = map.iter().map(|(k, _)| &**k).collect();
+                    let left_out: Vec<Arc<str>> = attrs
                         .into_iter()
                         .flat_map(|m| m.keys())
-                        .filter(|k| !e.kept().contains(&&***k))
-                        .filter(|k| !map.iter().any(|(m, _)| m == *k))
+                        .chain(set)
+                        .filter(|k| !named.contains(&***k) && !e.kept().contains(&&***k))
                         .cloned()
                         .collect();
-                    for k in stale {
+                    for k in left_out {
                         self.assign(store, e, &k, None)?;
                     }
                 }
                 for (k, v) in map {
                     let value = stored(&v, &k)?;
                     self.assign(store, e, &k, value)?;
+                }
+                if !merge {
+                    self.replaced.insert(e);
                 }
                 Ok(())
             }
