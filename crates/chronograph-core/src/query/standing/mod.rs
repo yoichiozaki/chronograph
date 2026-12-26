@@ -9,18 +9,24 @@
 //! disappeared between two versions (a multiset difference), and
 //! [`StandingQuery::timeline`] the changes along a sequence of versions.
 //!
-//! * **Maintained**: one or more `MATCH` clauses of fixed-length patterns (relationship
-//!   isomorphism included) with `WHERE`, and a `RETURN` with `DISTINCT`, aggregates,
-//!   `ORDER BY`, `SKIP` and `LIMIT`. Node, edge, weight, attribute and label changes are
-//!   followed; `degree` and its variants make a node's edges part of what a match reads.
-//!   `count` and integer `sum` are maintained through counts; `min`, `max`, `avg`, `collect`,
-//!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
-//!   changed. `ORDER BY`, `SKIP` and `LIMIT` are applied when the result is read.
-//! * **Recomputed**: `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length
-//!   relationships, pattern predicates and `EXISTS` subqueries, and patterns with more than 128
-//!   nodes and relationships in total. Such a query is evaluated from
-//!   scratch on every version: [`StandingQuery::at`] reports [`UpdateMode::Rebuild`] with the
-//!   construct as the reason, and [`StandingQuery::is_maintained`] is `false`.
+//! * **Maintained**: every clause that reads. `MATCH` and `OPTIONAL MATCH` with patterns of fixed
+//!   and variable length (relationship isomorphism included), `WHERE`, `UNWIND`, `WITH` and
+//!   `RETURN` with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`.
+//!   Node, edge, weight, attribute and label changes are followed; `degree` and its variants
+//!   make a node's edges part of what a match reads. `count` and integer `sum` are maintained
+//!   through counts; `min`, `max`, `avg`, `collect`, `DISTINCT` aggregates and `sum` of floats
+//!   are recomputed for the groups whose matches changed. `SKIP` and `LIMIT` are applied when
+//!   the rows are read.
+//! * **Recomputed**: pattern predicates and `EXISTS` subqueries, and a part of a query with more
+//!   than 128 nodes and relationships in its patterns (an `UNWIND` or a `WITH` counts like one).
+//!   Such a query is evaluated from scratch on every version: [`StandingQuery::at`] reports
+//!   [`UpdateMode::Rebuild`] with the construct as the reason, and
+//!   [`StandingQuery::is_maintained`] is `false`.
+//!
+//! The rows of a query are kept wherever a projection needs all of them (`ORDER BY`, `DISTINCT`,
+//! aggregates, a page), and an update goes from one such *stage* to the next: each takes the
+//! changed elements and the rows that the one before lost and gained (`shape` for the stages,
+//! `search` for their matches, `state` for their rows, `keys` for the order).
 //!
 //! A standing query evaluates every match of its query: an error that a query avoids by
 //! stopping after its `SKIP` and `LIMIT` page (see [`super::query`]) is raised by a maintained
@@ -52,6 +58,7 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+mod keys;
 mod search;
 mod shape;
 mod state;
@@ -65,8 +72,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::QueryResult;
 use super::analysis::has_aggregate;
 use super::eval::Cx;
-use super::exec::{self, Program};
+use super::exec::{self, Layout, Program, ProjectOp, Row};
 use super::syntax::{self, Statement};
+use super::value::V;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -74,9 +82,10 @@ use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::NamesView;
 use crate::version::{VersionId, VersionMeta, descendant_path};
 
-use search::{Changed, KeyOrder, MatchKey, Search, Stop, Work};
-use shape::{Keys, Reads, StepInfo};
-use state::{Body, Ctx, Values};
+use keys::{MatchKey, Order, Part, Values};
+use search::{Changed, Search, Side, Stop, Work};
+use shape::{Keys, Reads, Stage};
+use state::{Anchors, Body, Ctx, Delta, Page, Untouched};
 use view::HandleView;
 
 /// Options of a [`StandingQuery`], inherited by every version derived with
@@ -120,7 +129,8 @@ pub struct StandingStats {
     /// Seeds the delta queries started from: a changed element at a step of a pattern that can
     /// bind it, in both versions.
     pub seeds: u64,
-    /// Matches the delta queries found: lost in the previous version plus gained in the target.
+    /// Matches that the stages of the query lost in the previous version plus those that they
+    /// gained in the target.
     pub delta_rows: u64,
     /// Rows of the result added and removed (the change feed from the previous version); a
     /// build counts every row as added.
@@ -132,7 +142,7 @@ pub struct StandingStats {
     /// Work units: candidate nodes and edges the matcher examined (and seeds), in the update
     /// and in the evaluation of a build or rebuild.
     pub work: u64,
-    /// Nodes of the persistent result (rows, groups, members) an update copied from the
+    /// Nodes of the persistent result (rows, groups and members of every stage) an update copied from the
     /// previous version or allocated; every other node is shared with it. 0 for builds and
     /// rebuilds.
     pub copied_blocks: u64,
@@ -184,15 +194,55 @@ struct Compiled {
     /// The construct that makes the query recomputed, if any.
     unsupported: Option<&'static str>,
     reads: Reads,
-    steps: Vec<StepInfo>,
-    /// `SKIP` and `LIMIT` of the `RETURN`.
-    page: (usize, Option<usize>),
-    directed: bool,
+}
+
+/// What is maintained of one version of a stage.
+#[derive(Clone)]
+struct StageState {
+    /// The rows of the stage before that patterns of this one start or end at.
+    anchors: Anchors,
+    body: Body,
+}
+
+/// The maintained result of one version: that of every stage of every part, and the rows of a
+/// `UNION` without duplicates. Cloning takes time for every stage, not for its rows.
+#[derive(Clone)]
+struct State {
+    parts: Vec<Vec<StageState>>,
+    union: Option<Body>,
+    /// `SKIP` and `LIMIT` of the `RETURN` of every part.
+    pages: Vec<(usize, Option<usize>)>,
+}
+
+impl State {
+    /// The rows of the result: one page after the other.
+    fn pages(&self) -> impl Iterator<Item = Page<'_>> {
+        let page = |body, (skip, limit)| Page {
+            body,
+            skip,
+            limit,
+            filtered: false,
+        };
+        let parts = self.parts.iter().filter(|_| self.union.is_none());
+        let last = parts.zip(&self.pages).map(move |(stages, &at)| {
+            let last = stages.last().expect("a part ends with a stage");
+            page(&last.body, at)
+        });
+        let union = self.union.iter().map(move |body| page(body, (0, None)));
+        last.chain(union)
+    }
+
+    /// Every body.
+    fn bodies(&self) -> impl Iterator<Item = &Body> {
+        let stages = self.parts.iter().flatten().map(|s| &s.body);
+        stages.chain(&self.union)
+    }
 }
 
 /// The result of one version.
+#[derive(Clone)]
 enum Data {
-    Maintained(Body),
+    Maintained(State),
     /// Evaluated from scratch, with the reason (rows as values, in the query's order).
     Recomputed {
         rows: Vec<Values>,
@@ -239,22 +289,63 @@ impl fmt::Debug for StandingQuery {
     }
 }
 
-/// The parts of a planned maintained query that a build or an update reads.
+/// The stages of a planned query with the projections at their ends, as a build or an update uses
+/// them.
+struct Planned<'p, 'q> {
+    parts: Vec<Vec<(Stage<'p, 'q>, Ctx<'p>)>>,
+    /// The projection that removes the duplicates of a `UNION`.
+    union: Option<Ctx<'p>>,
+}
+
+impl<'p, 'q> Planned<'p, 'q> {
+    /// `union` is what [`shape::union`] gives for the program.
+    fn new(
+        program: &'p Program<'q>,
+        union: Option<&'p (ProjectOp, Layout)>,
+        names: &NamesView,
+        directed: bool,
+    ) -> Self {
+        let mut parts: Vec<Vec<(Stage, Ctx)>> = Vec::new();
+        for plan in &program.parts {
+            let mut stages: Vec<(Stage, Ctx)> = Vec::new();
+            for stage in shape::stages(plan, directed) {
+                let before = stages.last().map(|(_, ctx)| ctx.order.clone());
+                let inputs = before.into_iter().collect();
+                let ctx = context(stage.end, stage.layout, stage.parts(), inputs, names);
+                stages.push((stage, ctx));
+            }
+            parts.push(stages);
+        }
+        let last = parts.iter().filter_map(|stages| stages.last());
+        let inputs = last.map(|(_, ctx)| ctx.order.clone()).collect();
+        let union = union.map(|(op, layout)| {
+            // Its matches choose a part and a row of it.
+            context(op, layout, vec![Part::Number], inputs, names)
+        });
+        Planned { parts, union }
+    }
+}
+
+/// What a build or an update needs to know of the projection `ret`, which reads rows of `layout`,
+/// whose keys have the given parts, and which go on from the rows in the orders `inputs`.
 fn context<'p>(
-    query: &Compiled,
-    program: &'p Program<'_>,
-    ret: &'p exec::ProjectOp,
-    names: NamesView,
+    ret: &'p ProjectOp,
+    layout: &'p Layout,
+    parts: Vec<Part>,
+    inputs: Vec<Arc<Order>>,
+    names: &NamesView,
 ) -> Ctx<'p> {
-    let layout = &program.parts[0].layouts[0];
     let aggs = if ret.aggregating {
-        shape::aggregate_calls(ret)
-            .into_iter()
-            .map(|e| (e, shape::classify(e)))
-            .collect()
+        let calls = shape::aggregate_calls(ret).into_iter();
+        calls.map(|e| (e, shape::classify(e))).collect()
     } else {
         Vec::new()
     };
+    let descending = ret
+        .order
+        .iter()
+        .map(|(_, descending)| *descending)
+        .collect();
     Ctx {
         ret,
         slots: &layout.slots,
@@ -262,40 +353,87 @@ fn context<'p>(
         aggs,
         grouped: ret.aggregating || ret.distinct,
         global: ret.aggregating && ret.items.iter().all(|(e, _)| has_aggregate(e)),
-        keys: KeyOrder::new(names, &query.steps),
+        order: Arc::new(Order::new(names.clone(), parts, descending, inputs)),
     }
 }
 
-/// Evaluates a maintained query on `snapshot` with the standing matcher.
-fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Body, u64), Stop> {
-    let program = exec::plan(&query.stmt, &query.params)?;
-    let (matches, ret) = shape::operators(&program);
-    let names = snapshot.names();
-    let view = HandleView {
-        state: snapshot.state(),
-        names: &names,
-        directed: query.directed,
+/// The match with which the row `at` of part `part` of a `UNION` joins the others.
+fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
+    let key = MatchKey {
+        input: Some(at.clone()),
+        choices: vec![part as u32].into(),
     };
+    (key, values.iter().cloned().map(Some).collect())
+}
+
+/// Evaluates a maintained query on `snapshot` with the standing matcher.
+fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(State, u64), Stop> {
+    let program = exec::plan(&query.stmt, &query.params)?;
+    let names = snapshot.names();
+    let content = snapshot.with_lookups(&program.kinds());
+    let view = HandleView::new(snapshot, &content, &names);
     let cx = Cx {
         view: &view,
         params: &query.params,
         program: Some(&program),
     };
-    let ctx = context(query, &program, ret, names.clone());
+    let union = shape::union(&program);
+    let planned = Planned::new(&program, union.as_ref(), &names, view.directed);
     let mut work = Work {
         done: 0,
         budget: u64::MAX,
         seeds: 0,
     };
-    let mut found = Vec::new();
-    Search::new(&cx, &matches, &query.steps, ctx.slots, ctx.width, &mut work).all(
-        &mut |key: MatchKey, row: &exec::Row| {
-            found.push((key, row.clone()));
-            Ok(())
-        },
-    )?;
-    let body = Body::build(&ctx, &cx, found)?;
-    Ok((body, work.done))
+    let (changed, touched) = (Changed::default(), HashSet::new());
+    let mut parts = Vec::with_capacity(planned.parts.len());
+    let mut pages = Vec::with_capacity(planned.parts.len());
+    let mut rows = Vec::new();
+    for (part, stages) in planned.parts.iter().enumerate() {
+        let mut states: Vec<StageState> = Vec::with_capacity(stages.len());
+        let mut before: Option<&Ctx> = None;
+        for (stage, ctx) in stages {
+            let mut found = Vec::new();
+            let mut emit = |key: MatchKey, row: &Row| {
+                found.push((key, row.clone()));
+                Ok(())
+            };
+            let mut search = Search::new(&cx, stage, &changed, &touched, &mut work);
+            let mut anchors = Anchors::new();
+            match (states.last(), before) {
+                (Some(last), Some(before)) => {
+                    let inputs = Page::new(&last.body, before.ret).entries()?;
+                    for input in &inputs {
+                        search.all(Some(input.clone()), &mut emit)?;
+                    }
+                    anchors = state::anchors(&stage.anchors, &inputs, &before.order);
+                }
+                _ => search.all(None, &mut emit)?,
+            }
+            let body = Body::build(ctx, &cx, found)?;
+            states.push(StageState { anchors, body });
+            before = Some(ctx);
+        }
+        let (last, ret) = (
+            states.last().expect("a part ends with a stage"),
+            before.expect("a part ends with a stage").ret,
+        );
+        if planned.union.is_some() {
+            let entries = Page::new(&last.body, ret).entries()?;
+            rows.extend(entries.iter().map(|e| joined(part, e)));
+        }
+        pages.push(ret.page);
+        parts.push(states);
+    }
+    let union = match &planned.union {
+        Some(ctx) => Some(Body::build(ctx, &cx, rows)?),
+        None => None,
+    };
+    let state = State {
+        parts,
+        union,
+        pages,
+    };
+    Ok((state, work.done))
 }
 
 /// The rows of a fresh query on `snapshot`, as values.
@@ -304,7 +442,7 @@ fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<Vec<Values>> {
     Ok(result
         .rows
         .iter()
-        .map(|row| row.iter().map(super::value::V::from_value).collect())
+        .map(|row| row.iter().map(V::from_value).collect())
         .collect())
 }
 
@@ -319,8 +457,8 @@ fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
         return Ok((Data::Recomputed { rows, reason }, 0));
     }
     match maintained(query, snapshot) {
-        Ok((body, work)) => Ok((Data::Maintained(body), work)),
-        Err(Stop::Fail(_)) | Err(Stop::Budget) => {
+        Ok((state, work)) => Ok((Data::Maintained(state), work)),
+        Err(_) => {
             // The query's own evaluation reports the error it meets first; if it meets none
             // (the error is in a row after its SKIP and LIMIT page), every version is
             // evaluated from scratch until a full evaluation succeeds again.
@@ -483,29 +621,14 @@ impl StandingQuery {
     ) -> Result<Self> {
         super::check_params(params)?;
         let stmt = syntax::parse(text, true)?;
-        let directed = snapshot.is_directed();
-        let unsupported = shape::unsupported(&stmt);
-        let (columns, steps, page) = {
-            let program = exec::plan(&stmt, params)?;
-            let (steps, page) = if unsupported.is_none() {
-                let (_, ret) = shape::operators(&program);
-                (shape::steps(&program, directed), ret.page)
-            } else {
-                (Vec::new(), (0, None))
-            };
-            (program.columns.clone(), steps, page)
-        };
-        let reads = Reads::of(&stmt);
+        let columns = exec::plan(&stmt, params)?.columns;
         let query = Arc::new(Compiled {
             text: text.to_owned(),
             params: params.clone(),
-            stmt,
             columns,
-            unsupported,
-            reads,
-            steps,
-            page,
-            directed,
+            unsupported: shape::unsupported(&stmt),
+            reads: Reads::of(&stmt),
+            stmt,
         });
         let (data, work) = evaluate(&query, snapshot)?;
         let mut stats = StandingStats::new(UpdateMode::Build);
@@ -566,12 +689,12 @@ impl StandingQuery {
         stats.version_steps = path.len() as u64;
         stats.changed_nodes = changed.nodes.len() as u64;
         stats.changed_edges = changed.edges.len() as u64;
-        let body = match &inner.data {
+        let state = match &inner.data {
             Data::Recomputed { reason, .. } => {
                 let reason = format!("the previous version was evaluated from scratch: {reason}");
                 return self.rebuild(target, stats, reason);
             }
-            Data::Maintained(body) => body,
+            Data::Maintained(state) => state,
         };
         if inner.policy == UpdatePolicy::Conservative
             && let Some(reason) = first_removal(&path, &target.names(), &query.reads)
@@ -579,8 +702,9 @@ impl StandingQuery {
             return self.rebuild(target, stats, reason);
         }
         let budget = inner.fresh_work.max(MIN_BUDGET);
-        match self.update(body, target, &changed, budget, &mut stats) {
+        match self.update(state, target, &changed, budget, &mut stats) {
             Ok(next) => Ok(next),
+            Err(Stop::Matched) => unreachable!("only a probe stops at a match"),
             Err(Stop::Budget) => {
                 let reason = format!(
                     "the update's work exceeded its budget of {budget} units (the work of the \
@@ -600,104 +724,137 @@ impl StandingQuery {
 
     fn update(
         &self,
-        body: &Body,
+        old: &State,
         target: &Snapshot,
         changed: &Changed,
         budget: u64,
         stats: &mut StandingStats,
     ) -> std::result::Result<Self, Stop> {
         let inner = &self.inner;
-        let query = &inner.query;
-        let program = exec::plan(&query.stmt, &query.params)?;
-        let (matches, ret) = shape::operators(&program);
-        let names = target.names();
-        let old_view = HandleView {
-            state: inner.snapshot.state(),
-            names: &names,
-            directed: query.directed,
-        };
-        let new_view = HandleView {
-            state: target.state(),
-            names: &names,
-            directed: query.directed,
-        };
-        let old_cx = Cx {
-            view: &old_view,
-            params: &query.params,
-            program: Some(&program),
-        };
-        let new_cx = Cx {
-            view: &new_view,
-            params: &query.params,
-            program: Some(&program),
-        };
-        let ctx = context(query, &program, ret, names.clone());
         let mut work = Work {
             done: 0,
             budget,
             seeds: 0,
         };
-        let mut lost = Vec::new();
-        let mut gained = Vec::new();
-        let first = Search::new(
-            &old_cx,
-            &matches,
-            &query.steps,
-            ctx.slots,
-            ctx.width,
-            &mut work,
-        )
-        .delta(changed, &mut |key: MatchKey, row: &exec::Row| {
-            lost.push((key, row.clone()));
-            Ok(())
-        });
-        let searched = match first {
-            Ok(()) => Search::new(
-                &new_cx,
-                &matches,
-                &query.steps,
-                ctx.slots,
-                ctx.width,
-                &mut work,
-            )
-            .delta(changed, &mut |key: MatchKey, row: &exec::Row| {
-                gained.push((key, row.clone()));
-                Ok(())
-            }),
-            Err(e) => Err(e),
-        };
+        let moved = self.moved(old, target, changed, &mut work, stats);
         stats.work += work.done;
         stats.seeds += work.seeds;
-        searched?;
-        stats.delta_rows = (lost.len() + gained.len()) as u64;
-        let (body, moves) = body.update(&ctx, &old_cx, &new_cx, lost, gained)?;
-        stats.copied_blocks = moves.copies;
-        stats.affected_groups = moves.groups;
-        let (added, removed) = if query.page == (0, None) {
-            let normal = |rows: &[(state::OutKey, Values)]| -> Vec<Values> {
-                rows.iter().map(|(_, r)| state::normal(r, &names)).collect()
-            };
-            state::difference(&normal(&moves.removed), &normal(&moves.added))
-        } else {
-            let old = normal_rows(&self.inner.data, query.page, &names);
-            let new = normal_rows(&Data::Maintained(body.clone()), query.page, &names);
-            state::difference(&old, &new)
+        let (state, delta) = moved?;
+        let names = target.names();
+        let normal = |rows: &[state::Entry]| -> Vec<Values> {
+            rows.iter().map(|(_, r)| state::normal(r, &names)).collect()
         };
+        let (added, removed) = state::difference(&normal(&delta.lost), &normal(&delta.gained));
         stats.added_rows = added.len() as u64;
         stats.removed_rows = removed.len() as u64;
         Ok(StandingQuery {
             inner: Arc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 parent: Some(inner.id),
-                query: query.clone(),
+                query: inner.query.clone(),
                 snapshot: target.clone(),
                 policy: inner.policy,
-                data: Data::Maintained(body),
+                data: Data::Maintained(state),
                 delta: Some((added, removed)),
                 stats: stats.clone(),
                 fresh_work: inner.fresh_work,
             }),
         })
+    }
+
+    /// The state `old` moved to `target`, and the rows of the result that it lost and gained:
+    /// stage by stage, each with the rows that the one before lost and gained and with the
+    /// changed elements.
+    fn moved(
+        &self,
+        old: &State,
+        target: &Snapshot,
+        changed: &Changed,
+        work: &mut Work,
+        stats: &mut StandingStats,
+    ) -> std::result::Result<(State, Delta), Stop> {
+        let (source, query) = (&self.inner.snapshot, &self.inner.query);
+        let program = exec::plan(&query.stmt, &query.params)?;
+        let (kinds, names) = (program.kinds(), target.names());
+        let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
+        let views = [
+            HandleView::new(source, &before, &names),
+            HandleView::new(target, &after, &names),
+        ];
+        let [old_cx, new_cx] = views.each_ref().map(|view| Cx {
+            view,
+            params: &query.params,
+            program: Some(&program),
+        });
+        let union = shape::union(&program);
+        let planned = Planned::new(&program, union.as_ref(), &names, target.is_directed());
+        let clean = |v: &V| !touches(v, changed, &views[1]);
+        let touched = HashSet::new();
+        let mut state = State {
+            parts: Vec::with_capacity(old.parts.len()),
+            union: None,
+            pages: old.pages.clone(),
+        };
+        let mut result = Delta::default();
+        let mut rows = [Vec::new(), Vec::new()];
+        for (part, (stages, was)) in planned.parts.iter().zip(&old.parts).enumerate() {
+            let mut now: Vec<StageState> = Vec::with_capacity(stages.len());
+            // What the stage before lost and gained.
+            let mut delta = Delta::default();
+            for (k, ((stage, ctx), was)) in stages.iter().zip(was).enumerate() {
+                let mut sides = [&old_cx, &new_cx].map(|cx| Side {
+                    cx,
+                    found: Vec::new(),
+                });
+                let mut anchors = was.anchors.clone();
+                if let Some((_, before)) = k.checked_sub(1).map(|k| &stages[k]) {
+                    for (side, inputs) in sides.iter_mut().zip([&delta.lost, &delta.gained]) {
+                        let mut search = Search::new(side.cx, stage, changed, &touched, work);
+                        for input in inputs {
+                            search.all(Some(input.clone()), &mut |key, row| {
+                                side.found.push((key, row.clone()));
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    let copies = &mut stats.copied_blocks;
+                    let columns = &stage.anchors;
+                    state::move_anchors(&mut anchors, columns, &delta, &before.order, copies)?;
+                    let page = Page::new(&now[k - 1].body, before.ret);
+                    let untouched = Untouched::new(page, &delta.gained, &anchors);
+                    search::delta(&mut sides, stage, changed, Some(&untouched), work)?;
+                } else {
+                    search::delta(&mut sides, stage, changed, None, work)?;
+                }
+                let [lost, gained] = sides.map(|side| side.found);
+                stats.delta_rows += (lost.len() + gained.len()) as u64;
+                let (body, moves) = was.body.update(ctx, &old_cx, &new_cx, lost, gained)?;
+                stats.copied_blocks += moves.copies;
+                stats.affected_groups += moves.groups;
+                let pages = [&was.body, &body].map(|body| Page::new(body, ctx.ret));
+                delta = Delta::of(pages[0], pages[1], moves, &ctx.order, &clean)?;
+                now.push(StageState { anchors, body });
+            }
+            state.parts.push(now);
+            if planned.union.is_some() {
+                for (rows, entries) in rows.iter_mut().zip([&delta.lost, &delta.gained]) {
+                    rows.extend(entries.iter().map(|e| joined(part, e)));
+                }
+            } else {
+                result.lost.append(&mut delta.lost);
+                result.gained.append(&mut delta.gained);
+            }
+        }
+        if let (Some(ctx), Some(was)) = (&planned.union, &old.union) {
+            let [lost, gained] = rows;
+            let (body, moves) = was.update(ctx, &old_cx, &new_cx, lost, gained)?;
+            stats.copied_blocks += moves.copies;
+            stats.affected_groups += moves.groups;
+            let pages = [was, &body].map(|body| Page::new(body, ctx.ret));
+            result = Delta::of(pages[0], pages[1], moves, &ctx.order, &clean)?;
+            state.union = Some(body);
+        }
+        Ok((state, result))
     }
 
     fn rebuild(&self, target: &Snapshot, mut stats: StandingStats, reason: String) -> Result<Self> {
@@ -713,8 +870,8 @@ impl StandingQuery {
         stats.copied_blocks = 0;
         stats.affected_groups = 0;
         let names = target.names();
-        let old = normal_rows(&inner.data, inner.query.page, &names);
-        let new = normal_rows(&data, inner.query.page, &names);
+        let old = normal_rows(&inner.data, &names);
+        let new = normal_rows(&data, &names);
         let (added, removed) = state::difference(&old, &new);
         stats.added_rows = added.len() as u64;
         stats.removed_rows = removed.len() as u64;
@@ -772,8 +929,8 @@ impl StandingQuery {
         {
             (removed.clone(), added.clone())
         } else {
-            let old = normal_rows(&a.data, a.query.page, &names);
-            let new = normal_rows(&b.data, b.query.page, &names);
+            let old = normal_rows(&a.data, &names);
+            let new = normal_rows(&b.data, &names);
             state::difference(&old, &new)
         };
         let values = |rows: Vec<Values>| -> Vec<Vec<Value>> {
@@ -807,7 +964,7 @@ impl StandingQuery {
     /// `O(log n)` to reach a `SKIP`).
     pub fn result(&self) -> QueryResult {
         let names = self.inner.snapshot.names();
-        let rows = page_rows(&self.inner.data, self.inner.query.page)
+        let rows = page_rows(&self.inner.data)
             .iter()
             .map(|r| r.iter().map(|v| state::output(v, &names)).collect())
             .collect();
@@ -817,14 +974,10 @@ impl StandingQuery {
         }
     }
 
-    /// Number of rows of the result. `O(1)`.
+    /// Number of rows of the result. `O(1)` (for each part of a `UNION ALL`).
     pub fn row_count(&self) -> usize {
         match &self.inner.data {
-            Data::Maintained(body) => {
-                let (skip, limit) = self.inner.query.page;
-                let n = body.out.len().saturating_sub(skip);
-                limit.map_or(n, |l| n.min(l))
-            }
+            Data::Maintained(state) => state.pages().map(|page| page.len()).sum(),
             Data::Recomputed { rows, .. } => rows.len(),
         }
     }
@@ -862,13 +1015,7 @@ impl StandingQuery {
                 query: inner.query.clone(),
                 snapshot: inner.snapshot.clone(),
                 policy,
-                data: match &inner.data {
-                    Data::Maintained(body) => Data::Maintained(body.clone()),
-                    Data::Recomputed { rows, reason } => Data::Recomputed {
-                        rows: rows.clone(),
-                        reason: reason.clone(),
-                    },
-                },
+                data: inner.data.clone(),
                 delta: inner.delta.clone(),
                 stats: inner.stats.clone(),
                 fresh_work: inner.fresh_work,
@@ -908,30 +1055,41 @@ impl StandingQuery {
     pub fn shared_rows(&self, other: &StandingQuery) -> (usize, usize) {
         match (&self.inner.data, &other.inner.data) {
             (Data::Maintained(a), Data::Maintained(b)) => {
-                let (total, shared) = a.out.shared_nodes(&b.out);
-                (shared, total)
+                let nodes = a.bodies().zip(b.bodies());
+                let nodes = nodes.map(|(a, b)| a.out.shared_nodes(&b.out));
+                nodes.fold((0, 0), |(shared, total), (t, s)| (shared + s, total + t))
             }
             _ => (0, 0),
         }
     }
 }
 
-/// The rows of the page of a result.
-fn page_rows(data: &Data, page: (usize, Option<usize>)) -> Vec<Values> {
+/// Whether the query may read something of an element in `v` that changed: a relationship leads
+/// to its two nodes.
+fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
+    match v {
+        V::Node(n) => changed.node(*n),
+        V::Edge(a, b) => changed.node(*a) || changed.node(*b) || changed.edge(view.key(*a, *b)),
+        V::List(items) => items.iter().any(|x| touches(x, changed, view)),
+        V::Map(map) => map.values().any(|x| touches(x, changed, view)),
+        _ => false,
+    }
+}
+
+/// The rows of a result.
+fn page_rows(data: &Data) -> Vec<Values> {
     match data {
-        Data::Maintained(body) => body
-            .out
-            .iter_from(page.0)
-            .take(page.1.unwrap_or(usize::MAX))
-            .map(|(_, v)| v.clone())
-            .collect(),
+        Data::Maintained(state) => {
+            let rows = state.pages().flat_map(|page| page.rows());
+            rows.map(|(_, values)| values.clone()).collect()
+        }
         Data::Recomputed { rows, .. } => rows.clone(),
     }
 }
 
 /// [`page_rows`] in output form, comparable across kinds of result.
-fn normal_rows(data: &Data, page: (usize, Option<usize>), names: &NamesView) -> Vec<Values> {
-    page_rows(data, page)
+fn normal_rows(data: &Data, names: &NamesView) -> Vec<Values> {
+    page_rows(data)
         .iter()
         .map(|r| state::normal(r, names))
         .collect()

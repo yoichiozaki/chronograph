@@ -1,13 +1,7 @@
-//! The standing matcher: finds the matches of a query's `MATCH` clauses together with their
-//! keys, either all of them (a build) or those that involve a changed element (an update), and
-//! checks every candidate exactly as the query's own matcher does, in the same order.
-//!
-//! **Keys.** A query enumerates matches depth first: the nodes of a pattern's start in ID
-//! order, the neighbors of an edge step in ID order (on a directed graph, `Both` takes the
-//! outgoing arc before the incoming one), the clauses one inside the other. A match's *key*
-//! lists, step by step, the node each step chose (and for `Both` on a directed graph whether
-//! the edge was incoming), so comparing keys by node ID reproduces the query's order exactly,
-//! on every version: handles are lineage-wide.
+//! The standing matcher: finds the matches of a stage (see [`super::shape`]) with their keys, either
+//! all that go on from a row (a build, and the rows that the stage before gained or lost) or
+//! those that involve a changed element (an update), and checks every candidate exactly as the
+//! query's own matcher does, in the same order.
 //!
 //! **Delta queries.** A match whose elements did not change between two versions exists in
 //! both or in neither, with the same values. The others are found from the changes, as in
@@ -22,26 +16,39 @@
 //! evaluated on exactly the partial matches the query itself evaluates it on, so an update
 //! raises an error exactly when a fresh evaluation of the target does. Run on the previous
 //! version this finds the matches lost, on the target the matches gained.
+//!
+//! The other constructs fit in as follows.
+//!
+//! * A **variable-length relationship** binds its edges, and its nodes in between only if a
+//!   variable holds the trail: only then can the query read them. A changed edge is a seed at every
+//!   place of a trail, after the unchanged trails that lead to it and before all its extensions; a
+//!   changed node is one at the end of the unchanged trails to it, or if the trail is held, within.
+//! * What the search back from the seed does not fix (an `UNWIND`, clauses that the seed is not
+//!   connected to) is free in the forced run, but takes only what did not change.
+//! * An **`OPTIONAL MATCH`** without a match goes on with a row of nulls. Its steps are seeds like
+//!   any other. Besides, a prefix goes from a match to the row of nulls or back if the clause matched
+//!   something that changed after it, and nothing that did not: the prefixes with changed matches
+//!   are noted, and tested once both versions are searched.
+//! * A **later stage** goes on from the rows of the one before. Those that this gained or lost are
+//!   run through the stage as a whole. The other ones hold only unchanged elements, and a search
+//!   back that ends at one of their columns finds the rows by an index of the nodes there.
 
-use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::super::eval::{Cx, Scope};
-use super::super::exec::{MatchOp, Row};
-use super::super::matcher::{Condition, Step, type_fits};
+use super::super::exec::{self, ProjectOp, Row, UnwindOp};
+use super::super::matcher::{Condition, type_fits};
+use super::super::seek::Found;
 use super::super::syntax::{Dir, Expr, NodePat, RelPat};
 use super::super::value::{Slots, V, equal, err, has_label};
 use super::super::view::GraphView;
-use super::shape::StepInfo;
+use super::keys::{END, MatchKey, OutKey, Values};
+use super::shape::{Instr, NodeStep, Place, RelStep, Stage};
+use super::state::Untouched;
 use super::view::HandleView;
 use crate::attrs::Attrs;
 use crate::error::Error;
-use crate::symbols::NamesView;
-
-/// The position of a match in the order the query enumerates matches (see the module
-/// documentation): node handles, and direction bits where [`KeyOrder`] says so.
-pub(crate) type MatchKey = Arc<[u32]>;
 
 /// Why a search stopped early.
 pub(crate) enum Stop {
@@ -49,6 +56,8 @@ pub(crate) enum Stop {
     Fail(Error),
     /// The update spent its work budget.
     Budget,
+    /// The clause in question has a match (see [`Search::matches_unchanged`]).
+    Matched,
 }
 
 impl From<Error> for Stop {
@@ -58,47 +67,6 @@ impl From<Error> for Stop {
 }
 
 pub(crate) type Res<T> = std::result::Result<T, Stop>;
-
-/// Compares match keys: node handles by their IDs, direction bits as numbers.
-#[derive(Clone)]
-pub(crate) struct KeyOrder {
-    pub(crate) names: NamesView,
-    /// For every part of a key, whether it is a direction bit.
-    pub(crate) bits: Arc<[bool]>,
-}
-
-impl KeyOrder {
-    /// The layout of the keys of `steps`.
-    pub(crate) fn new(names: NamesView, steps: &[StepInfo]) -> Self {
-        let mut bits = Vec::new();
-        for s in steps {
-            if s.expand || s.new_node {
-                bits.push(false);
-            }
-            if s.bit {
-                bits.push(true);
-            }
-        }
-        KeyOrder {
-            names,
-            bits: bits.into(),
-        }
-    }
-
-    pub(crate) fn cmp(&self, a: &[u32], b: &[u32]) -> Ordering {
-        for (i, (x, y)) in a.iter().zip(b).enumerate() {
-            let o = if self.bits[i] || x == y {
-                x.cmp(y)
-            } else {
-                self.names.get(*x).cmp(self.names.get(*y))
-            };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        a.len().cmp(&b.len())
-    }
-}
 
 /// The elements whose state, as far as the query reads it, differs between the two versions of
 /// an update (sorted, so that searches run in a fixed order).
@@ -125,6 +93,10 @@ impl Changed {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty()
+    }
+
     pub(crate) fn node(&self, h: u32) -> bool {
         self.node_set.contains(&h)
     }
@@ -142,67 +114,138 @@ pub(crate) struct Work {
     pub(crate) seeds: u64,
 }
 
-/// A step's candidate fixed by a prefix or a seed.
-#[derive(Clone, Copy)]
-enum Forced {
+/// A relationship of a trail: the node after it and the edge `(tail, head)`.
+type Hop = (u32, (u32, u32));
+
+/// What an instruction chooses.
+#[derive(Clone, Debug)]
+enum Choice {
     Node(u32),
-    /// The next node and the edge `(tail, head)`.
-    Edge(u32, (u32, u32)),
+    /// The next node and the edge to it.
+    Edge(Hop),
+    /// The trail of a variable-length relationship, or its first hops if it may go on (`true`).
+    Trail(Arc<[Hop]>, bool),
+    /// An element of an `UNWIND`.
+    Element(u32),
+    /// Whether an `OPTIONAL MATCH` matches.
+    Matched(bool),
 }
 
 /// One operation of the search for the unchanged prefixes of a seed.
 #[derive(Clone, Copy, Debug)]
 enum BackOp {
-    /// Bind the node position to every unchanged node.
-    Scan(usize),
-    /// Bind edge position `t` from the bound end (its start if `from_src`), and the other end.
+    /// Bind the relationship of step `t` from the bound end (its start if `from_src`), and the
+    /// other end.
     Extend { t: usize, from_src: bool },
-    /// Bind edge position `t` between its two bound ends.
+    /// Bind the relationship of step `t` between its two bound ends.
     Check(usize),
 }
 
-/// The order in which the prefix of seed step `s` is searched: from the nodes the seed fixes
-/// along the edges, scanning a node only where no edge leads (patterns not connected to the
-/// seed).
-fn back_plan(steps: &[StepInfo], s: usize) -> Vec<BackOp> {
-    let mut assigned: HashSet<usize> = HashSet::new();
-    if steps[s].expand {
-        assigned.insert(steps[s].src);
-        if !steps[s].new_node {
-            assigned.insert(steps[s].node_pos);
+/// How the unchanged prefixes of the seeds at a step are searched: from the nodes the seed fixes
+/// along the relationships of the steps before.
+struct Back {
+    ops: Vec<BackOp>,
+    /// The `OPTIONAL MATCH`es that are sure to have matched, as they bind one of these nodes.
+    matched: Vec<usize>,
+}
+
+impl Back {
+    fn new(stage: &Stage<'_, '_>, s: usize) -> Back {
+        let optional = |k: usize| matches!(&stage.code[k], Instr::Clause { op, .. } if op.optional);
+        let seed = stage.step(s);
+        let mut known: Vec<Place> = Vec::new();
+        let mut matched: Vec<usize> = Vec::new();
+        let sure = |k: usize, matched: &[usize]| !optional(k) || matched.contains(&k);
+        let learn = |place: Place, known: &mut Vec<Place>, matched: &mut Vec<usize>| {
+            if let Place::Step(t) = place {
+                let clause = stage.step(t).clause;
+                if !sure(clause, matched) {
+                    matched.push(clause);
+                }
+            }
+            known.push(place);
+        };
+        if optional(seed.clause) {
+            matched.push(seed.clause);
         }
-    }
-    let mut edges: Vec<usize> = (0..s).filter(|&t| steps[t].expand).collect();
-    let nodes: Vec<usize> = (0..s).filter(|&p| steps[p].new_node).collect();
-    let mut ops = Vec::new();
-    loop {
-        let ends = |t: usize| (steps[t].src, steps[t].node_pos);
-        if let Some(i) = edges.iter().position(|&t| {
-            let (a, b) = ends(t);
-            assigned.contains(&a) && assigned.contains(&b)
-        }) {
-            ops.push(BackOp::Check(edges.remove(i)));
-            continue;
+        if let Some(rel) = &seed.rel {
+            learn(rel.src, &mut known, &mut matched);
+            // (A trail may go on from the seed, to any end.)
+            if !seed.new && rel.pat.hops.is_none() {
+                learn(seed.place, &mut known, &mut matched);
+            }
         }
-        if let Some(i) = edges.iter().position(|&t| {
-            let (a, b) = ends(t);
-            assigned.contains(&a) || assigned.contains(&b)
-        }) {
-            let t = edges.remove(i);
-            let (a, b) = ends(t);
-            let from_src = assigned.contains(&a);
-            assigned.insert(if from_src { b } else { a });
+        // The relationships before the seed with where their ends come from.
+        let mut edges: Vec<(usize, Place, Place, bool)> = Vec::new();
+        for (t, instr) in stage.code[..s].iter().enumerate() {
+            if let Instr::Node(step) = instr
+                && let Some(rel) = &step.rel
+            {
+                edges.push((t, rel.src, step.place, rel.pat.hops.is_some()));
+            }
+        }
+        let mut ops = Vec::new();
+        loop {
+            // (A computed value says nothing about the row that it comes from.)
+            let knows = |p: Place| p != Place::Value && known.contains(&p);
+            let usable = |t: usize| sure(stage.step(t).clause, &matched);
+            if let Some(i) = edges
+                .iter()
+                .position(|&(t, a, b, _)| usable(t) && knows(a) && knows(b))
+            {
+                let (t, _, _, trail) = edges.remove(i);
+                // (The forced run finds the trails between two nodes.)
+                if !trail {
+                    ops.push(BackOp::Check(t));
+                }
+                continue;
+            }
+            let Some(i) = edges.iter().position(|&(t, a, b, _)| {
+                usable(t) && a != Place::Value && b != Place::Value && (knows(a) || knows(b))
+            }) else {
+                break;
+            };
+            let (t, a, b, _) = edges.remove(i);
+            let from_src = knows(a);
+            learn(if from_src { b } else { a }, &mut known, &mut matched);
             ops.push(BackOp::Extend { t, from_src });
-            continue;
         }
-        if let Some(&p) = nodes.iter().find(|p| !assigned.contains(p)) {
-            assigned.insert(p);
-            ops.push(BackOp::Scan(p));
-            continue;
-        }
-        break;
+        Back { ops, matched }
     }
-    ops
+}
+
+/// What the search back from a seed has bound.
+struct Fixed {
+    /// Relationships, by the instruction of their step.
+    choices: Vec<Option<Choice>>,
+    /// Nodes, by the instruction that binds them first, and by the column.
+    nodes: Vec<Option<u32>>,
+    columns: Vec<Option<u32>>,
+}
+
+impl Fixed {
+    fn node(&self, place: Place) -> Option<u32> {
+        match place {
+            Place::Step(t) => self.nodes[t],
+            Place::Column(c) => self.columns[c],
+            Place::Value => None,
+        }
+    }
+
+    fn set(&mut self, place: Place, node: Option<u32>) {
+        match place {
+            Place::Step(t) => self.nodes[t] = node,
+            Place::Column(c) => self.columns[c] = node,
+            Place::Value => {}
+        }
+    }
+}
+
+/// The match so far at the start of an `OPTIONAL MATCH`: its key, and what leads to it again.
+pub(crate) struct Prefix {
+    key: MatchKey,
+    input: Option<(Arc<OutKey>, Values)>,
+    path: Vec<Option<Choice>>,
 }
 
 /// Binds `slot` to `value` in `row`, or checks it against an earlier binding (as the query
@@ -220,44 +263,93 @@ fn bind(row: &mut Row, slot: Option<usize>, value: V) -> Option<Option<V>> {
     }
 }
 
+/// Undoes a [`bind`] that gave `previous`.
+fn unbind(row: &mut Row, slot: Option<usize>, previous: Option<V>) {
+    if let (Some(s), None) = (slot, previous) {
+        row[s] = None;
+    }
+}
+
+/// The ways in which a relationship in the direction `dir` can go along `edge`: from which node
+/// to which.
+fn ways(view: &HandleView<'_>, edge: (u32, u32), dir: Dir) -> Vec<(u32, u32)> {
+    let back = (edge.1, edge.0);
+    match dir {
+        Dir::Out if view.directed => vec![edge],
+        Dir::In if view.directed => vec![back],
+        _ if edge.0 == edge.1 => vec![edge],
+        _ => vec![edge, back],
+    }
+}
+
 /// Finds matches on one version (see the module documentation).
-pub(crate) struct Search<'s, 'a, 'q> {
-    pub(crate) cx: &'s Cx<'a, HandleView<'a>>,
-    pub(crate) matches: &'s [&'s MatchOp<'q>],
-    pub(crate) steps: &'s [StepInfo],
-    pub(crate) slots: &'s Slots,
-    pub(crate) width: usize,
-    pub(crate) work: &'s mut Work,
+pub(crate) struct Search<'s, 'a, 'p, 'q> {
+    cx: &'s Cx<'a, HandleView<'a>>,
+    stage: &'s Stage<'p, 'q>,
+    changed: &'s Changed,
+    /// The prefixes of the `OPTIONAL MATCH`es after which these have a changed match.
+    touched: &'s HashSet<MatchKey>,
+    work: &'s mut Work,
+    /// The row that the match goes on from.
+    input: Option<(Arc<OutKey>, Values)>,
+    /// The key so far.
+    choices: Vec<u32>,
+    /// The edges bound so far, by the instruction of their clause.
     used: HashSet<(usize, (u32, u32))>,
-    nodes: Vec<u32>,
-    edges: Vec<(u32, u32)>,
-    forced: Vec<Option<Forced>>,
+    /// What the instructions so far chose, while an `OPTIONAL MATCH` is watched.
+    path: Vec<Option<Choice>>,
+    /// What instructions must choose.
+    forced: Vec<Option<Choice>>,
+    /// The nodes that relationships must lead to, by instruction.
+    ends: Vec<Option<u32>>,
+    /// Instructions before this one may choose only what did not change.
+    clean: usize,
+    /// By the instruction of each `OPTIONAL MATCH`: where its choices start, and whether it has
+    /// matched.
+    starts: Vec<usize>,
+    matched: Vec<bool>,
+    /// The `OPTIONAL MATCH` whose prefixes are noted when it matches.
+    watched: Option<usize>,
+    /// The one of which only the first match is wanted.
+    probed: Option<usize>,
+    noted: Vec<Prefix>,
+    noted_keys: HashSet<MatchKey>,
 }
 
 /// Receives every match found, with its key and row.
 pub(crate) type Emit<'e> = dyn FnMut(MatchKey, &Row) -> Res<()> + 'e;
 
-impl<'s, 'a, 'q> Search<'s, 'a, 'q> {
+/// Receives a trail: where it ends and its hops.
+type OnTrail<'e, S> = dyn FnMut(&mut S, u32, &[Hop]) -> Res<()> + 'e;
+
+impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     pub(crate) fn new(
         cx: &'s Cx<'a, HandleView<'a>>,
-        matches: &'s [&'s MatchOp<'q>],
-        steps: &'s [StepInfo],
-        slots: &'s Slots,
-        width: usize,
+        stage: &'s Stage<'p, 'q>,
+        changed: &'s Changed,
+        touched: &'s HashSet<MatchKey>,
         work: &'s mut Work,
     ) -> Self {
-        let n = steps.len();
+        let n = stage.code.len();
         Search {
             cx,
-            matches,
-            steps,
-            slots,
-            width,
+            stage,
+            changed,
+            touched,
             work,
+            input: None,
+            choices: Vec::new(),
             used: HashSet::new(),
-            nodes: vec![0; n],
-            edges: vec![(0, 0); n],
+            path: vec![None; n],
             forced: vec![None; n],
+            ends: vec![None; n],
+            clean: 0,
+            starts: vec![0; n],
+            matched: vec![false; n],
+            watched: None,
+            probed: None,
+            noted: Vec::new(),
+            noted_keys: HashSet::new(),
         }
     }
 
@@ -270,413 +362,869 @@ impl<'s, 'a, 'q> Search<'s, 'a, 'q> {
         Ok(())
     }
 
-    /// Every match of the query.
-    pub(crate) fn all(&mut self, emit: &mut Emit<'_>) -> Res<()> {
-        self.forced.iter_mut().for_each(|f| *f = None);
-        let mut row: Row = vec![None; self.width];
+    /// Every match that goes on from `input`, a row of the stage before (`None` in the first
+    /// stage), through what is forced.
+    pub(crate) fn all(
+        &mut self,
+        input: Option<(Arc<OutKey>, Values)>,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let columns = match &input {
+            Some((_, values)) => values[..self.stage.columns].to_vec(),
+            None => Vec::new(),
+        };
+        self.input = input;
+        self.choices.clear();
+        self.used.clear();
+        let mut row = exec::into_row(columns, self.stage.width);
         self.advance(0, 0, &mut row, emit)
     }
 
-    /// Every match that binds a changed element.
-    pub(crate) fn delta(&mut self, changed: &Changed, emit: &mut Emit<'_>) -> Res<()> {
-        let view = self.cx.view;
-        for s in 0..self.steps.len() {
-            let info = self.steps[s].clone();
-            if !info.expand && !info.new_node {
-                continue;
+    /// Every match whose first changed element is bound by the clause at `k`, from the rows
+    /// `inputs`. The prefixes after which an `OPTIONAL MATCH` there matched are noted.
+    fn clause_delta(
+        &mut self,
+        k: usize,
+        inputs: Option<&Untouched<'_>>,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let Instr::Clause { op, next, .. } = &self.stage.code[k] else {
+            unreachable!("a clause starts with its instruction")
+        };
+        self.watched = op.optional.then_some(k);
+        for s in k + 1..*next {
+            if let Instr::Node(step) = &self.stage.code[s] {
+                self.step_delta(s, step, inputs, emit)?;
             }
-            let plan = back_plan(self.steps, s);
-            if !info.expand {
+        }
+        self.watched = None;
+        Ok(())
+    }
+
+    /// Every match whose first changed element is bound by step `s`.
+    fn step_delta(
+        &mut self,
+        s: usize,
+        step: &'s NodeStep<'p, 'q>,
+        inputs: Option<&Untouched<'_>>,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let (view, changed) = (self.cx.view, self.changed);
+        let back = Back::new(self.stage, s);
+        let Some(rel) = &step.rel else {
+            if step.new {
                 for &h in &changed.nodes {
                     if view.has_node(h) {
-                        self.seed(s, &plan, Forced::Node(h), None, changed, emit)?;
+                        self.seed(s, &back, Choice::Node(h), None, inputs, emit)?;
                     }
                 }
+            }
+            return Ok(());
+        };
+        // Changed edges, in every orientation the step's direction allows.
+        for &(a, b) in &changed.edges {
+            if view.edge_weight(a, b).is_none() {
                 continue;
             }
-            // Changed edges, in every orientation the step's direction allows.
-            for &(a, b) in &changed.edges {
-                if view.edge_weight(a, b).is_none() {
-                    continue;
-                }
-                let edge = view.edge(a, b);
-                let mut seed = |me: &mut Self, cur: u32, next: u32| {
-                    me.seed(s, &plan, Forced::Edge(next, edge), Some(cur), changed, emit)
-                };
-                let (tail, head) = edge;
-                if !view.directed {
-                    seed(self, tail, head)?;
-                    if tail != head {
-                        seed(self, head, tail)?;
-                    }
-                    continue;
-                }
-                match info.dir {
-                    Dir::Out => seed(self, tail, head)?,
-                    Dir::In => seed(self, head, tail)?,
-                    Dir::Both => {
-                        seed(self, tail, head)?;
-                        if tail != head {
-                            seed(self, head, tail)?;
-                        }
-                    }
+            let edge = view.edge(a, b);
+            for (cur, next) in ways(view, edge, rel.pat.dir) {
+                if rel.pat.hops.is_none() {
+                    self.seed(
+                        s,
+                        &back,
+                        Choice::Edge((next, edge)),
+                        Some(cur),
+                        inputs,
+                        emit,
+                    )?;
+                } else {
+                    self.trail_seed(s, &back, (cur, next, edge), inputs, emit)?;
                 }
             }
-            // Changed nodes that the step binds for the first time, reached through unchanged
-            // edges (changed ones are seeds above).
-            if info.new_node {
-                for &w in &changed.nodes {
-                    if !view.has_node(w) {
+        }
+        // Changed nodes that the step binds for the first time, reached through unchanged
+        // edges (changed ones are seeds above).
+        let from = HandleView::reverse(rel.pat.dir);
+        if let Some((min, max)) = rel.pat.hops {
+            let held = rel.slot.is_some();
+            let min = if held { 1 } else { min.max(1) };
+            if !step.new && !held {
+                return Ok(());
+            }
+            for &w in &changed.nodes {
+                if !view.has_node(w) {
+                    continue;
+                }
+                self.trails(s, w, from, (min, max), &mut |me, start, hops| {
+                    let trail = Choice::Trail(turned(w, hops).into(), held);
+                    me.seed(s, &back, trail, Some(start), inputs, emit)
+                })?;
+            }
+            return Ok(());
+        }
+        if step.new {
+            for &w in &changed.nodes {
+                if !view.has_node(w) {
+                    continue;
+                }
+                for (cur, edge) in view.neighbors(w, from) {
+                    if changed.edge(view.key(edge.0, edge.1)) {
                         continue;
                     }
-                    for (cur, edge) in view.neighbors(w, HandleView::reverse(info.dir)) {
-                        if changed.edge(view.key(edge.0, edge.1)) {
-                            continue;
-                        }
-                        self.seed(s, &plan, Forced::Edge(w, edge), Some(cur), changed, emit)?;
-                    }
+                    self.seed(s, &back, Choice::Edge((w, edge)), Some(cur), inputs, emit)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// The matches in which the changed `edge` is the first one of the trail of step `s`: after
+    /// every unchanged trail to `cur`.
+    fn trail_seed(
+        &mut self,
+        s: usize,
+        back: &Back,
+        (cur, next, edge): (u32, u32, (u32, u32)),
+        inputs: Option<&Untouched<'_>>,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let rel = self.stage.step(s).rel.as_ref().expect("a relationship");
+        let (_, max) = rel.pat.hops.expect("a variable length");
+        // (If the trail is held, the match binds `cur`.)
+        let held = rel.slot.is_some();
+        if max == Some(0) || held && self.changed.node(cur) || !self.edge_type_fits(rel.pat, edge) {
+            return Ok(());
+        }
+        let before = (0, max.map(|max| max - 1));
+        let from = HandleView::reverse(rel.pat.dir);
+        self.trails(s, cur, from, before, &mut |me, start, hops| {
+            let mut hops = turned(cur, hops);
+            hops.push((next, edge));
+            me.seed(
+                s,
+                back,
+                Choice::Trail(hops.into(), true),
+                Some(start),
+                inputs,
+                emit,
+            )
+        })
+    }
+
+    /// The trails of unchanged edges that the relationship of step `t` can take from `from` in the
+    /// direction `dir`, with a number of hops between those given.
+    fn trails(
+        &mut self,
+        t: usize,
+        from: u32,
+        dir: Dir,
+        (min, max): (u64, Option<u64>),
+        visit: &mut OnTrail<'_, Self>,
+    ) -> Res<()> {
+        let (view, changed) = (self.cx.view, self.changed);
+        let rel = self.stage.step(t).rel.as_ref().expect("a relationship");
+        let held = rel.slot.is_some();
+        let mut hops: Vec<Hop> = Vec::new();
+        let mut open: Vec<std::vec::IntoIter<Hop>> = Vec::new();
+        let mut end = Some(from);
+        loop {
+            if let Some(v) = end.take() {
+                if hops.len() as u64 >= min {
+                    visit(self, v, &hops)?;
+                }
+                if max.is_none_or(|max| (hops.len() as u64) < max) {
+                    open.push(view.neighbors(v, dir).into_iter());
+                } else {
+                    hops.pop();
+                }
+            }
+            let Some(next) = open.last_mut() else {
+                return Ok(());
+            };
+            let Some((v, edge)) = next.next() else {
+                open.pop();
+                hops.pop();
+                continue;
+            };
+            self.tick()?;
+            if changed.edge(view.key(edge.0, edge.1))
+                || held && changed.node(v)
+                || hops.iter().any(|(_, e)| *e == edge)
+                || !self.edge_type_fits(rel.pat, edge)
+            {
+                continue;
+            }
+            hops.push((v, edge));
+            end = Some(v);
+        }
+    }
+
     /// Runs the query through every unchanged prefix of `seed` at step `s` (`cur`: the node
-    /// an edge step starts from).
+    /// that its relationship starts from).
     fn seed(
         &mut self,
         s: usize,
-        plan: &[BackOp],
-        seed: Forced,
+        back: &Back,
+        seed: Choice,
         cur: Option<u32>,
-        changed: &Changed,
+        inputs: Option<&Untouched<'_>>,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
         self.work.seeds += 1;
         self.tick()?;
-        let n = self.steps.len();
-        let mut nodes: Vec<Option<u32>> = vec![None; n];
-        let mut edges: Vec<Option<(u32, u32)>> = vec![None; n];
-        if let (Some(cur), Forced::Edge(next, _)) = (cur, seed) {
-            let info = &self.steps[s];
+        let n = self.stage.code.len();
+        let mut fixed = Fixed {
+            choices: vec![None; n],
+            nodes: vec![None; n],
+            columns: vec![None; self.stage.columns],
+        };
+        let step = self.stage.step(s);
+        if let (Some(cur), Some(rel)) = (cur, &step.rel) {
             // The nodes the seed fixes before step s must be unchanged: otherwise the match's
             // first changed step comes earlier, and is that step's seed.
-            if changed.node(cur) {
+            if self.changed.node(cur) {
                 return Ok(());
             }
-            nodes[info.src] = Some(cur);
-            if !info.new_node {
-                if changed.node(next) || nodes[info.node_pos].is_some_and(|x| x != next) {
+            fixed.set(rel.src, Some(cur));
+            if let Choice::Edge((next, _)) = &seed
+                && !step.new
+            {
+                if self.changed.node(*next) || fixed.node(step.place).is_some_and(|x| x != *next) {
                     return Ok(());
                 }
-                nodes[info.node_pos] = Some(next);
+                fixed.set(step.place, Some(*next));
             }
         }
-        self.prefixes(s, plan, 0, &mut nodes, &mut edges, seed, changed, emit)
+        self.prefixes(s, back, 0, &mut fixed, &seed, inputs, emit)
     }
 
-    /// Searches the unchanged prefixes of step `s` (operation `i` of `plan` onwards), and
-    /// replays the query through each one found.
+    /// Searches the unchanged prefixes of step `s` (operation `i` of `back` onwards), and runs the
+    /// query through each one found.
     #[allow(clippy::too_many_arguments)]
     fn prefixes(
         &mut self,
         s: usize,
-        plan: &[BackOp],
+        back: &Back,
         i: usize,
-        nodes: &mut Vec<Option<u32>>,
-        edges: &mut Vec<Option<(u32, u32)>>,
-        seed: Forced,
-        changed: &Changed,
+        fixed: &mut Fixed,
+        seed: &Choice,
+        inputs: Option<&Untouched<'_>>,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
-        let cx = self.cx;
-        let view = cx.view;
-        let Some(&op) = plan.get(i) else {
-            return self.replay(s, nodes, edges, seed, emit);
+        let view = self.cx.view;
+        let Some(&op) = back.ops.get(i) else {
+            return self.forced_run(s, back, fixed, seed, inputs, emit);
         };
-        match op {
-            BackOp::Scan(p) => {
-                for v in view.nodes() {
-                    self.tick()?;
-                    if changed.node(v) || !self.labels_fit(p, v) {
-                        continue;
-                    }
-                    nodes[p] = Some(v);
-                    let r = self.prefixes(s, plan, i + 1, nodes, edges, seed, changed, emit);
-                    nodes[p] = None;
+        let (BackOp::Extend { t, .. } | BackOp::Check(t)) = op;
+        let step = self.stage.step(t);
+        let rel = step.rel.as_ref().expect("a relationship");
+        let BackOp::Extend { from_src, .. } = op else {
+            let ends = (fixed.node(rel.src), fixed.node(step.place));
+            let (Some(a), Some(b)) = ends else {
+                unreachable!("a checked relationship has bound ends")
+            };
+            for (next, edge) in self.between(a, b, rel.pat.dir) {
+                self.tick()?;
+                if self.edge_usable(t, edge, fixed) {
+                    fixed.choices[t] = Some(Choice::Edge((next, edge)));
+                    let r = self.prefixes(s, back, i + 1, fixed, seed, inputs, emit);
+                    fixed.choices[t] = None;
                     r?;
                 }
             }
-            BackOp::Extend { t, from_src } => {
-                let info = &self.steps[t];
-                let (from, to) = if from_src {
-                    (info.src, info.node_pos)
+            return Ok(());
+        };
+        let (from, to, dir) = if from_src {
+            (rel.src, step.place, rel.pat.dir)
+        } else {
+            (step.place, rel.src, HandleView::reverse(rel.pat.dir))
+        };
+        let start = fixed
+            .node(from)
+            .expect("an extension starts from a bound node");
+        if let Some(hops) = rel.pat.hops {
+            return self.trails(t, start, dir, hops, &mut |me, end, hops| {
+                if me.changed.node(end) || !me.labels_fit(to, end) {
+                    return Ok(());
+                }
+                let trail = if from_src {
+                    hops.to_vec()
                 } else {
-                    (info.node_pos, info.src)
+                    turned(start, hops)
                 };
-                let dir = if from_src {
-                    info.dir
-                } else {
-                    HandleView::reverse(info.dir)
-                };
-                let start = nodes[from].expect("an extension starts from a bound node");
-                for (n, edge) in view.neighbors(start, dir) {
-                    self.tick()?;
-                    if !self.edge_usable(t, edge, edges, changed) {
-                        continue;
-                    }
-                    let fresh = match nodes[to] {
-                        Some(x) if x != n => continue,
-                        Some(_) => false,
-                        None => {
-                            if changed.node(n) || !self.labels_fit(to, n) {
-                                continue;
-                            }
-                            nodes[to] = Some(n);
-                            true
-                        }
-                    };
-                    edges[t] = Some(edge);
-                    let r = self.prefixes(s, plan, i + 1, nodes, edges, seed, changed, emit);
-                    edges[t] = None;
-                    if fresh {
-                        nodes[to] = None;
-                    }
-                    r?;
+                fixed.set(to, Some(end));
+                fixed.choices[t] = Some(Choice::Trail(trail.into(), false));
+                let r = me.prefixes(s, back, i + 1, fixed, seed, inputs, emit);
+                fixed.choices[t] = None;
+                fixed.set(to, None);
+                r
+            });
+        }
+        for (n, edge) in view.neighbors(start, dir) {
+            self.tick()?;
+            if !self.edge_usable(t, edge, fixed) || self.changed.node(n) || !self.labels_fit(to, n)
+            {
+                continue;
+            }
+            // (The relationship leads to the later one of its two nodes.)
+            let next = if from_src { n } else { start };
+            fixed.set(to, Some(n));
+            fixed.choices[t] = Some(Choice::Edge((next, edge)));
+            let r = self.prefixes(s, back, i + 1, fixed, seed, inputs, emit);
+            fixed.choices[t] = None;
+            fixed.set(to, None);
+            r?;
+        }
+        Ok(())
+    }
+
+    /// The relationships from `a` to `b`.
+    fn between(&self, a: u32, b: u32, dir: Dir) -> Vec<Hop> {
+        let view = self.cx.view;
+        let mut out = Vec::with_capacity(2);
+        let mut arc = |tail: u32, head: u32| {
+            if view.edge_weight(tail, head).is_some() {
+                out.push((b, view.edge(tail, head)));
+            }
+        };
+        match (view.directed, dir) {
+            (false, _) | (true, Dir::Out) => arc(a, b),
+            (true, Dir::In) => arc(b, a),
+            (true, Dir::Both) => {
+                arc(a, b);
+                if a != b {
+                    arc(b, a);
                 }
             }
-            BackOp::Check(t) => {
-                let info = &self.steps[t];
-                let a = nodes[info.src].expect("a checked edge has bound ends");
-                let b = nodes[info.node_pos].expect("a checked edge has bound ends");
-                let mut candidates = Vec::with_capacity(2);
-                let mut arc = |tail: u32, head: u32| {
-                    if view.edge_weight(tail, head).is_some() {
-                        candidates.push(view.edge(tail, head));
-                    }
-                };
-                match (view.directed, info.dir) {
-                    (false, _) | (true, Dir::Out) => arc(a, b),
-                    (true, Dir::In) => arc(b, a),
-                    (true, Dir::Both) => {
-                        arc(a, b);
-                        if a != b {
-                            arc(b, a);
-                        }
+        }
+        out
+    }
+
+    fn edge_type_fits(&self, rel: &RelPat, edge: (u32, u32)) -> bool {
+        type_fits(rel, self.cx.view.edge_attrs(edge.0, edge.1))
+    }
+
+    /// Whether `edge` can be the relationship of step `t` of a prefix: unchanged, of the step's
+    /// type, and not bound to another step of the same `MATCH` clause.
+    fn edge_usable(&self, t: usize, edge: (u32, u32), fixed: &Fixed) -> bool {
+        let view = self.cx.view;
+        let step = self.stage.step(t);
+        if self.changed.edge(view.key(edge.0, edge.1)) {
+            return false;
+        }
+        let rel = step.rel.as_ref().expect("a relationship");
+        if !self.edge_type_fits(rel.pat, edge) {
+            return false;
+        }
+        !fixed.choices.iter().enumerate().any(|(u, choice)| {
+            let bound = match choice {
+                Some(Choice::Edge((_, e))) => *e == edge,
+                Some(Choice::Trail(hops, _)) => hops.iter().any(|(_, e)| *e == edge),
+                _ => false,
+            };
+            bound && u != t && self.stage.step(u).clause == step.clause
+        })
+    }
+
+    /// Whether node `v` has the labels of the pattern of the step that binds it (a pruning test;
+    /// the run checks every occurrence).
+    fn labels_fit(&self, place: Place, v: u32) -> bool {
+        let Place::Step(t) = place else {
+            return true;
+        };
+        let attrs = self.cx.view.node_attrs(v);
+        let mut labels = self.stage.step(t).pat.labels.iter();
+        labels.all(|l| has_label(attrs, l))
+    }
+
+    /// Runs the query from every row of `inputs` that fits, forced through a prefix and the seed
+    /// at step `s`.
+    fn forced_run(
+        &mut self,
+        s: usize,
+        back: &Back,
+        fixed: &Fixed,
+        seed: &Choice,
+        inputs: Option<&Untouched<'_>>,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        for t in 0..s {
+            self.forced[t] = fixed.choices[t].clone();
+            if let Instr::Node(step) = &self.stage.code[t] {
+                if step.rel.is_none() && step.new {
+                    self.forced[t] = fixed.nodes[t].map(Choice::Node);
+                }
+                self.ends[t] = fixed.node(step.place);
+            }
+        }
+        for &k in &back.matched {
+            self.forced[k] = Some(Choice::Matched(true));
+        }
+        self.forced[s] = Some(seed.clone());
+        self.clean = s;
+        let out = match inputs {
+            None => self.all(None, emit),
+            Some(rows) => rows.each(&fixed.columns, &mut |at, values| {
+                self.tick()?;
+                self.all(Some((at, values)), emit)
+            }),
+        };
+        self.free();
+        out
+    }
+
+    /// Lets every instruction choose freely again.
+    fn free(&mut self) {
+        self.forced.fill(None);
+        self.ends.fill(None);
+        self.clean = 0;
+    }
+
+    /// Whether the `OPTIONAL MATCH` at `k` has a match after `prefix` that binds nothing that
+    /// changed.
+    fn matches_unchanged(&mut self, k: usize, prefix: &Prefix) -> Res<bool> {
+        let Instr::Clause { next, .. } = &self.stage.code[k] else {
+            unreachable!("a clause starts with its instruction")
+        };
+        self.forced[..k].clone_from_slice(&prefix.path);
+        self.forced[k] = Some(Choice::Matched(true));
+        self.clean = *next;
+        self.probed = Some(k);
+        let out = self.all(prefix.input.clone(), &mut |_, _| Ok(()));
+        self.probed = None;
+        self.free();
+        match out {
+            Ok(()) => Ok(false),
+            Err(Stop::Matched) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The matches after `prefix` in which the `OPTIONAL MATCH` at `k` has none.
+    fn unmatched(&mut self, k: usize, prefix: &Prefix, emit: &mut Emit<'_>) -> Res<()> {
+        self.forced[..k].clone_from_slice(&prefix.path);
+        self.forced[k] = Some(Choice::Matched(false));
+        let out = self.all(prefix.input.clone(), emit);
+        self.free();
+        out
+    }
+
+    /// Goes on with instruction `t` (`cur`: the node that the step before bound).
+    fn advance(&mut self, mut t: usize, cur: u32, row: &mut Row, emit: &mut Emit<'_>) -> Res<()> {
+        let stage = self.stage;
+        loop {
+            match stage.code.get(t) {
+                None => return emit(self.key(self.choices.len()), row),
+                Some(Instr::Clause { op, .. }) if op.optional => {
+                    return self.optional(t, row, emit);
+                }
+                Some(Instr::Clause { op, slots, .. }) => {
+                    if !self.holds(&op.plan.before, slots, row)? {
+                        return Ok(());
                     }
                 }
-                for edge in candidates {
-                    self.tick()?;
-                    if !self.edge_usable(t, edge, edges, changed) {
-                        continue;
+                Some(Instr::Node(step)) => match &step.rel {
+                    None => return self.start(t, step, row, emit),
+                    Some(rel) if rel.pat.hops.is_some() => {
+                        return self.trail(t, step, rel, cur, row, emit);
                     }
-                    edges[t] = Some(edge);
-                    let r = self.prefixes(s, plan, i + 1, nodes, edges, seed, changed, emit);
-                    edges[t] = None;
-                    r?;
+                    Some(rel) => return self.hop(t, step, rel, cur, row, emit),
+                },
+                Some(Instr::End(k)) => self.found(*k)?,
+                Some(Instr::Unwind { op, slots }) => {
+                    return self.unwind(t, op, slots, row, emit);
                 }
+                Some(Instr::With { op, slots, width }) => {
+                    return self.with(t, op, slots, *width, row, emit);
+                }
+            }
+            t += 1;
+        }
+    }
+
+    /// Keeps the choice of instruction `t` for a prefix that is noted.
+    #[inline]
+    fn note(&mut self, t: usize, choice: Choice) {
+        if self.watched.is_some() {
+            self.path[t] = Some(choice);
+        }
+    }
+
+    /// The match with the first `len` choices.
+    fn key(&self, len: usize) -> MatchKey {
+        MatchKey {
+            input: self.input.as_ref().map(|(at, _)| at.clone()),
+            choices: self.choices[..len].into(),
+        }
+    }
+
+    fn holds(&self, conditions: &[Condition<'_>], slots: &Slots, row: &Row) -> Res<bool> {
+        Ok(self.cx.holds(conditions, row, slots)?)
+    }
+
+    /// The `OPTIONAL MATCH` at instruction `k`: its matches, or else the row of nulls.
+    #[inline(never)]
+    fn optional(&mut self, k: usize, row: &mut Row, emit: &mut Emit<'_>) -> Res<()> {
+        let Instr::Clause { op, slots, next } = &self.stage.code[k] else {
+            unreachable!("a clause starts with its instruction")
+        };
+        let forced = match self.forced[k] {
+            Some(Choice::Matched(matched)) => Some(matched),
+            _ => None,
+        };
+        let start = self.choices.len();
+        self.starts[k] = start;
+        if forced != Some(false) {
+            self.matched[k] = false;
+            self.choices.push(1);
+            self.note(k, Choice::Matched(true));
+            if self.holds(&op.plan.before, slots, row)? {
+                self.advance(k + 1, 0, row, emit)?;
+            }
+            self.choices.truncate(start);
+            // Without a match that did not change, the row of nulls belongs to both versions only
+            // if there is no changed match in either.
+            if self.matched[k]
+                || forced.is_some()
+                || k < self.clean && self.touched.contains(&self.key(start))
+            {
+                return Ok(());
+            }
+        }
+        row[op.binds.clone()].fill(Some(V::Null));
+        self.choices.push(0);
+        self.note(k, Choice::Matched(false));
+        let out = self.advance(*next, 0, row, emit);
+        self.choices.truncate(start);
+        row[op.binds.clone()].fill(None);
+        out
+    }
+
+    /// Notes that the `OPTIONAL MATCH` at `k` has a match.
+    #[inline(never)]
+    fn found(&mut self, k: usize) -> Res<()> {
+        if self.probed == Some(k) {
+            return Err(Stop::Matched);
+        }
+        if self.watched == Some(k) && !self.matched[k] {
+            let key = self.key(self.starts[k]);
+            if self.noted_keys.insert(key.clone()) {
+                self.noted.push(Prefix {
+                    key,
+                    input: self.input.clone(),
+                    path: self.path[..k].to_vec(),
+                });
+            }
+        }
+        self.matched[k] = true;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn unwind(
+        &mut self,
+        t: usize,
+        op: &UnwindOp<'q>,
+        slots: &Slots,
+        row: &mut Row,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let items = match self.cx.eval(op.expr, &Scope::new(row, slots), None)? {
+            V::Null => Vec::new(),
+            V::List(items) => items,
+            other => vec![other],
+        };
+        let only = match self.forced[t] {
+            Some(Choice::Element(i)) => Some(i),
+            _ => None,
+        };
+        for (i, item) in (0u32..).zip(items) {
+            if only.is_some_and(|only| only != i) {
+                continue;
+            }
+            self.tick()?;
+            row[op.slot] = Some(item);
+            self.choices.push(i);
+            self.note(t, Choice::Element(i));
+            let out = self.advance(t + 1, 0, row, emit);
+            self.choices.pop();
+            out?;
+        }
+        row[op.slot] = None;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn with(
+        &mut self,
+        t: usize,
+        op: &ProjectOp,
+        slots: &Slots,
+        width: usize,
+        row: &Row,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let Some(values) = exec::projected(self.cx, op, slots, row)? else {
+            return Ok(());
+        };
+        let mut row = exec::into_row(values, width);
+        self.advance(t + 1, 0, &mut row, emit)
+    }
+
+    /// The first node of a pattern.
+    #[inline(never)]
+    fn start(
+        &mut self,
+        t: usize,
+        step: &'s NodeStep<'p, 'q>,
+        row: &mut Row,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        if let Some(Choice::Node(v)) = self.forced[t] {
+            return self.try_node(t, step, v, row, emit);
+        }
+        match step.slot.and_then(|s| row[s].clone()) {
+            Some(V::Node(v)) => return self.try_node(t, step, v, row, emit),
+            Some(V::Null) => return Ok(()),
+            Some(other) => {
+                return Err(Stop::Fail(err(format!(
+                    "variable `{}` is a {}, not a node",
+                    step.pat.var.as_deref().unwrap_or(""),
+                    other.type_name()
+                ))));
+            }
+            None => {}
+        }
+        let access = step.access.expect("a pattern starts with its lookups");
+        let found = access.find(self.cx, row, step.slots, None);
+        let nodes: Box<dyn Iterator<Item = u32> + 'a> = match found {
+            Some(Found::Nodes(nodes)) => Box::new(nodes.into_iter()),
+            Some(Found::Run(nodes)) => Box::new(nodes),
+            None => Box::new(self.cx.view.nodes()),
+        };
+        for v in nodes {
+            if t >= self.clean || !self.changed.node(v) {
+                self.try_node(t, step, v, row, emit)?;
             }
         }
         Ok(())
     }
 
-    /// Whether `edge` can be edge position `t` of a prefix: unchanged, of the step's type, and
-    /// not bound to another edge position of the same `MATCH` clause.
-    fn edge_usable(
-        &self,
-        t: usize,
-        edge: (u32, u32),
-        edges: &[Option<(u32, u32)>],
-        changed: &Changed,
-    ) -> bool {
-        let view = self.cx.view;
-        if changed.edge(view.key(edge.0, edge.1)) {
-            return false;
-        }
-        let Step::Expand { rel, .. } = self.step_of(t) else {
-            unreachable!("edge positions are edge steps")
-        };
-        if !type_fits(rel, view.edge_attrs(edge.0, edge.1)) {
-            return false;
-        }
-        let clause = self.steps[t].clause;
-        !edges
-            .iter()
-            .enumerate()
-            .any(|(u, e)| u != t && *e == Some(edge) && self.steps[u].clause == clause)
-    }
-
-    /// Whether node `v` has the labels of the pattern at position `p` (a pruning test; the
-    /// replay checks every occurrence).
-    fn labels_fit(&self, p: usize, v: u32) -> bool {
-        let pat = match self.step_of(p) {
-            Step::Start { pat, .. } => pat,
-            Step::Expand { node, .. } => node,
-        };
-        let attrs = self.cx.view.node_attrs(v);
-        pat.labels.iter().all(|l| has_label(attrs, l))
-    }
-
-    fn step_of(&self, t: usize) -> &'s Step<'q> {
-        let info = &self.steps[t];
-        &self.matches[info.clause].plan.steps[info.local]
-    }
-
-    /// Runs the query forced through a prefix and the seed at step `s`.
-    fn replay(
+    /// A relationship of a pattern from `cur` and the node after it.
+    #[inline(never)]
+    fn hop(
         &mut self,
-        s: usize,
-        nodes: &[Option<u32>],
-        edges: &[Option<(u32, u32)>],
-        seed: Forced,
+        t: usize,
+        step: &'s NodeStep<'p, 'q>,
+        rel: &'s RelStep<'q>,
+        cur: u32,
+        row: &mut Row,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
-        for t in 0..self.steps.len() {
-            let info = &self.steps[t];
-            self.forced[t] = if t == s {
-                Some(seed)
-            } else if t > s {
-                None
-            } else if info.expand {
-                Some(Forced::Edge(
-                    nodes[info.node_pos].expect("a bound prefix node"),
-                    edges[t].expect("a bound prefix edge"),
-                ))
-            } else if info.new_node {
-                Some(Forced::Node(nodes[t].expect("a bound prefix node")))
-            } else {
-                None
+        let view = self.cx.view;
+        let forced = match self.forced[t] {
+            Some(Choice::Edge(hop)) => Some(hop),
+            _ => None,
+        };
+        let free = match (forced, self.ends[t]) {
+            (Some(_), _) => Vec::new(),
+            (None, Some(end)) => self.between(cur, end, rel.pat.dir),
+            (None, None) => view.neighbors(cur, rel.pat.dir),
+        };
+        // (What is forced was found among what did not change.)
+        let clean = t < self.clean && forced.is_none();
+        let forced = forced.filter(|hop| starts_from(*hop, cur));
+        for (next, edge) in forced.into_iter().chain(free) {
+            self.tick()?;
+            if clean
+                && (self.changed.edge(view.key(edge.0, edge.1))
+                    || step.new && self.changed.node(next))
+            {
+                continue;
+            }
+            if self.used.contains(&(step.clause, edge)) || !self.edge_fits(step, rel, edge, row)? {
+                continue;
+            }
+            let Some(previous) = bind(row, rel.slot, V::Edge(edge.0, edge.1)) else {
+                continue;
             };
+            self.used.insert((step.clause, edge));
+            let len = self.choices.len();
+            self.choices.push(next);
+            if rel.bit {
+                // 0 for an arc leaving the node the step started from, 1 for an arriving one.
+                self.choices.push(u32::from(edge.0 != cur));
+            }
+            self.note(t, Choice::Edge((next, edge)));
+            let outcome = self.try_node(t, step, next, row, emit);
+            self.choices.truncate(len);
+            self.used.remove(&(step.clause, edge));
+            unbind(row, rel.slot, previous);
+            outcome?;
         }
-        let mut row: Row = vec![None; self.width];
-        let out = self.advance(0, 0, &mut row, emit);
-        self.forced.iter_mut().for_each(|f| *f = None);
-        out
+        Ok(())
     }
 
-    /// Continues a match at step `t` (`cur`: the node the step before bound).
-    fn advance(&mut self, t: usize, cur: u32, row: &mut Row, emit: &mut Emit<'_>) -> Res<()> {
-        let (steps, matches) = (self.steps, self.matches);
-        if t == steps.len() {
-            return emit(self.key(), row);
-        }
-        let info = &steps[t];
-        if info.local == 0 && !self.holds(&matches[info.clause].plan.before, row)? {
+    /// The trails of a variable-length relationship from `cur`, each with the node at its end.
+    #[inline(never)]
+    fn trail(
+        &mut self,
+        t: usize,
+        step: &'s NodeStep<'p, 'q>,
+        rel: &'s RelStep<'q>,
+        cur: u32,
+        row: &mut Row,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let view = self.cx.view;
+        let (min, max) = rel.pat.hops.expect("a variable length");
+        if min > view.edge_count() as u64 {
             return Ok(());
         }
-        self.step(t, cur, row, emit)
+        let (first, more) = match &self.forced[t] {
+            Some(Choice::Trail(hops, more)) => (Some(hops.clone()), *more),
+            _ => (None, true),
+        };
+        let fixed = first.as_ref().map_or(0, |hops| hops.len());
+        let clean = t < self.clean && first.is_none();
+        let len = self.choices.len();
+        let mut hops: Vec<Hop> = Vec::new();
+        let mut open: Vec<std::vec::IntoIter<Hop>> = Vec::new();
+        let mut end = Some(cur);
+        loop {
+            if let Some(v) = end.take() {
+                let n = hops.len();
+                let given = n as u64 >= min
+                    && n >= fixed
+                    && self.ends[t].is_none_or(|end| end == v)
+                    && !(clean && step.new && self.changed.node(v));
+                if given {
+                    self.give(t, step, rel, &hops, v, row, emit)?;
+                }
+                if (n < fixed || more) && max.is_none_or(|max| (n as u64) < max) {
+                    let next = match &first {
+                        Some(first) if n < fixed && starts_from(first[n], v) => vec![first[n]],
+                        Some(_) if n < fixed => Vec::new(),
+                        _ => view.neighbors(v, rel.pat.dir),
+                    };
+                    open.push(next.into_iter());
+                } else {
+                    self.step_back(step, rel, &mut hops, len);
+                }
+            }
+            let Some(next) = open.last_mut() else {
+                return Ok(());
+            };
+            let Some((v, edge)) = next.next() else {
+                open.pop();
+                self.step_back(step, rel, &mut hops, len);
+                continue;
+            };
+            self.tick()?;
+            if clean
+                && (self.changed.edge(view.key(edge.0, edge.1))
+                    || rel.slot.is_some() && self.changed.node(v))
+            {
+                continue;
+            }
+            if self.used.contains(&(step.clause, edge)) || !self.edge_fits(step, rel, edge, row)? {
+                continue;
+            }
+            self.used.insert((step.clause, edge));
+            self.choices.push(v);
+            if rel.bit {
+                let from = hops.last().map_or(cur, |(v, _)| *v);
+                self.choices.push(u32::from(edge.0 != from));
+            }
+            hops.push((v, edge));
+            end = Some(v);
+        }
     }
 
-    fn step(&mut self, t: usize, cur: u32, row: &mut Row, emit: &mut Emit<'_>) -> Res<()> {
-        let cx = self.cx;
-        let clause = self.steps[t].clause;
-        match self.step_of(t) {
-            Step::Start { pat, slot, .. } => {
-                if let Some(Forced::Node(v)) = self.forced[t] {
-                    return self.try_node(t, pat, *slot, v, row, emit);
-                }
-                match slot.and_then(|s| row[s].clone()) {
-                    Some(V::Node(n)) => self.try_node(t, pat, *slot, n, row, emit),
-                    Some(V::Null) => Ok(()),
-                    Some(other) => Err(Stop::Fail(err(format!(
-                        "variable `{}` is a {}, not a node",
-                        pat.var.as_deref().unwrap_or(""),
-                        other.type_name()
-                    )))),
-                    None => {
-                        for v in cx.view.nodes() {
-                            self.try_node(t, pat, *slot, v, row, emit)?;
-                        }
-                        Ok(())
-                    }
-                }
-            }
-            Step::Expand {
-                rel,
-                node,
-                rel_slot,
-                node_slot,
-            } => {
-                let candidates = match self.forced[t] {
-                    Some(Forced::Edge(next, edge)) => vec![(next, edge)],
-                    _ => cx.view.neighbors(cur, rel.dir),
-                };
-                for (next, (tail, head)) in candidates {
-                    self.tick()?;
-                    if self.used.contains(&(clause, (tail, head)))
-                        || !self.edge_fits(rel, tail, head, row)?
-                    {
-                        continue;
-                    }
-                    let Some(previous) = bind(row, *rel_slot, V::Edge(tail, head)) else {
-                        continue;
-                    };
-                    self.used.insert((clause, (tail, head)));
-                    self.edges[t] = (tail, head);
-                    let outcome = self.try_node(t, node, *node_slot, next, row, emit);
-                    self.used.remove(&(clause, (tail, head)));
-                    if let (Some(s), None) = (*rel_slot, previous) {
-                        row[s] = None;
-                    }
-                    outcome?;
-                }
-                Ok(())
+    /// Takes back the last of `hops`, if there is one, whose choices start at `len`.
+    fn step_back(
+        &mut self,
+        step: &NodeStep<'_, '_>,
+        rel: &RelStep<'_>,
+        hops: &mut Vec<Hop>,
+        len: usize,
+    ) {
+        if let Some((_, edge)) = hops.pop() {
+            self.used.remove(&(step.clause, edge));
+            let each = 1 + usize::from(rel.bit);
+            self.choices.truncate(len + hops.len() * each);
+        }
+    }
+
+    /// Goes on with the trail `hops` to `end`.
+    #[allow(clippy::too_many_arguments)]
+    fn give(
+        &mut self,
+        t: usize,
+        step: &'s NodeStep<'p, 'q>,
+        rel: &RelStep<'q>,
+        hops: &[Hop],
+        end: u32,
+        row: &mut Row,
+        emit: &mut Emit<'_>,
+    ) -> Res<()> {
+        let mut previous = None;
+        if rel.slot.is_some() {
+            let trail = V::List(hops.iter().map(|(_, (a, b))| V::Edge(*a, *b)).collect());
+            match bind(row, rel.slot, trail) {
+                Some(bound) => previous = bound,
+                None => return Ok(()),
             }
         }
+        let len = self.choices.len();
+        self.choices.push(END);
+        if self.watched.is_some() {
+            self.note(t, Choice::Trail(hops.into(), false));
+        }
+        let outcome = self.try_node(t, step, end, row, emit);
+        self.choices.truncate(len);
+        unbind(row, rel.slot, previous);
+        outcome
     }
 
     fn try_node(
         &mut self,
         t: usize,
-        pat: &NodePat,
-        slot: Option<usize>,
+        step: &'s NodeStep<'p, 'q>,
         v: u32,
         row: &mut Row,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
         self.tick()?;
-        if !self.node_fits(pat, v, row)? {
+        if !self.node_fits(step.pat, step.slots, v, row)? {
             return Ok(());
         }
-        let Some(previous) = bind(row, slot, V::Node(v)) else {
+        let Some(previous) = bind(row, step.slot, V::Node(v)) else {
             return Ok(());
         };
-        self.nodes[t] = v;
-        let (steps, matches) = (self.steps, self.matches);
-        let info = &steps[t];
-        let after = &matches[info.clause].plan.after[info.local];
-        let outcome = if self.holds(after, row)? {
+        let len = self.choices.len();
+        if step.rel.is_none() && step.new {
+            self.choices.push(v);
+            self.note(t, Choice::Node(v));
+        }
+        let outcome = if self.holds(step.after, step.slots, row)? {
             self.advance(t + 1, v, row, emit)
         } else {
             Ok(())
         };
-        if let (Some(s), None) = (slot, previous) {
-            row[s] = None;
-        }
+        self.choices.truncate(len);
+        unbind(row, step.slot, previous);
         outcome
     }
 
-    /// The key of the match bound now (see [`KeyOrder`]).
-    fn key(&self) -> MatchKey {
-        let mut key = Vec::with_capacity(self.steps.len() + 1);
-        for (t, s) in self.steps.iter().enumerate() {
-            if s.expand || s.new_node {
-                key.push(self.nodes[t]);
-            }
-            if s.bit {
-                // 0 for an arc leaving the node the step started from, 1 for an arriving one.
-                key.push(u32::from(self.edges[t].0 != self.nodes[t - 1]));
-            }
-        }
-        key.into()
-    }
-
-    fn holds(&self, conditions: &[Condition<'_>], row: &Row) -> Res<bool> {
-        Ok(self.cx.holds(conditions, row, self.slots)?)
-    }
-
-    fn props_fit(&self, props: &[(String, Expr)], attrs: Option<&Attrs>, row: &Row) -> Res<bool> {
-        let scope = Scope::new(row, self.slots);
+    fn props_fit(
+        &self,
+        props: &[(String, Expr)],
+        attrs: Option<&Attrs>,
+        slots: &Slots,
+        row: &Row,
+    ) -> Res<bool> {
+        let scope = Scope::new(row, slots);
         for (key, expr) in props {
             let want = self.cx.eval(expr, &scope, None)?;
             let have = attrs
@@ -689,19 +1237,94 @@ impl<'s, 'a, 'q> Search<'s, 'a, 'q> {
         Ok(true)
     }
 
-    fn node_fits(&self, pat: &NodePat, v: u32, row: &Row) -> Res<bool> {
+    fn node_fits(&self, pat: &NodePat, slots: &Slots, v: u32, row: &Row) -> Res<bool> {
         let attrs = self.cx.view.node_attrs(v);
         if !pat.labels.iter().all(|l| has_label(attrs, l)) {
             return Ok(false);
         }
-        self.props_fit(&pat.props, attrs, row)
+        self.props_fit(&pat.props, attrs, slots, row)
     }
 
-    fn edge_fits(&self, rel: &RelPat, tail: u32, head: u32, row: &Row) -> Res<bool> {
-        let attrs = self.cx.view.edge_attrs(tail, head);
-        if !type_fits(rel, attrs) {
+    fn edge_fits(
+        &self,
+        step: &NodeStep<'_, '_>,
+        rel: &RelStep<'_>,
+        edge: (u32, u32),
+        row: &Row,
+    ) -> Res<bool> {
+        let attrs = self.cx.view.edge_attrs(edge.0, edge.1);
+        if !type_fits(rel.pat, attrs) {
             return Ok(false);
         }
-        self.props_fit(&rel.props, attrs, row)
+        self.props_fit(&rel.pat.props, attrs, step.slots, row)
     }
+}
+
+/// Whether the relationship of `hop` starts from `cur` (the row may hold another node there if it
+/// comes from a computed value).
+fn starts_from((next, (tail, head)): Hop, cur: u32) -> bool {
+    cur == if tail == next { head } else { tail }
+}
+
+/// The trail that goes back along `hops`, which lead away from `start`: it ends there.
+fn turned(start: u32, hops: &[Hop]) -> Vec<Hop> {
+    let ends = std::iter::once(start).chain(hops.iter().map(|(v, _)| *v));
+    let mut out: Vec<Hop> = ends.zip(hops).map(|(v, (_, edge))| (v, *edge)).collect();
+    out.reverse();
+    out
+}
+
+/// One of the two versions of an update, and the matches that belong to it only.
+pub(crate) struct Side<'s, 'a> {
+    pub(crate) cx: &'s Cx<'a, HandleView<'a>>,
+    pub(crate) found: Vec<(MatchKey, Row)>,
+}
+
+/// Finds the matches of `stage`, going on from the untouched rows `inputs`, that involve a changed
+/// element: those of the previous version that are lost, and those gained on the target.
+pub(crate) fn delta(
+    sides: &mut [Side<'_, '_>; 2],
+    stage: &Stage<'_, '_>,
+    changed: &Changed,
+    inputs: Option<&Untouched<'_>>,
+    work: &mut Work,
+) -> Res<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    // The prefixes after which an `OPTIONAL MATCH` so far has a changed match on either version.
+    let mut touched: HashSet<MatchKey> = HashSet::new();
+    for k in stage.clauses() {
+        // (Only an `OPTIONAL MATCH` notes prefixes.)
+        let mut noted: [Vec<Prefix>; 2] = [Vec::new(), Vec::new()];
+        let mut keys: [HashSet<MatchKey>; 2] = [HashSet::new(), HashSet::new()];
+        for (i, side) in sides.iter_mut().enumerate() {
+            let mut search = Search::new(side.cx, stage, changed, &touched, work);
+            search.clause_delta(k, inputs, &mut |key, row| {
+                side.found.push((key, row.clone()));
+                Ok(())
+            })?;
+            (noted[i], keys[i]) = (search.noted, search.noted_keys);
+        }
+        for (here, there) in [(0, 1), (1, 0)] {
+            for prefix in &noted[here] {
+                if keys[there].contains(&prefix.key) {
+                    continue;
+                }
+                // The clause has a changed match on this version and none on the other one.
+                let mut search = Search::new(sides[here].cx, stage, changed, &touched, work);
+                if search.matches_unchanged(k, prefix)? {
+                    continue;
+                }
+                let side = &mut sides[there];
+                let mut search = Search::new(side.cx, stage, changed, &touched, work);
+                search.unmatched(k, prefix, &mut |key, row| {
+                    side.found.push((key, row.clone()));
+                    Ok(())
+                })?;
+            }
+        }
+        touched.extend(keys.into_iter().flatten());
+    }
+    Ok(())
 }

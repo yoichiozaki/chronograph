@@ -1,10 +1,11 @@
 //! Fresh queries against standing-query updates (`cargo run --release -p chronograph-core
 //! --example standing_queries [-- --quick]`).
 //!
-//! Three queries on a generated directed graph (`n` nodes, about `5 n` arcs, half of them to a
-//! nearby node so that triangles are common; labels `A` and `B` on a fifth of the nodes each):
-//! directed triangles, two-hop paths counted per start node, and a label-filtered two-hop
-//! pattern. For batches of 1, 10 and 100 random edits (arc insertions and deletions, and label
+//! Queries on a generated directed graph (`n` nodes, about `5 n` arcs, half of them to a nearby
+//! node so that triangles are common; labels `A` and `B` on a fifth of the nodes each): directed
+//! triangles, two-hop paths counted per start node, a label-filtered two-hop pattern, and one or
+//! two for each of `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION` and variable-length relationships.
+//! For batches of 1, 10 and 100 random edits (arc insertions and deletions, and label
 //! changes), each over 5 scenarios (3 with `--quick`; sibling branches of one base version), it
 //! times `StandingQuery::at` from the base (dynamic policy), `changes` from the base to the
 //! result, and a fresh `query` on the target twice: first on the new version (which builds its
@@ -233,6 +234,43 @@ fn main() {
     run(
         "label-filtered two-hop",
         "MATCH (a:A)-[r]->(b:B)-[s]->(c:A) RETURN a, b, c, weight(r) + weight(s) AS w",
+        &base,
+        scenarios,
+    );
+    run(
+        "optional neighbors",
+        "MATCH (a:A) OPTIONAL MATCH (a)-[r]->(b:B) WHERE weight(r) > 5 RETURN a, b",
+        &base,
+        scenarios,
+    );
+    run(
+        "neighbors by weight",
+        "MATCH (a:A) UNWIND [1, 5, 9] AS w MATCH (a)-[r]->(b) WHERE weight(r) = w RETURN a, w, b",
+        &base,
+        scenarios,
+    );
+    run(
+        "from filtered groups",
+        "MATCH (a:A)-->(b) WITH b, count(*) AS n WHERE n > 2 MATCH (b)-->(c:B) RETURN b, n, c",
+        &base,
+        scenarios,
+    );
+    run(
+        "from the 100 most popular",
+        "MATCH ()-->(b) WITH b, count(*) AS n ORDER BY n DESC, b LIMIT 100 \
+         MATCH (b)-->(c) RETURN b, n, collect(c) AS cs",
+        &base,
+        scenarios,
+    );
+    run(
+        "either way",
+        "MATCH (a:A)-->(b:B) RETURN a, b UNION MATCH (a:A)<--(b:B) RETURN a, b",
+        &base,
+        scenarios,
+    );
+    run(
+        "reach in two or three hops",
+        "MATCH (a:A)-[*2..3]->(b:B) RETURN a, count(DISTINCT b) AS reach",
         &base,
         scenarios,
     );

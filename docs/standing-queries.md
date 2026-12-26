@@ -38,11 +38,33 @@ assert later.stats["seeds"] > 0 and later.stats["delta_rows"] == 4  # 1 match lo
 
 ## What is maintained
 
+Every clause that reads:
+
 | Construct | |
 |---|---|
-| `MATCH` (one or more clauses) | fixed-length patterns of any shape — chains, cycles, several patterns joined by shared variables — with labels, property maps, relationship types and directions; relationship isomorphism within a clause, as for `query` |
+| `MATCH` | patterns of any shape — chains, cycles, several patterns joined by shared variables — with labels, property maps, relationship types and directions; relationship isomorphism within a clause, as for `query` |
+| relationships of variable length | `-[*1..3]->`, `-[:ROAD*]-`, with or without a variable that holds the trail |
+| `OPTIONAL MATCH` | its matches, and the row of nulls where it has none |
 | `WHERE` | any condition on the matched elements, parameters and literals, including label tests and `degree(n)`, `in_degree(n)`, `out_degree(n)` |
+| `UNWIND` | lists from anywhere: literals, properties, `collect(...)`, trails |
+| `WITH` | projections and filters, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT`, `WHERE`, and all that follows |
 | `RETURN` | items, `DISTINCT`, aggregates, `ORDER BY`, `SKIP`, `LIMIT` |
+| `UNION`, `UNION ALL` | of any such parts |
+
+```python
+hubs = cg.standing_query(
+    v2,
+    "MATCH ()-->(a) WITH a, count(*) AS arrivals ORDER BY arrivals DESC, a LIMIT 2 "
+    "OPTIONAL MATCH (a)-[*2]->(b) RETURN a, arrivals, collect(b) AS in_two_steps",
+    policy="dynamic",
+)
+assert hubs.result.rows == (("Kyoto", 1, ["Osaka"]), ("Osaka", 1, ["Tokyo"]))
+w = v2.branch()
+w.add_edge("Kyoto", "Osaka", 3)
+busier = hubs.at(w.commit("busier"))
+assert busier.mode == "incremental" and busier.result == cg.query(busier.snapshot, hubs.text)
+assert busier.result.rows == (("Osaka", 2, ["Osaka", "Tokyo"]), ("Kyoto", 1, ["Kyoto", "Osaka"]))
+```
 
 Every change between the two versions is followed: added and removed nodes and edges, weights
 (when the query reads `weight(r)`), the attributes the query reads (labels are the `label` and
@@ -56,21 +78,25 @@ attribute, or a weight it does not use) leave its matches alone.
 groups whose matches changed, from the group's matches in the order of the query, so a `collect`
 lists its values in the order `query` lists them and a float `sum` rounds the same way.
 Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, only in the branch
-taken), so an update raises an aggregate's error exactly when `query` does. `ORDER BY`, `SKIP`
-and `LIMIT` are applied when the result is read.
+taken), so an update raises an aggregate's error exactly when `query` does. `SKIP` and `LIMIT`
+are applied when the rows are read, by the caller or by what follows a `WITH`.
 
-**Recomputed.** `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length relationships,
-pattern predicates and `EXISTS` subqueries make a query that standing queries do not maintain:
-it is evaluated from scratch on every version, `maintained` is `False`, and every `at` reports
-`mode == "rebuild"` with the construct in `stats["reason"]`. A relationship variable used twice
-is recomputed too, and so are patterns with more than 128 nodes and relationships in total.
+**Recomputed.** Pattern predicates and `EXISTS` subqueries make a query that standing queries do
+not maintain: it is evaluated from scratch on every version, `maintained` is `False`, and every
+`at` reports `mode == "rebuild"` with the construct in `stats["reason"]`. So is a query one of whose
+parts has more than 128 nodes and relationships in its patterns, an `UNWIND` or a `WITH` counting
+like one. `OPTIONAL MATCH` often says the same as a subquery:
 
 ```python
-optional = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b:Port) RETURN a, b", policy="dynamic")
-assert not optional.maintained
-moved = optional.at(v2)
-assert moved.mode == "rebuild" and "OPTIONAL MATCH" in moved.stats["reason"]
-assert moved.result == cg.query(v2, optional.text)
+dead_ends = cg.standing_query(v1, "MATCH (a) WHERE NOT (a)-->() RETURN a", policy="dynamic")
+assert not dead_ends.maintained
+moved = dead_ends.at(v2)
+assert moved.mode == "rebuild" and "a pattern predicate" in moved.stats["reason"]
+assert moved.result == cg.query(v2, dead_ends.text)
+
+same = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b) WITH a, b WHERE b IS NULL RETURN a", policy="dynamic")
+assert same.result == dead_ends.result and same.result.rows == (("Kyoto",),)
+assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
 
 ## Moving to a version: `at`
@@ -139,13 +165,22 @@ assert moved.result.value() == 2 and counted.changes(moved).added.rows == ()
 
 ## How it works
 
+**Stages.** `query` takes rows through its clauses one by one, except where a `WITH` or `RETURN`
+needs all of them: for `ORDER BY`, `DISTINCT`, aggregates, `SKIP` and `LIMIT`. A standing query keeps
+the rows at these places, and what lies between two of them is a *stage* that goes on from the rows
+of the one before. An update goes through the stages in order: each one takes what the changed
+elements do to its own patterns and the rows that the stage before lost and gained, and hands on what
+its own rows lost and gained. A `UNION` is one more stage behind its parts, which removes duplicates;
+with `UNION ALL` the parts stay next to each other.
+
 **Keys.** `query` enumerates matches depth first: the nodes of a pattern's start in ID order,
 the neighbors of an edge step in ID order (on a directed graph `-[]-` takes the outgoing arc
-before the incoming one), the clauses one inside the other, and returns rows in that order unless
-`ORDER BY` sorts them (stably). A standing query gives every match a *key*: the node each step of
-its patterns chose, compared by ID (plus whether `-[]-` took an incoming arc). Node handles are
-lineage-wide, so keys compare the same way on every version, and ordering matches by key
-reproduces the order of `query` exactly. The result is a persistent B+ tree of rows ordered by
+before the incoming one), a trail before the longer ones that start with it, the elements of a list
+in their order, the clauses one inside the other, and returns rows in that order unless
+`ORDER BY` sorts them (stably). A standing query gives every match a *key*: the position of the row
+that it goes on from, if there is one, and what each step chose, nodes compared by ID. Node
+handles are lineage-wide, so keys compare the same way on every version, and ordering matches by
+key reproduces the order of `query` exactly. The rows of a stage are a persistent B+ tree ordered by
 their `ORDER BY` values and then by the key of their (first) match; aggregation and `DISTINCT`
 keep a persistent tree of groups, each with its matches by key.
 
@@ -163,14 +198,28 @@ previous version this finds the matches lost, on the target the matches gained. 
 (labels, properties, `WHERE` conjuncts) is evaluated on exactly the partial matches that `query`
 evaluates it on, which is why errors agree too.
 
+- A changed edge can be any of the relationships of a **variable-length** one: the search goes back
+  from it along unchanged edges to every start, and the run goes on with every extension. A changed
+  node matters at the end of a trail, and inside one only if a variable holds the trail, because only
+  then can the query read it.
+- An **`OPTIONAL MATCH`** also changes what follows where its matches come and go: a row whose clause
+  got its first match loses the row of nulls, and one that lost its last match gets it back. These are
+  the rows for which the delta queries found a changed match and for which no unchanged one is left.
+- What a seed is not connected to — an `UNWIND`, a pattern without a common variable — is enumerated
+  again, over unchanged elements only.
+- For a **later stage**, the search back from a seed may end at a node in a column of the rows it goes
+  on from. An index of these columns finds the rows.
+
 **Cost.** An update costs the work of the delta queries — proportional to the partial matches
 through changed elements, not to the graph — plus `O(log n)` per changed row or group member in
 the persistent result, plus the groups recomputed for `min`, `max`, `avg`, `collect` and
-`DISTINCT` aggregates. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`) and steps
-before the seed that join on nothing still enumerate what `query` enumerates there. Versions
+`DISTINCT` aggregates. Patterns that a seed does not reach (`MATCH (a)-->(b), (c)`), steps
+before the seed that join on nothing and lists that are unwound before it still enumerate what
+`query` enumerates there. A row that a stage loses or gains is taken through the later stages as a
+whole: when `count(*)` of a hub changes, so does everything that is matched from the hub. Versions
 share every node of the persistent result an update does not touch (`stats["copied_blocks"]`).
-Each version holds its result's matches: for aggregation and `DISTINCT`, every match of every
-group.
+Each version holds its result's matches and the rows of every stage: for aggregation and `DISTINCT`,
+every match of every group.
 
 ## Stats
 
@@ -182,11 +231,11 @@ add up both.
 | `mode`, `reason`, `version_steps` | As for the other indexes (see [stats](semantics.md#stats)). |
 | `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions, also when the query is evaluated from scratch. |
 | `seeds` | Seeds the delta queries started from (a changed element at a step that can bind it), in both versions. |
-| `delta_rows` | Matches the delta queries found: lost on the previous version plus gained on the target. |
+| `delta_rows` | Matches that the stages lost on the previous version plus those they gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
 | `affected_groups` | Groups (aggregation or `DISTINCT`) whose row was evaluated again. |
 | `work` | Candidate nodes and edges the matcher examined, and seeds: in the update, and in the evaluation of a build or rebuild. The update budget is the `work` of the last full evaluation. |
-| `copied_blocks` | Nodes of the persistent result copied or allocated by an update; every other node is shared with the previous version. 0 for builds and rebuilds. |
+| `copied_blocks` | Nodes of the persistent result (of every stage) copied or allocated by an update; every other node is shared with the previous version. 0 for builds and rebuilds. |
 
 ## Rust and WebAssembly
 
@@ -209,5 +258,5 @@ In the [WebAssembly protocol](wasm.md#operations) a standing query is an index o
 tags, `Float64` objects in the JavaScript wrapper, so that a feed tells `1.0` from `1` and applies to
 the rows read before it.
 
-Measurements: [performance](performance.md#standing-queries-05). Decision:
-[71](decisions.md).
+Measurements: [performance](performance.md#standing-queries-05). Decisions:
+[71 and 98](decisions.md).

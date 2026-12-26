@@ -501,9 +501,9 @@ A query that is asked again on every version can be registered once:
 `cg.standing_query(snapshot, text, params=None, *, policy="conservative")` returns a
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
-list the rows that appeared and disappeared. `MATCH` with fixed-length patterns, `WHERE` and
-`RETURN` (with `DISTINCT`, aggregates, `ORDER BY`, `SKIP` and `LIMIT`) are maintained; the other
-clauses are evaluated from scratch on every version. See [standing queries](standing-queries.md).
+list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
+pattern predicate or an `EXISTS` subquery are evaluated from scratch on every version. See
+[standing queries](standing-queries.md).
 
 ## Conformance
 

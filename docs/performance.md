@@ -2958,6 +2958,47 @@ running on the machine, so the times are indicative. The raw output is under the
   an arc (or, for the label-filtered query, changes a label), which costs an evaluation like the
   build.
 
+### Every clause that reads
+
+Since issue #269, standing queries also maintain `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION` and
+relationships of variable length, which made `at` evaluate the query from scratch before. The same
+example on the same graph, compiled against the commit the work started from (`927a4a6`) and
+against the new engine; before and after ran alternately, three processes each, and the table gives
+the medians of their results (each a median over 5 scenarios). *Cold* is the first fresh `query` on the
+target with the new engine. 2026-12-26, otherwise as above; other builds kept the machine about 65%
+busy.
+
+| Query | Rows | Batch | `at` before (ms) | after (ms) | Cold query (ms) | Cold / after | Delta | Changed | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MATCH (a:A) OPTIONAL MATCH (a)-[r]->(b:B) WHERE weight(r) > 5 RETURN a, b` | 4,502 | 1 | 10.5 | 0.067 | 6.1 | 90× | 0 | 0 | 2 |
+| | | 10 | 9.1 | 0.104 | 5.6 | 54× | 0 | 0 | 37 |
+| | | 100 | 8.6 | 0.399 | 7.0 | 18× | 12 | 12 | 687 |
+| `MATCH (a:A) UNWIND [1, 5, 9] AS w MATCH (a)-[r]->(b) WHERE weight(r) = w RETURN a, w, b` | 7,011 | 1 | 20.7 | 0.085 | 27.1 | 318× | 0 | 0 | 2 |
+| | | 10 | 19.1 | 0.123 | 27.0 | 219× | 2 | 1 | 68 |
+| | | 100 | 24.1 | 0.429 | 28.9 | 67× | 20 | 10 | 1,086 |
+| `MATCH (a:A)-->(b) WITH b, count(*) AS n WHERE n > 2 MATCH (b)-->(c:B) RETURN b, n, c` | 1,662 | 1 | 23.1 | 0.096 | 19.6 | 205× | 0 | 0 | 5 |
+| | | 10 | 24.5 | 0.238 | 18.1 | 76× | 4 | 1 | 66 |
+| | | 100 | 21.4 | 0.954 | 19.7 | 21× | 77 | 16 | 1,050 |
+| `MATCH ()-->(b) WITH b, count(*) AS n ORDER BY n DESC, b LIMIT 100 MATCH (b)-->(c) RETURN b, n, collect(c) AS cs` | 100 | 1 | 81.6 | 0.104 | 63.5 | 611× | 1 | 0 | 5 |
+| | | 10 | 85.5 | 0.325 | 61.6 | 190× | 10 | 0 | 50 |
+| | | 100 | 78.3 | 1.453 | 58.6 | 40× | 105 | 4 | 490 |
+| `MATCH (a:A)-->(b:B) RETURN a, b UNION MATCH (a:A)<--(b:B) RETURN a, b` | 7,769 | 1 | 23.6 | 0.067 | 16.9 | 252× | 0 | 0 | 4 |
+| | | 10 | 21.7 | 0.171 | 19.3 | 113× | 1 | 1 | 50 |
+| | | 100 | 20.0 | 0.684 | 15.9 | 23× | 22 | 22 | 1,076 |
+| `MATCH (a:A)-[*2..3]->(b:B) RETURN a, count(DISTINCT b) AS reach` | 4,166 | 1 | 158.3 | 0.185 | 161.9 | 875× | 10 | 4 | 163 |
+| | | 10 | 191.0 | 0.888 | 154.5 | 174× | 39 | 32 | 1,705 |
+| | | 100 | 174.8 | 10.024 | 169.6 | 17× | 601 | 563 | 25,854 |
+
+- One edit costs 0.07 to 0.19 ms instead of a full evaluation: 150 to 860 times less than before.
+  What grows with the batch is the work of the delta queries; for a relationship of variable
+  length, that is the number of trails through each changed arc.
+- The builds of these queries take 1.1 to 2.9 times as long as before (24.8 ms instead of 15.7 ms with
+  `UNWIND`, 53.2 ms instead of 18.6 ms from the filtered groups), because they keep the rows and
+  matches of every stage. The first or second update makes up for it.
+- The queries that were maintained before do the same work with the same counts. An update takes 2 µs
+  more for planning the stages, and up to 10% more in batches (measured on 5,000 nodes with 400 runs
+  of each update).
+
 ## Ontology Studio (0.5)
 
 The [Ontology Studio](ontology-studio.md)'s pipeline and interactive steps on its bundled data
