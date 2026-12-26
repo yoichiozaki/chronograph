@@ -58,8 +58,9 @@ import pathlib
 import random
 import re
 import threading
+import types
 import unittest
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 from xml.etree import ElementTree
 
@@ -103,6 +104,32 @@ def _snapshot() -> cg.Snapshot:
 def _solutions(result: sparql.QueryResult) -> sparql.Solutions:
     assert isinstance(result, sparql.Solutions), result
     return result
+
+
+class Falsy(dict[str, Any]):
+    """A mapping that is false whatever it holds."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class Ambiguous(Mapping[str, Any]):
+    """A mapping that cannot be a condition, and is not a dict."""
+
+    def __init__(self, entries: dict[str, Any]) -> None:
+        self.entries = entries
+
+    def __bool__(self) -> bool:
+        raise ValueError("the truth value of this mapping is ambiguous")
+
+    def __getitem__(self, key: str) -> Any:
+        return self.entries[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.entries)
+
+    def __len__(self) -> int:
+        return len(self.entries)
 
 
 class Queries(unittest.TestCase):
@@ -175,6 +202,47 @@ class Queries(unittest.TestCase):
             sparql.query(s, q, {1: "x"})  # type: ignore[dict-item]
         with self.assertRaises(cg.InvalidValueError):
             sparql.query(s, q, {"n": "not a node id\n"})
+
+    def test_mappings_count_by_their_entries(self) -> None:
+        """Only ``None`` means that ``params`` or ``prefixes`` is absent: the truth value of a
+        mapping says nothing about its entries."""
+        s = _snapshot()
+        made = sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }")
+        assert isinstance(made, sparql.Triples)
+        params: list[Callable[[Any], object]] = [
+            lambda given: sparql.query(s, f"ASK {{ ?who <{EX}age> ?n }}", given),
+            lambda given: sparql.query(s, f"SELECT ?who ?n {{ ?who <{EX}age> ?n }}", given),
+        ]
+        prefixes: list[Callable[[Any], object]] = [
+            lambda given: rdf.serialize(s, "turtle", prefixes=given),
+            lambda given: made.serialize("turtle", prefixes=given),
+            lambda given: rdf.expand("who:a", given),
+            lambda given: rdf.compact(f"{EX}a", given),
+        ]
+        checks_only: list[Callable[[Any], object]] = [
+            lambda given: rdf.serialize(s, "nquads", prefixes=given),
+            lambda given: made.serialize("ntriples", prefixes=given),
+        ]
+        for calls, name, entries in [
+            (params, "params", {"who": EX + "nobody"}),
+            (params, "params", {"who": EX + "bob"}),
+            (prefixes, "prefixes", {"who": EX}),
+            (checks_only, "prefixes", {"who": EX}),
+        ]:
+            for i, call in enumerate(calls):
+                expected = call(entries)
+                for given in (Falsy(entries), Ambiguous(entries), types.MappingProxyType(entries)):
+                    with self.subTest(name=name, call=i, kind=type(given).__name__):
+                        self.assertEqual(call(given), expected)
+                for wrong in ([], [("who", EX)], "", 0, 1, False):
+                    message = f"^{name} must be a mapping, not {type(wrong).__name__}$"
+                    with self.subTest(name=name, call=i, wrong=wrong), self.assertRaisesRegex(TypeError, message):
+                        call(wrong)
+        # The entries decide each of these answers.
+        self.assertIs(params[0](Falsy(who=EX + "nobody")), False)
+        self.assertIs(params[0]({}), True)
+        self.assertEqual(prefixes[2](Falsy(who=EX)), EX + "a")
+        self.assertIn("@prefix who:", str(prefixes[0](Ambiguous({"who": EX}))))
 
     def test_results_json_format(self) -> None:
         s = _snapshot()

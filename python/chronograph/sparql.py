@@ -143,6 +143,7 @@ class Triples:
 
     def serialize(self, format: rdf.Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
         """The triples as an RDF document (see :func:`chronograph.rdf.serialize`)."""
+        rdf._entries("prefixes", prefixes)
         if format.lower() in ("ntriples", "nt", "n-triples", "application/n-triples"):
             return "".join(f"{_nt(t.subject)} <{t.predicate}> {_nt(t.object)} .\n" for t in self.triples)
         return rdf.serialize(self.to_snapshot(), format, prefixes=prefixes)
@@ -301,7 +302,7 @@ def query(
     for a snapshot that is not a directed multigraph, :class:`~chronograph.InvalidValueError`
     for unsupported features (``SERVICE``) and data that is not RDF.
     """
-    bindings = [_param(k, v) for k, v in (params or {}).items()]
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params).items()]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions)

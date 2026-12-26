@@ -28,7 +28,7 @@ import re
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias, TypeVar
 
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
@@ -115,6 +115,8 @@ NativeValue: TypeAlias = "str | bool | int | decimal.Decimal | float | datetime.
 """The Python value of a literal (see :func:`value`)."""
 
 _EXTENSIONS = {".nt": "ntriples", ".nq": "nquads", ".ttl": "turtle", ".trig": "trig"}
+
+_V = TypeVar("_V")
 
 
 class Triple(NamedTuple):
@@ -222,8 +224,14 @@ def load_into(
     _rdf_load_into(graph, data, fmt, base, work_limit)
 
 
-def _prefix_pairs(prefixes: Mapping[str, str] | None) -> list[tuple[str, str]]:
-    return list(prefixes.items()) if prefixes else []
+def _entries(name: str, mapping: Mapping[str, _V] | None) -> dict[str, _V]:
+    """The entries of the optional argument ``name``. Only ``None`` stands for no entries: the
+    truth value of a mapping can mean anything, or raise."""
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"{name} must be a mapping, not {type(mapping).__name__}")
+    return dict(mapping)
 
 
 def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
@@ -237,7 +245,7 @@ def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: 
     subjects, attribute values without a literal form) and for named graphs in N-Triples or
     Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
-    return _rdf_serialize(snapshot, format, _prefix_pairs(prefixes))
+    return _rdf_serialize(snapshot, format, list(_entries("prefixes", prefixes).items()))
 
 
 def canonicalize(
@@ -448,11 +456,11 @@ def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
 def expand(curie: str, prefixes: Mapping[str, str] | None = None) -> str:
     """The IRI of the prefixed name ``prefix:local``, using :data:`PREFIXES` extended by
     ``prefixes``. The local part is appended as it is."""
-    return _rdf_expand(curie, list({**PREFIXES, **(prefixes or {})}.items()))
+    return _rdf_expand(curie, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
 
 
 def compact(iri: str, prefixes: Mapping[str, str] | None = None) -> str | None:
     """The prefixed name of an IRI (the longest matching namespace of :data:`PREFIXES`
     extended by ``prefixes``), or ``None`` if no namespace gives a local name that needs no
     escapes."""
-    return _rdf_compact(iri, list({**PREFIXES, **(prefixes or {})}.items()))
+    return _rdf_compact(iri, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))

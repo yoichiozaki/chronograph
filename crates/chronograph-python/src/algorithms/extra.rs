@@ -9,6 +9,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use super::advanced::mapping_pairs;
 use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
 use crate::{IntoPyResult, PySnapshot, check_id};
 
@@ -311,14 +312,8 @@ fn could_be_isomorphic<'py>(
 fn node_labels(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashMap<String, String>>> {
     let Some(obj) = obj else { return Ok(None) };
     let mut out = HashMap::new();
-    let items = match obj.cast::<PyDict>() {
-        Ok(d) => d.items().into_any(),
-        Err(_) => obj.call_method0("items")?,
-    };
-    for item in items.try_iter()? {
-        let item = item?;
-        let key = check_id(&item.get_item(0)?, "node")?;
-        out.insert(key, item.get_item(1)?.str()?.to_str()?.to_owned());
+    for (node, label) in mapping_pairs(obj, "node_labels")? {
+        out.insert(check_id(&node, "node")?, label.str()?.to_str()?.to_owned());
     }
     Ok(Some(out))
 }
