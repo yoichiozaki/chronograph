@@ -10,7 +10,7 @@ use chronograph_core::lp::{Goal, LinearProgram, LpOptions, Relation};
 use chronograph_core::{BigInt, Rational, Snapshot};
 
 use crate::args::Args;
-use crate::convert::{ApiError, read_float, uint};
+use crate::convert::{ApiError, dict, read_float, type_name, uint};
 use crate::json::{Json, obj};
 
 /// A rational as `"p/q"`.
@@ -72,7 +72,7 @@ fn array<'a>(j: &'a Json, what: &str) -> Result<&'a [Json], ApiError> {
         Json::Arr(items) => Ok(items),
         other => Err(ApiError::request(format!(
             "{what} must be an array, not {}",
-            other.type_name()
+            type_name(other)
         ))),
     }
 }
@@ -208,8 +208,8 @@ pub(crate) fn linear_program(a: &Args) -> Result<Json, ApiError> {
             )));
         };
         let mut entries = Vec::new();
-        match coefs {
-            Json::Obj(map) => {
+        match dict(coefs) {
+            Some(map) => {
                 for (key, value) in map {
                     let j: usize = key.parse().map_err(|_| {
                         ApiError::request(format!("{what}: {key:?} is not a variable index"))
@@ -217,8 +217,8 @@ pub(crate) fn linear_program(a: &Args) -> Result<Json, ApiError> {
                     entries.push((j, read_rational(value, &format!("{what}[0].{key}"))?));
                 }
             }
-            other => {
-                let dense = array(other, &format!("{what}[0]"))?;
+            None => {
+                let dense = array(coefs, &format!("{what}[0]"))?;
                 if dense.len() != n {
                     return Err(ApiError::request(format!(
                         "{what}: {} coefficients for {n} variables",

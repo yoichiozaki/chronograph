@@ -6,7 +6,7 @@ use std::fmt;
 
 use chronograph_core::rdf::Graphs;
 
-use crate::convert::{ApiError, dict, read_float, read_int, read_u128};
+use crate::convert::{ApiError, dict, read_float, read_int, read_u128, type_name};
 use crate::json::Json;
 
 /// The name of an object in error messages, put into words only when one is reported (a stream
@@ -48,7 +48,7 @@ pub(crate) struct Args<'a> {
 fn mistyped(field: &str, expected: &str, got: &Json) -> ApiError {
     ApiError::request(format!(
         "{field} must be {expected}, not {}",
-        got.type_name()
+        type_name(got)
     ))
 }
 

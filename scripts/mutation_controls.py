@@ -567,6 +567,15 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "the WebAssembly protocol takes a tagged number for an object with that key",
+        WASM_CONVERT,
+        "        Some(_) => None,\n",
+        "        Some(_) => Some(entries),\n",
+        "tests::numbers_are_no_dictionaries",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
         "a WebAssembly commit keeps the edits before a failing one",
         WASM_API,
         "                edit(&mut g, a, None)?;\n                let (message, t) = "

@@ -137,7 +137,7 @@ check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   assert.notEqual(asInt.digest, asFloat.digest, "Int(1) and Float(1.0) are different values");
 });
 
-check("a tag name as the only key of attrs or of a node-keyed map keeps its meaning", () => {
+check("a tag name as the only key of attrs, of params or of a node-keyed map keeps its meaning", () => {
   for (const key of ["$int", "$float", "$map"]) {
     for (const value of ["5", 5, { inner: 1 }, { [key]: "x" }]) {
       const attrs = { [key]: value };
@@ -155,6 +155,7 @@ check("a tag name as the only key of attrs or of a node-keyed map keeps its mean
     const s = cg.create({ edits: [{ op: "add_node", id: key }, { op: "add_node", id: "z" }, { op: "add_edge", u: key, v: "z", weight: 1 }, { op: "add_edge", u: "z", v: key, weight: 1 }] });
     const ppr = new Map(cg.run(s.snapshot, "personalized_pagerank", { personalization: { [key]: 1 } }));
     assert.ok(ppr.get(key) > ppr.get("z"), `${key}: ${[...ppr]}`);
+    assert.deepEqual(cg.query(s.snapshot, "RETURN 1", { [key]: "5" }).rows, [[1]]);
     cg.release([s.snapshot]);
   }
 });
@@ -957,8 +958,38 @@ check("values without an exact form are refused, not emptied", () => {
   assert.throws(() => encode(Object.create({ a: 1 })), { message: "cannot encode an object that inherits from another one" });
   assert.throws(() => encode(Object.create(Settings.prototype)), { message: "cannot encode a Settings" });
   assert.deepEqual(encode([undefined, { a: undefined, b: null }]), [null, { b: null }]);
+  assert.deepEqual(encode(Object.assign(Object.create(null), { a: { constructor: 1 }, constructor: null })), { a: { constructor: 1 }, constructor: null });
   assert.deepEqual(encode(runInNewContext("({ a: [1, { b: 2 }] })")), { a: [1, { b: 2 }] });
   assert.deepEqual(encode(runInNewContext("[new Map([['a', new Map([['$int', 1]])]])]")), [{ a: { $map: { $int: 1 } } }]);
+});
+
+check("a number is refused where a dictionary belongs, however it is sent", () => {
+  const before = cg.call("handles");
+  for (const [x, kind] of [
+    [3, "an integer"],
+    [3n, "an integer"],
+    [2n ** 53n + 1n, "an integer"],
+    [2 ** 60, "an integer"],
+    [0.5, "a number"],
+    [-0, "a number"],
+    [Infinity, "a number"],
+    [-Infinity, "a number"],
+    [NaN, "a number"],
+    [float(1), "a number"],
+  ]) {
+    for (const [what, call] of [
+      ["edits[0]", () => cg.commit(base.snapshot, [x])],
+      ["edits[0].attrs", () => cg.commit(base.snapshot, [{ op: "add_node", id: "x", attrs: x }])],
+      ["diff", () => cg.call("apply_diff", { snapshot: base.snapshot, diff: x })],
+      ["params", () => cg.query(base.snapshot, "RETURN 1", x)],
+      ["params", () => cg.execute(base.snapshot, "CREATE (n:X {id: 'x'})", x)],
+      ["request.args", () => cg.run(base.snapshot, "pagerank", x)],
+      ["request.args.personalization", () => cg.run(base.snapshot, "personalized_pagerank", { personalization: x })],
+    ]) {
+      assert.throws(call, (e) => e.name === "RequestError" && e.message.startsWith(`${what} must be an object`) && e.message.endsWith(`, not ${kind}`), `${what}: ${String(x)}`);
+    }
+  }
+  assert.deepEqual(cg.call("handles"), before);
 });
 
 const realm = runInNewContext("({ ArrayBuffer, WebAssembly })");

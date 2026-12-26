@@ -15,7 +15,7 @@ use chronograph_core::{
 use crate::args::{Args, What};
 use crate::convert::{
     ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
-    read_attrs, read_diff, read_int, read_params, typed_value_json, uint, value_json,
+    read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
 use crate::{datalog, library, ontology, stream};
@@ -276,7 +276,7 @@ pub(crate) fn edit(g: &mut Graph, a: &Args, commit: Option<usize>) -> Result<(),
         return Err(ApiError::request(format!(
             "{} must be an array, not {}",
             a.field("edits"),
-            edits.type_name()
+            type_name(edits)
         )));
     };
     let mut done = 0;

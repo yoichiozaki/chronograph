@@ -99,6 +99,9 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets, conflicts, Datalog facts and standing queries; input: any float) |
 | `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
+The forms mean the same everywhere. Where an object belongs, `{"$int": "3"}` and `{"$float": "inf"}`
+are numbers, and refused like `3`, not objects with a key `$int` or `$float`.
+
 The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
 change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. A NaN other
 than the ordinary one has a sign and a payload that a JavaScript number does not keep: it comes as
