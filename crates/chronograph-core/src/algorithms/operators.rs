@@ -494,21 +494,44 @@ fn line_graph_edges(g: &Frozen) -> u128 {
 }
 
 /// The k-th power: an edge (weight 1) between distinct nodes at hop distance at most `k`
-/// (undirected graphs).
+/// (undirected graphs). A breadth-first search from every node reads the adjacency of the nodes
+/// within `k - 1` hops of it and nothing else, so the work is the sum of those sizes.
 pub fn power(snapshot: &Snapshot, k: u128) -> Result<Snapshot> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     if k == 0 {
         return Err(Error::InvalidArgument("k must be positive".into()));
     }
-    let mut edges = Vec::new();
+    let mut edges: Edges = Vec::new();
+    // The last search that reached each node, and the nodes the current one reached.
+    let mut reached_by = vec![usize::MAX; g.n()];
+    let mut ball = Vec::new();
     for u in 0..g.n() {
-        let tree = search(&g, &[u], false, false, Some(k), None);
-        for v in u + 1..g.n() {
-            if tree.dist[v] != INF {
-                edges.push((g.id(u), g.id(v), 1));
+        reached_by[u] = u;
+        ball.clear();
+        ball.push(u);
+        let mut layer = 0..1;
+        let mut hops = 0;
+        while hops < k && !layer.is_empty() {
+            for i in layer.clone() {
+                for &y in g.out(ball[i]) {
+                    let y = y as usize;
+                    if reached_by[y] != u {
+                        reached_by[y] = u;
+                        ball.push(y);
+                    }
+                }
             }
+            layer = layer.end..ball.len();
+            hops += 1;
         }
+        // Every pair once, from its smaller node.
+        ball.retain(|&v| v > u);
+        ball.sort_unstable();
+        edges
+            .try_reserve(ball.len())
+            .map_err(|_| Error::Overflow("edge count"))?;
+        edges.extend(ball.iter().map(|&v| (g.id(u), g.id(v), 1)));
     }
     new_snapshot(false, &g.ids, &edges, "power")
 }

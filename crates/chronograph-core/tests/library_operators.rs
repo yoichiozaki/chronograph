@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chronograph_core::algorithms::generators::{complete_graph, empty_graph, star_graph};
+use chronograph_core::algorithms::generators::{
+    complete_graph, empty_graph, path_graph, star_graph,
+};
 use chronograph_core::algorithms::{
     cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
     double_edge_swap, edge_subgraph, ego_graph, is_connected, lattice_reference,
-    lexicographic_product, line_graph, omega, quotient_graph, random_reference, relabel_nodes,
-    reverse, sigma, strong_product, subgraph, tensor_product, to_directed, union,
+    lexicographic_product, line_graph, omega, power, quotient_graph, random_reference,
+    relabel_nodes, reverse, sigma, strong_product, subgraph, tensor_product, to_directed, union,
 };
 use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
 
@@ -412,6 +414,56 @@ fn double_swaps_keep_degrees_and_weights_with_self_loops() {
                 assert_eq!(t.edge_count(), s.edge_count());
             }
         }
+    }
+}
+
+/// Every node of a power is joined to those within `k` hops, whatever the weights, by an edge of
+/// weight 1, and the work follows the size of these neighborhoods: two arrays of all nodes were
+/// once made and read for every node, also for `k = 1`.
+#[test]
+fn powers_join_nodes_within_k_hops() {
+    let s = graph(
+        false,
+        &[
+            ("a", "b", 7),
+            ("b", "c", 0),
+            ("c", "d", 2),
+            ("d", "a", 5),
+            ("d", "e", 1),
+            ("e", "e", 3),
+            ("f", "f", 1),
+            ("g", "h", 9),
+        ],
+    );
+    let names: Vec<String> = s.nodes().iter().map(|v| v.to_string()).collect();
+    let n = names.len();
+    // Hop distances by relaxing every edge n times.
+    let mut hops = vec![vec![n; n]; n];
+    let at = |v: &str| names.iter().position(|x| x == v).unwrap();
+    for (from, row) in hops.iter_mut().enumerate() {
+        row[from] = 0;
+        for _ in 0..n {
+            for (u, v, _) in s.edges() {
+                let (u, v) = (at(&u), at(&v));
+                row[u] = row[u].min(row[v] + 1);
+                row[v] = row[v].min(row[u] + 1);
+            }
+        }
+    }
+    for k in 1..=5 {
+        let want: Vec<(String, String, u64)> = (0..n)
+            .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
+            .filter(|&(u, v)| hops[u][v] <= k)
+            .map(|(u, v)| (names[u].clone(), names[v].clone(), 1))
+            .collect();
+        let p = power(&s, k as u128).unwrap();
+        assert_eq!(edge_list(&p), want, "k = {k}");
+        assert_eq!(p.node_count(), n);
+    }
+    let n = 300_000;
+    for k in [1, 2] {
+        let p = in_time(move || power(&path_graph(n, false).unwrap(), k).unwrap());
+        assert_eq!(p.edge_count(), (1..=k as usize).map(|d| n - d).sum());
     }
 }
 
