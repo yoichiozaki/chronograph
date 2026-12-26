@@ -95,10 +95,12 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
 The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
-change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. Objects are
-plain objects, `Map`s with string keys and arrays; the wrapper refuses everything else (a `Set`, a
-`Date`, a typed array, an instance of a class) with a `TypeError` instead of sending it without its
-content. JavaScript has
+change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. A NaN other
+than the ordinary one has a sign and a payload that a JavaScript number does not keep: it comes as
+a `Float64` whose `bits` property holds its 64 bits (`"0x7ff8000000000042"`) and is sent back with
+them; `Float64.fromBits(bits)` makes one. Objects are plain objects, `Map`s with string keys and
+arrays; the wrapper refuses everything else (a `Set`, a `Date`, a typed array, an instance of a
+class) with a `TypeError` instead of sending it without its content. JavaScript has
 one number type, so integral numbers are sent as integers: wrap a value with `float(x)` to store
 an attribute as the float `x.0`. An integral number outside the safe range is sent as `$int` with
 the exact integer it holds (never its shortest decimal form, which names a different integer);

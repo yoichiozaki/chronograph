@@ -10,10 +10,19 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
-import { ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
+import { Chronograph, ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
-const cg = await load(await readFile(path));
+const module = await WebAssembly.compile(await readFile(path));
+const { exports } = await WebAssembly.instantiate(module);
+const cg = new Chronograph({ exports });
+/** One request and its response as they cross the boundary, without the wrapper's conversions. */
+const raw = (fields) => {
+  const request = Buffer.from(JSON.stringify(fields));
+  new Uint8Array(exports.memory.buffer, exports.cg_input(request.length), request.length).set(request);
+  const length = exports.cg_call(request.length);
+  return JSON.parse(Buffer.from(exports.memory.buffer, exports.cg_output(), length).toString()).ok;
+};
 let checks = 0;
 const check = (label, fn) => {
   fn();
@@ -180,6 +189,51 @@ check("change sets keep integral floats floats when replayed", () => {
   assert.deepEqual(intDiff.node_attr_changes, [["a", "x", null, 1]]);
   assert.equal(cg.call("apply_diff", { snapshot: start.snapshot, diff: intDiff }).digest, asInt.digest);
   assert.notEqual(asInt.digest, cg.commit(start.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: float(1) }]).digest);
+});
+
+check("NaNs keep their sign and payload through the wrapper", () => {
+  // Quiet and signalling, positive and negative; JavaScript numbers hold none of them reliably.
+  const bits = ["0x7ff8000000000042", "0xfff8000000000000", "0xffffffffffffffff", "0x7ff0000000000001", "0xfff4000000000abc", "0x7ff8000000000000"];
+  const tag = (i) => (i % 6 === 5 ? { $float: "NaN" } : { $float: bits[i % 6] });
+  const attrs = (i) => ({ score: tag(i), list: [tag(i + 1), 1, [tag(i + 2)]], map: { inner: tag(i + 3), $int: tag(i + 4) } });
+  const commit = (parent, edits) => raw({ op: "commit", parent, edits });
+  const start = commit(raw({ op: "create", edits: ["a", "b"].map((id) => ({ op: "add_node", id })) }).snapshot, [
+    { op: "add_edge", u: "a", v: "b", weight: 1, attrs: attrs(0) },
+    { op: "set_node_attr", id: "a", key: "v", value: attrs(1) },
+    { op: "set_node_attr", id: "b", key: "gone", value: tag(3) },
+  ]);
+  const target = commit(start.snapshot, [
+    ...Object.entries(attrs(2)).map(([key, value]) => ({ op: "set_edge_attr", u: "a", v: "b", key, value })),
+    { op: "set_node_attr", id: "a", key: "v", value: attrs(4) },
+    { op: "remove_node_attr", id: "b", key: "gone" },
+    ...bits.map((_, i) => ({ op: "set_node_attr", id: "b", key: `k${i}`, value: tag(i) })),
+  ]);
+  for (const op of ["diff", "diff_by_content"]) {
+    for (const [from, to] of [[start, target], [target, start]]) {
+      const diff = cg.call(op, { old: from.snapshot, new: to.snapshot });
+      const replayed = cg.call("apply_diff", { snapshot: from.snapshot, diff });
+      assert.equal(replayed.digest, to.digest, op);
+      const content = (snapshot) => raw({ op: "content", snapshot });
+      assert.deepEqual(content(replayed.snapshot), content(to.snapshot));
+      assert.deepEqual(encode(diff), raw({ op, old: from.snapshot, new: to.snapshot }));
+    }
+  }
+  // Read, they are Float64 objects that say which NaN they are; the ordinary one is a number.
+  const read = cg.content(target.snapshot).nodes.find((n) => n.id === "b").attrs;
+  bits.forEach((b, i) => {
+    if (i === 5) return assert.ok(Object.is(read.k5, NaN));
+    assert.ok(read[`k${i}`] instanceof Float64 && Number.isNaN(read[`k${i}`] + 1));
+    assert.equal(read[`k${i}`].bits, b);
+    assert.deepEqual(Float64.fromBits(BigInt(b)), read[`k${i}`]);
+  });
+  assert.notDeepEqual(read.k0, read.k1);
+  const ours = cg.commit(target.snapshot, [{ op: "set_node_attr", id: "b", key: "k0", value: read.k1 }]);
+  const theirs = cg.commit(target.snapshot, [{ op: "set_node_attr", id: "b", key: "k0", value: read.k2 }]);
+  assert.throws(() => cg.merge(ours.snapshot, theirs.snapshot), ({ details: { conflicts: [c] } }) => c.ours.bits === bits[1] && c.theirs.bits === bits[2]);
+  // Other floats have no bits to remember, and what is not 64 bits is refused.
+  assert.deepEqual(Float64.fromBits("0x3FF0000000000000"), float(1));
+  assert.ok(!("bits" in Float64.fromBits(0x7ff8000000000000n)) && !("bits" in float(NaN)));
+  for (const bad of ["0x1", "NaN", -1n, 2n ** 64n, 5, undefined]) assert.throws(() => Float64.fromBits(bad), RangeError);
 });
 
 check("queries with parameters", () => {

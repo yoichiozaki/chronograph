@@ -11,8 +11,8 @@
 // are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
 // passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
 // the exact integers they hold unless wrapped with `float(x)`, and the integral floats of change
-// sets come back wrapped, so a diff replays exactly. Failures throw ChronographError, and a value
-// that has no exact form in a request a TypeError.
+// sets and every NaN with bits of its own come back wrapped, so a diff replays exactly. Failures
+// throw ChronographError, and a value that has no exact form in a request a TypeError.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -47,13 +47,30 @@ function floatTag(x) {
   return `0x${view.getBigUint64(0).toString(16).padStart(16, "0")}`;
 }
 
+/** The bits of JavaScript's (and the engine's) ordinary NaN. */
+const NAN_BITS = "0x7ff8000000000000";
+
 /** A number to send as a float even when its value is integral (JavaScript has one number
  * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. Change sets and
  * conflicts return their integral float values as Float64 too, so that they replay unchanged;
- * `valueOf()` makes it usable in arithmetic. */
+ * `valueOf()` makes it usable in arithmetic.
+ *
+ * A NaN has a sign and 51 bits of payload that a JavaScript number does not keep. One that
+ * differs from the ordinary NaN comes from the engine as a Float64 whose `bits` hold all 64
+ * (`"0x"` and 16 hexadecimal digits); no other Float64 has this property. */
 export class Float64 {
   constructor(value) {
     this.value = Number(value);
+  }
+  /** The float with these 64 bits: a BigInt, or `"0x"` and 16 hexadecimal digits. */
+  static fromBits(bits) {
+    const text = typeof bits === "bigint" && bits >= 0n ? `0x${bits.toString(16).padStart(16, "0")}` : String(bits).toLowerCase();
+    if (!/^0x[0-9a-f]{16}$/.test(text)) throw new RangeError(`${String(bits)} is not 64 bits`);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, BigInt(text));
+    const float = new Float64(view.getFloat64(0));
+    if (Number.isNaN(float.value) && text !== NAN_BITS) float.bits = text;
+    return float;
   }
   valueOf() {
     return this.value;
@@ -120,7 +137,7 @@ export function encode(value) {
       return null;
     case "object": {
       if (value === null) return null;
-      if (value instanceof Float64) return { $float: floatTag(value.value) };
+      if (value instanceof Float64) return { $float: Number.isNaN(value.value) && value.bits ? value.bits : floatTag(value.value) };
       if (Array.isArray(value)) return Array.from(value, (item) => encode(item));
       const out = encodeRecord(value, "cannot encode");
       const only = soleKey(out);
@@ -135,14 +152,15 @@ function decodeFloat(tag) {
   if (tag === "NaN") return NaN;
   if (tag === "inf") return Infinity;
   if (tag === "-inf") return -Infinity;
-  const view = new DataView(new ArrayBuffer(8));
-  view.setBigUint64(0, BigInt(tag));
-  return view.getFloat64(0);
+  const x = Float64.fromBits(tag);
+  // A plain number would be sent back as an integer, or as the ordinary NaN.
+  return x.bits !== undefined || (Number.isInteger(x.value) && !Object.is(x.value, -0)) ? x : x.value;
 }
 
 /** Converts a protocol value (as parsed by JSON.parse) back into JavaScript values, in place:
- * `$int` tags become BigInt, `$float` tags numbers (Float64 when the value is integral, since a
- * plain number would be sent back as an integer) and `$map` escapes plain objects. */
+ * `$int` tags become BigInt, `$float` tags numbers (Float64 where a plain number would not be sent
+ * back as the same float: integral values, and NaNs with bits of their own) and `$map` escapes
+ * plain objects. */
 export function decode(value) {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) value[i] = decode(value[i]);
@@ -151,10 +169,7 @@ export function decode(value) {
   if (value === null || typeof value !== "object") return value;
   const only = soleKey(value);
   if (only === "$int") return BigInt(value.$int);
-  if (only === "$float") {
-    const x = decodeFloat(value.$float);
-    return Number.isInteger(x) && !Object.is(x, -0) ? new Float64(x) : x;
-  }
+  if (only === "$float") return decodeFloat(value.$float);
   const target = only === "$map" ? value.$map : value;
   for (const key of Object.keys(target)) target[key] = decode(target[key]);
   return target;

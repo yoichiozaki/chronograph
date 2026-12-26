@@ -1279,3 +1279,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+90. **A rejected request leaves no trace, and a form can name every value.** The review of the
+    WebAssembly build and of the Playground found one weakness in many places: something was lost or
+    changed on the way, without a word.
+    - **A NaN keeps its bits** in a `Float64` object, the wrapper's form for what a JavaScript number
+      cannot hold. Rejected: one NaN for all (the snapshot format and the digests of Python and Rust
+      tell them apart, so a change set would not replay).

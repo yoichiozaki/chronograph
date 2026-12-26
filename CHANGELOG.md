@@ -278,6 +278,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `standing_changes` between two different queries is an `IndexMismatchError`, as in Python (#445).
   Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
   (#373).
+  A NaN keeps its sign and payload through the wrapper, as a `Float64` with `bits` (#372).
 
 ## 0.4.0 — unreleased
 
