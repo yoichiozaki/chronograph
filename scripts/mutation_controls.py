@@ -622,6 +622,14 @@ MUTATIONS = [
         target="datalog",
     ),
     Mutation(
+        "a negated Datalog string test holds for arguments that are not strings",
+        DATALOG,
+        "                if holds == Some(!*neg) {",
+        "                if holds.unwrap_or(false) != *neg {",
+        "string_tests_and_their_negations_need_two_strings",
+        target="datalog",
+    ),
+    Mutation(
         "the conservative Datalog policy maintains deletions without reporting a rebuild",
         DATALOG_API,
         "edb::first_deletion(meta, &names, target.is_multigraph(), used)",

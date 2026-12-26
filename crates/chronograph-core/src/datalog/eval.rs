@@ -317,15 +317,14 @@ fn call(f: Func, args: &[Term]) -> Option<Term> {
     })
 }
 
-fn test(t: TestFn, a: &Term, b: &Term) -> bool {
-    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
-        return false;
-    };
-    match t {
+/// Whether a string test holds; `None` if an argument is not a string.
+fn test(t: TestFn, a: &Term, b: &Term) -> Option<bool> {
+    let (a, b) = (a.as_str()?, b.as_str()?);
+    Some(match t {
         TestFn::StartsWith => a.starts_with(b),
         TestFn::EndsWith => a.ends_with(b),
         TestFn::Contains => a.contains(b),
-    }
+    })
 }
 
 /// The value of an expression, `None` if undefined (an operation on values of the wrong type,
@@ -511,11 +510,12 @@ impl<'a> Ctx<'a> {
                 }
             }
             Step::Test { neg, test: t, args } => {
+                // Without two strings the test is neither true nor false: its negation fails too.
                 let holds = match (eval(self.dict, &args[0], b), eval(self.dict, &args[1], b)) {
                     (Some(x), Some(y)) => test(*t, &x, &y),
-                    _ => false,
+                    _ => None,
                 };
-                if holds != *neg {
+                if holds == Some(!*neg) {
                     self.run(steps, k + 1, b, emit)
                 } else {
                     Ok(true)

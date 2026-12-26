@@ -273,7 +273,8 @@ Versioned knowledge graphs, live queries and exact optimization
 
 - **Datalog** ([docs/datalog.md](docs/datalog.md)): a `sum` is exact in whatever order the values
   are added. An intermediate total outside 128 bits used to lose the sum, on an updated index or on
-  a fresh one, depending on the order in which each had met the values (#328).
+  a fresh one, depending on the order in which each had met the values (#328). A negated string
+  test (`!contains(S, P)`) no longer holds when an argument has no value or is not a string (#329).
 
 ## 0.4.0 — unreleased
 

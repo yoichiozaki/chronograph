@@ -131,7 +131,8 @@ assert types == ["ex:Animal", "ex:Cat", "ex:Mammal"]
   booleans (`false < true`); they are false for other pairs. Arithmetic is exact: an overflow, a
   division by zero, or an operand or function argument of the wrong type gives no value, and a
   literal with an expression without a value is false (so `X = 1 / 0` and `X != 1 / 0` both
-  are). No wrapped or rounded result is ever derived.
+  are). That includes the string tests, whose arguments must be strings: neither
+  `contains(5, "x")` nor `!contains(5, "x")` holds. No wrapped or rounded result is ever derived.
 - **Aggregates.** The variables of an aggregate's body that also occur outside every aggregate of
   the rule are its group variables; they must be bound before it. The aggregate ranges over the
   distinct assignments of the body's other variables (anonymous ones included): `count` counts

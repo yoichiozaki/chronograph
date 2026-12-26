@@ -1785,6 +1785,100 @@ fn arithmetic_is_exact_and_partial() {
     );
 }
 
+/// A string test of anything but two strings is neither true nor false: neither the test nor its
+/// negation holds, whichever way the index got to the version.
+#[test]
+fn string_tests_and_their_negations_need_two_strings() {
+    fn string(v: &Value) -> Option<String> {
+        match v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+    // Arguments over the attribute value V, and the string each is worth, if it is one.
+    type Worth = fn(&Value) -> Option<String>;
+    let args: [(&str, Worth); 7] = [
+        ("V", string),
+        ("lower(V)", |v| string(v).map(|s| s.to_lowercase())),
+        ("substr(V, 1 / 0, 2)", |_| None),
+        ("to_string(to_int(V))", |v| match v {
+            Value::Int(i) => Some(i.to_string()),
+            Value::Str(s) => s.parse::<i64>().ok().map(|i| i.to_string()),
+            _ => None,
+        }),
+        ("\"a\"", |_| Some("a".into())),
+        ("\"\"", |_| Some(String::new())),
+        ("1", |_| None),
+    ];
+    type Holds = fn(&str, &str) -> bool;
+    let tests: [(&str, Holds); 3] = [
+        ("starts_with", |s, p| s.starts_with(p)),
+        ("ends_with", |s, p| s.ends_with(p)),
+        ("contains", |s, p| s.contains(p)),
+    ];
+    let mut program = String::new();
+    let mut rules: Vec<(String, Holds, Worth, Worth, bool)> = Vec::new();
+    for (test, holds) in tests {
+        for (a, left) in args {
+            for (b, right) in args {
+                for (sign, positive) in [("", true), ("!", false)] {
+                    let name = format!("r{}", rules.len());
+                    let _ = writeln!(
+                        program,
+                        "{name}(X) :- attr(X, \"v\", V), {sign}{test}({a}, {b})."
+                    );
+                    rules.push((name, holds, left, right, positive));
+                }
+            }
+        }
+    }
+    let values = [
+        Value::from("Abba"),
+        Value::from("a"),
+        Value::from(""),
+        Value::from("12"),
+        Value::from(12),
+        Value::from(1.5),
+        Value::from(true),
+        Value::List(vec![Value::from("a")].into()),
+    ];
+    let mut g = Graph::directed();
+    for (i, value) in values.iter().enumerate() {
+        g.add_node(&format!("n{i}")).unwrap();
+        g.set_node_attr(&format!("n{i}"), "v", value.clone())
+            .unwrap();
+    }
+    let mut moved = dynamic(&g.commit(""), &program);
+    // One node after the other loses its value, then takes the next one's.
+    for step in 0..2 * values.len() {
+        let id = format!("n{}", step / 2);
+        if step % 2 == 0 {
+            g.remove_node_attr(&id, "v").unwrap();
+        } else {
+            let next = values[(step / 2 + 1) % values.len()].clone();
+            g.set_node_attr(&id, "v", next).unwrap();
+        }
+        let s = g.commit("");
+        moved = moved.at(&s).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        let fresh = dynamic(&s, &program);
+        for ((name, holds, left, right, positive), rule) in rules.iter().zip(program.lines()) {
+            let want: Vec<Vec<Term>> = s
+                .nodes()
+                .into_iter()
+                .filter(|n| {
+                    let attrs = s.node_attrs(n).unwrap();
+                    let worth = attrs.get("v").map(|v| (left(v), right(v)));
+                    matches!(worth, Some((Some(a), Some(b))) if holds(&a, &b) == *positive)
+                })
+                .map(|n| vec![Term::from(n)])
+                .collect();
+            assert_eq!(fresh.relation(name).unwrap(), want, "step {step}: {rule}");
+            assert_eq!(moved.relation(name).unwrap(), want, "step {step}: {rule}");
+        }
+    }
+}
+
 /// Every order of `0..n`.
 fn permutations(n: usize) -> Vec<Vec<usize>> {
     if n == 0 {

@@ -306,6 +306,7 @@ mutant and requires its named test to fail:
 | Datalog ignores changes of negated relations | `datalog_negation_follows_the_negated_relation` |
 | Datalog looks for an aggregate's lost matches in the new version | `datalog_aggregate_groups_follow_lost_matches` |
 | a Datalog `sum` whose additions left 128 bits on the way and came back loses its total | `sums_are_exact_in_every_order` (`tests/datalog.rs`) |
+| a negated Datalog string test holds for arguments that are not strings | `string_tests_and_their_negations_need_two_strings` (`tests/datalog.rs`) |
 | the conservative Datalog policy maintains deletions without reporting a rebuild | `datalog_conservative_policy_rebuilds_after_a_deletion` |
 | Datalog results cached by version depth (shared sibling state) | `datalog_sibling_results_are_independent` |
 | Datalog explanations accept premises of any rank (a fact can justify itself) | `datalog_explanations_never_justify_a_fact_by_itself` |

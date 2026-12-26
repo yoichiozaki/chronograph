@@ -36,7 +36,8 @@
 //!   `<` and the other orderings compare numbers by value, strings by UTF-8 bytes and booleans,
 //!   and are false for other pairs. Arithmetic is exact: an overflow, a division by zero or an
 //!   operand of the wrong type gives no value, so the literal is false (no wrapped result is
-//!   ever derived); the same holds for functions applied to values they do not take.
+//!   ever derived); the same holds for functions applied to values they do not take, and for a
+//!   string test of anything but two strings, negated or not.
 //! * **Aggregates.** The body's variables that also occur outside every aggregate of the rule
 //!   are the group variables; they must occur in a positive atom of the body and be bound
 //!   before the aggregate. The aggregate ranges over the distinct assignments of the body's
