@@ -2620,6 +2620,242 @@ fn describe_all_covers_every_visible_variable() {
     }
 }
 
+// ----- the order of solutions -----
+
+/// Random queries with every operator, whose variables meet often.
+struct Queries<'r> {
+    rng: &'r mut Rng,
+    /// The variables that `BIND` has assigned: each one is new.
+    assigned: usize,
+}
+
+impl Queries<'_> {
+    fn var(&mut self) -> &'static str {
+        self.rng.pick(&["?a", "?b", "?c", "?d"])
+    }
+
+    fn end(&mut self) -> &'static str {
+        match self.rng.below(6) {
+            0 => self.rng.pick(&["<urn:n0>", "<urn:n1>", "<urn:n2>"]),
+            _ => self.var(),
+        }
+    }
+
+    fn triple(&mut self) -> String {
+        let (s, o) = (self.end(), self.end());
+        let p = self.rng.pick(&["<urn:p>", "<urn:q>", "<urn:r>"]);
+        match self.rng.below(12) {
+            0 => format!("{s} ?v {o} . "),
+            1 => format!("{s} {p}+ {o} . "),
+            2 => format!("{s} {p}* {o} . "),
+            3 => format!("{s} (<urn:p>|^<urn:q>) {o} . "),
+            4 => format!("{s} !{p} {o} . "),
+            5 => format!("{s} (<urn:p>/<urn:q>?)+ {o} . "),
+            6 => format!("{s} {p} {o} {{| <urn:since> ?y |}} . "),
+            7 => format!("<< {s} {p} {o} >> ?w ?y . "),
+            _ => format!("{s} {p} {o} . "),
+        }
+    }
+
+    fn expression(&mut self) -> String {
+        let v = self.var();
+        match self.rng.below(9) {
+            0 => "RAND()".into(),
+            1 => "STRUUID()".into(),
+            2 => "BNODE()".into(),
+            3 => format!("BNODE(STR({v}))"),
+            4 => format!("COALESCE({v}, 'none')"),
+            5 => format!("IF(isBLANK({v}), 'blank', STRLEN(STR({v})))"),
+            6 => format!("TRIPLE({v}, <urn:p>, 1)"),
+            _ => format!("STR({v})"),
+        }
+    }
+
+    fn condition(&mut self, depth: usize) -> String {
+        let (v, w) = (self.var(), self.var());
+        match self.rng.below(9) {
+            0 => format!("{v} != {w}"),
+            1 => format!("isIRI({v})"),
+            2 => format!("BOUND({v})"),
+            3 => "RAND() < 0.7".into(),
+            4 => format!("STR({v}) < STR({w})"),
+            5 if depth > 0 => format!("NOT EXISTS {{ {} }}", self.group(depth - 1)),
+            _ if depth > 0 => format!("EXISTS {{ {} }}", self.group(depth - 1)),
+            _ => format!("{v} = {w} || isLITERAL({v})"),
+        }
+    }
+
+    fn element(&mut self, depth: usize) -> String {
+        let kind = self.rng.below(if depth > 0 { 14 } else { 6 });
+        match kind {
+            0..3 => self.triple(),
+            3 => format!("FILTER({}) ", self.condition(depth)),
+            4 => {
+                self.assigned += 1;
+                let name = self.assigned;
+                format!("BIND({} AS ?x{name}) ", self.expression())
+            }
+            5 => {
+                let (v, w) = [("?a", "?b"), ("?b", "?c"), ("?d", "?a")][self.rng.below(3)];
+                format!(
+                    "VALUES ({v} {w}) {{ (<urn:n0> UNDEF) (UNDEF 1) (<urn:n1> <urn:n0>) (UNDEF UNDEF) }} "
+                )
+            }
+            6 | 7 => format!("OPTIONAL {{ {} }} ", self.group(depth - 1)),
+            8 | 9 => {
+                let (a, b) = (self.group(depth - 1), self.group(depth - 1));
+                format!("{{ {a} }} UNION {{ {b} }} ")
+            }
+            10 => format!("MINUS {{ {} }} ", self.group(depth - 1)),
+            11 => {
+                let name = self.rng.pick(&["?g", "?g", "<urn:g>"]);
+                format!("GRAPH {name} {{ {} }} ", self.group(depth - 1))
+            }
+            _ => {
+                let group = self.group(depth - 1);
+                let distinct = self.rng.pick(&["", "DISTINCT "]);
+                let end =
+                    self.rng
+                        .pick(&["", "LIMIT 3", "LIMIT 4 OFFSET 2", "ORDER BY ?b LIMIT 5"]);
+                format!("{{ SELECT {distinct}?a ?b {{ {group} }} {end} }} ")
+            }
+        }
+    }
+
+    fn group(&mut self, depth: usize) -> String {
+        let first = self.triple();
+        let more = (0..self.rng.below(3)).map(|_| self.element(depth));
+        first + &more.collect::<String>()
+    }
+
+    fn query(&mut self) -> String {
+        let group = self.group(2);
+        let merge = self.rng.pick(&["", "", "", "FROM <urn:g> FROM <urn:h> "]);
+        match self.rng.below(12) {
+            0 => format!("ASK {merge}{{ {group} }}"),
+            1 => format!(
+                "SELECT ?a (COUNT(*) AS ?n) (SAMPLE(?b) AS ?s) {merge}{{ {group} }} GROUP BY ?a"
+            ),
+            2 => format!("SELECT DISTINCT ?a ?b {merge}{{ {group} }}"),
+            3 => format!("SELECT * {merge}{{ {group} }} ORDER BY ?b"),
+            4 | 5 => format!("SELECT * {merge}{{ {group} }} LIMIT 5 OFFSET 1"),
+            6 => format!("CONSTRUCT {{ ?a <urn:to> [ <urn:of> ?b ] }} {merge}WHERE {{ {group} }}"),
+            7 => format!("SELECT ?a ?b (BNODE() AS ?new) {merge}{{ {group} }} LIMIT 4"),
+            _ => format!("SELECT * {merge}{{ {group} }}"),
+        }
+    }
+}
+
+/// Sixty quads over a few nodes in three graphs, with annotations.
+fn dense_document(rng: &mut Rng) -> String {
+    let nodes = ["<urn:n0>", "<urn:n1>", "<urn:n2>", "<urn:n3>", "_:x", "_:y"];
+    let mut doc = String::new();
+    for i in 0..60 {
+        let (s, p) = (
+            rng.pick(&nodes),
+            rng.pick(&["<urn:p>", "<urn:q>", "<urn:r>"]),
+        );
+        let literal = rng.pick(&["1", "2", "\"n\"", "\"n\"@en"]);
+        let o = if p == "<urn:r>" {
+            literal
+        } else {
+            rng.pick(&nodes)
+        };
+        let note = if i % 5 == 0 {
+            "{| <urn:since> 7 |}"
+        } else {
+            ""
+        };
+        doc += &match rng.below(6) {
+            0 => format!("<urn:g> {{ {s} {p} {o} {note} }}\n"),
+            1 => format!("<urn:h> {{ {s} {p} {o} {note} }}\n"),
+            _ => format!("{s} {p} {o} {note} .\n"),
+        };
+    }
+    doc
+}
+
+/// The rows (or triples) of a result as text, in their order.
+fn in_order(r: &QueryResult) -> Vec<String> {
+    let cell = |t: &Option<Term>| t.as_ref().map_or("-".into(), Term::to_string);
+    match r {
+        QueryResult::Solutions(s) => {
+            let row = |r: &Vec<Option<Term>>| r.iter().map(cell).collect::<Vec<_>>().join(" ");
+            s.rows().iter().map(row).collect()
+        }
+        QueryResult::Boolean(b) => vec![b.to_string()],
+        QueryResult::Graph(g) => {
+            let triple = |t: &Triple| format!("{} {} {}", t.subject(), t.predicate(), t.object());
+            g.iter().map(triple).collect()
+        }
+    }
+}
+
+/// 64-bit FNV-1a.
+fn fnv(text: &str) -> u64 {
+    let step = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+    text.bytes().fold(0xCBF2_9CE4_8422_2325, step)
+}
+
+#[test]
+fn the_order_of_solutions_is_the_one_of_evaluating_step_by_step() {
+    // Digests of the ordered results of 100 queries each, with the values of RAND(), STRUUID() and
+    // BNODE(). They were computed by the first evaluator, which made the table of all solutions
+    // of every operator before the next one started.
+    const DIGESTS: [u64; 20] = [
+        0x53E30B9FE99816C6,
+        0x521EF86544B470C9,
+        0xE5A771ECC53ED6FC,
+        0xE0A77BE9D2F2AFF9,
+        0x98C3EAC5D4F837A2,
+        0x2E1FB725EA6FA1AA,
+        0x1D809D80AC29C765,
+        0x87BF7BAC24DF2F95,
+        0x5F75B5AD545ABA97,
+        0x8D69D0CAD6399B88,
+        0x509C3DB3D0C665DF,
+        0xD2433FA65C17C93D,
+        0x1CFF58199272C3A2,
+        0x5BF2F3D43A84C91E,
+        0xE6C5FFE8F040459A,
+        0x11D9228E352DFF9B,
+        0x79EB7AD6C210769F,
+        0x1A0B668E925ADAED,
+        0x2FDB1699777DA7DB,
+        0xD1A1FC4C0528A32A,
+    ];
+    let options = QueryOptions {
+        seed: 7,
+        max_solutions: Some(200_000),
+        ..Default::default()
+    };
+    let mut rng = Rng(269);
+    let mut digests = Vec::new();
+    let (mut rows, mut nonempty) = (0, 0);
+    for _ in DIGESTS {
+        let mut text = String::new();
+        for i in 0..100 {
+            let s = parse(&dense_document(&mut rng), Format::TriG);
+            let mut queries = Queries {
+                rng: &mut rng,
+                assigned: 0,
+            };
+            let q = queries.query();
+            let r = sparql::query(&s, &q, &options).unwrap_or_else(|e| panic!("{q}: {e}"));
+            let r = in_order(&r);
+            rows += r.len();
+            nonempty += usize::from(!r.is_empty());
+            text += &format!("{i}\n{}\n", r.join("\n"));
+        }
+        digests.push(fnv(&text));
+    }
+    assert!(
+        rows > 25_000 && nonempty > 1_200,
+        "{rows} rows of {nonempty} queries"
+    );
+    assert_eq!(digests, DIGESTS);
+}
+
 // ----- updates against a model -----
 
 fn digest_of_dataset(quads: &BTreeSet<String>) -> [u8; 32] {
