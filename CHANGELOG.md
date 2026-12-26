@@ -269,6 +269,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Regular expressions** (`REGEX` and `REPLACE`, `sh:pattern`, `chronograph_core::regex`) are safe
+  with patterns from untrusted sources. Groups or class subtractions nested thousands of levels deep
+  overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
+  nothing in the engine recurses. Repeating an empty group (`(?:(?:){1000}){1000}`) took time for
+  every repetition.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

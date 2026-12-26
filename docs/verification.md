@@ -338,6 +338,7 @@ mutant and requires its named test to fail:
 | `sh:qualifiedValueShapesDisjoint` counts values that conform to a sibling shape | `shacl_qualified_disjoint_values_exclude_sibling_shapes` |
 | regular expressions let `$` match before a final newline (Perl rather than XPath) | `regex::tests::multi_line_anchors_follow_xpath` (core unit) |
 | case-insensitive character ranges miss the case variants of their characters | `regex::tests::case_insensitivity_follows_case_variants` (core unit) |
+| regular expressions nest without a limit | `regex::tests::nesting_is_limited_and_needs_no_stack` (core unit) |
 | the reasoner reads the triples of named graphs | `ontology::tests::named_graphs_are_not_reasoned_over` (core unit) |
 | list rules read lists that do not end in `rdf:nil` | `ontology::tests::rules_without_their_premises_derive_nothing` (core unit) |
 | a class under one of two disjoint classes is reported unsatisfiable | `ontology::tests::class_level_rules_decide_subsumption_and_satisfiability` (core unit) |

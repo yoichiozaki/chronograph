@@ -171,6 +171,55 @@ fn invalid_patterns_are_rejected_with_positions() {
 }
 
 #[test]
+fn nesting_is_limited_and_needs_no_stack() {
+    let checks = || {
+        let groups = |n: usize| format!("{}x{}", "(".repeat(n), ")".repeat(n));
+        let loops = |n: usize| format!("{}x{}", "(a|b".repeat(n), ")*c".repeat(n));
+        // `a - (a - ... - (a - b))`, which has an `a` for an odd number of subtractions.
+        let classes = |n: usize| format!("{}[b]{}", "[a-".repeat(n), "]".repeat(n));
+        let class_in_groups = |n: usize| format!("{}[a-[b]]{}", "(?:".repeat(n), ")".repeat(n));
+        assert!(matches("x", &groups(128), ""));
+        assert!(matches("c", &loops(128), "") && !matches("x", &loops(128), ""));
+        assert!(matches("a", &classes(127), "") && !matches("a", &classes(128), ""));
+        assert!(matches("a", &class_in_groups(127), ""));
+        assert!(matches(
+            "a",
+            &class_in_groups(128).replace("a-[b]", "ab"),
+            ""
+        ));
+        for (pattern, open) in [
+            (groups(129), 128),
+            (groups(100_000), 128),
+            ("(".repeat(100_000), 128),
+            (loops(100_000), 4 * 128),
+            (classes(129), 3 * 129),
+            (classes(100_000), 3 * 129),
+            (class_in_groups(128), 3 * 128 + 3),
+        ] {
+            let e = rejected(&pattern, "");
+            assert!(
+                e.ends_with(&format!(
+                    "at character {open}: groups and character class subtractions are nested more \
+                     than 128 levels deep"
+                )),
+                "{open}: {}",
+                &e[e.len() - 120..]
+            );
+        }
+        // Nothing repeated a thousand times, a thousand times over, is still nothing.
+        let nothing = (0..100).fold("(?:)".to_string(), |p, _| format!("(?:{p}){{1000}}"));
+        assert!(matches("", &nothing, ""));
+    };
+    // Far too little for any function that would recurse once per level.
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(checks)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn matching_takes_linear_time() {
     let long = "a".repeat(20_000);
     let start = std::time::Instant::now();

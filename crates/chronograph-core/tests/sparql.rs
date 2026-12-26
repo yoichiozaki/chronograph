@@ -375,6 +375,14 @@ fn regex_and_replace_are_xpath_functions() {
     assert_eq!(names(r#"REGEX(?n, "a", "g")"#), Vec::<String>::new());
     assert_eq!(names(r#"REGEX(?n, "(o)\\1")"#), Vec::<String>::new());
     assert_eq!(names(r#"!REGEX(?s, "a")"#), Vec::<String>::new());
+    // So is one that nests too deep, in groups or in class subtractions.
+    let deep = |open: &str, inner: &str, close: &str, n: usize| {
+        let pattern = format!("{}{inner}{}", open.repeat(n), close.repeat(n));
+        names(&format!("REGEX(?n, \"{pattern}\")"))
+    };
+    assert_eq!(deep("(", "o", ")", 128), ["a", "b", "c"]);
+    assert_eq!(deep("(", "o", ")", 10_000), Vec::<String>::new());
+    assert_eq!(deep("[o-", "[b]", "]", 20_000), Vec::<String>::new());
     assert_eq!(
         names(r#"!BOUND(?nothing) || REGEX(?n, "(")"#),
         ["a", "b", "c"]

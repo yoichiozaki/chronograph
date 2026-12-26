@@ -380,6 +380,10 @@ class Queries(unittest.TestCase):
         # An invalid pattern is an expression error: the filter rejects every solution.
         invalid = f'SELECT ?n {{ ?s <{EX}name> ?n FILTER(REGEX(?n, "(")) }}'
         self.assertEqual(len(_solutions(sparql.query(s, invalid))), 0)
+        # So is one that nests too deep; it used to overflow the stack.
+        for hostile in ("(" * 10_000 + "x" + ")" * 10_000, "[a-" * 20_000 + "[b]" + "]" * 20_000):
+            deep = {"pattern": rdf.literal(hostile), "flags": rdf.literal("")}
+            self.assertEqual(len(_solutions(sparql.query(s, names, deep))), 0)
         swapped = sparql.query(s, f'SELECT (REPLACE(?n, "^(.)(.*)$", "$2$1") AS ?r) {{ <{EX}alice> <{EX}name> ?n }}')
         self.assertEqual(swapped.value(), rdf.literal("liceA", language="en"))  # type: ignore[union-attr]
         # fn:replace refuses a pattern that matches the empty string: BIND leaves ?r unbound.

@@ -25,6 +25,10 @@
 //! has none. Other syntax errors (unbalanced parentheses, a quantifier without an atom, an
 //! unescaped `{`, `}` or `]`, an unknown property) are reported with the character position.
 //!
+//! Two limits are syntax errors too, so that a pattern from an untrusted source is safe to
+//! compile: groups and class subtractions nest at most 128 levels deep, together, and a pattern
+//! has at most 100,000 instructions once its counted repetitions are expanded (`a{3}` is `aaa`).
+//!
 //! # Flags
 //!
 //! `s` (`.` matches every character), `m` (`^` and `$` match at line starts and ends: after a
@@ -135,20 +139,17 @@ impl Regex {
     pub fn new(pattern: &str, flags: &str) -> Result<Regex> {
         let f = Flags::parse(flags)
             .map_err(|e| invalid(format!("invalid regular expression flags {flags:?}: {e}")))?;
-        let (node, groups) = parse::parse(pattern, f).map_err(|(message, at)| {
+        let (code, groups) = parse::parse(pattern, f).map_err(|(message, at)| {
             invalid(format!(
                 "invalid regular expression {pattern:?} at character {at}: {message}"
             ))
-        })?;
-        let program = vm::compile(&node, groups, f).map_err(|message| {
-            invalid(format!("invalid regular expression {pattern:?}: {message}"))
         })?;
         Ok(Regex {
             pattern: pattern.to_string(),
             flags: flags.to_string(),
             literal: f.literal,
             groups,
-            program,
+            program: Program::new(code, groups),
         })
     }
 

@@ -382,6 +382,23 @@ check("SHACL indexes follow RDF versions", () => {
   cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
 });
 
+check("regular expressions that nest too deep are errors, and the module goes on", () => {
+  const data = cg.call("rdf_parse", { format: "nt", data: '<http://ex/a> <http://ex/p> "x" .' });
+  const shapes = (pattern) => `@prefix sh: <http://www.w3.org/ns/shacl#> . <http://ex/S> sh:targetNode "x" ; sh:pattern "${pattern}" .`;
+  const ask = (pattern) => cg.call("sparql_query", { snapshot: data.snapshot, query: `ASK { ?s ?p ?o FILTER(REGEX(?o, "${pattern}")) }` }).boolean;
+  const groups = (n) => "(a|b".repeat(n) + "x" + ")*x".repeat(n);
+  const classes = (n) => "[x-".repeat(n) + "[b]" + "]".repeat(n);
+  assert.deepEqual([ask(groups(128)), ask(classes(127)), ask(classes(128))], [true, true, false]);
+  assert.equal(cg.call("shacl_validate", { data: data.snapshot, shapes_data: shapes(groups(128)) }).conforms, true);
+  for (const pattern of [groups(129), groups(50_000), classes(129), classes(50_000)]) {
+    assert.equal(ask(pattern), false, "an invalid pattern is an expression error");
+    assert.throws(() => cg.call("shacl_validate", { data: data.snapshot, shapes_data: shapes(pattern) }),
+      (e) => e.name === "InvalidValueError" && /at character \d+: .* nested more than 128 levels deep/.test(e.message));
+  }
+  assert.equal(ask("^x$"), true);
+  cg.release([data.snapshot]);
+});
+
 check("ontology reasoners follow versions; alignments are evaluated, repaired and integrated", () => {
   const ex = (name) => `http://ex/${name}`;
   const type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";

@@ -171,7 +171,8 @@ reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and 
 (the pattern is a plain string). `$1` to `$n` in a replacement are the groups and `$0` the whole
 match, `\$` and `\\` a literal `$` and `\`. The text may be any string literal, and `REPLACE`
 keeps its language tag. Matching takes time linear in the length of the text, so no pattern can
-make a query hang.
+make a query hang. A pattern whose groups or class subtractions nest more than 128 levels deep, or
+that has more than 100,000 instructions once its counted repetitions are expanded, is invalid.
 
 As in XPath, an invalid pattern or flag, a `REPLACE` pattern that matches the empty string and
 an invalid replacement are errors of the expression (a `FILTER` rejects the solution, a `BIND`

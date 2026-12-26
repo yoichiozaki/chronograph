@@ -1,31 +1,14 @@
 //! The syntax of XML Schema regular expressions with the XPath extensions (F&O 3.1, 5.6.1):
 //! anchors `^` and `$`, reluctant quantifiers, non-capturing groups `(?:...)` and the flags.
+//!
+//! The parser emits the program as it reads (Thompson's construction). There is no syntax tree,
+//! and nothing recurses: the open groups are on a stack of their own.
 
 use super::class::{self, CharSet};
+use super::vm::{Inst, Look};
 
-/// A parsed regular expression.
-#[derive(Clone, Debug)]
-pub(super) enum Node {
-    Empty,
-    /// One character of a set.
-    Set(CharSet),
-    /// `.`: any character but `\n` and `\r` (any character at all with the `s` flag).
-    Dot,
-    /// `^`.
-    Start,
-    /// `$`.
-    End,
-    /// A capturing group (its number, from 1) or a non-capturing one.
-    Group(Box<Node>, Option<usize>),
-    Concat(Vec<Node>),
-    Alt(Vec<Node>),
-    Repeat {
-        node: Box<Node>,
-        min: u32,
-        max: Option<u32>,
-        greedy: bool,
-    },
-}
+/// The code of a part of the pattern. Its jumps are relative, so it can be moved and repeated.
+type Code = Vec<Inst>;
 
 /// The flags of a regular expression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,7 +42,14 @@ impl Flags {
 }
 
 /// The most repetitions a quantifier may ask for (`{n,m}` is expanded into copies).
-pub(super) const MAX_REPEAT: u32 = 1000;
+pub(super) const MAX_REPEAT: usize = 1000;
+
+/// Instructions beyond this make the pattern "too large" (counted repetitions are expanded).
+pub(super) const MAX_INSTRUCTIONS: usize = 100_000;
+
+/// How deep groups and character class subtractions may nest, together. (Closing a group moves
+/// its code, so the time to compile a pattern grows with the depth.)
+pub(super) const MAX_NESTING: usize = 128;
 
 /// A syntax error: the message and the character index of the problem.
 pub(super) type SyntaxError = (String, usize);
@@ -94,19 +84,15 @@ struct Parser {
     pos: usize,
     flags: Flags,
     groups: usize,
+    /// Instructions emitted so far.
+    size: usize,
 }
 
-/// Parses `pattern`; returns the expression and its number of capturing groups.
-pub(super) fn parse(pattern: &str, flags: Flags) -> Result<(Node, usize), SyntaxError> {
+/// Compiles `pattern`: its code, which goes on at the instruction after it, and its number of
+/// capturing groups.
+pub(super) fn parse(pattern: &str, flags: Flags) -> Result<(Code, usize), SyntaxError> {
     let raw: Vec<char> = pattern.chars().collect();
-    if flags.literal {
-        let mut items = Vec::with_capacity(raw.len());
-        for c in raw {
-            items.push(Node::Set(literal(c, flags)));
-        }
-        return Ok((Node::Concat(items), 0));
-    }
-    let chars = if flags.extended {
+    let chars = if flags.extended && !flags.literal {
         strip_white_space(&raw)
     } else {
         raw
@@ -116,15 +102,14 @@ pub(super) fn parse(pattern: &str, flags: Flags) -> Result<(Node, usize), Syntax
         pos: 0,
         flags,
         groups: 0,
+        size: 0,
     };
-    let node = p.alternation()?;
-    if p.pos < p.chars.len() {
-        return Err(p.error(match p.chars[p.pos] {
-            ')' => "unbalanced ')'".to_string(),
-            c => format!("unexpected {c:?}"),
-        }));
-    }
-    Ok((node, p.groups))
+    let code = if flags.literal {
+        p.plain_string()?
+    } else {
+        p.expression()?
+    };
+    Ok((code, p.groups))
 }
 
 /// The set a literal character matches: itself, and its case variants with the `i` flag.
@@ -133,6 +118,45 @@ fn literal(c: char, flags: Flags) -> CharSet {
         class::variants(c)
     } else {
         CharSet::single(c)
+    }
+}
+
+/// One character of `set`.
+fn one_of(set: CharSet) -> Inst {
+    match set.as_single() {
+        Some(c) => Inst::Char(c),
+        None => Inst::Set(set),
+    }
+}
+
+/// A group that is open, or the whole pattern: the code of its finished branches and of the
+/// current one.
+#[derive(Default)]
+struct Open {
+    /// The number of a capturing group.
+    number: Option<usize>,
+    branches: Vec<Code>,
+    branch: Code,
+}
+
+impl Open {
+    /// The code that tries the branches in order.
+    fn finish(self) -> Code {
+        if self.branches.is_empty() {
+            return self.branch;
+        }
+        // Every branch but the last is `split 1, next; branch; jmp end`.
+        let mut rest = self.branches.iter().map(|b| b.len() + 2).sum::<usize>() + self.branch.len();
+        let mut code = Vec::with_capacity(rest);
+        for branch in self.branches {
+            let next = branch.len() + 2;
+            rest -= next;
+            code.push(Inst::Split(1, next as i32));
+            code.extend(branch);
+            code.push(Inst::Jmp(rest as i32 + 1));
+        }
+        code.extend(self.branch);
+        code
     }
 }
 
@@ -158,53 +182,155 @@ impl Parser {
         }
     }
 
-    fn alternation(&mut self) -> Result<Node, SyntaxError> {
-        let mut branches = vec![self.branch()?];
-        while self.eat('|') {
-            branches.push(self.branch()?);
+    /// Counts `added` more instructions in place of `removed` ones.
+    fn resize(&mut self, removed: usize, added: usize) -> Result<(), SyntaxError> {
+        self.size = self.size - removed + added;
+        if self.size <= MAX_INSTRUCTIONS {
+            return Ok(());
         }
-        Ok(if branches.len() == 1 {
-            branches.pop().expect("one branch")
-        } else {
-            Node::Alt(branches)
-        })
+        Err(self.error(format!(
+            "the pattern is too large (more than {MAX_INSTRUCTIONS} instructions once counted \
+             repetitions are expanded)"
+        )))
     }
 
-    fn branch(&mut self) -> Result<Node, SyntaxError> {
-        let mut pieces = Vec::new();
+    /// Checks that a group or a class subtraction may open at the current position, inside
+    /// `levels` others.
+    fn check_nesting(&self, levels: usize) -> Result<(), SyntaxError> {
+        if levels < MAX_NESTING {
+            return Ok(());
+        }
+        Err(self.error(format!(
+            "groups and character class subtractions are nested more than {MAX_NESTING} levels deep"
+        )))
+    }
+
+    /// The pattern of the `q` flag: every character stands for itself.
+    fn plain_string(&mut self) -> Result<Code, SyntaxError> {
+        self.resize(0, self.chars.len())?;
+        let flags = self.flags;
+        Ok(self
+            .chars
+            .iter()
+            .map(|&c| one_of(literal(c, flags)))
+            .collect())
+    }
+
+    fn expression(&mut self) -> Result<Code, SyntaxError> {
+        let mut outer: Vec<Open> = Vec::new();
+        let mut open = Open::default();
         while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
-            }
-            pieces.push(self.piece()?);
+            let atom = match c {
+                '|' => {
+                    self.resize(0, 2)?;
+                    self.pos += 1;
+                    let branch = std::mem::take(&mut open.branch);
+                    open.branches.push(branch);
+                    continue;
+                }
+                '(' => {
+                    self.check_nesting(outer.len())?;
+                    let group = Open {
+                        number: self.group_start()?,
+                        ..Open::default()
+                    };
+                    outer.push(std::mem::replace(&mut open, group));
+                    continue;
+                }
+                ')' => {
+                    let Some(enclosing) = outer.pop() else {
+                        return Err(self.error("unbalanced ')'"));
+                    };
+                    self.pos += 1;
+                    let group = std::mem::replace(&mut open, enclosing);
+                    let number = group.number;
+                    let mut code = group.finish();
+                    if let Some(k) = number {
+                        self.resize(0, 2)?;
+                        code.insert(0, Inst::Save(2 * k));
+                        code.push(Inst::Save(2 * k + 1));
+                    }
+                    code
+                }
+                _ => {
+                    self.resize(0, 1)?;
+                    vec![self.atom(c, outer.len())?]
+                }
+            };
+            let piece = self.quantified(atom)?;
+            open.branch.extend(piece);
         }
-        Ok(match pieces.len() {
-            0 => Node::Empty,
-            1 => pieces.pop().expect("one piece"),
-            _ => Node::Concat(pieces),
-        })
+        if !outer.is_empty() {
+            return Err(self.error("unbalanced '(' (expected ')')"));
+        }
+        Ok(open.finish())
     }
 
-    fn piece(&mut self) -> Result<Node, SyntaxError> {
-        let atom = self.atom()?;
+    /// `(` or `(?:`: the number of a capturing group, `None` for a non-capturing one.
+    fn group_start(&mut self) -> Result<Option<usize>, SyntaxError> {
+        self.pos += 1;
+        if self.peek() != Some('?') {
+            self.groups += 1;
+            return Ok(Some(self.groups));
+        }
+        if self.peek_at(1) != Some(':') {
+            return Err(self.error(
+                "'(?' must start a non-capturing group '(?:' (other group kinds are not part of \
+                 the syntax)",
+            ));
+        }
+        self.pos += 2;
+        Ok(None)
+    }
+
+    /// `atom` repeated as the quantifier at the current position says, if there is one.
+    fn quantified(&mut self, atom: Code) -> Result<Code, SyntaxError> {
         let (min, max) = match self.peek() {
             Some('?') => (0, Some(1)),
             Some('*') => (0, None),
             Some('+') => (1, None),
-            Some('{') => return self.counted(atom),
+            Some('{') => self.counted()?,
             _ => return Ok(atom),
         };
+        // A counted quantifier is left at its '}'.
         self.pos += 1;
         let greedy = !self.eat('?');
-        Ok(Node::Repeat {
-            node: Box::new(atom),
-            min,
-            max,
-            greedy,
-        })
+        let n = atom.len();
+        let optional = match max {
+            None => n + 2,
+            Some(max) => (max - min) * (n + 1),
+        };
+        self.resize(n, min * n + optional)?;
+        let split = |body: usize, exit: usize| {
+            let (body, exit) = (body as i32, exit as i32);
+            if greedy {
+                Inst::Split(body, exit)
+            } else {
+                Inst::Split(exit, body)
+            }
+        };
+        let mut code = Vec::with_capacity(min * n + optional);
+        for _ in 0..min {
+            code.extend_from_slice(&atom);
+        }
+        match max {
+            None => {
+                // L: split 1, exit; atom; jmp L
+                code.push(split(1, n + 2));
+                code.extend(atom);
+                code.push(Inst::Jmp(-(n as i32 + 1)));
+            }
+            Some(max) => {
+                for left in (1..=max - min).rev() {
+                    code.push(split(1, left * (n + 1)));
+                    code.extend_from_slice(&atom);
+                }
+            }
+        }
+        Ok(code)
     }
 
-    fn number(&mut self) -> Result<Option<u32>, SyntaxError> {
+    fn number(&mut self) -> Result<Option<usize>, SyntaxError> {
         let start = self.pos;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.pos += 1;
@@ -213,7 +339,7 @@ impl Parser {
             return Ok(None);
         }
         let digits: String = self.chars[start..self.pos].iter().collect();
-        match digits.parse::<u32>() {
+        match digits.parse::<usize>() {
             Ok(n) if n <= MAX_REPEAT => Ok(Some(n)),
             _ => Err((
                 format!("a quantifier may repeat at most {MAX_REPEAT} times"),
@@ -222,8 +348,8 @@ impl Parser {
         }
     }
 
-    /// `{n}`, `{n,}` or `{n,m}`, optionally reluctant.
-    fn counted(&mut self, atom: Node) -> Result<Node, SyntaxError> {
+    /// `{n}`, `{n,}` or `{n,m}` up to its `}`: the least and the most repetitions.
+    fn counted(&mut self) -> Result<(usize, Option<usize>), SyntaxError> {
         let open = self.pos;
         self.pos += 1;
         let Some(min) = self.number()? else {
@@ -234,78 +360,40 @@ impl Parser {
         } else {
             Some(min)
         };
-        if !self.eat('}') {
+        if self.peek() != Some('}') {
             return Err(self.error("unterminated quantifier (expected '}')"));
         }
-        if max.is_some_and(|m| m < min) {
+        if let Some(max) = max.filter(|&m| m < min) {
             return Err((
-                format!(
-                    "quantifier {{{min},{}}} has its maximum below its minimum",
-                    max.unwrap_or(0)
-                ),
+                format!("quantifier {{{min},{max}}} has its maximum below its minimum"),
                 open,
             ));
         }
-        let greedy = !self.eat('?');
-        Ok(Node::Repeat {
-            node: Box::new(atom),
-            min,
-            max,
-            greedy,
-        })
+        Ok((min, max))
     }
 
-    fn atom(&mut self) -> Result<Node, SyntaxError> {
-        let c = self.peek().expect("an atom");
-        match c {
-            '(' => {
-                self.pos += 1;
-                let number = if self.peek() == Some('?') {
-                    if self.peek_at(1) != Some(':') {
-                        return Err(self.error(
-                            "'(?' must start a non-capturing group '(?:' (other group kinds are not \
-                             part of the syntax)",
-                        ));
-                    }
-                    self.pos += 2;
-                    None
-                } else {
-                    self.groups += 1;
-                    Some(self.groups)
-                };
-                let inner = self.alternation()?;
-                if !self.eat(')') {
-                    return Err(self.error("unbalanced '(' (expected ')')"));
-                }
-                Ok(Node::Group(Box::new(inner), number))
-            }
-            '[' => {
-                self.pos += 1;
-                Ok(Node::Set(self.class_expr()?))
-            }
-            '.' => {
-                self.pos += 1;
-                Ok(Node::Dot)
-            }
-            '^' => {
-                self.pos += 1;
-                Ok(Node::Start)
-            }
-            '$' => {
-                self.pos += 1;
-                Ok(Node::End)
-            }
+    /// The atom that starts with `c` at the current position, inside `levels` groups: one
+    /// character or an anchor.
+    fn atom(&mut self, c: char, levels: usize) -> Result<Inst, SyntaxError> {
+        let look =
+            |one: Look, line: Look| Inst::Assert(if self.flags.multi_line { line } else { one });
+        let inst = match c {
+            '[' => return Ok(one_of(self.class_expr(levels)?)),
             '\\' => {
                 let set = self.escape(false)?;
-                Ok(Node::Set(set.into_set(self.flags)))
+                return Ok(one_of(set.into_set(self.flags)));
             }
-            '?' | '*' | '+' | '{' => Err(self.error(format!("nothing to repeat before {c:?}"))),
-            '}' | ']' => Err(self.error(format!("{c:?} must be escaped"))),
-            _ => {
-                self.pos += 1;
-                Ok(Node::Set(literal(c, self.flags)))
+            '.' => Inst::Any(self.flags.dot_all),
+            '^' => look(Look::StartText, Look::StartLine),
+            '$' => look(Look::EndText, Look::EndLine),
+            '?' | '*' | '+' | '{' => {
+                return Err(self.error(format!("nothing to repeat before {c:?}")));
             }
-        }
+            '}' | ']' => return Err(self.error(format!("{c:?} must be escaped"))),
+            _ => one_of(literal(c, self.flags)),
+        };
+        self.pos += 1;
+        Ok(inst)
     }
 
     /// An escape (`\` at the current position). Inside a character class `\$` is not an
@@ -364,34 +452,49 @@ impl Parser {
         })
     }
 
-    /// A character class expression after its `[`, up to and including its `]`.
-    fn class_expr(&mut self) -> Result<CharSet, SyntaxError> {
-        let open = self.pos - 1;
+    /// A character class expression from its `[` up to and including its `]`, inside `levels`
+    /// groups.
+    fn class_expr(&mut self, levels: usize) -> Result<CharSet, SyntaxError> {
+        // The classes that end in a subtraction, outermost first: `[a-[b-[c]]]` is `a - (b - c)`.
+        let mut minuends: Vec<CharSet> = Vec::new();
+        let mut set = loop {
+            let (set, subtraction) = self.class_group()?;
+            if !subtraction {
+                break set;
+            }
+            self.check_nesting(levels + minuends.len())?;
+            minuends.push(set);
+        };
+        while let Some(base) = minuends.pop() {
+            if !self.eat(']') {
+                return Err(self.error("a class subtraction must end its character class"));
+            }
+            set = base.subtract(&set);
+        }
+        Ok(set)
+    }
+
+    /// The members of a character class from its `[` up to and including its `]` (`false`), or up
+    /// to the `-` of its subtraction (`true`: the class to subtract follows).
+    fn class_group(&mut self) -> Result<(CharSet, bool), SyntaxError> {
+        let open = self.pos;
+        self.pos += 1;
         let negated = self.peek() == Some('^') && self.peek_at(1) != Some(']') && self.eat('^');
         let mut set = CharSet::empty();
         let mut first = true;
-        loop {
+        let subtraction = loop {
             let Some(c) = self.peek() else {
                 return Err(("unterminated character class (expected ']')".into(), open));
             };
             match c {
-                ']' if !first => {
-                    self.pos += 1;
-                    break;
-                }
+                ']' if !first => break false,
                 '-' if self.peek_at(1) == Some('[') => {
                     if first {
                         return Err(
                             self.error("a character class subtraction needs a group before it")
                         );
                     }
-                    self.pos += 2;
-                    let minus = self.class_expr()?;
-                    if !self.eat(']') {
-                        return Err(self.error("a class subtraction must end its character class"));
-                    }
-                    let base = if negated { set.negate() } else { set };
-                    return Ok(base.subtract(&minus));
+                    break true;
                 }
                 '[' => return Err(self.error("'[' must be escaped inside a character class")),
                 ']' => return Err(self.error("empty character class")),
@@ -400,8 +503,9 @@ impl Parser {
             let item = self.class_item(first)?;
             set = set.union(&item);
             first = false;
-        }
-        Ok(if negated { set.negate() } else { set })
+        };
+        self.pos += 1;
+        Ok((if negated { set.negate() } else { set }, subtraction))
     }
 
     /// One range, character or escape of a character class.

@@ -751,6 +751,14 @@ fn ill_formed_shapes_graphs_are_rejected() {
             "{ttl}: {e}"
         );
     }
+    for pattern in [
+        format!("{}x{}", "(".repeat(10_000), ")".repeat(10_000)),
+        format!("{}[b]{}", "[a-".repeat(20_000), "]".repeat(20_000)),
+    ] {
+        let ttl = format!("{PREFIXES}ex:A sh:targetNode ex:x ; sh:pattern \"{pattern}\" .");
+        let e = Shapes::parse(&ttl, Format::Turtle, None).unwrap_err();
+        assert!(e.to_string().contains("nested more than 128 levels deep"));
+    }
     // Unused ill-formed paths and deactivated recursion are fine.
     let ok = shapes(
         "ex:A a sh:NodeShape ; sh:targetNode ex:x . _:p sh:alternativePath ( ex:p ) .

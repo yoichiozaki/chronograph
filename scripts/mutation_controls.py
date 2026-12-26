@@ -889,6 +889,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "regular expressions nest without a limit",
+        REGEX_PARSE,
+        "        if levels < MAX_NESTING {",
+        "        if true || levels < MAX_NESTING {",
+        "regex::tests::nesting_is_limited_and_needs_no_stack",
+        target="lib",
+    ),
+    Mutation(
         "the reasoner reads the triples of named graphs (keyed by predicate and graph)",
         ONTOLOGY_RULES,
         '&["t(S, P, O) :- triple(S, P, O), !contains(P, \\" \\")."],',

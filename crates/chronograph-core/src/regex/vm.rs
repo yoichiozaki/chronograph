@@ -1,26 +1,29 @@
-//! Compilation to a program of a Pike VM, and leftmost-first matching with capture slots in time
-//! linear in the input (Thompson's construction; Pike's VM keeps one thread per instruction).
+//! The program of a regular expression (Thompson's construction, see `super::parse`), and
+//! leftmost-first matching with capture slots in time linear in the input (Pike's VM keeps one
+//! thread per instruction).
 
 use super::class::CharSet;
-use super::parse::{Flags, Node};
 
-/// Instructions beyond this make the pattern "too large" (counted repetitions are expanded).
-pub(super) const MAX_INSTRUCTIONS: usize = 100_000;
-
+/// An instruction. The targets of jumps are relative to it.
 #[derive(Clone, Debug)]
 pub(super) enum Inst {
-    /// One character of `sets[i]`.
-    Set(usize),
+    /// One character of the set.
+    Set(CharSet),
     /// One character equal to the given one.
     Char(char),
     /// One character other than `\n` and `\r`, or any character with `true`.
     Any(bool),
     /// Continue at both, preferring the first.
-    Split(usize, usize),
-    Jmp(usize),
+    Split(i32, i32),
+    Jmp(i32),
     Save(usize),
     Assert(Look),
     Match,
+}
+
+/// The instruction that a jump at `pc` leads to.
+fn target(pc: usize, offset: i32) -> usize {
+    pc.wrapping_add_signed(offset as isize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,164 +50,26 @@ impl Look {
     }
 }
 
-/// A compiled program: instructions and the character sets they test.
+/// A compiled program.
 #[derive(Clone, Debug)]
 pub(super) struct Program {
-    pub(super) insts: Vec<Inst>,
-    pub(super) sets: Vec<CharSet>,
+    insts: Vec<Inst>,
     /// Capture slots: two per group, group 0 included.
     pub(super) slots: usize,
 }
 
-struct Compiler {
-    insts: Vec<Inst>,
-    sets: Vec<CharSet>,
-    flags: Flags,
-}
-
-impl Compiler {
-    fn push(&mut self, inst: Inst) -> Result<usize, String> {
-        if self.insts.len() >= MAX_INSTRUCTIONS {
-            return Err(format!(
-                "the pattern is too large (more than {MAX_INSTRUCTIONS} instructions once \
-                 counted repetitions are expanded)"
-            ));
-        }
-        self.insts.push(inst);
-        Ok(self.insts.len() - 1)
-    }
-
-    fn patch(&mut self, at: usize, target: usize) {
-        match &mut self.insts[at] {
-            Inst::Jmp(t) => *t = target,
-            Inst::Split(_, b) => *b = target,
-            _ => unreachable!("only jumps and splits are patched"),
+impl Program {
+    /// The program that matches `code`, an expression with `groups` capturing groups, anywhere.
+    pub(super) fn new(code: Vec<Inst>, groups: usize) -> Program {
+        let mut insts = Vec::with_capacity(code.len() + 3);
+        insts.push(Inst::Save(0));
+        insts.extend(code);
+        insts.extend([Inst::Save(1), Inst::Match]);
+        Program {
+            insts,
+            slots: 2 * (groups + 1),
         }
     }
-
-    fn node(&mut self, n: &Node) -> Result<(), String> {
-        match n {
-            Node::Empty => {}
-            Node::Set(set) => {
-                if let Some(c) = set.as_single() {
-                    self.push(Inst::Char(c))?;
-                } else {
-                    self.sets.push(set.clone());
-                    self.push(Inst::Set(self.sets.len() - 1))?;
-                }
-            }
-            Node::Dot => {
-                self.push(Inst::Any(self.flags.dot_all))?;
-            }
-            Node::Start => {
-                let look = if self.flags.multi_line {
-                    Look::StartLine
-                } else {
-                    Look::StartText
-                };
-                self.push(Inst::Assert(look))?;
-            }
-            Node::End => {
-                let look = if self.flags.multi_line {
-                    Look::EndLine
-                } else {
-                    Look::EndText
-                };
-                self.push(Inst::Assert(look))?;
-            }
-            Node::Group(inner, number) => match number {
-                Some(k) => {
-                    self.push(Inst::Save(2 * k))?;
-                    self.node(inner)?;
-                    self.push(Inst::Save(2 * k + 1))?;
-                }
-                None => self.node(inner)?,
-            },
-            Node::Concat(items) => {
-                for item in items {
-                    self.node(item)?;
-                }
-            }
-            Node::Alt(branches) => {
-                let mut exits = Vec::new();
-                for (i, b) in branches.iter().enumerate() {
-                    if i + 1 < branches.len() {
-                        let split = self.push(Inst::Split(0, 0))?;
-                        let body = self.insts.len();
-                        self.insts[split] = Inst::Split(body, 0);
-                        self.node(b)?;
-                        exits.push(self.push(Inst::Jmp(0))?);
-                        let next = self.insts.len();
-                        self.patch(split, next);
-                    } else {
-                        self.node(b)?;
-                    }
-                }
-                let end = self.insts.len();
-                for e in exits {
-                    self.patch(e, end);
-                }
-            }
-            Node::Repeat {
-                node,
-                min,
-                max,
-                greedy,
-            } => {
-                for _ in 0..*min {
-                    self.node(node)?;
-                }
-                match max {
-                    None => {
-                        // L: split body, exit; body; jmp L
-                        let split = self.push(Inst::Split(0, 0))?;
-                        self.node(node)?;
-                        self.push(Inst::Jmp(split))?;
-                        let exit = self.insts.len();
-                        self.insts[split] = self.split(split + 1, exit, *greedy);
-                    }
-                    Some(max) => {
-                        let mut splits = Vec::new();
-                        for _ in *min..*max {
-                            let split = self.push(Inst::Split(0, 0))?;
-                            splits.push(split);
-                            self.node(node)?;
-                        }
-                        let exit = self.insts.len();
-                        for s in splits {
-                            self.insts[s] = self.split(s + 1, exit, *greedy);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn split(&self, body: usize, exit: usize, greedy: bool) -> Inst {
-        if greedy {
-            Inst::Split(body, exit)
-        } else {
-            Inst::Split(exit, body)
-        }
-    }
-}
-
-pub(super) fn compile(node: &Node, groups: usize, flags: Flags) -> Result<Program, String> {
-    let mut c = Compiler {
-        insts: Vec::new(),
-        sets: Vec::new(),
-        flags,
-    };
-    c.push(Inst::Save(0))?;
-    c.node(node)?;
-    c.push(Inst::Save(1))?;
-    c.push(Inst::Match)?;
-    Ok(Program {
-        insts: c.insts,
-        sets: c.sets,
-        slots: 2 * (groups + 1),
-    })
 }
 
 /// The threads of one step: instructions in priority order, each with its capture slots.
@@ -275,10 +140,10 @@ impl Program {
             }
             list.insert(pc);
             match self.insts[pc] {
-                Inst::Jmp(t) => stack.push(Frame::Explore(t)),
+                Inst::Jmp(t) => stack.push(Frame::Explore(target(pc, t))),
                 Inst::Split(a, b) => {
-                    stack.push(Frame::Explore(b));
-                    stack.push(Frame::Explore(a));
+                    stack.push(Frame::Explore(target(pc, b)));
+                    stack.push(Frame::Explore(target(pc, a)));
                 }
                 Inst::Save(k) => {
                     if k < slots.len() {
@@ -300,10 +165,10 @@ impl Program {
     }
 
     fn step(&self, pc: usize, c: char) -> bool {
-        match self.insts[pc] {
-            Inst::Char(x) => x == c,
-            Inst::Set(i) => self.sets[i].contains(c),
-            Inst::Any(all) => all || (c != '\n' && c != '\r'),
+        match &self.insts[pc] {
+            Inst::Char(x) => *x == c,
+            Inst::Set(set) => set.contains(c),
+            Inst::Any(all) => *all || (c != '\n' && c != '\r'),
             _ => false,
         }
     }
