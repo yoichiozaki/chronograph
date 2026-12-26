@@ -43,6 +43,17 @@ ORDER BY source, target`;
 /** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
 
+/** Counts the annotations of a snapshot that tell where a triple comes from: its provenance, and that
+ * it was inferred. An annotation is an attribute of its triple's edge or, where that cannot hold
+ * it, a triple of its own, in any graph (a key is the predicate, then a space and the graph if it
+ * is a named one). */
+export const ANNOTATION_COUNT = `MATCH ()-[r]->(o) UNWIND keys(r) AS key
+WITH key + ' ' AS key, id(o) AS object, r[key].attrs AS attrs
+RETURN count(attrs.provenance) + count(CASE WHEN key STARTS WITH $provenance THEN 1 END) AS provenance,
+  count(CASE WHEN attrs.inferred = true THEN 1 END)
+    + count(CASE WHEN key STARTS WITH $inferred AND object = $true THEN 1 END) AS inferred`;
+const ANNOTATIONS = { provenance: `${ATTR}provenance `, inferred: `${ATTR}inferred `, true: '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>' };
+
 const clock = () => globalThis.performance.now();
 
 /** Runs `fn` and returns `[result, milliseconds]`. */
@@ -1006,18 +1017,20 @@ export class Studio {
 
   // ------------------------------------------------------------ export
 
-  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. */
+  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The
+   * counts are those of the graph that is written, whatever the format calls things: its `triples`,
+   * those with a `provenance` annotation, and those `marked` as inferred. */
   exportText(version, format = "turtle", inferred = false) {
     const rec = this.record(version);
     let made = null;
     try {
       const [data, ms] = timed(() => {
         if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
-        const snapshot = made ? made.snapshot : rec.snapshot;
-        return this.cg.call("rdf_serialize", { snapshot, format, prefixes: this.prefixes }).data;
+        return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
       }, this.now);
       const triples = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
-      return { data, ms, triples, format, inferred };
+      const [provenance, marked] = this.cg.query((made ?? rec).snapshot, ANNOTATION_COUNT, ANNOTATIONS).rows[0].map(numeric);
+      return { data, ms, triples, provenance, marked, format, inferred };
     } finally {
       if (made) this.cg.release([made.snapshot]);
     }

@@ -565,6 +565,33 @@ check("exports keep the provenance and read back to the same content", () => {
   assert.match(studio.reportTurtle(head.version), /sh:conforms false/);
 });
 
+check("an export counts its annotations alike in every format, as reading it back does", () => {
+  // Annotations that no edge can hold as attributes: two values, a reifier with a name, another graph.
+  const version = studio.update("sparql", "main", `PREFIX attr: <${ATTR}>
+    INSERT DATA { <urn:r> attr:provenance "x", "y" ; attr:inferred true, false . <urn:s> <urn:p> attr:provenance .
+      GRAPH <urn:g> { <urn:r> attr:provenance "z" ; attr:inferred true } }`).version;
+  // The oracle reads the second column of the canonical N-Quads: subjects have no spaces.
+  const count = (data, format) => {
+    const back = cg.call("rdf_parse", { data, format });
+    const lines = cg.call("rdf_serialize", { snapshot: back.snapshot, format: "nquads" }).data.split("\n").map((l) => l.split(" "));
+    cg.release([back.snapshot]);
+    const having = (name, object = "") => lines.filter((l) => l[1] === `<${ATTR}${name}>` && l[2].startsWith(object)).length;
+    return [having("provenance"), having("inferred", '"true"')];
+  };
+  const held = studio.alignmentOf(integrated).length;
+  for (const [v, formats] of [[integrated, ["turtle", "trig", "ntriples", "nquads"]], [version, ["trig", "nquads"]]]) {
+    for (const inferred of [false, true]) {
+      const outs = formats.map((format) => studio.exportText(v, format, inferred));
+      for (const out of outs) assert.deepEqual([out.provenance, out.marked], count(out.data, out.format), `${v} as ${out.format}`);
+      const [{ provenance, marked }] = outs;
+      if (v === integrated) assert.deepEqual([provenance, marked], [held, inferred ? studio.record(v).reasoner.inferred : 0]);
+      else assert.ok(provenance === studio.alignmentOf(v).length + 3 && marked === (inferred ? studio.record(v).reasoner.inferred : 0) + 2, `${provenance} and ${marked}`);
+      assert.ok(outs.every((out) => out.triples === outs[0].triples));
+    }
+  }
+  studio.undo(version);
+});
+
 check("the figures of the sources agree with independent counts", () => {
   const root = studio.record(studio.order[0]);
   const clinic = studio.sourceStats("clinic");

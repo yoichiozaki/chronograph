@@ -276,7 +276,8 @@ Versioned knowledge graphs, live queries and exact optimization
   all, and what is recorded is shown: when a watched query failed on new data, the page reported an
   error and kept the old version on display although the branch had moved. The watch now ends there
   and says why, and the commit stands (#402). Datalog answers that make way for others and exports
-  that fail release their indexes and graphs (#401).
+  that fail release their indexes and graphs (#401). The figures beside an export count the
+  annotations in the graph that is written; for N-Triples and N-Quads they were zero (#403).
 
 ## 0.4.0 — unreleased
 

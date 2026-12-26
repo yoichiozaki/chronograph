@@ -900,7 +900,7 @@ function renderExport(panel) {
   const rec = viewed();
   const out = S.exported;
   const ext = { turtle: "ttl", trig: "trig", ntriples: "nt", nquads: "nq" };
-  const lines = out ? out.data.split("\n") : [];
+
   fill(
     panel,
     h("h2", { tabindex: "-1" }, "Export"),
@@ -922,7 +922,7 @@ function renderExport(panel) {
         "div",
         { class: "box" },
         h("h3", {}, `Version ${out.version} as ${out.format}${out.inferred ? " with entailments" : ""}`),
-        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(lines.filter((l) => l.includes("attr:provenance")).length), "provenance annotations"), stat(fmt(lines.filter((l) => l.includes("attr:inferred")).length), "lines marked inferred"), stat(ms(out.ms), "time")),
+        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
         download(`studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
         h("label", { for: "export-text", class: "sr" }, "Exported text"),
         h("textarea", { id: "export-text", rows: "18", readonly: true, spellcheck: "false" }, out.data.length > 400000 ? `${out.data.slice(0, 400000)}\n… (download for the rest)` : out.data),

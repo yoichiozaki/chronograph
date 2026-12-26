@@ -163,6 +163,18 @@ await browserChecks(page, async (t) => {
   await show("export");
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());
+  const figure = (label) => evaluate(`[...document.querySelectorAll("#export .stat")].find((s) => s.textContent.endsWith(${JSON.stringify(label)}))?.firstChild.textContent ?? ""`);
+  const figures = {};
+  for (const inferred of [false, true]) {
+    await evaluate(`document.getElementById("export-inferred").checked = ${inferred}`);
+    for (const format of ["turtle", "trig", "ntriples", "nquads"]) {
+      await evaluate(`document.getElementById("export-format").value = "${format}"`);
+      await click("run-export");
+      (figures[inferred] ??= new Set()).add(`${await figure("provenance annotations")} ${await figure("triples marked inferred")}`);
+    }
+  }
+  const expected = await evaluate(`(() => { const { version, reasoner } = studio.record(document.getElementById("version").value); const n = studio.alignmentOf(version).length.toLocaleString("en-US"); return [n + " 0", n + " " + reasoner.inferred.toLocaleString("en-US")]; })()`);
+  check("every format shows the same annotations", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
   await show("history");
   const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
