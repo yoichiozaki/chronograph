@@ -269,6 +269,16 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Algorithm library: rounding no longer decides** ([decision 86](docs/decisions.md)). Weights
+  and costs of very different sizes gave wrong answers where an algorithm compared or
+  subtracted rounded numbers:
+  - `average_shortest_path_length` no longer fails for large sums of distances, and `wiener_index`
+    only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
+    other measures that divide by a product of two counts are right beyond 65,536 nodes or
+    neighbors (#313).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

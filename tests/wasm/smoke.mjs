@@ -268,6 +268,16 @@ check("memory growth during a request", () => {
   assert.equal(cg.call("handles").snapshots, before);
 });
 
+check("products of two counts need not fit 32 bits", () => {
+  // A hub with 70,000 neighbors, of which two are adjacent.
+  const star = cg.call("generate", { generator: "star_graph", args: { n: 70_000 } });
+  const s = cg.commit(star.snapshot, [{ op: "add_edge", u: "1", v: "2", weight: 1 }]);
+  const pairs = 70_000 * 69_999;
+  assert.equal(new Map(cg.run(s.snapshot, "clustering")).get("0"), 2 / pairs);
+  assert.equal(cg.run(s.snapshot, "transitivity"), 6 / (pairs + 4));
+  cg.release([star.snapshot, s.snapshot]);
+});
+
 check("incremental shortest paths move between versions", () => {
   const index = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a" });
   const next = cg.commit(base.snapshot, [{ op: "add_edge", u: "a", v: "e", weight: 1 }]);

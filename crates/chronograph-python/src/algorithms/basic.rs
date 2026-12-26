@@ -499,7 +499,8 @@ weighted_binding!(
     average_shortest_path_length
 );
 weighted_binding!(
-    /// Sum of distances over all pairs (unordered if undirected), None if disconnected.
+    /// Sum of distances over all pairs (unordered if undirected), None if disconnected; exact, and
+    /// LimitExceededError only if it does not fit 128 bits itself.
     wiener_index
 );
 

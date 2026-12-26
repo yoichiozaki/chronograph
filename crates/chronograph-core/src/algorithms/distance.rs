@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::frozen::Frozen;
 use super::search::{INF, search};
 use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
+use crate::bigint::BigInt;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -218,28 +219,52 @@ pub fn barycenter(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Arc<str>>> 
     Ok(to_ids(&g, (0..g.n()).filter(|&v| sums[v] == best)))
 }
 
+/// Number of ordered pairs of `n` distinct nodes, rounded once (`n * (n - 1)` does not fit the
+/// 32-bit `usize` of WebAssembly from 65,537 nodes on).
+fn ordered_pairs(n: usize) -> f64 {
+    n as f64 * (n - 1) as f64
+}
+
+/// Total of the distance sums of all nodes. Each of them fits 128 bits, their total need not.
+fn total_distance(sums: &[u128]) -> BigInt {
+    sums.iter()
+        .fold(BigInt::zero(), |total, &sum| &total + &BigInt::from(sum))
+}
+
+/// Mean distance over the ordered pairs of distinct nodes, from the distance sums of all nodes.
+fn mean_distance(sums: &[u128]) -> f64 {
+    total_distance(sums).to_f64() / ordered_pairs(sums.len())
+}
+
+/// Wiener index from the distance sums of all nodes, in which every pair of an undirected graph
+/// counts twice. `Overflow` if the index itself does not fit 128 bits.
+fn wiener_of(sums: &[u128], directed: bool) -> Result<u128> {
+    let total = total_distance(sums);
+    let index = if directed {
+        total
+    } else {
+        total.div_exact(&BigInt::from(2))
+    };
+    index.to_u128().ok_or(Error::Overflow("Wiener index"))
+}
+
 /// Mean distance over all ordered pairs of distinct nodes (0 for a single node).
 pub fn average_shortest_path_length(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
     let g = snapshot.frozen();
     require_nodes(&g, "the average shortest path length")?;
-    let n = g.n();
-    if n == 1 {
+    if g.n() == 1 {
         return Ok(0.0);
     }
-    let total: u128 = distance_sums(&g, weighted)?.into_iter().sum();
-    Ok(total as f64 / (n * (n - 1)) as f64)
+    Ok(mean_distance(&distance_sums(&g, weighted)?))
 }
 
 /// Sum of the distances between all pairs of nodes (unordered pairs if undirected), `None` if
-/// some pair is disconnected (an infinite index).
+/// some pair is disconnected (an infinite index). `Overflow` if the sum exceeds `u128::MAX`.
 pub fn wiener_index(snapshot: &Snapshot, weighted: bool) -> Result<Option<u128>> {
     let g = snapshot.frozen();
     require_nodes(&g, "the Wiener index")?;
     match distance_sums(&g, weighted) {
-        Ok(sums) => {
-            let total: u128 = sums.into_iter().sum();
-            Ok(Some(if g.directed { total } else { total / 2 }))
-        }
+        Ok(sums) => wiener_of(&sums, g.directed).map(Some),
         Err(Error::NotConnected(_)) => Ok(None),
         Err(e) => Err(e),
     }
@@ -302,7 +327,7 @@ pub fn global_efficiency(snapshot: &Snapshot) -> Result<f64> {
         return Ok(0.0);
     }
     let (off, to) = g.out_csr();
-    Ok(efficiency_sum(off, to) / (n * (n - 1)) as f64)
+    Ok(efficiency_sum(off, to) / ordered_pairs(n))
 }
 
 /// Mean over all nodes of the global efficiency of the subgraph induced by the node's
@@ -336,10 +361,40 @@ pub fn local_efficiency(snapshot: &Snapshot) -> Result<f64> {
             );
             off.push(to.len());
         }
-        total += efficiency_sum(&off, &to) / (k * (k - 1)) as f64;
+        total += efficiency_sum(&off, &to) / ordered_pairs(k);
         for &x in members {
             local[x as usize] = u32::MAX;
         }
     }
     Ok(total / n as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_beyond_128_bits_are_exact() {
+        // A path on 4,000,000 nodes with the largest weight on every edge: the distance sum of
+        // every node and the Wiener index fit 128 bits, the total over ordered pairs does not.
+        let (n, w) = (4_000_000u128, u128::from(u64::MAX));
+        let sums: Vec<u128> = (0..n)
+            .map(|v| (v * (v + 1) / 2 + (n - 1 - v) * (n - v) / 2) * w)
+            .collect();
+        // w (n - 1) n (n + 1) / 6, in Python's integers.
+        let want = 196_765_270_119_556_252_730_617_526_965_590_000_000;
+        assert_eq!(wiener_of(&sums, false), Ok(want));
+        assert_eq!(wiener_of(&sums, true), Err(Error::Overflow("Wiener index")));
+        // w (n + 1) / 3
+        let mean = mean_distance(&sums);
+        assert!(
+            (mean / 2.459566491386076e25 - 1.0).abs() < 1e-15,
+            "{mean:e}"
+        );
+        // The largest index that fits, and one more.
+        let half = u128::MAX / 2;
+        assert_eq!(wiener_of(&[half, half, 1], true), Ok(u128::MAX));
+        assert!(wiener_of(&[half, half, 2], true).is_err());
+        assert_eq!(wiener_of(&[u128::MAX, u128::MAX], false), Ok(u128::MAX));
+    }
 }

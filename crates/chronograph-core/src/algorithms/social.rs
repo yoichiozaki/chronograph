@@ -55,7 +55,8 @@ pub fn triadic_census(snapshot: &Snapshot) -> Result<NodeMap<u128>> {
             .map(|&(_, _, bit)| bit)
             .sum()
     };
-    let mut seen = vec![usize::MAX; n];
+    // The last pair whose union took each node, as one number of 64 bits (on every platform).
+    let mut seen = vec![u64::MAX; n];
     for v in 0..n {
         for &u in &nbrs[v] {
             let u = u as usize;
@@ -64,10 +65,11 @@ pub fn triadic_census(snapshot: &Snapshot) -> Result<NodeMap<u128>> {
             }
             // The union of both neighborhoods, without u and v.
             let mut union: Vec<usize> = Vec::new();
+            let pair = u as u64 * n as u64 + v as u64;
             for &w in nbrs[v].iter().chain(&nbrs[u]) {
                 let w = w as usize;
-                if w != u && w != v && seen[w] != u * n + v {
-                    seen[w] = u * n + v;
+                if w != u && w != v && seen[w] != pair {
+                    seen[w] = pair;
                     union.push(w);
                 }
             }

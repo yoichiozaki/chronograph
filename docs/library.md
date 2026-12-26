@@ -205,7 +205,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | Function | Method | Cost |
 |---|---|---|
 | `eccentricity`, `diameter`, `radius`, `center`, `periphery` | Takes–Kosters bounding on undirected graphs (exact), all-pairs otherwise; the eccentricity of one given node takes one search from it and needs only that node to reach every other | `O(n (m + n log n))` worst case, usually far fewer searches; `O(m + n log n)` for one node |
-| `barycenter`, `average_shortest_path_length`, `wiener_index` | All pairs | `O(n (m + n log n))` |
+| `barycenter`, `average_shortest_path_length`, `wiener_index` | All pairs, with exact sums of any size; only a Wiener index that does not fit 128 bits itself raises `LimitExceededError` | `O(n (m + n log n))` |
 | `efficiency`, `global_efficiency`, `local_efficiency` | Inverse distances (hops) | `O(n m)`, local: `O(Σ d(v) m)` |
 | `neighborhood_function`, `effective_diameter` | Exact BFS from every node, or HyperANF (HyperLogLog counters, seeded) | exact `O(n m)`; HyperANF `O(2^log2m · m · diameter)` |
 | `resistance_distance`, `effective_graph_resistance` | Gaussian elimination of the grounded Laplacian without subtractions (the star-mesh transform), so results keep a small relative error at any weight scale | `O(n^3)` |
