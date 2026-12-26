@@ -8,7 +8,8 @@ with equal columns or graphs of rdflib with equal triples; another result aborts
 one repetition to the next, with the garbage collector off inside the timed calls.
 ``results.json`` and ``summary.md`` are written under ``build/bench/<run-id>/``.
 
-Install ``pyarrow`` and ``rdflib`` next to the wheel to be measured:
+Install ``pyarrow`` (for the tables) and ``rdflib`` next to the wheel to be measured. ``--only`` makes no
+data and calls no function that the chosen ways do not need, so an older wheel can lack the others:
 
     python scripts/bench_interop.py --edges 1000000 --triples 200000 --reps 5
     python scripts/bench_interop.py --only from_edges --run-id before    # with the wheel of another commit
@@ -28,25 +29,31 @@ import random
 import statistics
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
-#: The ways of all cases.
-WAYS = (
+#: The ways of the cases with tables, in and out, and of those with triples.
+TABLES_IN = {
     FROM_ARROW := "`from_arrow(table)`",
     FROM_ROWS := "`from_edges` with the rows of the table",
     FROM_TUPLES := "`from_edges` with a list of tuples",
+}
+TABLES_OUT = {
     TO_ARROW := "`to_arrow(snapshot)`",
     TO_ROWS := "a table of the rows of `edges()`",
+}
+TRIPLES_IN = {
     FROM_RDFLIB := "`rdf.from_rdflib(graph)`",
     FROM_TEXT := "`rdf.parse` of the N-Triples that rdflib writes",
+}
+TRIPLES_OUT = {
     TO_RDFLIB := "`rdf.to_rdflib(snapshot)`",
     TO_TEXT := "rdflib parsing `rdf.serialize(snapshot)`",
-)
+}
 
 
 @dataclass
@@ -78,9 +85,15 @@ def edge_table(edges: int) -> Any:
     )
 
 
-def edge_cases(edges: int) -> Iterator[Case]:
-    """The tasks with tables. Each is made when the one before is done, because a million rows as
-    Python objects take hundreds of megabytes."""
+def picked(ways: dict[str, Callable[[], Any]], chosen: Set[str]) -> dict[str, Callable[[], Any]]:
+    return {name: way for name, way in ways.items() if name in chosen}
+
+
+def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
+    """The tasks with tables that have a way in ``chosen``. Each is made when the one before is done,
+    because a million rows as Python objects take hundreds of megabytes."""
+    if not edges or not chosen & (TABLES_IN | TABLES_OUT):
+        return
     import chronograph as cg
 
     whole = edge_table(edges)
@@ -96,18 +109,19 @@ def edge_cases(edges: int) -> Iterator[Case]:
     def digest(snapshot: Any) -> object:
         return snapshot.content_digest()
 
-    for name, table, multigraph in (
+    inputs = (
         ("edges in", plain, False),
         ("edges in, 3 attributes", whole, False),
         ("parallel edges in, 3 attributes", whole, True),
-    ):
-        tuples = rows(table)
+    )
+    for name, table, multigraph in inputs if chosen & TABLES_IN else ():
+        tuples = rows(table) if FROM_TUPLES in chosen else []
         ways: dict[str, Callable[[], Any]] = {
             FROM_ARROW: lambda t=table, m=multigraph: cg.from_arrow(t, multigraph=m),
             FROM_ROWS: lambda t=table, m=multigraph: cg.from_edges(rows(t), multigraph=m),
             FROM_TUPLES: lambda t=tuples, m=multigraph: cg.from_edges(t, multigraph=m),
         }
-        yield Case(name, ways, digest)
+        yield Case(name, picked(ways, chosen), digest)
         del tuples, ways
 
     def table_of(edges: Sequence[tuple[Any, ...]], names: Sequence[str]) -> Any:
@@ -118,26 +132,23 @@ def edge_cases(edges: int) -> Iterator[Case]:
         return pa.table(columns)
 
     def content(table: Any) -> object:
-        return [
-            table[name].to_pylist()
-            for name in ["source", "target", "weight", *attributes]
-            if name in table.column_names
-        ]
+        names = [name for name in ["source", "target", "weight", *attributes] if name in table.column_names]
+        return [table[name].to_pylist() for name in names]
 
-    for name, table, names in (("edges out", plain, []), ("edges out, 3 attributes", whole, attributes)):
+    outputs = (("edges out", plain, []), ("edges out, 3 attributes", whole, attributes))
+    for name, table, names in outputs if chosen & TABLES_OUT else ():
         snapshot = cg.from_edges(rows(table))
         ways = {
             TO_ARROW: lambda s=snapshot: cg.to_arrow(s).edges,
             TO_ROWS: lambda s=snapshot, n=names: table_of(s.edges(data=bool(n)), n),
         }
-        yield Case(name, ways, content)
+        yield Case(name, picked(ways, chosen), content)
         del snapshot, ways
 
 
-def rdf_cases(triples: int) -> Iterator[Case]:
-    """The tasks with graphs of rdflib."""
+def triple_graph(triples: int) -> Any:
+    """An rdflib ``Graph`` of random triples, a tenth of them with a blank node that has a number."""
     import rdflib
-    from chronograph import rdf
 
     rng = random.Random(444)
     people = [rdflib.URIRef(f"http://example.org/person/{i}") for i in range(max(triples // 10, 1))]
@@ -154,17 +165,34 @@ def rdf_cases(triples: int) -> Iterator[Case]:
         elif kind < 5:
             value = rdflib.Literal(rng.randrange(triples))
         graph.add((rng.choice(people), rng.choice(predicates), value))
-    ways: dict[str, Callable[[], Any]] = {
-        FROM_RDFLIB: lambda: rdf.from_rdflib(graph),
-        FROM_TEXT: lambda: rdf.parse(graph.serialize(format="nt"), "nt"),
-    }
-    yield Case("triples in", ways, lambda s: s.content_digest())
-    snapshot = rdf.from_rdflib(graph)
-    ways = {
-        TO_RDFLIB: lambda: rdf.to_rdflib(snapshot),
-        TO_TEXT: lambda: rdflib.Graph().parse(data=rdf.serialize(snapshot, "nt"), format="nt"),
-    }
-    yield Case("triples out", ways, lambda g: rdf.from_rdflib(g).content_digest())
+    return graph
+
+
+def rdf_cases(triples: int, chosen: Set[str]) -> Iterator[Case]:
+    """The tasks with graphs of rdflib that have a way in ``chosen``."""
+    if not triples or not chosen & (TRIPLES_IN | TRIPLES_OUT):
+        return
+    import rdflib
+    from chronograph import rdf
+
+    graph = triple_graph(triples)
+
+    def read(graph: Any) -> Any:
+        return rdf.parse(graph.serialize(format="nt"), "nt")
+
+    if chosen & TRIPLES_IN:
+        ways: dict[str, Callable[[], Any]] = {
+            FROM_RDFLIB: lambda: rdf.from_rdflib(graph),
+            FROM_TEXT: lambda: read(graph),
+        }
+        yield Case("triples in", picked(ways, chosen), lambda s: s.content_digest())
+    if chosen & TRIPLES_OUT:
+        snapshot = read(graph)
+        ways = {
+            TO_RDFLIB: lambda: rdf.to_rdflib(snapshot),
+            TO_TEXT: lambda: rdflib.Graph().parse(data=rdf.serialize(snapshot, "nt"), format="nt"),
+        }
+        yield Case("triples out", picked(ways, chosen), lambda g: read(g).content_digest())
 
 
 def timed(way: Callable[[], Any]) -> int:
@@ -222,20 +250,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--edges and --triples must not be negative, and not both 0")
     if Path(args.run_id).name != args.run_id or args.run_id in ("", ".", ".."):
         parser.error("--run-id must be a name without a path")
-    chosen = [way for way in WAYS if args.only is None or args.only in way]
+    ways = TABLES_IN | TABLES_OUT | TRIPLES_IN | TRIPLES_OUT
+    chosen = {way for way in ways if args.only is None or args.only in way}
     if not chosen:
         parser.error(f"--only {args.only}: no way has this in its name")
     results = {}
-    for case in itertools.chain(
-        edge_cases(args.edges) if args.edges else [], rdf_cases(args.triples) if args.triples else []
-    ):
-        case.ways = {name: way for name, way in case.ways.items() if name in chosen}
-        if case.ways:
-            results[case.name] = measure(case, args.reps)
-            print(summary({case.name: results[case.name]}).split("\n", 2)[2], end="", flush=True)
+    for case in itertools.chain(edge_cases(args.edges, chosen), rdf_cases(args.triples, chosen)):
+        results[case.name] = measure(case, args.reps)
+        print(summary({case.name: results[case.name]}).split("\n", 2)[2], end="", flush=True)
     if not results:
         parser.error(f"--only {args.only}: nothing of the chosen sizes is done that way")
-    versions = {name: importlib.metadata.version(name) for name in ("chronograph-vg", "pyarrow", "rdflib")}
+    used = {"chronograph-vg": "chronograph", "pyarrow": "pyarrow", "rdflib": "rdflib"}
+    versions = {name: importlib.metadata.version(name) for name, module in used.items() if sys.modules.get(module)}
     machine = {"platform": platform.platform(), "processor": platform.processor(), "logical_processors": os.cpu_count()}
     document = {
         "edges": args.edges,
