@@ -2,11 +2,13 @@
 //! (counting for non-recursive strata, delete-and-rederive for recursive ones, recomputed
 //! groups for aggregates) and explanations.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::ontology::datatypes;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
@@ -328,16 +330,23 @@ fn call(f: Func, args: &[Term]) -> Option<Term> {
             Term::Str(x) => Term::Int(x.parse::<i128>().ok()?),
             _ => return None,
         },
+        Func::DataValue => match datatypes::data_value(s(0)?)? {
+            Cow::Borrowed(_) => args[0].clone(),
+            Cow::Owned(value) => Term::from(value),
+        },
+        Func::IllTyped => Term::from(datatypes::ill_typed(s(0)?)?),
     })
 }
 
-/// Whether a string test holds; `None` if an argument is not a string.
+/// Whether a string test holds; `None` if an argument is not a string (for `in_datatype`: if it is
+/// not known).
 fn test(t: TestFn, a: &Term, b: &Term) -> Option<bool> {
     let (a, b) = (a.as_str()?, b.as_str()?);
     Some(match t {
         TestFn::StartsWith => a.starts_with(b),
         TestFn::EndsWith => a.ends_with(b),
         TestFn::Contains => a.contains(b),
+        TestFn::InDatatype => datatypes::in_datatype(a, b)?,
     })
 }
 

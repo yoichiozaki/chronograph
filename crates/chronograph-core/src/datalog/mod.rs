@@ -329,15 +329,15 @@ impl Datalog {
         Self::build_compiled(snapshot, compile::compile(program)?, options)
     }
 
-    /// [`Datalog::build_with`] for a program whose `triple/3` is one RDF graph, the union of the
-    /// selected graphs: their triples alone, with predicates instead of edge keys.
+    /// [`Datalog::build_with`] for a rule set of this crate whose `triple/3` is one RDF graph, the
+    /// union of the selected graphs: their triples alone, with predicates instead of edge keys.
     pub(crate) fn build_on(
         snapshot: &Snapshot,
         graphs: &Graphs,
         program: &str,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let mut program = compile::compile(program)?;
+        let mut program = compile::compile_rules(program)?;
         program.graphs = Some(graphs.clone());
         Self::build_compiled(snapshot, program, options)
     }

@@ -40,6 +40,7 @@
 //! ```
 
 mod align;
+pub(crate) mod datatypes;
 mod generate;
 mod integrate;
 mod reasoner;
@@ -85,8 +86,8 @@ pub enum Profile {
     /// RDFS entailment (RDF 1.1 Semantics): rdfD2 and rdfs2–rdfs13, without datatype
     /// entailment and axiomatic triples.
     Rdfs,
-    /// The OWL 2 RL/RDF rules (OWL 2 Profiles §4.3, tables 4–7 and 9), without the datatype
-    /// rules of table 8.
+    /// The OWL 2 RL/RDF rules (OWL 2 Profiles §4.3, tables 4–9), the datatype rules of table 8 on
+    /// the value space of [`xsd`](crate::rdf::xsd).
     OwlRl,
 }
 

@@ -7,6 +7,11 @@
 //! are the facts of `triple/3`, those of the graphs the reasoner reads. Each rule of the
 //! specifications is one or more clauses; [`program`] concatenates them and remembers which rule
 //! each clause implements, so that explanations name the rules of the specifications.
+//!
+//! The datatype rules of table 8 speak about all literals and all pairs of them. The program holds
+//! what they entail about the literals of the graph, without the triples that only say something
+//! about a literal as a subject and that no other rule reads: such triples are no RDF and never
+//! reported, and there would be one for every pair of literals.
 
 use super::Profile;
 
@@ -95,6 +100,8 @@ use RuleTable::*;
 pub(crate) const ASSERTED: &str = "asserted";
 /// The name of the list helper clauses.
 pub(crate) const LIST: &str = "list";
+/// The name of the clauses about single literals, which hold whatever the graph says.
+pub(crate) const LITERAL: &str = "literal";
 
 /// The triples of the graphs that the reasoner reads (see `Datalog::build_on`).
 const ASSERT: Rule = rule(
@@ -243,17 +250,32 @@ const LISTS: Rule = rule(
     "list cells, members and ordered pairs of members (table 3)",
 );
 
-/// The literal `"0"^^xsd:nonNegativeInteger` as a Datalog string (its node ID).
+/// What the datatype rules need to know about the literals of the graph (see
+/// [`datatypes`](super::datatypes)):
+///
+/// * `literal(X, V)`: the data value of the literal `X`, named by its canonical literal `V`;
+/// * `illtyped(X, D)`: the lexical form of `X` is none of its datatype `D`, so it has no value.
+const LITERALS: Rule = rule(
+    LITERAL,
+    Datatypes,
+    &[
+        "literal(X, V) :- triple(_, _, X), V = data_value(X).",
+        "illtyped(X, D) :- triple(_, _, X), D = ill_typed(X).",
+    ],
+    "the literals of the graphs read and their data values",
+);
+
+/// The number 0 as `literal/2` names it, as a Datalog string.
 macro_rules! zero {
     () => {
-        "\"\\\"0\\\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>\""
+        "\"\\\"0\\\"^^<http://www.w3.org/2001/XMLSchema#decimal>\""
     };
 }
 
-/// The literal `"1"^^xsd:nonNegativeInteger` as a Datalog string (its node ID).
+/// The number 1 as `literal/2` names it, as a Datalog string.
 macro_rules! one {
     () => {
-        "\"\\\"1\\\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>\""
+        "\"\\\"1\\\"^^<http://www.w3.org/2001/XMLSchema#decimal>\""
     };
 }
 
@@ -304,8 +326,9 @@ const OWL_RULES: &[Rule] = &[
         Equality,
         &[
             "inconsistent(\"eq-diff1\", X, Y, \"\", \"\") :- t(X, owl:sameAs, Y), t(X, owl:differentFrom, Y).",
+            "inconsistent(\"eq-diff1\", X, Y, \"\", \"\") :- t(X, owl:sameAs, Y), literal(X, V), literal(Y, W), V != W.",
         ],
-        "owl:sameAs and owl:differentFrom: (x, y)",
+        "owl:sameAs and owl:differentFrom, or two literals with different values (dt-diff): (x, y)",
     ),
     rule(
         "eq-diff2",
@@ -569,7 +592,7 @@ const OWL_RULES: &[Rule] = &[
         "cls-maxc1",
         Classes,
         &[concat!(
-            "inconsistent(\"cls-maxc1\", U, X, P, Y) :- t(X, owl:maxCardinality, ",
+            "inconsistent(\"cls-maxc1\", U, X, P, Y) :- t(X, owl:maxCardinality, N), literal(N, ",
             zero!(),
             "), t(X, owl:onProperty, P), t(U, rdf:type, X), t(U, P, Y)."
         )],
@@ -579,7 +602,7 @@ const OWL_RULES: &[Rule] = &[
         "cls-maxc2",
         Classes,
         &[concat!(
-            "t(Y1, owl:sameAs, Y2) :- t(X, owl:maxCardinality, ",
+            "t(Y1, owl:sameAs, Y2) :- t(X, owl:maxCardinality, N), literal(N, ",
             one!(),
             "), t(X, owl:onProperty, P), t(U, rdf:type, X), t(U, P, Y1), t(U, P, Y2)."
         )],
@@ -589,7 +612,7 @@ const OWL_RULES: &[Rule] = &[
         "cls-maxqc1",
         Classes,
         &[concat!(
-            "inconsistent(\"cls-maxqc1\", U, X, P, Y) :- t(X, owl:maxQualifiedCardinality, ",
+            "inconsistent(\"cls-maxqc1\", U, X, P, Y) :- t(X, owl:maxQualifiedCardinality, N), literal(N, ",
             zero!(),
             "), t(X, owl:onProperty, P), t(X, owl:onClass, C), t(U, rdf:type, X), t(U, P, Y), t(Y, rdf:type, C)."
         )],
@@ -599,7 +622,7 @@ const OWL_RULES: &[Rule] = &[
         "cls-maxqc2",
         Classes,
         &[concat!(
-            "inconsistent(\"cls-maxqc2\", U, X, P, Y) :- t(X, owl:maxQualifiedCardinality, ",
+            "inconsistent(\"cls-maxqc2\", U, X, P, Y) :- t(X, owl:maxQualifiedCardinality, N), literal(N, ",
             zero!(),
             "), t(X, owl:onProperty, P), t(X, owl:onClass, owl:Thing), t(U, rdf:type, X), t(U, P, Y)."
         )],
@@ -609,7 +632,7 @@ const OWL_RULES: &[Rule] = &[
         "cls-maxqc3",
         Classes,
         &[concat!(
-            "t(Y1, owl:sameAs, Y2) :- t(X, owl:maxQualifiedCardinality, ",
+            "t(Y1, owl:sameAs, Y2) :- t(X, owl:maxQualifiedCardinality, N), literal(N, ",
             one!(),
             "), t(X, owl:onProperty, P), t(X, owl:onClass, C), t(U, rdf:type, X), t(U, P, Y1), t(Y1, rdf:type, C), t(U, P, Y2), t(Y2, rdf:type, C)."
         )],
@@ -619,7 +642,7 @@ const OWL_RULES: &[Rule] = &[
         "cls-maxqc4",
         Classes,
         &[concat!(
-            "t(Y1, owl:sameAs, Y2) :- t(X, owl:maxQualifiedCardinality, ",
+            "t(Y1, owl:sameAs, Y2) :- t(X, owl:maxQualifiedCardinality, N), literal(N, ",
             one!(),
             "), t(X, owl:onProperty, P), t(X, owl:onClass, owl:Thing), t(U, rdf:type, X), t(U, P, Y1), t(U, P, Y2)."
         )],
@@ -666,33 +689,117 @@ const OWL_RULES: &[Rule] = &[
         ],
         "owl:AllDisjointClasses: (z, ci, cj)",
     ),
-    // Table 8.
-    excluded(
+    // Table 8. `datatype(D)`: a datatype whose value space is known.
+    rule(
         "dt-type1",
         Datatypes,
-        "datatype rules are excluded: datatype IRIs are not typed rdfs:Datatype",
+        &[
+            "t(rdf:PlainLiteral, rdf:type, rdfs:Datatype).",
+            "t(rdf:XMLLiteral, rdf:type, rdfs:Datatype).",
+            "t(rdfs:Literal, rdf:type, rdfs:Datatype).",
+            "t(xsd:decimal, rdf:type, rdfs:Datatype).",
+            "t(xsd:integer, rdf:type, rdfs:Datatype).",
+            "t(xsd:nonNegativeInteger, rdf:type, rdfs:Datatype).",
+            "t(xsd:nonPositiveInteger, rdf:type, rdfs:Datatype).",
+            "t(xsd:positiveInteger, rdf:type, rdfs:Datatype).",
+            "t(xsd:negativeInteger, rdf:type, rdfs:Datatype).",
+            "t(xsd:long, rdf:type, rdfs:Datatype).",
+            "t(xsd:int, rdf:type, rdfs:Datatype).",
+            "t(xsd:short, rdf:type, rdfs:Datatype).",
+            "t(xsd:byte, rdf:type, rdfs:Datatype).",
+            "t(xsd:unsignedLong, rdf:type, rdfs:Datatype).",
+            "t(xsd:unsignedInt, rdf:type, rdfs:Datatype).",
+            "t(xsd:unsignedShort, rdf:type, rdfs:Datatype).",
+            "t(xsd:unsignedByte, rdf:type, rdfs:Datatype).",
+            "t(xsd:float, rdf:type, rdfs:Datatype).",
+            "t(xsd:double, rdf:type, rdfs:Datatype).",
+            "t(xsd:string, rdf:type, rdfs:Datatype).",
+            "t(xsd:normalizedString, rdf:type, rdfs:Datatype).",
+            "t(xsd:token, rdf:type, rdfs:Datatype).",
+            "t(xsd:language, rdf:type, rdfs:Datatype).",
+            "t(xsd:Name, rdf:type, rdfs:Datatype).",
+            "t(xsd:NCName, rdf:type, rdfs:Datatype).",
+            "t(xsd:NMTOKEN, rdf:type, rdfs:Datatype).",
+            "t(xsd:boolean, rdf:type, rdfs:Datatype).",
+            "t(xsd:hexBinary, rdf:type, rdfs:Datatype).",
+            "t(xsd:base64Binary, rdf:type, rdfs:Datatype).",
+            "t(xsd:anyURI, rdf:type, rdfs:Datatype).",
+            "t(xsd:dateTime, rdf:type, rdfs:Datatype).",
+            "t(xsd:dateTimeStamp, rdf:type, rdfs:Datatype).",
+            "t(xsd:date, rdf:type, rdfs:Datatype).",
+            "t(rdf:langString, rdf:type, rdfs:Datatype).",
+            "t(rdf:dirLangString, rdf:type, rdfs:Datatype).",
+        ],
+        "the datatypes of OWL 2 RL, xsd:date, rdf:langString and rdf:dirLangString are datatypes",
     ),
-    excluded(
+    // `typed(D)`: some rule can read which literals are values of `D`, because a triple says
+    // something about `D` besides what holds for every datatype, or something about rdf:type.
+    rule(
         "dt-type2",
         Datatypes,
-        "datatype rules are excluded: literals are not typed with their datatypes",
+        &[
+            "datatype(rdf:PlainLiteral).",
+            "datatype(rdfs:Literal).",
+            "datatype(xsd:decimal).",
+            "datatype(xsd:integer).",
+            "datatype(xsd:nonNegativeInteger).",
+            "datatype(xsd:nonPositiveInteger).",
+            "datatype(xsd:positiveInteger).",
+            "datatype(xsd:negativeInteger).",
+            "datatype(xsd:long).",
+            "datatype(xsd:int).",
+            "datatype(xsd:short).",
+            "datatype(xsd:byte).",
+            "datatype(xsd:unsignedLong).",
+            "datatype(xsd:unsignedInt).",
+            "datatype(xsd:unsignedShort).",
+            "datatype(xsd:unsignedByte).",
+            "datatype(xsd:float).",
+            "datatype(xsd:double).",
+            "datatype(xsd:string).",
+            "datatype(xsd:boolean).",
+            "datatype(xsd:dateTime).",
+            "datatype(xsd:dateTimeStamp).",
+            "datatype(xsd:date).",
+            "datatype(rdf:langString).",
+            "datatype(rdf:dirLangString).",
+            "typed(D) :- datatype(D), t(D, P, _), P != rdf:type, P != owl:sameAs.",
+            "typed(D) :- datatype(D), t(_, P, D), P != rdf:type, P != owl:sameAs, P != rdfs:range.",
+            "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",
+            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",
+            "t(X, rdf:type, D) :- typed(D), literal(X, V), in_datatype(V, D).",
+            "t(Y, rdf:type, D) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\"), datatype(D), in_datatype(V, D).",
+        ],
+        "a literal is a value of every datatype whose value space contains its data value (derived \
+         where a rule can read it)",
     ),
-    excluded(
+    rule(
         "dt-eq",
         Datatypes,
-        "datatype rules are excluded: literals with equal values but different lexical forms \
-         stay different (cardinalities must be written \"0\" or \"1\" with \
-         xsd:nonNegativeInteger)",
+        &["t(X, owl:sameAs, Y) :- literal(X, V), literal(Y, V), X != Y."],
+        "literals with the same data value are the same",
     ),
-    excluded(
+    // There are always two different literals, so eq-ref holds for the predicate in every graph.
+    rule(
         "dt-diff",
         Datatypes,
-        "datatype rules are excluded: no owl:differentFrom between literals",
+        &[
+            "t(owl:differentFrom, owl:sameAs, owl:differentFrom).",
+            "t(Y, owl:differentFrom, Z) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\"), literal(Z, W), V != W.",
+            "t(Z, owl:differentFrom, Y) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\"), literal(Z, W), V != W.",
+        ],
+        "literals with different data values are different (between two literals, eq-diff1 compares \
+         the values)",
     ),
-    excluded(
+    rule(
         "dt-not-type",
         Datatypes,
-        "datatype rules are excluded: ill-typed literals are not reported",
+        &[
+            "inconsistent(\"dt-not-type\", X, D, \"\", \"\") :- t(X, rdf:type, D), datatype(D), literal(X, V), !in_datatype(V, D).",
+            "inconsistent(\"dt-not-type\", X, D, \"\", \"\") :- triple(_, _, X), illtyped(X, D).",
+        ],
+        "a literal typed with a datatype whose value space does not contain its data value, or \
+         whose lexical form its own datatype does not have: (lt, dt)",
     ),
     // Table 9.
     rule(
@@ -1037,7 +1144,7 @@ const OWL_CLASS_RULES: &[Rule] = &[
         "class:cls-maxc1",
         ClassLevel,
         &[concat!(
-            "unsat(C) :- ptype(C, R), t(R, owl:maxCardinality, ",
+            "unsat(C) :- ptype(C, R), t(R, owl:maxCardinality, N), literal(N, ",
             zero!(),
             "), t(R, owl:onProperty, P), pval(C, P, _)."
         )],
@@ -1047,7 +1154,7 @@ const OWL_CLASS_RULES: &[Rule] = &[
         "class:cls-maxqc1",
         ClassLevel,
         &[concat!(
-            "unsat(C) :- ptype(C, R), t(R, owl:maxQualifiedCardinality, ",
+            "unsat(C) :- ptype(C, R), t(R, owl:maxQualifiedCardinality, N), literal(N, ",
             zero!(),
             "), t(R, owl:onProperty, P), t(R, owl:onClass, D), pval(C, P, Y), t(Y, rdf:type, D)."
         )],
@@ -1057,7 +1164,7 @@ const OWL_CLASS_RULES: &[Rule] = &[
         "class:cls-maxqc2",
         ClassLevel,
         &[concat!(
-            "unsat(C) :- ptype(C, R), t(R, owl:maxQualifiedCardinality, ",
+            "unsat(C) :- ptype(C, R), t(R, owl:maxQualifiedCardinality, N), literal(N, ",
             zero!(),
             "), t(R, owl:onProperty, P), t(R, owl:onClass, owl:Thing), pval(C, P, _)."
         )],
@@ -1080,6 +1187,7 @@ fn rules(profile: Profile) -> Vec<&'static Rule> {
         }
         Profile::OwlRl => {
             out.push(&LISTS);
+            out.push(&LITERALS);
             out.extend(OWL_RULES);
             out.extend(OWL_CLASS_RULES);
         }
@@ -1088,12 +1196,12 @@ fn rules(profile: Profile) -> Vec<&'static Rule> {
 }
 
 /// The rules of a profile in the order of their specification, with their coverage. The
-/// clause that reads the snapshot and the list helpers are not listed; the class-level rules
-/// come last.
+/// clause that reads the snapshot and the helpers for lists and literals are not listed; the
+/// class-level rules come last.
 pub fn rule_table(profile: Profile) -> Vec<RuleInfo> {
     rules(profile)
         .into_iter()
-        .filter(|r| r.name != ASSERTED && r.name != LIST)
+        .filter(|r| ![ASSERTED, LIST, LITERAL].contains(&r.name))
         .map(|r| RuleInfo {
             name: r.name,
             table: r.table,

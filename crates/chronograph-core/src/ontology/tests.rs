@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::reasoner::strings;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,9 +15,15 @@ use crate::rdf::{Graphs, RdfView};
 pub(crate) const EX: &str = "http://ex/";
 const NNI: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
 
-/// Expands the short names of the tests: `rdf:`, `rdfs:`, `owl:`, `xsd:` and `:` prefixes,
-/// `0` and `1` for the cardinality literals; anything else (`_:b`, `"lit"`) is a node ID.
+/// Expands the short names of the tests: `rdf:`, `rdfs:`, `owl:`, `xsd:` and `:` prefixes, also of
+/// the datatype of a literal (`"1"^^xsd:int`), `0` and `1` for the cardinality literals; anything
+/// else (`_:b`, `"lit"`) is a node ID.
 pub(crate) fn id(t: &str) -> String {
+    if let Some((lexical, datatype)) = t.split_once("^^")
+        && !datatype.starts_with('<')
+    {
+        return format!("{lexical}^^<{}>", id(datatype));
+    }
     let prefixes = [
         ("rdf:", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
         ("rdfs:", "http://www.w3.org/2000/01/rdf-schema#"),
@@ -88,6 +95,8 @@ fn holds(r: &Reasoner, (s, p, o): (&str, &str, &str)) -> bool {
 enum Expect {
     /// The triple, first derived by the rule.
     Triple(&'static str, &'static str, &'static str),
+    /// The same for a triple with a literal as its subject, which is not reported.
+    Generalized(&'static str, &'static str, &'static str),
     /// The inconsistency, with these terms.
     Clash(&'static [&'static str]),
 }
@@ -126,7 +135,7 @@ const fn list_case(
     }
 }
 
-use Expect::{Clash, Triple};
+use Expect::{Clash, Generalized, Triple};
 
 const OWL_CASES: &[Case] = &[
     case(
@@ -176,6 +185,15 @@ const OWL_CASES: &[Case] = &[
             (":a", "owl:differentFrom", ":b"),
         ],
         Clash(&[":a", ":b"]),
+    ),
+    case(
+        "eq-diff1",
+        &[
+            (":p", "rdf:type", "owl:FunctionalProperty"),
+            (":a", ":p", "\"1\"^^xsd:integer"),
+            (":a", ":p", "\"2\"^^xsd:integer"),
+        ],
+        Clash(&["\"1\"^^xsd:integer", "\"2\"^^xsd:integer"]),
     ),
     list_case(
         "eq-diff2",
@@ -465,6 +483,27 @@ const OWL_CASES: &[Case] = &[
         Clash(&[":a", ":R", ":p", ":b"]),
     ),
     case(
+        "cls-maxc1",
+        &[
+            (":R", "owl:maxCardinality", "\"-00\"^^xsd:integer"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+        ],
+        Clash(&[":a", ":R", ":p", ":b"]),
+    ),
+    case(
+        "cls-maxc2",
+        &[
+            (":R", "owl:maxCardinality", "\"1.0\"^^xsd:decimal"),
+            (":R", "owl:onProperty", ":p"),
+            (":a", "rdf:type", ":R"),
+            (":a", ":p", ":b"),
+            (":a", ":p", ":c"),
+        ],
+        Triple(":b", "owl:sameAs", ":c"),
+    ),
+    case(
         "cls-maxc2",
         &[
             (":R", "owl:maxCardinality", "1"),
@@ -570,6 +609,58 @@ const OWL_CASES: &[Case] = &[
         ],
         &[("_:m", &[":A", ":B", ":C"])],
         Clash(&[":z", ":A", ":C"]),
+    ),
+    case(
+        "dt-type1",
+        &[],
+        Triple("xsd:unsignedByte", "rdf:type", "rdfs:Datatype"),
+    ),
+    case(
+        "dt-type1",
+        &[],
+        Triple("rdf:XMLLiteral", "rdf:type", "rdfs:Datatype"),
+    ),
+    case(
+        "dt-type2",
+        &[(":a", "owl:sameAs", "\"200.0\"^^xsd:decimal")],
+        Triple(":a", "rdf:type", "xsd:unsignedByte"),
+    ),
+    case(
+        "dt-type2",
+        &[
+            ("xsd:integer", "rdfs:subClassOf", ":C"),
+            (":a", ":p", "\"200.0\"^^xsd:decimal"),
+        ],
+        Generalized("\"200.0\"^^xsd:decimal", "rdf:type", "xsd:integer"),
+    ),
+    case(
+        "dt-eq",
+        &[
+            (":a", ":p", "\"01\"^^xsd:byte"),
+            (":b", ":q", "\"1.0\"^^xsd:decimal"),
+        ],
+        Generalized("\"01\"^^xsd:byte", "owl:sameAs", "\"1.0\"^^xsd:decimal"),
+    ),
+    case(
+        "dt-diff",
+        &[
+            (":a", "owl:sameAs", "\"1\"^^xsd:integer"),
+            (":b", ":p", "\"1\"^^xsd:double"),
+        ],
+        Triple(":a", "owl:differentFrom", "\"1\"^^xsd:double"),
+    ),
+    case(
+        "dt-not-type",
+        &[
+            (":p", "rdfs:range", "xsd:nonNegativeInteger"),
+            (":a", ":p", "\"-1\"^^xsd:integer"),
+        ],
+        Clash(&["\"-1\"^^xsd:integer", "xsd:nonNegativeInteger"]),
+    ),
+    case(
+        "dt-not-type",
+        &[(":a", ":p", "\"one\"^^xsd:integer")],
+        Clash(&["\"one\"^^xsd:integer", "xsd:integer"]),
     ),
     case(
         "scm-cls",
@@ -823,14 +914,16 @@ fn check_cases(profile: Profile, cases: &[Case]) {
         let s = snapshot(c.triples, c.lists);
         let r = reason(&s, profile);
         match &c.expect {
-            Triple(a, b, d) => {
+            Triple(a, b, d) | Generalized(a, b, d) => {
                 let (s1, p1, o1) = (id(a), id(b), id(d));
-                assert!(
+                assert_eq!(
                     r.contains(&s1, &p1, &o1),
-                    "{}: ({a} {b} {d}) is not entailed",
+                    matches!(c.expect, Triple(..)),
+                    "{}: ({a} {b} {d})",
                     c.rule
                 );
                 let steps = r.explain(&s1, &p1, &o1).unwrap().unwrap();
+                check_explanation(&r, &steps);
                 assert_eq!(steps[0].rule, Some(c.rule), "{}: {steps:?}", c.rule);
                 assert_ne!(steps[0].kind, ExplanationKind::Asserted, "{}", c.rule);
             }
@@ -842,6 +935,7 @@ fn check_cases(profile: Profile, cases: &[Case]) {
                 let found = r.inconsistencies();
                 assert!(found.contains(&want), "{}: {found:?}", c.rule);
                 let steps = r.explain_inconsistency(&want).unwrap().unwrap();
+                check_explanation(&r, &steps);
                 assert_eq!(steps[0].rule, Some(c.rule));
             }
         }
@@ -901,64 +995,228 @@ fn rules_without_their_premises_derive_nothing() {
         &[("_:m", &[":a"])],
     );
     assert!(reason(&s, Profile::OwlRl).inconsistencies().is_empty());
-    // Cardinalities are matched by their canonical literal only (no datatype rules).
-    let mut g = Graph::new_multi(true);
-    add(
-        &mut g,
-        ":R",
-        "owl:maxCardinality",
-        "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    // A number of another value space, another number and an ill-typed one are no cardinality 0.
+    for n in [
+        "\"0\"^^xsd:double",
+        "\"0.5\"^^xsd:decimal",
+        "\"0.0\"^^xsd:integer",
+        "\"0\"",
+    ] {
+        let s = snapshot(
+            &[
+                (":R", "owl:maxCardinality", n),
+                (":R", "owl:onProperty", ":p"),
+                (":a", "rdf:type", ":R"),
+                (":a", ":p", ":b"),
+            ],
+            &[],
+        );
+        let clashes = reason(&s, Profile::OwlRl).inconsistencies();
+        assert!(
+            clashes.iter().all(|i| i.rule == "dt-not-type"),
+            "{n}: {clashes:?}"
+        );
+    }
+}
+
+#[test]
+fn rdfs_reasoning_leaves_out_datatypes_and_axiomatic_triples() {
+    let s = snapshot(
+        &[
+            (":a", ":p", "\"1\"^^xsd:integer"),
+            (":a", ":p", "\"one\"^^xsd:integer"),
+        ],
+        &[],
     );
-    add(&mut g, ":R", "owl:onProperty", ":p");
-    add(&mut g, ":a", "rdf:type", ":R");
-    add(&mut g, ":a", ":p", ":b");
+    let r = reason(&s, Profile::Rdfs);
+    // No literal is typed, no datatype is typed rdfs:Datatype, and no triple has a literal
+    // subject.
+    for (subject, p, o) in r.triples() {
+        assert!(!subject.starts_with('"'), "{subject} {p} {o}");
+        assert!(!o.starts_with(&id("xsd:")), "{subject} {p} {o}");
+        assert_ne!(o, id("rdfs:Datatype"));
+    }
+    assert!(r.inconsistencies().is_empty());
+    // An axiomatic triple of RDFS is not added, while rdfD2 types the predicates in use.
+    assert!(!holds(&r, ("rdfs:subClassOf", "rdfs:domain", "rdfs:Class")));
+    assert!(holds(&r, ("rdf:type", "rdf:type", "rdf:Property")));
+}
+
+/// The examples of the OWL 2 Structural Specification on data values (sections 4.1, 4.2 and 4.7)
+/// that the value space of `rdf::xsd` covers: each ontology is inconsistent there.
+#[test]
+fn data_values_follow_the_examples_of_owl_2() {
+    let functional = |a: &str, b: &str| {
+        let kind = ("rdf:type", "owl:FunctionalProperty");
+        let s = snapshot(
+            &[(":p", kind.0, kind.1), (":m", ":p", a), (":m", ":p", b)],
+            &[],
+        );
+        reason(&s, Profile::OwlRl).inconsistencies()
+    };
+    for (a, b) in [
+        ("\"+0\"^^xsd:float", "\"-0\"^^xsd:float"),
+        (
+            "\"1956-06-25T04:00:00-05:00\"^^xsd:dateTime",
+            "\"1956-06-25T10:00:00+01:00\"^^xsd:dateTime",
+        ),
+    ] {
+        let clash = |x: &str, y: &str| Inconsistency::new("eq-diff1", vec![id(x), id(y)]);
+        assert_eq!(functional(a, b), [clash(a, b), clash(b, a)]);
+    }
+    let same = "\"1956-06-25T04:00:00.0-05:00\"^^xsd:dateTime";
+    assert_eq!(
+        functional(same, "\"1956-06-25T04:00:00-05:00\"^^xsd:dateTimeStamp"),
+        []
+    );
+    let s = snapshot(
+        &[
+            (":hasAge", "rdfs:range", "xsd:integer"),
+            (":Meg", ":hasAge", "\"17\"^^xsd:double"),
+            (":Joe", ":hasAge", "\"17.0\"^^xsd:decimal"),
+        ],
+        &[],
+    );
+    let found = reason(&s, Profile::OwlRl).inconsistencies();
+    let terms = vec![id("\"17\"^^xsd:double"), id("xsd:integer")];
+    assert_eq!(found, [Inconsistency::new("dt-not-type", terms)]);
+}
+
+#[test]
+fn literals_of_equal_value_are_the_same() {
+    let s = snapshot(
+        &[
+            (":a", ":p", "\"1\"^^xsd:integer"),
+            (":b", ":p", "\"01.0\"^^xsd:decimal"),
+            (":p", "rdf:type", "owl:InverseFunctionalProperty"),
+            (":R", "owl:hasValue", "\"+1\"^^xsd:byte"),
+            (":R", "owl:onProperty", ":p"),
+            (":S", "owl:someValuesFrom", "xsd:short"),
+            (":S", "owl:onProperty", ":p"),
+            (":c", ":p", "\"1\"^^xsd:double"),
+        ],
+        &[],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert!(holds(&r, (":a", ":p", "\"01.0\"^^xsd:decimal")));
+    assert!(holds(&r, (":a", "owl:sameAs", ":b")));
+    assert!(holds(&r, (":b", "rdf:type", ":R")) && holds(&r, (":b", "rdf:type", ":S")));
+    assert!(!holds(&r, (":a", "owl:sameAs", ":c")) && !holds(&r, (":c", "rdf:type", ":S")));
+    // The canonical literal is only a name of the value: nothing is said about it.
+    let decimal = id("\"1\"^^xsd:decimal");
+    assert!(r.triples().iter().all(|(_, _, o)| *o != decimal));
+}
+
+/// Table 8 to the letter: every type of every literal, and a triple for every pair of literals with
+/// different values. `None` for an ontology whose contradictions make most terms the same, which
+/// entails nearly every triple.
+fn to_the_letter(s: &Snapshot) -> Option<Datalog> {
+    let program = rules::program(Profile::OwlRl).text;
+    let kept = program.lines().filter(|c| !c.starts_with("typed("));
+    let letter = [
+        "typed(D) :- datatype(D).",
+        "t(X, owl:differentFrom, Y) :- literal(X, V), literal(Y, W), V != W.",
+    ];
+    let text: Vec<&str> = kept.chain(letter).collect();
+    let options = DatalogOptions::new().with_max_facts(12_000);
+    match Datalog::build_on(s, &Graphs::default(), &text.join("\n"), options) {
+        Err(crate::Error::LimitExceeded(_)) => None,
+        built => Some(built.unwrap()),
+    }
+}
+
+#[test]
+fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
+    let (mut compared, mut smaller, mut clashes, mut repeated) = (0, 0, 0, 0);
+    for seed in 0..60 {
+        // A functional property with two values, often different literals.
+        let mut g = random_ontology(500 + seed, 25).branch();
+        let mut rng = Rng::new(seed);
+        put(&mut g, &id(":p0"), RDF_TYPE, &id("owl:FunctionalProperty"));
+        for _ in 0..2 {
+            let value = LITERALS[rng.below(LITERALS.len() as u64) as usize];
+            put(&mut g, &id(":i0"), &id(":p0"), &id(value));
+        }
+        let s = g.commit("");
+        let Some(letter) = to_the_letter(&s) else {
+            continue;
+        };
+        compared += 1;
+        let r = reason(&s, Profile::OwlRl);
+        let facts = |name: &str| -> Vec<Vec<String>> {
+            let facts = letter.relation(name).unwrap();
+            facts.iter().map(|f| strings(f)).collect()
+        };
+        let mut triples = facts("t");
+        smaller += usize::from(r.fact_count() < letter.fact_count());
+        triples.retain(|f| is_iri(&f[1]) && (is_iri(&f[0]) || f[0].starts_with("_:")));
+        let ours = r.triples().into_iter().map(|(s, p, o)| vec![s, p, o]);
+        let (ours, letters): (BTreeSet<_>, BTreeSet<_>) =
+            (ours.collect(), triples.into_iter().collect());
+        let missing: Vec<_> = letters.difference(&ours).collect();
+        assert!(
+            missing.is_empty() && ours.len() == letters.len(),
+            "seed {seed}: {missing:?}"
+        );
+        for name in ["class", "ptype", "pval", "unsat"] {
+            let ours = r.datalog().relation(name).unwrap();
+            assert_eq!(ours, letter.relation(name).unwrap(), "seed {seed}: {name}");
+        }
+        // Every inconsistency is found. Once two different literals are the same, everything
+        // follows about them; that is not listed again for each datatype.
+        let found: BTreeSet<Vec<String>> = {
+            let facts = r.datalog().relation("inconsistent").unwrap();
+            facts.iter().map(|f| strings(f)).collect()
+        };
+        clashes += found.len();
+        let all: BTreeSet<Vec<String>> = facts("inconsistent").into_iter().collect();
+        assert!(found.is_subset(&all), "seed {seed}");
+        for extra in all.difference(&found) {
+            repeated += 1;
+            let (rule, literal) = (&extra[0], &extra[1]);
+            assert!(["dt-not-type", "eq-diff1"].contains(&&**rule), "{extra:?}");
+            let known = found.iter().any(|f| {
+                let same = [literal, &id("owl:sameAs"), &f[1]].map(|t| Term::from(t.as_str()));
+                f[0] == "eq-diff1" && f[1].starts_with('"') && letter.contains("t", &same).unwrap()
+            });
+            assert!(known && literal.starts_with('"'), "seed {seed}: {extra:?}");
+        }
+    }
+    let counts = [compared, smaller, clashes, repeated];
     assert!(
-        reason(&g.commit(""), Profile::OwlRl)
-            .inconsistencies()
-            .is_empty()
+        compared > 40 && counts.iter().all(|n| *n > 20),
+        "{counts:?}"
     );
 }
 
 #[test]
-fn datatype_rules_and_axiomatic_triples_are_excluded() {
-    let s = snapshot(
-        &[(
-            ":a",
-            ":p",
-            "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-        )],
-        &[],
-    );
-    for profile in [Profile::Rdfs, Profile::OwlRl] {
-        let r = reason(&s, profile);
-        // No literal is typed, no datatype is typed rdfs:Datatype, and no triple has a literal
-        // subject.
-        for (subject, p, o) in r.triples() {
-            assert!(!subject.starts_with('"'), "{subject} {p} {o}");
-            assert!(
-                !o.starts_with("http://www.w3.org/2001/XMLSchema#"),
-                "{subject} {p} {o}"
-            );
-            assert_ne!(o, id("rdfs:Datatype"));
-        }
+fn types_of_literals_are_derived_only_where_a_rule_can_read_them() {
+    let mut triples = vec![
+        (":p".to_string(), "rdfs:range", "xsd:integer".to_string()),
+        (":q".to_string(), "rdfs:range", "rdfs:Literal".to_string()),
+    ];
+    for i in 0..50 {
+        triples.push((format!(":a{i}"), ":p", format!("\"{i}\"^^xsd:integer")));
+        triples.push((format!(":a{i}"), ":r", format!("\"text {i}\"")));
     }
-    let rdfs = reason(&s, Profile::Rdfs);
-    // An axiomatic triple of RDFS is not added, while rdfD2 types the predicates in use.
-    assert!(!holds(
-        &rdfs,
-        ("rdfs:subClassOf", "rdfs:domain", "rdfs:Class")
+    let types = |triples: &[(String, &str, String)]| {
+        let triples: Vec<_> = triples.iter().map(|(s, p, o)| (&**s, *p, &**o)).collect();
+        let r = reason(&snapshot(&triples, &[]), Profile::OwlRl);
+        let facts = r.datalog().relation("t").unwrap();
+        let typed = |f: &&Vec<Term>| {
+            f[0].as_str().unwrap().starts_with('"') && f[1].as_str() == Some(RDF_TYPE)
+        };
+        facts.iter().filter(typed).count()
+    };
+    // The range gives its type to the values of :p; nothing else needs one.
+    assert_eq!(types(&triples), 50);
+    triples.push((
+        "xsd:string".to_string(),
+        "rdfs:subClassOf",
+        ":Text".to_string(),
     ));
-    assert!(holds(&rdfs, ("rdf:type", "rdf:type", "rdf:Property")));
-    let infos = rule_table(Profile::OwlRl);
-    let excluded: Vec<&str> = infos
-        .iter()
-        .filter(|i| !i.covered)
-        .map(|i| i.name)
-        .collect();
-    assert_eq!(
-        excluded,
-        ["dt-type1", "dt-type2", "dt-eq", "dt-diff", "dt-not-type"]
-    );
+    // xsd:string and :Text, for the texts.
+    assert_eq!(types(&triples), 50 + 2 * 50);
 }
 
 #[test]
@@ -992,7 +1250,7 @@ fn named_graphs_are_not_reasoned_over() {
 // Class-level reasoning.
 
 use crate::algorithms::rng::Rng;
-use crate::datalog::DatalogOptions;
+use crate::datalog::{Datalog, DatalogOptions, Term};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 
 enum ClassExpect {
@@ -1360,7 +1618,9 @@ fn random_triple(rng: &mut Rng) -> (String, String, String) {
     let i = |rng: &mut Rng| format!(":i{}", rng.below(5));
     let r = |rng: &mut Rng| format!(":r{}", rng.below(3));
     let l = |rng: &mut Rng| format!(":l{}", rng.below(3));
-    let (s, pr, o): (String, String, String) = match rng.below(20) {
+    let lit = |rng: &mut Rng| pick(rng, &LITERALS);
+    let d = |rng: &mut Rng| pick(rng, &DATATYPES);
+    let (s, pr, o): (String, String, String) = match rng.below(26) {
         0 | 1 => (c(rng), "rdfs:subClassOf".into(), c(rng)),
         2 | 3 => (i(rng), "rdf:type".into(), c(rng)),
         4 | 5 => (i(rng), p(rng), i(rng)),
@@ -1404,16 +1664,61 @@ fn random_triple(rng: &mut Rng) -> (String, String, String) {
             let o = pick(rng, &[":l0", ":l1", ":l2", "rdf:nil"]);
             (l(rng), "rdf:rest".into(), o)
         }
-        _ => {
+        19 => {
             if rng.below(2) == 0 {
                 (p(rng), "owl:inverseOf".into(), p(rng))
             } else {
                 (p(rng), "owl:propertyChainAxiom".into(), l(rng))
             }
         }
+        20 | 21 => (i(rng), p(rng), lit(rng)),
+        22 => (p(rng), "rdfs:range".into(), d(rng)),
+        23 => {
+            let bounds = ["owl:maxCardinality", "owl:hasValue"];
+            (r(rng), pick(rng, &bounds), lit(rng))
+        }
+        24 => {
+            let from = ["owl:someValuesFrom", "owl:allValuesFrom"];
+            (r(rng), pick(rng, &from), d(rng))
+        }
+        _ => match rng.below(5) {
+            0 => (i(rng), "owl:sameAs".into(), lit(rng)),
+            1 => (d(rng), "rdfs:subClassOf".into(), c(rng)),
+            2 => (d(rng), "owl:disjointWith".into(), d(rng)),
+            3 => (l(rng), "rdf:first".into(), d(rng)),
+            _ => ("rdf:type".into(), "rdfs:subPropertyOf".into(), p(rng)),
+        },
     };
     (id(&s), id(&pr), id(&o))
 }
+
+/// Literals of a few values, some with several forms, and the datatypes of their values.
+const LITERALS: [&str; 13] = [
+    "\"0\"^^xsd:nonNegativeInteger",
+    "\"1\"^^xsd:nonNegativeInteger",
+    "\"01\"^^xsd:integer",
+    "\"1.0\"^^xsd:decimal",
+    "\"300\"^^xsd:short",
+    "\"1\"^^xsd:double",
+    "\"one\"^^xsd:integer",
+    "\"a\"",
+    "\"a\"@en",
+    "\"1\"^^xsd:boolean",
+    "\"true\"^^xsd:boolean",
+    "\"2024-01-01T00:00:00Z\"^^xsd:dateTime",
+    "\"x\"^^:unknown",
+];
+const DATATYPES: [&str; 8] = [
+    "xsd:byte",
+    "xsd:integer",
+    "xsd:decimal",
+    "xsd:double",
+    "xsd:string",
+    "xsd:dateTimeStamp",
+    "rdfs:Literal",
+    "xsd:anyURI",
+];
+
 fn random_ontology(seed: u64, triples: usize) -> Snapshot {
     let mut rng = Rng::new(seed);
     let mut g = Graph::new_multi(true);
