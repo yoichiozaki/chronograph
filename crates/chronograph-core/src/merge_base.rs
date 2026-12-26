@@ -1,67 +1,87 @@
-//! What a merge applies ([`incoming`]): the changes of one version since the best common ancestors
-//! that it has with another one.
+//! What a merge applies ([`incoming`]), and where it starts from.
 //!
-//! A version contains what its parents and the versions merged into them lead to
-//! ([`crate::version::contained`]). The base of a merge is the version that both sides contain and
-//! that contains every other such version. Without merges, that is the lowest common ancestor.
+//! A version contains itself, the history of its parent and, for a merge, the history of the version
+//! it merged ([`crate::version::contained`]). The base of a merge is the version that both sides
+//! contain and that contains every other such version. Without merges, that is the lowest common
+//! ancestor.
 //!
 //! Branches that have merged each other, neither with the other one's merge, have several best
-//! common ancestors, none of which contains the others. Then every element (a node, the weight of
-//! an edge, an attribute) has a base of its own: the value that a merge of these versions would give
-//! it. Of two versions with different values, one that still has the value of *their* common history
-//! is out of date, because the other one has changed it. If this leaves one value, it is the base.
-//! If not, the versions have changed the element in different ways, and each side has decided on its
-//! own what to make of it: the element has no base, and is a conflict if the sides differ.
+//! common ancestors, none of which contains the others. Then every element (a node, the weight of an
+//! edge, an attribute) has a base of its own: the value that a merge of these versions gives it. So
+//! one rule says what a merge makes of any versions. Of two that have different values, one is *out
+//! of date*:
 //!
-//! The simpler rule, that a side has changed nothing if it has the value of any of the ancestors, is
-//! wrong where one side has undone a change: the value before the change is that of an ancestor, too,
-//! and the undoing would get lost against another change without a conflict.
+//! * the one without a commit of its own (which the other one does not contain) that has changed the
+//!   element, if the other one has such a commit;
+//! * otherwise the one that still has the value of the element's base.
+//!
+//! The merge has the value of those that are not out of date. If they have several, that is a
+//! conflict, and an element on which the ancestors conflict has no base.
+//!
+//! With one best common ancestor, that is the usual three-way rule: a side without a commit of its
+//! own that has changed the element has the value of the ancestor (see below). With several, it
+//! would be wrong to call a side unchanged because it has the value of any of them. Where it has
+//! undone a change, the value before that is the value of an ancestor, too, and the undoing would
+//! get lost against another change without a conflict.
 //!
 //! # Work
 //!
-//! A merge looks only at the commits that one side alone contains, although the content of a merge
-//! commit is known relative to its parent only and not relative to the version it merged. If none of
-//! the commits that `v` has beyond `c` changes an element, it has the same value in both, provided
-//! that the merges among them are [`VersionMeta::explained`]:
+//! A merge commit has no change of its own, provided that it is [`VersionMeta::explained`]. If none
+//! of the commits that a version `v` has beyond `c`, which it contains, has changed an element, `v`
+//! has the value of `c`. Go back from `v` to `c`: a commit that does not change the element has the
+//! value of its parent. A merge has that of its side that contains `c`. If the other side had another
+//! value and won, a commit that it alone contains would have changed the element, and `c` does not
+//! contain this commit either.
 //!
-//! * A commit that does not change it has the value of its parent. Where the parent contains `c`, go
-//!   on there.
-//! * A merge of `q` into `p` where only `q` contains `c` has the value of `p`. If that of `q` was
-//!   another one, a commit that only `p` contains has changed it, because the merge is explained.
-//!   `c` does not contain that commit, so it is among those looked at. Hence `q` has the same value.
+//! So a merge looks only at what the commits have changed that one side alone contains, and it reads
+//! them, newest first, only as far as it has to. Both sides can also differ in an element that none
+//! of these commits has changed, if they merged the same changes in another order. Then each of the
+//! best common ancestors lacks a change of the element that another one has: otherwise both sides
+//! would have the value of the one that has them all. So it is enough to look at what one of them
+//! lacks.
 //!
-//! Merges that are not explained are rare, or come from a repository that something else has written.
-//! With one of them among the commits, the values are compared along the parents instead, all the way
-//! through the lowest common ancestor.
+//! A merge that is not explained counts as a commit that can have changed everything. Merges are
+//! seldom like that unless something else has written them to a repository.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
 use crate::codec::put_value;
-use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, resolve_sides};
+use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes, resolve_sides};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
-    CommitDelta, VersionMeta, best_common, descendant_path, is_descendant, kept_beyond,
-    paths_between, walk_back,
+    CommitDelta, Meeting, VersionMeta, best_common, descendant_path, is_descendant, paths_between,
+    straight,
 };
 
-/// Pairs of versions that a merge compares at most to find the base of an element that the best
-/// common ancestors do not agree on. Histories that need more do not come about by themselves.
-const MAX_PAIRS: usize = 1 << 16;
+/// Pairs of versions that are compared at most to find the base of one element. More would take that
+/// many rounds in which both of two branches change it, merge each other and decide differently.
+const MAX_PAIRS: usize = 100;
+
+const RELATED: &str = "versions with a common history share a root";
+
+/// The sides of a merge.
+const OURS: usize = 0;
+const THEIRS: usize = 1;
 
 /// A kind of elements, with the values that versions give them.
 trait Kind {
     type Key: Clone + Eq + Hash;
     type Value: Clone + PartialEq;
 
+    /// The value of an element that is not there.
+    const ABSENT: Self::Value;
+
     /// The changes of this kind in a composed path: `(before, after)`.
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Self::Value, Self::Value)>;
+    fn among(changed: &Changed) -> &HashSet<Self::Key>;
     /// The elements that a commit changes.
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key>;
     /// What a commit makes of one element: `(before, after)`.
@@ -80,8 +100,13 @@ impl Kind for Nodes {
     type Key = Handle;
     type Value = bool;
 
+    const ABSENT: Self::Value = false;
+
     fn composed(changes: &Composed) -> &HashMap<Handle, (bool, bool)> {
         &changes.nodes
+    }
+    fn among(changed: &Changed) -> &HashSet<Self::Key> {
+        &changed.nodes
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Handle> {
         delta.nodes.iter().map(|c| c.node)
@@ -102,8 +127,13 @@ impl Kind for Weights {
     type Key = (Handle, Handle);
     type Value = Option<u64>;
 
+    const ABSENT: Self::Value = None;
+
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Option<u64>, Option<u64>)> {
         &changes.edges
+    }
+    fn among(changed: &Changed) -> &HashSet<Self::Key> {
+        &changed.edges
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key> {
         delta.edges.iter().map(|c| (c.u, c.v))
@@ -125,8 +155,13 @@ impl Kind for NodeAttrs {
     type Key = (Handle, Arc<str>);
     type Value = Option<Value>;
 
+    const ABSENT: Self::Value = None;
+
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Option<Value>, Option<Value>)> {
         &changes.node_attrs
+    }
+    fn among(changed: &Changed) -> &HashSet<Self::Key> {
+        &changed.node_attrs
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key> {
         delta.node_attrs().iter().map(|c| (c.node, c.key.clone()))
@@ -153,8 +188,13 @@ impl Kind for EdgeAttrs {
     type Key = ((Handle, Handle), Arc<str>);
     type Value = Option<Value>;
 
+    const ABSENT: Self::Value = None;
+
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Option<Value>, Option<Value>)> {
         &changes.edge_attrs
+    }
+    fn among(changed: &Changed) -> &HashSet<Self::Key> {
+        &changed.edge_attrs
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key> {
         let changes = delta.edge_attrs().iter();
@@ -189,13 +229,39 @@ fn encoded(value: &Option<Value>) -> Vec<u8> {
 
 /// What a merge of one version into another applies.
 pub(crate) struct Incoming {
-    pub(crate) changes: GraphDiff,
+    nets: Nets,
     /// Whether the merge will be [`VersionMeta::explained`].
     pub(crate) explained: bool,
+    /// Whether it is certain that a merge of these two versions alone gives the same.
+    pub(crate) plain: bool,
 }
 
-/// The changes that a merge of `theirs` into `ours` applies to `ours`. Applied with the three-way
-/// rule, they give the merged content, or the conflicts of the merge.
+impl Incoming {
+    /// The change set that gives the merged content, or the conflicts of the merge, if it is applied
+    /// to `ours` with the three-way rule. `theirs` is the version that was merged.
+    pub(crate) fn changes(self, theirs: &Snapshot) -> GraphDiff {
+        assemble(theirs, self.nets)
+    }
+
+    /// The same without the changes that `ours` has already.
+    pub(crate) fn beyond(mut self, ours: &Snapshot) -> Self {
+        fn retain<K: Kind>(ours: &Snapshot, nets: &mut Vec<(K::Key, K::Value, K::Value)>) {
+            let names = ours.names();
+            nets.retain(|(key, _, after)| K::value(ours, &names, key) != *after);
+        }
+        retain::<Nodes>(ours, &mut self.nets.nodes);
+        retain::<NodeAttrs>(ours, &mut self.nets.node_attrs);
+        retain::<EdgeAttrs>(ours, &mut self.nets.edge_attrs);
+        if ours.is_multigraph() {
+            self.nets.edges = projected(ours, &self.nets.edge_attrs);
+        } else {
+            retain::<Weights>(ours, &mut self.nets.edges);
+        }
+        self
+    }
+}
+
+/// What a merge of `theirs` into `ours` applies.
 ///
 /// A merge that is made again on another version has a second history on this side: `also` is the
 /// version it was made on first. The commits up to there were made again as well, so what they had
@@ -210,392 +276,568 @@ pub(crate) fn incoming(
     if !ours.same_lineage(theirs) {
         return Err(Error::UnrelatedLineage);
     }
-    let heads: Vec<_> = [Some(&ours.inner.meta), also]
-        .into_iter()
-        .flatten()
-        .collect();
-    let best = best_common(&heads, &theirs.inner.meta);
-    let sides = Sides {
-        ours,
-        theirs,
-        names: theirs.names(),
-    };
-    let seqs = |best: &[&Arc<VersionMeta>]| best.iter().map(|v| v.seq).collect::<Vec<_>>();
-    let as_recorded =
-        also.is_none() || seqs(&best) == seqs(&best_common(&heads[..1], &theirs.inner.meta));
-    let since: Vec<Since<'_>> = best.iter().map(|b| sides.since(b)).collect();
-    let (mut nets, explained, composed) = match &since[..] {
-        [] => return Err(Error::UnrelatedLineage),
-        [since] => (
-            Nets {
-                nodes: sides.differing::<Nodes>(since),
-                edges: sides.differing::<Weights>(since),
-                node_attrs: sides.differing::<NodeAttrs>(since),
-                edge_attrs: sides.differing::<EdgeAttrs>(since),
+    let (mine, other) = (&ours.inner.meta, &theirs.inner.meta);
+    let since = |path: &[&VersionMeta], plain| {
+        let changes = compose_all(path);
+        Incoming {
+            nets: Nets {
+                nodes: net_changes(changes.nodes),
+                edges: net_changes(changes.edges),
+                node_attrs: net_changes(changes.node_attrs),
+                edge_attrs: net_changes(changes.edge_attrs),
             },
-            true,
-            matches!(since, Since::Composed(..)),
-        ),
-        _ => {
-            let mut crossing = Crossing::new(&sides, &best, &since);
-            let nets = Nets {
-                nodes: crossing.settle::<Nodes>()?,
-                edges: if theirs.is_multigraph() {
-                    Vec::new()
-                } else {
-                    crossing.settle::<Weights>()?
-                },
-                node_attrs: crossing.settle::<NodeAttrs>()?,
-                edge_attrs: crossing.settle::<EdgeAttrs>()?,
-            };
-            (nets, crossing.explained, false)
+            explained: true,
+            plain,
         }
     };
-    if theirs.is_multigraph() && !composed {
-        nets.edges = projected(theirs, &nets.edge_attrs);
+    if also.is_none()
+        && let Some((_, path)) = straight(mine, other)
+    {
+        return Ok(since(&path, true));
     }
+    let heads: Vec<_> = [Some(mine), also].into_iter().flatten().collect();
+    let sides = Split::new(&heads, other);
+    let plain = also.is_none() || {
+        let best = best_common(&[mine], other);
+        let same = |v: &&Arc<VersionMeta>| sides.best.iter().any(|w| Arc::ptr_eq(v, w));
+        best.len() == sides.best.len() && best.iter().all(same)
+    };
+    match sides.best[..] {
+        [] => return Err(Error::UnrelatedLineage),
+        [base] => {
+            if let Some(path) = descendant_path(base, other) {
+                return Ok(since(&path, plain));
+            }
+        }
+        _ => {}
+    }
+    let one = sides.best.len() == 1;
+    let mut merge = ByElement::new(ours, theirs, sides, plain);
+    let (nodes, node_attrs) = (merge.settle::<Nodes>(), merge.settle::<NodeAttrs>());
+    let edge_attrs = merge.settle::<EdgeAttrs>();
+    let edges = if ours.is_multigraph() {
+        projected(ours, &edge_attrs)
+    } else {
+        merge.settle::<Weights>()
+    };
     Ok(Incoming {
-        changes: assemble(theirs, nets),
-        explained: explained && as_recorded,
+        nets: Nets {
+            nodes,
+            edges,
+            node_attrs,
+            edge_attrs,
+        },
+        explained: merge.explained,
+        plain: also.is_none() || (plain && one),
     })
 }
 
-/// The two versions of a merge.
-struct Sides<'a> {
-    ours: &'a Snapshot,
-    theirs: &'a Snapshot,
-    names: NamesView,
-}
-
-/// What separates `theirs` from a version that it contains.
-enum Since<'a> {
-    /// The commits that lead to the version and to `theirs` from a common ancestor.
-    Composed(Composed, Composed),
-    /// The commits that `theirs` contains and the version does not, and the values of the version.
-    Commits(Vec<&'a Arc<VersionMeta>>, View<'a>),
-}
-
-/// The values of a version, read from a snapshot and the commits that lead to both of them from a
-/// common ancestor.
-struct View<'a> {
-    snapshot: &'a Snapshot,
-    to_snapshot: Composed,
-    to_version: Composed,
-}
-
-impl View<'_> {
-    fn value<K: Kind>(&self, names: &NamesView, key: &K::Key) -> K::Value {
-        if let Some((_, after)) = K::composed(&self.to_version).get(key) {
-            after.clone()
-        } else if let Some((before, _)) = K::composed(&self.to_snapshot).get(key) {
-            before.clone()
-        } else {
-            K::value(self.snapshot, names, key)
-        }
-    }
-}
-
-impl<'a> Sides<'a> {
-    fn since(&self, base: &'a Arc<VersionMeta>) -> Since<'a> {
-        const RELATED: &str = "versions with a common history share a root";
-        let theirs = &self.theirs.inner.meta;
-        if let Some(path) = descendant_path(base, theirs) {
-            return Since::Composed(Composed::default(), compose_all(&path));
-        }
-        let commits = kept_beyond(theirs, base);
-        if commits.iter().any(|v| v.merged.is_some() && !v.explained) {
-            let (to_base, to_theirs) = paths_between(base, theirs).expect(RELATED);
-            return Since::Composed(compose_all(&to_base), compose_all(&to_theirs));
-        }
-        let snapshot = nearer(base, [self.ours, self.theirs]);
-        let (to_snapshot, to_version) = paths_between(snapshot.meta(), base).expect(RELATED);
-        let view = View {
-            snapshot,
-            to_snapshot: compose_all(&to_snapshot),
-            to_version: compose_all(&to_version),
-        };
-        Since::Commits(commits, view)
-    }
-
-    /// The elements with another value in `theirs` than in the version that `since` leads from:
-    /// `(element, value there, value in theirs)`.
-    fn differing<K: Kind>(&self, since: &Since<'_>) -> Vec<(K::Key, K::Value, K::Value)> {
-        match since {
-            Since::Composed(to_base, to_theirs) => {
-                resolve_sides(K::composed(to_base), K::composed(to_theirs))
-            }
-            Since::Commits(commits, base) => {
-                let mut seen = HashSet::new();
-                let keys = commits.iter().flat_map(|v| K::keys(&v.delta));
-                let new = keys.filter(|key| seen.insert(key.clone()));
-                let values = new.map(|key| {
-                    let before = base.value::<K>(&self.names, &key);
-                    let after = K::value(self.theirs, &self.names, &key);
-                    (key, before, after)
-                });
-                values
-                    .filter(|(_, before, after)| before != after)
-                    .collect()
-            }
-        }
-    }
-}
-
-/// The one of two snapshots whose line of parents meets that of `version` first.
-fn nearer<'a>(version: &VersionMeta, [a, b]: [&'a Snapshot; 2]) -> &'a Snapshot {
-    let (mut x, mut y, mut z) = (version, a.meta(), b.meta());
-    loop {
-        if std::ptr::eq(x, y) {
-            return a;
-        }
-        if std::ptr::eq(x, z) {
-            return b;
-        }
-        let newest = if x.seq > y.seq && x.seq > z.seq {
-            &mut x
-        } else if y.seq >= z.seq {
-            &mut y
-        } else {
-            &mut z
-        };
-        match newest.parent.as_deref() {
-            Some(parent) => *newest = parent,
-            None => return a,
-        }
-        #[cfg(test)]
-        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
-    }
-}
-
-/// The changes of the projected edges of a multigraph that follow from those of its records:
-/// `before` and `after` are the smallest weights of the parallel edges of a pair.
+/// What changes of the records of a multigraph `ours` make of its projected edges: the weight of a
+/// pair is the smallest one of its parallel edges.
 fn projected(
-    theirs: &Snapshot,
+    ours: &Snapshot,
     records: &[(<EdgeAttrs as Kind>::Key, Option<Value>, Option<Value>)],
 ) -> Vec<((Handle, Handle), Option<u64>, Option<u64>)> {
     let weight = |record: &Value| decode_record(record).map(|(weight, _)| weight);
-    let mut pairs: HashMap<(Handle, Handle), HashMap<&str, Option<u64>>> = HashMap::new();
-    for ((pair, key), before, _) in records {
-        let before = before.as_ref().and_then(weight);
-        pairs.entry(*pair).or_default().insert(key, before);
+    let mut pairs: HashMap<(Handle, Handle), HashMap<&str, [Option<u64>; 2]>> = HashMap::new();
+    for ((pair, key), before, after) in records {
+        let weights = [before, after].map(|record| record.as_ref().and_then(weight));
+        pairs.entry(*pair).or_default().insert(key, weights);
     }
     let edges = pairs.into_iter().map(|(pair, changed)| {
-        let now: &Attrs = &theirs
-            .state()
-            .edge_attr_map(pair)
-            .cloned()
-            .unwrap_or_default();
-        let same = now.iter().filter(|(key, _)| !changed.contains_key(&***key));
-        let same = same.filter_map(|(_, record)| weight(record));
-        let before = same.chain(changed.values().copied().flatten()).min();
-        (pair, before, now.values().filter_map(weight).min())
+        let now: Option<&Arc<Attrs>> = ours.state().edge_attr_map(pair);
+        let others = now.into_iter().flat_map(|records| records.iter());
+        let others = others.filter(|(key, _)| !changed.contains_key(&***key));
+        let least = others.filter_map(|(_, record)| weight(record)).min();
+        let [before, after] =
+            [0, 1].map(|i| changed.values().filter_map(|w| w[i]).chain(least).min());
+        (pair, before, after)
     });
     edges.filter(|(_, before, after)| before != after).collect()
 }
 
-/// The best common ancestors of a merge, where there are several.
-struct Crossing<'s, 'a> {
-    sides: &'s Sides<'a>,
-    best: &'s [&'a Arc<VersionMeta>],
-    since: &'s [Since<'a>],
-    /// The best common ancestors of two versions.
-    pairs: HashMap<(u64, u64), Vec<&'a Arc<VersionMeta>>>,
-    explained: bool,
+/// The elements that some commits have changed.
+#[derive(Default)]
+struct Changed {
+    nodes: HashSet<Handle>,
+    edges: HashSet<(Handle, Handle)>,
+    node_attrs: HashSet<(Handle, Arc<str>)>,
+    edge_attrs: HashSet<((Handle, Handle), Arc<str>)>,
+    /// Whether a merge that is not explained is among the commits.
+    anything: bool,
+    /// How many commits have been read.
+    read: usize,
 }
 
-/// Versions with the values that one element has there, newest first.
-type Tips<'a, V> = Vec<(&'a Arc<VersionMeta>, V)>;
+impl Changed {
+    fn read(&mut self, commits: &[&Arc<VersionMeta>]) {
+        for version in &commits[self.read..] {
+            if version.merged.is_some() {
+                self.anything |= !version.explained;
+                continue;
+            }
+            self.nodes.extend(Nodes::keys(&version.delta));
+            self.edges.extend(Weights::keys(&version.delta));
+            self.node_attrs.extend(NodeAttrs::keys(&version.delta));
+            self.edge_attrs.extend(EdgeAttrs::keys(&version.delta));
+        }
+        self.read = commits.len();
+    }
 
-impl<'s, 'a> Crossing<'s, 'a> {
-    fn new(sides: &'s Sides<'a>, best: &'s [&'a Arc<VersionMeta>], since: &'s [Since<'a>]) -> Self {
-        Crossing {
-            sides,
-            best,
-            since,
-            pairs: HashMap::new(),
-            explained: true,
+    fn has<K: Kind>(&self, key: &K::Key) -> bool {
+        self.anything || K::among(self).contains(key)
+    }
+}
+
+/// Two versions (or one with a second history and another one), their best common ancestors, and
+/// what the commits have changed that only one side contains.
+struct Split<'a> {
+    /// Those on the lines of parents of the versions come first: their values are the nearest.
+    best: Rc<[&'a Arc<VersionMeta>]>,
+    walk: Meeting<'a>,
+    changed: [Changed; 2],
+}
+
+impl<'a> Split<'a> {
+    fn new(heads: &[&'a Arc<VersionMeta>], other: &'a Arc<VersionMeta>) -> Self {
+        let walk = Meeting::new(heads, other);
+        let mut best = walk.best.clone();
+        if best.len() > 1 {
+            let near = |v: &VersionMeta| {
+                let mut versions = heads.iter().chain([&other]);
+                versions.any(|&head| is_descendant(v, head))
+            };
+            best.sort_by_cached_key(|v| !near(v));
+        }
+        let mut split = Split {
+            best: best.into(),
+            walk,
+            changed: Default::default(),
+        };
+        split.read();
+        split
+    }
+
+    fn read(&mut self) {
+        for (changed, commits) in self.changed.iter_mut().zip(&self.walk.own) {
+            changed.read(commits);
         }
     }
 
-    /// The elements that `theirs` has changed since the base that each of them has, as
-    /// `(element, base, value in theirs)`. An element without a base is among them if the sides
-    /// differ, with a value for its base that neither side has, so that it is a conflict.
-    fn settle<K: Kind>(&mut self) -> Result<Vec<(K::Key, K::Value, K::Value)>> {
-        let Sides {
-            ours,
-            theirs,
-            names,
-        } = self.sides;
-        // The elements that have another value in one of the ancestors than in `theirs`.
-        let mut there: HashMap<K::Key, Vec<Option<K::Value>>> = HashMap::new();
-        for (i, since) in self.since.iter().enumerate() {
-            for (key, before, _) in self.sides.differing::<K>(since) {
-                let values = there.entry(key);
-                values.or_insert_with(|| vec![None; self.best.len()])[i] = Some(before);
+    /// Reads all commits of one side, or as many as come out in `steps` steps.
+    fn finish(&mut self, side: usize, steps: usize) {
+        for _ in 0..steps {
+            if self.walk.is_done(side) {
+                break;
             }
+            self.walk.step();
         }
-        let mut changes = Vec::new();
-        for (key, values) in there {
-            let after = K::value(theirs, names, &key);
-            let values = values
-                .into_iter()
-                .map(|v| v.unwrap_or_else(|| after.clone()));
-            let tips: Tips<'_, K::Value> = self.best.iter().copied().zip(values).collect();
-            let mut dispute = Dispute::<K> {
-                key: &key,
-                pairs: &mut self.pairs,
-                decided: HashMap::new(),
-            };
-            let before = match dispute.base(tips.clone())? {
-                Some(base) => Some(base).filter(|base| *base != after),
-                None => {
-                    let now = K::value(ours, names, &key);
-                    let origin = dispute.origin(&tips, [&now, &after]);
-                    // Only a node can be without one, because it has two values: it is there or not.
-                    // It stays, whichever side has it.
-                    self.explained &= origin.is_some();
-                    let stays = K::compare(&after, &now).is_gt().then_some(now.clone());
-                    origin.or(stays).filter(|_| now != after)
-                }
-            };
-            if let Some(before) = before {
-                changes.push((key, before, after));
-            }
-        }
-        self.explained = self.explained && self.explains::<K>(&changes);
-        Ok(changes)
+        self.read();
     }
 
-    /// Whether commits explain the values that `ours` keeps against `theirs`: those that `theirs`
-    /// has not changed since their base. If only some of the ancestors contain a commit that has
-    /// changed such an element, `ours` can have its value without a change of its own.
-    fn explains<K: Kind>(&self, changes: &[(K::Key, K::Value, K::Value)]) -> bool {
-        let Sides {
-            ours,
-            theirs,
-            names,
-        } = self.sides;
-        let taken: HashSet<&K::Key> = changes.iter().map(|(key, ..)| key).collect();
-        let mut own: Option<HashSet<K::Key>> = None;
-        for a in self.best {
-            for b in self.best {
-                let only_a = kept_beyond(a, b);
-                for key in only_a.iter().flat_map(|v| K::keys(&v.delta)) {
-                    if taken.contains(&key)
-                        || K::value(ours, names, &key) == K::value(theirs, names, &key)
-                    {
-                        continue;
-                    }
-                    let own = own.get_or_insert_with(|| {
-                        let commits = kept_beyond(&ours.inner.meta, &theirs.inner.meta);
-                        let keys = commits.iter().flat_map(|v| K::keys(&v.delta));
-                        keys.collect()
-                    });
-                    if !own.contains(&key) {
-                        return false;
-                    }
-                }
+    /// Whether a commit that only `side` contains has changed the element.
+    fn changed<K: Kind>(&mut self, side: usize, key: &K::Key) -> bool {
+        while !self.changed[side].has::<K>(key) {
+            if self.walk.is_done(side) {
+                return false;
             }
+            self.walk.step();
+            self.read();
         }
         true
     }
+
+    /// Whether it is known without another step that none has.
+    fn is_unchanged<K: Kind>(&self, side: usize, key: &K::Key) -> bool {
+        self.walk.is_done(side) && !self.changed[side].has::<K>(key)
+    }
 }
 
-/// The search for the base of one element on whose value the best common ancestors disagree.
-struct Dispute<'p, 'a, K: Kind> {
-    key: &'p K::Key,
-    pairs: &'p mut HashMap<(u64, u64), Vec<&'a Arc<VersionMeta>>>,
-    /// Of two versions with different values: their best common ancestors, and the base that the
-    /// element has there.
+/// The values of a version, read from a snapshot and from the commits that lead to both of them from
+/// a common ancestor. The commits are read, newest first, as far as they are needed.
+struct View<'a> {
+    snapshot: &'a Snapshot,
+    /// Where the ways back from the snapshot and from the version have got to.
+    at: [&'a VersionMeta; 2],
+    /// What the commits on the two ways have changed.
+    ways: [Composed; 2],
+}
+
+impl View<'_> {
+    fn value<K: Kind>(&mut self, names: &NamesView, key: &K::Key) -> K::Value {
+        loop {
+            let [to_snapshot, to_version] = &mut self.ways;
+            if let Some((_, after)) = K::composed(to_version).get(key) {
+                return after.clone();
+            }
+            let [x, y] = self.at;
+            if std::ptr::eq(x, y) {
+                return match K::composed(to_snapshot).get(key) {
+                    Some((before, _)) => before.clone(),
+                    None => K::value(self.snapshot, names, key),
+                };
+            }
+            let (way, newer) = if x.seq > y.seq { (0, x) } else { (1, y) };
+            self.ways[way].start_with(&newer.delta);
+            self.at[way] = newer.parent.as_deref().expect(RELATED);
+            #[cfg(test)]
+            crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+        }
+    }
+}
+
+/// The value of an element at `to`, given the one at `from`, along the parents of the two.
+fn carried<K: Kind>(
+    from: &VersionMeta,
+    value: &K::Value,
+    to: &VersionMeta,
+    key: &K::Key,
+) -> K::Value {
+    let (mut x, mut y, mut value) = (from, to, value.clone());
+    while !std::ptr::eq(x, y) {
+        let of_from = x.seq > y.seq;
+        let newer = if of_from { &mut x } else { &mut y };
+        match K::change(&newer.delta, key) {
+            Some((before, _)) if of_from => value = before,
+            Some((_, after)) => return after,
+            None => {}
+        }
+        *newer = newer.parent.as_deref().expect(RELATED);
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+    }
+    value
+}
+
+/// Versions with the values that one element has there.
+type Tips<'a, V> = Vec<(&'a Arc<VersionMeta>, V)>;
+
+/// Where the values of some versions can be read.
+enum Known<'p, 'a, V> {
+    /// The best common ancestors of the merge: from its sides.
+    Sides,
+    /// Those of two versions: from the values of these.
+    Above([&'p (&'a Arc<VersionMeta>, V); 2]),
+}
+
+/// The search for the base of one element.
+struct Element<'k, 'a, K: Kind> {
+    key: &'k K::Key,
+    /// Pairs of versions with different values, by their numbers ([`numbers`]): their best common
+    /// ancestors, and the base that the element has there.
     decided: HashMap<(u64, u64), Decided<'a, K::Value>>,
+    compared: usize,
 }
 
 type Decided<'a, V> = (Tips<'a, V>, Option<V>);
 
-impl<'a, K: Kind> Dispute<'_, 'a, K> {
-    /// The value that a merge of `tips` gives the element, `None` if it would be a conflict. Goes
-    /// back through the ancestors of the ancestors for as long as they disagree, on a stack of its
-    /// own.
-    fn base(&mut self, tips: Tips<'a, K::Value>) -> Result<Option<K::Value>> {
-        // What is to be decided, each entry for the pair of versions that it is the base of.
-        let mut open = vec![(None, tips)];
-        loop {
-            let (_, tips) = open.last().expect("the first entry leaves last");
-            let undecided = differing_pairs(tips).find(|p| !self.decided.contains_key(&seqs(*p)));
-            if let Some((u, v)) = undecided {
-                let pair = seqs((u, v));
-                let below = self.below(u, v)?;
-                if below.iter().all(|(_, value)| *value == below[0].1) {
-                    let value = below[0].1.clone();
-                    self.decided.insert(pair, (below, Some(value)));
-                } else {
-                    open.push((Some(pair), below));
-                }
-                continue;
-            }
-            let value = self.merged(tips);
-            let (pair, tips) = open.pop().expect("the first entry leaves last");
-            match pair {
-                Some(pair) => self.decided.insert(pair, (tips, value)),
-                None => return Ok(value),
-            };
-        }
-    }
+/// A merge that decides element by element, because its base is not a version that `theirs` descends
+/// from.
+struct ByElement<'a> {
+    ours: &'a Snapshot,
+    theirs: &'a Snapshot,
+    names: NamesView,
+    sides: Split<'a>,
+    /// Pairs of versions by their numbers ([`numbers`]).
+    pairs: HashMap<(u64, u64), Split<'a>>,
+    /// The values of the best common ancestors, by their numbers.
+    views: HashMap<u64, View<'a>>,
+    /// The pairs of one best common ancestor and each other one, with the side of the latter.
+    lacking: Vec<((u64, u64), usize)>,
+    /// The ways to the two sides from their lowest common ancestor, if the commits do not tell in
+    /// which elements the sides can differ.
+    ways: Option<[Composed; 2]>,
+    /// Whether the values alone decide, by the three-way rule with the only best common ancestor.
+    by_value: bool,
+    explained: bool,
+}
 
-    /// The best common ancestors of two versions, with the values of the element there.
-    fn below(
-        &mut self,
-        u: &(&'a Arc<VersionMeta>, K::Value),
-        v: &(&'a Arc<VersionMeta>, K::Value),
-    ) -> Result<Tips<'a, K::Value>> {
-        let pair = seqs((u, v));
-        if !self.pairs.contains_key(&pair) {
-            if self.pairs.len() == MAX_PAIRS {
-                return Err(Error::LimitExceeded(format!(
-                    "the versions have merged each other too often to find the base of a merge: \
-                     more than {MAX_PAIRS} pairs of common ancestors would have to be compared"
-                )));
-            }
-            self.pairs.insert(pair, best_common(&[u.0], v.0));
-        }
-        let best = self.pairs[&pair].iter();
-        let value = |c: &Arc<VersionMeta>| {
-            let (from, value) = if is_descendant(c, u.0) { u } else { v };
-            carried::<K>(from, value, c, self.key)
+/// The numbers of two versions, the newer one first.
+fn numbers(u: &VersionMeta, v: &VersionMeta) -> (u64, u64) {
+    (u.seq.max(v.seq), u.seq.min(v.seq))
+}
+
+impl<'a> ByElement<'a> {
+    /// `plain` tells whether `sides` begins at the best common ancestors of the two versions.
+    fn new(ours: &'a Snapshot, theirs: &'a Snapshot, sides: Split<'a>, plain: bool) -> Self {
+        let by_value = !plain && sides.best.len() == 1;
+        let mut merge = ByElement {
+            ours,
+            theirs,
+            names: theirs.names(),
+            sides,
+            pairs: HashMap::new(),
+            views: HashMap::new(),
+            lacking: Vec::new(),
+            ways: None,
+            by_value,
+            explained: true,
         };
-        Ok(best.map(|&c| (c, value(c))).collect())
+        merge.sides.finish(THEIRS, usize::MAX);
+        // Whether `ours` has changed an element, too, is good to know in full if that takes no more
+        // than twice the work.
+        let steps = merge.sides.walk.own[THEIRS].len().max(64);
+        merge.sides.finish(OURS, steps);
+
+        let best = merge.sides.best.clone();
+        for v in best.iter() {
+            merge.lacking.clear();
+            for u in best.iter().filter(|u| !Arc::ptr_eq(u, v)) {
+                let (_, side) = merge.pair(u, v);
+                merge.lacking.push((numbers(u, v), side));
+            }
+            let done = |(pair, side): &_| merge.pairs[pair].walk.is_done(*side);
+            if merge.lacking.iter().all(done) {
+                break;
+            }
+        }
+        let mut anything = !plain || merge.sides.changed[THEIRS].anything;
+        for (pair, side) in &merge.lacking {
+            let split = merge.pairs.get_mut(pair).expect("asked for above");
+            split.finish(*side, usize::MAX);
+            anything |= split.changed[*side].anything;
+        }
+        if anything {
+            let (to_ours, to_theirs) = paths_between(ours.meta(), theirs.meta()).expect(RELATED);
+            merge.ways = Some([compose_all(&to_ours), compose_all(&to_theirs)]);
+        }
+        merge
     }
 
-    /// The value of those of `tips` that are up to date, if it is one. All pairs are decided.
-    fn merged(&self, tips: &Tips<'a, K::Value>) -> Option<K::Value> {
+    /// The elements in which the sides can differ although `ours` has not changed them, with their
+    /// values there and in `theirs`.
+    fn differing<K: Kind>(&self) -> Vec<(K::Key, K::Value, K::Value)> {
+        if let Some([to_ours, to_theirs]) = &self.ways {
+            return resolve_sides(K::composed(to_ours), K::composed(to_theirs));
+        }
+        let lacking = self.lacking.iter();
+        let lacking = lacking.flat_map(|(pair, side)| K::among(&self.pairs[pair].changed[*side]));
+        let theirs = K::among(&self.sides.changed[THEIRS]).iter();
+        let keys: HashSet<&K::Key> = theirs.chain(lacking).collect();
+        let value = |snapshot, key| K::value(snapshot, &self.names, key);
+        let values = keys.into_iter().map(|key| {
+            let (now, after) = (value(self.ours, key), value(self.theirs, key));
+            (key.clone(), now, after)
+        });
+        values.filter(|(_, now, after)| now != after).collect()
+    }
+
+    /// The elements that the merge changes in `ours`, or cannot decide: `(element, base, value in
+    /// theirs)`.
+    fn settle<K: Kind>(&mut self) -> Vec<(K::Key, K::Value, K::Value)> {
+        let mut changes = Vec::new();
+        for (key, now, after) in self.differing::<K>() {
+            if let Some(base) = self.base_of_change::<K>(&key, &now, &after) {
+                changes.push((key, base, after));
+            }
+        }
+        changes
+    }
+
+    /// The base of an element that is `now` in `ours` and becomes `after` or a conflict. `None` if it
+    /// stays because `theirs` is out of date.
+    fn base_of_change<K: Kind>(
+        &mut self,
+        key: &K::Key,
+        now: &K::Value,
+        after: &K::Value,
+    ) -> Option<K::Value> {
+        let by_theirs = self.sides.changed[THEIRS].has::<K>(key);
+        if self.by_value {
+            // `ours` may not contain the ancestor itself.
+            let base = self.value::<K>(self.sides.best[0], key, &Known::Sides);
+            return Some(base).filter(|base| base != after);
+        }
+        if !by_theirs {
+            if self.sides.changed::<K>(OURS, key) {
+                return None;
+            }
+            self.explained = false;
+        } else if self.sides.is_unchanged::<K>(OURS, key) {
+            return Some(now.clone());
+        }
+        let mut element = Element::<K> {
+            key,
+            decided: HashMap::new(),
+            compared: 0,
+        };
+        let best = self.sides.best.clone();
+        let (tips, base) = self.base(&mut element, &best, &Known::Sides);
+        // If `ours` has the value of the base, it makes no difference whether it has changed it.
+        if base.as_ref() == Some(now) || (by_theirs && !self.sides.changed::<K>(OURS, key)) {
+            return Some(now.clone());
+        }
+        match base.or_else(|| element.origin(&tips, [now, after])) {
+            Some(base) => Some(base).filter(|base| base != after),
+            None if *now != K::ABSENT && *after != K::ABSENT => Some(K::ABSENT),
+            // The element has only ever been like this or absent, so there is no base that would
+            // make it a conflict. It stays, whichever side has it.
+            None => Some(now.clone()).filter(|now| *now == K::ABSENT),
+        }
+    }
+
+    /// The pair of `u` and `v`, and the side of `u` there.
+    fn pair(
+        &mut self,
+        u: &'a Arc<VersionMeta>,
+        v: &'a Arc<VersionMeta>,
+    ) -> (&mut Split<'a>, usize) {
+        let (new, old) = if u.seq > v.seq { (u, v) } else { (v, u) };
+        let split = self.pairs.entry(numbers(u, v));
+        let split = split.or_insert_with(|| Split::new(&[new], old));
+        (split, usize::from(u.seq < v.seq))
+    }
+
+    /// Whether it is known without another step that `u` contains no change of the element that `v`
+    /// lacks.
+    fn adds_nothing<K: Kind>(
+        &mut self,
+        u: &'a Arc<VersionMeta>,
+        v: &'a Arc<VersionMeta>,
+        key: &K::Key,
+    ) -> bool {
+        let (split, side) = self.pair(u, v);
+        split.is_unchanged::<K>(side, key)
+    }
+
+    /// Whether it is known without another step that `u` is out of date against `v`, or has the same
+    /// value. The latter if `v` adds nothing either: then one of their best common ancestors has to
+    /// contain all changes.
+    fn is_behind<K: Kind>(
+        &mut self,
+        u: &'a Arc<VersionMeta>,
+        v: &'a Arc<VersionMeta>,
+        key: &K::Key,
+    ) -> bool {
+        self.adds_nothing::<K>(u, v, key) && {
+            let best = self.pair(u, v).0.best.clone();
+            best.iter().any(|b| {
+                let mut others = best.iter().filter(|a| !Arc::ptr_eq(a, b));
+                others.all(|a| self.adds_nothing::<K>(a, b, key))
+            })
+        }
+    }
+
+    /// Whether `u` and `v` have one best common ancestor and `u` has its value.
+    fn is_as_before<K: Kind>(
+        &mut self,
+        u: &'a Arc<VersionMeta>,
+        v: &'a Arc<VersionMeta>,
+        key: &K::Key,
+        known: &Known<'_, 'a, K::Value>,
+    ) -> bool {
+        let best = self.pair(u, v).0.best.clone();
+        let [base] = best[..] else {
+            return false;
+        };
+        let from = if is_descendant(base, u) { u } else { v };
+        let there = self.value::<K>(from, key, known);
+        let before = carried::<K>(from, &there, base, key);
+        before == self.value::<K>(u, key, known)
+    }
+
+    fn value<K: Kind>(
+        &mut self,
+        version: &'a Arc<VersionMeta>,
+        key: &K::Key,
+        known: &Known<'_, 'a, K::Value>,
+    ) -> K::Value {
+        match known {
+            Known::Sides => {
+                let (ours, theirs) = (self.ours, self.theirs);
+                let view = self.views.entry(version.seq).or_insert_with(|| {
+                    let near = is_descendant(version, theirs.meta());
+                    let snapshot = if near { theirs } else { ours };
+                    View {
+                        snapshot,
+                        at: [snapshot.meta(), version],
+                        ways: Default::default(),
+                    }
+                });
+                view.value::<K>(&self.names, key)
+            }
+            Known::Above([u, v]) => {
+                let (from, value) = if is_descendant(version, u.0) { u } else { v };
+                carried::<K>(from, value, version, key)
+            }
+        }
+    }
+
+    /// The value that a merge of the versions `best` gives the element, `None` for a conflict; and the
+    /// values that it was found from.
+    fn base<K: Kind>(
+        &mut self,
+        element: &mut Element<'_, 'a, K>,
+        best: &[&'a Arc<VersionMeta>],
+        known: &Known<'_, 'a, K::Value>,
+    ) -> Decided<'a, K::Value> {
+        let key = element.key;
+        // As a rule, one of them has the latest change, and it takes no more than that to see it.
+        for look in [false, true] {
+            let latest = best.iter().find(|v| {
+                let mut others = best.iter().filter(|u| !Arc::ptr_eq(u, v));
+                others.all(|u| {
+                    self.is_behind::<K>(u, v, key)
+                        || (look && self.is_as_before::<K>(u, v, key, known))
+                })
+            });
+            if let Some(&version) = latest {
+                let value = self.value::<K>(version, key, known);
+                return (vec![(version, value.clone())], Some(value));
+            }
+        }
+        let tips = best.iter().map(|&v| (v, self.value::<K>(v, key, known)));
+        let tips: Tips<'a, K::Value> = tips.collect();
         let mut outdated = HashSet::new();
-        for (u, v) in differing_pairs(tips) {
-            let (_, base) = &self.decided[&seqs((u, v))];
-            for tip in [u, v] {
-                if base.as_ref() == Some(&tip.1) {
-                    outdated.insert(tip.0.seq);
+        for [u, v] in differing(&tips) {
+            let below = self.pair(u.0, v.0).0.best.clone();
+            if below.len() > 1 {
+                let [by_u, by_v] = [(u, v), (v, u)].map(|(tip, other)| {
+                    let (split, side) = self.pair(tip.0, other.0);
+                    split.changed::<K>(side, key)
+                });
+                if by_u != by_v {
+                    outdated.insert(if by_u { v.0.seq } else { u.0.seq });
+                    continue;
                 }
             }
+            let pair = numbers(u.0, v.0);
+            if !element.decided.contains_key(&pair) {
+                if element.compared == MAX_PAIRS {
+                    continue;
+                }
+                element.compared += 1;
+                let decided = self.base(element, &below, &Known::Above([u, v]));
+                element.decided.insert(pair, decided);
+            }
+            let (_, base) = &element.decided[&pair];
+            let tips = [u, v].into_iter();
+            let old = tips.filter(|(_, value)| base.as_ref() == Some(value));
+            outdated.extend(old.map(|(version, _)| version.seq));
         }
         let mut current = tips.iter().filter(|(v, _)| !outdated.contains(&v.seq));
-        let (_, value) = current.next()?;
-        current.all(|(_, v)| v == value).then(|| value.clone())
+        let base = current.next().map(|(_, value)| value);
+        let base = base.filter(|base| current.all(|(_, value)| value == *base));
+        let base = base.cloned();
+        (tips, base)
     }
+}
 
+impl<'a, K: Kind> Element<'_, 'a, K> {
     /// For an element without a base: a value that it had in the common history and has on neither
-    /// side `now`, from as near as possible. First the values that the versions started from, then
-    /// their own, then the same for their ancestors.
+    /// side `now`, from as near as possible. First the values that the versions `tips` started from,
+    /// then their own, then the same for their ancestors.
     fn origin(&self, tips: &Tips<'a, K::Value>, now: [&K::Value; 2]) -> Option<K::Value> {
         let mut level = vec![tips];
         let mut seen = HashSet::new();
         while !level.is_empty() {
             let (mut bases, mut below) = (Vec::new(), Vec::new());
-            for pair in level.iter().flat_map(|tips| differing_pairs(tips)) {
-                let (ancestors, base) = &self.decided[&seqs(pair)];
-                match base {
-                    Some(base) => bases.push(base),
-                    None if seen.insert(seqs(pair)) => below.push(ancestors),
-                    None => {}
+            for [u, v] in level.iter().flat_map(|tips| differing(tips)) {
+                let pair = numbers(u.0, v.0);
+                match self.decided.get(&pair) {
+                    Some((_, Some(base))) => bases.push(base),
+                    Some((ancestors, None)) if seen.insert(pair) => below.push(ancestors),
+                    _ => {}
                 }
             }
             let own = level.iter().flat_map(|tips| tips.iter().map(|(_, v)| v));
@@ -612,36 +854,12 @@ impl<'a, K: Kind> Dispute<'_, 'a, K> {
 }
 
 /// The pairs of `tips` with different values.
-fn differing_pairs<'t, 'a, V: PartialEq>(
+fn differing<'t, 'a, V: PartialEq>(
     tips: &'t Tips<'a, V>,
-) -> impl Iterator<Item = (&'t (&'a Arc<VersionMeta>, V), &'t (&'a Arc<VersionMeta>, V))> {
+) -> impl Iterator<Item = [&'t (&'a Arc<VersionMeta>, V); 2]> {
     let pairs = tips.iter().enumerate();
-    let pairs = pairs.flat_map(|(i, u)| tips[i + 1..].iter().map(move |v| (u, v)));
-    pairs.filter(|(u, v)| u.1 != v.1)
-}
-
-fn seqs<V>((u, v): (&(&Arc<VersionMeta>, V), &(&Arc<VersionMeta>, V))) -> (u64, u64) {
-    (u.0.seq, v.0.seq)
-}
-
-/// The value of an element at `to`, given the one at `from`, along the parents of the two.
-fn carried<K: Kind>(
-    from: &VersionMeta,
-    value: &K::Value,
-    to: &VersionMeta,
-    key: &K::Key,
-) -> K::Value {
-    let (mut back, mut last) = (value.clone(), None);
-    walk_back(from, to, |of_from, version| {
-        let change = K::change(&version.delta, key);
-        if of_from {
-            back = change.map_or_else(|| back.clone(), |(before, _)| before);
-        } else if last.is_none() {
-            last = change.map(|(_, after)| after);
-        }
-    })
-    .expect("versions with a common history share a root");
-    last.unwrap_or(back)
+    let pairs = pairs.flat_map(|(i, u)| tips[i + 1..].iter().map(move |v| [u, v]));
+    pairs.filter(|[u, v]| u.1 != v.1)
 }
 
 #[cfg(test)]

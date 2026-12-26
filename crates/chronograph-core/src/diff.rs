@@ -16,7 +16,7 @@ use crate::graph::Snapshot;
 use crate::pvec::{PVec, Slot};
 use crate::symbols::Handle;
 use crate::version::{
-    VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_between,
+    CommitDelta, VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_between,
 };
 
 /// A node attribute change in a [`GraphDiff`]: `(node, key, old, new)`, `None` = not set.
@@ -389,6 +389,30 @@ pub(crate) struct Composed {
     pub(crate) edge_attrs: EdgeAttrSide,
 }
 
+impl Composed {
+    /// Puts a commit in front of the path.
+    pub(crate) fn start_with(&mut self, delta: &CommitDelta) {
+        for c in delta.nodes.iter() {
+            let change = self.nodes.entry(c.node);
+            change.or_insert((c.before, c.after)).0 = c.before;
+        }
+        for c in delta.edges.iter() {
+            let change = self.edges.entry((c.u, c.v));
+            change.or_insert((c.before, c.after)).0 = c.before;
+        }
+        for c in delta.node_attrs() {
+            let change = self.node_attrs.entry((c.node, c.key.clone()));
+            let change = change.or_insert_with(|| (None, c.after.clone()));
+            change.0 = c.before.clone();
+        }
+        for c in delta.edge_attrs() {
+            let change = self.edge_attrs.entry(((c.u, c.v), c.key.clone()));
+            let change = change.or_insert_with(|| (None, c.after.clone()));
+            change.0 = c.before.clone();
+        }
+    }
+}
+
 /// Composes commit deltas along a path into first-before / last-after pairs per node and edge
 /// (the structural part, which the incremental indexes need).
 pub(crate) fn compose(path: &[&VersionMeta]) -> (NodeSide, EdgeSide) {
@@ -725,7 +749,7 @@ pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<
 }
 
 /// The entries of a composed side whose value differs at the end, as `(key, before, after)`.
-fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
+pub(crate) fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
     side.into_iter()
         .filter(|(_, (before, after))| before != after)
         .map(|(k, (before, after))| (k, before, after))

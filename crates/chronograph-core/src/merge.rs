@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Value, check_value};
-use crate::diff::GraphDiff;
+use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
 use crate::merge_base::incoming;
@@ -581,16 +581,29 @@ pub(crate) fn merge_with(
     ours: &Snapshot,
     also: Option<&Arc<VersionMeta>>,
     theirs: &Snapshot,
-    commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
+    commit: impl Fn(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
-    let incoming = incoming(ours, also, theirs)?;
-    let mut g = ours.branch();
-    g.apply_diff(&incoming.changes)?;
-    g.merging = Some(Merging {
-        version: theirs.inner.meta.clone(),
-        explained: incoming.explained,
-    });
-    commit(&mut g)
+    let make = |also| {
+        let incoming = incoming(ours, also, theirs)?;
+        let plain = incoming.plain;
+        let merging = Merging {
+            version: theirs.inner.meta.clone(),
+            explained: incoming.explained && plain,
+        };
+        let mut g = ours.branch();
+        g.apply_diff(&incoming.changes(theirs))?;
+        g.merging = Some(merging);
+        Ok((commit(&mut g)?, plain))
+    };
+    let (merged, plain) = make(also)?;
+    // The commit does not tell what `also` was. So it is the merge without it, if that is the same.
+    if !plain
+        && let Ok((again, _)) = make(None)
+        && commit_diff(&again, again.meta()) == commit_diff(&merged, merged.meta())
+    {
+        return Ok(again);
+    }
+    Ok(merged)
 }
 
 /// The versions that a merge of `a` and `b` starts from: those that both contain and that no other
@@ -652,5 +665,5 @@ pub fn merge_bases(a: &Snapshot, b: &Snapshot) -> Result<Vec<VersionId>> {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
-    Ok(incoming(ours, None, theirs)?.changes)
+    Ok(incoming(ours, None, theirs)?.beyond(ours).changes(theirs))
 }

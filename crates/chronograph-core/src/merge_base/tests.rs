@@ -102,17 +102,26 @@ struct Made {
     merged: Option<usize>,
     /// The versions that this one contains, by their numbers.
     holds: BTreeSet<usize>,
+    /// For a merge: whether it is the one of its two versions, and every difference between them comes
+    /// from a commit of either.
+    explained: bool,
 }
 
 #[derive(Default)]
 struct History(Vec<Made>);
 
+/// What a merge makes of an element that its two sides differ in.
+enum Decision {
+    Keep,
+    Take,
+    /// With the base, if the element has one.
+    Conflict(Option<Option<Value>>),
+}
+
 /// What a merge should do.
 struct Outcome {
-    /// The elements that theirs has changed since their base, with the base.
-    changed: BTreeMap<Element, Change>,
-    /// The elements without a base that differ.
-    baseless: BTreeSet<Element>,
+    /// What it changes in ours, and its conflicts: the base (if there is one) and the value of theirs.
+    changed: BTreeMap<Element, (Option<Option<Value>>, Option<Value>)>,
     conflicts: BTreeSet<Element>,
     content: Content,
 }
@@ -129,7 +138,42 @@ impl History {
             parent,
             merged,
             holds,
+            explained: false,
         });
+        let v = self.0.len() - 1;
+        self.0[v].explained = merged.is_some() && self.is_plain(v) && self.has_authors(v);
+    }
+
+    /// Whether merge `v` has the content that a merge of its two versions gives.
+    fn is_plain(&self, v: usize) -> bool {
+        let (parent, merged) = (self.0[v].parent.unwrap(), self.0[v].merged.unwrap());
+        let made = self.merge(&self.0[parent].content, &self.0[parent].holds, merged);
+        made.conflicts.is_empty() && made.content == self.0[v].content
+    }
+
+    /// Whether every difference between the two versions of merge `v` comes from a commit that one
+    /// of them alone contains.
+    fn has_authors(&self, v: usize) -> bool {
+        let [p, q] = [self.0[v].parent, self.0[v].merged].map(|link| &self.0[link.unwrap()]);
+        let mut elements = p.content.keys().chain(q.content.keys());
+        elements.all(|x| {
+            p.content.get(x) == q.content.get(x)
+                || self.has_changed(&p.holds, &q.holds, x)
+                || self.has_changed(&q.holds, &p.holds, x)
+        })
+    }
+
+    /// Whether a commit has changed `x` that is among `holds` and not among `others`. A merge has no
+    /// changes of its own, unless it is not explained: then it can have changed everything.
+    fn has_changed(&self, holds: &BTreeSet<usize>, others: &BTreeSet<usize>, x: &Element) -> bool {
+        holds.difference(others).any(|&v| {
+            let made = &self.0[v];
+            let before = made.parent.and_then(|p| self.0[p].content.get(x));
+            match made.merged {
+                Some(_) => !made.explained,
+                None => made.content.get(x) != before,
+            }
+        })
     }
 
     /// The common versions that no other one contains, newest first.
@@ -148,19 +192,23 @@ impl History {
             .collect()
     }
 
+    fn value(&self, v: usize, x: &Element) -> Option<Value> {
+        self.0[v].content.get(x).cloned()
+    }
+
     /// What a merge of `versions` makes of `x`, `None` if that is a conflict.
     fn base(&self, versions: &[usize], x: &Element) -> Option<Option<Value>> {
-        let value = |v: usize| self.0[v].content.get(x).cloned();
         let outdated = |u: usize| {
             versions.iter().any(|&v| {
-                let best = || self.best(&self.0[u].holds, &self.0[v].holds);
-                value(u) != value(v) && self.base(&best(), x) == Some(value(u))
+                let (now, after) = (self.value(u, x), self.value(v, x));
+                let take = || self.decide(&now, &self.0[u].holds, v, x);
+                now != after && matches!(take(), Decision::Take)
             })
         };
         let mut current: Vec<_> = versions
             .iter()
             .filter(|&&v| !outdated(v))
-            .map(|&v| value(v))
+            .map(|&v| self.value(v, x))
             .collect();
         current.dedup();
         if current.len() == 1 {
@@ -170,43 +218,61 @@ impl History {
         }
     }
 
+    /// Decides on an element that is `now` in a version that contains `holds`, and differs in `b`.
+    fn decide(
+        &self,
+        now: &Option<Value>,
+        holds: &BTreeSet<usize>,
+        b: usize,
+        x: &Element,
+    ) -> Decision {
+        let best = self.best(holds, &self.0[b].holds);
+        let base = if let [base] = best[..] {
+            Some(self.value(base, x))
+        } else {
+            let by_ours = self.has_changed(holds, &self.0[b].holds, x);
+            let by_theirs = self.has_changed(&self.0[b].holds, holds, x);
+            match (by_ours, by_theirs) {
+                (true, false) => return Decision::Keep,
+                (false, true) => return Decision::Take,
+                _ => self.base(&best, x),
+            }
+        };
+        match base {
+            Some(base) if base == *now => Decision::Take,
+            Some(base) if base == self.value(b, x) => Decision::Keep,
+            base => Decision::Conflict(base),
+        }
+    }
+
     /// Merges version `b` into a version with `ours` that contains `holds`.
     fn merge(&self, ours: &Content, holds: &BTreeSet<usize>, b: usize) -> Outcome {
-        let theirs = &self.0[b].content;
-        let best = self.best(holds, &self.0[b].holds);
         let mut out = Outcome {
             changed: BTreeMap::new(),
-            baseless: BTreeSet::new(),
             conflicts: BTreeSet::new(),
             content: ours.clone(),
         };
-        let all = best
-            .iter()
-            .map(|&v| &self.0[v].content)
-            .chain([ours, theirs]);
-        let elements: BTreeSet<&Element> = all.flat_map(BTreeMap::keys).collect();
+        let elements: BTreeSet<&Element> = ours.keys().chain(self.0[b].content.keys()).collect();
         for x in elements {
-            let (o, t) = (ours.get(x).cloned(), theirs.get(x).cloned());
-            let base = self.base(&best, x);
-            match &base {
-                Some(z) if *z != t => {
-                    out.changed.insert(x.clone(), (z.clone(), t.clone()));
-                }
-                None if o != t => {
-                    out.baseless.insert(x.clone());
-                }
-                _ => {}
-            }
-            if o == t || base.as_ref() == Some(&t) {
+            let (now, after) = (ours.get(x).cloned(), self.value(b, x));
+            if now == after {
                 continue;
             }
-            if base.as_ref() != Some(&o) {
-                out.conflicts.insert(x.clone());
-            } else if let Some(t) = t {
-                out.content.insert(x.clone(), t);
-            } else {
-                out.content.remove(x);
-            }
+            let base = match self.decide(&now, holds, b, x) {
+                Decision::Keep => continue,
+                Decision::Take => {
+                    match after.clone() {
+                        Some(value) => out.content.insert(x.clone(), value),
+                        None => out.content.remove(x),
+                    };
+                    Some(now)
+                }
+                Decision::Conflict(base) => {
+                    out.conflicts.insert(x.clone());
+                    base
+                }
+            };
+            out.changed.insert(x.clone(), (base, after));
         }
         out
     }
@@ -311,6 +377,9 @@ fn random_history(rng: &mut Rng, steps: usize, multi: bool, foreign: bool) -> Hi
                     explained: false,
                 });
                 history.push(w.commit("foreign"), Some(from), Some(other));
+                if history.0.last().unwrap().explained {
+                    history.0.pop(); // the same as a merge of this library
+                }
             }
             _ => {
                 if let Ok(s) = merge(&ours, &theirs, "merge") {
@@ -371,16 +440,17 @@ impl History {
         for &v in &path {
             let parent = self.0[v].parent.unwrap();
             let outcome = match self.0[v].merged {
-                Some(merged) => {
+                Some(merged) if self.is_plain(v) => {
                     let mut both = holds.clone();
                     both.extend(&self.0[parent].holds);
-                    let outcome = self.merge(&ours, &both, merged);
-                    holds.extend(&self.0[merged].holds);
-                    outcome
+                    self.merge(&ours, &both, merged)
                 }
                 // The changes of a commit are those since its parent.
-                None => self.merge(&ours, &self.0[parent].holds, v),
+                _ => self.merge(&ours, &self.0[parent].holds, v),
             };
+            if let Some(merged) = self.0[v].merged {
+                holds.extend(&self.0[merged].holds);
+            }
             let valid = is_valid(&outcome.content, self.0[0].version.is_multigraph());
             if !outcome.conflicts.is_empty() || !valid {
                 let id = self.0[v].version.version_id().to_string();
@@ -409,15 +479,20 @@ impl History {
         let best = self.best(&self.0[a].holds, &self.0[b].holds);
         let outcome = self.merge(&self.0[a].content, &self.0[a].holds, b);
         let d = merge_changes(ours, theirs).unwrap();
-        let mut listed = changes(&d, multi);
-        for x in &outcome.baseless {
-            let (before, after) = listed
-                .remove(x)
-                .unwrap_or_else(|| panic!("{context}: {x:?}"));
-            let (o, t) = (self.0[a].content.get(x), self.0[b].content.get(x));
-            assert!(after.as_ref() == t && before.as_ref() != o && before.as_ref() != t);
+        let listed = changes(&d, multi);
+        assert!(listed.keys().eq(outcome.changed.keys()), "{context}: {d:?}");
+        let mut baseless = false;
+        for (x, (before, after)) in &listed {
+            let (base, expected) = &outcome.changed[x];
+            assert_eq!(after, expected, "{context}: {x:?}");
+            if let Some(base) = base {
+                assert_eq!(before, base, "{context}: {x:?}");
+            } else {
+                // A value that is on neither side, so that it is a conflict.
+                baseless = true;
+                assert!(before.as_ref() != self.0[a].content.get(x) && before != after);
+            }
         }
-        assert_eq!(listed, outcome.changed, "{context}");
 
         let mut w = ours.branch();
         let applied = w.apply_diff(&d).map(|()| content(&w.commit("applied")));
@@ -427,6 +502,7 @@ impl History {
             Ok(merged) => {
                 assert_eq!(content(merged), outcome.content, "{context}");
                 assert!(is_valid(&outcome.content, multi) && outcome.conflicts.is_empty());
+                assert_eq!(diff(ours, merged).as_ref(), Ok(&d), "{context}");
                 return [best.len() > 1, false, false];
             }
             Err(Error::MergeConflict(conflicts)) => conflicts,
@@ -440,11 +516,7 @@ impl History {
                 _ => continue,
             };
             let x = element(c).unwrap();
-            let expected = outcome.changed.get(&x);
-            assert!(
-                expected.is_none_or(|(before, _)| *before == base),
-                "{context}: {c}"
-            );
+            assert_eq!(base, listed[&x].0, "{context}: {c}");
             assert!(found.insert(x));
         }
         assert_eq!(found, outcome.conflicts, "{context}");
@@ -452,7 +524,7 @@ impl History {
             !found.is_empty() || !is_valid(&outcome.content, multi),
             "{context}"
         );
-        [best.len() > 1, true, !outcome.baseless.is_empty()]
+        [best.len() > 1, true, baseless]
     }
 }
 
@@ -508,10 +580,6 @@ fn merges_equal_their_definition() {
                         best.iter().map(|&v| versions[v].version_id()).collect();
                     best.sort_by(|x, y| y.cmp(x));
                     assert_eq!(merge_bases(ours, theirs).as_ref(), Ok(&best));
-                    if let [base] = best[..] {
-                        let base = versions.iter().find(|v| v.version_id() == base).unwrap();
-                        assert_eq!(merge_changes(ours, theirs), diff(base, theirs));
-                    }
                     let [crossed, conflict, baseless] = history.check(a, b, ours, theirs);
                     counts[0] += 1;
                     counts[1] += usize::from(crossed);
@@ -522,6 +590,13 @@ fn merges_equal_their_definition() {
         };
         let versions: Vec<Snapshot> = history.0.iter().map(|m| m.version.clone()).collect();
         check(&history, &versions, 2);
+        let explained = |versions: &[Snapshot]| -> Vec<bool> {
+            versions.iter().map(|v| v.meta().explained).collect()
+        };
+        let expected = |history: &History| -> Vec<bool> {
+            history.0.iter().map(|made| made.explained).collect()
+        };
+        assert_eq!(explained(&versions), expected(&history), "seed {seed}");
 
         // The same after a reload, and from a copy over HTTP.
         let dir = TempDir::new();
@@ -540,10 +615,13 @@ fn merges_equal_their_definition() {
         };
         let loaded = load(&repo);
         check(&history, &loaded, 4);
-        // A merge that this library made is known as one again.
-        let known = |v: &&Snapshot| v.meta().merged.is_none() || v.meta().explained;
+        assert_eq!(explained(&loaded), expected(&history), "seed {seed}");
         if !foreign {
-            unexplained += loaded.len() - loaded.iter().filter(known).count();
+            let known = history
+                .0
+                .iter()
+                .filter(|v| v.merged.is_some() && !v.explained);
+            unexplained += known.count();
         }
         if seed % 8 == 0 {
             let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
@@ -557,7 +635,7 @@ fn merges_equal_their_definition() {
     eprintln!(
         "{merges} merges, {crossed} crossed, {conflicts} conflicts, {baseless} without a base"
     );
-    eprintln!("{unexplained} merges of this library not explained after a reload");
+    eprintln!("{unexplained} merges of this library are not explained");
     assert!(
         crossed > 1000 && conflicts > 1000 && baseless > 10,
         "{counts:?}"

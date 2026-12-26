@@ -61,12 +61,18 @@ pub(crate) fn replay(
     let mut tip = onto.clone();
     for meta in path {
         let replayed = match (&meta.parent, &meta.merged) {
-            // What the merge applies depends on what the new base has of the merged version.
             (Some(parent), Some(merged)) => {
-                let (_, first) = find(parent)?;
+                let (at, first) = find(parent)?;
                 let (from, theirs) = find(merged)?;
                 let theirs = from.rewind(&theirs);
-                merge_with(&tip, Some(&first), &theirs, |w| commit_like(w, meta))
+                let is_merge = || merge_again(snapshot, meta, &at.rewind(&first), &theirs);
+                if meta.explained || is_merge().is_some() {
+                    // What it applies depends on what the new base has of the merged version.
+                    merge_with(&tip, Some(&first), &theirs, |w| commit_like(w, meta))
+                } else {
+                    let theirs = theirs.inner.meta.clone();
+                    replay_commit(snapshot, meta, &tip, Some(theirs))
+                }
             }
             _ => replay_commit(snapshot, meta, &tip, None),
         };
@@ -79,6 +85,18 @@ pub(crate) fn replay(
         })?;
     }
     Ok(tip)
+}
+
+/// Makes the merge commit `meta` of `snapshot`'s lineage again as a merge of `merged` into `parent`,
+/// if that changes the same. A repository can hold merges that somebody has made in another way.
+pub(crate) fn merge_again(
+    snapshot: &Snapshot,
+    meta: &VersionMeta,
+    parent: &Snapshot,
+    merged: &Snapshot,
+) -> Option<Snapshot> {
+    let again = merge_with(parent, None, merged, |w| commit_like(w, meta)).ok()?;
+    (commit_diff(&again, again.meta()) == commit_diff(snapshot, meta)).then_some(again)
 }
 
 /// Makes the changes of commit `meta` of `snapshot`'s lineage again on top of `onto`, with its
