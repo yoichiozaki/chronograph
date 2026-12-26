@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import build_site
+import decisions
 import third_party_notices
 import verify
 
@@ -396,6 +397,64 @@ class Pages(unittest.TestCase):
         library = self.pages["docs/library.html"]
         for name in re.findall(r"^\| `(\w+)`", (ROOT / "docs" / "library.md").read_text(encoding="utf-8"), re.M):
             self.assertRegex(library, rf'href="../docs/reference/algorithms.html#algorithms.{name}"')
+
+    def test_a_decision_is_found_by_its_number(self) -> None:
+        log = (ROOT / "docs" / "decisions.md").read_text(encoding="utf-8")
+        page = self.pages["docs/decisions.html"]
+        written = re.findall(r"^(\d+)\. \*\*(.+?)\*\*", log, re.MULTILINE | re.DOTALL)
+        shown = re.findall(r'<li id="decision-(\d+)" value="(\d+)">\s*(?:<p>)?<strong>(.*?)</strong>', page, re.DOTALL)
+
+        def letters(title: str) -> str:
+            return re.sub(r"\W", "", html.unescape(re.sub(r"<[^>]*>", "", title)))
+
+        titles = [(number, value, letters(title)) for number, value, title in shown]
+        self.assertEqual(titles, [(number, number, letters(title)) for number, title in written])
+        self.assertGreater(len(shown), 90)
+        # Every number that a page refers to is a link to it, once the entry is there.
+        links = 0
+        for name, text in self.pages.items():
+            for number, words in re.findall(r'<a href="[^"]*#decision-(\d+)">([^<]*)</a>', text):
+                self.assertRegex(words, rf"^(?:[Dd]ecisions?\s+)?{number}$", name)
+                links += 1
+            rest = re.sub(r"<a\b.*?</a>|<[^>]*>", " ", text, flags=re.DOTALL)
+            left = set(decisions.referred(rest)) & {int(number) for number, _ in written}
+            self.assertEqual(left, set(), name)
+        self.assertGreater(links, 100)
+        entries = json.loads((self.out / "assets" / "search.json").read_text(encoding="utf-8"))
+        found = [heading for url, _, heading, _ in entries if re.match(r"docs/decisions\.html#decision-\d", url)]
+        self.assertEqual([heading.partition(".")[0] for heading in found], [number for number, _ in written])
+
+    def test_a_gap_in_the_decisions_moves_no_number(self) -> None:
+        log = (
+            "# Log\n\n1. **One.** Refined by decision 7.\n    - a\n\n        1. b\n        2. c\n"
+            "7. **Seven.** x\n\n    y\n3. **Three.** decisions 1 and 7, not decision 4\n"
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:
+            root = Path(tmp).resolve()
+            for name, text in {
+                "pyproject.toml": '[project]\nversion = "1"\n',
+                "docs/decisions.md": log,
+                "docs/faq.md": "# FAQ\n\n[decisions 1, 3](decisions.md), [decision 4](decisions.md), `decision 3`\n",
+            }.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            with mock.patch.object(build_site, "ROOT", root):
+                for source in ("docs/decisions.md", "docs/faq.md"):
+                    build_site.render(source, root / "out", [])
+            page = (root / "out" / "docs" / "decisions.html").read_text(encoding="utf-8")
+            guide = (root / "out" / "docs" / "faq.html").read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r'<li id="decision-(\d+)" value="(\d+)">', page), [("1", "1"), ("7", "7"), ("3", "3")]
+        )
+        self.assertEqual(page.count("<li>"), page.count("<li><a") + 3)  # the list within an entry is as it was
+        self.assertIn('Refined by <a href="#decision-7">decision 7</a>.', page)
+        both = '<a href="#decision-1">decisions 1</a> and <a href="#decision-7">7</a>, not decision 4'
+        self.assertIn(both, page)
+        self.assertIn(
+            '<a href="../docs/decisions.html#decision-1">decisions 1</a>, <a href="../docs/decisions.html#decision-3">3'
+            '</a>, <a href="../docs/decisions.html">decision 4</a>, <code>decision 3</code>',
+            guide,
+        )
 
     def test_names_of_other_libraries_do_not_lead_here(self) -> None:
         # "an rdflib `Graph`" led to the Graph of this package: such names need their module in front.

@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from collections import Counter
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import decisions
+import verify
+
 ROOT = Path(__file__).resolve().parents[2]
+# The branches of a review add decisions and mutation controls side by side. Until the last one is merged, the entries
+# stand in the order of the merges, some are still to come, and the totals are behind. Whoever has put that right finds
+# the tests with this mark as "unexpected successes", which fail the suite, and takes the mark away.
+pending = unittest.expectedFailure
 
 
 def page(name: str) -> str:
@@ -46,6 +55,46 @@ class Conformance(unittest.TestCase):
         inventory = f"({scenarios} scenarios: {passing} pass, {listed} listed with reasons;"
         self.assertIn(inventory, page("docs/verification.md"))
         self.assertIn(f"{len(features)} files, {scenarios} scenarios", page(f"{place}/README.md"))
+
+
+class Decisions(unittest.TestCase):
+    """Pages, the changelog and comments refer to a decision by the number that is written before it."""
+
+    def test_an_entry_has_its_number_on_github(self) -> None:
+        # GitHub counts the items of a list from the number of the first; other text at the margin ends the list.
+        log = "# Log\n\nNewest last.\n\n1. **One.** a\n   b\n2. **Two.** c\n    1. d\n\n    e\n{}. **Next.** f\n"
+        self.assertEqual(decisions.entries(log.format(3)), [(1, 1), (2, 2), (3, 3)])
+        self.assertEqual(decisions.problems(log.format(3), {}), [])
+        gap = "GitHub shows decision 5 as 3: a line like <!-- --> before it starts a new list"
+        self.assertEqual(decisions.problems(log.format(5), {}), [gap])
+        self.assertEqual(decisions.problems(log.format("\n<!-- -->\n\n5"), {}), [])
+        for number in (1, 2):
+            problem = f"decision {number} stands after decision 2"
+            self.assertEqual(decisions.problems(log.format(number), {}), [problem])
+
+    def test_a_reference_needs_its_entry(self) -> None:
+        log = "".join(f"{number}. **A.** b\n" for number in range(1, 13))
+        for text, numbers in {
+            "(decision 7)": [7],
+            "[decision\n  8](docs/decisions.md); #9": [8],
+            "[decisions 1, 12](decisions.md)): 3 parsers": [1, 12],
+            "decisions 4\u20136 do not, 8 do": [4, 5, 6],
+            "Decisions 9-10 and 2 to 3": [9, 10, 2, 3],
+            "Decisions:\n[10 and 11](decisions.md)": [10, 11],
+            "the [decision log](docs/decisions.md), a decision of 7 people": [],
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(decisions.referred(text), numbers)
+                self.assertEqual(decisions.problems(log, {"page": text}), [])
+        lost = ["page: decision 13 has no entry", "page: decision 14 has no entry"]
+        self.assertEqual(decisions.problems(log, {"page": "decisions 12\u201314, and again decision 14"}), lost)
+
+    @pending
+    def test_every_entry_is_found_by_its_number(self) -> None:
+        pages = [*verify.markdown_pages(), *ROOT.glob("crates/*/src/**/*.rs"), *ROOT.glob("crates/*/tests/*.rs")]
+        pages += [*ROOT.glob("scripts/*.py"), *ROOT.glob("tests/python/*.py"), *ROOT.glob(".github/workflows/*.yml")]
+        texts = {file.relative_to(ROOT).as_posix(): file.read_text(encoding="utf-8") for file in pages}
+        self.assertEqual(decisions.problems(page(decisions.LOG), texts), [])
 
 
 if __name__ == "__main__":

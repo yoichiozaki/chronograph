@@ -37,6 +37,7 @@ import markdown
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import api_reference
+import decisions
 import ontology_studio_data
 import third_party_notices as notices
 
@@ -443,21 +444,46 @@ def link_names(body: str, source: str, modules: list[api_reference.Module]) -> s
     return CODE.sub(replace, body)
 
 
+LOG_LINK = r'<a href="[^"#]*decisions\.html">([^<]*\d[^<]*)</a>'
+# What a reference in the text of a page is not: code, headings, other links and tags.
+APART = r"<pre>.*?</pre>|<code>.*?</code>|<h[1-6]\b.*?</h[1-6]>|<a\b.*?</a>|<[^>]*>"
+DECISION = re.compile(rf"{LOG_LINK}|{APART}|({decisions.REFERENCE.pattern})", re.DOTALL)
+
+
+def link_decisions(body: str, source: str) -> str:
+    """Links the decisions that a page refers to, whether it links their page or not, to their entries."""
+    known = {number for number, _ in decisions.entries((ROOT / decisions.LOG).read_text(encoding="utf-8"))}
+    address = "" if source == decisions.LOG else rewrite_link(f"{SITE}/{PAGES[decisions.LOG]}", source)
+
+    def replace(m: re.Match[str]) -> str:
+        reference = m[1] or m[2]
+        found = decisions.linked(reference, address, known) if reference else m[0]
+        return m[0] if found == reference else found
+
+    return DECISION.sub(replace, body)
+
+
 def render(source: str, out_root: Path, modules: list[api_reference.Module]) -> list[Section]:
     """Writes the page of a Markdown file and returns its sections for the search."""
     text = (ROOT / source).read_text(encoding="utf-8")
+    if source == decisions.LOG:
+        # A list would count its items itself. The mark becomes the number and the address of the entry. Without the
+        # empty line, this converter takes an entry for a part of the one before if that ends with a paragraph.
+        text = decisions.ENTRY.sub(r'\n\g<0><a id="decision-\1"></a>', text)
     text = re.sub(r"\]\(([^)\s]+)\)", lambda m: f"]({rewrite_link(m.group(1), source)})", text)
     text = re.sub(r'(<img src=")([^"]+)', lambda m: m.group(1) + rewrite_link(m.group(2), source), text)
     md = markdown.Markdown(extensions=["fenced_code", "tables", "toc", "sane_lists"])
     # A cell of a table needs `\\|` for a bar, which this converter leaves as it is in code.
     body = re.sub(r"<td\b.*?</td>", lambda m: m[0].replace("\\|", "|"), md.convert(text), flags=re.DOTALL)
+    body = re.sub(r'<li>(\s*(?:<p>)?)<a id="(decision-(\d+))"></a>', r'<li id="\2" value="\3">\1', body)
     current = PAGES[source]
     heading = re.search(r"^#\s+(.+)$", text, re.M)
     name = heading.group(1) if heading else source
     title = TAGLINE if source == "README.md" else f"{name} — Chronograph"
     footer = f'Source: <a href="{REPO}/blob/main/{source}">{source}</a>.'
     toc = contents(md.toc_tokens)  # type: ignore[attr-defined]
-    write(out_root / current, page_html(current, title, link_names(body, source, modules), toc, footer))
+    linked = link_names(link_decisions(body, source), source, modules)
+    write(out_root / current, page_html(current, title, linked, toc, footer))
     return sections(current, "Chronograph" if source == "README.md" else name, body)
 
 
@@ -538,8 +564,10 @@ class Section(NamedTuple):
 
 
 def sections(current: str, page: str, body: str) -> list[Section]:
-    """A page in pieces, one for each heading with an address."""
+    """A page in pieces, one for each heading with an address. The title of a decision is one as well."""
     out = []
+    title = r'<li id="(decision-\d+)" value="(\d+)">\s*(?:<p>)?<strong>(.*?)</strong>'
+    body = re.sub(title, r'<h2 id="\1">\2. \3</h2>', body, flags=re.DOTALL)
     pieces = re.split(r'<h[1-6] id="([^"]+)">(.*?)</h[1-6]>', body, flags=re.DOTALL)
     if pieces[0].strip():
         out.append(Section(current, page, "", text_of(pieces[0])))

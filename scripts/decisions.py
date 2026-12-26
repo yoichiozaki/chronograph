@@ -1,0 +1,66 @@
+"""The entries of the decision log (docs/decisions.md) and the references to them.
+
+An entry keeps its number: other pages, the changelog and comments in the sources refer to it as
+"decision 63", "decisions 43 to 45" or "decisions 71 and 98". The site shows the numbers as they are
+written (scripts/build_site.py). GitHub counts the items of a list itself, so there the numbers are
+right only if the entries stand in their order without a gap, or if a list starts anew after one.
+tests/scripts/test_documents.py checks all of this.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+
+LOG = "docs/decisions.md"
+ENTRY = re.compile(r"^(\d+)\. ", re.MULTILINE)
+REFERENCE = re.compile(r"\b[Dd]ecisions?\s+\d+(?:(?:\s*[,\u2013-]|\s+and|\s+to)\s*\d+)*\b")
+
+
+def entries(log: str) -> list[tuple[int, int]]:
+    """The number of every entry, and the one that GitHub shows for it: the first number of a list, counted up."""
+    out: list[tuple[int, int]] = []
+    shown = 0
+    for line in log.splitlines():
+        if m := ENTRY.match(line):
+            shown = shown + 1 if shown else int(m[1])
+            out.append((int(m[1]), shown))
+        elif line and not line.startswith(" "):
+            shown = 0  # anything else at the margin ends a list
+    return out
+
+
+def referred(text: str) -> list[int]:
+    """The numbers of the decisions that a text refers to, those within a range included."""
+    out: list[int] = []
+    # A link to the log needs no word: "[71 and 98](decisions.md)".
+    for reference in REFERENCE.findall(re.sub(r"\[([^\]]*)\]\([^)\s]*decisions\.md\)", r"decision \1", text)):
+        for m in re.finditer(r"(\d+)(?:\s*(?:[\u2013-]|to\b)\s*(\d+))?", reference):
+            out += range(int(m[1]), int(m[2] or m[1]) + 1)
+    return out
+
+
+def problems(log: str, texts: Mapping[str, str]) -> list[str]:
+    """What is wrong with the numbers of the log, and with the references to it in ``texts``, given by their names."""
+    own = entries(log)
+    found, last = [], 0
+    for number, shown in own:
+        if number <= last:
+            found.append(f"decision {number} stands after decision {last}")
+        elif number != shown:
+            found.append(f"GitHub shows decision {number} as {shown}: a line like <!-- --> before it starts a new list")
+        last = max(last, number)
+    known = {number for number, _ in own}
+    for name, text in texts.items():
+        found += [f"{name}: decision {number} has no entry" for number in sorted(set(referred(text)) - known)]
+    return found
+
+
+def linked(reference: str, address: str, known: set[int]) -> str:
+    """A reference with a link from every number that is ``known`` to its entry on the page at ``address``."""
+    parts = re.split(r"(^\D*\d+|\d+)", reference)
+    for i, part in enumerate(parts):
+        number = re.search(r"\d+$", part)
+        if i % 2 and number and int(number[0]) in known:
+            parts[i] = f'<a href="{address}#decision-{int(number[0])}">{part}</a>'
+    return "".join(parts)
