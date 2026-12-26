@@ -254,6 +254,13 @@ Versioned knowledge graphs, live queries and exact optimization
 
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
+- **Snapshots are built in one pass** ([performance](docs/performance.md#rdf-interchange-05);
+  [decision 100](docs/decisions.md)): `rdf.parse`, `rdf.load_into` for an empty workspace and
+  `Snapshot.from_bytes` write the tries and buckets of a new version once, from sorted content, instead of
+  editing an empty one, and equal attribute maps share their memory. On 1,090,000 triples `parse` takes a
+  third of the time (2.4 s instead of 7.4 s), `from_bytes` a thirteenth (0.5 s instead of 6.7 s),
+  and the snapshot 153 MB instead of 711 MB. `add_parallel_edges` (2.2 times as fast) and a new release
+  over an old one (2.8 times) gain as well. Digests, files, change sets and sharing are the same (#269).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module
   documentation of `chronograph_core::query`). Read semantics are unchanged; the measured
   queries that read the graph took 0.50–1.04 times as long as before, and the fixed cost per
