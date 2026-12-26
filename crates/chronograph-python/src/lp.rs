@@ -122,6 +122,26 @@ impl<'py> Fractions<'py> {
     }
 }
 
+/// A ``Fraction`` (or None) in a repr: its value while that is short, otherwise its size. Exact
+/// results can have thousands of digits, which nobody reads and Python may refuse to write.
+fn shown(py: Python<'_>, value: Option<&Py<PyAny>>) -> PyResult<String> {
+    const LONGEST: u64 = 256;
+    let Some(value) = value.map(|v| v.bind(py)) else {
+        return Ok("None".into());
+    };
+    let bits = |part: &str| -> PyResult<u64> {
+        value.getattr(part)?.call_method0("bit_length")?.extract()
+    };
+    let (numerator, denominator) = (bits("numerator")?, bits("denominator")?);
+    Ok(if numerator.max(denominator) <= LONGEST {
+        value.str()?.to_string()
+    } else if denominator == 1 {
+        format!("<an integer of {numerator} bits>")
+    } else {
+        format!("<a fraction of {numerator} by {denominator} bits>")
+    })
+}
+
 /// The iterator of an iterable argument. Convert each item before asking for the next one: a
 /// generator may yield one list or dict again and again, with other contents.
 fn iterate<'py>(obj: &Bound<'py, PyAny>, what: &str) -> PyResult<Bound<'py, PyIterator>> {
@@ -265,13 +285,10 @@ impl PyLinearProgramResult {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let objective = match &self.objective {
-            Some(o) => o.bind(py).str()?.to_string(),
-            None => "None".into(),
-        };
         Ok(format!(
-            "LinearProgramResult(status='{}', objective={objective})",
-            self.status
+            "LinearProgramResult(status='{}', objective={})",
+            self.status,
+            shown(py, self.objective.as_ref())?
         ))
     }
 }
@@ -502,13 +519,11 @@ impl PyMulticommodityFlowResult {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let value = match &self.value {
-            Some(v) => v.bind(py).str()?.to_string(),
-            None => "None".into(),
-        };
         Ok(format!(
-            "MulticommodityFlowResult(objective='{}', status='{}', value={value})",
-            self.objective, self.status
+            "MulticommodityFlowResult(objective='{}', status='{}', value={})",
+            self.objective,
+            self.status,
+            shown(py, self.value.as_ref())?
         ))
     }
 }

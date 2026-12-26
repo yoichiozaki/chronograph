@@ -302,7 +302,9 @@ Versioned knowledge graphs, live queries and exact optimization
   integers of more digits than Python's `int`–`str` conversions allow (4,300 by default) (#314).
 - **Python: exact optimization.** `linear_program` and `multicommodity_flow` convert every
   constraint, bound and commodity before they ask for the next one. A generator that filled one
-  list or dict again and again gave the answer to another program (#387).
+  list or dict again and again gave the answer to another program (#387). The `repr` of a result
+  gives the size of a number of more than 256 bits instead of its digits; it raised `ValueError`
+  for one of more than 4,300 digits, in a notebook after every such solution (#425).
 - `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
   `StopIteration`, because it no longer had the version it goes back to at the end (#385).
 - The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they

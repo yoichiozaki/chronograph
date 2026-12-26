@@ -414,6 +414,25 @@ class LinearPrograms(unittest.TestCase):
             statuses.add(expected.status)
         self.assertEqual(statuses, {"optimal", "infeasible", "unbounded"})
 
+    def test_a_repr_is_short_whatever_the_result(self) -> None:
+        """The value while that is short, otherwise its size: Python writes no int of more than
+        4,300 digits."""
+        for value, shown in (
+            (Fraction(-7, 3), "-7/3"),
+            (Fraction(0), "0"),
+            (Fraction(2**256 - 1), str(2**256 - 1)),
+            (Fraction(2**256), "<an integer of 257 bits>"),
+            (Fraction(-(10**4400)), "<an integer of 14617 bits>"),
+            (Fraction(1, 3**500), "<a fraction of 1 by 793 bits>"),
+            (Fraction(10**5000 + 1, 7), "<a fraction of 16610 by 3 bits>"),
+        ):
+            res = alg.linear_program([value], bounds=(1, 1))
+            with self.subTest(shown=shown):
+                self.assertEqual(repr(res), f"LinearProgramResult(status='optimal', objective={shown})")
+                self.assertTrue(res.objective == value)
+        nothing = alg.linear_program([1], [([1], "<=", -1)])
+        self.assertEqual(repr(nothing), "LinearProgramResult(status='infeasible', objective=None)")
+
     def test_an_error_while_iterating_propagates(self) -> None:
         def failing(*items: Any) -> Iterator[Any]:
             yield from items

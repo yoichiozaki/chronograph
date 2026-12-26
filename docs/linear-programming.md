@@ -121,7 +121,8 @@ bits and otherwise as 32-bit limbs (schoolbook multiplication, Knuth's algorithm
 division, Euclid's algorithm finished by Stein's binary algorithm for the gcd), and
 `chronograph_core::Rational`, a fraction in lowest terms with fast paths for 64- and 128-bit
 values. Python integers cross the boundary as bytes, so they are not subject to Python's
-4,300-digit conversion limit.
+4,300-digit conversion limit. That limit still applies to `str(result.objective)`; the `repr` of a
+result gives the size of a number of more than 256 bits, not its digits.
 
 ## Multicommodity flows
 
