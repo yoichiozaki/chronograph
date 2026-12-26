@@ -211,6 +211,7 @@ Versioned knowledge graphs, live queries and exact optimization
 - **An icon** ([`site/assets/icon.svg`](site/assets/icon.svg); [decision 77](docs/decisions.md)):
   a stopwatch that is a graph. It stands in the README, on every page of the documentation site
   and the Rust API, in browser tabs and on home screens, and on the card that shared links show.
+- **Pull requests build the site** and check its pages in a browser, as every deployment does.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
