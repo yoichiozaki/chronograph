@@ -1221,9 +1221,18 @@ class Pandas(unittest.TestCase):
         self.assertEqual(cg.from_arrow(pa.Table.from_pandas(ranges)).edges(data=True), [("s", "t", 1, {})])
         table = pa.Table.from_pandas(ranges, preserve_index=True)
         self.assertEqual(cg.from_arrow(table).edges(data=True), [("s", "t", 1, {"row": 71})])
-        # An index about which the metadata say nothing else is not left out.
-        lost = table.replace_schema_metadata({"pandas": '{"index_columns": ["row"]}'})
-        self.assertEqual(cg.from_arrow(lost).edges(data=True), [("s", "t", 1, {"row": 71})])
+        # Nothing is left out for metadata that pandas did not write.
+        for other in (
+            '{"index_columns": ["row"]}',
+            '{"index_columns": ["row"], "columns": []}',
+            "3",
+            "3.1.2",
+            "[]",
+            "",
+        ):
+            with self.subTest(metadata=other):
+                s = cg.from_arrow(table.replace_schema_metadata({"pandas": other}))
+                self.assertEqual(s.edges(data=True), [("s", "t", 1, {"row": 71})])
 
     def test_data_frames_that_are_refused(self) -> None:
         import pandas as pd

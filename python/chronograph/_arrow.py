@@ -128,6 +128,18 @@ def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
     )
 
 
+def _unnamed_levels(schema: Any) -> set[str]:
+    """The columns of a table that were levels without a name in the index of the pandas data frame it was
+    made from, as its metadata tell. Those of another form say nothing, and then every column counts."""
+    try:
+        metadata = schema.pandas_metadata or {}
+        names = {column["field_name"]: column["name"] for column in metadata.get("columns", ())}
+        fields = [field for field in metadata.get("index_columns", ()) if isinstance(field, str)]  # others are ranges
+        return {field for field in fields if names.get(field, field) is None}
+    except (AttributeError, LookupError, TypeError, ValueError):
+        return set()
+
+
 def _reader(pyarrow: Any, title: str, data: Any) -> Any:
     """The record batch reader of a table. The names in a stream between libraries are C strings, which
     end at the first NUL. So what PyArrow and pandas made is not read through one, and
@@ -313,12 +325,7 @@ class _Table:
             self.positions.append(None if name is None else at[name])
             if name is not None:
                 self.check_role(argument, name, schema.field(at[name]).type)
-        # The metadata of a table that was made from a pandas data frame tell which of its columns are the
-        # index, and the names of its levels there. Those that had none are no attributes.
-        metadata = schema.pandas_metadata or {}
-        labels = {column.get("field_name"): column["name"] for column in metadata.get("columns", ())}
-        index = [field for field in metadata.get("index_columns", ()) if isinstance(field, str)]  # others are ranges
-        unnamed = {field for field in index if labels.get(field, field) is None}
+        unnamed = _unnamed_levels(schema)
         for name, i in at.items():
             if i not in self.positions and name not in unnamed:
                 self.names.append(name)
