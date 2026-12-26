@@ -222,6 +222,13 @@ pub(crate) struct Compiled {
     pub(crate) predicates: BTreeSet<Arc<str>>,
 }
 
+impl Compiled {
+    /// Whether a validation reads triples with the predicate `p`.
+    pub(crate) fn reads_predicate(&self, p: &str) -> bool {
+        self.closed || self.predicates.contains(p)
+    }
+}
+
 fn invalid(node: &str, why: impl std::fmt::Display) -> Error {
     Error::InvalidArgument(format!(
         "the shapes graph is not well-formed: shape {node}: {why}"

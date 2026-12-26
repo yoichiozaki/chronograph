@@ -107,8 +107,9 @@ use crate::rdf::Graphs;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::{VersionId, descendant_path};
 
-use compile::{Program, RelId};
-use eval::{Counters, Env, Limits, RawKind, Stop, Store};
+use compile::{Program, RelId, RelInfo};
+use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
+use term::Dict;
 
 pub(crate) use changes::Comparison;
 pub use changes::DatalogChanges;
@@ -265,6 +266,41 @@ pub enum StepKind {
         /// Steps of the facts of the body's positive atoms, all later than this one.
         premises: Vec<usize>,
     },
+}
+
+/// The facts of one relation in one version, for the indexes of this crate that read what a program
+/// derives. The values are IDs of the version.
+#[derive(Clone, Copy)]
+pub(crate) struct Facts<'a> {
+    dict: &'a Dict,
+    rel: &'a Rel,
+    info: &'a RelInfo,
+}
+
+impl<'a> Facts<'a> {
+    /// The ID of a string, if a fact holds it.
+    pub(crate) fn id(&self, s: &str) -> Option<u32> {
+        self.dict.lookup_str(s)
+    }
+
+    /// The string that has an ID; `None` for a value of another type.
+    pub(crate) fn string(&self, id: u32) -> Option<&'a Arc<str>> {
+        match self.dict.term(id) {
+            Term::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Visits the facts that begin with `prefix` when their columns are put in the order `order`,
+    /// sorted in that order. The program's plans must use the order.
+    pub(crate) fn scan(&self, order: &[usize], prefix: &[u32], mut f: impl FnMut(&[u32])) {
+        let index = self.info.indexes.iter().position(|o| o == order);
+        let index = index.expect("a column order of the program's plans");
+        self.rel.scan(index, prefix, &mut |fact, _| {
+            f(fact);
+            true
+        });
+    }
 }
 
 struct Inner {
@@ -532,6 +568,15 @@ impl Datalog {
     /// The number of a relation that the program defines, for [`Comparison::relation`].
     pub(crate) fn relation_id(&self, name: &str) -> Option<usize> {
         self.inner.program.defined.get(name).copied()
+    }
+
+    /// The facts of a relation by its number.
+    pub(crate) fn facts(&self, relation: usize) -> Facts<'_> {
+        Facts {
+            dict: &self.inner.store.dict,
+            rel: &self.inner.store.rels[relation],
+            info: &self.inner.program.rels[relation],
+        }
     }
 
     /// The comparison of the facts of two versions of one program in one lineage.

@@ -343,6 +343,10 @@ impl From<Arc<str>> for Term {
 struct Hasher(u64);
 
 impl Hasher {
+    fn new() -> Self {
+        Hasher(0xcbf2_9ce4_8422_2325)
+    }
+
     fn bytes(&mut self, data: &[u8]) {
         for &b in data {
             self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -401,8 +405,15 @@ impl Hasher {
     }
 }
 
+fn hash_str(s: &str) -> u64 {
+    let mut h = Hasher::new();
+    h.tag(13);
+    h.bytes(s.as_bytes());
+    h.finish()
+}
+
 fn hash(t: &Term) -> u64 {
-    let mut h = Hasher(0xcbf2_9ce4_8422_2325);
+    let mut h = Hasher::new();
     match t {
         Term::Bool(b) => h.bytes(&[10, u8::from(*b)]),
         Term::Int(i) => {
@@ -413,10 +424,7 @@ fn hash(t: &Term) -> u64 {
             h.tag(12);
             h.bytes(&x.to_bits().to_le_bytes());
         }
-        Term::Str(s) => {
-            h.tag(13);
-            h.bytes(s.as_bytes());
-        }
+        Term::Str(s) => return hash_str(s),
         Term::List(items) => h.value(&Value::List(items.clone())),
         Term::Map(map) => h.value(&Value::Map(map.clone())),
     }
@@ -492,15 +500,20 @@ impl Dict {
 
     /// The ID of `t`, if interned.
     pub(crate) fn lookup(&self, t: &Term) -> Option<Id> {
-        let h = hash(t);
+        self.find(hash(t), |term| term == t)
+    }
+
+    /// The ID of the string `s`, if interned.
+    pub(crate) fn lookup_str(&self, s: &str) -> Option<Id> {
+        self.find(hash_str(s), |term| term.as_str() == Some(s))
+    }
+
+    /// The ID of the term with hash `h` that `is` accepts.
+    fn find(&self, h: u64, is: impl Fn(&Term) -> bool) -> Option<Id> {
         let mut found = None;
         self.index.scan(&[(h >> 32) as u32, h as u32], &mut |k, _| {
-            if self.term(k[2]) == t {
-                found = Some(k[2]);
-                false
-            } else {
-                true
-            }
+            found = is(self.term(k[2])).then_some(k[2]);
+            found.is_none()
         });
         found
     }

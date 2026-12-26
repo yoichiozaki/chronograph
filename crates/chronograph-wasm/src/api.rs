@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use chronograph_core::ontology::Reasoner;
 use chronograph_core::{
     Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
@@ -27,7 +28,7 @@ pub(crate) enum Index {
     Datalog(chronograph_core::Datalog),
     Standing(chronograph_core::StandingQuery),
     Shacl(chronograph_core::shacl::Validator),
-    Reasoner(chronograph_core::ontology::Reasoner),
+    Reasoner(Reasoner),
 }
 
 impl Index {
@@ -705,6 +706,17 @@ impl Session {
         Ok(index)
     }
 
+    /// The reasoner in the index that the field `key` names.
+    fn reasoner(&self, a: &Args, key: &str) -> Result<Reasoner, ApiError> {
+        match self.index(a, key)? {
+            Index::Reasoner(r) => Ok(r.clone()),
+            _ => Err(ApiError::request(format!(
+                "{}: not a reasoner index",
+                a.field(key)
+            ))),
+        }
+    }
+
     /// The two indexes, `index` and `other`, that the operation `op` compares; `pick` takes those
     /// of the kind `kind`.
     fn compared<'s, T>(
@@ -998,6 +1010,13 @@ impl Session {
                 Out::Value(obj([("data", Json::Str(base64_encode(&s.to_bytes())))]))
             }
             "from_bytes" => Out::Snapshot(Snapshot::from_bytes(&base64_decode(a.str("data")?)?)?),
+            "index" if a.str("kind")? == "shacl" => {
+                let read = crate::shacl::Handles {
+                    snapshot: &|k| self.snapshot(a, k),
+                    reasoner: &|k| self.reasoner(a, k),
+                };
+                Out::Index(Index::Shacl(crate::shacl::build(a, &read)?))
+            }
             "index" => {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Index(match a.str("kind")? {
@@ -1030,7 +1049,6 @@ impl Session {
                     )?),
                     "datalog" => Index::Datalog(datalog::build(&s, a)?),
                     "standing_query" => Index::Standing(crate::standing::build(&s, a)?),
-                    "shacl" => Index::Shacl(crate::shacl::build(&s, a, &|k| self.snapshot(a, k))?),
                     "reasoner" => Index::Reasoner(ontology::build(&s, a)?),
                     other => {
                         return Err(ApiError::request(format!(
@@ -1039,10 +1057,12 @@ impl Session {
                     }
                 })
             }
-            "index_at" => {
-                let target = self.snapshot(a, "snapshot")?;
-                Out::Index(self.index(a, "index")?.at(&target)?)
-            }
+            "index_at" => Out::Index(match self.index(a, "index")? {
+                Index::Shacl(v) if a.opt("reasoner").is_some() => {
+                    Index::Shacl(v.at_reasoner(&self.reasoner(a, "reasoner")?)?)
+                }
+                index => index.at(&self.snapshot(a, "snapshot")?)?,
+            }),
             "paths_changes" => {
                 let (x, y) = self.compared(a, op, "shortest_paths", |i| match i {
                     Index::Paths(p) => Some(p),
@@ -1152,7 +1172,13 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
-            "shacl_validate" => Out::Value(crate::shacl::validate(a, &|k| self.snapshot(a, k))?),
+            "shacl_validate" => {
+                let read = crate::shacl::Handles {
+                    snapshot: &|k| self.snapshot(a, k),
+                    reasoner: &|k| self.reasoner(a, k),
+                };
+                Out::Value(crate::shacl::validate(a, &read)?)
+            }
             "shacl_report" => match self.index(a, "index")? {
                 Index::Shacl(v) => Out::Snapshot(crate::shacl::report(v)?),
                 _ => {
@@ -1162,13 +1188,7 @@ impl Session {
                 }
             },
             op if op.starts_with("ontology_") => {
-                let reasoner = |k: &str| match self.index(a, k)? {
-                    Index::Reasoner(r) => Ok(r.clone()),
-                    _ => Err(ApiError::request(format!(
-                        "{}: not a reasoner index",
-                        a.field(k)
-                    ))),
-                };
+                let reasoner = |k: &str| self.reasoner(a, k);
                 match ontology::run(op, a, &|k| self.snapshot(a, k), &reasoner)? {
                     ontology::Output::Value(v) => Out::Value(v),
                     ontology::Output::Snapshot(s) => Out::Snapshot(s),

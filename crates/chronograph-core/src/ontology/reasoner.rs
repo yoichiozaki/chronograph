@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
-use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, StepKind, Term};
+use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, StepKind, Term};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::multi::record;
@@ -199,7 +199,7 @@ fn triple_terms(s: &str, p: &str, o: &str) -> [Term; 3] {
 }
 
 /// Whether `(s, p, o)` is an RDF triple: an IRI or blank node subject and an IRI predicate.
-fn is_rdf(s: &str, p: &str) -> bool {
+pub(crate) fn is_rdf(s: &str, p: &str) -> bool {
     !s.starts_with('"') && !s.starts_with("<<(") && is_iri(p)
 }
 
@@ -522,6 +522,33 @@ impl Reasoner {
             added,
             removed,
         })
+    }
+
+    /// The entailed triples, generalized ones included: facts `(subject, predicate, object)`. The
+    /// column orders (S, P, O) and (P, O, S) can be scanned: `cax-sco` and `rdfs9` join in both.
+    pub(crate) fn triple_facts(&self) -> Facts<'_> {
+        self.index.facts(self.triple_relation())
+    }
+
+    fn triple_relation(&self) -> usize {
+        let id = self.index.relation_id("t");
+        id.expect("every rule set derives triples")
+    }
+
+    /// The RDF triples that only one of this version and `other` entails, unsorted, with whether
+    /// that is `other`. Errors as for [`Reasoner::changes`].
+    pub(crate) fn changed_triples(&self, other: &Reasoner) -> Result<Vec<([Arc<str>; 3], bool)>> {
+        let mut changed = Vec::new();
+        self.compared(other)?
+            .relation(self.triple_relation(), |dict, ids, is_new| {
+                if let [Term::Str(s), Term::Str(p), Term::Str(o)] =
+                    [ids[0], ids[1], ids[2]].map(|id| dict.term(id))
+                    && is_rdf(s, p)
+                {
+                    changed.push(([s, p, o].map(Arc::clone), is_new));
+                }
+            });
+        Ok(changed)
     }
 
     /// The comparison of the facts of two versions of this reasoner.

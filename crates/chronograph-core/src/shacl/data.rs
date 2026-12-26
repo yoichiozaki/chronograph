@@ -1,31 +1,163 @@
-//! Triple access to the data graph of a snapshot, a selection of the graphs of the dataset it
-//! holds, read straight from the persistent adjacency, so every version is read without an index
-//! of its own.
+//! Triple access to the data graph of a validation: the triples of a snapshot's graphs, or what a
+//! reasoner entails from them.
 
 use std::sync::Arc;
 
+use crate::datalog::Facts;
 use crate::graph::Snapshot;
+use crate::ontology::{Reasoner, is_rdf};
 use crate::rdf::Graphs;
 use crate::symbols::{Handle, NamesView};
 
-/// The data graph of a snapshot. `work` counters count the adjacency entries examined.
-pub(crate) struct Data<'a> {
+/// A data graph. `work` counters count the adjacency entries or facts examined.
+pub(crate) enum Data<'a> {
+    /// The triples of graphs of a snapshot.
+    Asserted(Asserted<'a>),
+    /// The entailments of a reasoner.
+    Entailed(Entailed<'a>),
+}
+
+/// Calls the method of the variant.
+macro_rules! read {
+    ($data:expr, $method:ident($($arg:expr),*)) => {
+        match $data {
+            Data::Asserted(d) => d.$method($($arg),*),
+            Data::Entailed(d) => d.$method($($arg),*),
+        }
+    };
+}
+
+impl Data<'_> {
+    /// The objects of the triples `(s, p, ?)`, sorted by node ID.
+    pub(crate) fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+        read!(self, objects(s, p, work))
+    }
+
+    /// The subjects of the triples `(?, p, o)`, sorted by node ID.
+    pub(crate) fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+        read!(self, subjects(o, p, work))
+    }
+
+    /// Whether some triple `(s, p, ?)` exists.
+    pub(crate) fn has_object(&self, s: &str, p: &str, work: &mut u64) -> bool {
+        !self.objects(s, p, work).is_empty()
+    }
+
+    /// Whether some triple `(?, p, o)` exists.
+    pub(crate) fn has_subject(&self, o: &str, p: &str, work: &mut u64) -> bool {
+        !self.subjects(o, p, work).is_empty()
+    }
+
+    /// Every triple `(s, ?p, ?o)` as `(p, o)`, sorted.
+    pub(crate) fn out_triples(&self, s: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
+        read!(self, out_triples(s, work))
+    }
+
+    /// Every triple with predicate `p` as `(s, o)`, sorted.
+    pub(crate) fn with_predicate(&self, p: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
+        read!(self, with_predicate(p, work))
+    }
+}
+
+/// The RDF triples that a reasoner entails, read from the relation that holds them, so that a version
+/// needs no index of its own here either.
+///
+/// Every node has the superclasses of its classes as types, because each profile has a rule for it
+/// (`rdfs9`, `cax-sco`).
+pub(crate) struct Entailed<'a> {
+    facts: Facts<'a>,
+}
+
+/// The column orders in which the facts `(subject, predicate, object)` are scanned.
+const SPO: [usize; 3] = [0, 1, 2];
+const POS: [usize; 3] = [1, 2, 0];
+
+impl<'a> Entailed<'a> {
+    pub(crate) fn new(reasoner: &'a Reasoner) -> Self {
+        let facts = reasoner.triple_facts();
+        Entailed { facts }
+    }
+
+    /// Calls `f` for every fact that begins with `prefix` in the column order `order`, with its other
+    /// columns.
+    fn scan(&self, order: &[usize], prefix: &[&str], work: &mut u64, mut f: impl FnMut(&[u32])) {
+        let ids: Option<Vec<u32>> = prefix.iter().map(|s| self.facts.id(s)).collect();
+        if let Some(ids) = ids {
+            self.facts.scan(order, &ids, |fact| {
+                *work += 1;
+                f(&fact[ids.len()..]);
+            });
+        }
+    }
+
+    /// A value of a fact. The rules read node IDs and compute nothing.
+    fn node(&self, id: u32) -> &'a Arc<str> {
+        self.facts.string(id).expect("a node ID")
+    }
+
+    /// Whether the triple `(s, p, o)` exists.
+    pub(crate) fn contains(&self, s: &str, p: &str, o: &str, work: &mut u64) -> bool {
+        let mut found = false;
+        self.scan(&SPO, &[s, p, o], work, |_| found = is_rdf(s, p));
+        found
+    }
+
+    fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+        let mut out = Vec::new();
+        if is_rdf(s, p) {
+            self.scan(&SPO, &[s, p], work, |o| out.push(self.node(o[0]).clone()));
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+        let mut out = Vec::new();
+        self.scan(&POS, &[p, o], work, |s| out.push(self.node(s[0]).clone()));
+        out.retain(|s| is_rdf(s, p));
+        out.sort_unstable();
+        out
+    }
+
+    fn out_triples(&self, s: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
+        let mut out = Vec::new();
+        self.scan(&SPO, &[s], work, |po| {
+            out.push((self.node(po[0]).clone(), self.node(po[1]).clone()));
+        });
+        out.retain(|(p, _)| is_rdf(s, p));
+        out.sort_unstable();
+        out
+    }
+
+    fn with_predicate(&self, p: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
+        let mut out = Vec::new();
+        self.scan(&POS, &[p], work, |os| {
+            out.push((self.node(os[1]).clone(), self.node(os[0]).clone()));
+        });
+        out.retain(|(s, _)| is_rdf(s, p));
+        out.sort_unstable();
+        out
+    }
+}
+
+/// The triples of a selection of the graphs of the dataset that a snapshot holds, read straight from
+/// the persistent adjacency, so every version is read without an index of its own.
+pub(crate) struct Asserted<'a> {
     snapshot: &'a Snapshot,
     names: NamesView,
     graphs: &'a Graphs,
 }
 
-impl<'a> Data<'a> {
-    pub(crate) fn new(snapshot: &'a Snapshot, graphs: &'a Graphs) -> Data<'a> {
-        Data {
+impl<'a> Asserted<'a> {
+    pub(crate) fn new(snapshot: &'a Snapshot, graphs: &'a Graphs) -> Self {
+        Asserted {
             snapshot,
             names: snapshot.names(),
             graphs,
         }
     }
 
-    /// The objects of the triples `(s, p, ?)`, sorted by node ID.
-    pub(crate) fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+    fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
         let Some(h) = self.snapshot.find(s) else {
             return Vec::new();
         };
@@ -42,8 +174,7 @@ impl<'a> Data<'a> {
         out
     }
 
-    /// The subjects of the triples `(?, p, o)`, sorted by node ID.
-    pub(crate) fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+    fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
         let Some(h) = self.snapshot.find(o) else {
             return Vec::new();
         };
@@ -60,18 +191,7 @@ impl<'a> Data<'a> {
         out
     }
 
-    /// Whether some triple `(s, p, ?)` exists.
-    pub(crate) fn has_object(&self, s: &str, p: &str, work: &mut u64) -> bool {
-        !self.objects(s, p, work).is_empty()
-    }
-
-    /// Whether some triple `(?, p, o)` exists.
-    pub(crate) fn has_subject(&self, o: &str, p: &str, work: &mut u64) -> bool {
-        !self.subjects(o, p, work).is_empty()
-    }
-
-    /// Every triple `(s, ?p, ?o)` as `(p, o)`, sorted.
-    pub(crate) fn out_triples(&self, s: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
+    fn out_triples(&self, s: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
         let Some(h) = self.snapshot.find(s) else {
             return Vec::new();
         };
@@ -92,8 +212,8 @@ impl<'a> Data<'a> {
         out
     }
 
-    /// Every triple with predicate `p` as `(s, o)`: one pass over the whole graph.
-    pub(crate) fn with_predicate(&self, p: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
+    /// One pass over the whole graph.
+    fn with_predicate(&self, p: &str, work: &mut u64) -> Vec<(Arc<str>, Arc<str>)> {
         let state = self.snapshot.state();
         let mut out = Vec::new();
         state.nodes.for_each(|h, _| {

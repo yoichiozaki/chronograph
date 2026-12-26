@@ -297,6 +297,10 @@ annotation `{| attr:inferred true |}`. Its diff from the reasoner's version is e
 `inferred()`. `graph=` names another graph to write to (`None` for the default graph), whose
 triples stay as they are.
 
+**Validation.** `shacl.validator(reasoner, shapes)` validates everything that the reasoner entails
+against [SHACL shapes](shacl.md#validating-what-an-ontology-entails) and follows its versions, without
+materializing them.
+
 **Versions.** `at(target)` moves the reasoner to a descendant version through
 [incremental Datalog maintenance](datalog.md#incremental-maintenance): the `"conservative"`
 policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the

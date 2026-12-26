@@ -3,7 +3,8 @@
 :class:`Shapes` compiles a shapes graph (SHACL Core, W3C Recommendation 2017: every target
 kind, node and property shapes with every path form, all Core constraint components,
 severities, messages and ``sh:deactivated``). :func:`validator` validates a snapshot that
-holds RDF (see :mod:`chronograph.rdf`) and returns a :class:`Validator`, an index that follows
+holds RDF (see :mod:`chronograph.rdf`), or everything that a reasoner entails from one (see
+:mod:`chronograph.ontology`), and returns a :class:`Validator`, an index that follows
 versions with :meth:`Validator.at`: only the focus nodes whose results a change can affect are
 validated again, and the results always equal a fresh validation. See ``docs/shacl.md``.
 
@@ -28,7 +29,16 @@ import os
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn, TypedDict
 
-from chronograph._native import Snapshot, _shacl_shapes, _shacl_validator, _ShaclShapes, _ShaclValidator
+from chronograph._errors import InvalidValueError
+from chronograph._native import (
+    Snapshot,
+    _shacl_shapes,
+    _shacl_validator,
+    _shacl_validator_of_reasoner,
+    _ShaclShapes,
+    _ShaclValidator,
+)
+from chronograph.ontology import Reasoner
 from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _read, _selection
 
 __all__ = [
@@ -211,7 +221,7 @@ class Validator:
         :func:`chronograph.rdf.serialize`."""
         return self._native.report()
 
-    def at(self, target: Snapshot) -> Validator:
+    def at(self, target: Snapshot | Reasoner) -> Validator:
         """The validation of ``target``: this version (the same validator) or a descendant.
         ``"conservative"`` rebuilds when a commit on the way removes a triple the shapes read;
         ``"dynamic"`` maintains insertions and removals. Either way only the focus nodes whose
@@ -219,15 +229,25 @@ class Validator:
         ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use, and updates
         whose work exceeds half the work of the last full validation, rebuild (``stats["reason"]``
         says why). :class:`~chronograph.LineageError` for an ancestor, a sibling or another
-        lineage."""
+        lineage.
+
+        A validator of a reasoner's entailments moves its :attr:`reasoner` along, or takes the
+        given one, which has moved already: a :class:`~chronograph.ontology.Reasoner` with the same
+        profile over the same graphs (:class:`~chronograph.IndexMismatchError` otherwise). The
+        update starts from the entailments that changed, whether the reasoner was updated or
+        rebuilt; ``"conservative"`` rebuilds when a triple the shapes read is not entailed any
+        more, and a change of the class hierarchy needs no rebuild."""
+        if isinstance(target, Reasoner):
+            return Validator(self._native.at_reasoner(target._native))
         return Validator(self._native.at(target))
 
     def changes(self, other: Validator) -> ValidationChanges:
         """The results that appear and disappear from this version to ``other``: the violations
         that a change introduces and those it resolves. ``other`` must validate the same data graph
-        against the same shapes (:class:`~chronograph.IndexMismatchError` otherwise) in the same
-        lineage (:class:`~chronograph.LineageError`): a descendant, an ancestor or a sibling. The
-        cost follows the results that :meth:`at` changed between the two, not all results."""
+        (or the entailments of the same profile from it) against the same shapes
+        (:class:`~chronograph.IndexMismatchError` otherwise) in the same lineage
+        (:class:`~chronograph.LineageError`): a descendant, an ancestor or a sibling. The cost
+        follows the results that :meth:`at` changed between the two, not all results."""
         if not isinstance(other, Validator):
             raise TypeError(f"other must be a Validator, not {type(other).__name__}")
         version, added, removed = self._native.changes(other._native)
@@ -271,9 +291,17 @@ class Validator:
 
     @property
     def graph(self) -> str | tuple[str | None, ...] | None:
-        """The data graph: ``None`` for the default graph, the node ID of a named graph, or a tuple
-        of them for a union (the default graph first, then the names in order)."""
+        """The data graph, or the graphs that its entailments follow from: ``None`` for the default
+        graph, the node ID of a named graph, or a tuple of them for a union (the default graph
+        first, then the names in order)."""
         return _selection(self._native.graphs)
+
+    @property
+    def reasoner(self) -> Reasoner | None:
+        """The reasoner whose entailments are validated, at this version; ``None`` for a validation
+        of asserted triples."""
+        native = self._native.reasoner
+        return None if native is None else Reasoner(native)
 
     def __copy__(self) -> Validator:
         return self
@@ -292,7 +320,7 @@ class Validator:
 
 
 def validator(
-    data: Snapshot,
+    data: Snapshot | Reasoner,
     shapes: Shapes | Snapshot,
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
@@ -304,9 +332,19 @@ def validator(
     the named graph whose node ID is ``graph``, or the union of several graphs (``None`` for the
     default graph); a graph that ``data`` does not hold is empty.
 
+    ``data`` can also be a :class:`~chronograph.ontology.Reasoner`: then everything that it entails
+    is validated, asserted triples included. The results are those of validating the snapshot that
+    :meth:`~chronograph.ontology.Reasoner.materialize` makes, without making it. The reasoner reads
+    the graphs it was made for, so ``graph`` is left out, and moves along under its own policy.
+
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
-    IRI nor a blank node, no graph at all, or an ill-formed shapes graph."""
+    IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, or an ill-formed shapes
+    graph."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
+    if isinstance(data, Reasoner):
+        if graph is not None:
+            raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
+        return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy))
     return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph)))

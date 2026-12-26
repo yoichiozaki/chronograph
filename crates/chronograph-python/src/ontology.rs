@@ -58,7 +58,7 @@ fn steps(e: Option<Explanation>) -> Option<Vec<StepTuple>> {
 /// The native reasoner (see ``chronograph.ontology.Reasoner``).
 #[pyclass(name = "_Reasoner", module = "chronograph._native", frozen, weakref)]
 pub(crate) struct PyReasoner {
-    inner: Reasoner,
+    pub(crate) inner: Reasoner,
 }
 
 #[pymethods]

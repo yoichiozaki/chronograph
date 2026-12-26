@@ -93,7 +93,12 @@ impl Rel {
 
     /// Visits the tuples starting with `prefix` in index `index` (in that index's column
     /// order), with their payload when the index is the natural one.
-    fn scan(&self, index: usize, prefix: &[Id], f: &mut dyn FnMut(&[Id], Option<u64>) -> bool) {
+    pub(super) fn scan(
+        &self,
+        index: usize,
+        prefix: &[Id],
+        f: &mut dyn FnMut(&[Id], Option<u64>) -> bool,
+    ) {
         if index == 0 {
             self.facts.scan(prefix, &mut |k, m| f(k, Some(*m)));
         } else {

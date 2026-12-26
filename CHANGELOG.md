@@ -243,6 +243,13 @@ Versioned knowledge graphs, live queries and exact optimization
   `shacl_changes`, `ontology_changes`): the facts, the validation results, and the entailed triples,
   unsatisfiable classes and inconsistencies that appear and disappear between two versions, for the
   cost of what changed (#449).
+- **SHACL validation of what an ontology entails**
+  ([docs](docs/shacl.md#validating-what-an-ontology-entails)): `shacl.validator` takes an
+  `ontology.Reasoner` as well as a snapshot (Rust `Validator::from_reasoner`; `reasoner` instead of
+  `snapshot` in WebAssembly), so that `sh:targetClass`, `sh:class` and every path see the types and
+  triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
+  constructs of its profile. The results equal a validation of the materialized snapshot, which is not
+  made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the

@@ -1628,3 +1628,13 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **The questions are compared, not the objects.** Two validators have the same shapes when their
       compiled shapes are equal, not only when they share one `Shapes`: a process that loads the shapes
       again can compare with a validator that it made before.
+    - **A validator reads a reasoner's relation, not a materialized snapshot.** `materialize` makes a
+      child on a side branch, so a validator of the closures could not follow the versions (decision
+      72). The entailed triples have the column orders that validation needs, because the rules for
+      subclasses join in them, so a second way to read triples was all that validation needed; the
+      difference of the relation is the change that starts an update. Class membership is one lookup
+      there: the closure has the types of the superclasses. So a change of the class hierarchy is a set
+      of changed types, and the rebuild that asserted triples need after it falls away. Rejected: a
+      snapshot of the closure per version in a lineage of its own (it writes the entailments twice and
+      needs the same difference to be made), and class membership through the reasoner's class-level
+      relations (they answer for classes, not for paths).

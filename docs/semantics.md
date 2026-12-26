@@ -681,7 +681,7 @@ fresh build's and are not exposed.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL Core validation of the data graph (the default graph, a named graph or a union of
-  graphs), with `conforms`,
+  graphs), or of everything that an `ontology.Reasoner` given as `data` entails, with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
   `focus_node_count`, `report()` and `changes(other)`
   ([below](#differences-between-two-versions-of-an-index)), and the members and `at(target)` rules
@@ -692,7 +692,10 @@ fresh build's and are not exposed.
   removes a triple whose predicate the shapes read (any triple if a shape is closed); dynamic
   maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
   changes alter the subclasses of a class the shapes use, or when its work exceeds its
-  [work budget](#work-budgets).
+  [work budget](#work-budgets). For a [reasoner's
+  entailments](shacl.md#validating-what-an-ontology-entails) the results equal a validation of the
+  materialized snapshot, an update starts from the entailed triples that changed, and the class
+  hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version.
 
 #### Work budgets
 
@@ -716,7 +719,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
-| `shacl.Validator` | work units: adjacency entries examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
+| `shacl.Validator` | work units: adjacency entries (or facts of a reasoner) examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -1153,7 +1156,8 @@ snapshot; there is no incremental index for them.
   64 entries the edit touched and the list of blocks ([decision 63](decisions.md)).
 - A version's own storage follows its live nodes, edges and attributes: removing them frees the
   storage pages they leave empty, which earlier versions keep only while they are alive.
-- An index keeps its snapshot. A workspace keeps its parent version's metadata. Of attribute values,
+- An index keeps its snapshot, and a validator of [entailments](shacl.md#validating-what-an-ontology-entails)
+  its reasoner. A workspace keeps its parent version's metadata. Of attribute values,
   a [Datalog](datalog.md#costs-and-limits) index (or a reasoner) keeps those of its version's
   facts, not those that the versions before it had.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the

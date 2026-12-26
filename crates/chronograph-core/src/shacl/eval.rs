@@ -163,6 +163,9 @@ impl<'c, 'd> Eval<'c, 'd> {
         if kind(v) == KIND_LITERAL {
             return false;
         }
+        if let Data::Entailed(d) = &self.data {
+            return d.contains(v, RDF_TYPE, class, &mut self.work);
+        }
         for t in self.data.objects(v, RDF_TYPE, &mut self.work) {
             if &*t == class || self.supers(&t).contains(class) {
                 return true;
@@ -171,8 +174,12 @@ impl<'c, 'd> Eval<'c, 'd> {
         false
     }
 
-    /// `class` and its subclasses (`^rdfs:subClassOf*`).
+    /// The classes that the SHACL instances of `class` have as types: `class` and its subclasses
+    /// (`^rdfs:subClassOf*`), or `class` alone where entailment gives it to the others.
     pub(crate) fn subclasses(&mut self, class: &str) -> BTreeSet<Arc<str>> {
+        if let Data::Entailed(_) = &self.data {
+            return BTreeSet::from([Arc::from(class)]);
+        }
         let mut seen: BTreeSet<Arc<str>> = BTreeSet::new();
         let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
         while let Some(c) = queue.pop_front() {

@@ -69,8 +69,9 @@ refuses a bundle that differs from it.
   and at most one site; a patient has a birth year between 1900 and 2026 and a coded sex. A
   diagnosis must lead to the clinic's *Disease* or *Injury*, and a site to its *Anatomical
   entity*, along the path `(rdfs:subClassOf | owl:equivalentClass | ^owl:equivalentClass)*`, so a
-  registry code conforms only once the alignment connects it. A warning asks for a label on every
-  class.
+  registry code conforms only once the alignment connects it. (A validator of the reasoner's
+  [entailments](shacl.md#validating-what-an-ontology-entails) would need `rdfs:subClassOf` alone; the
+  Studio shows the validation of the triples as they are.) A warning asks for a label on every class.
 - **The curators' scenario.** Alice and Bob both fix the tuberculosis error and accept
   *Tuberculosis = TB* again, with different provenance; Alice also states that every pneumonia is
   an infectious disease, and Bob fixes the appendix, accepts it again and states that chemical

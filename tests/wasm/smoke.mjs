@@ -544,6 +544,28 @@ check("SHACL indexes follow RDF versions", () => {
   cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
 });
 
+check("SHACL indexes validate what a reasoner entails and follow it", () => {
+  const shapes = "PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX : <http://ex/> " +
+    ":S sh:targetClass :Person ; sh:property [ sh:path :name ; sh:minCount 1 ] .";
+  const doc = "PREFIX : <http://ex/> PREFIX owl: <http://www.w3.org/2002/07/owl#>\n" +
+    ":Human owl:equivalentClass :Person . :ann a :Human .\n";
+  const v1 = cg.call("rdf_parse", { format: "turtle", data: doc });
+  assert.equal(cg.call("shacl_validate", { data: v1.snapshot, shapes_data: shapes }).conforms, true);
+  const reasoner = cg.call("index", { snapshot: v1.snapshot, kind: "reasoner", policy: "dynamic" });
+  const index = cg.call("index", { reasoner: reasoner.index, kind: "shacl", shapes_data: shapes, policy: "dynamic" });
+  assert.deepEqual([index.profile, index.results, index.focus_nodes], ["owl-rl", 1, 1]);
+  const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: `${doc}:ann :name "Ann" . :bob a :Human .` });
+  const ahead = cg.call("index_at", { index: reasoner.index, snapshot: v2.snapshot });
+  const moved = cg.call("index_at", { index: index.index, reasoner: ahead.index });
+  assert.deepEqual([moved.mode, moved.version], ["incremental", ahead.version]);
+  const { results } = cg.call("index_read", { index: moved.index });
+  assert.deepEqual(results.map((r) => r.focus_node), ["http://ex/bob"]);
+  assert.deepEqual(cg.call("shacl_validate", { reasoner: ahead.index, shapes_data: shapes }).results, results);
+  const closure = cg.call("ontology_materialize", { index: ahead.index });
+  assert.deepEqual(cg.call("shacl_validate", { data: closure.snapshot, shapes_data: shapes }).results, results);
+  cg.release([v1.snapshot, v2.snapshot, closure.snapshot], [reasoner.index, index.index, ahead.index, moved.index]);
+});
+
 check("regular expressions that nest too deep are errors, and the module goes on", () => {
   const data = cg.call("rdf_parse", { format: "nt", data: '<http://ex/a> <http://ex/p> "x" .' });
   const shapes = (pattern) => `@prefix sh: <http://www.w3.org/ns/shacl#> . <http://ex/S> sh:targetNode "x" ; sh:pattern "${pattern}" .`;
