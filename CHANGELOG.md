@@ -289,6 +289,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `1` (#404).
   IDs and keys reach the engine as they were entered, spaces, line breaks and the empty key included;
   a text that starts with a quote is read as a JSON string (#378, #382).
+  A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
+  (#421).
 
 ## 0.4.0 — unreleased
 

@@ -10,6 +10,9 @@ const PALETTE = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2
 const LANES = ["var(--lane-0)", "var(--lane-1)", "var(--lane-2)", "var(--lane-3)", "var(--lane-4)", "var(--lane-5)"];
 
 let cg = null;
+/** The request to open a file that is being read, if any. A later request takes its place, and
+ * once the user goes on with the current graph (`changed`) the file no longer replaces that. */
+let opening = null;
 
 const S = {
   commits: new Map(), // version -> record (summary + branch, mergeOf, order)
@@ -223,6 +226,7 @@ function releaseSession(state) {
  * released only once the new one is on screen; if building or drawing the new one fails, its
  * handles are released, the current session is restored and the error is rethrown. */
 function replaceSession(build) {
+  opening = null;
   const previous = { ...S };
   Object.assign(S, freshState());
   let result;
@@ -260,6 +264,12 @@ function loadSample(key) {
   } catch (e) {
     setStatus(`Cannot load ${sample.title}: ${describe(e)}`, true);
   }
+}
+
+/** Notes that the user works on the current graph, so that a file still being read must not
+ * replace it. */
+function touch() {
+  if (opening) opening.changed = true;
 }
 
 function commitOn(branch, edits, message, timestamp) {
@@ -489,6 +499,7 @@ function newBranch() {
     }
   }
   if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
+  touch();
   branchAt(name, version);
   input.value = "";
   S.branch = name;
@@ -504,6 +515,7 @@ function mergeBranch() {
   const theirs = head(other);
   try {
     const rec = remember(cg.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
+    touch();
     S.branches.set(S.branch, rec.version);
     advanceIndex(rec);
     viewVersion(rec.version);
@@ -517,6 +529,7 @@ function revertViewed() {
   if (S.view.derived) return;
   try {
     const rec = remember(cg.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
+    touch();
     S.branches.set(S.branch, rec.version);
     advanceIndex(rec);
     viewVersion(rec.version);
@@ -559,6 +572,7 @@ function compareWithHead() {
 // ---------------------------------------------------------------- staging and committing
 
 function stage(edit) {
+  touch();
   S.pending.push(edit);
   S.failedEdit = -1;
   renderPending();
@@ -600,6 +614,7 @@ function commitPending(message, timestamp) {
     setStatus(`Nothing was committed. ${describe(e)}`, true);
     return false;
   }
+  touch();
   S.branches.set(S.branch, rec.version);
   S.pending = [];
   S.failedEdit = -1;
@@ -1335,11 +1350,27 @@ function download() {
   setStatus(`Downloaded ${bytes.length} bytes (snapshot format, readable by the Rust and Python bindings).`);
 }
 
+/** Opens a snapshot file in place of the current graph. Reading takes time, in which the user can
+ * ask for another graph or go on with this one: the last request wins, and nobody's work is
+ * replaced by a file that they have stopped waiting for. */
 async function importFile(file) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const request = { changed: false };
+  opening = request;
+  setStatus(`Reading ${file.name}…`);
+  let bytes;
+  let failure;
   try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch (e) {
+    failure = e;
+  }
+  if (opening !== request) return;
+  opening = null;
+  if (failure) return setStatus(`Cannot read ${file.name}: ${failure.name}: ${failure.message}. The previous graph is unchanged.`, true);
+  if (request.changed) return setStatus(`${file.name} was not opened, because this graph changed while it was being read. Open it again to replace this graph.`, true);
+  try {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const summary = cg.call("from_bytes", { data: btoa(binary) });
     const rec = replaceSession(() => {
       const opened = remember({ ...summary, message: summary.message || file.name });

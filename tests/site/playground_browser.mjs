@@ -172,4 +172,54 @@ await browserChecks(page, async (t) => {
     return [plain, first, field.value];
   })()`);
   check("a pasted line break is kept instead of joining the lines", same(pasted, [true, String.raw`"A\nB"`, String.raw`"A\nB\r"`]), JSON.stringify(pasted));
+
+  // --- Files take time to read. The last request wins, and nobody's work is replaced.
+  await evaluate(`act.slow = (name) => {
+    const file = act.file(name, [{ op: "add_node", id: name }], { message: name });
+    const read = file.arrayBuffer.bind(file);
+    let settle;
+    file.arrayBuffer = () => new Promise((ok, fail) => { settle = { ok: async () => ok(await read()), fail }; });
+    act.choose(file);
+    return { finish: async () => { await settle.ok(); await new Promise((r) => setTimeout(r, 30)); }, fail: async () => { settle.fail(new DOMException("cannot read", "NotReadableError")); await new Promise((r) => setTimeout(r, 30)); } };
+  };
+  act.state = () => [$("#status").textContent, $("#view-title").textContent, all("#canvas .node").map((n) => n.dataset.id).join(), act.handles().snapshots]`);
+  const [reading, before, after] = await evaluate(`(async () => {
+    const first = act.slow("first.cgs");
+    const reading = $("#status").textContent;
+    act.sample("empty");
+    act.submit("#form-node", "add", { node: "new work" });
+    act.commit();
+    const before = act.state();
+    await first.finish();
+    return [reading, before, act.state()];
+  })()`);
+  check("a file that arrives late replaces neither a newer graph nor its commits", reading === "Reading first.cgs…" && before[2] === "new work" && before[3] === 2 && same(before, after), JSON.stringify([before, after]));
+  const reversed = await evaluate(`(async () => {
+    const [a, b] = [act.slow("a.cgs"), act.slow("b.cgs")];
+    await b.finish();
+    const shown = act.state();
+    await a.finish();
+    return [shown, act.state()];
+  })()`);
+  check("of two files the one chosen last is shown, in whatever order they arrive", reversed[0][2] === "b.cgs" && reversed[0][3] === 1 && same(reversed[0], reversed[1]), JSON.stringify(reversed));
+  const failed = await evaluate(`(async () => {
+    const lost = act.slow("lost.cgs");
+    await lost.fail();
+    const shown = act.state();
+    const stale = act.slow("stale.cgs");
+    act.sample("empty");
+    const sample = act.state();
+    await stale.fail();
+    return [shown, sample, act.state()];
+  })()`);
+  check("a file that cannot be read is reported, and changes nothing", failed[0][0] === "Cannot read lost.cgs: NotReadableError: cannot read. The previous graph is unchanged." && failed[0][2] === "b.cgs", failed[0][0]);
+  check("unless nobody waits for it any more", same(failed[1], failed[2]), JSON.stringify(failed));
+  const edited = await evaluate(`(async () => {
+    const file = act.slow("later.cgs");
+    act.submit("#form-node", "add", { node: "kept" });
+    act.commit();
+    await file.finish();
+    return act.state();
+  })()`);
+  check("work on the current graph while a file is read is kept, and the page says so", edited[2] === "kept" && edited[0].startsWith("later.cgs was not opened"), JSON.stringify(edited));
 });

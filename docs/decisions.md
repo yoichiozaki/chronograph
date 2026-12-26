@@ -1301,3 +1301,5 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       one and one with a line break, and the page shows it in the form in which it can be entered.
       Rejected: trimming (it names another node), and quotes around everything (nobody should need JSON
       for `Tokyo`).
+    - **The last request wins.** A file that is still being read yields to the next request, and to work
+      on the current graph. Rejected: locking the page meanwhile, and asking whether to replace it.
