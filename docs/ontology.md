@@ -487,6 +487,13 @@ subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
 `c.triple("skos")` the SKOS mapping property (`skos:exactMatch`, `skos:broadMatch`,
 `skos:narrowMatch`).
 
+- **Entities.** A class is an IRI typed `owl:Class` or `rdfs:Class`, a term of an
+  `rdfs:subClassOf`, `owl:equivalentClass` or `owl:disjointWith` triple, or the subject or a
+  member of an `owl:unionOf` or `owl:intersectionOf` list, declared or not: the classes the
+  [reasoner](#reasoning) finds in the asserted triples. A property is an IRI typed
+  `owl:ObjectProperty`, `owl:DatatypeProperty` or `rdf:Property`, a term of an
+  `rdfs:subPropertyOf` triple, or the subject of an `rdfs:domain` or `rdfs:range` triple. The
+  terms of RDF, RDFS, OWL, XSD and SKOS are left out.
 - **Names.** Labels (`rdfs:label`, `skos:prefLabel`), synonyms (`skos:altLabel`,
   `oboInOwl:hasExactSynonym`, `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an
   entity without a label, the local name of its IRI. Names are normalized: camel case and
@@ -643,7 +650,9 @@ are; a triple of both ontologies keeps the annotations of `a`. The result:
 - `taxonomy`: a simple directed graph with a node per group of equivalent named classes (its
   smallest IRI; attributes `members` and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an
   edge to each direct superclass group: the transitive reduction of the entailed subsumptions
-  between groups.
+  between groups. `ontologies` names those that have a member of the group as a class, in the
+  sense of [`align`](#alignment); a class that only the reasoner finds, for example through a
+  subproperty of `rdfs:subClassOf`, comes from the ontologies whose triples mention it.
 - `correspondences`, `repair` and `report`: the correspondences kept, the repair, and the
   counts `triples`, `classes`, `groups`, `merged_groups`, `taxonomy_edges`, `correspondences`,
   `removed`, `written`, `already_asserted`, `cross_subsumptions` (entailed subsumptions between

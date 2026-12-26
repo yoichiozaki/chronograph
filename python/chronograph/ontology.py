@@ -402,6 +402,8 @@ def align(
     subsumptions: bool = False,
 ) -> list[Correspondence]:
     """Aligns the classes and properties of ontology ``a`` (the source) with those of ``b``.
+    Classes are IRIs typed as classes or used in class axioms (subclasses, equivalent and disjoint
+    classes, unions and intersections).
 
     Names are labels (``rdfs:label``, ``skos:prefLabel``), synonyms (``skos:altLabel``,
     ``oboInOwl:has*Synonym``) or the local name of an IRI without a label, normalized (camel case

@@ -2,6 +2,8 @@
 //! explanations, materialization and incremental reasoning against fresh reasoning.
 
 use super::*;
+use std::collections::BTreeMap;
+
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
 
@@ -2185,6 +2187,97 @@ fn integration_records_provenance_and_builds_a_taxonomy() {
         &id(":b/Kitty"),
         None
     ));
+}
+
+/// Unions and intersections, a list in an anonymous class, and lists that name no class.
+fn set_axioms(ns: &str) -> Snapshot {
+    let doc = format!(
+        "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         PREFIX : <{EX}{ns}/>
+         :Animal owl:unionOf ( :Cat :Dog ) .
+         :Pet owl:intersectionOf ( :Animal :Tame ) .
+         :Bird rdfs:subClassOf [ owl:unionOf ( :Flying [ owl:intersectionOf ( :Running :Big ) ] ) ] .
+         :Season owl:oneOf ( :Winter :Summer ) .
+         [] a owl:AllDifferent ; owl:distinctMembers ( :Ann :Bob ) .
+         [] a owl:AllDisjointClasses ; owl:members ( :Fish :Fowl ) .
+         :uncle owl:propertyChainAxiom ( :parent :brother ) .
+         :Empty owl:unionOf () .
+         :Open owl:unionOf [ rdf:first :Lost ] .
+         :Loop owl:intersectionOf _:l . _:l rdf:first :Round ; rdf:rest _:l .
+         :Mixed owl:unionOf ( owl:Thing \"text\" ) ."
+    );
+    let options = crate::rdf::ParseOptions::default();
+    crate::rdf::parse(&doc, crate::rdf::Format::Turtle, &options, "").unwrap()
+}
+
+#[test]
+fn union_and_intersection_axioms_name_classes() {
+    let (a, b) = (set_axioms("a"), set_axioms("b"));
+    let named = [
+        "Animal", "Big", "Bird", "Cat", "Dog", "Flying", "Mixed", "Pet", "Running", "Tame",
+    ];
+    let of =
+        |ns: &str| -> Vec<String> { named.iter().map(|c| id(&format!(":{ns}/{c}"))).collect() };
+    // The reasoner finds the same classes, owl:Thing and owl:Nothing aside.
+    let mut classes = reason(&a, Profile::OwlRl).classes();
+    classes.retain(|c| !c.starts_with(OWL));
+    assert_eq!(classes, of("a"));
+    let found = align(&a, &b, &AlignOptions::new()).unwrap();
+    let pairs: Vec<_> = found
+        .iter()
+        .map(|c| (c.source.clone(), c.target.clone(), c.confidence))
+        .collect();
+    let expected = of("a").into_iter().zip(of("b")).map(|(x, y)| (x, y, 1.0));
+    assert_eq!(pairs, expected.collect::<Vec<_>>());
+    // Every class counts for the ontology it comes from, and every merged group for both.
+    let sources = |i: &Integration| -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for n in i.taxonomy.nodes() {
+            let sides = i.taxonomy.node_attr(&n, "ontologies").unwrap().unwrap();
+            *out.entry(format!("{sides:?}")).or_default() += 1;
+        }
+        out
+    };
+    let apart = integrate(&a, &b, &[], &IntegrateOptions::new()).unwrap();
+    assert_eq!(apart.report.classes, 20);
+    assert_eq!(
+        sources(&apart).into_values().collect::<Vec<_>>(),
+        vec![10, 10]
+    );
+    let merged = integrate(&a, &b, &found, &IntegrateOptions::new()).unwrap();
+    assert_eq!(
+        (merged.report.groups, merged.report.merged_groups),
+        (10, 10)
+    );
+    assert_eq!(sources(&merged).into_values().collect::<Vec<_>>(), vec![10]);
+}
+
+#[test]
+fn classes_that_only_the_reasoner_finds_have_a_source() {
+    // A property under rdfs:subClassOf makes classes of the terms it relates.
+    let a = snapshot(
+        &[
+            (":isA", "rdfs:subPropertyOf", "rdfs:subClassOf"),
+            (":Cat", ":isA", ":Animal"),
+        ],
+        &[],
+    );
+    let b = classes(&[":Beast"], &[], &[]);
+    let mut under = eq(":Animal", ":Beast", 1.0);
+    under.relation = Relation::Subsumed;
+    let out = integrate(&a, &b, &[under], &IntegrateOptions::new()).unwrap();
+    let side = |c: &str| {
+        let list = out.taxonomy.node_attr(&id(c), "ontologies").unwrap();
+        format!("{:?}", list.unwrap())
+    };
+    let one = |x: &str| format!("{:?}", Value::List(vec![Value::Str(x.into())].into()));
+    assert_eq!(side(":Cat"), one("a"));
+    assert_eq!(side(":Animal"), one("a"));
+    assert_eq!(side(":Beast"), one("b"));
+    // Cat and Animal are below Beast.
+    assert_eq!(out.report.cross_subsumptions, 2);
 }
 
 #[test]

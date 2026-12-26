@@ -8,9 +8,9 @@ use crate::attrs::{Attrs, Value};
 use crate::error::Result;
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
-use crate::rdf::RdfView;
+use crate::rdf::{RdfQuad, RdfView};
 
-use super::align::{Correspondence, Vocabulary, entities};
+use super::align::{Correspondence, Entities, Vocabulary, entities};
 use super::reasoner::Reasoner;
 use super::repair::{Repair, RepairOptions, check_alignment, repair};
 use super::{OWL_NOTHING, OWL_THING, Profile};
@@ -198,8 +198,9 @@ pub struct Integration {
     pub snapshot: Snapshot,
     /// The taxonomy view: a simple directed graph (a new lineage) with one node per group of
     /// equivalent named classes (its smallest IRI; node attribute `members`, the sorted list of
-    /// its classes, and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an edge of weight 1
-    /// from each group to each of its direct superclass groups (the transitive reduction).
+    /// its classes, and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`: whose classes they are)
+    /// and an edge of weight 1 from each group to each of its direct superclass groups (the
+    /// transitive reduction).
     pub taxonomy: Snapshot,
     /// The repair, when one was requested.
     pub repair: Option<Repair>,
@@ -285,16 +286,44 @@ pub fn integrate(
     })
 }
 
+/// Which of the two ontologies a class comes from: those that have it as a class, or, for a
+/// class that only the reasoner recognizes as one, those whose default graph mentions it.
+struct Sources {
+    classes: [Entities; 2],
+    views: [RdfView; 2],
+}
+
+impl Sources {
+    fn new(a: &Snapshot, b: &Snapshot) -> Result<Sources> {
+        Ok(Sources {
+            classes: [entities(a)?.0, entities(b)?.0],
+            views: [RdfView::new(a)?, RdfView::new(b)?],
+        })
+    }
+
+    fn of(&self, class: &str) -> [bool; 2] {
+        let listed = [0, 1].map(|i| self.classes[i].contains(class));
+        if listed != [false; 2] {
+            return listed;
+        }
+        [0, 1].map(|i| {
+            let v = &self.views[i];
+            let mentioned = |quads: Vec<RdfQuad>| quads.iter().any(|q| q.graph().is_none());
+            mentioned(v.quads_with_subject(class)) || mentioned(v.quads_with_object(class))
+        })
+    }
+}
+
 /// The taxonomy view of a reasoner's classes and the counts that come with it.
 fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, IntegrationReport)> {
-    let (classes_a, _) = entities(a)?;
-    let (classes_b, _) = entities(b)?;
+    let sources = Sources::new(a, b)?;
     let classes: Vec<String> = r
         .classes()
         .into_iter()
         .filter(|c| c != OWL_THING && c != OWL_NOTHING)
         .collect();
     let known: BTreeSet<&str> = classes.iter().map(String::as_str).collect();
+    let source: BTreeMap<&str, [bool; 2]> = known.iter().map(|&c| (c, sources.of(c))).collect();
     // Groups of equivalent classes, by their smallest member.
     let mut group: BTreeMap<String, String> =
         classes.iter().map(|c| (c.clone(), c.clone())).collect();
@@ -319,11 +348,8 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
             continue;
         }
         supers.entry(gx.clone()).or_default().insert(gy.clone());
-        let side = |c: &str| (classes_a.contains(c), classes_b.contains(c));
-        let (sx, sy) = (side(&x), side(&y));
-        if (sx == (true, false) && sy == (false, true))
-            || (sx == (false, true) && sy == (true, false))
-        {
+        let pair = [source[x.as_str()], source[y.as_str()]];
+        if pair == [[true, false], [false, true]] || pair == [[false, true], [true, false]] {
             cross += 1;
         }
     }
@@ -334,8 +360,7 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
     let mut t = Graph::directed();
     let mut merged = 0usize;
     for (root, list) in &members {
-        let in_a = list.iter().any(|c| classes_a.contains(c));
-        let in_b = list.iter().any(|c| classes_b.contains(c));
+        let [in_a, in_b] = [0, 1].map(|i| list.iter().any(|c| source[c.as_str()][i]));
         merged += usize::from(in_a && in_b);
         let mut sides = Vec::new();
         if in_a {

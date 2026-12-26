@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{RdfView, TermRef};
+use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST, RdfView, TermRef};
 
 use super::{
     OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF,
@@ -474,7 +474,48 @@ fn lexical(id: &str) -> Option<String> {
     }
 }
 
+/// The `rdf:first` and `rdf:rest` values of a list cell.
+type Cell<'q> = (Vec<&'q str>, Vec<&'q str>);
+
+/// The members of the list at `head`, as the rules of the reasoner read lists (`lmember`): those
+/// of the cells between the head and `rdf:nil`. None for an empty or an ill-formed list.
+fn list_members<'q>(cells: &HashMap<&'q str, Cell<'q>>, head: &'q str) -> Vec<&'q str> {
+    let mut before: HashMap<&str, Vec<&'q str>> = HashMap::new();
+    let mut seen = BTreeSet::from([head]);
+    let mut stack = vec![head];
+    while let Some(c) = stack.pop() {
+        let Some((first, rest)) = cells.get(c) else {
+            continue;
+        };
+        if first.is_empty() {
+            continue;
+        }
+        for &next in rest {
+            before.entry(next).or_default().push(c);
+            if seen.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    let mut ending: BTreeSet<&'q str> = BTreeSet::new();
+    let mut stack: Vec<&str> = vec![RDF_NIL];
+    while let Some(c) = stack.pop() {
+        for &previous in before.get(c).into_iter().flatten() {
+            if ending.insert(previous) {
+                stack.push(previous);
+            }
+        }
+    }
+    ending.iter().flat_map(|c| &cells[c].0).copied().collect()
+}
+
 /// The classes and the properties of an ontology (asserted triples of the default graph).
+///
+/// The classes are those of [`super::Reasoner::classes`] as far as single axioms make them so:
+/// IRIs typed as classes, the terms of `rdfs:subClassOf`, `owl:equivalentClass` and
+/// `owl:disjointWith`, and the subject and the members of a non-empty `owl:unionOf` or
+/// `owl:intersectionOf` list, which are subclasses of each other in one direction. Terms of RDF,
+/// RDFS, OWL, XSD and SKOS are left out.
 pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     let view = RdfView::new(snapshot)?;
     let quads: Vec<_> = view.graph(None);
@@ -516,6 +557,27 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
             }
         } else if (p == RDFS_DOMAIN || p == RDFS_RANGE) && usable(s) {
             props.add(&sa);
+        }
+    }
+    let set_axioms = [format!("{OWL}unionOf"), format!("{OWL}intersectionOf")];
+    let mut cells: HashMap<&str, Cell<'_>> = HashMap::new();
+    for q in &quads {
+        if q.predicate() == RDF_FIRST {
+            cells.entry(q.subject()).or_default().0.push(q.object());
+        } else if q.predicate() == RDF_REST {
+            cells.entry(q.subject()).or_default().1.push(q.object());
+        }
+    }
+    for q in &quads {
+        if set_axioms.iter().any(|a| a == q.predicate()) {
+            let members = list_members(&cells, q.object());
+            if !members.is_empty() {
+                for x in std::iter::once(q.subject()).chain(members) {
+                    if usable(x) {
+                        classes.add(&x.into());
+                    }
+                }
+            }
         }
     }
     let label_props = [RDFS_LABEL.to_string(), format!("{SKOS}prefLabel")];
@@ -1031,8 +1093,9 @@ fn containment(
 }
 
 /// Aligns ontology `a` (the source) with `b` (the target): scored correspondences between their
-/// classes (IRIs typed `owl:Class` or `rdfs:Class` or used in class axioms) and properties,
-/// sorted by kind, source and target.
+/// classes (IRIs typed `owl:Class` or `rdfs:Class`, or used in `rdfs:subClassOf`,
+/// `owl:equivalentClass`, `owl:disjointWith`, `owl:unionOf` or `owl:intersectionOf` axioms) and
+/// properties, sorted by kind, source and target.
 ///
 /// * **Lexical**: names are labels (`rdfs:label`, `skos:prefLabel`), synonyms
 ///   (`skos:altLabel`, `oboInOwl:has*Synonym`) or, without a label, the IRI's local name,
