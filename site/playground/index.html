@@ -47,10 +47,10 @@
           <button title="Create a branch at the viewed version and check it out">+ branch</button>
         </form>
       </header>
-      <div id="graph-log" class="pg-log"></div>
+      <div id="graph-log" class="pg-log" tabindex="-1"></div>
       <div class="pg-scrub">
         <label for="scrub">Time travel along <b id="scrub-branch">main</b></label>
-        <input id="scrub" type="range" min="0" max="0" value="0">
+        <input id="scrub" type="range" min="0" max="0" value="0" aria-describedby="scrub-label">
         <div id="scrub-label" class="muted"></div>
       </div>
       <div class="pg-actions">
@@ -63,41 +63,57 @@
 
     <section class="pg-canvas-wrap" aria-label="Graph">
       <div class="pg-canvas-bar">
-        <span id="view-title" class="pg-view-title"></span>
+        <span id="view-title" class="pg-view-title" tabindex="-1"></span>
         <span class="pg-canvas-tools">
           <label><input id="show-weights" type="checkbox" checked> weights</label>
           <label><input id="show-labels" type="checkbox" checked> labels</label>
           <button id="relayout" type="button" title="Recompute positions with the library's spring layout">Re-layout</button>
+          <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+          <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
           <button id="fit" type="button">Fit</button>
           <button id="clear-highlight" type="button">Clear marks</button>
         </span>
       </div>
-      <svg id="canvas" class="pg-canvas" role="img" aria-label="Graph view"></svg>
+      <svg id="canvas" class="pg-canvas" tabindex="-1" role="listbox" aria-multiselectable="true" aria-label="Nodes of the graph" aria-describedby="canvas-help"></svg>
       <div id="legend" class="pg-legend"></div>
-      <p class="pg-hint muted">Click a node to inspect it, shift-click a second node to pick an edge, drag to move,
-        double-click empty space to stage a new node, scroll to zoom, drag the background to pan.</p>
+      <p class="pg-hint muted" id="canvas-help">Click a node or an edge to select it; shift-click a second node for the
+        edge between two, or the same node again for its loop. Drag a node to move it, double-click empty space to
+        stage a new one, scroll to zoom, drag the background to pan. On the keyboard the arrow keys, Home, End and the
+        first letters of an ID go from node to node, Enter selects, Shift+Enter picks the second node and Escape clears
+        the selection.</p>
     </section>
 
     <aside class="pg-panel pg-tools" aria-label="Tools">
-      <nav class="pg-tabs" role="tablist">
-        <button role="tab" data-tab="edit" class="active">Edit</button>
-        <button role="tab" data-tab="query">Query</button>
-        <button role="tab" data-tab="algorithms">Algorithms</button>
-        <button role="tab" data-tab="index">Live index</button>
-        <button role="tab" data-tab="inspect">Inspect</button>
-      </nav>
+      <div class="pg-tabs" id="tools" role="tablist" aria-label="Tools">
+        <button type="button" role="tab" id="tab-edit" aria-controls="panel-edit" aria-selected="true" data-tab="edit">Edit</button>
+        <button type="button" role="tab" id="tab-query" aria-controls="panel-query" aria-selected="false" tabindex="-1" data-tab="query">Query</button>
+        <button type="button" role="tab" id="tab-algorithms" aria-controls="panel-algorithms" aria-selected="false" tabindex="-1" data-tab="algorithms">Algorithms</button>
+        <button type="button" role="tab" id="tab-index" aria-controls="panel-index" aria-selected="false" tabindex="-1" data-tab="index">Live index</button>
+        <button type="button" role="tab" id="tab-inspect" aria-controls="panel-inspect" aria-selected="false" tabindex="-1" data-tab="inspect">Inspect</button>
+      </div>
 
-      <section data-panel="edit" class="pg-tab-panel">
+      <section id="panel-edit" role="tabpanel" aria-labelledby="tab-edit" class="pg-tab-panel">
+        <p class="muted small" id="exact-help">IDs and keys are taken exactly as they stand, spaces included. A text that
+          starts with a quote is read as a JSON string: <code>"A\nB"</code> has a line break, <code>""</code> is
+          the empty key.</p>
         <form id="form-node" class="pg-form">
           <h3>Node</h3>
-          <label>ID <input name="node" required placeholder="Tokyo"></label>
+          <label>ID <input name="node" required placeholder="Tokyo" aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           <label>Attributes (JSON) <input name="attrs" placeholder='{"kind": "hub"}'></label>
           <div class="row"><button name="add">Add</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <form id="form-edge" class="pg-form">
           <h3>Edge</h3>
-          <div class="row"><label>From <input name="u" required></label><label>To <input name="v" required></label></div>
+          <div class="row"><label>From <input name="u" required data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" required data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
+          <div data-graph="multi" hidden>
+            <p class="muted small" id="multi-help">This is a multigraph: any number of parallel edges connect two nodes,
+              each with a key, a weight and attributes of its own. The picture and the algorithms see one edge per pair,
+              with the smallest weight.</p>
+            <ul id="parallel" class="pg-edges" aria-label="Parallel edges between these nodes"></ul>
+            <label>Key <input name="key" placeholder="to add: the next free number" aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          </div>
           <label>Weight (nonnegative integer) <input name="weight" inputmode="numeric" value="1"></label>
+          <label data-graph="multi" hidden>Attributes (JSON) <input name="attrs" placeholder="to set: those it has"></label>
           <div class="row"><button name="add">Add</button><button name="set">Set weight</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <form id="form-attr" class="pg-form">
@@ -106,9 +122,10 @@
             <label><input type="radio" name="kind" value="node" checked> of a node</label>
             <label><input type="radio" name="kind" value="edge"> of an edge</label>
           </div>
-          <label data-kind="node">Node ID <input name="node"></label>
-          <div class="row" data-kind="edge" hidden><label>From <input name="u"></label><label>To <input name="v"></label></div>
-          <div class="row"><label>Key <input name="key" required></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
+          <label data-kind="node">Node ID <input name="node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <div class="row" data-kind="edge" hidden><label>From <input name="u" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+            <label data-graph="multi" hidden>Key of the edge <input name="parallel" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
+          <div class="row"><label>Key <input name="key" required aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
           <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <div class="pg-pending">
@@ -124,24 +141,24 @@
         </div>
       </section>
 
-      <section data-panel="query" class="pg-tab-panel" hidden>
+      <section id="panel-query" role="tabpanel" aria-labelledby="tab-query" class="pg-tab-panel" hidden>
         <label>Example <select id="query-examples"></select></label>
-        <textarea id="query-text" rows="6" spellcheck="false"></textarea>
+        <label>Query <textarea id="query-text" rows="6" spellcheck="false"></textarea></label>
         <label>Parameters (JSON) <input id="query-params" value="{}"></label>
         <div class="row"><button id="run-query" class="primary">Run on viewed version</button></div>
-        <div id="query-error" class="pg-error" hidden></div>
+        <div id="query-error" class="pg-error" role="alert" hidden></div>
         <div id="query-result" class="pg-result"></div>
       </section>
 
-      <section data-panel="algorithms" class="pg-tab-panel" hidden>
+      <section id="panel-algorithms" role="tabpanel" aria-labelledby="tab-algorithms" class="pg-tab-panel" hidden>
         <label>Algorithm <select id="algorithm"></select></label>
         <label>Arguments (JSON) <textarea id="algorithm-args" rows="3" spellcheck="false">{}</textarea></label>
         <div class="row"><button id="run-algorithm" class="primary">Run on viewed version</button><button id="fill-args" type="button" title="Reset the arguments from the selected nodes">Use selection</button><span id="algorithm-time" class="muted small"></span></div>
-        <div id="algorithm-error" class="pg-error" hidden></div>
+        <div id="algorithm-error" class="pg-error" role="alert" hidden></div>
         <div id="algorithm-result" class="pg-result"></div>
       </section>
 
-      <section data-panel="index" class="pg-tab-panel" hidden>
+      <section id="panel-index" role="tabpanel" aria-labelledby="tab-index" class="pg-tab-panel" hidden>
         <p class="small">An incremental index is built once and then moved to each new version with
           <code>at()</code>: Chronograph replays only the commit deltas and reports whether it repaired the
           result incrementally or rebuilt it, with its work counters.</p>
@@ -150,15 +167,22 @@
           <option value="components">Connected components</option>
           <option value="pagerank">PageRank (dynamic push)</option>
         </select></label>
-        <label>Source node (shortest paths) <input id="index-source"></label>
+        <label>Source node (shortest paths) <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         <label>Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
         <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
-        <div id="index-error" class="pg-error" hidden></div>
+        <div id="index-error" class="pg-error" role="alert" hidden></div>
+        <p id="index-state" class="small"></p>
         <ol id="index-log" class="pg-index-log"></ol>
       </section>
 
-      <section data-panel="inspect" class="pg-tab-panel" hidden>
-        <div id="inspector" class="pg-inspector"><p class="muted">Select a node or an edge in the graph.</p></div>
+      <section id="panel-inspect" role="tabpanel" aria-labelledby="tab-inspect" class="pg-tab-panel" hidden>
+        <div class="row">
+          <label>Node <select id="inspect-node"></select></label>
+          <label>Second node <select id="inspect-second"></select></label>
+        </div>
+        <p class="muted small">Two nodes name the edge between them, the same node twice its loop. Nodes can be
+          selected in the graph as well.</p>
+        <div id="inspector" class="pg-inspector"></div>
       </section>
     </aside>
   </section>

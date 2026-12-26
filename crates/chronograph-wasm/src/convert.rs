@@ -424,12 +424,11 @@ pub(crate) fn typed_value_json(v: &Value) -> Json {
     }
 }
 
-/// An attribute map as a JSON object, escaped with `$map` when its only key is a tag name.
-pub(crate) fn attrs_json(map: &Attrs) -> Json {
-    map_json(map, value_json)
-}
+/// How values are written: [`value_json`] or [`typed_value_json`].
+pub(crate) type WriteValue = fn(&Value) -> Json;
 
-fn map_json(map: &Attrs, write: fn(&Value) -> Json) -> Json {
+/// An attribute map as a JSON object, escaped with `$map` when its only key is a tag name.
+pub(crate) fn map_json(map: &Attrs, write: WriteValue) -> Json {
     let entries: Vec<(String, Json)> = map.iter().map(|(k, v)| (k.to_string(), write(v))).collect();
     if tag(&entries).is_some() {
         obj([("$map", Json::Obj(entries))])

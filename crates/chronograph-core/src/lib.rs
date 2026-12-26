@@ -91,6 +91,7 @@ pub mod regex;
 mod remote;
 mod repo;
 mod rewrite;
+mod savepoint;
 mod sha256;
 pub mod shacl;
 pub mod sparql;
@@ -132,6 +133,8 @@ pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer};
 pub use repo::{CommitId, CommitInfo, Remote, Repository};
 pub use rewrite::{amend, rebase, revert};
+#[doc(hidden)]
+pub use savepoint::Savepoint;
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,
     sssp,

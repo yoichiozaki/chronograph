@@ -11,10 +11,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
+import { runInNewContext } from "node:vm";
+import { Chronograph, ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
-const cg = await load(await readFile(path));
+const module = await WebAssembly.compile(await readFile(path));
+const { exports } = await WebAssembly.instantiate(module);
+const cg = new Chronograph({ exports });
+/** One request and its response as they cross the boundary, without the wrapper's conversions. */
+const raw = (fields) => {
+  const request = Buffer.from(JSON.stringify(fields));
+  new Uint8Array(exports.memory.buffer, exports.cg_input(request.length), request.length).set(request);
+  const length = exports.cg_call(request.length);
+  return JSON.parse(Buffer.from(exports.memory.buffer, exports.cg_output(), length).toString()).ok;
+};
 let checks = 0;
 const check = (label, fn) => {
   fn();
@@ -181,6 +191,51 @@ check("change sets keep integral floats floats when replayed", () => {
   assert.deepEqual(intDiff.node_attr_changes, [["a", "x", null, 1]]);
   assert.equal(cg.call("apply_diff", { snapshot: start.snapshot, diff: intDiff }).digest, asInt.digest);
   assert.notEqual(asInt.digest, cg.commit(start.snapshot, [{ op: "set_node_attr", id: "a", key: "x", value: float(1) }]).digest);
+});
+
+check("NaNs keep their sign and payload through the wrapper", () => {
+  // Quiet and signalling, positive and negative; JavaScript numbers hold none of them reliably.
+  const bits = ["0x7ff8000000000042", "0xfff8000000000000", "0xffffffffffffffff", "0x7ff0000000000001", "0xfff4000000000abc", "0x7ff8000000000000"];
+  const tag = (i) => (i % 6 === 5 ? { $float: "NaN" } : { $float: bits[i % 6] });
+  const attrs = (i) => ({ score: tag(i), list: [tag(i + 1), 1, [tag(i + 2)]], map: { inner: tag(i + 3), $int: tag(i + 4) } });
+  const commit = (parent, edits) => raw({ op: "commit", parent, edits });
+  const start = commit(raw({ op: "create", edits: ["a", "b"].map((id) => ({ op: "add_node", id })) }).snapshot, [
+    { op: "add_edge", u: "a", v: "b", weight: 1, attrs: attrs(0) },
+    { op: "set_node_attr", id: "a", key: "v", value: attrs(1) },
+    { op: "set_node_attr", id: "b", key: "gone", value: tag(3) },
+  ]);
+  const target = commit(start.snapshot, [
+    ...Object.entries(attrs(2)).map(([key, value]) => ({ op: "set_edge_attr", u: "a", v: "b", key, value })),
+    { op: "set_node_attr", id: "a", key: "v", value: attrs(4) },
+    { op: "remove_node_attr", id: "b", key: "gone" },
+    ...bits.map((_, i) => ({ op: "set_node_attr", id: "b", key: `k${i}`, value: tag(i) })),
+  ]);
+  for (const op of ["diff", "diff_by_content"]) {
+    for (const [from, to] of [[start, target], [target, start]]) {
+      const diff = cg.call(op, { old: from.snapshot, new: to.snapshot });
+      const replayed = cg.call("apply_diff", { snapshot: from.snapshot, diff });
+      assert.equal(replayed.digest, to.digest, op);
+      const content = (snapshot) => raw({ op: "content", snapshot });
+      assert.deepEqual(content(replayed.snapshot), content(to.snapshot));
+      assert.deepEqual(encode(diff), raw({ op, old: from.snapshot, new: to.snapshot }));
+    }
+  }
+  // Read, they are Float64 objects that say which NaN they are; the ordinary one is a number.
+  const read = cg.content(target.snapshot).nodes.find((n) => n.id === "b").attrs;
+  bits.forEach((b, i) => {
+    if (i === 5) return assert.ok(Object.is(read.k5, NaN));
+    assert.ok(read[`k${i}`] instanceof Float64 && Number.isNaN(read[`k${i}`] + 1));
+    assert.equal(read[`k${i}`].bits, b);
+    assert.deepEqual(Float64.fromBits(BigInt(b)), read[`k${i}`]);
+  });
+  assert.notDeepEqual(read.k0, read.k1);
+  const ours = cg.commit(target.snapshot, [{ op: "set_node_attr", id: "b", key: "k0", value: read.k1 }]);
+  const theirs = cg.commit(target.snapshot, [{ op: "set_node_attr", id: "b", key: "k0", value: read.k2 }]);
+  assert.throws(() => cg.merge(ours.snapshot, theirs.snapshot), ({ details: { conflicts: [c] } }) => c.ours.bits === bits[1] && c.theirs.bits === bits[2]);
+  // Other floats have no bits to remember, and what is not 64 bits is refused.
+  assert.deepEqual(Float64.fromBits("0x3FF0000000000000"), float(1));
+  assert.ok(!("bits" in Float64.fromBits(0x7ff8000000000000n)) && !("bits" in float(NaN)));
+  for (const bad of ["0x1", "NaN", -1n, 2n ** 64n, 5, undefined]) assert.throws(() => Float64.fromBits(bad), RangeError);
 });
 
 check("queries with parameters", () => {
@@ -652,6 +707,21 @@ check("exact rationals cross as p/q strings", () => {
   assert.deepEqual([lp.status, lp.objective, lp.x], ["optimal", "11/1", ["3/1", "1/1"]]);
   const [p, q] = lp.duals[0].split("/").map(BigInt);
   assert.equal(p / q, 2n);
+  // Every finite number is one, also -0 (as computed by -x for x = 0) and wrapped floats.
+  const zero = 0;
+  const same = cg.call("linear_program", {
+    objective: [float(3), 2, -zero],
+    constraints: [[[1, float(1), -zero], "<=", float(4)], [{ 0: float(1), 1: 3, 2: -zero }, "<=", 9]],
+    bounds: [[-zero, float(3)], [-zero, null], [-zero, float(0.5)]],
+    maximize: true,
+  });
+  assert.deepEqual([same.objective, same.x.slice(0, 2), same.duals], ["11/1", lp.x, lp.duals]);
+  const demand = (x) => cg.run(base.snapshot, "multicommodity_flow", { commodities: [["a", "f", x]] }).value;
+  assert.deepEqual([demand(float(1)), demand(-zero), demand(0.5)], ["1/1", "0/1", "1/2"]);
+  for (const x of [NaN, Infinity, -Infinity, float(NaN)]) {
+    assert.throws(() => demand(x), (e) => e.name === "RequestError" && /must be finite/.test(e.message));
+    assert.throws(() => cg.call("linear_program", { objective: [x] }), (e) => e.name === "RequestError" && /must be finite/.test(e.message));
+  }
 });
 
 check("create() reports unknown options instead of ignoring them", () => {
@@ -659,13 +729,93 @@ check("create() reports unknown options instead of ignoring them", () => {
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
     assert.throws(() => cg.create(options), (e) => e.name === "RequestError" && e.message.startsWith("unknown field request."), JSON.stringify(options));
   }
-  assert.equal(cg.call("handles").snapshots, before, "a rejected create allocates nothing");
   assert.throws(() => cg.call("create", { op: "commit" }), TypeError);
+  assert.throws(() => cg.call("create", new Map([["op", "commit"]])), TypeError);
+  // Options in a container that cannot hold them would otherwise be lost without a word.
+  const { snapshot: s } = cg.create();
+  for (const options of [false, true, 42, 5n, "directed", null, [], [["directed", false]], Symbol("x"), () => {}, new Set(["directed"]), new Date(0), new (class { directed = false; })()]) {
+    assert.throws(() => cg.create(options), TypeError);
+    assert.throws(() => cg.call("info", options), TypeError);
+  }
+  assert.throws(() => cg.create(new Map([[1, false]])), TypeError);
+  assert.equal(cg.call("handles").snapshots, before + 1, "a rejected create allocates nothing");
+  cg.release([s]);
+  const edits = [{ op: "add_node", id: "a" }];
+  for (const options of [new Map([["directed", false], ["edits", edits]]), Object.assign(Object.create(null), { directed: false, edits }), runInNewContext("({ directed: false, edits: [{ op: 'add_node', id: 'a' }] })")]) {
+    const made = cg.create(options);
+    assert.deepEqual([made.directed, made.nodes], [false, 1]);
+    cg.release([made.snapshot]);
+  }
   const plain = cg.create();
   assert.deepEqual([plain.directed, plain.multigraph, plain.message, plain.nodes, plain.timestamp], [true, false, "", 0, null]);
   const full = cg.create({ directed: false, multigraph: true, message: "m", timestamp: 5, edits: [{ op: "add_node", id: "a" }], unused: undefined });
   assert.deepEqual([full.directed, full.multigraph, full.message, full.nodes, full.timestamp], [false, true, "m", 1, 5]);
   cg.release([plain.snapshot, full.snapshot]);
+});
+
+check("values without an exact form are refused, not emptied", () => {
+  for (const value of [new Set([1, 2]), new Date(0), /abc/, new Uint8Array([1]), new WeakMap(), new Error("x"), Promise.resolve(1), Object(1), Object("ab"), new URL("http://a"), new (class A { x = 1; })()]) {
+    for (const holder of [value, [value], { a: value }, { a: [{ b: value }] }, new Map([["a", value]])]) assert.throws(() => encode(holder), TypeError);
+    assert.throws(() => cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value }]), TypeError);
+  }
+  for (const value of [Symbol("x"), () => {}]) assert.throws(() => encode({ a: value }), TypeError);
+  assert.deepEqual(encode([undefined, { a: undefined, b: null }]), [null, { b: null }]);
+  assert.deepEqual(encode(runInNewContext("({ a: [1, { b: 2 }] })")), { a: [1, { b: 2 }] });
+});
+
+check("two different standing queries have no changes between them", () => {
+  const index = (query, params) => cg.call("index", { snapshot: base.snapshot, kind: "standing_query", query, params }).index;
+  const made = [index("MATCH (n) RETURN n"), index("MATCH (n) RETURN id(n)"), index("MATCH (n) WHERE id(n) > $x RETURN n", { x: "a" }), index("MATCH (n) WHERE id(n) > $x RETURN n", { x: "b" })];
+  for (const [i, j] of [[0, 1], [2, 3]]) {
+    assert.throws(() => cg.call("standing_changes", { index: made[i], other: made[j] }), (e) => e.name === "IndexMismatchError" && e.kind === "InvalidValue");
+  }
+  assert.deepEqual(cg.call("standing_changes", { index: made[2], other: made[2] }).added, []);
+  cg.release([], made);
+});
+
+check("typed results tell integral floats from integers", () => {
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a", attrs: { one: 1, float: float(1), half: 0.5, list: [float(2), [2]] } }] });
+  const typed = { one: 1, float: float(1), half: 0.5, list: [float(2), [2]] };
+  const plain = { one: 1, float: 1, half: 0.5, list: [2, [2]] };
+  assert.deepEqual([cg.content(snapshot), cg.call("content", { snapshot, typed: true })].map((c) => c.nodes[0].attrs), [plain, typed]);
+  const query = "MATCH (n) RETURN n.float, n.one, n.list, properties(n)";
+  assert.deepEqual([cg.query(snapshot, query), cg.call("query", { snapshot, query, typed: true })].map((r) => r.rows[0]), [[1, 1, [2, [2]], plain], [float(1), 1, [float(2), [2]], typed]]);
+  // What is read that way can be sent back: the content stays the same.
+  const again = cg.commit(snapshot, Object.entries(typed).map(([key, value]) => ({ op: "set_node_attr", id: "a", key, value })));
+  assert.deepEqual(cg.diff(snapshot, again.snapshot).node_attr_changes, []);
+  cg.release([snapshot, again.snapshot]);
+});
+
+check("a rejected request changes nothing that a later one could see or pay for", () => {
+  const node = (id) => ({ op: "add_node", id });
+  const names = Array.from({ length: 1200 }, (_, i) => String(i));
+  const ring = names.map((u, i) => ({ op: "add_edge", u, v: names[(i + 1) % names.length], weight: 1 }));
+  const strangers = Array.from({ length: 9000 }, (_, i) => node(`extra${i}`));
+  /** The same work in a module of its own, with or without rejected requests in between. */
+  const work = (rejected) => {
+    const own = new Chronograph(new WebAssembly.Instance(module));
+    const reject = (op, fields, name) => {
+      if (!rejected) return;
+      const handles = own.call("handles");
+      assert.throws(() => own.call(op, fields), (e) => e.name === name);
+      assert.deepEqual(own.call("handles"), handles);
+    };
+    reject("create", { edits: strangers, messsage: "unknown field" }, "RequestError");
+    reject("create", { edits: [...strangers, node("extra0")] }, "NodeExistsError");
+    const start = own.create({ directed: false, edits: [...names.map(node), ...ring] });
+    const index = own.call("index", { snapshot: start.snapshot, kind: "components", policy: "dynamic" });
+    reject("commit", { parent: start.snapshot, edits: strangers, messsage: "unknown field" }, "RequestError");
+    reject("commit", { parent: start.snapshot, edits: [...strangers, { op: "remove_node", id: "missing" }] }, "NodeNotFoundError");
+    reject("advance", { parent: start.snapshot, commits: [{ edits: strangers }, { edits: [node("0")] }], indexes: [index.index] }, "NodeExistsError");
+    const after = own.commit(start.snapshot, [node("new"), { op: "remove_edge", u: "0", v: "1" }]);
+    const moved = own.call("index_at", { index: index.index, snapshot: after.snapshot });
+    return { start, index, after, moved, unrelated: own.create({ edits: [node("z")] }), size: own.call("to_bytes", { snapshot: after.snapshot }).data.length };
+  };
+  // The search for another way around the ring exceeds its budget, which depends on how many node
+  // IDs the lineage knows.
+  const clean = work(false);
+  assert.equal(clean.moved.mode, "rebuild");
+  assert.deepEqual(work(true), clean);
 });
 
 check("malformed requests never break the instance", () => {

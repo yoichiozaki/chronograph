@@ -36,9 +36,24 @@ function numberText(x) {
   return Object.is(x, -0) ? "-0.0" : String(x);
 }
 
+/** Characters that cannot be seen: controls and line breaks, format characters, every space but
+ * the ordinary one, unassigned and private ones; and ordinary spaces after the first of a run,
+ * which HTML and SVG collapse. */
+const HIDDEN = /[\p{C}\p{Zl}\p{Zp}]|(?! )\p{Zs}|(?<= ) /u;
+const ALL_HIDDEN = new RegExp(HIDDEN, "gu");
+/** The same and accents that are characters of their own: "e\u0301" looks like "\u00e9". */
+const HIDDEN_OR_MARK = new RegExp(`${HIDDEN.source}|\\p{M}`, "gu");
+const composed = (text) => text.normalize("NFC") === text;
+
+/** `text` as a JSON string that shows every character and looks like no other string. */
+function quote(text) {
+  const escape = (c) => [...Array(c.length).keys()].map((i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, "0")}`).join("");
+  return JSON.stringify(text).replace(composed(text) ? ALL_HIDDEN : HIDDEN_OR_MARK, escape);
+}
+
 /** Display text for a value read by parseJson or returned by the engine, JSON-like but exact:
- * BigInt digits, `1.0` for a Float64, NaN, infinities and `-0.0`. Never throws on BigInt, unlike
- * JSON.stringify. */
+ * BigInt digits, `1.0` for a Float64, NaN (with its bits if they are not the ordinary ones),
+ * infinities and `-0.0`. Never throws on BigInt, unlike JSON.stringify. */
 export function formatValue(value) {
   switch (typeof value) {
     case "bigint":
@@ -46,19 +61,76 @@ export function formatValue(value) {
     case "number":
       return numberText(value);
     case "string":
-      return JSON.stringify(value);
+      return quote(value);
     case "object": {
       if (value === null) return "null";
       if (value instanceof Float64) {
         const text = numberText(value.value);
+        if (value.bits) return `${text}(${value.bits})`;
         return /^-?\d+$/.test(text) ? `${text}.0` : text;
       }
       if (Array.isArray(value)) return `[${value.map(formatValue).join(", ")}]`;
-      return `{${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}: ${formatValue(v)}`).join(", ")}}`;
+      return `{${Object.entries(value).map(([k, v]) => `${quote(k)}: ${formatValue(v)}`).join(", ")}}`;
     }
     default:
       return String(value);
   }
+}
+
+/** Like formatValue, on several lines where one would be longer than `width`. */
+export function formatPretty(value, width = 80) {
+  const lines = (v, indent, key) => {
+    const flat = key + formatValue(v);
+    const holds = v !== null && typeof v === "object" && !(v instanceof Float64) && Object.keys(v).length > 0;
+    if (!holds || indent.length + flat.length <= width) return flat;
+    const inner = `${indent}  `;
+    const items = Array.isArray(v) ? v.map((x) => lines(x, inner, "")) : Object.entries(v).map(([k, x]) => lines(x, inner, `${quote(k)}: `));
+    const [open, close] = Array.isArray(v) ? "[]" : "{}";
+    return `${key}${open}\n${items.map((item) => inner + item).join(",\n")}\n${indent}${close}`;
+  };
+  return lines(value, "", "");
+}
+
+/** The first `limit` characters of `text`, and how many more there are. */
+export function truncate(text, limit) {
+  if (text.length <= limit) return text;
+  const end = /[\ud800-\udbff]/.test(text[limit - 1]) ? limit - 1 : limit;
+  return `${text.slice(0, end)}… (${text.length - end} more characters)`;
+}
+
+/** How a node ID, an attribute key or the key of a parallel edge is written in a field and in
+ * labels: as it is, or as a JSON string if it is empty, starts with a quote, or has characters
+ * that one cannot see or that a field would drop (a line break, a space at an end). readText
+ * reads every such text back as the same string. */
+export function fieldText(text) {
+  return text === "" || /^["\s]|\s$/.test(text) || HIDDEN.test(text) || !composed(text) ? quote(text) : text;
+}
+
+/** The string that the text of a field stands for: exactly the text, or if it starts with a quote
+ * the JSON string that it is. Throws an Error naming `what` on a quote that starts no JSON
+ * string. */
+export function readText(text, what = "the text") {
+  if (!text.startsWith('"')) return text;
+  try {
+    if (!text.endsWith('"')) throw new SyntaxError("JSON.parse would pass over blanks at the end");
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${what}: a text that starts with a quote is read as a JSON string, but this is not one; write ${quote(text)} for the text itself`);
+  }
+}
+
+const OTHER_VALUE = /^(?:-?\d+(?:\.\d+)?(?:e[-+]?\d+)?|-?Infinity|NaN(?:\(.*\))?|true|false|null|[[{].*)$/i;
+
+/** One cell of a table of results: a string as fieldText writes it, but quoted as well if it
+ * could be taken for another value (`null`, `42`, `[a]`); anything else as formatValue does. */
+export function formatCell(value) {
+  if (typeof value !== "string") return formatValue(value);
+  return OTHER_VALUE.test(value) ? quote(value) : fieldText(value);
+}
+
+/** An exact rational of the engine, `"p/q"`, without a denominator of 1. */
+export function formatRational(text) {
+  return text.endsWith("/1") ? text.slice(0, -2) : text;
 }
 
 const plain = (v) => (v instanceof Float64 ? v.value : v);
@@ -74,7 +146,7 @@ export function edgeKey(u, v, directed) {
  * anything else (whitespace, arrows, quotes, control characters, the empty string) as a JSON
  * string, so that every character stays visible and an ID never reads as an edge. */
 export function formatId(id) {
-  return /^[\p{L}\p{N}_.:-]+$/u.test(id) && !id.includes("->") ? id : JSON.stringify(id);
+  return /^[\p{L}\p{N}_.:-]+$/u.test(id) && !id.includes("->") ? id : quote(id);
 }
 
 /** A number for scales and colors only (BigInt beyond 2^53 rounds): never show or compare it. */

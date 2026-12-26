@@ -1,8 +1,10 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
+import { emptyMarks, FEATURED, nodeValues, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
-import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "./values.js";
+import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -10,6 +12,9 @@ const PALETTE = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2
 const LANES = ["var(--lane-0)", "var(--lane-1)", "var(--lane-2)", "var(--lane-3)", "var(--lane-4)", "var(--lane-5)"];
 
 let cg = null;
+/** The request to open a file that is being read, if any. A later request takes its place, and
+ * once the user goes on with the current graph (`changed`) the file no longer replaces that. */
+let opening = null;
 
 const S = {
   commits: new Map(), // version -> record (summary + branch, mergeOf, order)
@@ -22,7 +27,8 @@ const S = {
   pending: [],
   failedEdit: -1,
   positions: new Map(),
-  selected: [],
+  selected: [], // a node, or the two ends of an edge (the same node twice for a loop)
+  cursor: null, // the node where the Tab key enters the graph
   marks: emptyMarks(),
   cache: new Map(), // snapshot handle -> content
   diffs: new Map(), // "old->new" -> diff
@@ -32,12 +38,6 @@ const S = {
   order: 0,
   transform: { x: 0, y: 0, k: 1 },
 };
-
-/** Marks drawn over the graph; `version` is the version they were computed on, and they are
- * drawn only while that version is viewed. */
-function emptyMarks(version = null) {
-  return { version, nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "" };
-}
 
 // ---------------------------------------------------------------- helpers
 
@@ -59,11 +59,6 @@ function svg(tag, attrs = {}, parent) {
   return e;
 }
 
-function show(value, limit = 4000) {
-  const text = JSON.stringify(value, (_, v) => (typeof v === "bigint" ? `${v}n` : Number.isNaN(v) ? "NaN" : v), 2);
-  return text.length > limit ? `${text.slice(0, limit)}\n… (${text.length - limit} more characters)` : text;
-}
-
 const fmt = formatNumber;
 
 function describe(e) {
@@ -79,13 +74,19 @@ function setStatus(text, error = false) {
   s.className = error ? "error" : "";
 }
 
-function showError(box, e) {
+function showError(box, e, more = "") {
   const el = $(box);
   el.hidden = !e;
-  el.textContent = e ? describe(e) : "";
+  el.textContent = e ? describe(e) + more : "";
 }
 
 const field = (form, name) => form.elements.namedItem(name);
+/** The string that a field for an ID or a key holds, exactly; the forms never trim or parse it
+ * otherwise (see readText). */
+const textOf = (form, name, what) => readText(field(form, name).value, what);
+/** Writes a string into such a field so that textOf reads the same one: assigned as it is, the
+ * ID "A\nB" would lose its line break and name the node AB. */
+const fill = (form, name, text) => { field(form, name).value = fieldText(text); };
 const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
 const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));
 const isHeadView = () => !S.view?.derived && S.view?.version === S.branches.get(S.branch);
@@ -97,9 +98,17 @@ function remember(summary, extra = {}) {
   return rec;
 }
 
+/** The nodes and edges of a version; attribute values with their type (Float64 for 1.0). */
 function content(rec) {
-  if (!S.cache.has(rec.snapshot)) S.cache.set(rec.snapshot, cg.content(rec.snapshot));
+  if (!S.cache.has(rec.snapshot)) S.cache.set(rec.snapshot, cg.call("content", { snapshot: rec.snapshot, typed: true }));
   return S.cache.get(rec.snapshot);
+}
+
+/** How many edges a version has, in words. A multigraph's summary counts the connected pairs. */
+function edgeCount(rec) {
+  if (!rec.multigraph) return `${rec.edges} edges`;
+  const { length } = content(rec).parallel;
+  return `${length} parallel ${length === 1 ? "edge" : "edges"} between ${rec.edges} ${rec.edges === 1 ? "pair" : "pairs"} of nodes`;
 }
 
 function jsonInput(text, what) {
@@ -131,6 +140,13 @@ const SUPPLY = [
   ["Port", "Mill", 4], ["Mill", "Factory-A", 8], ["Mill", "Factory-B", 7], ["Smelter", "Factory-B", 3],
   ["Factory-A", "Hub-East", 6], ["Factory-A", "Hub-West", 4], ["Factory-B", "Hub-West", 8], ["Hub-East", "Store-1", 5],
   ["Hub-East", "Store-2", 4], ["Hub-West", "Store-3", 6], ["Hub-West", "Store-4", 5], ["Hub-East", "Store-3", 2],
+];
+
+// From, to, key, minutes; the numbers are invented.
+const SERVICES = [
+  ["Tokyo", "Osaka", "rail", 150, { fare: 140 }], ["Tokyo", "Osaka", "air", 70, { fare: 200 }], ["Tokyo", "Osaka", "night bus", 480, { fare: 60 }],
+  ["Osaka", "Fukuoka", "rail", 150, { fare: 150 }], ["Osaka", "Fukuoka", "air", 80, { fare: 180 }], ["Osaka", "Fukuoka", "ferry", 750, { fare: 80 }],
+  ["Tokyo", "Fukuoka", "air", 110, { fare: 300 }], ["Fukuoka", "Tokyo", "air", 100, { fare: 300 }], ["Osaka", "Tokyo", "rail", 150, { fare: 140 }],
 ];
 
 const nodeEdits = (ids, attrs = () => undefined) => ids.map((id) => ({ op: "add_node", id, attrs: attrs(id) }));
@@ -179,6 +195,22 @@ const SAMPLES = {
       return "Try the maximum_flow or minimum_cut algorithm from Mine-North to Store-3, or a topological sort.";
     },
   },
+  timetable: {
+    title: "Timetable with parallel services (multigraph)",
+    build() {
+      const v1 = remember(cg.create({
+        directed: true,
+        multigraph: true,
+        message: "Services of a day",
+        edits: [
+          ...nodeEdits([...new Set(SERVICES.flatMap(([u, v]) => [u, v]))], () => ({ label: "City" })),
+          ...SERVICES.map(([u, v, key, weight, attrs]) => ({ op: "add_parallel_edge", u, v, key, weight, attrs })),
+        ],
+      }));
+      S.branches.set("main", v1.version);
+      return "Several services connect two cities. Select an edge, then change or remove one of them in the Edit tab.";
+    },
+  },
   karate: { title: "Zachary's karate club", generator: ["karate_club_graph", { weighted: true }] },
   florentine: { title: "Florentine families", generator: ["florentine_families_graph", {}] },
   scalefree: { title: "Scale-free network (Barabási–Albert, 80 nodes)", generator: ["barabasi_albert_graph", { n: 80, m: 2, seed: 7 }] },
@@ -205,7 +237,7 @@ const SAMPLES = {
 function freshState() {
   return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
-    compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], marks: emptyMarks(), cache: new Map(),
+    compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), cache: new Map(),
     diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
   };
 }
@@ -221,6 +253,7 @@ function releaseSession(state) {
  * released only once the new one is on screen; if building or drawing the new one fails, its
  * handles are released, the current session is restored and the error is rethrown. */
 function replaceSession(build) {
+  opening = null;
   const previous = { ...S };
   Object.assign(S, freshState());
   let result;
@@ -237,6 +270,8 @@ function replaceSession(build) {
   }
   releaseSession(previous);
   $("index-log").replaceChildren();
+  showError("index-error", null);
+  renderIndexState();
   for (const id of ["query-result", "algorithm-result"]) {
     $(id).replaceChildren();
     delete $(id).dataset.version;
@@ -258,6 +293,12 @@ function loadSample(key) {
   } catch (e) {
     setStatus(`Cannot load ${sample.title}: ${describe(e)}`, true);
   }
+}
+
+/** Notes that the user works on the current graph, so that a file still being read must not
+ * replace it. */
+function touch() {
+  if (opening) opening.changed = true;
 }
 
 function commitOn(branch, edits, message, timestamp) {
@@ -350,12 +391,14 @@ function renderTitle() {
   t.replaceChildren(
     S.view.derived ? `Derived: ${S.view.title}` : rec.message || "(no message)",
     " ",
-    h("span", { class: "meta" }, `${rec.directed ? "directed" : "undirected"}${rec.multigraph ? " multigraph" : ""} · ${rec.nodes} nodes · ${rec.edges} edges · v${rec.version}${rec.timestamp !== null && rec.timestamp !== undefined ? ` · t=${rec.timestamp}` : ""}`),
+    h("span", { class: "meta" }, `${rec.directed ? "directed" : "undirected"}${rec.multigraph ? " multigraph" : ""} · ${rec.nodes} nodes · ${edgeCount(rec)} · v${rec.version}${rec.timestamp !== null && rec.timestamp !== undefined ? ` · t=${rec.timestamp}` : ""}`),
   );
 }
 
 function renderBanner() {
   const b = $("banner");
+  // Its buttons end what they are about. The title then says where the reader is.
+  if (b.contains(document.activeElement)) $("view-title").focus();
   b.replaceChildren();
   b.hidden = true;
   if (S.view.derived) {
@@ -382,6 +425,7 @@ function renderBanner() {
 // ---------------------------------------------------------------- history panel
 
 function renderBranches() {
+  renderParallel();
   const names = S.branchOrder.filter((b) => S.branches.has(b));
   $("branch").replaceChildren(...names.map((b) => h("option", { value: b, selected: b === S.branch }, b)));
   const others = names.filter((b) => b !== S.branch);
@@ -408,11 +452,12 @@ function renderLog() {
   const width = Math.max(180, (box.clientWidth || 240) - 2);
   const chars = Math.max(12, Math.floor((width - textX - 4) / 6.6));
   const clip = (text) => (text.length > chars ? `${text.slice(0, chars - 1)}…` : text);
-  const s = svg("svg", { width, height: commits.length * rowH + 8 });
+  // Without a tabindex browsers take the SVG for something to scroll, and stop at it as well.
+  const s = svg("svg", { width, height: commits.length * rowH + 8, tabindex: -1, role: "listbox", "aria-label": "Versions, newest first" });
   const row = new Map(commits.map((c, i) => [c.version, i]));
   const cx = (c) => x0 + laneOf(c) * laneW;
   const cy = (c) => row.get(c.version) * rowH + 18;
-  const links = svg("g", {}, s);
+  const links = svg("g", { "aria-hidden": "true" }, s);
   for (const c of commits) {
     for (const [target, dashed] of [[c.parent, false], [c.mergeOf, true]]) {
       const p = target && S.commits.get(target);
@@ -423,24 +468,61 @@ function renderLog() {
   }
   const heads = new Map();
   for (const [b, v] of S.branches) heads.set(v, [...(heads.get(v) ?? []), b]);
+  const isViewed = (c) => !S.view.derived && S.view.version === c.version;
+  const stop = commits.find(isViewed) ?? commits[0];
+  // Drawing anew must not take the focus from the row that has it.
+  const focused = box.contains(document.activeElement) ? document.activeElement.dataset.version : undefined;
   for (const c of commits) {
-    const g = svg("g", { class: `commit${!S.view.derived && S.view.version === c.version ? " viewed" : ""}` }, s);
+    const g = svg("g", { class: `commit${isViewed(c) ? " viewed" : ""}`, role: "option", "aria-selected": String(isViewed(c)), tabindex: c === stop ? 0 : -1, "data-version": c.version }, s);
     svg("rect", { class: "hit", x: 0, y: cy(c) - rowH / 2, width, height: rowH, fill: "transparent" }, g);
     svg("circle", { cx: cx(c), cy: cy(c), r: 5, fill: LANES[laneOf(c) % LANES.length], stroke: "var(--panel)", "stroke-width": 2 }, g);
     const label = svg("text", { x: textX, y: cy(c) - 2 }, g);
     label.textContent = clip(c.message || "(no message)");
     const names = heads.get(c.version);
     const meta = svg("text", { class: "meta", x: textX, y: cy(c) + 11 }, g);
-    meta.textContent = clip(`v${c.version}${c.timestamp !== null && c.timestamp !== undefined ? ` · t=${c.timestamp}` : ""} · ${c.nodes}n ${c.edges}e`);
-    if (names) {
-      const tag = svg("tspan", { class: "head-label", dx: 6, fill: LANES[laneOf(c) % LANES.length] }, meta);
-      tag.textContent = `⟵ ${names.join(", ")}`;
-    }
+    // The name of a branch comes first: the rest is also in the title of the version.
+    const tag = names ? clip(`⟵ ${names.join(", ")}`) : "";
+    const facts = [`v${c.version}`, ...(c.timestamp !== null && c.timestamp !== undefined ? [`t=${c.timestamp}`] : []), `${c.nodes}n ${c.edges}${c.multigraph ? " pairs" : "e"}`];
+    while (facts.length > 1 && facts.join(" · ").length + tag.length + 1 > chars) facts.pop();
+    meta.textContent = clip(facts.join(" · "));
+    if (tag) svg("tspan", { class: "head-label", dx: 6, fill: LANES[laneOf(c) % LANES.length] }, meta).textContent = tag;
     const title = svg("title", {}, g);
     title.textContent = `${c.message}\nversion ${c.version}${c.parent ? `, parent ${c.parent}` : " (root)"}\ndigest ${c.digest.slice(0, 16)}…`;
+    g.setAttribute("aria-label", [
+      c.message || "(no message)",
+      ...(names ?? []).map((name) => `head of ${name}`),
+      `version ${c.version}`,
+      ...(c.timestamp !== null && c.timestamp !== undefined ? [`time ${c.timestamp}`] : []),
+      `${c.nodes} nodes`,
+      c.multigraph ? `${c.edges} connected pairs` : `${c.edges} edges`,
+    ].join(", "));
     g.addEventListener("click", () => viewVersion(c.version));
   }
   box.replaceChildren(s);
+  if (focused !== undefined) focusVersion(focused);
+}
+
+/** Puts the focus on the row of a version. */
+function focusVersion(version) {
+  const row = $("graph-log").querySelector(`[data-version="${version}"]`);
+  row?.focus();
+  row?.scrollIntoView({ block: "nearest" });
+}
+
+/** The versions of every branch from the keyboard: the arrow keys, Home and End show the next one.
+ * No branch is checked out for it. */
+function setupLog() {
+  $("graph-log").addEventListener("keydown", (event) => {
+    const rows = [...$("graph-log").querySelectorAll(".commit")];
+    const i = rows.indexOf(event.target);
+    if (i < 0) return;
+    const to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: rows.length - 1, Enter: i, " ": i }[event.key];
+    if (to === undefined) return;
+    event.preventDefault();
+    const { version } = rows[Math.max(0, Math.min(rows.length - 1, to))].dataset;
+    if (S.view.derived || version !== S.view.version) viewVersion(version);
+    focusVersion(version);
+  });
 }
 
 let scrubHistory = [];
@@ -455,6 +537,7 @@ function renderScrub() {
   scrub.disabled = scrubHistory.length < 2;
   const e = scrubHistory[Number(scrub.value)];
   $("scrub-label").textContent = e ? `${Number(scrub.value) + 1}/${scrubHistory.length}: ${e.message || "(no message)"}${e.timestamp !== null ? ` (t=${e.timestamp})` : ""}` : "";
+  scrub.setAttribute("aria-valuetext", $("scrub-label").textContent);
 }
 
 function ensureVersion(version) {
@@ -487,6 +570,7 @@ function newBranch() {
     }
   }
   if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
+  touch();
   branchAt(name, version);
   input.value = "";
   S.branch = name;
@@ -502,10 +586,11 @@ function mergeBranch() {
   const theirs = head(other);
   try {
     const rec = remember(cg.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
+    touch();
     S.branches.set(S.branch, rec.version);
-    advanceIndex(rec);
+    const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge from their common ancestor).`);
+    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge from their common ancestor).${note}`);
   } catch (e) {
     setStatus(describe(e), true);
   }
@@ -515,10 +600,11 @@ function revertViewed() {
   if (S.view.derived) return;
   try {
     const rec = remember(cg.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
+    touch();
     S.branches.set(S.branch, rec.version);
-    advanceIndex(rec);
+    const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus("Reverted: a new commit applies the inverse of that commit's own changes.");
+    setStatus(`Reverted: a new commit applies the inverse of that commit's own changes.${note}`);
   } catch (e) {
     setStatus(describe(e), true);
   }
@@ -557,6 +643,7 @@ function compareWithHead() {
 // ---------------------------------------------------------------- staging and committing
 
 function stage(edit) {
+  touch();
   S.pending.push(edit);
   S.failedEdit = -1;
   renderPending();
@@ -576,15 +663,74 @@ function describeEdit(e) {
     case "remove_node_attr": return `− node ${id}.${key}`;
     case "set_edge_attr": return `~ edge (${u} → ${v}).${key} = ${formatValue(e.value)}`;
     case "remove_edge_attr": return `− edge (${u} → ${v}).${key}`;
+    case "add_parallel_edge": return `+ edge ${u} → ${v} [${key ?? "next free number"}] (${e.weight})${attrs}`;
+    case "set_parallel_edge": return `~ edge ${u} → ${v} [${key}] = ${e.weight}${attrs || " {}"}`;
+    case "remove_parallel_edge": return `− edge ${u} → ${v} [${key}]`;
     default: return formatValue(e);
   }
 }
 
 function renderPending() {
   const list = $("pending");
+  const at = [...list.querySelectorAll("button")].indexOf(document.activeElement);
   list.replaceChildren(...S.pending.map((e, i) => h("li", { class: i === S.failedEdit ? "failed" : "" }, describeEdit(e),
-    h("button", { type: "button", title: "Unstage", onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
+    h("button", { type: "button", title: "Unstage", "aria-label": `Unstage ${describeEdit(e)}`, onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
   $("pending-count").textContent = String(S.pending.length);
+  renderParallel();
+  // After the last edit is unstaged, the field below is the next thing to use.
+  if (at >= 0) (list.querySelectorAll("button")[Math.min(at, S.pending.length - 1)] ?? field($("form-commit"), "message")).focus();
+}
+
+/** The parallel edges between `u` and `v` in the working state of the checked-out branch: those of
+ * its head, changed by the staged edits; key -> { weight, attrs }. */
+function parallelEdges(u, v) {
+  const rec = head();
+  const pair = edgeKey(u, v, rec.directed);
+  const found = new Map(content(rec).parallel.filter((e) => edgeKey(e.u, e.v, rec.directed) === pair).map((e) => [e.key, e]));
+  for (const e of S.pending) {
+    if (e.op === "remove_node" && (e.id === u || e.id === v)) found.clear();
+    if (e.u === undefined || edgeKey(e.u, e.v, rec.directed) !== pair) continue;
+    if (e.op === "remove_parallel_edge") found.delete(e.key);
+    // A key left to the engine: the number of parallel edges, or the next one that is free.
+    let n = found.size;
+    while (e.key === undefined && found.has(String(n))) n += 1;
+    if (e.op === "add_parallel_edge" || e.op === "set_parallel_edge") found.set(e.key ?? String(n), { weight: e.weight, attrs: e.attrs ?? {} });
+  }
+  return found;
+}
+
+/** The edit that gives a parallel edge another weight or other attributes. The engine replaces
+ * both, so what does not change is taken from the edge as it is. */
+function changeParallel(u, v, key, change) {
+  const edge = parallelEdges(u, v).get(key);
+  if (!edge) throw new Error(`no edge with the key ${fieldText(key)} connects ${fieldText(u)} and ${fieldText(v)}`);
+  return { op: "set_parallel_edge", u, v, key, weight: edge.weight, attrs: edge.attrs, ...change(edge) };
+}
+
+/** Shows the fields that the kind of graph has, and for a multigraph the parallel edges between
+ * the two nodes of the edge form, each a button that fills in the form. */
+function renderParallel() {
+  const multi = Boolean(head()?.multigraph);
+  for (const part of document.querySelectorAll("[data-graph]")) part.hidden = !multi;
+  const form = $("form-edge");
+  field(form, "set").textContent = multi ? "Set" : "Set weight";
+  const list = $("parallel");
+  list.replaceChildren();
+  if (!multi) return;
+  let edges;
+  try {
+    edges = parallelEdges(textOf(form, "u"), textOf(form, "v"));
+  } catch {
+    return; // half a JSON string: still being typed
+  }
+  const pick = (key, { weight, attrs }) => () => {
+    fill(form, "key", key);
+    field(form, "weight").value = String(weight);
+    field(form, "attrs").value = formatValue(attrs);
+    fill($("form-attr"), "parallel", key);
+    field(form, "weight").focus();
+  };
+  list.append(...[...edges].map(([key, edge]) => h("li", {}, h("button", { type: "button", onclick: pick(key, edge) }, fieldText(key)), ` ${edge.weight} ${formatValue(edge.attrs)}`)));
 }
 
 function commitPending(message, timestamp) {
@@ -598,15 +744,16 @@ function commitPending(message, timestamp) {
     setStatus(`Nothing was committed. ${describe(e)}`, true);
     return false;
   }
+  touch();
   S.branches.set(S.branch, rec.version);
   S.pending = [];
   S.failedEdit = -1;
   // The commit exists from here on: a failure below is a display problem, not a lost commit.
   try {
     renderPending();
-    advanceIndex(rec);
+    const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${rec.edges} edges.`);
+    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${edgeCount(rec)}.${note}`);
   } catch (e) {
     setStatus(`Committed v${rec.version} on “${S.branch}”, but it could not be displayed: ${describe(e)}`, true);
   }
@@ -673,7 +820,9 @@ function applyLayout(pairs, animate = true) {
   }
   const start = new Map([...target.keys()].map((id) => [id, { ...(S.positions.get(id) ?? target.get(id)) }]));
   const t0 = performance.now();
+  const { positions } = S;
   const step = (now) => {
+    if (S.positions !== positions) return; // another graph has taken the place of this one
     const t = Math.min(1, (now - t0) / 500);
     const ease = t * (2 - t);
     for (const [id, p] of target) {
@@ -693,6 +842,14 @@ function model() {
   const directed = rec.directed;
   const nodes = new Map(data.nodes.map((n) => [n.id, { id: n.id, attrs: n.attrs, state: "" }]));
   const edges = new Map(data.edges.map((e) => [edgeKey(e.u, e.v, directed), { ...e, state: "", label: String(e.weight) }]));
+  // A multigraph is drawn as the algorithms see it: one edge per pair, with the smallest weight.
+  // Its attributes are the parallel edges by key.
+  if (rec.multigraph) {
+    for (const e of edges.values()) {
+      const { length } = Object.keys(e.attrs);
+      if (length > 1) e.label = `${e.weight} (least of ${length})`;
+    }
+  }
   // The comparison was computed (and checked) by compareWithHead; drawing never calls the engine
   // for it, so a redraw cannot fail on it.
   const d = S.compare ? S.diffs.get(`${S.compare}->${rec.version}`) : undefined;
@@ -708,7 +865,7 @@ function model() {
   if (isHeadView()) {
     for (const e of S.pending) {
       if (e.op === "add_node" && !nodes.has(e.id)) nodes.set(e.id, { id: e.id, attrs: e.attrs ?? {}, state: "staged" });
-      if (e.op === "add_edge") {
+      if (e.op === "add_edge" || e.op === "add_parallel_edge") {
         const key = edgeKey(e.u, e.v, directed);
         if (!edges.has(key)) edges.set(key, { u: e.u, v: e.v, weight: e.weight, attrs: {}, state: "staged", label: String(e.weight) });
       }
@@ -756,20 +913,31 @@ function render() {
   const pathEdges = new Set();
   for (let i = 0; i + 1 < marks.path.length; i++) pathEdges.add(edgeKey(marks.path[i], marks.path[i + 1], m.directed));
   const radius = (id) => (values && values.has(id) ? 5 + 9 * Math.sqrt(norm(values.get(id))) : 8);
+  if (!m.nodes.has(S.cursor)) S.cursor = S.selected.find((id) => m.nodes.has(id)) ?? m.nodes.keys().next().value ?? null;
+  // Drawing anew must not take the focus from the node that has it.
+  const focused = canvas.contains(document.activeElement);
 
   canvas.replaceChildren();
   const defs = svg("defs", {}, canvas);
-  const marker = svg("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
-  svg("path", { d: "M0,0 L10,5 L0,10 z" }, marker);
+  const { size, inside } = ARROW;
+  const marker = svg("marker", { id: "arrow", refX: inside, refY: size / 2, markerWidth: size, markerHeight: size, markerUnits: "userSpaceOnUse", orient: "auto-start-reverse" }, defs);
+  svg("path", { d: `M0,0 L${size},${size / 2} L0,${size} z` }, marker);
   const { x, y, k } = S.transform;
-  const world = svg("g", { id: "world", transform: `translate(${x},${y}) scale(${k})` }, canvas);
-  const edgeLayer = svg("g", {}, world);
-  const nodeLayer = svg("g", {}, world);
+  const world = svg("g", { id: "world", role: "presentation", transform: `translate(${x},${y}) scale(${k})` }, canvas);
+  // The edges have no names here: selecting a node lists them in the inspector.
+  const edgeLayer = svg("g", { "aria-hidden": "true" }, world);
+  const nodeLayer = svg("g", { role: "presentation" }, world);
   elements = { nodes: new Map(), edges: [] };
   const showWeights = $("show-weights").checked;
   const showLabels = $("show-labels").checked;
   const [s0, s1] = S.selected;
-  const selectedEdge = s0 && s1 ? edgeKey(s0, s1, m.directed) : null;
+  const selectedEdge = s1 === undefined ? null : edgeKey(s0, s1, m.directed);
+  // The other ends of the edges at every node with a loop, to draw the loop between them.
+  const around = new Map([...m.edges.values()].filter((e) => e.u === e.v).map((e) => [e.u, []]));
+  for (const { u, v } of around.size ? m.edges.values() : []) {
+    around.get(u)?.push(v);
+    around.get(v)?.push(u);
+  }
 
   for (const [key, e] of m.edges) {
     const classes = ["edge"];
@@ -777,13 +945,23 @@ function render() {
     if (pathEdges.has(key) || (!m.directed && pathEdges.has(edgeKey(e.v, e.u, false)))) classes.push("path");
     if (marks.edges.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
-    const g = svg("g", { class: classes.join(" ") }, edgeLayer);
-    const line = svg("line", { "marker-end": m.directed ? "url(#arrow)" : "" }, g);
+    const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);
+    const group = marks.edgeGroups.get(key);
+    if (group !== undefined) g.style.setProperty("--mark", PALETTE[group % PALETTE.length]);
+    const line = svg("path", { class: "line" }, g);
+    // Without a direction of its own an edge shows which way something flows along it.
+    const ends = m.directed ? { end: true } : { start: marks.arrows.has(edgeKey(e.v, e.u, true)), end: marks.arrows.has(edgeKey(e.u, e.v, true)) };
+    for (const [end, arrow] of Object.entries(ends)) if (arrow) line.setAttribute(`marker-${end}`, "url(#arrow)");
     if (e.state === "staged") line.setAttribute("stroke-dasharray", "5 4");
+    // A line is too thin to point at.
+    const hit = svg("path", { class: "hit" }, g);
     const extra = marks.edgeLabels.get(key);
-    const text = showWeights || extra !== undefined ? svg("text", { "text-anchor": "middle" }, g) : null;
+    const text = showWeights || extra !== undefined ? svg("text", {}, g) : null;
     if (text) text.textContent = extra !== undefined ? `${e.label} · ${extra}` : e.label;
-    elements.edges.push({ e, line, text });
+    const title = svg("title", {}, g);
+    title.textContent = `${fieldText(e.u)} ${m.directed ? "→" : "–"} ${fieldText(e.v)}: ${e.label}${Object.keys(e.attrs ?? {}).length ? `\n${formatValue(e.attrs)}` : ""}`;
+    const twin = m.directed && e.u !== e.v && m.edges.has(edgeKey(e.v, e.u, true));
+    elements.edges.push({ e, lines: [line, hit], text, ends, twin, around: e.u === e.v ? around.get(e.u) : null });
   }
   for (const n of m.nodes.values()) {
     const classes = ["node"];
@@ -791,52 +969,47 @@ function render() {
     if (marks.nodes.has(n.id)) classes.push("marked");
     if (marks.path.includes(n.id)) classes.push("path");
     if (S.selected.includes(n.id)) classes.push("selected");
-    const g = svg("g", { class: classes.join(" "), "data-id": n.id }, nodeLayer);
+    const said = [fieldText(n.id)];
+    if (values && values.has(n.id)) said.push(fmt(values.get(n.id)));
+    if (groupOf.has(n.id)) said.push(`group ${groupOf.get(n.id) + 1}`);
+    said.push(...classes.filter((c) => !["node", "selected"].includes(c)));
+    const g = svg("g", { class: classes.join(" "), "data-id": n.id, role: "option", "aria-selected": String(S.selected.includes(n.id)), "aria-label": said.join(", "), tabindex: n.id === S.cursor ? 0 : -1 }, nodeLayer);
     const r = radius(n.id);
-    const c = svg("circle", { r }, g);
+    svg("circle", { class: "focus-ring", r: r + 7 }, g);
+    const c = svg("circle", { class: "dot", r }, g);
     if (values && values.has(n.id)) c.style.fill = colorRamp(norm(values.get(n.id)));
     else if (groupOf.has(n.id)) c.style.fill = PALETTE[groupOf.get(n.id) % PALETTE.length];
     if (showLabels) {
       const t = svg("text", { x: r + 3, y: 4 }, g);
-      t.textContent = n.id;
+      t.textContent = fieldText(n.id);
     }
     if (values && values.has(n.id)) {
       const t = svg("text", { class: "value", x: r + 3, y: 15 }, g);
       t.textContent = fmt(values.get(n.id));
     }
     const title = svg("title", {}, g);
-    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${formatValue(n.attrs)}` : ""}`;
+    title.textContent = `${fieldText(n.id)}${Object.keys(n.attrs ?? {}).length ? `\n${formatValue(n.attrs)}` : ""}`;
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
+  if (focused) elements.nodes.get(S.cursor)?.g.focus({ preventScroll: true });
   renderLegend(marks, least, most);
 }
 
 function updatePositions() {
+  const place = (id) => ({ x: 0, y: 0, ...S.positions.get(id), r: elements.nodes.get(id)?.r ?? 9 });
   for (const [id, { g }] of elements.nodes) {
-    const p = S.positions.get(id) ?? { x: 0, y: 0 };
+    const p = place(id);
     g.setAttribute("transform", `translate(${p.x},${p.y})`);
   }
-  for (const { e, line, text } of elements.edges) {
-    const a = S.positions.get(e.u) ?? { x: 0, y: 0 };
-    const b = S.positions.get(e.v) ?? { x: 0, y: 0 };
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const ra = elements.nodes.get(e.u)?.r ?? 9;
-    const rb = (elements.nodes.get(e.v)?.r ?? 9) + (line.getAttribute("marker-end") ? 2 : 0);
-    if (e.u === e.v) {
-      line.setAttribute("x1", a.x); line.setAttribute("y1", a.y - ra);
-      line.setAttribute("x2", a.x + 0.1); line.setAttribute("y2", a.y - ra - 0.1);
-    } else {
-      line.setAttribute("x1", a.x + (dx / len) * ra);
-      line.setAttribute("y1", a.y + (dy / len) * ra);
-      line.setAttribute("x2", b.x - (dx / len) * rb);
-      line.setAttribute("y2", b.y - (dy / len) * rb);
-    }
+  for (const { e, lines, text, ends, twin, around } of elements.edges) {
+    const a = place(e.u);
+    const { d, label } = around ? loopShape(a, freeAngle(a, around.map(place)), ends) : edgeShape(a, place(e.v), { ...ends, twin });
+    for (const line of lines) line.setAttribute("d", d);
     if (text) {
-      text.setAttribute("x", (a.x + b.x) / 2);
-      text.setAttribute("y", (a.y + b.y) / 2 - 3);
+      text.setAttribute("x", label.x);
+      text.setAttribute("y", label.y);
+      text.setAttribute("text-anchor", label.anchor);
     }
   }
 }
@@ -852,7 +1025,8 @@ function renderLegend(marks, least, most) {
   } else if (marks.groups) {
     items.push(h("span", {}, `${marks.label}: ${marks.groups.length} groups`));
   } else if (marks.label) {
-    items.push(h("span", {}, marks.label));
+    items.push(h("span", {}, marks.label), ...marks.parts.map((part, i) => h("span", {}, h("i", { style: `background:${PALETTE[i % PALETTE.length]}` }), part)));
+    if (marks.edgeGroups.size && marks.edgeGroups.size < marks.edges.size) items.push(h("span", {}, h("i", { style: "background:var(--mark)" }), "several"));
   }
   if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
   if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
@@ -881,6 +1055,31 @@ function fit() {
   render();
 }
 
+function applyTransform() {
+  $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+}
+
+/** Zooms by `factor` around a point of the canvas, its middle by default. */
+function zoom(factor, px = $("canvas").clientWidth / 2, py = $("canvas").clientHeight / 2) {
+  const { x, y, k } = S.transform;
+  const nk = Math.min(6, Math.max(0.1, k * factor));
+  S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
+  applyTransform();
+}
+
+/** Puts the focus on a node, and the node into view if it is outside the canvas. */
+function focusNode(id) {
+  const p = S.positions.get(id);
+  const { x, y, k } = S.transform;
+  const { clientWidth: w, clientHeight: hgt } = $("canvas");
+  const pad = 30;
+  const inside = (at, size) => Math.max(pad, Math.min(size - pad, at));
+  const [sx, sy] = [p.x * k + x, p.y * k + y];
+  S.transform = { k, x: x + inside(sx, w) - sx, y: y + inside(sy, hgt) - sy };
+  applyTransform();
+  elements.nodes.get(id).g.focus({ preventScroll: true });
+}
+
 // ---------------------------------------------------------------- canvas interaction
 
 function worldPoint(event) {
@@ -894,15 +1093,17 @@ function setupCanvas() {
   let drag = null;
   // Pointer capture retargets the following click events to the canvas, so remember what the
   // pointer went down on.
-  let downOnNode = false;
+  let downOnElement = false;
   canvas.addEventListener("pointerdown", (event) => {
     const node = event.target.closest?.(".node");
-    downOnNode = Boolean(node);
+    const edge = event.target.closest?.(".edge");
+    downOnElement = Boolean(node ?? edge);
     canvas.setPointerCapture(event.pointerId);
+    const start = { x: event.clientX, y: event.clientY };
     if (node) {
-      drag = { kind: "node", id: node.dataset.id, start: { x: event.clientX, y: event.clientY }, moved: false, shift: event.shiftKey };
+      drag = { kind: "node", id: node.dataset.id, start, moved: false, shift: event.shiftKey };
     } else {
-      drag = { kind: "pan", start: { x: event.clientX, y: event.clientY }, origin: { ...S.transform } };
+      drag = { kind: "pan", edge: edge?.dataset.edge, start, moved: false, origin: { ...S.transform } };
       canvas.classList.add("panning");
     }
   });
@@ -910,60 +1111,99 @@ function setupCanvas() {
     if (!drag) return;
     const dx = event.clientX - drag.start.x;
     const dy = event.clientY - drag.start.y;
+    if (Math.hypot(dx, dy) > 4) drag.moved = true;
     if (drag.kind === "pan") {
       S.transform = { ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy };
-      $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
-    } else if (drag.moved || Math.hypot(dx, dy) > 4) {
-      drag.moved = true;
+      applyTransform();
+    } else if (drag.moved) {
       S.positions.set(drag.id, worldPoint(event));
       updatePositions();
     }
   });
   canvas.addEventListener("pointerup", () => {
     canvas.classList.remove("panning");
-    if (drag?.kind === "node" && !drag.moved) select(drag.id, drag.shift);
+    if (drag && !drag.moved) {
+      if (drag.kind === "node") select(drag.id, drag.shift);
+      else if (drag.edge) setSelection(JSON.parse(drag.edge)); // see edgeKey
+    }
     drag = null;
   });
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
     const rect = canvas.getBoundingClientRect();
-    const px = event.clientX - rect.left;
-    const py = event.clientY - rect.top;
-    const { x, y, k } = S.transform;
-    const nk = Math.min(6, Math.max(0.1, k * Math.exp(-event.deltaY * 0.0015)));
-    S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
-    $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+    zoom(Math.exp(-event.deltaY * 0.0015), event.clientX - rect.left, event.clientY - rect.top);
   }, { passive: false });
   canvas.addEventListener("dblclick", (event) => {
-    if (downOnNode || S.view?.derived) return;
-    const id = nextNodeId();
-    S.positions.set(id, worldPoint(event));
+    if (downOnElement || S.view?.derived) return;
+    const at = worldPoint(event);
+    // The edit goes on top of the head, so its ID must be free there.
     if (!isHeadView()) viewVersion(S.branches.get(S.branch));
+    const id = nextNodeId();
+    S.positions.set(id, at);
     stage({ op: "add_node", id });
     setStatus(`Staged node ${id}. Select two nodes (shift-click) to fill in the edge form, then commit.`);
   });
+  // The node with the focus is where the Tab key comes back to.
+  canvas.addEventListener("focusin", (event) => {
+    const id = event.target.dataset?.id;
+    if (id === undefined || id === S.cursor) return;
+    elements.nodes.get(S.cursor)?.g.setAttribute("tabindex", "-1");
+    event.target.setAttribute("tabindex", "0");
+    S.cursor = id;
+  });
+  let typed = { text: "", at: 0 };
+  canvas.addEventListener("keydown", (event) => {
+    const { id } = event.target.dataset;
+    if (id === undefined || event.ctrlKey || event.metaKey || event.altKey) return;
+    const ids = [...elements.nodes.keys()];
+    const i = ids.indexOf(id);
+    const to = { ArrowRight: i + 1, ArrowDown: i + 1, ArrowLeft: i - 1, ArrowUp: i - 1, Home: 0, End: ids.length - 1 }[event.key];
+    if (to !== undefined) focusNode(ids[Math.max(0, Math.min(ids.length - 1, to))]);
+    else if (event.key === "Enter" || event.key === " ") select(id, event.shiftKey);
+    else if (event.key === "Escape") setSelection([]);
+    else if (event.key.length === 1) {
+      // The first letters of an ID, typed in quick succession; the same letter again goes on.
+      const now = performance.now();
+      typed = { text: (now - typed.at < 700 ? typed.text : "") + event.key.toLowerCase(), at: now };
+      const from = typed.text.length > 1 ? i : i + 1;
+      const next = [...ids.slice(from), ...ids.slice(0, from)].find((x) => fieldText(x).toLowerCase().startsWith(typed.text));
+      if (next !== undefined) focusNode(next);
+    } else return;
+    event.preventDefault();
+  });
 }
 
+/** What a click or Enter on a node does: selects it alone (or nothing, if it was), or with `add` as
+ * the second end of an edge, which the first end can be as well. */
 function select(id, add) {
-  if (add && S.selected.length && S.selected[0] !== id) S.selected = [S.selected[0], id];
-  else S.selected = S.selected.length === 1 && S.selected[0] === id ? [] : [id];
+  if (add && S.selected.length) setSelection([S.selected[0], id]);
+  else setSelection(S.selected.length === 1 && S.selected[0] === id ? [] : [id]);
+}
+
+/** Selects no node, one, or the two ends of an edge, and fills them in where the tools take them. */
+function setSelection(selected) {
+  S.selected = selected;
   const [a, b] = S.selected;
   const node = $("form-node");
   const edge = $("form-edge");
   const attr = $("form-attr");
-  // IDs are copied exactly (whitespace and "->" included): the forms never parse them.
   if (a !== undefined) {
-    field(node, "node").value = a;
-    field(edge, "u").value = a;
-    field(attr, "node").value = a;
-    field(attr, "u").value = a;
+    fill(node, "node", a);
+    fill(edge, "u", a);
+    fill(attr, "node", a);
+    fill(attr, "u", a);
     setAttrKind(b === undefined ? "node" : "edge");
   }
   if (b !== undefined) {
-    field(edge, "v").value = b;
-    field(attr, "v").value = b;
+    fill(edge, "v", b);
+    fill(attr, "v", b);
     const e = findEdge(a, b);
     if (e) field(edge, "weight").value = String(e.weight);
+  }
+  if (a !== undefined) {
+    // The key and the attributes in the form were those of another edge.
+    for (const [form, name] of [[edge, "key"], [edge, "attrs"], [attr, "parallel"]]) field(form, name).value = "";
+    renderParallel();
   }
   render();
   renderInspector();
@@ -984,14 +1224,42 @@ function findEdge(u, v) {
 
 // ---------------------------------------------------------------- inspector
 
+/** Fills the two lists with the nodes of the viewed version and shows the selection in them. */
+function renderPickers(rec) {
+  const [a, b] = S.selected;
+  for (const [id, value, none] of [["inspect-node", a, "(none)"], ["inspect-second", b, "(none: the node itself)"]]) {
+    const list = $(id);
+    if (list.dataset.snapshot !== String(rec.snapshot)) {
+      list.replaceChildren(h("option", { value: "" }, none), ...content(rec).nodes.map((n) => h("option", { value: n.id }, fieldText(n.id))));
+      list.dataset.snapshot = rec.snapshot;
+    }
+    list.value = value ?? "";
+    // The selection stays when another version is viewed, also if that has no such node.
+    if (value !== undefined && list.value !== value) {
+      list.append(h("option", { value }, `${fieldText(value)} (not in this version)`));
+      list.value = value;
+      delete list.dataset.snapshot;
+    }
+  }
+}
+
+/** Shows the edge from `u` to `v` in the inspector and moves the reader there. */
+function inspectEdge(u, v) {
+  setSelection([u, v]);
+  $("inspector").querySelector("h3")?.focus();
+}
+
 function renderInspector() {
   const box = $("inspector");
   const rec = viewed();
   const [a, b] = S.selected;
-  if (!rec || !a) {
-    box.replaceChildren(h("p", { class: "muted" }, "Select a node, or shift-click a second node to inspect the edge between them."));
+  if (!rec) return;
+  renderPickers(rec);
+  if (a === undefined) {
+    box.replaceChildren(h("p", { class: "muted" }, "Nothing is selected."));
     return;
   }
+  const arrow = rec.directed ? "→" : "–";
   const data = content(rec);
   const versionText = (v) => {
     const c = S.commits.get(v);
@@ -999,27 +1267,51 @@ function renderInspector() {
   };
   const parts = [];
   const node = data.nodes.find((n) => n.id === a);
-  if (!b) {
+  if (b === undefined) {
     if (!node) {
-      parts.push(h("p", {}, `Node ${a} is not in this version.`));
+      parts.push(h("p", {}, `Node ${fieldText(a)} is not in this version.`));
     } else {
-      const degree = data.edges.filter((e) => e.u === a || e.v === a).length;
-      parts.push(h("h3", {}, `Node ${a}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))));
+      const edges = data.edges.filter((e) => e.u === a || e.v === a);
+      const listed = edges.slice(0, 200);
+      parts.push(
+        h("h3", { tabindex: -1 }, `Node ${fieldText(a)}`),
+        h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(edges.length)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))),
+        h("ul", { class: "pg-edges", "aria-label": `Edges of ${fieldText(a)}` }, listed.map((e) => h("li", {},
+          h("button", { type: "button", onclick: () => inspectEdge(e.u, e.v) }, `${fieldText(e.u)} ${arrow} ${fieldText(e.v)}`), ` ${e.weight}`))),
+        listed.length < edges.length ? h("p", { class: "muted small" }, `The first ${listed.length} of ${edges.length} edges; choose the second node above for any other.`) : null,
+      );
     }
     if (!S.view.derived) {
       const events = cg.call("node_history", { snapshot: rec.snapshot, id: a });
-      parts.push(h("h3", {}, "History on this version's lineage"), h("ol", {}, events.map((e) => h("li", {}, `${e.after ? "added" : "removed"} in ${versionText(e.version)}`))));
+      parts.push(h("h4", {}, "History on this version's lineage"), h("ol", {}, events.map((e) => h("li", {}, `${e.after ? "added" : "removed"} in ${versionText(e.version)}`))));
     }
   } else {
     const e = findEdge(a, b);
-    parts.push(h("h3", {}, `Edge ${a} ${rec.directed ? "→" : "–"} ${b}`));
-    parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))) : h("p", {}, "No such edge in this version."));
+    parts.push(h("h3", { tabindex: -1 }, `Edge ${fieldText(a)} ${arrow} ${fieldText(b)}`));
+    if (!e) parts.push(h("p", {}, "No such edge in this version."));
+    else if (rec.multigraph) {
+      const pair = edgeKey(a, b, rec.directed);
+      const parallel = data.parallel.filter((x) => edgeKey(x.u, x.v, rec.directed) === pair);
+      parts.push(
+        h("p", { class: "muted small" }, `${parallel.length} parallel ${parallel.length === 1 ? "edge" : "edges"}; the algorithms see one of weight ${e.weight}, the smallest.`),
+        h("table", {}, h("thead", {}, h("tr", {}, ["key", "weight", "attributes"].map((x) => h("th", {}, x)))),
+          h("tbody", {}, parallel.map((x) => h("tr", {}, h("td", {}, fieldText(x.key)), h("td", {}, String(x.weight)), h("td", {}, formatValue(x.attrs)))))),
+      );
+    } else parts.push(h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))));
     if (!S.view.derived) {
       const events = cg.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
-      parts.push(h("h3", {}, "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
+      parts.push(h("h4", {}, rec.multigraph ? "History of the smallest weight" : "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
     }
   }
-  box.replaceChildren(...parts);
+  box.replaceChildren(...parts.filter(Boolean));
+}
+
+/** The two lists do what a click and a shift-click on a node do. */
+function setupPickers() {
+  const [first, second] = [$("inspect-node"), $("inspect-second")];
+  const choose = () => setSelection([first.value, second.value].filter((id) => id !== ""));
+  first.addEventListener("change", choose);
+  second.addEventListener("change", choose);
 }
 
 // ---------------------------------------------------------------- queries
@@ -1046,7 +1338,7 @@ function runQuery() {
   const text = $("query-text").value;
   try {
     const t0 = performance.now();
-    const result = cg.query(rec.snapshot, text, params);
+    const result = cg.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
     const ms = performance.now() - t0;
     const data = content(rec);
     const ids = new Set(data.nodes.map((n) => n.id));
@@ -1063,10 +1355,11 @@ function runQuery() {
     const panel = $("query-result");
     panel.dataset.version = rec.version;
     panel.classList.remove("stale");
+    const shown = result.rows.slice(0, 500);
     panel.replaceChildren(
-      h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms`),
+      h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
-        h("tbody", {}, result.rows.slice(0, 500).map((row) => h("tr", {}, row.map((v) => h("td", {}, typeof v === "string" ? v : show(v, 200))))))),
+        h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),
     );
   } catch (e) {
     showError("query-error", e);
@@ -1080,112 +1373,13 @@ function runQuery() {
 
 // ---------------------------------------------------------------- algorithms
 
-const FEATURED = [
-  "pagerank", "betweenness_centrality", "closeness_centrality", "louvain_communities", "leiden_communities", "label_propagation",
-  "core_number", "shortest_path", "k_shortest_paths", "minimum_spanning_forest", "maximum_flow", "minimum_cut", "articulation_points",
-  "bridges", "greedy_color", "max_clique", "topological_sort", "traveling_salesman_problem", "kamada_kawai_layout", "spring_layout",
-];
-
-function pick() {
+/** Fills in the arguments that the page proposes for the chosen algorithm: from the selected nodes,
+ * as far as the viewed version has them. */
+function proposeArguments() {
   const rec = viewed();
   const ids = content(rec).nodes.map((n) => n.id);
-  const a = S.selected[0] ?? ids[0] ?? "a";
-  const b = S.selected[1] ?? ids[ids.length - 1] ?? "b";
-  return [a, b, ids];
-}
-
-function template(name) {
-  const [a, b, ids] = pick();
-  const rec = viewed();
-  switch (name) {
-    case "shortest_path": case "shortest_path_length": case "all_shortest_paths": case "bidirectional_dijkstra": case "has_path":
-    case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
-      return { source: a, target: b };
-    case "k_shortest_paths": return { source: a, target: b, k: 3 };
-    case "single_source_shortest_path_length": return { node: a };
-    case "bfs": case "dfs": case "bfs_edges": return { source: a };
-    case "descendants": case "ancestors": return { node: a };
-    case "dominator_tree": return { root: a };
-    case "bfs_layers": return { sources: [a] };
-    case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
-    case "voronoi_cells": return { centers: [a, b] };
-    case "steiner_tree": return { terminals: [a, b, ids[Math.floor(ids.length / 2)] ?? a] };
-    case "common_neighbors": return { u: a, v: b };
-    case "k_clique_communities": case "k_truss": return { k: 3 };
-    case "modularity": return { communities: [ids] };
-    case "random_walks": return { walk_length: 6, seed: 1 };
-    case "is_isomorphic": return { other: rec.snapshot };
-    case "earliest_arrival_times": return { source: a, start: 0 };
-    case "earliest_arrival_path": return { source: a, target: b, start: 0 };
-    case "shortest_temporal_distances": return { source: a };
-    case "subgraph": return { nodes: [a, b] };
-    case "ego_graph": return { n: a, radius: 1 };
-    case "personalized_pagerank": return { personalization: { [a]: 1 } };
-    case "spring_layout": return { seed: 1 };
-    case "louvain_communities": case "leiden_communities": return name === "leiden_communities" ? { metric: "modularity" } : {};
-    default: return {};
-  }
-}
-
-const isNodeList = (x, ids) => Array.isArray(x) && x.every((v) => typeof v === "string" && ids.has(v));
-const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => isNodeList(g, ids));
-const isNodeValues = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && ids.has(p[0]) && (typeof p[1] === "number" || typeof p[1] === "bigint"));
-const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
-const isEdgeList = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length >= 2 && ids.has(p[0]) && ids.has(p[1]));
-
-const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|dominator_tree|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
-
-function visualize(name, result, rec) {
-  const ids = new Set(content(rec).nodes.map((n) => n.id));
-  const marks = emptyMarks(rec.version);
-  marks.label = name;
-  const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
-  let r = result;
-  if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
-    for (const e of r) {
-      const key = edgeKey(e[0], e[1], rec.directed);
-      marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
-    }
-    return marks;
-  }
-  if (r && typeof r === "object" && !Array.isArray(r)) {
-    if (r.scores) r = r.scores;
-    else if (r.authorities) r = r.authorities;
-    else if (r.communities) r = r.communities;
-    else if (r.cells) r = r.cells.map(([, members]) => members);
-    else if (r.partition) r = r.partition;
-    else if (r.flows) {
-      for (const [u, v, f] of r.flows) if (f > 0) { const key = edgeKey(u, v, rec.directed); marks.edges.add(key); marks.edgeLabels.set(key, `flow ${f}`); }
-      marks.label = `${name}: value ${r.value}`;
-      return marks;
-    } else if (r.path) r = r.path;
-    else if (r.nodes) r = r.nodes;
-  }
-  if (isLayout(r, ids)) {
-    applyLayout(r);
-    marks.label = `${name} applied to the canvas`;
-  } else if (isNodeValues(r, ids)) {
-    marks.values = new Map(r);
-  } else if (asPath && isNodeList(r, ids)) {
-    marks.path = r;
-  } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
-    marks.path = isNodeList(r[0], ids) ? r[0] : r[0][1];
-    marks.label = `${name}: first of ${r.length} shown`;
-  } else if (isGroups(r, ids)) {
-    marks.groups = r;
-  } else if (isNodeList(r, ids)) {
-    r.forEach((id) => marks.nodes.add(id));
-  } else if (isEdgeList(r, ids)) {
-    for (const e of r) {
-      const key = edgeKey(e[0], e[1], rec.directed);
-      marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
-    }
-  } else {
-    marks.label = "";
-  }
-  return marks;
+  const selected = S.selected.filter((id) => ids.includes(id));
+  $("algorithm-args").value = formatValue(template($("algorithm").value, { ids, selected, snapshot: rec.snapshot }));
 }
 
 function runAlgorithm() {
@@ -1219,16 +1413,19 @@ function runAlgorithm() {
         viewDerived(result, name);
         relayout(false);
       };
-      out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${result.edges} edges.`),
+      out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
         h("button", { type: "button", class: "primary", onclick: view }, "View it"));
     } else {
-      S.marks = visualize(name, result, rec);
+      const ids = new Set(content(rec).nodes.map((n) => n.id));
+      S.marks = visualize(name, result, args, { ids, directed: rec.directed, version: rec.version });
       render();
-      if (isNodeValues(result?.scores ?? result, new Set(content(rec).nodes.map((n) => n.id)))) {
-        const pairs = [...(result.scores ?? result)].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
-        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(v)))))));
+      if (S.marks.layout) applyLayout(S.marks.layout);
+      const values = nodeValues(result, ids);
+      if (values) {
+        const pairs = [...values].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
+        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
       }
-      out.push(h("pre", {}, show(result)));
+      out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
     }
     const panel = $("algorithm-result");
     panel.dataset.version = rec.version;
@@ -1256,15 +1453,26 @@ function indexOverlay() {
   render();
 }
 
+/** What the live index maintains, in words. */
+function indexName({ kind, source }) {
+  if (kind === "shortest_paths") return `shortest paths from ${fieldText(source)}`;
+  return kind === "components" ? "connected components" : "PageRank";
+}
+
+function renderIndexState() {
+  $("index-state").textContent = S.index ? `Following “${S.index.branch}”: ${indexName(S.index)}, at v${S.index.version}.` : "No index follows this graph.";
+}
+
 /** The marks of the live index, which belong to the version the index is at. */
 function indexMarks() {
   const data = cg.call("index_read", { index: S.index.index });
   const marks = emptyMarks(S.index.version);
+  marks.ofIndex = true;
   if (S.index.kind === "shortest_paths") {
     const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
     marks.values = new Map(data.distances);
     for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, directed));
-    marks.label = `distance from ${S.index.source} (index)`;
+    marks.label = `distance from ${fieldText(S.index.source)} (index)`;
   } else if (S.index.kind === "components") {
     marks.groups = data.components;
     marks.label = "components (index)";
@@ -1275,45 +1483,62 @@ function indexMarks() {
   return marks;
 }
 
+/** Builds the chosen index on the branch head. Only a finished one replaces the one before: after
+ * a typo in the source that one goes on. */
 function buildIndex() {
   showError("index-error", null);
-  dropIndex();
   const rec = head();
   const kind = $("index-kind").value;
   const fields = { snapshot: rec.snapshot, kind };
-  const [a] = pick();
-  const source = $("index-source").value.trim() || a;
-  if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
   if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
+  let info;
+  let source;
   try {
-    const info = cg.call("index", fields);
-    S.index = { ...info, kind, source, branch: S.branch };
-    $("index-source").value = kind === "shortest_paths" ? source : $("index-source").value;
-    logIndex(`built on “${rec.message}”`, info);
-    viewVersion(rec.version);
-    indexOverlay();
-    setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
+    // An empty field names no node, so it stands for the selected or the first one.
+    const typed = $("index-source").value;
+    source = typed === "" ? S.selected[0] ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
+    if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
+    info = cg.call("index", fields);
   } catch (e) {
-    showError("index-error", e);
+    showError("index-error", e, S.index ? `\nThe index from before is still active: ${indexName(S.index)}.` : "");
+    return;
   }
+  dropIndex();
+  S.index = { ...info, kind, source, branch: S.branch };
+  if (kind === "shortest_paths") $("index-source").value = fieldText(source);
+  logIndex(`${indexName(S.index)}, built on “${rec.message}”`, info);
+  renderIndexState();
+  viewVersion(rec.version);
+  indexOverlay();
+  setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
 }
 
+/** Moves the live index to `rec`, a new head of its branch. Returns what the status line has to add:
+ * an index that cannot follow (its source node was removed, for example) stops. */
 function advanceIndex(rec) {
-  if (!S.index || S.index.branch !== S.branch) return;
+  if (!S.index || S.index.branch !== S.branch) return "";
   try {
     const info = cg.call("index_at", { index: S.index.index, snapshot: rec.snapshot });
     cg.release([], [S.index.index]);
     S.index = { ...S.index, ...info };
     logIndex(rec.message || "(no message)", info);
+    return "";
   } catch (e) {
-    showError("index-error", e);
+    const stopped = `The live index (${indexName(S.index)}) stopped: ${describe(e)}`;
+    showError("index-error", new Error(stopped));
     dropIndex();
+    return ` ${stopped}.`;
+  } finally {
+    renderIndexState();
   }
 }
 
+/** Ends the live index; what it drew goes with it. */
 function dropIndex() {
   if (S.index) cg.release([], [S.index.index]);
   S.index = null;
+  if (S.marks.ofIndex) S.marks = emptyMarks();
+  renderIndexState();
 }
 
 // ---------------------------------------------------------------- files
@@ -1331,18 +1556,34 @@ function download() {
   setStatus(`Downloaded ${bytes.length} bytes (snapshot format, readable by the Rust and Python bindings).`);
 }
 
+/** Opens a snapshot file in place of the current graph. Reading takes time, in which the user can
+ * ask for another graph or go on with this one: the last request wins, and nobody's work is
+ * replaced by a file that they have stopped waiting for. */
 async function importFile(file) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const request = { changed: false };
+  opening = request;
+  setStatus(`Reading ${file.name}…`);
+  let bytes;
+  let failure;
   try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch (e) {
+    failure = e;
+  }
+  if (opening !== request) return;
+  opening = null;
+  if (failure) return setStatus(`Cannot read ${file.name}: ${failure.name}: ${failure.message}. The previous graph is unchanged.`, true);
+  if (request.changed) return setStatus(`${file.name} was not opened, because this graph changed while it was being read. Open it again to replace this graph.`, true);
+  try {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const summary = cg.call("from_bytes", { data: btoa(binary) });
     const rec = replaceSession(() => {
       const opened = remember({ ...summary, message: summary.message || file.name });
       S.branches.set("main", opened.version);
       return opened;
     });
-    setStatus(`Opened ${file.name}: ${rec.nodes} nodes, ${rec.edges} edges (content digest ${rec.digest.slice(0, 12)}…).`);
+    setStatus(`Opened ${file.name}: ${rec.nodes} nodes, ${edgeCount(rec)} (content digest ${rec.digest.slice(0, 12)}…).`);
   } catch (e) {
     setStatus(`Cannot open ${file.name}: ${describe(e)}. The previous graph is unchanged.`, true);
   }
@@ -1350,15 +1591,48 @@ async function importFile(file) {
 
 // ---------------------------------------------------------------- wiring
 
+/** A field of one line drops the line breaks of what is pasted or dropped into it, so that the ID
+ * "A\nB" would become AB, another node's. It becomes the JSON string "A\nB" instead. */
+function keepLineBreaks(input) {
+  const insert = (event, data) => {
+    if (!/[\r\n]/.test(data)) return;
+    event.preventDefault();
+    const pasted = event.type === "paste";
+    const before = pasted ? input.value.slice(0, input.selectionStart) : "";
+    const after = pasted ? input.value.slice(input.selectionEnd) : "";
+    input.value = before.startsWith('"') ? before + JSON.stringify(data).slice(1, -1) + after : fieldText(before + data + after);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  input.addEventListener("paste", (event) => insert(event, event.clipboardData.getData("text/plain")));
+  input.addEventListener("drop", (event) => insert(event, event.dataTransfer.getData("text/plain")));
+}
+
+/** The key that a field names. An empty field names none: the empty key is written `""`. */
+function parallelKey(form, name, u, v) {
+  if (field(form, name).value !== "") return textOf(form, name, "Key");
+  const keys = [...parallelEdges(u, v).keys()].map(fieldText);
+  throw new Error(`enter the key of the edge${keys.length ? `: ${keys.join(", ")}` : ""}`);
+}
+
+/** The edge form on a multigraph, whose edges change one by one. */
+function stageParallel(form, which, u, v) {
+  if (which === "remove") return stage({ op: "remove_parallel_edge", u, v, key: parallelKey(form, "key", u, v) });
+  const weight = parseWeight(field(form, "weight").value);
+  const attrs = jsonInput(field(form, "attrs").value, "Attributes");
+  if (which === "set") return stage(changeParallel(u, v, parallelKey(form, "key", u, v), () => ({ weight, ...(attrs === undefined ? {} : { attrs }) })));
+  return stage({ op: "add_parallel_edge", u, v, key: field(form, "key").value === "" ? undefined : textOf(form, "key", "Key"), weight, attrs });
+}
+
 function setupForms() {
+  for (const input of document.querySelectorAll("input[data-exact]")) keepLineBreaks(input);
+  for (const name of ["u", "v"]) field($("form-edge"), name).addEventListener("input", renderParallel);
   const formError = (e) => setStatus(describe(e), true);
   const button = (event) => event.submitter?.name;
   $("form-node").addEventListener("submit", (event) => {
     event.preventDefault();
     const f = event.target;
     try {
-      // IDs are exact: no trimming, so IDs with surrounding whitespace stay addressable.
-      const id = field(f, "node").value;
+      const id = textOf(f, "node", "ID");
       if (button(event) === "remove") stage({ op: "remove_node", id });
       else stage({ op: "add_node", id, attrs: jsonInput(field(f, "attrs").value, "Attributes") });
     } catch (e) { formError(e); }
@@ -1367,9 +1641,10 @@ function setupForms() {
     event.preventDefault();
     const f = event.target;
     try {
-      const [u, v] = [field(f, "u").value, field(f, "v").value];
+      const [u, v] = [textOf(f, "u", "From"), textOf(f, "v", "To")];
       const which = button(event);
-      if (which === "remove") stage({ op: "remove_edge", u, v });
+      if (head().multigraph) stageParallel(f, which, u, v);
+      else if (which === "remove") stage({ op: "remove_edge", u, v });
       else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
     } catch (e) { formError(e); }
   });
@@ -1379,13 +1654,19 @@ function setupForms() {
     const f = event.target;
     try {
       const edge = field(f, "kind").value === "edge";
-      const [id, u, v] = [field(f, "node").value, field(f, "u").value, field(f, "v").value];
+      const [id, u, v] = edge ? [undefined, textOf(f, "u", "From"), textOf(f, "v", "To")] : [textOf(f, "node", "Node ID")];
       if (edge ? !u || !v : !id) throw new Error(edge ? "enter both endpoints of the edge" : "enter the node ID");
-      const key = field(f, "key").value.trim();
+      const key = textOf(f, "key", "Key");
       const remove = button(event) === "remove";
       const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
       if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
-      if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
+      if (edge && head().multigraph) {
+        stage(changeParallel(u, v, parallelKey(f, "parallel", u, v), ({ attrs }) => {
+          if (remove && !Object.hasOwn(attrs, key)) throw new Error(`the edge has no attribute ${fieldText(key)}`);
+          // fromEntries: a "__proto__" key is an ordinary key.
+          return { attrs: Object.fromEntries([...Object.entries(attrs).filter(([k]) => k !== key), ...(remove ? [] : [[key, value]])]) };
+        }));
+      } else if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
       else stage(remove ? { op: "remove_node_attr", id, key } : { op: "set_node_attr", id, key, value });
     } catch (e) { formError(e); }
   });
@@ -1398,18 +1679,31 @@ function setupForms() {
       timestamp = t ? parseInteger(t, "the timestamp") : undefined;
     } catch (e) { formError(e); return; }
     const message = field(f, "message");
-    if (commitPending(message.value.trim() || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
+    if (commitPending(message.value || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
   });
   field($("form-commit"), "discard").addEventListener("click", () => { S.pending = []; S.failedEdit = -1; renderPending(); render(); });
 }
 
+/** The tools: one stop of the Tab key, arrow keys, Home and End between them. */
 function setupTabs() {
-  for (const tab of document.querySelectorAll(".pg-tabs button")) {
-    tab.addEventListener("click", () => {
-      for (const t of document.querySelectorAll(".pg-tabs button")) t.classList.toggle("active", t === tab);
-      for (const p of document.querySelectorAll(".pg-tab-panel")) p.hidden = p.dataset.panel !== tab.dataset.tab;
-    });
-  }
+  const tabs = [...$("tools").querySelectorAll("[role=tab]")];
+  const show = (tab) => {
+    for (const t of tabs) {
+      t.setAttribute("aria-selected", String(t === tab));
+      t.tabIndex = t === tab ? 0 : -1;
+      $(t.getAttribute("aria-controls")).hidden = t !== tab;
+    }
+  };
+  for (const tab of tabs) tab.addEventListener("click", () => show(tab));
+  $("tools").addEventListener("keydown", (event) => {
+    const i = tabs.indexOf(event.target);
+    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[event.key];
+    if (i < 0 || to === undefined) return;
+    event.preventDefault();
+    const tab = tabs[(to + tabs.length) % tabs.length];
+    show(tab);
+    tab.focus();
+  });
 }
 
 function setup(version) {
@@ -1428,6 +1722,8 @@ function setup(version) {
     if (e) viewVersion(ensureVersion(e.version));
   });
   $("relayout").addEventListener("click", () => relayout(true));
+  $("zoom-in").addEventListener("click", () => zoom(1.25));
+  $("zoom-out").addEventListener("click", () => zoom(0.8));
   $("fit").addEventListener("click", fit);
   $("clear-highlight").addEventListener("click", () => { S.marks = emptyMarks(); S.compare = null; S.selected = []; refreshView(); });
   $("show-weights").addEventListener("change", render);
@@ -1443,15 +1739,16 @@ function setup(version) {
     h("optgroup", { label: "Featured" }, FEATURED.filter((a) => version.algorithms.includes(a)).map((a) => h("option", { value: a }, a))),
     h("optgroup", { label: `All ${version.algorithms.length} algorithms` }, rest.map((a) => h("option", { value: a }, a))),
   );
-  const fill = () => { $("algorithm-args").value = JSON.stringify(template(algorithms.value)); };
-  algorithms.addEventListener("change", fill);
-  $("fill-args").addEventListener("click", fill);
+  algorithms.addEventListener("change", proposeArguments);
+  $("fill-args").addEventListener("click", proposeArguments);
   $("run-algorithm").addEventListener("click", runAlgorithm);
   $("build-index").addEventListener("click", buildIndex);
-  $("drop-index").addEventListener("click", () => { dropIndex(); S.marks = emptyMarks(); render(); setStatus("Index stopped."); });
+  $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
   setupForms();
   setupTabs();
+  setupLog();
   setupCanvas();
+  setupPickers();
   window.addEventListener("resize", () => renderLog());
 }
 
@@ -1465,7 +1762,7 @@ async function main() {
     engine.classList.add("ready");
     setup(version);
     loadSample("rail");
-    $("algorithm-args").value = JSON.stringify(template($("algorithm").value));
+    proposeArguments();
     window.chronograph = cg; // for exploration from the developer console
   } catch (e) {
     engine.textContent = `engine failed to load: ${e.message}`;

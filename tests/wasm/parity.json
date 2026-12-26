@@ -11,9 +11,9 @@
   {"function": "effective_diameter", "args": {"log2m": 4, "seed": 1}, "digest": "76bf019fe95696421b36966875eb28e4f2afee2fcab769b4aa4e0417f33ceb08"},
   {"function": "leiden_communities", "args": {"metric": "modularity", "theta": 1.5, "seed": 5}, "digest": "a7252cb061ded13d6ce2ba6a53878d1a4081ff38896155f63eab337694740f1a"},
   {"function": "traveling_salesman_problem", "args": {"method": "simulated_annealing", "seed": 2}, "digest": "f7cfedd80c8b133147daa2c8045b94d509ffb8ae1f0ab0403d910be94e4dd9fa"},
-  {"function": "spring_layout", "args": {"seed": 3}, "digest": "434830d880c086b941ba13ff89eccbd4db9fbe5dd2c29475cd4f6976b914b2cb"},
-  {"function": "kamada_kawai_layout", "args": {}, "digest": "e510ee72a8dd4e95c4b8cf07e3862079985d649351f1895ef46f10671765c239"},
-  {"function": "spectral_layout", "args": {"weighted": true}, "digest": "d7e1edea9f511f1707ad6e3ae6ce209ce610c214a53a812456bb1a8f6d68909b"},
+  {"function": "spring_layout", "args": {"seed": 3}, "digest": "7e67edd375a555a19d380c28189ffa8fc6db1038f5abe999511e9cdac0f79428"},
+  {"function": "kamada_kawai_layout", "args": {}, "digest": "3b7d5f8b02c79b0cc8dbb1620ee592ebc03294c111c295dba26774b86297c2c2"},
+  {"function": "spectral_layout", "args": {"weighted": true}, "digest": "bf2453390c7f24bc661ba20042c9805ac6bfa236006016485efd1ac5da32c988"},
   {"function": "circular_layout", "args": {}, "digest": "1eb47bd2291f11aac33f1d51792a95d8c630f6fb1d5dc14b0d3feaa82684a9e6"},
-  {"function": "spiral_layout", "args": {"equidistant": true}, "digest": "31f186eb4262cf8a8b1e52171adcf2fa5f38fb7c7cd1cb59011c114516bf9cd4"}
+  {"function": "spiral_layout", "args": {"equidistant": true}, "digest": "662223fc615c3ae83e74ad42fcf5106dc17a3b10c5c832166433358c56415173"}
 ]

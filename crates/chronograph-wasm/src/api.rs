@@ -1,19 +1,20 @@
 //! The session state (snapshot and index handles) and the operations of the protocol.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use chronograph_core::{
     Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
-    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdateMode, UpdatePolicy,
-    VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content, execute, merge,
-    merge_at, query, rebase, revert,
+    SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
+    UpdatePolicy, VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content,
+    execute, merge, merge_at, query, rebase, revert,
 };
 
 use crate::args::{Args, What};
 use crate::convert::{
-    ApiError, attrs_json, base64_decode, base64_encode, diff_json, float, int, read_attrs,
-    read_diff, read_int, read_params, uint, value_json,
+    ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
+    read_attrs, read_diff, read_int, read_params, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
 use crate::{datalog, library, ontology, stream};
@@ -41,6 +42,19 @@ impl Index {
             Index::Shacl(v) => Index::Shacl(v.at(target)?),
             Index::Reasoner(r) => Index::Reasoner(r.at(target)?),
         })
+    }
+
+    /// The version the index describes.
+    fn snapshot(&self) -> &Snapshot {
+        match self {
+            Index::Paths(p) => p.snapshot(),
+            Index::Components(c) => c.snapshot(),
+            Index::PageRank(p) => p.snapshot(),
+            Index::Datalog(d) => d.snapshot(),
+            Index::Standing(q) => q.snapshot(),
+            Index::Shacl(v) => v.snapshot(),
+            Index::Reasoner(r) => r.snapshot(),
+        }
     }
 
     /// How the index was last derived.
@@ -81,7 +95,8 @@ enum Out {
 /// Every request is a JSON object with an `"op"` field; every response is `{"ok": result}` or
 /// `{"error": {"name", "kind", "message", ...details}}`. The repository's `docs/wasm.md`
 /// documents the operations. Handles are never reused, so a released or unknown handle is an
-/// error (`HandleError`) rather than a different object.
+/// error (`HandleError`) rather than a different object. A request that fails leaves no trace:
+/// later requests do the same work and return the same results as without it.
 ///
 /// ```
 /// use chronograph_wasm::Session;
@@ -104,6 +119,8 @@ pub struct Session {
     next: u64,
     snapshots: BTreeMap<u64, Snapshot>,
     indexes: BTreeMap<u64, Index>,
+    /// While a request is answered: the lineages it reads, as they were before.
+    savepoint: RefCell<Option<Savepoint>>,
 }
 
 impl fmt::Debug for Session {
@@ -177,14 +194,24 @@ fn summary(handle: u64, s: &Snapshot, digest: Json) -> Json {
     Json::Obj(entries)
 }
 
-fn content(s: &Snapshot) -> Result<Json, ApiError> {
+/// How a request wants attribute values: plain, or with `"typed": true` as in change sets, where
+/// JavaScript can tell an integral float from an integer.
+fn values(a: &Args) -> Result<WriteValue, ApiError> {
+    Ok(if a.bool_or("typed", false)? {
+        typed_value_json
+    } else {
+        value_json
+    })
+}
+
+fn content(s: &Snapshot, write: WriteValue) -> Result<Json, ApiError> {
     let nodes = s
         .nodes_with_attrs()
         .into_iter()
         .map(|(id, attrs)| {
             obj([
                 ("id", Json::Str(id.to_string())),
-                ("attrs", attrs_json(&attrs)),
+                ("attrs", map_json(&attrs, write)),
             ])
         })
         .collect();
@@ -196,7 +223,7 @@ fn content(s: &Snapshot) -> Result<Json, ApiError> {
                 ("u", Json::Str(u.to_string())),
                 ("v", Json::Str(v.to_string())),
                 ("weight", uint(u128::from(w))),
-                ("attrs", attrs_json(&attrs)),
+                ("attrs", map_json(&attrs, write)),
             ])
         })
         .collect();
@@ -216,7 +243,7 @@ fn content(s: &Snapshot) -> Result<Json, ApiError> {
                     ("v", Json::Str(e.v.to_string())),
                     ("key", Json::Str(e.key.to_string())),
                     ("weight", uint(u128::from(e.weight))),
-                    ("attrs", attrs_json(&e.attrs)),
+                    ("attrs", map_json(&e.attrs, write)),
                 ])
             })
             .collect();
@@ -453,10 +480,14 @@ fn index_summary(handle: u64, index: &Index) -> Json {
 }
 
 /// The `columns` and `rows` entries of a query result.
-pub(crate) fn table(columns: Vec<String>, rows: &[Vec<Value>]) -> Vec<(String, Json)> {
+pub(crate) fn table(
+    columns: Vec<String>,
+    rows: &[Vec<Value>],
+    write: WriteValue,
+) -> Vec<(String, Json)> {
     let rows = rows
         .iter()
-        .map(|row| Json::Arr(row.iter().map(value_json).collect()))
+        .map(|row| Json::Arr(row.iter().map(write).collect()))
         .collect();
     vec![
         (
@@ -502,7 +533,21 @@ impl Session {
         (self.snapshots.len(), self.indexes.len())
     }
 
+    /// Answers one request. Operations edit branches of the snapshots they are given, which
+    /// share the interned node IDs and the version numbers of the lineage; both are taken back
+    /// when the request fails (an unknown field or a late invalid edit, for example).
     fn dispatch(&mut self, req: &Json) -> Result<Json, ApiError> {
+        self.savepoint.replace(Some(Savepoint::new()));
+        let answer = self.answer(req);
+        // All that a failed request made is dropped by now, and nobody else has a reference.
+        let savepoint = self.savepoint.take();
+        if let (Err(_), Some(savepoint)) = (&answer, savepoint) {
+            savepoint.rollback();
+        }
+        answer
+    }
+
+    fn answer(&mut self, req: &Json) -> Result<Json, ApiError> {
         let a = Args::new(req, "request")?;
         let op = a.str("op")?;
         let out = self.run(op, &a)?;
@@ -589,19 +634,31 @@ impl Session {
         summary
     }
 
+    /// Has the savepoint of the request cover the lineage of `s`.
+    fn cover(&self, s: &Snapshot) {
+        if let Some(savepoint) = &mut *self.savepoint.borrow_mut() {
+            savepoint.cover(s);
+        }
+    }
+
     fn snapshot(&self, a: &Args, key: &str) -> Result<Snapshot, ApiError> {
         let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
-        self.snapshots
+        let s = self
+            .snapshots
             .get(&h)
-            .cloned()
-            .ok_or_else(|| handle_error(a.field(key), Some(h)))
+            .ok_or_else(|| handle_error(a.field(key), Some(h)))?;
+        self.cover(s);
+        Ok(s.clone())
     }
 
     fn index(&self, a: &Args, key: &str) -> Result<&Index, ApiError> {
         let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
-        self.indexes
+        let index = self
+            .indexes
             .get(&h)
-            .ok_or_else(|| handle_error(a.field(key), Some(h)))
+            .ok_or_else(|| handle_error(a.field(key), Some(h)))?;
+        self.cover(index.snapshot());
+        Ok(index)
     }
 
     /// A list of handles, each a handle number (plain or `$int`), live in `live`, listed once;
@@ -756,7 +813,7 @@ impl Session {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(Json::Obj(info(&s, digest(&s))))
             }
-            "content" => Out::Value(content(&self.snapshot(a, "snapshot")?)?),
+            "content" => Out::Value(content(&self.snapshot(a, "snapshot")?, values(a)?)?),
             "history" => {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(Json::Arr(
@@ -827,8 +884,9 @@ impl Session {
                     .map(read_params)
                     .transpose()?
                     .unwrap_or_default();
+                let write = values(a)?;
                 let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
-                Out::Value(Json::Obj(table(result.columns, &result.rows)))
+                Out::Value(Json::Obj(table(result.columns, &result.rows, write)))
             }
             "execute" => {
                 let parent = self.snapshot(a, "parent")?;
@@ -840,6 +898,7 @@ impl Session {
                     .map(read_params)
                     .transpose()?
                     .unwrap_or_default();
+                let write = values(a)?;
                 let result = execute(&mut g, text, &params).map_err(|e| query_error(text, e))?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 let unchanged = !g.has_uncommitted_edits();
@@ -855,7 +914,7 @@ impl Session {
                     ("labels_removed", c.labels_removed),
                 ]
                 .map(|(k, n)| (k, uint(u128::from(n))));
-                let mut extra = table(result.columns, &result.rows);
+                let mut extra = table(result.columns, &result.rows, write);
                 extra.push(("counters".to_string(), obj(counters)));
                 Out::Executed(child, unchanged.then_some(parent), extra)
             }

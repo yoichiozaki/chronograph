@@ -4,8 +4,10 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { template, visualize } from "../../site/playground/algorithms.js";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
-import { compareValues, edgeKey, formatId, formatNumber, formatValue, parseInteger, parseJson, parseWeight, toNumber } from "../../site/playground/values.js";
+import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -87,6 +89,45 @@ check("staged values display exactly", () => {
   assert.equal(formatValue([NaN, Infinity, -Infinity, null, true]), "[NaN, Infinity, -Infinity, null, true]");
 });
 
+check("results show every value as it is", () => {
+  // As a snapshot from Python or Rust brings them: through its bytes.
+  const attrs = { pos: Infinity, neg: -Infinity, m0: -0, zero: float(0), one: float(1), int: 1, big: 2n ** 60n, nan: NaN, odd: Float64.fromBits("0xfff8000000000001"), list: [-Infinity, [null, -0, float(2)]] };
+  const made = cg.create({ edits: [{ op: "add_node", id: "a", attrs }] });
+  const { snapshot } = cg.call("from_bytes", cg.call("to_bytes", { snapshot: made.snapshot }));
+  const exact = '{"big": 1152921504606846976, "int": 1, "list": [-Infinity, [null, -0.0, 2.0]], "m0": -0.0, "nan": NaN, "neg": -Infinity, "odd": NaN(0xfff8000000000001), "one": 1.0, "pos": Infinity, "zero": 0.0}';
+  assert.equal(formatValue(cg.call("content", { snapshot, typed: true }).nodes[0].attrs), exact);
+  const query = "MATCH (n) RETURN n.pos, n.neg, n.m0, n.unknown, n.one, n.int, n.odd, n.list, properties(n)";
+  const { rows } = cg.call("query", { snapshot, query, typed: true });
+  assert.deepEqual(rows[0].map(formatCell), ["Infinity", "-Infinity", "-0.0", "null", "1.0", "1", "NaN(0xfff8000000000001)", "[-Infinity, [null, -0.0, 2.0]]", exact]);
+  cg.release([made.snapshot, snapshot]);
+  // A string never looks like another value, nor like another string.
+  const values = [null, "null", true, "true", 42, "42", "-1", -1, NaN, "NaN", Infinity, "Infinity", "-Infinity", [], "[]", {}, "{}", float(1), "1.0", 1, "", " ", "x", " x ", '"x"', "A\nB", "AB", "A\\nB", "\u00e9", "e\u0301", "a b", "a  b", "a\u00a0b", "a\u200bb", "1:5", "1e5", 100000];
+  const texts = values.map(formatCell);
+  assert.equal(new Set(texts).size, values.length, texts.join(" | "));
+  assert.deepEqual([formatCell("Shin-Osaka"), formatCell("New York"), formatCell("1:5")], ["Shin-Osaka", "New York", "1:5"]);
+});
+
+check("long results break into lines and are cut with a note", () => {
+  const result = { status: "optimal", value: "2/1", flows: [[["Tokyo", "Shinagawa", "1/1"], ["Shinagawa", "Shin-Yokohama", "1/2"]], []], bounds: [-Infinity, -0, 2n ** 70n, float(3)], none: {} };
+  const text = formatPretty(result);
+  assert.equal(text, `{
+  "status": "optimal",
+  "value": "2/1",
+  "flows": [
+    [["Tokyo", "Shinagawa", "1/1"], ["Shinagawa", "Shin-Yokohama", "1/2"]],
+    []
+  ],
+  "bounds": [-Infinity, -0.0, 1180591620717411303424, 3.0],
+  "none": {}
+}`);
+  assert.equal(formatPretty([1, 2]), "[1, 2]");
+  const flows = parseJson(text.replace(/^ {2}"bounds.*\n/m, "")).flows;
+  assert.deepEqual(flows, result.flows);
+  assert.equal(truncate("abcdef", 6), "abcdef");
+  assert.equal(truncate("abcdef", 4), "abcd… (2 more characters)");
+  assert.equal(truncate("abc\u{1f600}d", 4), "abc… (3 more characters)", "no half characters");
+});
+
 check("exact distances label, sort and scale without rounding", () => {
   const u64 = 18446744073709551615n;
   const one = cg.create({ edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_edge", u: "a", v: "b", weight: 9007199254740993n }] });
@@ -158,5 +199,134 @@ check("IDs in edit descriptions stay visible and never read as edges", () => {
   assert.equal(formatId("b\0c"), '"b\\u0000c"');
   assert.equal(formatId(""), '""');
   assert.equal(formatId("東京"), "東京");
+});
+check("a field names every string, and shows each in a form that can be entered", () => {
+  const plain = ["Tokyo", "Shin-Osaka", "New York", "a->b", "null", "42", "{}", "\\n", "it's", 'say "hi"', "東京", "\u00e9", "\u{1f600}"];
+  const quoted = [["", '""'], [" x ", '" x "'], ["x ", '"x "'], ["A\nB", '"A\\nB"'], ["A\rB", '"A\\rB"'], ["\t", '"\\t"'], ['"x"', '"\\"x\\""'], ["a  b", '"a \\u0020b"'],
+    ["a\u00a0b", '"a\\u00a0b"'], ["\u200b", '"\\u200b"'], ["e\u0301", '"e\\u0301"'], ["\ud800", '"\\ud800"']];
+  for (const text of plain) assert.equal(fieldText(text), text);
+  for (const [text, shown] of quoted) assert.equal(fieldText(text), shown);
+  // Whatever is entered stands for itself, and what is shown for the string that it names.
+  for (const text of [...plain, " x ", "a  b", "  "]) assert.equal(readText(text), text);
+  const letters = ["a", " ", '"', "\\", "\n", "\u0301", "e", "\u200b", "\ud83d", "\ude00", "{", "0"];
+  const all = [""];
+  for (let i = 0; all.length < 3000; i++) all.push(...letters.map((c) => all[i] + c));
+  assert.ok(all.every((text) => readText(fieldText(text)) === text));
+  assert.equal(new Set(all.map(fieldText)).size, new Set(all).size);
+  for (const bad of ['"', '"a', '"a" ', '"x"@en', '"a\nb"']) assert.throws(() => readText(bad, "Key"), (e) => e.message.startsWith("Key: ") && readText(e.message.match(/write (".*") for/)[1]) === bad);
+});
+check("opposite arcs and loops are drawn apart from each other and from the nodes", () => {
+  const distance = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+  /** Points along the path, which is one line or one Bezier curve. */
+  const points = ({ d }) => {
+    const [start, ...rest] = [...d.matchAll(/(-?[\d.e-]+),(-?[\d.e-]+)/g)].map(([, x, y]) => ({ x: Number(x), y: Number(y) }));
+    const between = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
+    const curve = (list, t) => (list.length === 1 ? list[0] : curve(list.slice(1).map((q, i) => between(list[i], q, t)), t));
+    return Array.from({ length: 41 }, (_, i) => curve([start, ...rest], i / 40));
+  };
+  /** The box of a label 40 wide, whose baseline starts, ends or is centred at its place. */
+  const box = ({ label: { x, y, anchor } }) => ({ left: x - { start: 0, middle: 20, end: 40 }[anchor], top: y - 7, right: x + { start: 40, middle: 20, end: 0 }[anchor], bottom: y });
+  const apart = (p, q) => p.right <= q.left || q.right <= p.left || p.bottom <= q.top || q.bottom <= p.top;
+  /** How far from the node the arrowhead at the end of the path ends. */
+  const tip = (list, n) => {
+    const [p, end] = list.slice(-2);
+    const s = (ARROW.size - ARROW.inside) / distance(p, end);
+    return distance({ x: end.x + (end.x - p.x) * s, y: end.y + (end.y - p.y) * s }, n) - n.r;
+  };
+  const outside = (b, n) => Math.hypot(n.x - Math.max(b.left, Math.min(n.x, b.right)), n.y - Math.max(b.top, Math.min(n.y, b.bottom))) >= n.r;
+  for (let turn = 0; turn < 24; turn++) {
+    for (const length of [60, 120, 400]) {
+      const angle = (turn * Math.PI) / 12;
+      const a = { x: 10, y: -5, r: 8 };
+      const b = { x: a.x + length * Math.cos(angle), y: a.y + length * Math.sin(angle), r: 14 };
+      const [there, back] = [edgeShape(a, b, { end: true, twin: true }), edgeShape(b, a, { end: true, twin: true })];
+      const label = `${turn * 15} degrees, ${length} long`;
+      assert.ok(apart(box(there), box(back)), label);
+      assert.ok(distance(points(there)[20], points(back)[20]) > 20, label);
+      for (const [shape, from, to] of [[there, a, b], [back, b, a]]) {
+        const list = points(shape);
+        assert.ok(Math.abs(distance(list[0], from) - from.r) < 1e-9 && tip(list, to) > 0 && tip(list, to) < 3, label);
+        assert.ok(outside(box(shape), a) && outside(box(shape), b), label);
+      }
+      const line = edgeShape(a, b);
+      const straight = points(line);
+      const clear = ({ left, top, right, bottom }) => straight.every((p) => p.x < left || p.x > right || p.y < top || p.y > bottom);
+      // Between nodes 38 apart a label of 40 has no place that is free.
+      assert.ok(clear(box(line)) && (length === 60 || (outside(box(line), a) && outside(box(line), b))), `${label}: weight beside the line`);
+      assert.ok(Math.abs(distance(straight[0], a) - a.r) < 1e-9 && Math.abs(distance(straight[40], b) - b.r) < 1e-9, label);
+      const flow = points(edgeShape(a, b, { start: true, end: true }));
+      assert.ok(Math.abs(tip(flow, b) - 1) < 1e-9 && Math.abs(tip([...flow].reverse(), a) - 1) < 1e-9, label);
+      // A loop goes where there is room: here away from b and from the node's own label.
+      const free = freeAngle(a, [b]);
+      const loop = loopShape(a, free, { end: true });
+      const list = points(loop);
+      assert.ok(list.every((p) => distance(p, a) > a.r - 1e-9) && Math.max(...list.map((p) => distance(p, a))) > a.r + 18, label);
+      assert.ok(distance(list[13], list[27]) > 15 && outside(box(loop), a) && tip(list, a) > 0 && tip(list, a) < 3, label);
+      assert.ok(Math.cos(free - angle) < Math.SQRT1_2 && Math.cos(free) < Math.SQRT1_2, label);
+    }
+  }
+  // An arrow points the right way however close the nodes are.
+  const near = points(edgeShape({ x: 0, y: 0, r: 8 }, { x: 12, y: 0, r: 8 }, { end: true }));
+  assert.ok(near[40].x > near[0].x);
+  // Halfway in the widest gap: between 0 (the label) and the neighbours below and to the left.
+  const p = { x: 0, y: 0, r: 8 };
+  assert.ok(Math.abs(freeAngle(p, [{ x: 0, y: 9 }, { x: -9, y: 0 }]) - 1.5 * Math.PI) < 1e-9);
+  assert.ok(Math.abs(freeAngle(p, [p]) - Math.PI) < 1e-9, "a loop is no neighbour");
+});
+/** A small graph; `edges` are `[u, v, weight]`. */
+const graph = (directed, ids, edges, options = {}) => cg.create({ directed, ...options, edits: [
+  ...ids.map((id) => ({ op: "add_node", id })),
+  ...edges.map(([u, v, weight]) => ({ op: options.multigraph ? "add_parallel_edge" : "add_edge", u, v, weight })),
+] });
+/** Runs an algorithm the way the page does. */
+const drawn = ({ snapshot, directed, version }, name, args) => {
+  const ids = new Set(cg.content(snapshot).nodes.map((n) => n.id));
+  return visualize(name, cg.run(snapshot, name, args), args, { ids, directed, version });
+};
+check("every algorithm runs with the arguments that the page proposes, and its result can be drawn", () => {
+  const triangle = [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1], ["d", "e", 2]];
+  const samples = [
+    graph(false, [..."abcde"], triangle), graph(true, [..."abcde"], triangle),
+    graph(true, [..."abc"], [["a", "b", 2], ["b", "c", 3], ["c", "a", 4]]), graph(false, [..."abc"], [["a", "b", 2], ["b", "c", 3], ["a", "c", 4]]),
+    graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 4]]),
+    graph(true, ["a", "b"], [["a", "b", 2], ["a", "b", 3]], { multigraph: true }),
+  ];
+  const { algorithms } = cg.version();
+  assert.ok(algorithms.includes("multicommodity_flow"));
+  for (const name of algorithms) {
+    let runs = 0;
+    for (const rec of samples) {
+      const ids = cg.content(rec.snapshot).nodes.map((n) => n.id);
+      for (const selected of [[], ["b"], ["b", "a"], ["b", "b"]]) {
+        const args = template(name, { ids, selected, snapshot: rec.snapshot });
+        try {
+          drawn(rec, name, args);
+          runs += 1;
+        } catch (e) {
+          // Some need a tree, a graph without cycles and so on, but none misses an argument.
+          assert.ok(e.kind && e.name !== "RequestError", `${name} ${JSON.stringify(args)}: ${e}`);
+        }
+      }
+    }
+    assert.ok(runs, `${name} runs on none of the samples`);
+  }
+  cg.release([...new Set(samples.map((s) => s.snapshot))]);
+});
+check("flows mark the edges they use, their direction and the amounts of every commodity", () => {
+  const line = graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 5]]);
+  const back = drawn(line, "maximum_flow", { source: "c", sink: "a" });
+  assert.deepEqual([[...back.edgeLabels], [...back.arrows], back.label], [[['["a","b"]', "flow 2"], ['["b","c"]', "flow 2"]], ['["b","a"]', '["c","b"]'], "maximum_flow: value 2"]);
+  const both = drawn(line, "multicommodity_flow", { commodities: [["d", "a", 1], ["a", "c", "1/2"]] });
+  assert.deepEqual(Object.fromEntries(both.edgeLabels), { '["a","b"]': "flow 1 + 1/2", '["b","c"]': "flow 1 + 1/2", '["c","d"]': "flow 1" });
+  assert.deepEqual([...both.arrows].sort(), ['["a","b"]', '["b","a"]', '["b","c"]', '["c","b"]', '["d","c"]']);
+  assert.deepEqual([[...both.edgeGroups], both.parts, both.label], [[['["c","d"]', 0]], ["d → a: 1 of 1", "a → c: 1/2 of 1/2"], "multicommodity_flow: value 3/2"]);
+  // In a directed graph the opposite ways are two edges, one for each.
+  const ring = graph(true, ["x", "y"], [["x", "y", 3], ["y", "x", 1]]);
+  const apart = drawn(ring, "multicommodity_flow", { commodities: [["x", "y"], ["y", "x", float(2)]] });
+  assert.deepEqual([[...apart.edgeLabels], [...apart.edgeGroups], apart.parts], [[['["x","y"]', "flow 3"], ['["y","x"]', "flow 1"]], [['["x","y"]', 0], ['["y","x"]', 1]], ["x → y: 3", "y → x: 1 of 2.0"]]);
+  // Nothing flows: nothing is marked, and the label says why.
+  const none = drawn(line, "multicommodity_flow", { commodities: [["a", "d", 10]], objective: "min_cost" });
+  assert.deepEqual([none.edges.size, none.arrows.size, none.label, none.parts], [0, 0, "multicommodity_flow: infeasible", ["a → d: 0 of 10"]]);
+  cg.release([line.snapshot, ring.snapshot]);
 });
 console.log(`${checks} playground checks passed`);

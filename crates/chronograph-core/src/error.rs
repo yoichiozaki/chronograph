@@ -377,7 +377,7 @@ impl fmt::Display for Error {
             ),
             Error::RequiresSimpleGraph => write!(
                 f,
-                "the edges of a multigraph change through its parallel edges (add_parallel_edge, 
+                "the edges of a multigraph change through its parallel edges (add_parallel_edge, \
                  remove_parallel_edge, set_parallel_edge)"
             ),
             Error::RequiresMultigraph => {

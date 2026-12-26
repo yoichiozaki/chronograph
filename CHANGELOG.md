@@ -232,6 +232,12 @@ Versioned knowledge graphs, live queries and exact optimization
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
+- WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
+  back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
+- The Playground edits multigraphs (#420): it lists the parallel edges of a pair with their keys,
+  weights and attributes, adds, changes and removes them one by one, and counts them apart from the
+  connected pairs that the algorithms see. A timetable with several services per route is a new
+  sample.
 
 ### Changed
 
@@ -530,6 +536,37 @@ Versioned knowledge graphs, live queries and exact optimization
   seconds, the past shows the table that was in use then, on every part of the page; the routes were
   exact there while the counter still told of the present: 31 cities cut off at a moment without any.
   The tables are due at multiples of 15 seconds, so choosing the mode later tells the same story (#413).
+
+### Fixed
+
+- **WebAssembly: a rejected request leaves no trace** (#395). One that failed, even at an unknown
+  field, kept the node IDs that it was the first to use and its version numbers, so later requests
+  could take another path (a rebuild instead of an incremental update) and got other version IDs.
+- **WebAssembly: values cross exactly or not at all.**
+  Exact linear programs and flows take `$float` tags, the form in which the JavaScript wrapper sends
+  `-0` and `float(x)` (#440).
+  The wrapper refuses what it cannot send, like a `Set` or a `Date`, which arrived as `{}`, and
+  `standing_changes` between two different queries is an `IndexMismatchError`, as in Python (#445).
+  Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
+  (#373).
+  A NaN keeps its sign and payload through the wrapper, as a `Float64` with `bits` (#372).
+- **Playground.**
+  Results show every value as it is, where infinities, `-0.0` and `1.0` had become `null`, `0` and
+  `1` (#404).
+  IDs and keys reach the engine as they were entered, spaces, line breaks and the empty key included;
+  a text that starts with a quote is read as a JSON string (#378, #382).
+  A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
+  (#421).
+  A mistake in a new live index no longer ends the current one (#379).
+  The tools are tabs with names and arrow keys (#381).
+  Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
+  touch screens, whose width the page now fits (#380).
+  Opposite edges and loops are drawn apart, each with its weight beside it (#422).
+  `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
+  with its amounts (#389).
+- **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
+  from a list, and the page says which version and path it shows (#388).
+- The error for single-edge edits of a multigraph had a line break and spaces in the middle.
 
 ## 0.4.0 — unreleased
 

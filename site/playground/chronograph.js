@@ -11,8 +11,9 @@
 // are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
 // passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
 // the exact integers they hold unless wrapped with `float(x)`, and the integral floats of change
-// sets, Datalog facts and standing queries come back wrapped, so a diff replays exactly and a fact
-// can be looked up and explained. Failures throw ChronographError.
+// sets, Datalog facts and standing queries and every NaN with bits of its own come back wrapped, so
+// a diff replays exactly and a fact can be looked up and explained. Failures throw ChronographError,
+// and a value that has no exact form in a request a TypeError.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -47,13 +48,30 @@ function floatTag(x) {
   return `0x${view.getBigUint64(0).toString(16).padStart(16, "0")}`;
 }
 
+/** The bits of JavaScript's (and the engine's) ordinary NaN. */
+const NAN_BITS = "0x7ff8000000000000";
+
 /** A number to send as a float even when its value is integral (JavaScript has one number
  * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. Change sets,
  * conflicts, Datalog facts and standing queries return their integral float values as Float64 too,
- * so that they can be sent back unchanged; `valueOf()` makes it usable in arithmetic. */
+ * so that they can be sent back unchanged; `valueOf()` makes it usable in arithmetic.
+ *
+ * A NaN has a sign and 51 bits of payload that a JavaScript number does not keep. One that
+ * differs from the ordinary NaN comes from the engine as a Float64 whose `bits` hold all 64
+ * (`"0x"` and 16 hexadecimal digits); no other Float64 has this property. */
 export class Float64 {
   constructor(value) {
     this.value = Number(value);
+  }
+  /** The float with these 64 bits: a BigInt, or `"0x"` and 16 hexadecimal digits. */
+  static fromBits(bits) {
+    const text = typeof bits === "bigint" && bits >= 0n ? `0x${bits.toString(16).padStart(16, "0")}` : String(bits).toLowerCase();
+    if (!/^0x[0-9a-f]{16}$/.test(text)) throw new RangeError(`${String(bits)} is not 64 bits`);
+    const view = new DataView(new ArrayBuffer(8));
+    view.setBigUint64(0, BigInt(text));
+    const float = new Float64(view.getFloat64(0));
+    if (Number.isNaN(float.value) && text !== NAN_BITS) float.bits = text;
+    return float;
   }
   valueOf() {
     return this.value;
@@ -66,9 +84,42 @@ export class Float64 {
 /** Shorthand for `new Float64(value)`. */
 export const float = (value) => new Float64(value);
 
+/** What a value is, for error messages. */
+function kindOf(value) {
+  if (value === null || value === undefined) return String(value);
+  if (Array.isArray(value)) return "an array";
+  const name = typeof value === "object" ? value.constructor?.name || "object" : typeof value;
+  return `${/^[aeio]/i.test(name) ? "an" : "a"} ${name}`;
+}
+
+/** Whether `value` is an object like `{...}` or `Object.create(null)`, of any realm (a frame's
+ * Object.prototype is another object, but nothing is above it either). */
+function isPlain(value) {
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
+/** The protocol's form of a plain object or a Map with string keys; entries that are undefined
+ * are left out. Anything else is a TypeError: a Set or a Date would arrive empty, and an instance
+ * of a class without what makes it one. */
+function encodeRecord(value, what) {
+  if (!(value instanceof Map) && !isPlain(value)) throw new TypeError(`${what} ${kindOf(value)}`);
+  const out = {};
+  for (const [key, item] of value instanceof Map ? value : Object.entries(value)) {
+    if (typeof key !== "string") throw new TypeError("object keys must be strings");
+    if (item === undefined) continue;
+    // Assigning to `__proto__` would set the prototype instead of a key.
+    if (key !== "__proto__") out[key] = encode(item);
+    else Object.defineProperty(out, key, { value: encode(item), enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
 /** Converts a JavaScript value into the protocol's JSON form (BigInt, integral numbers outside
  * the safe range, non-finite numbers, `-0` and Float64 become tags; maps whose only key is a tag
- * name are escaped). */
+ * name are escaped). Objects are plain objects, Maps with string keys, arrays and Float64;
+ * everything else is a TypeError. */
 export function encode(value) {
   switch (typeof value) {
     case "bigint":
@@ -87,17 +138,9 @@ export function encode(value) {
       return null;
     case "object": {
       if (value === null) return null;
-      if (value instanceof Float64) return { $float: floatTag(value.value) };
-      if (Array.isArray(value)) return value.map(encode);
-      const entries = value instanceof Map ? value.entries() : Object.entries(value);
-      const out = {};
-      for (const [key, item] of entries) {
-        if (typeof key !== "string") throw new TypeError("object keys must be strings");
-        if (item === undefined) continue;
-        // Assigning to `__proto__` would set the prototype instead of a key.
-        if (key !== "__proto__") out[key] = encode(item);
-        else Object.defineProperty(out, key, { value: encode(item), enumerable: true, writable: true, configurable: true });
-      }
+      if (value instanceof Float64) return { $float: Number.isNaN(value.value) && value.bits ? value.bits : floatTag(value.value) };
+      if (Array.isArray(value)) return Array.from(value, (item) => encode(item));
+      const out = encodeRecord(value, "cannot encode");
       const only = soleKey(out);
       return only !== undefined && TAGS.has(only) ? { $map: out } : out;
     }
@@ -110,14 +153,15 @@ function decodeFloat(tag) {
   if (tag === "NaN") return NaN;
   if (tag === "inf") return Infinity;
   if (tag === "-inf") return -Infinity;
-  const view = new DataView(new ArrayBuffer(8));
-  view.setBigUint64(0, BigInt(tag));
-  return view.getFloat64(0);
+  const x = Float64.fromBits(tag);
+  // A plain number would be sent back as an integer, or as the ordinary NaN.
+  return x.bits !== undefined || (Number.isInteger(x.value) && !Object.is(x.value, -0)) ? x : x.value;
 }
 
 /** Converts a protocol value (as parsed by JSON.parse) back into JavaScript values, in place:
- * `$int` tags become BigInt, `$float` tags numbers (Float64 when the value is integral, since a
- * plain number would be sent back as an integer) and `$map` escapes plain objects. */
+ * `$int` tags become BigInt, `$float` tags numbers (Float64 where a plain number would not be sent
+ * back as the same float: integral values, and NaNs with bits of their own) and `$map` escapes
+ * plain objects. */
 export function decode(value) {
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) value[i] = decode(value[i]);
@@ -126,10 +170,7 @@ export function decode(value) {
   if (value === null || typeof value !== "object") return value;
   const only = soleKey(value);
   if (only === "$int") return BigInt(value.$int);
-  if (only === "$float") {
-    const x = decodeFloat(value.$float);
-    return Number.isInteger(x) && !Object.is(x, -0) ? new Float64(x) : x;
-  }
+  if (only === "$float") return decodeFloat(value.$float);
   const target = only === "$map" ? value.$map : value;
   for (const key of Object.keys(target)) target[key] = decode(target[key]);
   return target;
@@ -145,12 +186,15 @@ export class Chronograph {
     this.#exports = instance.exports;
   }
 
-  /** Sends one request and returns its decoded result, or throws ChronographError. */
+  /** Sends one request and returns its decoded result, or throws ChronographError. `fields` is a
+   * plain object or a Map; a TypeError reports anything else before the engine sees it. */
   call(op, fields = {}) {
-    if (fields !== null && Object.hasOwn(fields, "op")) {
+    const request = encodeRecord(fields, `the fields of the request ${JSON.stringify(op)} must be an object or a Map, not`);
+    if (fields instanceof Map ? fields.has("op") : Object.hasOwn(fields, "op")) {
       throw new TypeError(`the fields of a request must not contain "op" (the operation is ${JSON.stringify(op)})`);
     }
-    const bytes = this.#encoder.encode(JSON.stringify(encode({ ...fields, op })));
+    request.op = encode(op);
+    const bytes = this.#encoder.encode(JSON.stringify(request));
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
     new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);

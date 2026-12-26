@@ -1529,3 +1529,34 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
       tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
       updating views in place (much more code for the same effect) and pages of their own for phones.
+90. **A rejected request leaves no trace, and a form can name every value.** The review of the
+    WebAssembly build and of the Playground found one weakness in many places: something was lost or
+    changed on the way, without a word.
+    - **Rejected requests are taken back, not checked in advance.** A branch interns node IDs and takes
+      version numbers from its lineage. Both outlived a failure, and they matter: budgets follow the
+      number of known IDs, so a later update chose another path. A session owns every object of its
+      lineages, so a savepoint per request can note the length of the table and the next number, in
+      constant time, and return to them once everything that the request made is dropped. Rejected:
+      validating first (a long edit list, a statement or a stream fails late by nature, and each new
+      operation would have to know the rule), and a private table for every branch (each lookup in the
+      core would pay for it).
+    - **A NaN keeps its bits** in a `Float64` object, the wrapper's form for what a JavaScript number
+      cannot hold. Rejected: one NaN for all (the snapshot format and the digests of Python and Rust
+      tell them apart, so a change set would not replay).
+    - **`typed` is an option of the request.** The engine tells `1.0` from `1`, JavaScript does not.
+      Results stay plain numbers, with which programs compute; whoever sends attributes back or shows
+      their type asks for it. Rejected: typed results for all (every caller would have to unwrap them).
+    - **One notation for IDs and keys.** A field takes the text as it stands, spaces included, and a
+      text that starts with a quote as a JSON string. So every string can be entered, also the empty
+      one and one with a line break, and the page shows it in the form in which it can be entered.
+      Rejected: trimming (it names another node), and quotes around everything (nobody should need JSON
+      for `Tokyo`).
+    - **The last request wins.** A file that is still being read yields to the next request, and to work
+      on the current graph. Rejected: locking the page meanwhile, and asking whether to replace it.
+    - **The graph is one stop of the Tab key**, a list box in which the arrow keys, Home, End and the
+      first letters of an ID go from node to node. Two lists beside it name a node or an edge as well,
+      also on a touch screen, which has no Shift key. Rejected: a stop for every node (hundreds of
+      them before the next control).
+    - **A multigraph is drawn as the algorithms see it**, one edge per pair with the smallest weight and
+      the number of edges behind it; the edges themselves are in the forms and the inspector. Rejected:
+      a curve for each (results refer to pairs, so there would be nothing to mark).

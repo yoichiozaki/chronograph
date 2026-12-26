@@ -36,14 +36,16 @@ v3.rows; // [["2"]]; v3.snapshot is the new version, v3.counters what changed
 rustup target add wasm32-unknown-unknown
 cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
 # -> target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
-node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the Playground's value handling
+node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the logic of the pages that use it
 ```
 
 The `wasm` profile is the release profile without debug information, with symbols stripped and
 whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
 is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
 or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
-one request (`fields` must not contain `op`). Shorthands: `version()`, `create({...})` (the options
+one request. `fields` is a plain object or a `Map` with string keys, without `op`; anything else
+(`null`, an array, a number, …) is a `TypeError`, and the engine never sees the request.
+Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
 `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `execute(parent, text,
@@ -75,7 +77,11 @@ A request is a JSON object with an `op` field; the response is `{"ok": result}` 
 `{"error": {"name", "kind", "message", ...details}}`. The wrapper returns `result` or throws a
 `ChronographError` with `name`, `kind` and `details`. Requests are checked strictly: unknown
 fields, unknown operations and mistyped values are errors (`RequestError`), never ignored, and a
-rejected request changes nothing.
+rejected request changes nothing. That includes what one cannot see: the node IDs that it was
+the first to use and the version numbers that it got to are taken back, so a later request does
+the same work (`mode`, `stats`) and returns the same versions as if the rejected one had never been
+sent, whether it failed at an unknown field, at the last of many edits or in the middle of
+`advance`.
 
 **Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
 handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released or
@@ -93,7 +99,12 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
 The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
-change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. JavaScript has
+change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. A NaN other
+than the ordinary one has a sign and a payload that a JavaScript number does not keep: it comes as
+a `Float64` whose `bits` property holds its 64 bits (`"0x7ff8000000000042"`) and is sent back with
+them; `Float64.fromBits(bits)` makes one. Objects are plain objects, `Map`s with string keys and
+arrays; the wrapper refuses everything else (a `Set`, a `Date`, a typed array, an instance of a
+class) with a `TypeError` instead of sending it without its content. JavaScript has
 one number type, so integral numbers are sent as integers: wrap a value with `float(x)` to store
 an attribute as the float `x.0`. An integral number outside the safe range is sent as `$int` with
 the exact integer it holds (never its shortest decimal form, which names a different integer);
@@ -112,8 +123,9 @@ arrays of `[u, v, value]`; tuples are arrays; node IDs are strings.
 **Exact rationals.** The [exact linear programs](linear-programming.md) (`linear_program`) and
 `multicommodity_flow` return rationals as strings `"p/q"` in lowest terms, always with the
 denominator (`"5/1"`), so that no digit is lost: `const [p, q] = s.split("/").map(BigInt)`.
-Their inputs accept the same strings, `"p"`, integers (`$int` tags of any size) and finite floats
-(their exact binary value, as in Python: `0.1` is `3602879701896397/36028797018963968`). A
+Their inputs accept the same strings, `"p"`, integers (`$int` tags of any size) and finite floats,
+as numbers or `$float` tags (their exact binary value, as in Python: `0.1` is
+`3602879701896397/36028797018963968`, and `-0` is `0`). A
 `linear_program` constraint is `[coefficients, relation, rhs]` with a dense coefficient array or
 a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bounds` is one
 `[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
@@ -160,15 +172,15 @@ digest, as the content is the same.
 | `parent` | `snapshot` | the parent version, or `null` |
 | `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
 | `info` | `snapshot` | the summary without `snapshot` |
-| `content` | `snapshot` | `{directed, multigraph, nodes: [{id, attrs}], edges: [{u, v, weight, attrs}], parallel}` (`parallel` for multigraphs: `[{u, v, key, weight, attrs}]`) |
+| `content` | `snapshot`, `typed` (false) | `{directed, multigraph, nodes: [{id, attrs}], edges: [{u, v, weight, attrs}], parallel}` (`parallel` for multigraphs: `[{u, v, key, weight, attrs}]`); with `typed`, integral floats as in [change sets](#operations) |
 | `history` | `snapshot` | `[{version, timestamp, message}]`, root first |
 | `node_history` | `snapshot`, `id` | `[{version, before, after}]` presence changes |
 | `edge_history` | `snapshot`, `u`, `v` | `[{version, before, after}]` weights (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
 | `common_ancestor` | `a`, `b` | version ID |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
-| `query` | `snapshot`, `query`, `params` ({}) | `{columns, rows}` ([query language](query.md)) |
-| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp` | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
+| `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, rows}` ([query language](query.md)) |
+| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true) | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, stats}` (below) |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
@@ -188,7 +200,7 @@ digest, as the content is the same.
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
-| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
+| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
 | `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
@@ -268,7 +280,9 @@ never becomes the integer `1`. The same form keeps the types of conflict details
 `theirs`), of [Datalog](datalog.md#webassembly) facts and bindings, which can be sent back to
 `index_read` and `explain`, and of the rows of [standing queries](standing-queries.md)
 (`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
-row and adds another. Everywhere else integral floats are plain numbers.
+row and adds another. The attributes of `content` and the rows of `query` and `execute` have it when
+the request says `"typed": true`: use it when you send attributes back, for example with
+`set_parallel_edge`, or show their type. Everywhere else integral floats are plain numbers.
 
 ## Algorithms and generators
 

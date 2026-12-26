@@ -19,9 +19,11 @@
   <section class="intro">
     <h1>Interactive demo</h1>
     <p>Each scenario was computed by the real library when this site was built (see the footer).
-      Pick a version on the left: the graph shows distances from the source, nodes are coloured by
+      Pick a version: the graph shows distances from the source, nodes are coloured by
       how their distance changed relative to the baseline, and the panel lists the index mode, its
-      work counters and the structural diff. Click a node to highlight its shortest path.</p>
+      work counters and the structural diff. Pick a node, in the graph or from the list above it, to
+      highlight its shortest path. On the keyboard the arrow keys go from node to node, Enter picks one and
+      Escape clears the path.</p>
     <p><strong>Larger applications:</strong> <a href="constellation/index.html">Constellation</a> runs a
       network of 4,408 satellites live in your browser, tens of thousands of versions per second,
       each with exact routes. The <a href="resilience/index.html">Resilience Lab</a>
@@ -32,7 +34,7 @@
     <label>Scenario <select id="scenario"></select></label>
   </section>
   <section class="layout">
-    <aside class="versions"><h2>Versions</h2><ol id="versions"></ol>
+    <aside class="versions" aria-labelledby="versions-title"><h2 id="versions-title">Versions</h2><ol id="versions"></ol>
       <div class="legend">
         <span><i class="dot better"></i>shorter than baseline</span>
         <span><i class="dot worse"></i>longer / unreachable</span>
@@ -42,9 +44,10 @@
         <span><i class="line path"></i>selected path</span>
       </div>
     </aside>
-    <figure class="canvas"><svg id="graph" viewBox="0 0 1000 720" role="img" aria-label="graph"></svg>
-      <figcaption id="caption"></figcaption></figure>
-    <aside class="panel" id="panel"></aside>
+    <figure class="canvas"><label>Shortest path to <select id="target"></select></label>
+      <svg id="graph" viewBox="0 0 1000 720" tabindex="-1" role="listbox" aria-label="Nodes of the graph"></svg>
+      <figcaption id="caption" aria-live="polite"></figcaption></figure>
+    <aside class="panel" id="panel" aria-label="The version in detail"></aside>
   </section>
   <section id="connectivity"></section>
 </main>

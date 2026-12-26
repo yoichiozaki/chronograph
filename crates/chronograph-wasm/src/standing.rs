@@ -104,6 +104,16 @@ pub(crate) fn run<'s>(
     match op {
         "standing_changes" => {
             let (q, other) = (standing("index")?, standing("other")?);
+            // The error class of the Python bindings, and of two indexes with different sources.
+            if q.text() != other.text() || q.params() != other.params() {
+                return Err(ApiError {
+                    name: "IndexMismatchError",
+                    ..ApiError::request(
+                        "standing_changes compares two versions of one standing query: the texts \
+                         or the parameters differ",
+                    )
+                });
+            }
             Ok(changes_json(&q.changes(other)?))
         }
         "standing_timeline" => {
@@ -278,7 +288,8 @@ mod tests {
             r#"{"op":"index","snapshot":1,"kind":"standing_query","query":"MATCH (n) RETURN id(n)"}"#,
         );
         let e = err(&mut s, r#"{"op":"standing_changes","index":2,"other":3}"#);
-        assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
+        assert_eq!(e.at("name"), &Json::Str("IndexMismatchError".into()));
+        assert_eq!(e.at("kind"), &Json::Str("InvalidValue".into()));
         ok(
             &mut s,
             r#"{"op":"index","snapshot":1,"kind":"components","weak":true}"#,
@@ -296,5 +307,23 @@ mod tests {
         );
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         assert_eq!(s.live_handles(), (1, 3));
+        // The same text with other parameters is another query; other lineages are another error.
+        for x in [1, 2] {
+            ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"index","snapshot":1,"kind":"standing_query","query":"MATCH (n) RETURN $x","params":{{"x":{x}}}}}"#
+                ),
+            );
+        }
+        let e = err(&mut s, r#"{"op":"standing_changes","index":5,"other":6}"#);
+        assert_eq!(e.at("name"), &Json::Str("IndexMismatchError".into()));
+        ok(&mut s, r#"{"op":"create"}"#);
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":7,"kind":"standing_query","query":"MATCH (n) RETURN n"}"#,
+        );
+        let e = err(&mut s, r#"{"op":"standing_changes","index":2,"other":8}"#);
+        assert_eq!(e.at("name"), &Json::Str("LineageError".into()));
     }
 }

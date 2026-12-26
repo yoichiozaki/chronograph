@@ -8,18 +8,51 @@
 //! [`crate::Snapshot::without_history`] starts such a chain anew inside the lineage: its root
 //! holds the content of an earlier version and remembers only that version's number.
 
+use std::cell::RefCell;
 use std::cmp::Ordering as Order;
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::symbols::{Handle, SymbolTable};
 
 static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
+/// Lineages with their numbers, oldest first.
+type Started = Vec<(u64, Weak<Lineage>)>;
+
+thread_local! {
+    /// The lineages this thread starts, while a savepoint records them.
+    static STARTED: RefCell<Option<Started>> = const { RefCell::new(None) };
+}
+
+/// Starts recording the lineages that this thread starts; `false` if that is on already.
+pub(crate) fn record_started() -> bool {
+    STARTED.with_borrow_mut(|s| s.is_none() && s.replace(Vec::new()).is_none())
+}
+
+/// Stops recording and returns the lineages started since.
+pub(crate) fn stop_recording() -> Started {
+    STARTED.take().unwrap_or_default()
+}
+
+/// Gives the numbers of these lineages to the next ones, newest first, until one of them is
+/// still in use or was not the last number given out (another thread may have taken one since).
+pub(crate) fn take_back(started: &Started) {
+    for (id, lineage) in started.iter().rev() {
+        let free = lineage.strong_count() == 0
+            && NEXT_LINEAGE
+                .compare_exchange(id + 1, *id, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        if !free {
+            break;
+        }
+    }
+}
 
 /// Shared by every workspace, snapshot and index of one lineage.
 pub(crate) struct Lineage {
@@ -37,17 +70,34 @@ impl Lineage {
     }
 
     pub(crate) fn with_kind(directed: bool, multi: bool) -> Arc<Self> {
-        Arc::new(Lineage {
+        let lineage = Arc::new(Lineage {
             id: NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed),
             directed,
             multi,
             symbols: SymbolTable::default(),
             next_seq: AtomicU64::new(0),
-        })
+        });
+        STARTED.with_borrow_mut(|started| {
+            if let Some(started) = started {
+                started.push((lineage.id, Arc::downgrade(&lineage)));
+            }
+        });
+        lineage
     }
 
     pub(crate) fn next_seq(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The number of the next commit.
+    pub(crate) fn sequence(&self) -> u64 {
+        self.next_seq.load(Ordering::Relaxed)
+    }
+
+    /// Goes back to a number that [`Lineage::sequence`] returned. Only for a caller that knows
+    /// that every version committed since then is gone.
+    pub(crate) fn set_sequence(&self, seq: u64) {
+        self.next_seq.store(seq, Ordering::Relaxed);
     }
 }
 

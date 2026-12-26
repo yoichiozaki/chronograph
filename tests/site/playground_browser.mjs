@@ -1,0 +1,515 @@
+// Headless browser check of the Playground on the built site (see browser.mjs).
+//
+//   node tests/site/playground_browser.mjs [site directory, default build/site]
+//
+// It works the page through its own controls, with the real engine: IDs and keys that a form could
+// change on the way (spaces, line breaks, quotes), numbers that a display could change (infinities,
+// -0, 1.0), files that arrive late or not at all, the live index, the picture of loops, opposite
+// arcs and flows, the parallel edges of a multigraph, and everything again from the keyboard alone,
+// with names and roles. What a commit holds is read back from the file that the page offers for
+// download, by an engine of its own. The functions for values, shapes and marks have tests of
+// their own (tests/wasm/playground.mjs).
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { load } from "../../site/playground/chronograph.js";
+import { formatValue } from "../../site/playground/values.js";
+import { browserChecks } from "./browser.mjs";
+
+const site = process.argv[2] ?? "build/site";
+const page = { name: "playground", site, needs: ["playground/index.html", "playground/chronograph.wasm"], size: [1440, 900] };
+
+/** Runs in the page before its scripts: what the checks do there again and again. */
+const HELPERS = `
+  window.$ = (selector) => document.querySelector(selector);
+  window.all = (selector) => [...document.querySelectorAll(selector)];
+  window.act = {
+    /** Fills in the fields of a form and presses one of its buttons. */
+    submit(form, button, values = {}) {
+      const f = $(form);
+      for (const [name, value] of Object.entries(values)) {
+        const field = f.elements.namedItem(name);
+        field.value = value;
+        const radio = field instanceof RadioNodeList && [...field].find((r) => r.checked);
+        (radio || field).dispatchEvent(new Event(radio ? "change" : "input", { bubbles: true }));
+      }
+      f.requestSubmit(f.elements.namedItem(button));
+    },
+    sample(key) {
+      $("#sample").value = key;
+      $("#load-sample").click();
+    },
+    commit() {
+      $("#form-commit").requestSubmit(document.querySelector("#form-commit [name=commit]"));
+      return $("#status").textContent;
+    },
+    query(text) {
+      $("#query-text").value = text;
+      $("#run-query").click();
+      return all("#query-result tbody tr").map((r) => [...r.cells].map((c) => c.textContent));
+    },
+    /** A snapshot file with these edits, made by the page's engine. */
+    file(name, edits, options = {}) {
+      const { snapshot } = chronograph.create({ ...options, edits });
+      const { data } = chronograph.call("to_bytes", { snapshot });
+      chronograph.release([snapshot]);
+      return new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name);
+    },
+    choose(file) {
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      $("#import").files = transfer.files;
+      $("#import").dispatchEvent(new Event("change"));
+    },
+    async open(name, edits, options) {
+      act.choose(act.file(name, edits, options));
+      while (!$("#status").textContent.startsWith("Opened " + name)) await new Promise((r) => setTimeout(r, 20));
+    },
+    /** The viewed version as the page offers it for download, in base64. */
+    async download() {
+      act.saved = null;
+      $("#export").click();
+      const bytes = new Uint8Array(await act.saved.arrayBuffer());
+      return btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+    },
+    handles: () => chronograph.call("handles"),
+  };
+  // Nothing is written to the machine that runs the checks.
+  const { createObjectURL } = URL;
+  URL.createObjectURL = (blob) => { act.saved = blob; return createObjectURL(blob); };
+  const { click } = HTMLAnchorElement.prototype;
+  HTMLAnchorElement.prototype.click = function () { if (!this.download) click.call(this); };
+`;
+
+await browserChecks(page, async (t) => {
+  const { evaluate, until, check } = t;
+  const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
+  /** The viewed version, read back from the downloaded file by another engine. */
+  const saved = async () => {
+    const { snapshot } = engine.call("from_bytes", { data: await evaluate("act.download()") });
+    const content = engine.call("content", { snapshot, typed: true });
+    engine.release([snapshot]);
+    return content;
+  };
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const centre = (element) => evaluate(`(() => { const e = ${element}; e.scrollIntoView({ block: "center" }); const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
+  const press = async (at) => {
+    await t.mouse("mousePressed", ...at);
+    await t.mouse("mouseReleased", ...at);
+  };
+  const circle = (id) => `all("#canvas .node").find((n) => n.dataset.id === ${JSON.stringify(id)}).querySelector("circle")`;
+  const status = () => evaluate(`$("#status").textContent`);
+
+  await t.before(HELPERS);
+  await t.open("playground/index.html");
+  await until(`Boolean(window.chronograph) && all("#canvas .node").length === 26`, "the engine and the first graph");
+  check("the engine loads and draws a sample", (await status()).startsWith("Rail network"));
+
+  // --- Every value is shown as it is.
+  await evaluate(`act.open("float.cgs", [{ op: "add_node", id: "a", attrs: { pos: Infinity, neg: -Infinity, m0: -0, int: 1, nested: { list: [-Infinity, null] } } }])`);
+  await evaluate(`act.submit("#form-attr", "set", { kind: "node", node: "a", key: "one", value: "1.0" }); act.commit()`);
+  const cells = await evaluate(`act.query("MATCH (n) RETURN n.pos, n.neg, n.m0, n.unknown, n.int, n.one, n.nested")[0]`);
+  check("query cells tell infinities, -0, 1.0 and a missing value apart", same(cells, ["Infinity", "-Infinity", "-0.0", "null", "1", "1.0", '{"list": [-Infinity, null]}']), JSON.stringify(cells));
+  await press(await centre(circle("a")));
+  const shown = await evaluate(`$("#inspector").textContent`);
+  check("the inspector shows them too", shown.includes('{"int": 1, "m0": -0.0, "neg": -Infinity, "nested": {"list": [-Infinity, null]}, "one": 1.0, "pos": Infinity}'), shown);
+
+  // --- IDs and keys reach the engine as they were entered: spaces, the empty key, line breaks.
+  await evaluate(`act.sample("empty")`);
+  await evaluate(`(() => {
+    for (const id of ["x", " x ", "y"]) act.submit("#form-node", "add", { node: id, attrs: '{"a": 1, " a ": 2}' });
+    act.submit("#form-edge", "add", { u: " x ", v: "y", weight: "1" });
+    act.commit();
+    const attr = (values) => act.submit("#form-attr", "set", values);
+    attr({ kind: "node", node: "x", key: " a ", value: "9" });
+    attr({ kind: "node", node: " x ", key: '""', value: "0" });
+    attr({ kind: "node", node: " x ", key: "  ", value: "3" });
+    attr({ kind: "edge", u: " x ", v: "y", key: " k ", value: "4" });
+    act.commit();
+  })()`);
+  let content = await saved();
+  check("attributes go to the node and the key that were named, spaces included",
+    same(content.nodes.map((n) => [n.id, n.attrs]), [[" x ", { "": 0, "  ": 3, " a ": 2, a: 1 }], ["x", { " a ": 9, a: 1 }], ["y", { " a ": 2, a: 1 }]]) && same(content.edges[0].attrs, { " k ": 4 }),
+    JSON.stringify(content));
+  const source = await evaluate(`(() => { $("#index-source").value = " x "; $("#build-index").click(); return [$("#index-source").value, $("#legend").textContent, all("#canvas .node").filter((n) => n.querySelector(".value")).length]; })()`);
+  check("the source of the index is exact, and labels show its spaces", source[0] === '" x "' && source[1].includes('distance from " x " (index)') && source[2] === 2, JSON.stringify(source));
+  const quoted = await evaluate(`act.submit("#form-node", "add", { node: '"x"@en' }), $("#status").textContent`);
+  check("a quote that starts no JSON string is refused with the right form", quoted.includes(String.raw`"\"x\"@en"`), quoted);
+
+  await evaluate(`act.open("lines.cgs", ["A\\nB", "AB", "A\\rB", "C"].map((id) => ({ op: "add_node", id })).concat([{ op: "add_edge", u: "A\\nB", v: "C", weight: 1 }, { op: "add_edge", u: "AB", v: "C", weight: 2 }, { op: "add_edge", u: "A\\rB", v: "C", weight: 3 }]))`);
+  for (const id of ["A\nB", "AB", "A\rB"]) {
+    await press(await centre(circle(id)));
+    await evaluate(`act.submit("#form-attr", "set", { key: "picked", value: ${JSON.stringify(JSON.stringify(id))} })`);
+  }
+  await evaluate("act.commit()");
+  content = await saved();
+  check("a node picked on the canvas is the one that is edited, whatever its ID holds", same(content.nodes.map((n) => [n.id, n.attrs.picked]), [["A\nB", "A\nB"], ["A\rB", "A\rB"], ["AB", "AB"], ["C", undefined]]), JSON.stringify(content.nodes));
+  await press(await centre(circle("A\nB")));
+  await t.mouse("mousePressed", ...(await centre(circle("C"))), { modifiers: 8 });
+  await t.mouse("mouseReleased", ...(await centre(circle("C"))), { modifiers: 8 });
+  await evaluate(`act.submit("#form-edge", "set", { weight: "7" })`);
+  await evaluate("act.commit()");
+  content = await saved();
+  check("so are the ends of an edge", same(content.edges.map((e) => [e.u, e.v, e.weight]), [["A\nB", "C", 7], ["A\rB", "C", 3], ["AB", "C", 2]]), JSON.stringify(content.edges));
+  await press(await centre(circle("A\nB")));
+  const heading = await evaluate(`[$("#inspector h3").textContent, $("#form-node").elements.node.value]`);
+  await evaluate(`act.submit("#form-node", "remove")`);
+  await evaluate("act.commit()");
+  content = await saved();
+  check("removing the picked node removes no other", same(content.nodes.map((n) => n.id), ["A\rB", "AB", "C"]) && same(heading, [String.raw`Node "A\nB"`, String.raw`"A\nB"`]), JSON.stringify([heading, content.nodes]));
+  const pasted = await evaluate(`(() => {
+    const field = $("#form-node").elements.node;
+    const paste = (text) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      return field.dispatchEvent(new ClipboardEvent("paste", { clipboardData, cancelable: true, bubbles: true }));
+    };
+    field.value = "";
+    const plain = paste("AB");
+    paste("A\\nB");
+    const first = field.value;
+    field.setSelectionRange(first.length - 1, first.length - 1);
+    paste("\\r");
+    return [plain, first, field.value];
+  })()`);
+  check("a pasted line break is kept instead of joining the lines", same(pasted, [true, String.raw`"A\nB"`, String.raw`"A\nB\r"`]), JSON.stringify(pasted));
+
+  // --- Files take time to read. The last request wins, and nobody's work is replaced.
+  await evaluate(`act.slow = (name) => {
+    const file = act.file(name, [{ op: "add_node", id: name }], { message: name });
+    const read = file.arrayBuffer.bind(file);
+    let settle;
+    file.arrayBuffer = () => new Promise((ok, fail) => { settle = { ok: async () => ok(await read()), fail }; });
+    act.choose(file);
+    return { finish: async () => { await settle.ok(); await new Promise((r) => setTimeout(r, 30)); }, fail: async () => { settle.fail(new DOMException("cannot read", "NotReadableError")); await new Promise((r) => setTimeout(r, 30)); } };
+  };
+  act.state = () => [$("#status").textContent, $("#view-title").textContent, all("#canvas .node").map((n) => n.dataset.id).join(), act.handles().snapshots]`);
+  const [reading, before, after] = await evaluate(`(async () => {
+    const first = act.slow("first.cgs");
+    const reading = $("#status").textContent;
+    act.sample("empty");
+    act.submit("#form-node", "add", { node: "new work" });
+    act.commit();
+    const before = act.state();
+    await first.finish();
+    return [reading, before, act.state()];
+  })()`);
+  check("a file that arrives late replaces neither a newer graph nor its commits", reading === "Reading first.cgs…" && before[2] === "new work" && before[3] === 2 && same(before, after), JSON.stringify([before, after]));
+  const reversed = await evaluate(`(async () => {
+    const [a, b] = [act.slow("a.cgs"), act.slow("b.cgs")];
+    await b.finish();
+    const shown = act.state();
+    await a.finish();
+    return [shown, act.state()];
+  })()`);
+  check("of two files the one chosen last is shown, in whatever order they arrive", reversed[0][2] === "b.cgs" && reversed[0][3] === 1 && same(reversed[0], reversed[1]), JSON.stringify(reversed));
+  const failed = await evaluate(`(async () => {
+    const lost = act.slow("lost.cgs");
+    await lost.fail();
+    const shown = act.state();
+    const stale = act.slow("stale.cgs");
+    act.sample("empty");
+    const sample = act.state();
+    await stale.fail();
+    return [shown, sample, act.state()];
+  })()`);
+  check("a file that cannot be read is reported, and changes nothing", failed[0][0] === "Cannot read lost.cgs: NotReadableError: cannot read. The previous graph is unchanged." && failed[0][2] === "b.cgs", failed[0][0]);
+  check("unless nobody waits for it any more", same(failed[1], failed[2]), JSON.stringify(failed));
+  const edited = await evaluate(`(async () => {
+    const file = act.slow("later.cgs");
+    act.submit("#form-node", "add", { node: "kept" });
+    act.commit();
+    await file.finish();
+    return act.state();
+  })()`);
+  check("work on the current graph while a file is read is kept, and the page says so", edited[2] === "kept" && edited[0].startsWith("later.cgs was not opened"), JSON.stringify(edited));
+
+  // --- The live index goes on after a mistake in its replacement.
+  await evaluate(`act.sample("rail")`);
+  const index = await evaluate(`(() => {
+    const build = (source) => { $("#index-source").value = source; $("#build-index").click(); };
+    build("Tokyo");
+    const one = act.handles().indexes;
+    build("missing");
+    const error = $("#index-error").textContent;
+    const state = [act.handles().indexes, $("#index-state").textContent, $("#legend").textContent];
+    act.submit("#form-edge", "set", { u: "Tokyo", v: "Shinagawa", weight: "5" });
+    act.commit();
+    const moved = [$("#index-log").children.length, $("#index-log li").textContent, all("#canvas .node").find((n) => n.dataset.id === "Shinagawa").querySelector(".value").textContent, $("#index-state").textContent];
+    build("Hakata");
+    return { one, error, state, moved, after: act.handles().indexes, followed: $("#index-state").textContent };
+  })()`);
+  check("a missing source leaves the index from before at work, and says so", index.one === 1 && index.state[0] === 1 && index.error.includes('"missing" not found') && index.error.includes("still active: shortest paths from Tokyo") && index.state[2].includes("distance from Tokyo (index)"), JSON.stringify(index));
+  check("and it follows the next commit", index.moved[0] === 2 && index.moved[1].startsWith("incremental") && index.moved[2] === "5" && index.moved[3].endsWith("at v" + (await evaluate(`$("#view-title").textContent.match(/v(\\d+:\\d+)/)[1]`)) + "."), JSON.stringify(index.moved));
+  check("a new index takes the place of the old one", index.after === 1 && index.followed.includes("shortest paths from Hakata"), index.followed);
+  const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
+  check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
+
+  // --- The tools are tabs: one stop of the Tab key, the arrow keys between them, named panels.
+  await evaluate(`act.sample("rail")`);
+  const tab = () => evaluate(`({
+    focused: document.activeElement.dataset.tab,
+    selected: all("#tools [aria-selected=true]").map((e) => e.dataset.tab).join(),
+    visible: all("[role=tabpanel]").filter((p) => !p.hidden && p.offsetParent).map((p) => p.id + " " + document.getElementById(p.getAttribute("aria-labelledby")).dataset.tab).join(),
+    stops: all("#tools [role=tab]").filter((e) => e.tabIndex === 0).length,
+  })`);
+  const tabs = ["edit", "query", "algorithms", "index", "inspect"];
+  await evaluate(`$("#clear-highlight").focus()`);
+  const reach = async (condition, options) => {
+    for (let i = 0; i < 12 && !(await evaluate(condition)); i++) await t.key("Tab", options);
+    return evaluate(condition);
+  };
+  check("the Tab key reaches the tools", await reach(`document.activeElement.id === "tab-edit"`));
+  const walked = [];
+  for (let i = 0; i < 5; i++) {
+    await t.key("ArrowRight");
+    walked.push(await tab());
+  }
+  check("the arrow keys go from tool to tool", walked.every((w, i) => same(w, { focused: tabs[(i + 1) % 5], selected: tabs[(i + 1) % 5], visible: `panel-${tabs[(i + 1) % 5]} ${tabs[(i + 1) % 5]}`, stops: 1 })), JSON.stringify(walked));
+  await t.key("ArrowLeft");
+  const last = await tab();
+  await t.key("Home");
+  const first = await tab();
+  await t.key("End");
+  check("and so do Home and End", last.focused === "inspect" && first.focused === "edit" && (await tab()).focused === "inspect");
+  await t.key("Home");
+  await t.key("ArrowRight");
+  await t.key("Tab");
+  await t.key("Tab");
+  const label = await evaluate(`[document.activeElement.id, document.activeElement.labels[0].textContent.trim()]`);
+  check("Tab goes on into the chosen tool, where the query has a label", same(label, ["query-text", "Query"]), JSON.stringify(label));
+  for (const name of tabs) {
+    await evaluate(`$("#tab-${name}").click()`);
+    await t.audit(`names, labels, tabs and IDs are sound in ${name}`);
+  }
+
+  // --- The keyboard alone: versions of every branch, nodes, edges and their history.
+  const log = () => evaluate(`({ focused: document.activeElement.dataset?.version, viewed: $("#graph-log .viewed")?.dataset.version, title: $("#view-title").textContent, branch: $("#branch").value, selected: all('#graph-log [aria-selected="true"]').length, stops: all("#graph-log .commit").filter((e) => e.tabIndex === 0).length, scrub: $("#scrub").getAttribute("aria-valuetext") })`);
+  await evaluate(`$("#form-branch button").focus()`);
+  await t.key("Tab");
+  const newest = await log();
+  check("the versions are one stop of the Tab key, at the one that is viewed", newest.focused !== undefined && newest.focused === newest.viewed && newest.selected === 1 && newest.stops === 1 && newest.title.startsWith("Faster Nozomi"), JSON.stringify(newest));
+  await t.key("ArrowDown");
+  const maglev = await log();
+  check("ArrowDown shows a commit of another branch without checking it out", maglev.title.startsWith("Chuo maglev") && maglev.focused === maglev.viewed && maglev.branch === "main" && maglev.stops === 1, JSON.stringify(maglev));
+  await t.key("End");
+  const oldest = await log();
+  await t.key("ArrowUp");
+  const above = await log();
+  await t.key("Home");
+  check("Home, End and ArrowUp work as in a list, and the time axis says where it is", oldest.title.startsWith("2024 timetable") && oldest.scrub === "1/3: 2024 timetable (t=2024)" && above.title.startsWith("Hokuriku line") && same(await log(), newest), JSON.stringify([oldest, above]));
+  const names = await evaluate(`all("#graph-log .commit").map((e) => e.getAttribute("aria-label"))`);
+  check("every version has a name", names.length === 5 && names[0].startsWith("Faster Nozomi: Nagoya–Kyoto 33 min, head of main, version ") && names[0].endsWith("time 2026, 26 nodes, 26 edges"), names[0]);
+
+  const node = () => evaluate(`({ focused: document.activeElement.dataset?.id, selected: all('#canvas [aria-selected="true"]').map((e) => e.dataset.id).sort().join(), stops: all("#canvas .node").filter((e) => e.tabIndex === 0).length, heading: $("#inspector h3")?.textContent ?? "" })`);
+  await evaluate(`$("#clear-highlight").focus()`);
+  await t.key("Tab");
+  const start = await node();
+  check("the graph is one stop of the Tab key", start.focused === "Atami" && start.stops === 1, JSON.stringify(start));
+  await t.key("ArrowRight");
+  const second = await node();
+  await t.key("End");
+  const end = await node();
+  await t.text("shin-o");
+  const found = await node();
+  check("arrow keys, End and the first letters go from node to node", second.focused === "Gifu-Hashima" && end.focused === "Toyohashi" && found.focused === "Shin-Osaka" && found.stops === 1, JSON.stringify([second, end, found]));
+  await t.key("Enter");
+  const one = await node();
+  await t.text("k");
+  await t.sleep(750);
+  await t.text("ky");
+  await t.key("Enter", { shift: true });
+  const two = await node();
+  check("Enter selects a node, Shift+Enter the edge to a second one, and the focus stays", one.focused === "Shin-Osaka" && one.selected === "Shin-Osaka" && one.heading === "Node Shin-Osaka" && two.focused === "Kyoto" && two.selected === "Kyoto,Shin-Osaka" && two.heading === "Edge Shin-Osaka – Kyoto", JSON.stringify([one, two]));
+  const history = await evaluate(`[...$("#inspector").querySelectorAll("ol li")].map((e) => e.textContent)`);
+  check("the inspector gives the edge's weight and history", history.length === 1 && /^absent → 14 in v\d+:0 2024 timetable$/.test(history[0]) && (await evaluate(`$("#inspector dd").textContent`)) === "14", JSON.stringify(history));
+  await t.key("Escape");
+  check("Escape clears the selection", (await node()).selected === "" && (await node()).focused === "Kyoto");
+  const spoken = await evaluate(`(() => { act.sample("rail"); $("#index-source").value = "Tokyo"; $("#build-index").click(); return all("#canvas .node").filter((n) => ["Tokyo", "Omiya"].includes(n.dataset.id)).map((n) => n.getAttribute("aria-label")); })()`);
+  check("a node's name says what the picture shows", same(spoken, ["Omiya, 24", "Tokyo, 0"]), JSON.stringify(spoken));
+
+  // The same without the graph: two lists and the edges of a node, for the keyboard and for touch.
+  await evaluate(`$("#tab-inspect").focus(); $("#tab-inspect").click()`);
+  await t.key("Tab");
+  await t.text("Nagoya");
+  await t.key("Tab");
+  const picked = await node();
+  await t.text("Kyoto");
+  await t.key("Tab");
+  const edge = await node();
+  check("two labelled lists select a node and an edge", picked.selected === "Nagoya" && picked.heading === "Node Nagoya" && edge.selected === "Kyoto,Nagoya" && edge.heading === "Edge Nagoya – Kyoto", JSON.stringify([picked, edge]));
+  await evaluate(`$("#inspect-second").value = ""; $("#inspect-second").dispatchEvent(new Event("change")); $("#inspect-second").focus()`);
+  await reach(`document.activeElement.closest(".pg-edges li") !== null`);
+  await t.key("Tab");
+  await t.key("Enter");
+  const followed = await evaluate(`[document.activeElement.tagName, document.activeElement.textContent, $("#inspect-node").value, $("#inspect-second").value]`);
+  check("the edges of a node lead to the inspector of each", followed[0] === "H3" && followed[1].startsWith("Edge ") && followed[2] !== "" && followed[3] !== "", JSON.stringify(followed));
+  await evaluate(`$("#tab-edit").click(); act.submit("#form-node", "add", { node: "one", attrs: "" }); act.submit("#form-node", "add", { node: "two" }); $("#pending button").focus()`);
+  await t.key("Enter");
+  const kept = await evaluate(`[$("#pending").children.length, document.activeElement.getAttribute("aria-label")]`);
+  await t.key("Enter");
+  check("unstaging keeps the focus in the list, then at the field below", same(kept, [1, "Unstage + node two"]) && (await evaluate(`document.activeElement.name`)) === "message", JSON.stringify(kept));
+  await evaluate(`$("#graph-log .commit:last-of-type").dispatchEvent(new MouseEvent("click")); $("#banner button").focus()`);
+  await t.key("Enter");
+  check("leaving a past version through the banner leads to the title", await evaluate(`document.activeElement.id === "view-title" && $("#banner").hidden`));
+
+  // --- A phone: whatever the tools show, nothing is wider than the screen.
+  const wide = [];
+  const broken = [];
+  for (const [graph, load] of [["rail", `act.sample("rail")`], ["a long ID", `act.open("long.cgs", ["x".repeat(300), "y"].map((id) => ({ op: "add_node", id, attrs: { note: "z".repeat(300) } })).concat([{ op: "add_edge", u: "x".repeat(300), v: "y", weight: 1 }]))`]]) {
+    await t.emulate({ size: [1440, 900] });
+    await evaluate(load);
+    await evaluate(`(() => {
+      $("#query-text").value = "MATCH (n) RETURN n"; $("#run-query").click();
+      $("#algorithm").value = "pagerank"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click();
+      $("#build-index").click();
+      const [id] = all("#canvas .node").map((n) => n.dataset.id);
+      $("#inspect-node").value = id; $("#inspect-second").value = ""; $("#inspect-node").dispatchEvent(new Event("change"));
+      act.submit("#form-node", "add", { node: id, attrs: "" }); act.commit();
+    })()`);
+    for (const width of [320, 360, 390, 1440]) {
+      await t.emulate({ size: [width, 740] });
+      for (const name of tabs) {
+        const over = await evaluate(`(() => {
+          $("#tab-${name}").click();
+          const { clientWidth, scrollWidth } = document.documentElement;
+          const out = all("main button, main input, main select, main textarea, main table, #view-title, #status").filter((e) => e.getClientRects().length && !e.closest(".pg-result, .pg-edges") && e.getBoundingClientRect().right > clientWidth);
+          return scrollWidth > clientWidth || out.length ? [scrollWidth - clientWidth, ...out.map((e) => e.id || e.name || e.tagName)] : null;
+        })()`);
+        if (over) wide.push([graph, width, name, ...over]);
+        const words = await t.broken("main label, main button:not(.pg-edges button)");
+        if (words.length) broken.push([graph, width, name, ...words]);
+      }
+    }
+  }
+  check("the page fits a phone with every tool, also with an ID of 300 letters", wide.length === 0, JSON.stringify(wide));
+  check("and no label is broken in the middle of a word", broken.length === 0, JSON.stringify(broken));
+  await t.emulate({});
+  await evaluate(`$("#tab-edit").click()`);
+
+  // --- Opposite arcs and loops: each has a stroke and a weight of its own, and can be picked.
+  await evaluate(`(() => {
+    act.sample("empty");
+    for (const id of ["a", "b"]) act.submit("#form-node", "add", { node: id, attrs: "" });
+    for (const [u, v, weight] of [["a", "b", 11], ["b", "a", 22], ["a", "a", 3]]) act.submit("#form-edge", "add", { u, v, weight });
+    act.commit();
+    act.submit("#form-edge", "set", { u: "a", v: "a", weight: "4" });
+    act.commit();
+    $("#relayout").click();
+  })()`);
+  await t.sleep(700);
+  const drawn = () => evaluate(`(() => {
+    const box = (e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+    return {
+      edges: all("#canvas .edge").map((g) => ({ edge: g.dataset.edge, weight: g.querySelector("text").textContent, label: box(g.querySelector("text")), length: g.querySelector(".line").getTotalLength(), d: g.querySelector(".line").getAttribute("d"), stroke: getComputedStyle(g.querySelector(".line")).stroke, head: g.querySelector(".line").getAttribute("marker-end") })),
+      nodes: all("#canvas .node .dot").map(box),
+    };
+  })()`);
+  const apart = ([a, b, c, d], [e, f, g, i]) => c <= e || g <= a || d <= f || i <= b;
+  const picture = await drawn();
+  const boxes = [...picture.edges.map((e) => e.label), ...picture.nodes];
+  check("two opposite arcs and a loop have three strokes and three weights, none on another or on a node",
+    same(picture.edges.map((e) => e.weight), ["4", "11", "22"]) && picture.edges.every((e) => e.length > 40 && e.stroke !== "none" && e.head === "url(#arrow)") && boxes.every((b, i) => boxes.every((c, j) => i === j || apart(b, c))),
+    JSON.stringify(picture));
+  const halfway = (edge) => evaluate(`(() => {
+    const line = all("#canvas .edge").find((g) => g.dataset.edge === ${JSON.stringify(edge)}).querySelector(".line");
+    line.scrollIntoView({ block: "center" });
+    const p = line.getPointAtLength(line.getTotalLength() / 2).matrixTransform(line.getScreenCTM());
+    return [p.x, p.y];
+  })()`);
+  await evaluate(`$("#tab-inspect").click()`);
+  const inspected = () => evaluate(`[$("#inspector h3").textContent, $("#inspector dd").textContent, all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), all("#canvas .edge.selected").map((e) => e.dataset.edge).join()]`);
+  const loop = '["a","a"]';
+  await press(await halfway('["b","a"]'));
+  const back = await inspected();
+  await press(await halfway(loop));
+  const byPointer = await inspected();
+  check("a click on an edge selects it, a loop as well", same(back, ["Edge b → a", "22", "absent → 22", '["b","a"]']) && same(byPointer, ["Edge a → a", "4", "absent → 3,3 → 4", loop]), JSON.stringify([back, byPointer]));
+  await evaluate(`$("#clear-highlight").click(); $("#clear-highlight").focus()`);
+  await t.key("Tab");
+  await t.key("Enter");
+  await t.key("Enter", { shift: true });
+  check("so does Shift+Enter on the node that is selected", same(await inspected(), byPointer), JSON.stringify(await inspected()));
+  const from = await centre(circle("a"));
+  await t.mouse("mousePressed", ...from);
+  await t.mouse("mouseMoved", from[0] + 40, from[1] + 60, { buttons: 1 });
+  await t.mouse("mouseReleased", from[0] + 40, from[1] + 60);
+  const dragged = await drawn();
+  check("the edges follow a node that is moved", dragged.edges.every((e, i) => e.d !== picture.edges[i].d) && [...dragged.edges.map((e) => e.label)].every((b, i, list) => list.every((c, j) => i === j || apart(b, c))), JSON.stringify(dragged.edges.map((e) => e.d)));
+
+  // --- A multigraph: each parallel edge has a key, and they change one by one.
+  const parts = () => evaluate(`all("[data-graph]").map((e) => e.offsetParent !== null)`);
+  await evaluate(`$("#tab-edit").click(); setAttr = (more) => act.submit("#form-attr", "set", { kind: "edge", ...more })`);
+  check("the fields for parallel edges are hidden for other graphs", (await parts()).every((shown) => !shown));
+  await evaluate(`act.open("services.cgs", [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" },
+    { op: "add_parallel_edge", u: "a", v: "b", key: "rail", weight: 10, attrs: { fare: 5 } }, { op: "add_parallel_edge", u: "a", v: "b", key: "air", weight: 1, attrs: { fare: 20 } }], { multigraph: true })`);
+  const services = () => evaluate(`({ title: $("#view-title .meta").textContent.split(" · ")[2], drawn: all("#canvas .edge text").map((e) => e.textContent).join(), listed: all("#parallel li").map((e) => e.textContent) })`);
+  /** Chooses a parallel edge from the list and changes it through the edge form. */
+  const change = (key, button, values) => evaluate(`(() => { all("#parallel button").find((e) => e.textContent === ${JSON.stringify(key)}).click(); act.submit("#form-edge", "${button}", ${JSON.stringify(values)}); return all("#pending li").at(-1)?.firstChild.textContent; })()`);
+  await press(await halfway('["a","b"]'));
+  const opened = await services();
+  check("a multigraph shows its parallel edges, and counts them apart from the pairs", (await parts()).slice(0, 2).every(Boolean) && same(opened, { title: "2 parallel edges between 1 pair of nodes", drawn: "1 (least of 2)", listed: ['air 1 {"fare": 20}', 'rail 10 {"fare": 5}'] }), JSON.stringify(opened));
+  await evaluate(`$("#parallel button").click(); setAttr({ key: "ratio", value: "1.0" })`);
+  const dearer = await change("air", "set", { weight: "40", attrs: "" });
+  const staged = await services();
+  await evaluate("act.commit()");
+  const moved = await services();
+  check("a new weight for the cheapest one moves the smallest weight of the pair", dearer === '~ edge a → b [air] = 40 {"fare": 20, "ratio": 1.0}' && staged.listed[0] === 'air 40 {"fare": 20, "ratio": 1.0}' && staged.drawn === "1 (least of 2)" && moved.drawn === "10 (least of 2)", JSON.stringify([dearer, staged, moved]));
+  const unknown = await evaluate(`(() => { act.submit("#form-edge", "set", { key: "ship", weight: "1" }); const one = $("#status").textContent; act.submit("#form-edge", "remove", { key: "" }); return [one, $("#status").textContent, $("#pending").children.length]; })()`);
+  check("an unknown or missing key is refused before it is staged", same(unknown, ["no edge with the key ship connects a and b", "enter the key of the edge: air, rail", 0]), JSON.stringify(unknown));
+  await evaluate(`act.submit("#form-edge", "add", { key: "", weight: "7", attrs: "" }); act.submit("#form-edge", "add", { key: '""', weight: "8", attrs: '{"fare": 1}' })`);
+  const added = await services();
+  await evaluate("act.commit()");
+  check("a new one gets a free number for its key, or the key that was entered", same(added.listed.slice(2), ["2 7 {}", '"" 8 {"fare": 1}']) && same((await services()).listed.sort(), [...added.listed].sort()), JSON.stringify([added, await services()]));
+  await evaluate(`act.submit("#form-attr", "remove", { kind: "edge", parallel: "air", key: "fare" })`);
+  await change("2", "remove", {});
+  await evaluate("act.commit()");
+  content = await saved();
+  check("the file holds what was changed, added and removed, and the rest as it was",
+    same(content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)]), [["", 8, '{"fare": 1}'], ["air", 40, '{"ratio": 1.0}'], ["rail", 10, '{"fare": 5}']]) && content.edges[0].weight === 8,
+    JSON.stringify(content.parallel));
+  await evaluate(`$("#tab-inspect").click(); $("#inspect-second").value = ""; $("#inspect-node").value = "b"; $("#inspect-node").dispatchEvent(new Event("change")); $("#inspector .pg-edges button").click()`);
+  const table = await evaluate(`[all("#inspector tbody tr").map((r) => [...r.cells].map((c) => c.textContent).join("|")), all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), $("#inspector h4").textContent]`);
+  check("the inspector lists them, with the history of the smallest weight", same(table, [['""|8|{"fare": 1}', 'air|40|{"ratio": 1.0}', 'rail|10|{"fare": 5}'], "absent → 1,1 → 10,10 → 7,7 → 8", "History of the smallest weight"]), JSON.stringify(table));
+
+  // --- Flows: complete arguments, and marks for what every commodity uses.
+  const flow = (args) => evaluate(`(() => {
+    const args = ${JSON.stringify(args ?? null)};
+    if (args) $("#algorithm-args").value = args;
+    $("#run-algorithm").click();
+    return { args: $("#algorithm-args").value, error: $("#algorithm-error").textContent, legend: all("#legend > span").map((e) => e.textContent), edges: Object.fromEntries(all("#canvas .edge.marked").map((g) => {
+      const line = g.querySelector(".line");
+      return [g.dataset.edge, [g.querySelector("text").textContent.split(" · ")[1], line.hasAttribute("marker-start"), line.hasAttribute("marker-end"), getComputedStyle(line).stroke]];
+    })) };
+  })()`);
+  await evaluate(`act.sample("rail"); $("#tab-algorithms").click(); $("#algorithm").value = "multicommodity_flow"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }))`);
+  const proposed = await flow();
+  check("the page proposes complete arguments for flows of several commodities", proposed.args === '{"commodities": [["Atami", "Toyohashi"]]}' && proposed.error === "" && same(proposed.legend, ["multicommodity_flow: value 8", "Atami → Toyohashi: 8"]) && same(Object.keys(proposed.edges), ['["Atami","Mishima"]', '["Hamamatsu","Shizuoka"]', '["Hamamatsu","Toyohashi"]', '["Mishima","Shizuoka"]']) && Object.values(proposed.edges).every(([label]) => label === "flow 8"), JSON.stringify(proposed));
+  const taken = await evaluate(`(() => {
+    const [one, two] = [$("#inspect-node"), $("#inspect-second")];
+    [one.value, two.value] = ["Omiya", "Kyoto"];
+    one.dispatchEvent(new Event("change"));
+    $("#fill-args").click();
+    return $("#algorithm-args").value;
+  })()`);
+  check("and takes the selected nodes for them", taken === '{"commodities": [["Omiya", "Kyoto"]]}', taken);
+  const opposed = await flow('{"commodities":[["Tokyo","Nagoya",1],["Nagoya","Tokyo",1]]}');
+  const used = Object.values(opposed.edges);
+  check("two commodities against each other mark every edge between them, both ways", opposed.error === "" && same(opposed.legend, ["multicommodity_flow: value 2", "Tokyo → Nagoya: 1 of 1", "Nagoya → Tokyo: 1 of 1"]) && used.length === 9 && used.every(([label, start, end]) => label === "flow 1 + 1" && start && end), JSON.stringify(opposed));
+  await evaluate(`act.sample("timetable")`);
+  const directed = await flow('{"commodities":[["Tokyo","Osaka",10],["Osaka","Tokyo",10]]}');
+  const [there, here] = [directed.edges['["Tokyo","Osaka"]'], directed.edges['["Osaka","Tokyo"]']];
+  check("where each has edges of its own, they have its colour", Object.keys(directed.edges).length === 2 && there?.[0] === "flow 10" && here?.[0] === "flow 10" && there[3] === "rgb(37, 99, 235)" && here[3] === "rgb(219, 39, 119)" && same(directed.legend, ["multicommodity_flow: value 20", "Tokyo → Osaka: 10 of 10", "Osaka → Tokyo: 10 of 10"]), JSON.stringify(directed));
+  const still = await evaluate(`(async () => {
+    const where = () => all("#canvas .node").map((n) => n.getAttribute("transform")).join();
+    act.sample("rail");
+    const before = where();
+    $("#algorithm").value = "circular_layout";
+    $("#algorithm-args").value = "{}";
+    $("#run-algorithm").click();
+    act.sample("rail");
+    await new Promise((r) => setTimeout(r, 700));
+    return where() === before;
+  })()`);
+  check("a layout still on its way does not move the nodes of the next graph", still);
+});

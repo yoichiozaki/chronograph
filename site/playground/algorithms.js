@@ -1,0 +1,173 @@
+// What the Playground knows about single algorithms: the arguments it proposes, and the marks it
+// draws over the graph for a result. No DOM access, so tests/wasm/playground.mjs runs every
+// algorithm of the engine through it.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { edgeKey, fieldText, formatNumber, formatRational, formatValue } from "./values.js";
+
+/** The algorithms listed first. */
+export const FEATURED = [
+  "pagerank", "betweenness_centrality", "closeness_centrality", "louvain_communities", "leiden_communities", "label_propagation",
+  "core_number", "shortest_path", "k_shortest_paths", "minimum_spanning_forest", "maximum_flow", "minimum_cut", "multicommodity_flow",
+  "articulation_points", "bridges", "greedy_color", "max_clique", "topological_sort", "traveling_salesman_problem", "kamada_kawai_layout",
+  "spring_layout",
+];
+
+/** Marks drawn over the graph; `version` is the version they were computed on, and they are
+ * drawn only while that version is viewed. Edges are named by edgeKey. */
+export function emptyMarks(version = null) {
+  return {
+    version,
+    nodes: new Set(),
+    edges: new Set(),
+    path: [],
+    values: null, // node -> number
+    groups: null, // lists of nodes
+    edgeLabels: new Map(), // edge -> text beside its weight
+    edgeGroups: new Map(), // marked edge -> number of the group whose colour it has
+    parts: [], // the names of those groups
+    arrows: new Set(), // directed edges that something flows along, also in an undirected graph
+    label: "",
+    layout: null, // positions to move the nodes to, as the layout algorithms return them
+    ofIndex: false, // drawn by the live index
+  };
+}
+
+/** Arguments for the algorithm `name` on a graph with the nodes `ids`: complete, with the
+ * `selected` nodes where it takes nodes, otherwise the first and the last one. */
+export function template(name, { ids, selected = [], snapshot }) {
+  const a = selected[0] ?? ids[0] ?? "a";
+  const b = [...selected, ...ids.slice().reverse()].find((id) => id !== a) ?? "b";
+  switch (name) {
+    case "shortest_path": case "shortest_path_length": case "all_shortest_paths": case "bidirectional_dijkstra": case "has_path":
+    case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
+      return { source: a, target: b };
+    case "k_shortest_paths": return { source: a, target: b, k: 3 };
+    case "single_source_shortest_path_length": return { node: a };
+    case "bfs": case "dfs": case "bfs_edges": return { source: a };
+    case "descendants": case "ancestors": return { node: a };
+    case "dominator_tree": return { root: a };
+    case "bfs_layers": return { sources: [a] };
+    case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
+    case "multicommodity_flow": return { commodities: [[a, b]] };
+    case "voronoi_cells": return { centers: [a, b] };
+    case "steiner_tree": return { terminals: [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
+    case "common_neighbors": return { u: a, v: b };
+    case "k_clique_communities": case "k_truss": return { k: 3 };
+    case "modularity": return { communities: [ids] };
+    case "random_walks": return { walk_length: 6, seed: 1 };
+    case "is_isomorphic": return { other: snapshot };
+    case "earliest_arrival_times": return { source: a, start: 0 };
+    case "earliest_arrival_path": return { source: a, target: b, start: 0 };
+    case "shortest_temporal_distances": return { source: a };
+    case "subgraph": return { nodes: [...new Set([a, b])] };
+    case "ego_graph": return { n: a, radius: 1 };
+    case "personalized_pagerank": return { personalization: { [a]: 1 } };
+    case "spring_layout": return { seed: 1 };
+    case "leiden_communities": return { metric: "modularity" };
+    default: return {};
+  }
+}
+
+const isNodeList = (x, ids) => Array.isArray(x) && x.every((v) => typeof v === "string" && ids.has(v));
+const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => isNodeList(g, ids));
+const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
+const isEdgeList = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length >= 2 && ids.has(p[0]) && ids.has(p[1]));
+
+/** The `[node, number]` pairs of a result that gives every node a number, or null. */
+export function nodeValues(result, ids) {
+  const x = result?.scores ?? result;
+  const pairs = Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && ids.has(p[0]) && (typeof p[1] === "number" || typeof p[1] === "bigint"));
+  return pairs ? x : null;
+}
+
+const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|dominator_tree|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
+
+function markEdges(marks, list, directed) {
+  for (const e of list) {
+    const key = edgeKey(e[0], e[1], directed);
+    marks.edges.add(key);
+    if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, formatNumber(e[2]));
+  }
+}
+
+/** Marks that something flows from `u` to `v`, and returns the key of the edge. */
+function markFlow(marks, u, v, directed) {
+  const key = edgeKey(u, v, directed);
+  marks.edges.add(key);
+  marks.arrows.add(edgeKey(u, v, true));
+  return key;
+}
+
+/** The edges that every commodity uses, with the exact amounts: `flow 1 + 1/2` where two share an
+ * edge (whichever way each goes; the capacity counts both), and one colour per commodity where it
+ * is alone. */
+function markCommodities(marks, name, result, args, directed) {
+  const uses = new Map(); // edge -> [commodity, amount]
+  result.flows.forEach((flow, k) => {
+    for (const [u, v, amount] of flow) {
+      if (amount.startsWith("0/")) continue;
+      const key = markFlow(marks, u, v, directed);
+      uses.set(key, [...(uses.get(key) ?? []), [k, amount]]);
+    }
+  });
+  for (const [key, list] of uses) {
+    marks.edgeLabels.set(key, `flow ${list.map(([, amount]) => formatRational(amount)).join(" + ")}`);
+    if (list.every(([k]) => k === list[0][0])) marks.edgeGroups.set(key, list[0][0]);
+  }
+  marks.parts = result.routed.map((amount, k) => {
+    const [source, sink, demand] = args.commodities[k];
+    const of = demand === undefined || demand === null ? "" : ` of ${typeof demand === "string" ? formatRational(demand) : formatValue(demand)}`;
+    return `${fieldText(source)} → ${fieldText(sink)}: ${formatRational(amount)}${of}`;
+  });
+  marks.label = result.value === null ? `${name}: ${result.status}` : `${name}: value ${formatRational(result.value)}`;
+  return marks;
+}
+
+/** The marks for `result`, which the algorithm `name` returned for `args` on a version with the
+ * nodes `ids` (a Set). */
+export function visualize(name, result, args, { ids, directed, version }) {
+  const marks = emptyMarks(version);
+  marks.label = name;
+  if (name === "multicommodity_flow") return markCommodities(marks, name, result, args, directed);
+  const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
+  let r = result;
+  if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
+    markEdges(marks, r, directed);
+    return marks;
+  }
+  if (r && typeof r === "object" && !Array.isArray(r)) {
+    if (r.scores) r = r.scores;
+    else if (r.authorities) r = r.authorities;
+    else if (r.communities) r = r.communities;
+    else if (r.cells) r = r.cells.map(([, members]) => members);
+    else if (r.partition) r = r.partition;
+    else if (r.flows) {
+      for (const [u, v, f] of r.flows) if (f > 0) marks.edgeLabels.set(markFlow(marks, u, v, directed), `flow ${f}`);
+      marks.label = `${name}: value ${r.value}`;
+      return marks;
+    } else if (r.path) r = r.path;
+    else if (r.nodes) r = r.nodes;
+  }
+  if (isLayout(r, ids)) {
+    marks.layout = r;
+    marks.label = `${name} applied to the canvas`;
+  } else if (nodeValues(r, ids)) {
+    marks.values = new Map(r);
+  } else if (asPath && isNodeList(r, ids)) {
+    marks.path = r;
+  } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
+    marks.path = isNodeList(r[0], ids) ? r[0] : r[0][1];
+    marks.label = `${name}: first of ${r.length} shown`;
+  } else if (isGroups(r, ids)) {
+    marks.groups = r;
+  } else if (isNodeList(r, ids)) {
+    r.forEach((id) => marks.nodes.add(id));
+  } else if (isEdgeList(r, ids)) {
+    markEdges(marks, r, directed);
+  } else {
+    marks.label = "";
+  }
+  return marks;
+}
