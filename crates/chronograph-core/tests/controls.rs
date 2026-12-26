@@ -1618,6 +1618,15 @@ fn standing_change_feeds_cancel_rows_lost_and_regained() {
         (moved.stats().added_rows, moved.stats().removed_rows),
         (0, 0)
     );
+    // Nor is one that another match gives now.
+    let sq = standing_dynamic(moved.snapshot(), "MATCH (x)-->(y) RETURN x");
+    g.add_node("c").unwrap();
+    g.remove_edge("a", "b").unwrap();
+    g.add_edge("a", "c", 1).unwrap();
+    let moved = sq.at(&g.commit("")).unwrap();
+    assert_eq!(moved.stats().delta_rows, 2);
+    let feed = sq.changes(&moved).unwrap();
+    assert!(feed.added.is_empty() && feed.removed.is_empty(), "{feed:?}");
 }
 
 /// Moves a standing query by one commit and checks its rows, and those of its change feed, against

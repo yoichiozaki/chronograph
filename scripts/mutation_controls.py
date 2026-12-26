@@ -1106,9 +1106,9 @@ MUTATIONS = [
     ),
     Mutation(
         "an appended document shares the blank nodes of the workspace that have its labels",
-        RDF_DATASET,
-        "        if !clashes.is_empty() {",
-        "        if false {",
+        SPARQL_CHANGE,
+        'Term::blank_unchecked(format!("new {label}").into())',
+        "Term::blank_unchecked(label.clone())",
         "rdf::tests::appended_blank_nodes_are_new_ones",
         target="lib",
     ),
