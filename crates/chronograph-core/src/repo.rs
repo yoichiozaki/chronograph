@@ -52,10 +52,10 @@ use std::time::{Duration, Instant};
 
 use crate::attrs::Value;
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
-use crate::diff::{GraphDiff, commit_diff, common_ancestor};
+use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rewrite::rebase;
+use crate::rewrite::replay;
 use crate::sha256::{Sha256, hex};
 use crate::version::{VersionId, VersionMeta};
 
@@ -169,6 +169,25 @@ fn known_id(meta: &VersionMeta) -> CommitId {
             .get()
             .expect("ancestors are identified first"),
     )
+}
+
+/// The newest commit of `a`'s history that `b`'s history holds too, as `a`'s version of it; both
+/// histories must be identified. Commits are compared by their IDs, because one commit can have
+/// several versions: in several lineages, and in one lineage if the same change was committed
+/// twice. `O(depth(a) + depth(b) - 2 * depth(result))`.
+fn newest_shared<'a>(a: &'a VersionMeta, b: &VersionMeta) -> Option<&'a VersionMeta> {
+    let (mut x, mut y) = (a, b);
+    while x.depth > y.depth {
+        x = x.parent.as_deref()?;
+    }
+    while y.depth > x.depth {
+        y = y.parent.as_deref()?;
+    }
+    while known_id(x) != known_id(y) {
+        x = x.parent.as_deref()?;
+        y = y.parent.as_deref()?;
+    }
+    Some(x)
 }
 
 /// The canonical object of commit `meta` of `snapshot`'s lineage; its parent must be identified.
@@ -614,7 +633,9 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 /// version it loads that shares a stored commit with them belongs to the lineage remembered
 /// first, so the versions it loads can be diffed, merged and rebased with each other and with
 /// the snapshots of that lineage. A snapshot of an independently built lineage with equal
-/// commits is stored as given, but its commits load on the remembered lineage.
+/// commits is stored as given, but its commits load on the remembered lineage. What reaches a ref
+/// is compared by commit ID ([`Repository::publish`], [`Repository::update`]), so there such a
+/// snapshot is as good as a loaded one.
 ///
 /// ```
 /// use chronograph_core::{Graph, Repository};
@@ -1168,14 +1189,17 @@ impl Repository {
 
     /// Stores `snapshot` and points ref `name` at it, provided the ref still points at `base`
     /// (the commit the snapshot was built from; `None` for a new ref). If another writer moved
-    /// the ref in the meantime, the commits made on `snapshot` since its common ancestor with the
-    /// new tip are replayed on that tip ([`crate::rebase`]) and the update is retried, so no
-    /// update is ever lost. Returns the published version (`snapshot` itself or its replay).
+    /// the ref in the meantime, the writer's own commits are replayed on the new tip with the
+    /// three-way rule of [`crate::rebase`] and the update is retried, so no update is ever lost.
+    /// Its own commits are those of `snapshot`'s history after `base` that the tip's history does
+    /// not hold; if `snapshot` does not descend from `base` (a merge into another branch, say),
+    /// those after the newest commit that both histories hold. Commits are compared by their IDs,
+    /// so it does not matter which in-memory version of a commit `snapshot` was built from.
+    /// Returns the published version (`snapshot` itself, or its replay on the version of the tip
+    /// that this handle loads).
+    ///
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the ref was moved meanwhile and the new tip, as loaded through this handle, does not
-    /// share a lineage with `snapshot` (a history without a common root, or a snapshot of
-    /// another lineage than the one this handle keeps for the history: build snapshots from
-    /// versions loaded through the handle).
+    /// the tip's history holds no commit of `snapshot`'s.
     pub fn publish(
         &self,
         name: &str,
@@ -1187,24 +1211,24 @@ impl Repository {
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
             let id = self.store(&snap)?;
+            #[cfg(test)]
+            tests::step("publish: stored");
             match self.update_ref(name, Some(id), expected) {
                 Ok(()) => return Ok(snap),
                 Err(Error::RefConflict {
-                    name: n,
+                    name,
                     expected: e,
                     actual,
                 }) => {
-                    match &actual {
-                        Some(tip) => {
-                            let tip: CommitId = tip.parse()?;
-                            let theirs = self.load(tip)?;
-                            snap = rebase(&snap, &theirs)?;
-                            expected = Some(tip);
-                        }
-                        None => expected = None,
-                    }
+                    expected = actual.as_deref().map(str::parse).transpose()?;
+                    // Every attempt starts from `snapshot`: the last replay holds commits of a
+                    // tip that its writer may have withdrawn since.
+                    snap = match expected {
+                        Some(tip) => self.replay_on(tip, snapshot, base)?,
+                        None => snapshot.clone(),
+                    };
                     last = Some(Error::RefConflict {
-                        name: n,
+                        name,
                         expected: e,
                         actual,
                     });
@@ -1213,6 +1237,32 @@ impl Repository {
             }
         }
         Err(last.expect("at least one attempt failed"))
+    }
+
+    /// The commits that `snapshot` adds, on top of commit `tip` (see [`Repository::publish`]).
+    fn replay_on(
+        &self,
+        tip: CommitId,
+        snapshot: &Snapshot,
+        base: Option<CommitId>,
+    ) -> Result<Snapshot> {
+        let theirs = self.load(tip)?;
+        let shared =
+            newest_shared(snapshot.meta(), theirs.meta()).ok_or(Error::UnrelatedLineage)?;
+        let mut own = Vec::new();
+        let mut cur = snapshot.meta();
+        while !std::ptr::eq(cur, shared) && base != Some(known_id(cur)) {
+            own.push(cur);
+            cur = cur
+                .parent
+                .as_deref()
+                .expect("the shared commit is an ancestor");
+        }
+        if known_id(cur) == tip {
+            return Ok(snapshot.clone());
+        }
+        own.reverse();
+        replay(snapshot, &own, &theirs)
     }
 
     /// Serializable read-modify-write of ref `name`. `edit` receives the ref's tip (`None` if
@@ -1253,15 +1303,18 @@ impl Repository {
             let tip = tip_id.map(|id| self.load(id)).transpose()?;
             let next = edit(tip.as_ref())?;
             if let Some(tip) = &tip {
-                if common_ancestor(&next, tip)? != tip.version_id() {
+                let (new, old) = (next.commit_id(), tip.commit_id());
+                if new == old {
+                    return Ok(next);
+                }
+                let shared =
+                    newest_shared(next.meta(), tip.meta()).ok_or(Error::UnrelatedLineage)?;
+                if known_id(shared) != old {
                     return Err(Error::InvalidArgument(format!(
                         "the updated version of ref {name:?} must descend from the tip it was \
                          given"
                     ))
                     .into());
-                }
-                if next.version_id() == tip.version_id() {
-                    return Ok(next);
                 }
             }
             let id = self.store(&next)?;
@@ -1577,6 +1630,26 @@ mod tests {
         static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
         static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    type Hook = Box<dyn FnMut(&str)>;
+
+    /// Runs what a test interleaves with the operation of this thread at step `at`.
+    pub(super) fn step(at: &str) {
+        // Taken out meanwhile: the operations it performs are not interleaved themselves.
+        if let Some(mut hook) = ON_STEP.with(|h| h.borrow_mut().take()) {
+            hook(at);
+            ON_STEP.with(|h| *h.borrow_mut() = Some(hook));
+        }
+    }
+
+    /// Runs `f` and calls `hook` at every step of the operations it performs on this thread.
+    fn interleaved<T>(hook: impl FnMut(&str) + 'static, f: impl FnOnce() -> T) -> T {
+        ON_STEP.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let out = f();
+        ON_STEP.with(|h| *h.borrow_mut() = None);
+        out
     }
 
     /// The name the next temporary file must try first, if a test chose one.
@@ -1753,6 +1826,83 @@ mod tests {
             "x"
         );
         drop(others);
+    }
+
+    /// Points `main` at `to`, whatever it holds.
+    fn point_main(repo: &Repository, to: Option<CommitId>) {
+        let from = repo.get_ref("main").unwrap();
+        repo.update_ref("main", to, from).unwrap();
+    }
+
+    /// Publishes `snapshot` to `main`, which another writer points at the next of `moves` right
+    /// before every attempt.
+    fn publish_while(
+        repo: &Repository,
+        snapshot: &Snapshot,
+        base: Option<&Snapshot>,
+        moves: &[Option<&Snapshot>],
+    ) -> Result<Snapshot> {
+        let other = Repository::open(repo.path()).unwrap();
+        let mut moves = moves
+            .iter()
+            .map(|to| to.map(Snapshot::commit_id))
+            .collect::<Vec<_>>()
+            .into_iter();
+        interleaved(
+            move |at| {
+                if at == "publish: stored"
+                    && let Some(to) = moves.next()
+                {
+                    point_main(&other, to);
+                }
+            },
+            || repo.publish("main", snapshot, base.map(Snapshot::commit_id)),
+        )
+    }
+
+    #[test]
+    fn a_publish_that_loses_races_adds_its_own_commits_only() {
+        let tmp = TempDir::new("own-commits");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let add = |to: &Snapshot, node: &str| {
+            let mut w = to.branch();
+            w.add_node(node).unwrap();
+            w.commit(node)
+        };
+        let root = Graph::directed().commit("root");
+        let base = add(&root, "base");
+        let mine = add(&base, "mine");
+        let theirs = add(&base, "theirs");
+        let later = add(&theirs, "later");
+        repo.store(&later).unwrap();
+        let published = |start: Option<&Snapshot>, moves: &[Option<&Snapshot>]| {
+            point_main(&repo, start.map(Snapshot::commit_id));
+            let out = publish_while(&repo, &mine, start, moves)?;
+            assert_eq!(repo.get_ref("main").unwrap(), Some(out.commit_id()));
+            let log = Repository::open(repo.path())?.log(out.commit_id())?;
+            Ok::<_, Error>(log.into_iter().map(|c| c.message).collect::<Vec<_>>())
+        };
+        // Two races lost to commits that stay.
+        assert_eq!(
+            published(Some(&base), &[Some(&theirs), Some(&later)]).unwrap(),
+            ["root", "base", "theirs", "later", "mine"]
+        );
+        // The commit that won the first race is withdrawn before the second: it stays withdrawn.
+        assert_eq!(
+            published(Some(&base), &[Some(&theirs), Some(&base)]).unwrap(),
+            ["root", "base", "mine"]
+        );
+        // The base itself is withdrawn.
+        assert_eq!(
+            published(Some(&base), &[Some(&root)]).unwrap(),
+            ["root", "mine"]
+        );
+        // A publish that creates the ref does so after another writer's was deleted, without
+        // the commits of the deleted one.
+        assert_eq!(
+            published(None, &[Some(&theirs), None]).unwrap(),
+            ["root", "base", "mine"]
+        );
     }
 
     #[test]

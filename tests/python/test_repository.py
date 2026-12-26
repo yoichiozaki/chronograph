@@ -408,6 +408,34 @@ class Publish(RepoTest):
             repo.publish("main", x.commit("x"), base=tip)
         self.assertEqual(repo.get_ref("main"), moved)
 
+    def test_a_stale_publish_revives_nothing_that_its_base_held(self) -> None:
+        repo = self.repo()
+
+        def added(start: cg.Snapshot, node: str) -> cg.Snapshot:
+            w = start.branch()
+            w.add_node(node)
+            return w.commit(f"add {node}")
+
+        root = repo.publish("main", cg.Graph().commit("root"), base=None)
+        # Two refs make the same commit on their own: one commit ID, two versions.
+        repo.publish("draft", added(root, "b"), base=None)
+        base = repo.publish("main", added(root, "b"), base=root.commit_id)
+        current = repo.checkout("main")
+        self.assertEqual(base.commit_id, current.commit_id)
+        self.assertNotEqual(base.version_id, current.version_id)
+        w = current.branch()
+        w.remove_node("b")
+        removed = repo.publish("main", w.commit("remove b"), base=base.commit_id)
+        # A version of the base from another handle belongs to another lineage.
+        elsewhere = cg.Repository(repo.path).load(base.commit_id)
+        for start in (base, elsewhere):
+            with self.subTest(start=start):
+                merged = repo.publish("main", added(start, "c"), base=base.commit_id)
+                self.assertEqual(merged.nodes(), ["c"])
+                self.assertEqual([m for _, m in merged.history()], ["root", "add b", "remove b", "add c"])
+                self.assertTrue(same_content(cg.Repository(repo.path).checkout("main"), merged))
+                repo.update_ref("main", removed.commit_id, expected=merged.commit_id)
+
     def test_concurrent_threads_lose_no_publish(self) -> None:
         repo = self.repo()
         g = cg.Graph(directed=False)

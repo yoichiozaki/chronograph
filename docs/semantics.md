@@ -821,7 +821,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   diffed, merged and rebased with each other and with the snapshots of that lineage stored
   through it. A snapshot of a lineage built independently with equal commits (two
   `Graph().commit("root")` calls give equal commit IDs) is stored as given, but loading its
-  commits returns versions of the remembered lineage. Loads that run at the same time through
+  commits returns versions of the remembered lineage. `publish` and `update` compare commits, so
+  they take either; `merge`, `rebase` and `diff` compare versions, so load what they combine
+  through one handle. Loads that run at the same time through
   one handle return the same lineage. Other handles and processes build their own lineages.
   `forget()` drops the memory.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
@@ -840,10 +842,15 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `TimeoutError`); a lock file left by a crashed process must be deleted by hand. Reading refs and
   objects takes no lock.
 - `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
-  the snapshot was built from) to it. If another writer moved the ref first, the commits made on
-  `snapshot` since its common ancestor with the new tip are replayed on the tip (`rebase`, so the
-  three-way rule applies) and the update is retried: disjoint changes combine, identical changes
-  agree, conflicting changes raise `ReplayConflictError`, and no update is lost.
+  the snapshot was built from) to it. If another writer moved the ref first, the writer's own
+  commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is
+  retried: disjoint changes combine, identical changes agree, conflicting changes raise
+  `ReplayConflictError`, and no update is lost. Its own commits are those after `base` that the
+  tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
+  remote tip, say), those after the newest commit that both histories hold. They are compared by
+  **commit ID**: nothing that `base` or the tip holds is ever replayed, so what other writers took
+  back stays taken back, whichever version of the base the snapshot was built from. A tip that
+  shares no commit with the snapshot raises `LineageError`.
 - `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next
   version built from the tip (`None` if the ref does not exist; returning the tip itself writes
   nothing), and if the ref moved meanwhile `edit` runs again on the new tip. Every update sees all

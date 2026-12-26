@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -288,6 +289,234 @@ fn concurrent_publishers_never_lose_updates() {
     assert_eq!(log[0].id, start_id);
 }
 
+type Edit = fn(&mut Graph);
+
+fn commit(on: &Snapshot, message: &str, edit: Edit) -> Snapshot {
+    let mut w = on.branch();
+    edit(&mut w);
+    w.commit(message)
+}
+
+/// Points `main` at `to`, whatever it holds.
+fn point_main(repo: &Repository, to: CommitId) {
+    let from = repo.get_ref("main").unwrap();
+    repo.update_ref("main", Some(to), from).unwrap();
+}
+
+#[test]
+fn a_stale_publish_never_replays_what_its_base_holds() {
+    let cases: [(&str, Edit, Edit); 4] = [
+        (
+            "node",
+            |g| g.add_node("b").unwrap(),
+            |g| g.remove_node("b").unwrap(),
+        ),
+        (
+            "weight",
+            |g| g.set_weight("a", "z", 5).unwrap(),
+            |g| g.set_weight("a", "z", 1).unwrap(),
+        ),
+        (
+            "node attribute",
+            |g| g.set_node_attr("a", "k", 1i64).unwrap(),
+            |g| g.remove_node_attr("a", "k").unwrap(),
+        ),
+        (
+            "edge attribute",
+            |g| g.set_edge_attr("a", "z", "k", 1i64).unwrap(),
+            |g| g.remove_edge_attr("a", "z", "k").unwrap(),
+        ),
+    ];
+    for (what, edit, undo) in cases {
+        let tmp = TempDir::new("stale");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "z"]).unwrap();
+        g.add_edge("a", "z", 1).unwrap();
+        let root = repo.publish("main", &g.commit("root"), None).unwrap();
+        // One change committed twice, for two refs: one commit ID, two versions.
+        repo.publish("draft", &commit(&root, "edit", edit), None)
+            .unwrap();
+        let base = repo
+            .publish("main", &commit(&root, "edit", edit), Some(root.commit_id()))
+            .unwrap();
+        let loaded = repo.checkout("main").unwrap();
+        assert_eq!(base.commit_id(), loaded.commit_id());
+        assert!(!base.same_version(&loaded));
+        // Another writer takes the change back while this one adds two commits to the base.
+        let undone = repo.store(&commit(&loaded, "undo", undo)).unwrap();
+        let mine = |on: &Snapshot| {
+            let first = commit(on, "mine 1", |g| g.add_node("c").unwrap());
+            commit(&first, "mine 2", |g| g.add_node("d").unwrap())
+        };
+        let expected = mine(&repo.load(undone).unwrap()).commit_id();
+        // Through this handle's versions, or those of another handle (another lineage).
+        let elsewhere = Repository::open(repo.path()).unwrap();
+        for start in [&base, &loaded, &elsewhere.load(base.commit_id()).unwrap()] {
+            // The base may also be named by an older commit.
+            for named in [&base, &root] {
+                point_main(&repo, undone);
+                let out = repo
+                    .publish("main", &mine(start), Some(named.commit_id()))
+                    .unwrap();
+                assert_eq!(out.commit_id(), expected, "{what}");
+                let fresh = Repository::open(repo.path()).unwrap();
+                assert_eq!(fresh.get_ref("main").unwrap(), Some(expected));
+                assert_eq!(
+                    fresh.checkout("main").unwrap().content_digest(),
+                    out.content_digest()
+                );
+                // The result belongs to the lineage that this handle loads.
+                assert!(out.same_lineage(&repo.checkout("main").unwrap()));
+            }
+        }
+        // Without a shared commit there is nothing to replay on.
+        let unrelated = Graph::directed().commit("unrelated");
+        assert!(matches!(
+            repo.publish("main", &unrelated, Some(root.commit_id())),
+            Err(Error::UnrelatedLineage)
+        ));
+    }
+}
+
+/// A history of node attributes as plain data: `(message, node -> (before, after))` per commit.
+/// Two of them are one commit exactly when they are equal.
+#[derive(Clone, Debug, PartialEq)]
+struct History(Vec<(&'static str, Changes)>);
+
+type Changes = BTreeMap<&'static str, (Option<i64>, Option<i64>)>;
+
+impl History {
+    fn root() -> History {
+        History(vec![("root", Changes::new())])
+    }
+
+    fn values(&self) -> BTreeMap<&'static str, Option<i64>> {
+        let all = self.0.iter().flat_map(|(_, changes)| changes);
+        all.map(|(&node, &(_, after))| (node, after)).collect()
+    }
+
+    /// Commits `changes`, or nothing if one conflicts: a change applies where the value is the one it
+    /// starts from, and is done already where the value is its result.
+    fn commit(&mut self, message: &'static str, changes: &Changes) -> Option<()> {
+        let held = self.values();
+        let mut net = Changes::new();
+        for (&node, &(before, after)) in changes {
+            let now = held.get(node).copied().flatten();
+            if now != after {
+                if now != before {
+                    return None;
+                }
+                net.insert(node, (now, after));
+            }
+        }
+        self.0.push((message, net));
+        Some(())
+    }
+
+    /// What a publish of `self` on the commit that its first `base` commits make leaves in a ref that
+    /// holds `tip`: `None` for a conflict.
+    fn published_on(&self, tip: &History, base: usize) -> Option<History> {
+        let shared = tip.0.iter().zip(&self.0).take_while(|(x, y)| x == y);
+        let own = shared.count().max(base);
+        let mut out = tip.clone();
+        for (message, changes) in &self.0[own..] {
+            out.commit(message, changes)?;
+        }
+        Some(out)
+    }
+
+    /// The first `n` commits.
+    fn first(&self, n: usize) -> History {
+        History(self.0[..n].to_vec())
+    }
+
+    /// The history as a snapshot of a new lineage.
+    fn build(&self) -> Snapshot {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b"]).unwrap();
+        let mut last = g.commit(self.0[0].0);
+        for (message, changes) in &self.0[1..] {
+            for (node, (_, after)) in changes {
+                match after {
+                    Some(v) => g.set_node_attr(node, "v", *v).unwrap(),
+                    None => g.remove_node_attr(node, "v").unwrap(),
+                }
+            }
+            last = g.commit(message);
+        }
+        last
+    }
+}
+
+/// Publishes from random versions, stale or not, some of them built independently with equal
+/// commits, while the ref also moves back: the ref holds what the model says, commit by commit.
+#[test]
+fn stale_publishes_match_a_model_of_histories() {
+    let (mut replays, mut conflicts) = (0, 0);
+    for seed in 0..3 {
+        let tmp = TempDir::new("model");
+        let path = tmp.path("r");
+        let repo = Repository::init(&path).unwrap();
+        let mut rng = Rng::new(seed);
+        let mut tip = History::root();
+        let first = repo.publish("main", &tip.build(), None).unwrap();
+        // Versions a writer may start from, in several lineages, with their histories.
+        let mut known = vec![(first, tip.clone())];
+        for _ in 0..60 {
+            let (mut mine, start) = rng.pick(&known).clone();
+            let mut model = start.clone();
+            for _ in 0..1 + rng.below(3) {
+                let node = *rng.pick(&["a", "b"]);
+                let before = model.values().get(node).copied().flatten();
+                let after = *rng.pick(&[None, Some(1), Some(2)]);
+                let message = *rng.pick(&["x", "y"]);
+                let mut w = mine.branch();
+                match after {
+                    Some(v) => w.set_node_attr(node, "v", v).unwrap(),
+                    None if before.is_some() => w.remove_node_attr(node, "v").unwrap(),
+                    None => {}
+                }
+                mine = w.commit(message);
+                model
+                    .commit(message, &Changes::from([(node, (before, after))]))
+                    .unwrap();
+            }
+            assert_eq!(mine.commit_id(), model.build().commit_id());
+            // The base is where the writer started, or an older commit.
+            let base = 1 + rng.below(start.0.len() as u64) as usize;
+            let base_id = start.first(base).build().commit_id();
+            let result = repo.publish("main", &mine, Some(base_id));
+            match (result, model.published_on(&tip, base)) {
+                (Ok(out), Some(expected)) => {
+                    assert_eq!(out.commit_id(), expected.build().commit_id());
+                    replays += usize::from(expected != model);
+                    tip = expected;
+                    known.push((out, tip.clone()));
+                }
+                (Err(Error::ReplayConflict { .. }), None) => conflicts += 1,
+                (result, expected) => panic!("seed {seed}: {result:?}, not {expected:?}"),
+            }
+            let id = tip.build().commit_id();
+            assert_eq!(repo.get_ref("main").unwrap(), Some(id));
+            match rng.below(4) {
+                0 => known.push((repo.load(id).unwrap(), tip.clone())),
+                1 => {
+                    let other = Repository::open(&path).unwrap();
+                    known.push((other.load(id).unwrap(), tip.clone()));
+                }
+                2 => known.push((tip.build(), tip.clone())),
+                _ => {
+                    // The other writers withdraw some commits.
+                    tip = tip.first(1 + rng.below(tip.0.len() as u64) as usize);
+                    point_main(&repo, tip.build().commit_id());
+                }
+            }
+        }
+    }
+    assert!(replays > 30 && conflicts > 10, "{replays} {conflicts}");
+}
+
 #[test]
 fn corruption_is_detected() {
     let tmp = TempDir::new("corrupt");
@@ -478,6 +707,21 @@ fn update_creates_refs_skips_no_ops_and_rejects_foreign_versions() {
         .update("new", |tip| Ok::<_, Error>(tip.unwrap().clone()))
         .unwrap();
     assert_eq!(same.commit_id(), created.commit_id());
+    // Commits count, not versions: another handle's version of the tip is the tip, too.
+    let twin = Repository::open(repo.path())
+        .unwrap()
+        .checkout("new")
+        .unwrap();
+    assert!(!twin.same_lineage(&created));
+    repo.update("new", |_| Ok::<_, Error>(twin.clone()))
+        .unwrap();
+    assert_eq!(repo.get_ref("new").unwrap(), Some(created.commit_id()));
+    let grown = commit(&twin, "grown", |g| g.add_node("w").unwrap());
+    repo.update("new", |_| Ok::<_, Error>(grown.clone()))
+        .unwrap();
+    assert_eq!(repo.get_ref("new").unwrap(), Some(grown.commit_id()));
+    repo.update_ref("new", Some(created.commit_id()), Some(grown.commit_id()))
+        .unwrap();
     // A version that does not descend from the tip is rejected, and the ref is unchanged.
     let sibling = {
         let mut w = repo.load(created.commit_id()).unwrap().branch();

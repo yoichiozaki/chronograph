@@ -272,7 +272,9 @@ Versioned knowledge graphs, live queries and exact optimization
 ### Fixed
 
 - **Repositories and replication.** Deleting a ref that does not exist is a no-op also when its
-  name is a prefix of nested refs, instead of a file-system error (#290).
+  name is a prefix of nested refs, instead of a file-system error (#290). A `publish` that loses
+  a race replays only the commits that the writer added to its base, compared by commit ID: it no
+  longer brings back what others removed from that base (#275).
 
 ## 0.4.0 — unreleased
 

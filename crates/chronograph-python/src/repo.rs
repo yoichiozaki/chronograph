@@ -281,11 +281,12 @@ impl PyRepository {
 
     /// Stores ``snapshot`` and points ref ``name`` at it, provided the ref still points at
     /// ``base`` (the commit ID the snapshot was built from; None for a new ref). If another
-    /// writer moved the ref meanwhile, the commits made on ``snapshot`` since its common
-    /// ancestor with the new tip are replayed on that tip (see ``rebase``) and the update is
-    /// retried, so no update is lost: concurrent changes combine like ``merge`` (identical
-    /// changes agree, different changes to the same element raise ReplayConflictError). Use
-    /// ``update`` for read-modify-write. Returns the published version.
+    /// writer moved the ref meanwhile, the commits that ``snapshot`` adds to ``base`` are
+    /// replayed on the new tip (see ``rebase``) and the update is retried, so no update is lost:
+    /// concurrent changes combine like ``merge`` (identical changes agree, different changes to
+    /// the same element raise ReplayConflictError). Commits the tip already has are recognized
+    /// by their IDs and not replayed.
+    /// Use ``update`` for read-modify-write. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base))]
     fn publish(
         &self,
