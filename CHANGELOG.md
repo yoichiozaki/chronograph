@@ -611,8 +611,8 @@ Versioned knowledge graphs, live queries and exact optimization
     estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
   - `kemeny_constant` stays finite and accurate for walks that seldom leave a node or a group of
     nodes; it became infinite (#285).
-  - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
-    spanning forests and the choice of a parallel edge (#287).
+  - Integer costs in edge attributes are exact beyond `2**53`, also beside fractional ones, in
+    negative cycles, shortest paths, spanning forests and the choice of a parallel edge (#287).
   - `laplacian_spectrum`, `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` and
     `spectral_layout` keep light edges next to heavy ones: every eigenvalue has a small relative
     error, and the zeros are exact. A unit edge between two heavy pairs could give a connectivity

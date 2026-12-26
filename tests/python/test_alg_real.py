@@ -137,6 +137,9 @@ class RealCosts(OracleCase):
                 u, v = rng.sample(ids, 2)
                 if not g.has_edge(u, v):
                     g.add_edge(u, v, cost=rng.choice(costs if directed else [abs(c) - 1 for c in costs if c]))
+            if case % 3:
+                # A fraction elsewhere once made Dijkstra's algorithm add floats everywhere.
+                g.add_edge("x", "y", cost=0.5)
             s = cg.from_networkx(g, weight=None, attributes=True)
             with self.subTest(case=case):
                 has_cycle = nx.negative_edge_cycle(g, weight="cost")

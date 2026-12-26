@@ -148,10 +148,11 @@ along a path are added exactly and the sum becomes a float once; other costs add
 in Python. Bellman–Ford and Johnson compare path costs exactly, whatever the mixture, so a
 reachable cycle is negative exactly when its costs add up to less than zero, even where float
 sums would round the difference away (NetworkX's float comparisons miss such cycles). Dijkstra
-compares float sums, and exact ones if every cost is a whole number and a path can cost more than
-`2**53`. The spanning forests compare the costs of the edges exactly. A cost whose float sum leaves
-the `float` range raises `LimitExceededError` where it is reported; the path functions still
-return such a path.
+does so, too, if the whole numbers along a path can add up to more than `2**53`, that is if the
+largest one times the number of nodes does; otherwise it compares float sums, which hold every
+sum of whole numbers. The spanning forests compare the costs of the edges exactly. A cost whose
+float sum leaves the `float` range raises `LimitExceededError` where it is reported; the path
+functions still return such a path.
 
 | Function | Method | Cost |
 |---|---|---|
