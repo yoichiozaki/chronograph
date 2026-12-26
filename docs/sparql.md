@@ -132,6 +132,13 @@ restricts the named graphs. A graph that is listed twice counts once. A graph ex
 holds a triple: the mapping has no empty graphs, and `GRAPH :none {}` has no solution, also after
 `FROM NAMED :none`.
 
+Several `FROM` graphs are merged as RDF merges graphs: they do not share blank nodes. A blank node
+that two of them have, or that one of them shares with a graph of `FROM NAMED`, becomes a
+different node for each graph it comes from, with labels of its own in results (`_:b0-1`,
+`_:b0-2`), so a pattern does not join the graphs through it; `GRAPH :g { ... } GRAPH :h { ... }`
+on the snapshot's own graphs does. Other blank nodes keep their labels. `USING` in an update
+means the same.
+
 ### Annotations
 
 An annotation stored as edge attributes (`:a :p :b {| :since 2019 |}` in Turtle) is queried as

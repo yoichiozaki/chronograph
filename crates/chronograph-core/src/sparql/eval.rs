@@ -141,6 +141,11 @@ impl<'a> Eval<'a> {
         settings: Settings,
     ) -> Eval<'a> {
         let graph = dataset.default.clone();
+        if let (GraphSel::Union(graphs), Some(named)) = (&graph, &dataset.named)
+            && graphs.len() > 1
+        {
+            store.merge(graphs, named);
+        }
         let rng = settings.seed ^ 0x9E37_79B9_7F4A_7C15;
         Eval {
             store,

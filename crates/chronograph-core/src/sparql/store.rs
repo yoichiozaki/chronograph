@@ -11,7 +11,7 @@
 //! stand for, need an [`Index`]: one pass over the edges in node ID order, kept with the
 //! snapshot after its first use (like the dense adjacency of the algorithm library).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::attrs::{Attrs, Value};
@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::decode_record;
 use crate::rdf::mapping::{key_to_iri, split_key, value_to_literal};
-use crate::rdf::{Iri, Quad, RDF_REIFIES, Term};
+use crate::rdf::{Iri, Quad, RDF_REIFIES, Term, Triple};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
@@ -133,6 +133,8 @@ pub(crate) struct Index {
     /// Node IDs of the named graphs, sorted.
     pub(crate) graphs: Vec<Arc<str>>,
     pub(crate) annotations: std::result::Result<Annotations, Error>,
+    /// See [`Index::shared_blanks`].
+    shared: OnceLock<HashMap<Arc<str>, Vec<usize>>>,
 }
 
 impl std::fmt::Debug for Index {
@@ -191,7 +193,57 @@ impl Index {
             keys_by_graph,
             graphs,
             annotations,
+            shared: OnceLock::new(),
         }
+    }
+
+    /// The blank nodes (node IDs) that occur in more than one named graph, also inside triple
+    /// terms, with the positions of these graphs in `graphs`; computed on first use.
+    fn shared_blanks(&self, src: &Source) -> &HashMap<Arc<str>, Vec<usize>> {
+        self.shared.get_or_init(|| {
+            let mut graphs_of: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
+            for (i, g) in self.graphs.iter().enumerate() {
+                let mut add = |blank: &str| match graphs_of.get_mut(blank) {
+                    Some(list) if list.last() == Some(&i) => {}
+                    Some(list) => list.push(i),
+                    None => {
+                        graphs_of.insert(blank.into(), vec![i]);
+                    }
+                };
+                for key in self
+                    .keys_by_graph
+                    .get(&Some(g.clone()))
+                    .into_iter()
+                    .flatten()
+                {
+                    for &(s, o) in &self.by_key[key] {
+                        for id in [src.names.get(s), src.names.get(o)] {
+                            if id.starts_with("_:") {
+                                add(id);
+                            } else if id.starts_with("<<(")
+                                && let Ok(t) = Term::from_node_id(id)
+                            {
+                                each_blank(&t, &mut add);
+                            }
+                        }
+                    }
+                }
+            }
+            graphs_of.retain(|_, list| list.len() > 1);
+            graphs_of
+        })
+    }
+}
+
+/// Calls `f` with the node ID of every blank node in `t`.
+fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
+    match t {
+        Term::BlankNode(_) => f(&t.to_node_id()),
+        Term::Triple(t) => {
+            each_blank(t.subject(), f);
+            each_blank(t.object(), f);
+        }
+        _ => {}
     }
 }
 
@@ -281,8 +333,9 @@ fn build_annotations(
 pub(crate) enum GraphSel {
     /// The store's default graph.
     Default,
-    /// The merge of these named graphs (a `FROM` clause), as node IDs.
-    Union(Vec<Arc<str>>),
+    /// The merge of these named graphs (`FROM` clauses), as node IDs in order. Its blank nodes
+    /// are those of the graphs unless [`Store::merge`] says otherwise.
+    Union(Arc<[Arc<str>]>),
     /// One named graph, by node ID.
     Named(Arc<str>),
 }
@@ -292,7 +345,7 @@ impl GraphSel {
         match (self, graph) {
             (GraphSel::Default, None) => true,
             (GraphSel::Named(g), Some(x)) => **g == *x,
-            (GraphSel::Union(gs), Some(x)) => gs.iter().any(|g| **g == *x),
+            (GraphSel::Union(gs), Some(x)) => gs.binary_search_by(|g| (**g).cmp(x)).is_ok(),
             _ => false,
         }
     }
@@ -307,6 +360,23 @@ struct KeyInfo {
     pred: Tid,
 }
 
+/// The blank nodes that a merge of graphs keeps apart: "In an RDF merge, blank nodes in the
+/// merged graph are not shared with blank nodes from the graphs being merged" (section 13.1).
+/// Those that two graphs of the dataset have get a new label for each graph they come from; the
+/// others keep theirs, because nothing can tell the difference.
+struct Merge {
+    /// For each graph, whether it is a named graph of the dataset too, and so shares every blank
+    /// node.
+    named: Vec<bool>,
+    /// The other shared blank nodes (node IDs).
+    shared: HashSet<Arc<str>>,
+    /// The new blank nodes by the position of the graph and the node ID there.
+    renamed: HashMap<(usize, String), Term>,
+    /// The terms of the merge by the position of their graph and the term there, and back.
+    merged: HashMap<(usize, Tid), Tid>,
+    sources: HashMap<Tid, (usize, Tid)>,
+}
+
 /// The terms and data of one evaluation.
 pub(crate) struct Store {
     pub(crate) src: Source,
@@ -315,6 +385,8 @@ pub(crate) struct Store {
     extra: Vec<Arc<str>>,
     extra_index: HashMap<Arc<str>, Tid>,
     keys: HashMap<Arc<str>, KeyInfo>,
+    /// The merge that `GraphSel::Union` stands for, if it renames blank nodes.
+    merge: Option<Merge>,
     /// Work counter: quads produced by pattern matching (for limits and stats).
     pub(crate) matched: u64,
 }
@@ -345,6 +417,7 @@ impl Store {
             extra: Vec::new(),
             extra_index: HashMap::new(),
             keys: HashMap::new(),
+            merge: None,
             matched: 0,
         }
     }
@@ -438,7 +511,8 @@ impl Store {
     /// The number of distinct neighbors of `t`, outgoing or incoming (0 for a term that is not
     /// a node): how many edges a triple pattern with `t` at that end reads.
     pub(crate) fn degree(&self, t: Tid, outgoing: bool) -> u64 {
-        match t.handle() {
+        let source = self.merge.as_ref().and_then(|m| m.sources.get(&t));
+        match source.map_or(t, |&(_, t)| t).handle() {
             Some(h) if outgoing => self.src.state.out(h).len() as u64,
             Some(h) => self.src.state.inc(h).len() as u64,
             None => 0,
@@ -473,8 +547,127 @@ impl Store {
         sel: &GraphSel,
         f: &mut dyn FnMut(&mut Store, Tid, Tid, Tid) -> Result<()>,
     ) -> Result<()> {
+        if let (GraphSel::Union(graphs), Some(_)) = (sel, &self.merge) {
+            return self.match_merged(s, p, o, &graphs.clone(), f);
+        }
         self.match_edges(s, p, o, sel, f)?;
         self.match_annotations(s, p, o, sel, f)
+    }
+
+    /// Makes `graphs` the graphs that `GraphSel::Union` merges, in a dataset with the named
+    /// graphs `named`.
+    pub(crate) fn merge(&mut self, graphs: &Arc<[Arc<str>]>, named: &BTreeSet<Arc<str>>) {
+        let index = self.index();
+        let dataset: HashSet<&Arc<str>> = graphs.iter().chain(named).collect();
+        let shared = index.shared_blanks(&self.src).iter().filter(|(_, list)| {
+            let of_dataset = list.iter().filter(|&&g| dataset.contains(&index.graphs[g]));
+            of_dataset.count() > 1
+        });
+        let shared: HashSet<Arc<str>> = shared.map(|(blank, _)| blank.clone()).collect();
+        let named: Vec<bool> = graphs.iter().map(|g| named.contains(g)).collect();
+        self.merge = (named.contains(&true) || !shared.is_empty()).then(|| Merge {
+            named,
+            shared,
+            renamed: HashMap::new(),
+            merged: HashMap::new(),
+            sources: HashMap::new(),
+        });
+    }
+
+    /// [`Store::match_quads`] in a merge that renames blank nodes: graph by graph, each triple
+    /// once.
+    fn match_merged(
+        &mut self,
+        s: Option<Tid>,
+        p: Option<Tid>,
+        o: Option<Tid>,
+        graphs: &[Arc<str>],
+        f: &mut dyn FnMut(&mut Store, Tid, Tid, Tid) -> Result<()>,
+    ) -> Result<()> {
+        let mut seen: HashSet<(Tid, Tid, Tid)> = HashSet::new();
+        for (i, g) in graphs.iter().enumerate() {
+            let mut source = |t: Option<Tid>| match t {
+                Some(t) => self.source_term(t, i).map(|t| t.map(Some)),
+                None => Ok(Some(None)),
+            };
+            let (Some(s), Some(o)) = (source(s)?, source(o)?) else {
+                continue;
+            };
+            let mut found: Vec<(Tid, Tid, Tid)> = Vec::new();
+            self.match_quads(s, p, o, &GraphSel::Named(g.clone()), &mut |_, s, p, o| {
+                found.push((s, p, o));
+                Ok(())
+            })?;
+            for (s, p, o) in found {
+                let (s, o) = (self.merged_term(s, i)?, self.merged_term(o, i)?);
+                if seen.insert((s, p, o)) {
+                    f(self, s, p, o)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What the term `t` of the graph at position `i` is in the merge.
+    fn merged_term(&mut self, t: Tid, i: usize) -> Result<Tid> {
+        let id = self.id(t);
+        if !(id.starts_with("_:") || id.starts_with("<<(")) {
+            return Ok(t);
+        }
+        let merge = self.merge.as_ref().expect("a merge");
+        if let Some(&m) = merge.merged.get(&(i, t)) {
+            return Ok(m);
+        }
+        let term = self.term(t)?;
+        let term = self.rename_blanks(&term, i);
+        let m = self.intern(&term);
+        let merge = self.merge.as_mut().expect("a merge");
+        merge.merged.insert((i, t), m);
+        if m != t {
+            merge.sources.insert(m, (i, t));
+        }
+        Ok(m)
+    }
+
+    /// The term of the graph at position `i` that `t` is in the merge, if it can be one.
+    fn source_term(&mut self, t: Tid, i: usize) -> Result<Option<Tid>> {
+        let merge = self.merge.as_ref().expect("a merge");
+        if let Some(&(graph, source)) = merge.sources.get(&t) {
+            return Ok((graph == i).then_some(source));
+        }
+        Ok((self.merged_term(t, i)? == t).then_some(t))
+    }
+
+    /// `t` with the shared blank nodes of the graph at position `i` renamed: `_:b` to `_:b-2`
+    /// for the second graph, and `x` appended while the query knows a term of that name.
+    fn rename_blanks(&mut self, t: &Term, i: usize) -> Term {
+        match t {
+            Term::BlankNode(_) => {
+                let key = (i, t.to_node_id());
+                let merge = self.merge.as_ref().expect("a merge");
+                if !merge.named[i] && !merge.shared.contains(&*key.1) {
+                    return t.clone();
+                }
+                if let Some(new) = merge.renamed.get(&key) {
+                    return new.clone();
+                }
+                let mut id = format!("{}-{}", key.1, i + 1);
+                while self.find_term(&id).is_some() {
+                    id.push('x');
+                }
+                self.intern_id(&id);
+                let new = Term::blank_unchecked(id[2..].into());
+                let merge = self.merge.as_mut().expect("a merge");
+                merge.renamed.insert(key, new.clone());
+                new
+            }
+            Term::Triple(t) => Term::from(Triple::unchecked(
+                self.rename_blanks(t.subject(), i),
+                t.predicate().clone(),
+                self.rename_blanks(t.object(), i),
+            )),
+            _ => t.clone(),
+        }
     }
 
     /// The records of the edge `(hs, ho)` that match `p` and `sel`, reported through `f`.
@@ -725,6 +918,16 @@ impl Store {
 
     /// Whether `t` is a subject or an object of a triple of the graphs `sel`.
     pub(crate) fn in_graph(&mut self, t: Tid, sel: &GraphSel) -> Result<bool> {
+        if let (GraphSel::Union(graphs), Some(_)) = (sel, &self.merge) {
+            for (i, g) in graphs.iter().enumerate() {
+                if let Some(t) = self.source_term(t, i)?
+                    && self.in_graph(t, &GraphSel::Named(g.clone()))?
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         if let Some(h) = t.handle() {
             let state = &self.src.state;
             let in_sel = |edge: (Handle, Handle)| {

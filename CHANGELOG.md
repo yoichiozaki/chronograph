@@ -293,6 +293,9 @@ Versioned knowledge graphs, live queries and exact optimization
     `(p?/q?)+` does not match a term outside the graph to itself.
   - A negated property set gives a pair of nodes once, however many predicates link it:
     `?x !:p ?y` had one solution per triple, which inflated counts.
+  - Several `FROM` or `USING` graphs are merged as RDF defines it: a blank node that two of them
+    have becomes a different node for each. Patterns joined the graphs through it, and updates
+    inserted what followed from that.
   - A dataset has each graph once and in name order: `USING NAMED :g USING NAMED :g` doubled the
     solutions of an update, and with them the blank nodes it inserts. `FROM NAMED :none` does not
     make a graph without triples exist.

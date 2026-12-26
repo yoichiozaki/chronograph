@@ -288,6 +288,165 @@ fn a_dataset_has_each_graph_once_in_name_order() {
 }
 
 #[test]
+fn a_merge_does_not_share_blank_nodes() {
+    let prologue = "PREFIX : <http://example.org/> ";
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :g { _:a :p :x . _:a :knows _:b . _:b :p :b . :s :p :x }
+         :h { _:a :q :y . _:c :p :b . :s :p :x }",
+        Format::TriG,
+    );
+    let ask = |q: &str| {
+        let r = sparql::query(&s, &format!("{prologue}{q}"), &QueryOptions::default());
+        r.unwrap_or_else(|e| panic!("{q}: {e}")).boolean().unwrap()
+    };
+    let rows = |q: &str| select(&s, &format!("{prologue}{q}"));
+    // The node that both graphs have becomes two, but not within one graph or in the dataset.
+    assert!(!ask("ASK FROM :g FROM :h { ?a :p :x ; :q :y }"));
+    assert!(ask("ASK { GRAPH :g { ?a :p :x } GRAPH :h { ?a :q :y } }"));
+    assert!(ask(
+        "ASK FROM NAMED :g FROM NAMED :h { GRAPH :g { ?a :p :x } GRAPH :h { ?a :q :y } }"
+    ));
+    assert!(ask(
+        "ASK FROM :g FROM :h { ?a :p :x ; :knows ?b . ?b :p :b }"
+    ));
+    assert!(ask("ASK FROM :g FROM :h { ?a :p :x ; :knows/:p :b }"));
+    // Nor does the merge share it with a named graph; one graph is not a merge.
+    assert!(!ask(
+        "ASK FROM :g FROM :h FROM NAMED :g { ?a :knows ?b GRAPH :g { ?a :knows ?b } }"
+    ));
+    assert!(ask(
+        "ASK FROM :g FROM NAMED :g { ?a :knows ?b GRAPH :g { ?a :knows ?b } }"
+    ));
+    // Ground triples are the same in every graph; other blank nodes keep their labels.
+    assert_eq!(
+        rows("SELECT ?s FROM :g FROM :h { ?s :p :x FILTER(isIRI(?s)) }").len(),
+        1
+    );
+    assert_eq!(rows("SELECT * FROM :g FROM :h { ?s ?p ?o }").len(), 6);
+    assert_eq!(
+        rows("SELECT ?b FROM :g FROM :h { ?a :knows ?b }"),
+        rows("SELECT ?b { GRAPH :g { ?a :knows ?b } }")
+    );
+    let shared = rows("SELECT ?a { GRAPH :g { ?a :knows ?b } }");
+    let renamed = rows("SELECT ?a FROM :h FROM :g { { ?a :knows ?b } UNION { ?a :q :y } }");
+    let label = &shared[0][0];
+    assert_eq!(renamed, [[format!("{label}-1")], [format!("{label}-2")]]);
+    let described = format!("{prologue}DESCRIBE ?a FROM :g FROM :h {{ ?a :q :y }}");
+    let described = sparql::query(&s, &described, &QueryOptions::default()).unwrap();
+    assert_eq!(described.triples().unwrap().len(), 1);
+    // USING describes the same dataset, so nothing is inserted.
+    let mut g = s.branch();
+    let claim = |using: &str| {
+        format!("{prologue}INSERT {{ :claim :p :y }} {using} WHERE {{ ?a :p :x ; :q :y }}")
+    };
+    let stats = sparql::update(
+        &mut g,
+        &claim("USING :g USING :h"),
+        &UpdateOptions::default(),
+    );
+    assert_eq!(stats.unwrap().inserted, 0);
+}
+
+#[test]
+fn from_equals_the_merge_written_out() {
+    const REIFIES: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+    let iri = |n: &str| format!("<{EX}{n}>");
+    let run = |s: &Snapshot, clause: &str, pattern: &str| {
+        // One blank node per solution makes the solutions a graph, whose isomorphism is that of
+        // the multisets. The names of the blank nodes make it easy to find.
+        let q = format!(
+            "PREFIX : <{EX}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             CONSTRUCT {{ [] a :Solution ; :x ?x, ?m ; :y ?y, ?n ; :z ?z, ?o }} {clause}
+             WHERE {{ {pattern} OPTIONAL {{ ?x :name ?m }} OPTIONAL {{ ?y :name ?n }}
+                      OPTIONAL {{ ?z :name ?o }} }}"
+        );
+        let r = sparql::query(s, &q, &QueryOptions::default());
+        r.unwrap_or_else(|e| panic!("{q}: {e}"))
+            .to_dataset()
+            .unwrap()
+    };
+    let patterns = [
+        "?x :p ?y",
+        "?x ?y ?z",
+        "?x :p ?y . ?x :q ?z",
+        "?x :p ?y . ?y :q ?z",
+        "?x :p ?y . ?z :p ?y",
+        "?x :p+ ?y",
+        "?x (:p|^:q)* ?y",
+        "?x !(:p|:name) ?y",
+        "?x :p ?y OPTIONAL { ?y :q ?z }",
+        "?x :p ?y FILTER EXISTS { ?y :q ?x }",
+        "?x :p ?y MINUS { ?x :q ?z }",
+        "?x rdf:reifies ?y OPTIONAL { ?x :since ?z }",
+        "?x rdf:reifies ?y . ?z rdf:reifies ?y",
+        "GRAPH ?z { ?x :p ?y }",
+        "?x :p ?y GRAPH ?z { ?x ?w ?y }",
+        "?x :p ?y GRAPH :k { ?y :q ?z }",
+    ];
+    let mut rng = Rng(322);
+    let mut found = 0;
+    for round in 0..40 {
+        let mut lines = BTreeSet::new();
+        for i in 0..12 {
+            let (a, b) = (iri("a"), iri("b"));
+            let ends = ["_:a", "_:b", "_:c", &a, &b];
+            let (from, to) = (rng.pick(&ends), rng.pick(&ends));
+            let predicate = iri(rng.pick(&["p", "q"]));
+            let name = rng.pick(&["g", "h", "k"]);
+            let graph = iri(name);
+            lines.insert(format!("{from} {predicate} {to} {graph} .\n"));
+            for blank in [from, to].into_iter().filter(|t| t.starts_with("_:")) {
+                lines.insert(format!(
+                    "{blank} {} \"{} {name}\" {graph} .\n",
+                    iri("name"),
+                    &blank[2..]
+                ));
+            }
+            if i % 4 == 0 {
+                // An annotation, or a reifier of a triple that the graph may not have.
+                let of = rng.pick(&[to, from]);
+                lines.insert(format!(
+                    "_:r{i} {REIFIES} <<( {from} {predicate} {of} )>> {graph} .\n"
+                ));
+                lines.insert(format!("_:r{i} {} \"{i}\" {graph} .\n", iri("since")));
+            }
+        }
+        let doc: String = lines.into_iter().collect();
+        let s = parse(&doc, Format::NQuads);
+        for (clause, named) in [
+            ("FROM :g FROM :h", &[][..]),
+            ("FROM :h FROM :g FROM NAMED :g FROM NAMED :k", &["g", "k"]),
+        ] {
+            let mut written = String::new();
+            for line in nquads(&s) {
+                for graph in ["g", "h"] {
+                    if let Some(triple) = line.strip_suffix(&format!(" {} .\n", iri(graph))) {
+                        written += &format!("{} .\n", triple.replace("_:", &format!("_:{graph}")));
+                    }
+                }
+                if named
+                    .iter()
+                    .any(|g| line.ends_with(&format!(" {} .\n", iri(g))))
+                {
+                    written += &line;
+                }
+            }
+            let written = parse(&written, Format::NQuads);
+            for pattern in patterns {
+                let (ours, expected) = (run(&s, clause, pattern), run(&written, "", pattern));
+                assert!(
+                    ours.is_isomorphic(&expected, &Default::default()).unwrap(),
+                    "round {round}: {pattern} {clause}\n{doc}"
+                );
+                found += usize::from(!expected.is_empty());
+            }
+        }
+    }
+    assert!(found > 600, "{found}");
+}
+
+#[test]
 fn solutions_are_multisets_and_paths_follow_the_spec() {
     let s = parse(
         "PREFIX : <http://example.org/>

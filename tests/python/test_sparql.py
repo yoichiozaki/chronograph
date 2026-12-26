@@ -34,7 +34,8 @@ comparisons, checked against the specification and pinned by
   is generated (the W3C tests cover both);
 - ``FROM`` and ``USING`` graphs are fetched from the web (with ``SPARQL_LOAD_GRAPHS`` off, they
   are added to the default graph of the dataset): rdflib runs queries with ``FROM`` without it,
-  on the dataset ``FROM`` describes, and updates with ``USING`` are not generated;
+  on the dataset ``FROM`` describes (two graphs merged into the default graph, with blank nodes
+  of their own, or one and a named graph), and updates with ``USING`` are not generated;
 - ``DELETE WHERE`` deletes while it still matches its pattern: rdflib runs it as the
   ``DELETE { P } WHERE { P }`` it abbreviates (Update 3.1.3.3);
 - ``DELETE`` / ``INSERT`` templates are applied solution by solution, where the specification
@@ -527,6 +528,7 @@ INTEGER = XSD + "integer"
 SET_PATH = re.compile(r"(?P<star>[>)])[*?]|!\((?=<)")
 VARIABLE = re.compile(r"\?[a-d]\b")
 FROM = f"FROM <{EX}g1> FROM NAMED <{EX}g2>"
+MERGE = f"FROM <{EX}g1> FROM <{EX}g2>"
 NUMERIC = {XSD + t for t in ("integer", "decimal", "double", "float", "int", "long")}
 
 
@@ -741,8 +743,8 @@ def gen_query(rng: random.Random) -> str:
         return f"CONSTRUCT {{ ?a <{EX}q> ?b . ?b <{EX}r> [ <{EX}v> ?c ] }} WHERE {{ {where} }}"
     if k < 0.46:
         return f"SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?m) WHERE {{ {g} }}"
-    if k < 0.5:
-        return f"SELECT * {FROM} WHERE {{ {g} }}"
+    if k < 0.52:
+        return f"SELECT * {rng.choice([FROM, MERGE])} WHERE {{ {g} }}"
     return f"SELECT * WHERE {{ {g} }}"
 
 
@@ -888,7 +890,7 @@ def _rdflib_term(node_id: str | None) -> Any:
 
 def same_rows(ours: list[tuple[Any, ...]], theirs: list[tuple[Any, ...]]) -> bool:
     """Whether two multisets of rows are equal under some bijection of their blank nodes (the
-    generated data has two, so every bijection is tried)."""
+    generated data has two, or four in a merge, so every bijection is tried)."""
     if len(ours) != len(theirs):
         return False
 
@@ -1000,14 +1002,22 @@ class AgainstRdflib(unittest.TestCase):
         """Compares one query; returns its form."""
         ours = sparql.query(rdf.parse(data, "nquads"), q)
         theirs_q = q
+        g1, g2 = f" <{EX}g1> .\n", f" <{EX}g2> .\n"
+        lines = data.splitlines(keepends=True)
         if FROM in q:
             # The dataset FROM describes: g1 as the default graph, g2 as the only named graph.
-            g1, g2 = f" <{EX}g1> .\n", f" <{EX}g2> .\n"
-            lines = data.splitlines(keepends=True)
             data = "".join(
                 line[: -len(g1)] + " .\n" if line.endswith(g1) else line for line in lines if line.endswith((g1, g2))
             )
-            theirs_q = q.replace(FROM, "")
+        elif MERGE in q:
+            # The merge of g1 and g2: triples of both, whose blank nodes are different ones.
+            data = "".join(
+                line.removesuffix(g).replace("_:", f"_:{prefix}") + " .\n"
+                for g, prefix in ((g1, "one"), (g2, "two"))
+                for line in lines
+                if line.endswith(g)
+            )
+        theirs_q = q.replace(FROM, "").replace(MERGE, "")
         msg = f"\nquery: {q}\ndata:\n{data}"
         if isinstance(ours, sparql.Solutions) and not ours.variables:
             # rdflib gives no row for SELECT * without variables: compare whether there is one.
