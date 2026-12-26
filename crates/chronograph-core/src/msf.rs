@@ -675,9 +675,7 @@ impl SpanningForest {
     fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: SpanningForestStats) -> Self {
         let state = snapshot.state();
         let n = state.bound;
-        let ranks = snapshot
-            .tie_ranks(true)
-            .expect("rank table is computed on request");
+        let ranks = snapshot.node_ranks();
         let mut sorted: Vec<(u64, u32, u32, Handle, Handle)> = Vec::with_capacity(state.edge_count);
         for (h, _) in state.nodes.iter() {
             let u = h as Handle;

@@ -276,6 +276,13 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- Work on a small version no longer grows with what other branches of its lineage hold. A batch of
+  edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
+  the library's view of a version that uses few of them sorts and indexes its own nodes only
+  ([semantics](docs/semantics.md#algorithm-library-cache); #278, #410).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

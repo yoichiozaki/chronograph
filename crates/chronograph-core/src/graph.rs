@@ -20,7 +20,7 @@ use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::error::{AttrTarget, Error, Result};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
-use crate::symbols::{Handle, MAX_HANDLES, NamesView};
+use crate::symbols::{Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
     VersionMeta, is_descendant,
@@ -96,7 +96,8 @@ fn radix_sort(items: &mut Vec<(u64, usize)>) {
 
 /// New nodes of an empty version are built bottom-up in one dense pass only when their largest
 /// handle is below `DENSE_BUILD_FACTOR` times their number, so the pass stays proportional to the
-/// batch; sparser batches are inserted by path copying.
+/// batch; sparser batches are inserted by path copying. Likewise, ranking all handles of a version
+/// is worth it only if at least one in `DENSE_BUILD_FACTOR` is a node of it.
 const DENSE_BUILD_FACTOR: usize = 4;
 
 /// Most nodes one version can hold. A lineage interns up to `MAX_HANDLES` (`2^32 − 1`) distinct
@@ -232,6 +233,15 @@ impl GraphState {
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.len()
     }
+
+    /// The lineage's ID-rank table ([`SymbolTable::ranks`]) if it covers this version. If not and
+    /// `compute` is set, the table is extended, unless most handles it would rank are no nodes of
+    /// this version (as on a small branch after a sibling interned many IDs): then the caller
+    /// orders the nodes by comparing their IDs.
+    pub(crate) fn ranks(&self, symbols: &SymbolTable, compute: bool) -> Option<Arc<[u32]>> {
+        let dense = self.bound <= self.node_count().saturating_mul(DENSE_BUILD_FACTOR);
+        symbols.ranks(self.bound, compute && dense)
+    }
 }
 
 /// Copy-on-write counters for graph storage edits in one workspace (diagnostics).
@@ -261,6 +271,10 @@ pub(crate) mod work {
         pub(crate) static EDGE_ATTR_ENTRIES_WRITTEN: Cell<usize> = const { Cell::new(0) };
         /// Attributes written into new attribute maps of edges (all entries of each map).
         pub(crate) static EDGE_ATTRS_WRITTEN: Cell<usize> = const { Cell::new(0) };
+        /// Slots of the ID-rank tables computed for a lineage.
+        pub(crate) static RANK_SLOTS: Cell<usize> = const { Cell::new(0) };
+        /// Slots of the maps from handles to the node indexes of dense views.
+        pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Slots of the dense arrays that bulk node insertions build tries from.
         pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };
         /// Pending-change entries a transaction moved into its workspace's pending set.
@@ -1190,8 +1204,8 @@ impl Graph {
     }
 
     /// How a batch of `k` edges orders neighbors: the lineage's ID-rank table when it already
-    /// covers this version or the batch is large enough to amortize computing it (`O(n log n)`,
-    /// cached), otherwise direct ID comparison.
+    /// covers this version or the batch is large enough to amortize extending it to the version's
+    /// handles (cached), otherwise direct ID comparison.
     fn neighbor_order(&self, k: usize) -> NeighborOrder {
         let compute = k.saturating_mul(4) >= self.state.bound;
         match self.lineage.symbols.ranks(self.state.bound, compute) {
@@ -2037,13 +2051,23 @@ impl Snapshot {
         self.inner.lineage.symbols.view()
     }
 
-    /// The lineage's ID-order rank table if it covers this version; computed (and cached)
-    /// on request. See `SymbolTable::ranks`.
+    /// The lineage's ID-order rank table if it covers this version, computed on request where
+    /// that is worth it (see [`GraphState::ranks`]).
     pub(crate) fn tie_ranks(&self, compute: bool) -> Option<Arc<[u32]>> {
-        self.inner
-            .lineage
-            .symbols
-            .ranks(self.inner.state.bound, compute)
+        self.inner.state.ranks(&self.inner.lineage.symbols, compute)
+    }
+
+    /// Ranks of this version's nodes in ID order, by handle: the lineage's table, or one of this
+    /// version's nodes only (other handles have rank 0) where computing that is not worth it.
+    /// `O(n log n)` plus the table's `O(bound)` slots, for callers with arrays of that size.
+    pub(crate) fn node_ranks(&self) -> Arc<[u32]> {
+        self.tie_ranks(true).unwrap_or_else(|| {
+            let mut ranks = vec![0u32; self.inner.state.bound];
+            for (rank, h) in self.sorted_handles(&self.names()).into_iter().enumerate() {
+                ranks[h as usize] = rank as u32;
+            }
+            ranks.into()
+        })
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<Handle> {

@@ -192,9 +192,7 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     }
     let state = snapshot.state();
     let names = snapshot.names();
-    let ranks = snapshot
-        .tie_ranks(true)
-        .expect("rank table is computed on request");
+    let ranks = snapshot.node_ranks();
     let mut indegree = vec![0usize; state.bound];
     let mut heap = BinaryHeap::new();
     for (h, _) in state.nodes.iter() {
@@ -271,9 +269,7 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     }
     let state = snapshot.state();
     let names = snapshot.names();
-    let ranks = snapshot
-        .tie_ranks(true)
-        .expect("rank table is computed on request");
+    let ranks = snapshot.node_ranks();
     let mut edges: Vec<(u64, u32, u32, Handle, Handle)> = Vec::with_capacity(state.edge_count);
     for (h, _) in state.nodes.iter() {
         let u = h as Handle;

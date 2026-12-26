@@ -102,14 +102,8 @@ impl Store {
 
     /// The dense view of the workspace at the start, built when first read.
     fn base(&self) -> &Frozen {
-        self.base.get_or_init(|| {
-            Frozen::build_state(
-                &self.state,
-                &self.lineage.symbols.view(),
-                self.lineage.symbols.ranks(self.state.bound, true),
-                self.lineage.directed,
-            )
-        })
+        self.base
+            .get_or_init(|| Frozen::build_state(&self.state, &self.lineage))
     }
 
     pub(crate) fn node_alive(&self, v: u32) -> bool {

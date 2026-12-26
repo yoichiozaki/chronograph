@@ -32,12 +32,13 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **Bulk insertion** (`add_edges`) resolves all endpoints under one read lock of the symbol
   table, finds the first duplicate in input order with a stable LSD radix sort of the edge keys,
   skips the existing-edge lookups when the version has no edges yet, orders neighbors by the cached
-  ID ranks (computed once when the batch is large), groups the new entries by bucket — with a
+  ID ranks (extended to the version's handles when the batch has at least a quarter as many
+  edges), groups the new entries by bucket — with a
   counting sort when the batch has at least a quarter as many entries as the handle bound,
   otherwise with a comparison sort — and merges each touched bucket once, finding each new entry
   by an exponential search from the previous one and rewriting only the touched blocks of a
   chunked bucket:
-  `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k + N + Σ touched bucket sizes)` plus
+  `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k + bound + Σ touched bucket sizes)` plus
   per-bucket sorts for large batches. `add_nodes` into an empty version builds the node trie
   bottom-up in one pass.
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
@@ -193,13 +194,17 @@ improvement and additions are checked (a sum that would not fit is an error, not
 
 Two implementation details keep the heap cheap without changing any result:
 
-- **Tie order through ranks.** The lineage caches the position of every interned ID in UTF-8 byte
-  order (`O(n log n)` to compute; one `u32` per ID). Interning only appends, so the relative order
-  of existing IDs never changes and one table serves every version whose handles it covers,
-  including sibling branches. Builds compute the table when it is missing or too short; an
-  incremental update only uses a table that already covers its target and otherwise compares the
-  ID strings. Both orders are the same total order, so the pop sequence — and therefore every
-  label and witness — is identical (asserted by internal tests that run both).
+- **Tie order through ranks.** The lineage caches the positions of its IDs in UTF-8 byte order, for
+  the handles below some bound (one `u32` each). Interning never changes the relative order of
+  existing IDs, so one table serves every version whose handles it covers, including sibling
+  branches. A build that needs a longer table extends the cached one to the version's `bound`:
+  it sorts only the `k` handles the table lacks and merges them in, `O(bound + k log bound)`, and
+  never looks at handles beyond, which only other branches use. If fewer
+  than a quarter of the handles below `bound` are nodes of the version (a small branch after a
+  sibling interned many IDs), it sorts the version's nodes instead. An incremental update only
+  uses a table that already covers its target and otherwise compares the ID strings. All of
+  these are the same total order, so the pop sequence — and therefore every label and witness —
+  is identical (asserted by internal tests that run them side by side).
 - **Distance width.** Each version keeps `weight_bound`, the largest weight ever written on its
   history. If `bound × weight_bound ≤ 2⁶⁴ − 1` (`bound` = one past the largest handle), no
   tentative distance can exceed `u64` (at most `bound − 1` settled edges plus one), so the heap uses

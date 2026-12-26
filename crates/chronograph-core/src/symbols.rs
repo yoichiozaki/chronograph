@@ -68,30 +68,24 @@ impl SymbolTable {
         }
     }
 
-    /// Position of every handle in the UTF-8 byte order of its identifier, covering at least
-    /// handles `0..needed`. Interning appends handles but never changes the relative order of
-    /// existing identifiers, so one table serves every version whose handles it covers,
-    /// including versions of sibling branches. The table is cached per lineage; when it is
-    /// missing or too short it is recomputed in `O(n log n)` if `compute` is set, and `None`
-    /// is returned otherwise.
+    /// Positions of handles in the UTF-8 byte order of their identifiers, for at least the
+    /// handles `0..needed` (which the caller's version was built from). Interning appends handles
+    /// but never changes the relative order of existing identifiers, so one table serves every
+    /// version whose handles it covers, including versions of sibling branches. The longest
+    /// table is cached per lineage. If it is too short, the result is `None` unless `compute` is
+    /// set: then it is extended to the handles below `needed`, in `O(needed + k log needed)` for
+    /// the `k` it lacks. Handles from `needed` on, which other branches interned, cost nothing.
     pub(crate) fn ranks(&self, needed: usize, compute: bool) -> Option<Arc<[u32]>> {
-        if let Some(r) = read(&self.ranks).as_ref().filter(|r| r.len() >= needed) {
-            return Some(r.clone());
+        let cached = read(&self.ranks).clone();
+        if cached.as_ref().is_some_and(|r| r.len() >= needed) {
+            return cached;
         }
         if !compute {
             return None;
         }
-        // `intern_many` publishes every handle below the index length before releasing the
-        // index lock, so the view taken afterwards resolves all of them.
-        let len = self.len();
-        let view = self.view();
-        let mut order: Vec<Handle> = (0..len as Handle).collect();
-        order.sort_unstable_by(|&a, &b| view.get(a).cmp(view.get(b)));
-        let mut ranks = vec![0u32; len];
-        for (pos, &h) in order.iter().enumerate() {
-            ranks[h as usize] = pos as u32;
-        }
-        let ranks: Arc<[u32]> = ranks.into();
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::RANK_SLOTS, needed);
+        let ranks = extended_ranks(cached.as_deref().unwrap_or(&[]), needed, &self.view());
         let mut cached = write(&self.ranks);
         if cached.as_ref().is_none_or(|cur| cur.len() < ranks.len()) {
             *cached = Some(ranks.clone());
@@ -149,6 +143,31 @@ impl SymbolTable {
         }
         dir.clone()
     }
+}
+
+/// The rank table `ranks` with the handles `ranks.len()..needed` added in their places.
+fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]> {
+    let mut known: Vec<Handle> = vec![0; ranks.len()];
+    for (h, &rank) in ranks.iter().enumerate() {
+        known[rank as usize] = h as Handle;
+    }
+    let mut added: Vec<Handle> = (ranks.len() as Handle..needed as Handle).collect();
+    added.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
+    let mut out = vec![0u32; needed];
+    let mut rank = 0;
+    let mut place = |h: Handle| {
+        out[h as usize] = rank;
+        rank += 1;
+    };
+    let mut rest = &known[..];
+    for h in added {
+        let smaller = rest.partition_point(|&k| names.get(k) < names.get(h));
+        rest[..smaller].iter().copied().for_each(&mut place);
+        rest = &rest[smaller..];
+        place(h);
+    }
+    rest.iter().copied().for_each(place);
+    out.into()
 }
 
 impl NamesView {
@@ -222,5 +241,30 @@ mod tests {
         let grown = t.ranks(6, true).unwrap();
         assert_eq!(&grown[..], &[4, 5, 1, 0, 2, 3]);
         assert!(Arc::ptr_eq(&t.ranks(6, false).unwrap(), &grown));
+    }
+
+    #[test]
+    fn a_rank_table_grown_in_steps_equals_a_sort_of_the_same_handles() {
+        let names: Vec<String> = (0..500u32)
+            .map(|i| format!("{:x}", i.wrapping_mul(2_654_435_761) >> (i % 9)))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Interned in an order unrelated to the IDs.
+        let names: Vec<&str> = (0..names.len())
+            .map(|i| names[i * 101 % names.len()].as_str())
+            .collect();
+        assert_ne!(names.len() % 101, 0);
+        let t = SymbolTable::default();
+        t.intern_many(&names).unwrap();
+        for needed in [1, 2, 7, 60, 61, 200, names.len()] {
+            let mut order: Vec<usize> = (0..needed).collect();
+            order.sort_by_key(|&h| names[h]);
+            let mut expected = vec![0u32; needed];
+            for (rank, h) in order.into_iter().enumerate() {
+                expected[h] = rank as u32;
+            }
+            assert_eq!(&t.ranks(needed, true).unwrap()[..], expected);
+        }
     }
 }

@@ -1236,6 +1236,141 @@ fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
     assert_eq!(diff(&full, &two).unwrap().removed_nodes.len(), n - 2);
 }
 
+/// Interns `n` IDs in the lineage of `s` on a branch that is dropped at once.
+fn intern_elsewhere(s: &Snapshot, n: usize) {
+    let mut sibling = s.branch();
+    sibling
+        .add_nodes((0..n).map(|i| format!("{:05}", i * 7919 % 100_003)))
+        .unwrap();
+}
+
+#[test]
+fn ordering_neighbors_ranks_no_handles_that_other_branches_interned() {
+    use crate::graph::work::{RANK_SLOTS, take};
+    let mut g = Graph::directed();
+    g.add_nodes(["b", "a"]).unwrap();
+    let base = g.commit("two nodes");
+    intern_elsewhere(&base, 5000);
+    take(&RANK_SLOTS);
+    let mut w = base.branch();
+    w.add_edges([("a", "b", 1)]).unwrap();
+    assert_eq!(take(&RANK_SLOTS), 2);
+    // The table serves every later computation on versions of these two nodes.
+    let s = w.commit("one edge");
+    w.remove_edge("a", "b").unwrap();
+    w.add_edges([("a", "b", 2), ("b", "b", 3)]).unwrap();
+    assert_eq!(topological_sort(&s).unwrap(), ["a".into(), "b".into()]);
+    assert_eq!(algorithms::compressed_adjacency(&s).out_targets(), [1]);
+    assert_eq!(sssp(&s, "a").unwrap().distance_to("b"), Ok(Some(1)));
+    assert_eq!(take(&RANK_SLOTS), 0);
+}
+
+#[test]
+fn a_small_branch_with_a_late_id_ranks_and_indexes_its_own_nodes_only() {
+    use crate::graph::work::{INDEX_SLOTS, RANK_SLOTS, take};
+    let mut g = Graph::undirected();
+    g.add_nodes(["b", "a"]).unwrap();
+    g.add_edges([("a", "b", 1)]).unwrap();
+    let base = g.commit("two nodes");
+    intern_elsewhere(&base, 5000);
+    let mut w = base.branch();
+    w.add_node("0").unwrap();
+    let s = w.commit("a late one");
+    assert_eq!((s.node_count(), s.state().bound), (3, 5003));
+    take(&RANK_SLOTS);
+    take(&INDEX_SLOTS);
+    let csr = algorithms::compressed_adjacency(&s);
+    assert_eq!(csr.out_targets(), [2, 1]);
+    assert_eq!((take(&RANK_SLOTS), take(&INDEX_SLOTS)), (0, 3));
+    // Where most handles are nodes, the array and the table cover all of them.
+    let full = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    algorithms::compressed_adjacency(&full);
+    assert_eq!((take(&RANK_SLOTS), take(&INDEX_SLOTS)), (3, 3));
+}
+
+/// Results on a version that uses few of the handles below its bound equal those on a compacted
+/// copy, whether ties and neighbors are ordered by ranks or by comparing IDs.
+#[test]
+fn versions_with_scattered_handles_give_the_results_of_a_compacted_copy() {
+    let mut rng = 11;
+    for round in 0..24 {
+        let directed = round % 2 == 0;
+        let mut g = Graph::new(directed);
+        g.add_nodes(["m", "c", "x"]).unwrap();
+        let root = g.commit("root");
+        let mut w = root.branch();
+        // Two scattered groups of late IDs.
+        intern_elsewhere(&root, 300);
+        w.add_nodes(["z", "B", "k"]).unwrap();
+        intern_elsewhere(&root, 900);
+        w.add_nodes(["é", "a", "mm"]).unwrap();
+        let ids = ["m", "c", "x", "z", "B", "k", "é", "a", "mm"];
+        for _ in 0..16 {
+            let (u, v) = (splitmix(&mut rng) % 9, splitmix(&mut rng) % 9);
+            // Acyclic if directed, for the topological order.
+            let (u, v) = if directed && u >= v { (v, u) } else { (u, v) };
+            let (u, v) = (ids[u as usize], ids[v as usize]);
+            if u != v && !w.has_edge(u, v) {
+                let cost = Value::Float((splitmix(&mut rng) % 4) as f64);
+                w.add_edge_with_attrs(u, v, splitmix(&mut rng) % 3, [("cost", cost)])
+                    .unwrap();
+            }
+        }
+        let s = w.commit("scattered");
+        let compact = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!((s.state().bound, compact.state().bound), (909, 9));
+        let csr = |s: &Snapshot| {
+            let c = algorithms::compressed_adjacency(s);
+            let out = (c.ids().to_vec(), c.out_offsets().to_vec());
+            let arcs = (c.out_targets().to_vec(), c.out_weights().to_vec());
+            (out, arcs, c.in_sources().to_vec())
+        };
+        assert_eq!(csr(&s), csr(&compact), "round {round}");
+        let paths = |s: &Snapshot| {
+            let p = ShortestPaths::build(s, "m").unwrap();
+            ids.map(|id| (p.distance_to(id).unwrap(), p.path_to(id).unwrap()))
+        };
+        assert_eq!(paths(&s), paths(&compact), "round {round}");
+        assert_eq!(label_propagation(&s, 5), label_propagation(&compact, 5));
+        let scores = |s: &Snapshot| pagerank(s, PageRankOptions::new()).unwrap();
+        assert_eq!(scores(&s), scores(&compact));
+        let costs = |s: &Snapshot| {
+            algorithms::single_source_dijkstra_path_length(s, "m", "cost", None).unwrap()
+        };
+        assert_eq!(costs(&s), costs(&compact));
+        let twice = |s: &Snapshot| algorithms::compose(s, s).unwrap().to_bytes();
+        assert_eq!(twice(&s), twice(&compact));
+        if directed {
+            assert_eq!(topological_sort(&s), topological_sort(&compact));
+        } else {
+            let forest = minimum_spanning_forest(&s).unwrap();
+            assert_eq!(Ok(&forest), minimum_spanning_forest(&compact).as_ref());
+            assert_eq!(spanning_forest(&s).unwrap().edges(), forest);
+        }
+        let text = "MATCH (a)-[e]-(b) RETURN id(a), id(b)";
+        let rows = |s: &Snapshot| query(s, text, &Default::default()).unwrap();
+        assert_eq!(rows(&s), rows(&compact));
+    }
+}
+
+#[test]
+fn a_union_of_rdf_graphs_lists_scattered_nodes_in_id_order() {
+    let root = Graph::new_multi(true).commit("empty");
+    intern_elsewhere(&root, 1000);
+    let mut w = root.branch();
+    let quads = "PREFIX : <http://example.org/>
+                 :g1 { :z :p :b . :a :p :c . :a :p :b } :g2 { :a :p :c . :z :p :a }";
+    rdf::load_into(&mut w, quads, rdf::Format::TriG, &Default::default()).unwrap();
+    let s = w.commit("scattered");
+    assert!(s.tie_ranks(true).is_none());
+    let compact = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    let text = "PREFIX : <http://example.org/>
+                SELECT ?s ?o FROM :g1 FROM :g2 { ?s :p ?o }";
+    let rows = |s: &Snapshot| sparql::query(s, text, &Default::default()).unwrap();
+    assert_eq!(rows(&s).solutions().unwrap().len(), 4);
+    assert_eq!(rows(&s), rows(&compact));
+}
+
 #[test]
 fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
     use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};

@@ -96,7 +96,7 @@ impl Source {
     fn sorted_nodes(&self) -> Vec<Handle> {
         let mut hs: Vec<Handle> = Vec::with_capacity(self.state.node_count());
         self.state.nodes.for_each(|h, _| hs.push(h as Handle));
-        match self.lineage.symbols.ranks(self.state.bound, true) {
+        match self.state.ranks(&self.lineage.symbols, true) {
             Some(ranks) => hs.sort_unstable_by_key(|&h| ranks[h as usize]),
             None => hs.sort_unstable_by(|&a, &b| self.names.get(a).cmp(self.names.get(b))),
         }
@@ -591,12 +591,7 @@ impl Store {
         }
         // A merge: the lists of one predicate's keys, merged in node ID order without
         // duplicates. Keys of one predicate are consecutive in sorted order.
-        let ranks = self
-            .src
-            .lineage
-            .symbols
-            .ranks(self.src.state.bound, true)
-            .expect("ranks are computed on request");
+        let ranks = self.src.state.ranks(&self.src.lineage.symbols, true);
         let mut i = 0;
         while i < keys.len() {
             let pred = split_key(&keys[i]).0;
@@ -610,7 +605,13 @@ impl Store {
                 .flatten()
                 .copied()
                 .collect();
-            pairs.sort_unstable_by_key(|&(a, b)| (ranks[a as usize], ranks[b as usize]));
+            match &ranks {
+                Some(r) => pairs.sort_unstable_by_key(|&(a, b)| (r[a as usize], r[b as usize])),
+                None => {
+                    let ids = |(a, b)| (self.src.names.get(a), self.src.names.get(b));
+                    pairs.sort_unstable_by(|&x, &y| ids(x).cmp(&ids(y)));
+                }
+            }
             pairs.dedup();
             if !pairs.is_empty() {
                 let info = self.key_info(&keys[i])?;

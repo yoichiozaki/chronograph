@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::algorithms::frozen::HandleIndex;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
@@ -103,14 +104,10 @@ impl PageRank {
     }
 }
 
-/// Nodes in ID order with dense indexes: `(order, index of handle)`.
-fn canonical(snapshot: &Snapshot) -> (Vec<Handle>, Vec<u32>) {
-    let names = snapshot.names();
-    let order = snapshot.sorted_handles(&names);
-    let mut index = vec![u32::MAX; snapshot.state().bound];
-    for (i, &h) in order.iter().enumerate() {
-        index[h as usize] = i as u32;
-    }
+/// Nodes in ID order and their positions in it by handle.
+fn canonical(snapshot: &Snapshot) -> (Vec<Handle>, HandleIndex) {
+    let order = snapshot.sorted_handles(&snapshot.names());
+    let index = HandleIndex::new(&order, snapshot.edge_count(), snapshot.state().bound);
     (order, index)
 }
 
@@ -164,7 +161,7 @@ pub fn pagerank(snapshot: &Snapshot, options: PageRankOptions) -> Result<PageRan
         .iter()
         .map(|&h| {
             let adj = if directed { state.inc(h) } else { state.out(h) };
-            adj.iter().map(|a| index[a.node as usize]).collect()
+            adj.iter().map(|a| index.get(a.node)).collect()
         })
         .collect();
     let dangling: Vec<usize> = (0..n).filter(|&i| out_degree[i] == 0.0).collect();
@@ -281,13 +278,9 @@ pub fn label_propagation(snapshot: &Snapshot, max_iterations: u32) -> LabelPropa
     let neighbors: Vec<Vec<u32>> = order
         .iter()
         .map(|&h| {
-            let mut ns: Vec<u32> = state
-                .out(h)
-                .iter()
-                .map(|a| index[a.node as usize])
-                .collect();
+            let mut ns: Vec<u32> = state.out(h).iter().map(|a| index.get(a.node)).collect();
             if directed {
-                ns.extend(state.inc(h).iter().map(|a| index[a.node as usize]));
+                ns.extend(state.inc(h).iter().map(|a| index.get(a.node)));
             }
             ns
         })

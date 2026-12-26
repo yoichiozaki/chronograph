@@ -1057,6 +1057,16 @@ freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it;
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
 serialization never stores it.
 
+Building the view needs two things per node: its place in ID order and, for the adjacency, its
+index by handle (the number that stands for an ID in the lineage). Both follow the version, not
+the lineage. The order comes from a table of ID ranks that the lineage caches (4 bytes per
+handle), extended to the version's largest handle by sorting the missing ones only; a version of
+which fewer than a quarter of the handles up to there are nodes, such as a small branch after
+another branch brought in many IDs, sorts its own nodes instead. The index is an array over the
+same handles while that is at most 16 slots per node and edge, and a sorted list with binary
+search beyond, so building a view takes `O((n + m) log n)` time and at most about `64(n + m)`
+bytes of transient memory whatever other branches did.
+
 ## Exact linear programs
 
 `linear_program` and `multicommodity_flow` ([linear programs](linear-programming.md)) compute in

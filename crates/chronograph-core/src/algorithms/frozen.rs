@@ -4,17 +4,66 @@
 //! Node `i` is the `i`-th identifier in UTF-8 byte order and every adjacency list is sorted by
 //! neighbor index, which is the neighbor's ID order. Iterating indices in ascending order
 //! therefore reproduces the crate's determinism policy (ties are broken by ID) without
-//! comparing strings. The view is built once per snapshot, in `O(n log n + m)`, and cached in
-//! the snapshot (see [`crate::Snapshot`]).
+//! comparing strings. The view is built once per snapshot, in `O(n log n + m)` (see
+//! [`HandleIndex`] for versions that use few of their handles), and cached in the snapshot (see
+//! [`crate::Snapshot`]).
 
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
-use crate::symbols::{Handle, NamesView};
+use crate::symbols::Handle;
+use crate::version::Lineage;
 
 /// Index meaning "no node" in parent and predecessor arrays.
 pub(crate) const NONE: u32 = u32::MAX;
+
+/// Node indexes by handle: an array over all handles below the bound or, where that would be much
+/// larger than the view itself (a small branch after a sibling interned many IDs), the nodes'
+/// handles in ascending order for binary search. Either way its size is `O(n + m)`.
+pub(crate) enum HandleIndex {
+    Array(Vec<u32>),
+    Sorted(Vec<(Handle, u32)>),
+}
+
+/// The array has at most this many slots per node and edge.
+const SLOTS_PER_ELEMENT: usize = 16;
+
+impl HandleIndex {
+    /// The index of a view whose node `i` is `handles[i]`, for a version with the given number of
+    /// edges and handle bound.
+    pub(crate) fn new(handles: &[Handle], edges: usize, bound: usize) -> HandleIndex {
+        let array = bound / SLOTS_PER_ELEMENT <= handles.len() + edges;
+        #[cfg(test)]
+        crate::graph::work::add(
+            &crate::graph::work::INDEX_SLOTS,
+            if array { bound } else { handles.len() },
+        );
+        let entries = handles.iter().zip(0..);
+        if array {
+            let mut index = vec![NONE; bound];
+            for (&h, i) in entries {
+                index[h as usize] = i;
+            }
+            HandleIndex::Array(index)
+        } else {
+            let mut index: Vec<(Handle, u32)> = entries.map(|(&h, i)| (h, i)).collect();
+            index.sort_unstable();
+            HandleIndex::Sorted(index)
+        }
+    }
+
+    /// The index of `h`, which must be a node of the view.
+    #[inline]
+    pub(crate) fn get(&self, h: Handle) -> u32 {
+        match self {
+            HandleIndex::Array(index) => index[h as usize],
+            HandleIndex::Sorted(index) => index
+                .binary_search_by_key(&h, |e| e.0)
+                .map_or(NONE, |i| index[i].1),
+        }
+    }
+}
 
 /// Compressed sparse rows of one snapshot (see the module documentation).
 #[derive(Debug)]
@@ -37,31 +86,19 @@ type Rows = (Vec<usize>, Vec<u32>, Vec<u64>);
 
 impl Frozen {
     pub(crate) fn build(snapshot: &Snapshot) -> Frozen {
-        Frozen::build_state(
-            snapshot.state(),
-            &snapshot.names(),
-            snapshot.tie_ranks(true),
-            snapshot.is_directed(),
-        )
+        Frozen::build_state(snapshot.state(), &snapshot.inner.lineage)
     }
 
-    /// The dense view of `state`, which may be the working state of a workspace (`names` and
-    /// `ranks` from its lineage).
-    pub(crate) fn build_state(
-        state: &GraphState,
-        names: &NamesView,
-        ranks: Option<Arc<[u32]>>,
-        directed: bool,
-    ) -> Frozen {
+    /// The dense view of `state`, which may be the working state of a workspace of `lineage`.
+    pub(crate) fn build_state(state: &GraphState, lineage: &Lineage) -> Frozen {
+        let directed = lineage.directed;
+        let names = lineage.symbols.view();
         let mut order: Vec<Handle> = state.nodes.iter().map(|(h, _)| h as Handle).collect();
-        match ranks {
+        match state.ranks(&lineage.symbols, true) {
             Some(ranks) => order.sort_unstable_by_key(|&h| ranks[h as usize]),
             None => order.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
         }
-        let mut index = vec![NONE; state.bound];
-        for (i, &h) in order.iter().enumerate() {
-            index[h as usize] = i as u32;
-        }
+        let index = HandleIndex::new(&order, state.edge_count, state.bound);
         let rows = |incoming: bool| -> Rows {
             let mut off = Vec::with_capacity(order.len() + 1);
             let mut to = Vec::new();
@@ -71,7 +108,7 @@ impl Frozen {
                 let bucket = if incoming { state.inc(h) } else { state.out(h) };
                 for a in bucket {
                     // Buckets are sorted by neighbor ID, so the indices come out ascending.
-                    to.push(index[a.node as usize]);
+                    to.push(index.get(a.node));
                     w.push(a.weight());
                 }
                 off.push(to.len());
