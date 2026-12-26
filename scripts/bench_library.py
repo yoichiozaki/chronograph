@@ -14,10 +14,11 @@ adjacency view the library builds on a snapshot's first call is built before tim
 cost is measured separately, on fresh snapshots.
 
 The driver runs the cases in a child process with the default thread cap and, for chronograph
-only, in a second child with ``CHRONOGRAPH_NUM_THREADS=1``; it checks that both children got
-identical chronograph results of the same cases and writes ``results.json`` and ``summary.md`` under
-``build/bench/<run-id>/``; a run that measured nothing, or not the same on both sides, fails and
-writes neither. NetworkX runs its default code paths (``pagerank`` uses SciPy when
+only, in a second child with ``CHRONOGRAPH_NUM_THREADS=1``; it checks that each child ran with its
+number of threads, and both with the same build of the library in the same environment, and that they
+got identical chronograph results of the same cases on the same graphs, and writes ``results.json``
+and ``summary.md`` under ``build/bench/<run-id>/``; a run that measured nothing, or not the same on
+both sides, fails and writes neither. NetworkX runs its default code paths (``pagerank`` uses SciPy when
 installed); install ``networkx`` (and ``scipy``) next to the wheel being measured.
 
     python scripts/bench_library.py --profile smoke
@@ -214,7 +215,7 @@ def timed(fn: Callable[[], Any]) -> int:
     return elapsed
 
 
-def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str, dict[str, int]]]:
+def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str, dict[str, Any]]]:
     import chronograph as cg
     import networkx as nx
     from chronograph import algorithms as alg
@@ -242,7 +243,10 @@ def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str,
     )
     snaps["ba-match"] = weighted(gen.barabasi_albert_graph(sizes["matching"], 3, seed=seed), directed=False)
     nxg = {key: cg.to_networkx(snap) for key, snap in snaps.items()}
-    info = {key: {"n": snap.node_count, "m": snap.edge_count} for key, snap in snaps.items()}
+    info = {
+        key: {"n": snap.node_count, "m": snap.edge_count, "content": snap.content_digest()}
+        for key, snap in snaps.items()
+    }
     for snap in snaps.values():  # build every compressed adjacency view before timing
         alg.number_of_selfloops(snap)
 
@@ -500,10 +504,12 @@ def child(args: argparse.Namespace) -> int:
     import chronograph
     import networkx
 
+    native = Path(chronograph._native.__file__).read_bytes()
     env: dict[str, Any] = {
         "python": sys.version.split()[0],
         "chronograph": chronograph.__version__,
         "chronograph_path": chronograph.__file__,
+        "chronograph_native": hashlib.sha256(native).hexdigest(),
         "networkx": networkx.__version__,
         "threads_var": os.environ.get("CHRONOGRAPH_NUM_THREADS"),
     }
@@ -514,6 +520,8 @@ def child(args: argparse.Namespace) -> int:
             env[module] = None
     doc = {
         "env": env,
+        "profile": args.profile,
+        "seed": args.seed,
         "reps": reps,
         "graphs": info,
         "selection": [case.name for case in cases],
@@ -524,15 +532,22 @@ def child(args: argparse.Namespace) -> int:
     return 0
 
 
-def problems(default: dict[str, Any], single: dict[str, Any]) -> list[str]:
-    """Why the results of the two processes are not a matched comparison (nothing if they are): both
-    must hold the same cases, at least one and each once, with every repetition of every side, and
-    chronograph's results must not depend on the thread count."""
+def problems(default: dict[str, Any], single: dict[str, Any], meta: dict[str, Any] | None = None) -> list[str]:
+    """Why the results of the two processes are not what the report says (nothing if they are). Each
+    must have run with its number of threads and, as far as it recorded that, with the profile and the
+    seed of ``meta``. Both must have the same environment and hold the same cases on the same graphs, at
+    least one and each once, with every repetition of every side, and chronograph's results must not
+    depend on the thread count."""
     found = []
-    for process, doc, sides in (
-        ("the process with default threads", default, ("ours_ns", "theirs_ns")),
-        ("the process with one thread", single, ("ours_ns",)),
+    for process, doc, sides, threads in (
+        ("the process with default threads", default, ("ours_ns", "theirs_ns"), None),
+        ("the process with one thread", single, ("ours_ns",), "1"),
     ):
+        if doc["env"]["threads_var"] != threads:
+            found.append(f"{process} ran with CHRONOGRAPH_NUM_THREADS={doc['env']['threads_var']}, not {threads}")
+        for key in ("profile", "seed"):
+            if meta is not None and doc.get(key, meta[key]) != meta[key]:
+                found.append(f"{process} ran with {key} {doc[key]}, not {meta[key]}")
         names, reps = [row["name"] for row in doc["cases"]], doc["reps"]
         if not names:
             found.append(f"{process} measured no case")
@@ -542,12 +557,22 @@ def problems(default: dict[str, Any], single: dict[str, Any]) -> list[str]:
         if names != doc.get("selection", names):
             found.append(f"{process} measured {names} of the selected {doc['selection']}")
         for row in doc["cases"]:
+            if row["graph"] not in doc["graphs"]:
+                found.append(f"{row['name']}: {process} does not describe its graph {row['graph']}")
             for side in sides:
                 times = row.get(side, [])
                 if len(times) != reps or reps < 1 or not all(finite_real(t) and t > 0 for t in times):
                     found.append(f"{row['name']}: {side} of {process} is {times}, not {reps} positive times")
             if "theirs_ns" in sides and not row.get("check"):
                 found.append(f"{row['name']}: not compared with NetworkX")
+    here, there = ({**doc["env"], "threads_var": None} for doc in (default, single))
+    other = sorted(key for key in here.keys() | there.keys() if here.get(key) != there.get(key))
+    if other:
+        found.append(f"the processes ran in different environments: {other}")
+    graphs, others = ({row["name"]: row["graph"] for row in doc["cases"]} for doc in (default, single))
+    moved = [name for name in graphs if others.get(name, graphs[name]) != graphs[name]]
+    if moved:
+        found.append(f"measured on different graphs: {moved}")
     many, one = ({row["name"]: row.get("digest") for row in doc["cases"]} for doc in (default, single))
     if many.keys() != one.keys():
         found.append(f"measured by one process only: {sorted(many.keys() ^ one.keys())}")
@@ -634,8 +659,6 @@ def driver(args: argparse.Namespace) -> int:
             print(f"[bench_library] the {label}-thread run failed", file=sys.stderr)
             return 1
         docs[label] = json.loads(path.read_text(encoding="utf-8"))
-    if refused(docs):
-        return 1
     meta = {
         "run_id": run_id,
         "argv": sys.argv,
@@ -651,13 +674,15 @@ def driver(args: argparse.Namespace) -> int:
         "identical_across_threads": True,
     }
     doc = {"meta": meta, **docs}
+    if refused(doc):
+        return 1
     (out / "results.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
     return report(out)
 
 
 def refused(doc: dict[str, Any]) -> bool:
     """Whether the results of a run cannot be reported; prints the reasons."""
-    found = problems(doc["default"], doc["single"])
+    found = problems(doc["default"], doc["single"], doc["meta"])
     for problem in found:
         print(f"[bench_library] {problem}", file=sys.stderr)
     return bool(found)
