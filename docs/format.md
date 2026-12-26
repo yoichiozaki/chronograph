@@ -158,6 +158,8 @@ A `Repository` (see [semantics](semantics.md#repositories)) is a directory:
 CHRONOGRAPH-REPOSITORY      the text "chronograph repository, format 1" and a newline
 objects/ab/cdef…            one commit object per file, named by its commit ID in hex
                             (the first two digits name the subdirectory)
+objects/ab/cdef….trash      the same object while a garbage collection decides whether to
+                            delete it
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
                             subdirectories, for example refs/feature/x; a directory is
                             removed with the last ref nested in it, and an empty one left
@@ -165,6 +167,7 @@ refs/<name>                 a ref: its commit ID in hex and a newline (nested na
                             name differs from an existing one only in case, and readers
                             compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
+gc.lock                     exists only while a garbage collection runs
 ```
 
 Every file is written to a temporary file in the same directory (a name starting with `.` and
@@ -173,6 +176,25 @@ a counter; a writer that finds a name taken tries another and never touches a fi
 create), synced and renamed into place; on POSIX the directory is then synced, as is the parent
 of every directory created and the directory of a deleted ref. Object files never change once
 written; a writer that finds an object already present keeps it.
+
+A **garbage collection** (`Repository.gc`) deletes objects while others read and write, and needs
+no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to
+`cdef….trash`, syncs their directories, and waits until the temporary files that exist by then are
+gone; those that do not change for the lock timeout it deletes. Then it reads the refs and the
+objects again, stores what they need after all under its own name again, and deletes the `.trash`
+files. Everybody else follows these rules:
+
+- An object is stored while a file exists under either name. A reader looks for `cdef…`, then for
+  `cdef….trash`, and then once more for `cdef…`.
+- A writer first creates its temporary file, then makes sure that the commit its object or ref
+  builds on exists under its own name (if it is only in a `.trash` file, by storing it again,
+  ancestors first), and then renames the temporary file. If that is gone, the writer starts again.
+- Only a collection creates or deletes `.trash` files.
+
+So at every moment, and after a crash at any point, the whole history of every object that has its
+own name is there, and a collection that was interrupted is finished by the next one. The time a
+file was last modified tells the age of an object: storing an object again, or moving a ref away
+from it, sets that time to now.
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
 a *string* is a varint byte length followed by UTF-8 bytes.

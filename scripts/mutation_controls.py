@@ -446,8 +446,8 @@ MUTATIONS = [
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
         REPO,
-        "            && !self.contains(parent)\n",
-        "            && false && !self.contains(parent)\n",
+        "            parent.map_or(Ok(()), |parent| self.require(parent))\n",
+        "            parent.map_or(Ok(()), |_| Ok(()))\n",
         "malformed_and_hostile_requests_are_rejected",
         target="remote",
     ),

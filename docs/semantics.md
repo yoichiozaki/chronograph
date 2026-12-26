@@ -816,7 +816,7 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   `is_ancestor(a, b)` compares two stored commits by reading only the headers of the objects in
   between, without checking their hashes; headers that lead round in circles, which only corruption
   can make them do, raise `SnapshotFormatError` here, in replication and from a server. Objects are
-  never modified or deleted.
+  never modified, and only [garbage collection](#garbage-collection) deletes them.
 - A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
   loading a version that shares a stored commit with a remembered one continues the remembered
   lineage (newer commits are rebuilt on it), so versions loaded through one handle can be diffed,
@@ -906,6 +906,56 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   guarantees rely on exclusive file creation and atomic rename, which local file systems
   provide.
 - Repositories pickle by path and lock timeout.
+
+### Garbage collection
+
+Commits are never deleted on their own: those of deleted refs, of attempts that lost a race and of
+histories that `compact_ref` has shortened stay stored until `gc` runs.
+
+- `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` deletes the commits that no ref
+  reaches, and the temporary files that interrupted writers left behind. It returns a `GcReport`:
+  the IDs `removed` (sorted), the `freed_bytes` of their objects, how many commits refs and
+  `keep_commits` reach (`reachable`), how many others were kept for their age (`recent`), and how
+  many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
+  would delete. The same from a shell:
+  `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
+- **What stays.** The histories of all refs and of `keep_commits` stay, and so does every commit
+  younger than `min_age_seconds`, with its history. The age of a commit counts from when it was
+  last stored or fetched (also when it was there already), or from when a ref let go of it. It
+  protects commits that are held by their IDs alone: between `store` and `update_ref`, between
+  `fetch` and the merge of what it brought, during an upload, or while somebody reads on in the
+  history of a ref that has moved. Choose a minimum age longer than such pauses. With `0`, a commit
+  that no ref reaches can be gone at any moment; it can be stored again and has the same ID.
+- **Others can read and write during a collection**, in all threads and processes and with any
+  minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
+  `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred
+  times and more, before they give up with `CommitNotFoundError`). This needs two things. Every
+  process that uses the repository must know about collections, as this library does since version
+  0.5. And every process must see the same files at the same time, as on a local file system;
+  network file systems that cache directories do not guarantee that, so collect there only while
+  nobody else uses the repository.
+- Every commit that stays is read and checked against its ID before the first one is deleted. If
+  one is damaged (`SnapshotFormatError`) or missing (`CommitNotFoundError`), or a ref cannot be
+  read, `gc` raises that error and deletes nothing, because what seems unreachable may be needed
+  for the repair. An interrupted collection leaves a complete repository, and the next one finishes
+  its work. Only one runs at a time: another one waits for `lock_timeout` seconds and then raises
+  `RepositoryLockedError`. If a crash left `gc.lock` behind, it must be deleted by hand, like the
+  lock file of a ref.
+- `compact_ref(name, *, keep_last=0)` **shortens the history** of a ref, so that a collection can
+  delete the older commits. The version before the last `keep_last` commits becomes the root of a
+  new history, with its content, message and time
+  ([`without_history`](#endless-histories-without_history)). The last commits are made again on it
+  with their changes, messages and timestamps, and the ref moves to the new tip by
+  compare-and-swap; if another writer was faster, everything starts again on that writer's tip. A
+  commit ID covers the whole history, so all these commits have **new IDs**: no ID ever stands for
+  a history that is not there. Whoever works on the old history is cut off from the new one: a
+  `publish` based on it raises `LineageError`, and in a copy of the repository `pull` raises
+  `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until `gc`
+  deletes them, and as long as another ref reaches them.
+- **To remove data for good**, for example a dataset committed by mistake: commit its removal,
+  shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same
+  in every copy of the repository. This deletes files and does not overwrite the storage they were
+  in.
 
 ### Replication over HTTP
 

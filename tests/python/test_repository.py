@@ -1,6 +1,6 @@
 """Black-box tests of durable repositories in the installed package: content-addressed commit
 IDs, store/load across handles and processes, compare-and-swap refs, publish, serializable
-updates, transactions, replication, corruption detection and errors."""
+updates, transactions, replication, garbage collection, corruption detection and errors."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import contextlib
 import hashlib
 import http.server
 import io
+import json
+import math
 import os
 import pathlib
 import pickle
@@ -23,6 +25,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from unittest import mock
 
 import chronograph as cg
@@ -1230,6 +1233,305 @@ class RemoteReplication(RepoTest):
         tip = origin.checkout("main")
         self.assertEqual(tip.node_count, 1 + workers * rounds)
         self.assertEqual(len(origin.log(tip.commit_id)), 1 + workers * rounds)
+
+
+def object_file(repo: cg.Repository, commit: str) -> pathlib.Path:
+    return repo.path / "objects" / commit[:2] / commit[2:]
+
+
+def stored(repo: cg.Repository) -> set[str]:
+    """The commits whose files are there."""
+    return {file.parent.name + file.name for file in (repo.path / "objects").glob("*/*")}
+
+
+def histories(repo: cg.Repository, tips: Iterable[str]) -> set[str]:
+    """The commits that `tips` reach, read from the files as docs/format.md describes them."""
+    found: set[str] = set()
+    for tip in tips:
+        commit: str | None = tip
+        while commit is not None and commit not in found:
+            found.add(commit)
+            data = object_file(repo, commit).read_bytes()
+            commit = data[11:43].hex() if data[10] == 1 else None
+    return found
+
+
+def ref_files(repo: cg.Repository) -> set[str]:
+    files = [f for f in (repo.path / "refs").rglob("*") if f.is_file()]
+    return {f.read_text("ascii").strip() for f in files}
+
+
+def everything(repo: cg.Repository) -> dict[pathlib.Path, tuple[bytes, int]]:
+    files = [f for f in repo.path.rglob("*") if f.is_file()]
+    return {f: (f.read_bytes(), f.stat().st_mtime_ns) for f in files}
+
+
+class GarbageCollection(RepoTest):
+    def test_the_commits_of_a_deleted_ref_are_deleted(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        g.add_node("a")
+        base = repo.publish("main", g.commit("base"), base=None)
+        with repo.transaction("main", message="main") as work:
+            work.add_node("b")
+        branch = base.branch()
+        for name in ("x", "y"):
+            branch.add_node(name)
+            tip = branch.commit(name)
+        trial = repo.publish("trial", tip, base=None).commit_id
+        exclusive = histories(repo, [trial]) - {base.commit_id}
+        self.assertEqual(len(exclusive), 2)
+        repo.update_ref("trial", None, expected=trial)
+
+        recent = repo.gc()
+        self.assertEqual((recent.reachable, recent.recent, recent.removed), (2, 2, []))
+        before = everything(repo)
+        preview = repo.gc(min_age_seconds=0, dry_run=True)
+        self.assertEqual(everything(repo), before)
+        size = sum(object_file(repo, commit).stat().st_size for commit in exclusive)
+        report = repo.gc(min_age_seconds=0)
+        for result, dry_run in [(preview, True), (report, False)]:
+            self.assertEqual((result.removed, result.dry_run), (sorted(exclusive), dry_run))
+            self.assertEqual((result.reachable, result.recent), (2, 0))
+            self.assertEqual((result.freed_bytes, result.temporary_files), (size, 0))
+        self.assertEqual(
+            repr(report),
+            f"GcReport(reachable=2, recent=0, removed=<2 commits>, freed_bytes={size}, temporary_files=0, "
+            "dry_run=False)",
+        )
+        self.assertNotEqual(preview, report)
+        self.assertEqual(repo.gc(min_age_seconds=0), repo.gc(min_age_seconds=0))
+        self.assertEqual(stored(repo), histories(repo, [repo.checkout("main").commit_id]))
+        for handle in (repo, cg.Repository(repo.path)):
+            for name, commit in handle.refs().items():
+                self.assertEqual(handle.load(commit).commit_id, commit, name)
+                self.assertEqual(len(handle.log(commit)), 2)
+            for commit in exclusive:
+                self.assertNotIn(commit, handle)
+                with self.assertRaises(cg.CommitNotFoundError):
+                    handle.load(commit)
+        # The same history can be stored again and has the same ID.
+        self.assertEqual(repo.publish("trial", tip, base=None).commit_id, trial)
+
+    def test_collections_follow_the_documented_rules(self) -> None:
+        rng = random.Random(443)
+        for seed in range(12):
+            repo = self.repo(f"model-{seed}")
+            versions = [cg.Graph().commit("root")]
+            for i in range(40):
+                g = rng.choice(versions[-8:]).branch()
+                g.add_node(f"n{i}")
+                versions.append(g.commit(f"c{i}"))
+                repo.store(versions[-1])
+            for name in ("main", "team/a", "team/b"):
+                repo.update_ref(name, rng.choice(versions).commit_id, expected=None)
+            keep = [rng.choice(versions).commit_id for _ in range(rng.randrange(3))]
+            # Every commit gets an age, most of them more than the hour that is the default.
+            now, young = time.time(), set()
+            for commit in stored(repo):
+                age = rng.choice([10, 1800, 5400, 90_000, 90_000, 90_000, 90_000, 90_000])
+                os.utime(object_file(repo, commit), (now - age, now - age))
+                if age < 3600:
+                    young.add(commit)
+            reachable = histories(repo, ref_files(repo) | set(keep))
+            recent = histories(repo, young) - reachable
+            removed = stored(repo) - reachable - recent
+            size = sum(object_file(repo, commit).stat().st_size for commit in removed)
+            for dry_run in (True, False):
+                report = repo.gc(keep_commits=iter(keep), dry_run=dry_run)
+                self.assertEqual(report.removed, sorted(removed))
+                self.assertEqual((report.reachable, report.recent), (len(reachable), len(recent)))
+                self.assertEqual(report.freed_bytes, size)
+            self.assertEqual(stored(repo), reachable | recent)
+            fresh = cg.Repository(repo.path)
+            for commit in reachable | recent:
+                fresh.load(commit)
+
+    def test_nothing_is_deleted_on_errors(self) -> None:
+        repo = self.repo(lock_timeout=0.05)
+        g = cg.Graph()
+        g.add_node("a")
+        main = repo.publish("main", g.commit("base"), base=None).commit_id
+        g.add_node("b")
+        other = repo.store(g.commit("other"))
+        unknown = "0" * 64
+        for arguments, error in [
+            ({"keep_commits": ["abc"]}, cg.InvalidValueError),
+            ({"keep_commits": [unknown]}, cg.CommitNotFoundError),
+            ({"min_age_seconds": -1.0}, cg.InvalidValueError),
+            ({"min_age_seconds": math.nan}, cg.InvalidValueError),
+            ({"min_age_seconds": math.inf}, cg.InvalidValueError),
+            ({"keep_commits": 1}, TypeError),
+            ({"keep_commits": [1]}, TypeError),
+        ]:
+            with self.subTest(arguments), self.assertRaises(error):
+                repo.gc(**{"min_age_seconds": 0, **arguments})  # type: ignore[arg-type]
+        file = object_file(repo, main)
+        whole = file.read_bytes()
+        file.write_bytes(whole[:-1] + bytes([whole[-1] ^ 1]))
+        with self.assertRaisesRegex(cg.SnapshotFormatError, main):
+            repo.gc(min_age_seconds=0)
+        file.write_bytes(whole)
+        lock = repo.path / "gc.lock"
+        lock.write_text("1")
+        with self.assertRaisesRegex(cg.RepositoryLockedError, "gc.lock"):
+            repo.gc(min_age_seconds=0)
+        self.assertIn(other, repo)
+        lock.unlink()
+        self.assertEqual(repo.gc(min_age_seconds=0).removed, [other])
+
+    def test_the_history_of_a_ref_can_be_shortened(self) -> None:
+        for seed in range(4):
+            repo = self.repo(f"short-{seed}")
+            versions = history(seed, 12)
+            old = repo.publish("main", versions[-1], base=None).commit_id
+            tip = repo.compact_ref("main", keep_last=3)
+            self.assertEqual(repo.get_ref("main"), tip.commit_id)
+            self.assertNotEqual(tip.commit_id, old)
+            kept = versions[-4:]
+            log = repo.log(tip.commit_id)
+            self.assertEqual([c.message for c in log], [v.message for v in kept])
+            # The root has the time of its version, which can come from an earlier commit.
+            self.assertEqual([c.timestamp for c in log[1:]], [v.timestamp for v in kept[1:]])
+            self.assertEqual(log[0].timestamp, kept[0].without_history().timestamp)
+            self.assertIsNone(log[0].parent)
+            self.assertEqual(sorted(repo.gc(min_age_seconds=0).removed), sorted(v.commit_id for v in versions))
+            fresh = cg.Repository(repo.path)
+            for commit, version in zip(log, kept, strict=True):
+                self.assertEqual(fresh.load(commit.commit_id).content_digest(), version.content_digest())
+            self.assertEqual(repo.compact_ref("main", keep_last=3).commit_id, tip.commit_id)
+            # Whoever still works on the old history is told so.
+            g = versions[-1].branch()
+            g.add_node("late")
+            with self.assertRaises(cg.LineageError):
+                repo.publish("main", g.commit("late"), base=old)
+            self.assertEqual(repo.compact_ref("main").depth, 0)
+        with self.assertRaises(cg.RefNotFoundError):
+            repo.compact_ref("missing")
+        with self.assertRaisesRegex(cg.LimitExceededError, "keep_last"):
+            repo.compact_ref("main", keep_last=-1)
+
+    def test_command_line(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        main = repo.publish("main", g.commit("main"), base=None)
+        g.add_node("a")
+        first = repo.store(g.commit("first"))
+        second = repo.store(main.branch().commit("second"))
+        sizes = {commit: object_file(repo, commit).stat().st_size for commit in (first, second)}
+
+        def run(*args: str, status: int = 0) -> str:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(command_line.main(["gc", *args]), status, err.getvalue())
+            self.assertEqual(bool(err.getvalue()), status != 0)
+            return out.getvalue() + err.getvalue()
+
+        path = str(repo.path)
+        self.assertEqual(
+            run(path), "deleted 0 commits (0 bytes) and 0 temporary files; kept 1 reachable commit and 2 recent ones\n"
+        )
+        total = sum(sizes.values())
+        self.assertEqual(
+            run(path, "--dry-run", "--min-age", "0"),
+            f"would delete 2 commits ({total} bytes) and 0 temporary files; "
+            "would keep 1 reachable commit and 0 recent ones\n",
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-m", "chronograph", "gc", path, "--min-age", "0", "--keep", first, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(
+            json.loads(done.stdout),
+            {
+                "reachable": 2,
+                "recent": 0,
+                "removed": [second],
+                "freed_bytes": sizes[second],
+                "temporary_files": 0,
+                "dry_run": False,
+            },
+        )
+        self.assertEqual(stored(repo), {main.commit_id, first})
+        self.assertIn("is not a commit ID", run(path, "--keep", "abc", status=2))
+        self.assertIn("min_age_seconds", run(path, "--min-age", "-1", status=2))
+        self.assertIn("not a chronograph repository", run(str(self.root / "missing"), status=1))
+        self.assertEqual(stored(repo), {main.commit_id, first})
+
+    def test_processes_work_during_collections(self) -> None:
+        repo = self.repo(lock_timeout=60)
+        script = textwrap.dedent(
+            """
+            import pathlib, sys
+            import chronograph as cg
+
+            path, url, worker, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+            repo = cg.Repository(path, lock_timeout=60)
+            if worker < 0:
+                removed = 0
+                while not pathlib.Path(path + ".done").exists():
+                    removed += len(repo.gc(min_age_seconds=0).removed)
+                print(removed)
+                sys.exit()
+
+            def increment(tip):
+                g = cg.Graph() if tip is None else tip.branch()
+                if tip is None:
+                    g.add_node("counter")
+                value = 0 if tip is None else tip.node_attr("counter", "value")
+                g.set_node_attr("counter", "value", value + 1)
+                return g.commit("increment")
+
+            local = cg.Repository.init(f"{path}.{worker}")
+            remote = cg.RemoteRepository(url)
+            for i in range(rounds):
+                # Everybody counts in one ref,
+                repo.update("main", increment)
+                # and has refs that come and go, whose next commits build on garbage.
+                for name, target in ((f"own/{worker}", repo), (f"pushed/{worker}", local)):
+                    with target.transaction(name, message=f"{i}") as g:
+                        g.add_node(f"{i}")
+                    if target is local:
+                        local.push(remote, name)
+                    tip = cg.Repository(path).checkout(name)
+                    assert tip.has_node(f"{i}"), (name, i)
+                    if i % 3 != 2:
+                        repo.update_ref(name, None, expected=tip.commit_id)
+            """
+        )
+        workers, rounds = 3, 9
+        with repo.serve() as server:
+
+            def start(worker: int) -> subprocess.Popen[str]:
+                return subprocess.Popen(
+                    [sys.executable, "-c", script, str(repo.path), server.url, str(worker), str(rounds)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                )
+
+            running = [start(worker) for worker in range(workers)]
+            collectors = [start(-1), start(-2)]
+            results = [process.communicate(timeout=300) for process in running]
+            pathlib.Path(f"{repo.path}.done").touch()
+            results += [process.communicate(timeout=300) for process in collectors]
+        for process, (_, err) in zip(running + collectors, results, strict=True):
+            self.assertEqual(process.returncode, 0, err)
+        last = repo.gc(min_age_seconds=0)
+        self.assertGreater(sum(int(out) for out, _ in results[workers:]) + len(last.removed), 0)
+        self.assertEqual(last.recent, 0)
+        fresh = cg.Repository(repo.path)
+        self.assertEqual(counter(fresh.checkout("main")), workers * rounds)
+        self.assertEqual(len(fresh.refs()), 1 + 2 * workers)
+        for name in fresh.refs():
+            fresh.checkout(name)
+        self.assertEqual(stored(repo), histories(repo, ref_files(repo)))
+        self.assertEqual(list(repo.path.rglob("*.tmp")), [])
 
 
 class Failures(RepoTest):

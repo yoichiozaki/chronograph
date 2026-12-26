@@ -499,6 +499,7 @@ class Interpreter(unittest.TestCase):
             lambda: cg.PageRankIndex(),  # type: ignore[call-arg]
             lambda: cg.LocalIndex(),  # type: ignore[call-arg]
             lambda: cg.CommitInfo(),  # type: ignore[call-arg]
+            lambda: cg.GcReport(),  # type: ignore[call-arg]
             lambda: cg.RepositoryServer(),  # type: ignore[call-arg]
             lambda: cg.Transaction(),  # type: ignore[call-arg]
         ]

@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Chronograph 0.4 is unreleased: nothing is published to PyPI or crates.io yet, and only the
+Chronograph 0.5 is unreleased: nothing is published to PyPI or crates.io yet, and only the
 `main` branch receives fixes. Once releases exist, the latest minor release receives security
 fixes (see [docs/stability.md](docs/stability.md)).
 
@@ -20,9 +20,11 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   read and write the path they are given; `save` writes a temporary file next to it and renames
   it atomically. A `Repository` ([semantics](docs/semantics.md#repositories),
   [layout](docs/format.md#repositories)) reads and writes only below the directory it is opened
-  or created at: its marker, commit objects, refs, ref lock files and temporary files. Anyone who
+  or created at: its marker, commit objects, refs, lock files and temporary files. Anyone who
   can write to a repository directory can move its refs; commit objects are checked against
-  their content-addressed IDs whenever they are read in full.
+  their content-addressed IDs whenever they are read in full. Only `Repository.gc` deletes commit
+  objects, and only those that no ref reaches; removing data for good
+  [takes more](docs/semantics.md#garbage-collection).
 - Network access is explicit and opt-in ([replication](docs/semantics.md#replication-over-http),
   [protocol](docs/format.md#replication-protocol)). A `RemoteRepository` connects to the `http://`
   URL it is given when it is used. `Repository.serve` (Rust: `RepositoryServer::start`) and

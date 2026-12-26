@@ -1,9 +1,11 @@
-"""Command line: ``python -m chronograph serve PATH`` serves a repository over HTTP."""
+"""Command line: ``python -m chronograph serve PATH`` serves a repository over HTTP, and
+``python -m chronograph gc PATH`` deletes the commits that no ref reaches."""
 
 from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import os
 import socket
 import sys
@@ -57,6 +59,36 @@ def _parser() -> argparse.ArgumentParser:
         help="environment variable holding a second token, which allows reading only; it must be set. "
         "Without the other token nobody can write",
     )
+    gc = commands.add_parser(
+        "gc",
+        help="delete the commits that no ref reaches",
+        description=(
+            "Delete the commits that no ref of a repository reaches, for example those of deleted refs, and the "
+            "temporary files of interrupted writers. The repository can be in use meanwhile."
+        ),
+    )
+    gc.add_argument("path", help="the repository directory")
+    gc.add_argument(
+        "--min-age",
+        type=float,
+        default=3600.0,
+        metavar="SECONDS",
+        help="keep commits that were stored, or that a ref let go of, less than this long ago: somebody may "
+        "be about to use them (default: %(default)g)",
+    )
+    gc.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        metavar="COMMIT",
+        help="keep this commit and its history; can be given several times",
+    )
+    gc.add_argument("--dry-run", action="store_true", help="only say what would be deleted")
+    gc.add_argument(
+        "--json",
+        action="store_true",
+        help="print the report as a JSON object, with the IDs of the commits deleted",
+    )
     return parser
 
 
@@ -105,8 +137,36 @@ def _tokens(args: argparse.Namespace) -> tuple[str | None, str | None]:
     return token, read_token
 
 
+def _count(n: int, what: str) -> str:
+    return f"{n} {what}" if n == 1 else f"{n} {what}s"
+
+
+def _gc(args: argparse.Namespace) -> int:
+    try:
+        repo = cg.Repository(args.path)
+        report = repo.gc(keep_commits=args.keep, min_age_seconds=args.min_age, dry_run=args.dry_run)
+    except cg.ChronographError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2 if isinstance(exc, cg.InvalidValueError) else 1
+    if args.json:
+        fields = ("reachable", "recent", "removed", "freed_bytes", "temporary_files", "dry_run")
+        print(json.dumps({field: getattr(report, field) for field in fields}))
+        return 0
+    deleted, kept = ("would delete", "would keep") if report.dry_run else ("deleted", "kept")
+    print(
+        f"{deleted} {_count(len(report.removed), 'commit')} ({_count(report.freed_bytes, 'byte')}) and "
+        f"{_count(report.temporary_files, 'temporary file')}; {kept} "
+        f"{_count(report.reachable, 'reachable commit')} and {_count(report.recent, 'recent one')}"
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    return _gc(args) if args.command == "gc" else _serve(args)
+
+
+def _serve(args: argparse.Namespace) -> int:
     if not 0 <= args.port <= 65535:
         print(f"error: --port must be between 0 and 65535, not {args.port}", file=sys.stderr)
         return 2

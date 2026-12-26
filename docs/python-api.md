@@ -840,6 +840,13 @@ with tempfile.TemporaryDirectory() as tmp:
             work.add_node("Nara")
         laptop.push(remote, "main")
         assert repo.checkout("main").has_node("Nara")
+
+    repo.publish("trial", tip.branch().commit("trial"), base=None)
+    repo.update_ref("trial", None, expected=repo.get_ref("trial"))
+    assert len(repo.gc(min_age_seconds=0, dry_run=True).removed) == 1   # no ref reaches it
+    short = repo.compact_ref("main", keep_last=2)              # a root and the last two commits
+    assert [c.message for c in repo.log(short.commit_id)] == ["toll", "close Kyoto", "Nara"]
+    assert len(repo.gc(min_age_seconds=0).removed) == 6        # the trial and the old history
 ```
 
 | Member | Description |
@@ -854,6 +861,8 @@ with tempfile.TemporaryDirectory() as tmp:
 | `transaction(name, *, message="", timestamp=None, directed=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
 | `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
+| `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
+| `compact_ref(name, *, keep_last=0)` | Shorten the history of a ref to a root and the last `keep_last` commits, which get new commit IDs; returns the new tip. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
 
 Repositories pickle by path. Use `publish` (or `transaction`) when concurrent changes should
@@ -870,9 +879,10 @@ interrupts it) and stops when a `with` block ends. On a server machine,
 a repository until interrupted, then completes the requests in progress (`--init` creates it; the
 first output line is the URL). It refuses to start (status 2) when `--token-env` names a variable
 that is not set, when the token is empty, and on addresses that other machines can reach when there
-is no token, unless `--allow-no-token` is given. There is no TLS: put a TLS-terminating proxy or an
-SSH tunnel in front of servers reachable from untrusted networks ([protocol and
-limits](format.md#replication-protocol)).
+is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data/graphs` deletes
+the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would
+delete. There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable
+from untrusted networks ([protocol and limits](format.md#replication-protocol)).
 
 ## Errors
 

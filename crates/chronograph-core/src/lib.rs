@@ -130,7 +130,7 @@ pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
-pub use repo::{CommitId, CommitInfo, Remote, Repository};
+pub use repo::{CommitId, CommitInfo, GcOptions, GcReport, Remote, Repository};
 pub use rewrite::{amend, rebase, revert};
 pub use sssp::{
     Direction, DistanceChange, ShortestPaths, SsspOptions, SsspStats, UpdateMode, UpdatePolicy,

@@ -4,11 +4,14 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
-use chronograph_core::{CommitId, Error, Graph, Remote, Repository, Snapshot, Value, diff, merge};
+use chronograph_core::{
+    CommitId, Error, GcOptions, GcReport, Graph, Remote, Repository, Snapshot, Value, diff, merge,
+};
 use common::Rng;
 
 /// A fresh, empty directory under the system temporary directory, removed on drop.
@@ -710,6 +713,19 @@ fn counter(s: &Snapshot) -> i64 {
     }
 }
 
+/// Adds 1 to the counter in ref `name`, and creates what is missing.
+fn count(repo: &Repository, name: &str) -> Snapshot {
+    repo.update(name, |tip| {
+        let mut g = tip.map_or_else(Graph::directed, |t| t.branch());
+        if !g.has_node("counter") {
+            g.add_node("counter")?;
+        }
+        g.set_node_attr("counter", "value", tip.map_or(0, counter) + 1)?;
+        Ok::<_, Error>(g.commit("count"))
+    })
+    .unwrap()
+}
+
 #[test]
 fn concurrent_updates_are_serializable() {
     let dir = TempDir::new("update");
@@ -1335,4 +1351,527 @@ fn head_is_the_clean_workspace_version() {
     assert!(g.head().is_none());
     let branched = v1.branch();
     assert_eq!(branched.head().unwrap().version_id(), v1.version_id());
+}
+
+fn object_file(repo: &Repository, id: CommitId) -> PathBuf {
+    let hex = id.to_string();
+    repo.path().join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+fn set_modified(file: &Path, time: SystemTime) {
+    let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// Every file below `dir` with its content and time.
+fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            out.insert(path.clone(), (std::fs::read(&path).unwrap(), time));
+        }
+    }
+    out
+}
+
+/// Collects without a minimum age.
+fn collect(repo: &Repository) -> Result<GcReport, Error> {
+    repo.gc(&GcOptions::new().with_min_age(Duration::ZERO))
+}
+
+/// The commit made on `on` by adding a node named `message`.
+fn grow(on: &Snapshot, message: &str) -> Snapshot {
+    let mut g = on.branch();
+    g.add_node(message).unwrap();
+    g.commit(message)
+}
+
+/// `main` with two commits, and `trial` with two more on the first of them.
+fn main_and_trial(repo: &Repository) -> ([Snapshot; 2], [Snapshot; 2]) {
+    let root = Graph::directed().commit("root");
+    let main = [root.clone(), grow(&root, "main")];
+    repo.publish("main", &main[1], None).unwrap();
+    let first = grow(&root, "first");
+    let trial = [first.clone(), grow(&first, "second")];
+    repo.publish("trial", &trial[1], None).unwrap();
+    (main, trial)
+}
+
+#[test]
+fn garbage_collection_deletes_what_no_ref_reaches() {
+    let tmp = TempDir::new("gc");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    // Nothing to do in an empty repository.
+    assert_eq!(collect(&repo).unwrap(), GcReport::default());
+    let (main, trial) = main_and_trial(&repo);
+    let [first, second] = trial.each_ref().map(Snapshot::commit_id);
+    let all = GcOptions::new().with_min_age(Duration::ZERO);
+    let nothing = collect(&repo).unwrap();
+    assert_eq!((nothing.reachable, nothing.recent), (4, 0));
+    assert_eq!((nothing.removed.len(), nothing.freed_bytes), (0, 0));
+
+    repo.update_ref("trial", None, Some(second)).unwrap();
+    // The ref let go of its commits just now.
+    let young = repo.gc(&GcOptions::new()).unwrap();
+    assert_eq!((young.reachable, young.recent), (2, 2));
+    assert!(young.removed.is_empty());
+    // Commits can be kept by their IDs, together with their histories.
+    let kept = repo.gc(&all.clone().with_keep([second])).unwrap();
+    assert_eq!((kept.reachable, kept.removed.len()), (4, 0));
+    // A dry run says what would happen, and changes nothing.
+    let before = files(repo.path());
+    let sizes = [first, second].map(|id| std::fs::metadata(object_file(&repo, id)).unwrap().len());
+    let preview = repo.gc(&all.clone().with_dry_run(true)).unwrap();
+    let mut removed = vec![first, second];
+    removed.sort();
+    assert_eq!((preview.reachable, preview.recent), (2, 0));
+    assert_eq!((&preview.removed, preview.dry_run), (&removed, true));
+    assert_eq!(preview.freed_bytes, sizes.iter().sum::<u64>());
+    assert_eq!(files(repo.path()), before);
+    let without_second = repo.gc(&all.clone().with_keep([first])).unwrap();
+    assert_eq!(without_second.removed, [second]);
+    assert_eq!(without_second.freed_bytes, sizes[1]);
+    assert!(repo.contains(first) && !repo.contains(second));
+    let rest = repo.gc(&all).unwrap();
+    assert_eq!((rest.reachable, rest.recent), (2, 0));
+    assert_eq!((rest.removed, rest.freed_bytes), (vec![first], sizes[0]));
+
+    // They are gone, for the handle that remembered them, too; everything else is there.
+    for repo in [&repo, &Repository::open(repo.path()).unwrap()] {
+        for id in [first, second] {
+            assert!(!repo.contains(id));
+            assert!(matches!(repo.load(id), Err(Error::CommitNotFound(_))));
+            assert!(matches!(repo.log(id), Err(Error::CommitNotFound(_))));
+        }
+        let tip = repo.checkout("main").unwrap();
+        assert_eq!(tip.commit_id(), main[1].commit_id());
+        assert_eq!(repo.log(tip.commit_id()).unwrap().len(), 2);
+    }
+    let left: Vec<PathBuf> = files(repo.path()).into_keys().collect();
+    let mut expected = vec![
+        repo.path().join("CHRONOGRAPH-REPOSITORY"),
+        repo.path().join("refs").join("main"),
+    ];
+    expected.extend(main.iter().map(|s| object_file(&repo, s.commit_id())));
+    expected.sort();
+    assert_eq!(left, expected);
+    // What was deleted can be stored again.
+    repo.publish("trial", &trial[1], None).unwrap();
+    assert_eq!(repo.log(second).unwrap().len(), 3);
+    assert_eq!(collect(&repo).unwrap().reachable, 4);
+}
+
+#[test]
+fn garbage_collection_goes_by_the_age_of_the_newest_commit() {
+    let tmp = TempDir::new("gc-age");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ([root, _], [first, second]) = main_and_trial(&repo);
+    let (first, second) = (first.commit_id(), second.commit_id());
+    let snapshot = grow(&root, "lone");
+    let lone = repo.store(&snapshot).unwrap();
+    repo.update_ref("trial", None, Some(second)).unwrap();
+    let hour = Duration::from_secs(3600);
+    let hours_ago = |n: u32| SystemTime::now() - n * hour;
+    set_modified(&object_file(&repo, first), hours_ago(30));
+    set_modified(&object_file(&repo, second), hours_ago(3));
+    set_modified(&object_file(&repo, lone), hours_ago(30));
+    let older_than = |n: u32, dry: bool| {
+        repo.gc(&GcOptions::new().with_min_age(n * hour).with_dry_run(dry))
+            .unwrap()
+    };
+    // The young commit keeps the old one that it builds on, but not the one beside it.
+    let preview = older_than(24, true);
+    assert_eq!((preview.recent, preview.removed), (2, vec![lone]));
+    // Stored again, it is young. Whoever may not change the file, as in a repository that several
+    // users share, puts an equal one in its place.
+    let file = object_file(&repo, lone);
+    if cfg!(unix) {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+    repo.store(&snapshot).unwrap();
+    assert_eq!(older_than(24, true).recent, 3);
+    set_modified(&file, hours_ago(30));
+    assert_eq!(older_than(24, false).removed, [lone]);
+    assert_eq!(older_than(2, true).removed.len(), 2);
+    // A time in the future, from a clock that goes ahead, is young unless nothing is.
+    set_modified(&object_file(&repo, second), SystemTime::now() + 24 * hour);
+    assert_eq!(older_than(2, false).recent, 2);
+    let mut removed = vec![first, second];
+    removed.sort();
+    assert_eq!(older_than(0, false).removed, removed);
+}
+
+#[test]
+fn garbage_collection_deletes_nothing_when_something_that_stays_is_damaged() {
+    let tmp = TempDir::new("gc-damage");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let ([root, main], [first, second]) = main_and_trial(&repo);
+    repo.update_ref("trial", None, Some(second.commit_id()))
+        .unwrap();
+    let ids = [&root, &main, &first, &second].map(Snapshot::commit_id);
+    let file = |id: CommitId| object_file(&repo, id);
+    let fails = |options: &GcOptions, what: &str| {
+        let before = files(&path);
+        for dry in [false, true] {
+            let error = repo.gc(&options.clone().with_dry_run(dry)).unwrap_err();
+            assert!(error.to_string().contains(what), "{error}");
+        }
+        assert_eq!(files(&path), before, "{what}");
+    };
+    let all = GcOptions::new().with_min_age(Duration::ZERO);
+    // One bit of the root's content, which the walk along the parents does not look at.
+    let whole = std::fs::read(file(ids[0])).unwrap();
+    let mut damaged = whole.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(file(ids[0]), damaged).unwrap();
+    fails(&all, &format!("{} is corrupted", ids[0]));
+    std::fs::remove_file(file(ids[0])).unwrap();
+    fails(&all, &ids[0].to_string());
+    std::fs::write(file(ids[0]), whole).unwrap();
+    // A ref that cannot be read, and refs that are not there at all.
+    let refs = path.join("refs");
+    std::fs::write(refs.join("other"), "no commit").unwrap();
+    fails(&all, "\"other\" is corrupted");
+    std::fs::remove_file(refs.join("other")).unwrap();
+    std::fs::rename(&refs, path.join("moved")).unwrap();
+    fails(&all, "refs");
+    std::fs::rename(path.join("moved"), &refs).unwrap();
+    // A commit to keep that is not stored.
+    let unknown = history(3, 1)[0].commit_id();
+    fails(&all.clone().with_keep([unknown]), &unknown.to_string());
+    // A damaged commit that would only stay for its age; it can be deleted all the same.
+    std::fs::write(file(ids[3]), b"CHRCOMIT").unwrap();
+    fails(&GcOptions::new(), &format!("{} is corrupted", ids[3]));
+    // Files that are no objects are nobody's business.
+    let others = [
+        path.join("objects").join("README"),
+        file(ids[2]).with_extension("bak"),
+    ];
+    for other in &others {
+        std::fs::write(other, b"x").unwrap();
+    }
+    let mut removed = ids[2..].to_vec();
+    removed.sort();
+    assert_eq!(collect(&repo).unwrap().removed, removed);
+    assert!(others.iter().all(|other| other.exists()));
+    assert_eq!(repo.log(ids[1]).unwrap().len(), 2);
+}
+
+#[test]
+fn one_garbage_collection_runs_at_a_time() {
+    let tmp = TempDir::new("gc-lock");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let repo = repo.with_lock_timeout(Duration::from_millis(50));
+    let (_, [_, second]) = main_and_trial(&repo);
+    repo.update_ref("trial", None, Some(second.commit_id()))
+        .unwrap();
+    let lock = repo.path().join("gc.lock");
+    std::fs::write(&lock, "12345\n").unwrap();
+    match collect(&repo) {
+        Err(Error::Locked(path)) => assert_eq!(Path::new(&path), lock),
+        other => panic!("{other:?}"),
+    }
+    // A dry run and the writers do not care.
+    let all = GcOptions::new().with_min_age(Duration::ZERO);
+    assert_eq!(repo.gc(&all.with_dry_run(true)).unwrap().removed.len(), 2);
+    repo.publish("other", &grow(&second, "third"), None)
+        .unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(collect(&repo).unwrap().reachable, 5);
+    assert!(!lock.exists());
+}
+
+/// Refs and objects may live in a directory that the repository only links to.
+#[test]
+fn garbage_collection_sees_what_is_behind_a_link() {
+    let link = |to: &Path, at: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([at, to])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    let tmp = TempDir::new("gc-link");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let (_, trial) = main_and_trial(&repo);
+    let shared = tmp.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let entry = repo.path().join("refs").join("shared");
+    link(&shared, &entry);
+    let [first, second] = trial.map(|s| s.commit_id());
+    for (name, id) in [("shared/first", first), ("shared/second", second)] {
+        repo.update_ref(name, Some(id), None).unwrap();
+    }
+    repo.update_ref("trial", None, Some(second)).unwrap();
+    assert_eq!(files(&shared).len(), 2);
+    let names = || -> Vec<String> { repo.refs().unwrap().into_iter().map(|(n, _)| n).collect() };
+    assert_eq!(names(), ["main", "shared/first", "shared/second"]);
+    let dir = object_file(&repo, second);
+    let dir = dir.parent().unwrap();
+    std::fs::rename(dir, tmp.path("objects")).unwrap();
+    link(&tmp.path("objects"), dir);
+    assert_eq!(collect(&repo).unwrap().reachable, 4);
+    // The link stays, whatever is deleted behind it.
+    for (name, id, left) in [("shared/first", first, 1), ("shared/second", second, 0)] {
+        repo.update_ref(name, None, Some(id)).unwrap();
+        assert_eq!((files(&shared).len(), names().len()), (left, left + 1));
+        assert!(entry.exists());
+        let removed = if left == 0 { 2 } else { 0 };
+        assert_eq!(collect(&repo).unwrap().removed.len(), removed);
+    }
+    assert_eq!(files(&tmp.path("objects")).len(), 0);
+}
+
+/// Writers, readers and collections without a minimum age, all at once: no update is lost, and no
+/// ref ever points at a history that is not there.
+#[test]
+fn everybody_can_work_during_garbage_collections() {
+    let tmp = TempDir::new("gc-stress");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let rounds = 40;
+    let writers = 3;
+    /// Stops the loops below, also when a worker fails.
+    struct Finish<'a>(&'a AtomicBool);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = AtomicBool::new(false);
+    let open = || {
+        Repository::open(&path)
+            .unwrap()
+            .with_lock_timeout(Duration::from_secs(60))
+    };
+    let removed = std::thread::scope(|s| {
+        let finish = Finish(&done);
+        let collectors: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let repo = open();
+                    let mut removed = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        removed += collect(&repo).unwrap().removed.len();
+                    }
+                    removed
+                })
+            })
+            .collect();
+        let reader = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                // A fresh handle reads everything from the disk.
+                match open().checkout("counter") {
+                    Ok(_) | Err(Error::RefNotFound(_)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        let workers: Vec<_> = (0..writers)
+            .map(|worker| {
+                let tmp = &tmp;
+                s.spawn(move || {
+                    let repo = open();
+                    let own = format!("own/{worker}");
+                    // A repository of its own, and a ref that it copies to the shared one.
+                    let mine = Repository::init(tmp.path(&format!("{worker}"))).unwrap();
+                    let copied = format!("copied/{worker}");
+                    let mut tips: [Option<Snapshot>; 2] = [None, None];
+                    for round in 0..rounds {
+                        // Everybody counts in one ref ...
+                        count(&repo, "counter");
+                        // ... and has refs of its own that come and go. Their commits are garbage
+                        // in between, and the next ones build on them.
+                        let next = [(&own, &tips[0]), (&copied, &tips[1])].map(|(name, tip)| {
+                            let message = format!("{name} {round}");
+                            match tip {
+                                Some(tip) => grow(tip, &message),
+                                None => Graph::directed().commit(&message),
+                            }
+                        });
+                        let held = repo.get_ref(&own).unwrap();
+                        let published = repo.publish(&own, &next[0], held).unwrap();
+                        let held = mine.get_ref(&copied).unwrap();
+                        mine.update_ref(&copied, Some(mine.store(&next[1]).unwrap()), held)
+                            .unwrap();
+                        if round % 8 == 0 {
+                            // Another history, which is no fast-forward.
+                            let held = repo.get_ref(&copied).unwrap();
+                            repo.update_ref(&copied, None, held).unwrap();
+                        }
+                        if round % 2 == 0 {
+                            mine.push(&repo, &copied).unwrap();
+                        } else {
+                            repo.pull(&mine, &copied).unwrap();
+                        }
+                        let next = [published, next[1].clone()];
+                        for (name, version) in [&own, &copied].into_iter().zip(&next) {
+                            let log = repo.log(version.commit_id()).unwrap();
+                            assert_eq!(log.len(), version.depth() as usize + 1);
+                            if round % 3 != 0 {
+                                repo.update_ref(name, None, Some(version.commit_id()))
+                                    .unwrap();
+                            }
+                        }
+                        // Now and then they start anew, and nobody needs the old ones again.
+                        tips = if round % 8 == 7 {
+                            [None, None]
+                        } else {
+                            next.map(Some)
+                        };
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        drop(finish);
+        reader.join().unwrap();
+        collectors
+            .into_iter()
+            .map(|c| c.join().unwrap())
+            .sum::<usize>()
+    });
+    let last = collect(&repo).unwrap();
+    assert_eq!(last.recent, 0);
+    assert!(removed + last.removed.len() > 0);
+    let fresh = Repository::open(&path).unwrap();
+    assert_eq!(counter(&fresh.checkout("counter").unwrap()), 120);
+    let mut reached = 0;
+    for (_, id) in fresh.refs().unwrap() {
+        fresh.load(id).unwrap();
+        reached += fresh.log(id).unwrap().len();
+    }
+    assert_eq!(reached, last.reachable);
+    let objects = files(&path.join("objects"));
+    assert_eq!(objects.len(), reached, "{:?}", objects.keys());
+}
+
+#[test]
+fn a_compacted_ref_keeps_its_content_and_its_last_commits() {
+    let tmp = TempDir::new("compact");
+    for seed in 0..12 {
+        let versions = history(seed, 9);
+        let tip = versions.last().unwrap();
+        for keep in [0, 1, 4, 7, 8, 100] {
+            let repo = Repository::init(tmp.path(&format!("{seed} {keep}"))).unwrap();
+            repo.publish("main", tip, None).unwrap();
+            // The version from which the kept commits start becomes the root.
+            let cut = versions.len() - 1 - keep.min(versions.len() - 1);
+            let compacted = repo.compact_ref("main", keep).unwrap();
+            let id = compacted.commit_id();
+            assert_eq!(repo.get_ref("main").unwrap(), Some(id));
+            assert_eq!(id == tip.commit_id(), cut == 0, "IDs stand for histories");
+            // Read back from the objects alone.
+            let fresh = Repository::open(repo.path()).unwrap();
+            let log = fresh.log(id).unwrap();
+            assert_eq!(log.len(), versions.len() - cut);
+            for (info, version) in log.iter().zip(&versions[cut..]) {
+                // Content, message and time.
+                let loaded = fresh.load(info.id).unwrap().to_bytes();
+                if info.parent.is_some() {
+                    assert_eq!(loaded, version.to_bytes());
+                } else {
+                    assert_eq!(loaded, version.without_history().to_bytes());
+                }
+            }
+            // Only now can the old commits go.
+            let report = collect(&repo).unwrap();
+            assert_eq!(report.reachable, versions.len() - cut);
+            assert_eq!(
+                report.removed.len(),
+                if cut == 0 { 0 } else { versions.len() }
+            );
+            // Doing it again changes nothing.
+            assert_eq!(repo.compact_ref("main", keep).unwrap().commit_id(), id);
+        }
+    }
+    let repo = Repository::init(tmp.path("none")).unwrap();
+    assert!(matches!(
+        repo.compact_ref("main", 0),
+        Err(Error::RefNotFound(_))
+    ));
+}
+
+#[test]
+fn a_compacted_ref_is_another_history() {
+    let tmp = TempDir::new("compact-others");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ([_, main], [_, second]) = main_and_trial(&repo);
+    let merged = merge(&main, &second, "merge").unwrap();
+    let old = repo
+        .publish("main", &merged, Some(main.commit_id()))
+        .unwrap()
+        .commit_id();
+    let copy = repo.clone_to(tmp.path("copy")).unwrap();
+    let compacted = repo.compact_ref("main", 1).unwrap();
+    assert_eq!(compacted.message(), "merge");
+    assert!(diff(&merged, &compacted).unwrap().is_empty());
+    // The other ref keeps the commits it reaches; the old tip is no longer among them.
+    let report = collect(&repo).unwrap();
+    assert_eq!((report.reachable, report.removed.len()), (2 + 3, 2));
+    // Work based on the old history does not get in, neither here nor from a copy.
+    let stale = repo.publish("main", &grow(&merged, "stale"), Some(old));
+    assert!(matches!(stale, Err(Error::UnrelatedLineage)), "{stale:?}");
+    assert!(matches!(
+        copy.push(&repo, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    assert!(matches!(
+        copy.pull(&repo, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    copy.update_ref("main", None, Some(old)).unwrap();
+    assert_eq!(copy.pull(&repo, "main").unwrap(), compacted.commit_id());
+    // Work goes on from the new tip.
+    let next = grow(&repo.checkout("main").unwrap(), "next");
+    repo.publish("main", &next, Some(compacted.commit_id()))
+        .unwrap();
+    assert_eq!(repo.log(next.commit_id()).unwrap().len(), 3);
+}
+
+/// Compacting is an update like any other: it does not undo what others publish meanwhile.
+#[test]
+fn compacting_loses_no_concurrent_update() {
+    let tmp = TempDir::new("compact-race");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    count(&repo, "main");
+    std::thread::scope(|s| {
+        let compactor = s.spawn(|| {
+            let repo = Repository::open(&path).unwrap();
+            for _ in 0..40 {
+                let tip = repo.compact_ref("main", 2).unwrap();
+                assert!(repo.log(tip.commit_id()).unwrap().len() <= 3);
+                collect(&repo).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            s.spawn(|| {
+                let repo = Repository::open(&path).unwrap();
+                for _ in 0..40 {
+                    count(&repo, "main");
+                }
+            });
+        }
+        compactor.join().unwrap();
+    });
+    let tip = repo.checkout("main").unwrap();
+    assert_eq!(counter(&tip), 121);
+    assert!(repo.compact_ref("main", 0).unwrap().depth() == 0);
 }
