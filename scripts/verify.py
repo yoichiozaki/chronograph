@@ -25,8 +25,10 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime as _dt
+import email
 import hashlib
 import io
+import itertools
 import json
 import os
 import platform
@@ -39,9 +41,10 @@ import sysconfig
 import tempfile
 import time
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = ROOT / "build" / "evidence"
@@ -764,10 +767,57 @@ FORBIDDEN_IN_WHEEL = (
 )
 
 
-def project_version() -> str:
+# The name on PyPI (docs/decisions.md, 37).
+DISTRIBUTION = "chronograph-vg"
+
+
+def project_table() -> dict[str, Any]:
+    """The [project] table of pyproject.toml."""
     import tomllib
 
-    return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+    table: dict[str, Any] = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    return table
+
+
+def project_version() -> str:
+    return str(project_table()["version"])
+
+
+def release_name() -> str:
+    """How the file names of the wheels and of the source distribution begin."""
+    return f"{DISTRIBUTION.replace('-', '_')}-{project_version()}"
+
+
+def expected_metadata() -> dict[str, Sequence[str]]:
+    """The core metadata of the distributions: what pyproject.toml declares, with the name, the
+    license and the range of CPython versions that this script verifies."""
+    project = project_table()
+    return {
+        "Metadata-Version": ["2.4"],
+        "Name": [DISTRIBUTION],
+        "Version": [project["version"]],
+        "Summary": [project["description"]],
+        "Keywords": [",".join(project["keywords"])],
+        "Requires-Python": [f">={PYTHONS[0]}"],
+        "License-Expression": [LICENSE_EXPRESSION],
+        "License-File": LICENSE_FILES,
+        "Classifier": project["classifiers"],
+        "Project-URL": [f"{label}, {url}" for label, url in project["urls"].items()],
+        "Description-Content-Type": ["text/markdown; charset=UTF-8; variant=GFM"],
+        "Requires-Dist": project.get("dependencies", []),
+    }
+
+
+def check_headers(name: str, text: str, expected: Mapping[str, Sequence[str]]) -> list[str]:
+    """What is wrong with the metadata file ``name``: every header of ``expected`` must occur with
+    exactly these values, in any order, so another, a repeated and a missing one are problems."""
+    message = email.message_from_string(text)
+    problems = []
+    for header, values in expected.items():
+        found = [" ".join(str(value).split()) for value in message.get_all(header, [])]
+        if sorted(found) != sorted(values):
+            problems.append(f"{name}: {header} is {found}, expected {list(values)}")
+    return problems
 
 
 # Interpreter used to build each wheel family: the oldest supported CPython for the classic
@@ -796,13 +846,27 @@ def wheel_tag(family: str) -> str:
 
 
 def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
+    """Whether a wheel is what the project declares: the file name of its family, the same tags in
+    WHEEL, the metadata, the license files and the package without anything else."""
+    release = release_name()
     with zipfile.ZipFile(wheel) as z:
         names = z.namelist()
-        meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
-        meta = z.read(meta_name).decode()
+        infos = sorted({n.split("/")[0] for n in names if ".dist-info/" in n})
+        info = infos[0] if infos else ""
+        text = {n: z.read(f"{info}/{n}").decode() if f"{info}/{n}" in names else "" for n in ("METADATA", "WHEEL")}
     problems = []
-    if wheel_tag(family) not in wheel.name:
-        problems.append(f"wheel tag is not {wheel_tag(family)!r}")
+    prefix = release + wheel_tag(family)
+    if not (wheel.name.startswith(prefix) and wheel.name.endswith(".whl")):
+        problems.append(f"file name {wheel.name} is not {prefix}<platform>.whl")
+    if infos != [f"{release}.dist-info"]:
+        problems.append(f"metadata in {infos}, not in {release}.dist-info")
+    problems += check_headers("METADATA", text["METADATA"], expected_metadata())
+    # A compressed tag set (cp315-abi3.abi3t-win_amd64) stands for every combination of its parts.
+    parts = [part.split(".") for part in wheel.name.removesuffix(".whl").split("-")[-3:]]
+    tags = ["-".join(tag) for tag in itertools.product(*parts)]
+    problems += check_headers(
+        "WHEEL", text["WHEEL"], {"Wheel-Version": ["1.0"], "Root-Is-Purelib": ["false"], "Tag": tags}
+    )
     required = [
         "chronograph/__init__.py",
         "chronograph/__main__.py",
@@ -810,6 +874,7 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
         "chronograph/_interop.py",
         "chronograph/_native.pyi",
         "chronograph/py.typed",
+        *(f"{info}/licenses/{name}" for name in LICENSE_FILES),
     ]
     for req in required:
         if req not in names:
@@ -819,27 +884,27 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     for n in names:
         if any(n.startswith(f) or n == f for f in FORBIDDEN_IN_WHEEL):
             problems.append(f"unexpected file {n}")
-    for field_ in (
-        "Name: chronograph-vg",
-        f"Version: {project_version()}",
-        "Requires-Python: >=3.11",
-        f"License-Expression: {LICENSE_EXPRESSION}",
-    ):
-        if field_ not in meta:
-            problems.append(f"metadata lacks {field_!r}")
-    for license_file in LICENSE_FILES:
-        if not any(n.endswith(f".dist-info/licenses/{license_file}") for n in names):
-            problems.append(f"missing .dist-info/licenses/{license_file}")
-    details = "files:\n  " + "\n  ".join(names) + "\nmetadata:\n" + meta
+    details = "files:\n  " + "\n  ".join(names) + "\n" + "\n".join(f"{n}:\n{t}" for n, t in text.items())
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
 
 
 def check_sdist(sdist: Path) -> tuple[bool, str]:
+    """Whether a source distribution is what the project declares: its file name, the metadata, the
+    license files and the sources, all below one directory, without instruction files and output."""
     import tarfile
 
+    release = release_name()
     with tarfile.open(sdist) as t:
         names = t.getnames()
+        tops = sorted({n.split("/")[0] for n in names})
+        info = t.extractfile(f"{tops[0]}/PKG-INFO") if tops and f"{tops[0]}/PKG-INFO" in names else None
+        text = info.read().decode() if info else ""
     problems = []
+    if sdist.name != f"{release}.tar.gz":
+        problems.append(f"file name {sdist.name} is not {release}.tar.gz")
+    if tops != [release]:
+        problems.append(f"files below {tops}, not below {release}")
+    problems += check_headers("PKG-INFO", text, expected_metadata())
     for req in (
         "pyproject.toml",
         "Cargo.lock",
@@ -854,7 +919,7 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         "README.md",
         *LICENSE_FILES,
     ):
-        if not any(n.endswith("/" + req) or n == req for n in names):
+        if not any(f"{top}/{req}" in names for top in tops):
             problems.append(f"missing {req}")
     for n in names:
         rel = n.split("/", 1)[1] if "/" in n else n

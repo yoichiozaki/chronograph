@@ -83,8 +83,11 @@ builds, in isolated environments (`uv build`, maturin 1.16.0), the wheel family 
 pick for that interpreter — `cp311-abi3` (built with CPython 3.11), `cp314-cp314t` or
 `cp315-abi3.abi3t` (built with free-threaded 3.15) — and the source distribution, and checks tags,
 packed files and metadata (only `chronograph/` and the extension; no instruction files, tests,
-benchmarks or evidence; `License-Expression: MIT OR Apache-2.0` and `LICENSE-MIT`, `LICENSE-APACHE`
-and `THIRD-PARTY-NOTICES.txt` under `.dist-info/licenses/`, and the same three files in the sdist).
+benchmarks or evidence; `LICENSE-MIT`, `LICENSE-APACHE` and `THIRD-PARTY-NOTICES.txt` under
+`.dist-info/licenses/`, and the same three files in the sdist). The headers are parsed and compared
+whole: the file name and the `Tag` headers name the same tags of the family, and name, version,
+summary, supported CPython versions, license, classifiers and links in `METADATA` and in the sdist's
+`PKG-INFO` are exactly what `pyproject.toml` declares, none repeated or missing.
 Then, per version: fresh venv under a temporary path containing spaces,
 wheel install, provenance check (the loaded native module lives in that venv),
 `python -I <absolute path>/acceptance/test_public.py` from outside the checkout, the examples

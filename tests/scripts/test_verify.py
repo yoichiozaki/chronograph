@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import types
 import unittest
 import zipfile
@@ -215,6 +216,135 @@ class InstalledArtifacts(unittest.TestCase):
                 verify.sdist_package_files(sdist),
                 {"chronograph/__init__.py": b"x = 1\n", "chronograph/py.typed": b""},
             )
+
+
+class ArtifactMetadata(unittest.TestCase):
+    """The wheel and the source distribution pass with the headers that maturin writes for this
+    project, and fail, naming the header, with any other, repeated or missing one."""
+
+    def setUp(self) -> None:
+        project = tomllib.loads((REAL_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.release = f"chronograph_vg-{project['version']}"
+        self.metadata = [
+            "Metadata-Version: 2.4",
+            "Name: chronograph-vg",
+            f"Version: {project['version']}",
+            *(f"Classifier: {classifier}" for classifier in project["classifiers"]),
+            *(f"License-File: {name}" for name in ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt")),
+            f"Summary: {project['description']}",
+            f"Keywords: {','.join(project['keywords'])}",
+            "License-Expression: MIT OR Apache-2.0",
+            "Requires-Python: >=3.11",
+            "Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM",
+            *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
+        ]
+
+    def wheel(
+        self,
+        metadata: list[str] | None = None,
+        tags: tuple[str, ...] = ("cp311-abi3-win_amd64",),
+        name: str = "cp311-abi3-win_amd64",
+        family: str = "abi3",
+        info: str | None = None,
+    ) -> str | None:
+        """The problems that check_wheel finds, None for a wheel that passes. The description says
+        everything that the headers must say: only headers count."""
+        info = info or f"{self.release}.dist-info"
+        file = io.BytesIO()
+        file.name = f"{self.release}-{name}.whl"
+        with zipfile.ZipFile(file, "w") as z:
+            for module in ("__init__.py", "__main__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed"):
+                z.writestr(f"chronograph/{module}", "")
+            z.writestr("chronograph/_native.pyd", "")
+            headers = "\n".join(self.metadata if metadata is None else metadata)
+            z.writestr(f"{info}/METADATA", headers + "\n\n" + "\n".join(self.metadata) + "\n")
+            wheel = ["Wheel-Version: 1.0", "Generator: maturin (1.16.0)", "Root-Is-Purelib: false"]
+            z.writestr(f"{info}/WHEEL", "\n".join([*wheel, *(f"Tag: {tag}" for tag in tags)]) + "\n")
+            for license_file in verify.LICENSE_FILES:
+                z.writestr(f"{info}/licenses/{license_file}", "")
+        return self.problems(verify.check_wheel(file, family))  # type: ignore[arg-type]
+
+    def problems(self, result: tuple[bool, str]) -> str | None:
+        ok, details = result
+        first = details.splitlines()[0]
+        self.assertEqual(ok, not first.startswith("PROBLEMS: "))
+        return None if ok else first
+
+    def test_every_other_header_is_a_problem_that_names_it(self) -> None:
+        self.assertIsNone(self.wheel())
+        for old, new in (
+            ("Name: ", "Name: chronograph-vg-test"),
+            ("Name: ", "Name: chronograph"),
+            ("Version: ", f"Version: {self.release.split('-')[1]}.post1"),
+            ("Requires-Python: ", "Requires-Python: >=3.11,<3.12"),
+            ("Requires-Python: ", "Requires-Python: >=3.10"),
+            ("License-Expression: ", "License-Expression: MIT OR Apache-2.0 OR BSD-3-Clause"),
+            ("License-File: LICENSE-MIT", "License-File: LICENSE"),
+            ("Summary: ", "Summary: Versioned graphs"),
+            ("Project-URL: Source", "Project-URL: Source, https://example.org/"),
+        ):
+            header = old.split(":")[0]
+            index = next(i for i, line in enumerate(self.metadata) if line.startswith(old))
+            changed = [*self.metadata[:index], new, *self.metadata[index + 1 :]]
+            missing = [*self.metadata[:index], *self.metadata[index + 1 :]]
+            for what, metadata in (("changed", changed), ("missing", missing), ("repeated", [*self.metadata, new])):
+                with self.subTest(header=header, what=what):
+                    self.assertRegex(self.wheel(metadata) or "", rf"PROBLEMS: METADATA: {header} is \[")
+                    self.assertRegex(self.sdist(metadata) or "", rf"PROBLEMS: PKG-INFO: {header} is \[")
+        self.assertIn("METADATA: Requires-Dist is", self.wheel([*self.metadata, "Requires-Dist: numpy"]) or "")
+
+    def test_the_tags_are_those_of_the_file_name(self) -> None:
+        abi3t, manylinux = "cp315-abi3.abi3t-win_amd64", "cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64"
+        both = ("cp315-abi3-win_amd64", "cp315-abi3t-win_amd64")
+        self.assertIsNone(self.wheel(tags=both, name=abi3t, family="abi3t"))
+        self.assertIsNone(self.wheel(tags=both[::-1], name=abi3t, family="abi3t"))
+        self.assertIsNone(self.wheel(tags=("cp314-cp314t-win_amd64",), name="cp314-cp314t-win_amd64", family="cp314t"))
+        expanded = tuple(f"cp311-abi3-{platform}" for platform in manylinux.split("-")[2].split("."))
+        self.assertIsNone(self.wheel(tags=expanded, name=manylinux))
+        for tags, name, family in (
+            (("cp312-cp312-win32",), "cp311-abi3-win_amd64", "abi3"),
+            (("cp311-abi3-win32",), "cp311-abi3-win_amd64", "abi3"),
+            ((), "cp311-abi3-win_amd64", "abi3"),
+            (("cp311-abi3-win_amd64",) * 2, "cp311-abi3-win_amd64", "abi3"),
+            (("cp311-abi3-win_amd64", "cp310-abi3-win_amd64"), "cp311-abi3-win_amd64", "abi3"),
+            (both[:1], abi3t, "abi3t"),
+            (("cp315-abi3.abi3t-win_amd64",), abi3t, "abi3t"),
+            (expanded[:1], manylinux, "abi3"),
+        ):
+            with self.subTest(tags=tags, name=name):
+                self.assertIn("WHEEL: Tag is", self.wheel(tags=tags, name=name, family=family) or "")
+        self.assertIn("file name", self.wheel(tags=both, name=abi3t) or "")
+
+    def test_another_release_is_named(self) -> None:
+        problems = self.wheel(info="chronograph_vg-0.4.0.dist-info") or ""
+        self.assertIn("metadata in ['chronograph_vg-0.4.0.dist-info']", problems)
+        self.assertNotIn("METADATA:", problems)
+        self.assertIn("files below ['chronograph_vg-0.4.0']", self.sdist(top="chronograph_vg-0.4.0") or "")
+
+    def sdist(self, metadata: list[str] | None = None, top: str | None = None, without: str = "") -> str | None:
+        """The problems that check_sdist finds in an archive with a file of each required name, and
+        with others of the same names further down."""
+        files = ["pyproject.toml", "Cargo.lock", "Cargo.toml", "README.md", *verify.LICENSE_FILES]
+        files += [f"crates/chronograph-{crate}/src/lib.rs" for crate in ("core", "python")]
+        modules = ("__init__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed")
+        files += [f"python/chronograph/{module}" for module in modules]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"{self.release}.tar.gz"
+            with tarfile.open(path, "w:gz") as t:
+                text = "\n".join(self.metadata if metadata is None else metadata) + "\n\n"
+                nested = [f"crates/chronograph-core/{file}" for file in files]
+                for name in ["PKG-INFO", *(file for file in files if file != without), *nested]:
+                    member = tarfile.TarInfo(f"{top or self.release}/{name}")
+                    data = text.encode() if name == "PKG-INFO" else b""
+                    member.size = len(data)
+                    t.addfile(member, io.BytesIO(data))
+            return self.problems(verify.check_sdist(path))
+
+    def test_a_file_of_the_same_name_further_down_does_not_count(self) -> None:
+        self.assertIsNone(self.sdist())
+        for name in ("README.md", "LICENSE-MIT", "Cargo.toml"):
+            with self.subTest(name):
+                self.assertEqual(self.sdist(without=name), f"PROBLEMS: missing {name}")
 
 
 # A small checkout: inputs of the builds and checks, and what is none (generated output, the ledger).
