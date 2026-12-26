@@ -209,6 +209,16 @@ class EdgeLists(unittest.TestCase):
                 ):
                     cg.from_edges(rows(last), multigraph=multigraph)
 
+    def test_a_wrong_message_does_not_use_up_the_input(self) -> None:
+        edges, nodes = iter([("a", "b"), ("b", "c")]), iter(["z"])
+        wrong: Any = 3
+        with self.assertRaisesRegex(TypeError, "^message must be a str, not int$"):
+            cg.from_edges(edges, nodes=nodes, message=wrong)
+        with self.assertRaises(UnicodeEncodeError):
+            cg.from_edges(edges, nodes=nodes, message="\ud800")
+        s = cg.from_edges(edges, nodes=nodes, message="import")
+        self.assertEqual((s.edge_count, s.node_count, s.message), (2, 4, "import"))
+
     def test_objects_of_other_types_are_named_with_or_without_networkx(self) -> None:
         with mock.patch.dict(sys.modules, {"networkx": None}):  # importing it fails
             with self.assertRaisesRegex(TypeError, r"^snapshot must be a Snapshot, not Graph \(commit\(\) "):

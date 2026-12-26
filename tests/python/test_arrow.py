@@ -564,8 +564,12 @@ class Import(ArrowCase):
             ({"weight": b"w"}, TypeError, "^weight must be a str, not bytes$"),
             ({"default_weight": 1.5}, TypeError, "weight must be an int, not float"),
             ({"default_weight": -1}, cg.InvalidWeightError, "nonnegative"),
-            ({"message": 3}, TypeError, "'int' object is not an instance of 'str'"),
-            ({"timestamp": "now"}, TypeError, "timestamp"),
+            ({"message": 3}, TypeError, "^message must be a str, not int$"),
+            ({"message": "\ud800"}, UnicodeEncodeError, "surrogates not allowed"),
+            ({"timestamp": "now"}, TypeError, "timestamp must be an int, not str"),
+            ({"timestamp": 2**63}, cg.LimitExceededError, "^timestamp must be in "),
+            ({"multigraph": "false"}, TypeError, "'str' object is not an instance of 'bool'"),
+            ({"multigraph": 0, "key": "line"}, TypeError, "'int' object is not an instance of 'bool'"),
         ]
         for arguments, kind, message in cases:
             with self.subTest(arguments=arguments), self.assertRaisesRegex(kind, message):
@@ -573,6 +577,28 @@ class Import(ArrowCase):
         s = cg.from_arrow(reader, message="day 1", timestamp=86_400)
         self.assertEqual((s.edge_count, s.message, s.timestamp, s.parent_id), (3, "day 1", 86_400, None))
         self.assertIsNone(cg.from_arrow(table).timestamp)
+
+    def test_a_timestamp_is_converted_once_and_before_the_rows_are_read(self) -> None:
+        class Epoch:
+            """Stands for the next of some numbers, or raises one that is an exception."""
+
+            def __init__(self, *values: Any) -> None:
+                self.values = iter(values)
+
+            def __index__(self) -> int:
+                value = next(self.values)
+                if isinstance(value, Exception):
+                    raise value
+                return int(value)
+
+        epoch: Any = Epoch(5)
+        reader = pa.table(ENDS).to_reader()
+        failure: Any = Epoch(LookupError("no clock"), 6)
+        with self.assertRaisesRegex(LookupError, "no clock"):
+            cg.from_arrow(reader, timestamp=failure)
+        s = cg.from_arrow(reader, timestamp=epoch)
+        self.assertEqual((s.timestamp, s.edge_count), (5, 3))
+        self.assertEqual((list(epoch.values), list(failure.values)), ([], [6]))
 
     def test_errors_name_the_row_and_the_column(self) -> None:
         good = {"source": ["a", "b", "c", "d"], "target": ["b", "c", "d", "e"]}
@@ -675,9 +701,8 @@ class Import(ArrowCase):
         with mock.patch.object(_interop, "_CHUNK", 4), mock.patch.object(_arrow, "_arrow_add_edges", add):
             s = cg.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
         self.assertEqual((s.node_count, s.edge_count), (7, 10))
-        # The first call adds nothing: it checks the default weight.
-        self.assertEqual(log[:4], [(0, []), "read 0", "read 1", (0, [2, 2])])
-        self.assertEqual(log[4:], ["read 2", "read 3", (4, [2, 2]), "read 4", (8, [2])])
+        self.assertEqual(log[:3], ["read 0", "read 1", (0, [2, 2])])
+        self.assertEqual(log[3:], ["read 2", "read 3", (4, [2, 2]), "read 4", (8, [2])])
 
         def failing() -> Iterator[Any]:
             yield pa.record_batch({"source": ["a"], "target": ["b"]}, schema)

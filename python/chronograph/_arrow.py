@@ -14,7 +14,15 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
-from chronograph._native import Graph, Snapshot, _arrow_add_edges, _arrow_add_nodes, _arrow_tables, _ArrowColumn
+from chronograph._native import (
+    Graph,
+    Snapshot,
+    _arrow_add_edges,
+    _arrow_add_nodes,
+    _arrow_arguments,
+    _arrow_tables,
+    _ArrowColumn,
+)
 from chronograph._types import ArrowStream
 
 __all__ = ["ArrowTables", "from_arrow", "to_arrow"]
@@ -419,12 +427,12 @@ def from_arrow(
                 f"{title} must be an Arrow table or a data frame (with the method __arrow_c_stream__), "
                 f"not {type(data).__name__}"
             )
+    # What is wrong with an argument is noticed before a stream is read, which can be done once.
+    graph = Graph(directed=directed, multigraph=multigraph)
+    message = _interop._message(message)
+    default_weight, timestamp = _arrow_arguments(default_weight, timestamp)
     if not multigraph and key not in (None, "key"):
         raise InvalidValueError("key names the column of the keys of parallel edges, which need multigraph=True")
-    graph = Graph(directed=directed, multigraph=multigraph)
-    # What is wrong with these arguments is noticed before a stream is read, which can be done once.
-    _arrow_add_edges(graph, 0, [], [], default_weight)
-    Graph().commit(message, timestamp=timestamp)
     used = [("source", source), ("target", target), ("weight", weight), ("key", key if multigraph else None)]
     _distinct(used)
     pyarrow = _pyarrow("from_arrow")

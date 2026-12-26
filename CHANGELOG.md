@@ -580,6 +580,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
   because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
   a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
+- **Python: a wrong `message`** of `from_edges` and `from_networkx` is a `TypeError` before anything is
+  read. It was one after the last edge, when the generator was used up (#508).
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
   `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
   by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).

@@ -76,6 +76,7 @@ __all__ = [
     "__version__",
     "_arrow_add_edges",
     "_arrow_add_nodes",
+    "_arrow_arguments",
     "_arrow_tables",
     "_exact_arithmetic",
     "_execute",
@@ -1272,6 +1273,7 @@ _ArrowRows = tuple[int, Sequence[_ArrowColumn | None]]
 # Kind, length, number of nulls, buffers and children with their names.
 _ArrowArray = tuple[str, int, int, list[bytes | None], list[tuple[str, "_ArrowArray"]]]
 
+def _arrow_arguments(default_weight: int, timestamp: int | None) -> tuple[int, int | None]: ...
 def _arrow_add_nodes(graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows]) -> None: ...
 def _arrow_add_edges(
     graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows], default_weight: int
