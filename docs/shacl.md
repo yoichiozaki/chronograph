@@ -429,9 +429,10 @@ other patterns that have to match with it, continues the automaton like the path
 `OPTIONAL`, `UNION`, subqueries and `EXISTS`, and for a variable in the place of a predicate, which
 reads every triple of the node. A pattern without such a connection, such as `?limit ex:maximum ?max`
 beside `$this ex:total ?total`, can matter to every focus node, so a change of a triple that matches it
-(by its predicate and its constants) concerns all focus nodes of the shapes that lead to the query.
-Connect patterns where you can. Nothing is assumed about the results of a query: an affected focus node
-is validated again as a whole.
+(by its predicate and its constants) concerns all focus nodes of the shapes that lead to the query. A
+variable inside a triple term is no connection either: `?r rdf:reifies <<( $this ex:p ?o )>>` concerns
+all of them when a reifier changes. Connect patterns where you can. Nothing is assumed about the results
+of a query: an affected focus node is validated again as a whole.
 
 `at(target)` computes the triples added and removed between the two versions (the net change of
 every commit on the way, in the data graph) and finds the **candidates**: the (shape, focus node)
@@ -481,7 +482,7 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 | `validated_focus_nodes` | (shape, focus node) pairs validated: the candidates that are focus nodes in the target, or every pair for a build |
 | `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse, as multisets: a result that stays counts in neither, whether the version was updated or rebuilt (every result for a build) |
 | `search_steps` | (node, state) pairs the dependency searches visited |
-| `work` | work units: adjacency entries (or facts of the reasoner) the validation and the searches examined, plus search steps |
+| `work` | work units: adjacency entries (or facts of the reasoner) the validation and the searches examined, plus search steps; for queries every evaluation and every triple that a pattern matched until the answer was known |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
 
 ### New and resolved violations
@@ -563,15 +564,15 @@ shapes graphs and pyshacl must agree on each, except on the listed rules that th
 check. The comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it.
 
 The Recommendation defines variables with values by inserting a table of the values into every group of
-the query. Queries here run with one plan for all focus nodes instead, so 400 random queries are
-evaluated both ways for ten nodes each. For recursive shapes there is no oracle to ask (pyshacl stops
+the query. Queries here run with one plan for all focus nodes instead, so 800 random queries, half of
+them with triple terms, are evaluated both ways for 10 to 14 nodes each. For recursive shapes there is no oracle to ask (pyshacl stops
 after a few rounds of a shape, whatever the nodes, and takes the rest for valid): 150 random sets of
 shapes are compared with a model of the definition, which starts with all nodes and strikes out what
 fails until nothing does.
 
 Randomized version histories are checked against a fresh validation of every version: 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
-from the root of its history; 300 random queries and 210 sets of recursive shapes over 5 to 8 versions
+from the root of its history; 600 random queries and 210 sets of recursive shapes over 5 to 8 versions
 each; and 294 versions in Python, 72 of them with queries and 150 with recursive shapes.
 [Mutation controls](verification.md#mutation-controls) cover the dependency search (inverse steps,
 nested shapes, queries), recursive shapes, parameters of components, target and class-hierarchy

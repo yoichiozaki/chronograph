@@ -2074,6 +2074,181 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
     }
 }
 
+/// What the rules for queries say about the syntax of SPARQL 1.2, and what it reads.
+#[test]
+fn queries_may_have_the_syntax_of_sparql_1_2() {
+    let shape = |query: &str| {
+        let query = format!("PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {query}");
+        let ttl = format!(
+            "{PREFIXES}{VOC} ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:sparql [ sh:prefixes ex:voc ;
+               sh:select \"\"\"{query}\"\"\" ] ."
+        );
+        Shapes::parse(&ttl, Format::Turtle, None)
+    };
+    let elsewhere = "uses $PATH elsewhere than as the predicate of a triple pattern";
+    for (query, why) in [
+        ("SELECT $this { $this $PATH ?o {| ex:by ?x |} }", elsewhere),
+        ("SELECT $this { << $this $PATH ?o >> ex:by ?x }", elsewhere),
+        (
+            "SELECT $this { ?r rdf:reifies <<( $this $PATH ?o )>> }",
+            elsewhere,
+        ),
+        (
+            "SELECT $this { BIND(TRIPLE($this, ex:p, 1) AS $this) }",
+            "assigns the pre-bound",
+        ),
+        (
+            "SELECT $this { $this ex:p ?o SERVICE SILENT ex:s { ?s ?p ?o } }",
+            "SERVICE",
+        ),
+        (
+            "SELECT $this { { SELECT ?o { << $this ex:p ?o >> ex:by ?x } } }",
+            "return the pre-bound",
+        ),
+        (
+            "SELECT ?t { BIND(<<( $this ex:p 1 )>> AS ?t) }",
+            "does not select $this",
+        ),
+    ] {
+        let e = shape(query).unwrap_err().to_string();
+        assert!(e.contains(why), "{query}: {e}");
+    }
+    // One annotation has a reifier with a name, which is a node of the data graph. The other one is
+    // stored as attributes of the edge.
+    let mut g = Graph::new_multi(true);
+    let doc = "ex:a ex:p 1 ~ ex:r {| ex:by ex:b |} . ex:a ex:p 2 {| ex:by ex:b |} .
+        ex:a ex:p 3 {| ex:since 2019 |} .";
+    load(&mut g, doc);
+    let data = g.commit("");
+    for (query, values) in [
+        (
+            "VERSION \"1.2\" SELECT $this ?value { $this ex:p ?value {| ex:by ex:b |} }",
+            vec!["1", "2"],
+        ),
+        (
+            "SELECT $this ?value { << $this ex:p ?value ~ ex:r >> ex:by ?x }",
+            vec!["1"],
+        ),
+        (
+            "SELECT $this ?value { $this ex:p ?value {| ex:since ?year |} }",
+            vec![],
+        ),
+        (
+            "SELECT $this ?value { ?r rdf:reifies ?t FILTER(SUBJECT(?t) = $this) BIND(OBJECT(?t) AS ?value) }",
+            vec!["1", "2"],
+        ),
+    ] {
+        let v = Validator::build(&data, &shape(query).unwrap()).unwrap();
+        let found = v
+            .results()
+            .iter()
+            .map(|r| r.value().unwrap().to_string())
+            .collect::<Vec<_>>();
+        let integer = |n: &&str| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        assert_eq!(
+            found,
+            values.iter().map(integer).collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+}
+
+/// `stats().work` has an evaluation of a query and the triples that it matched, no more than were
+/// needed, and it follows from the content.
+#[test]
+fn the_work_of_queries_is_counted() {
+    const N: usize = 3000;
+    let mut people: Vec<String> = (0..N)
+        .map(|i| {
+            format!(
+                "ex:n{i} a ex:Person ; ex:age {} . ex:hub ex:knows ex:n{i} . ",
+                i % 90
+            )
+        })
+        .collect();
+    let mut g = Graph::new_multi(true);
+    load(&mut g, &(people.concat() + "ex:limit ex:max 100 ."));
+    let data = g.commit("");
+    // The same triples in another order and with a history.
+    people.reverse();
+    let mut other = Graph::new_multi(true);
+    load(&mut other, &people[..N / 2].concat());
+    other.commit("half");
+    load(&mut other, &(people.concat() + "ex:limit ex:max 100 ."));
+    let other = other.commit("all");
+    let shape = |target: &str, query: &str| {
+        shapes(&format!(
+            "{VOC} ex:S {target} ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"{query}\" ] ."
+        ))
+    };
+    let work = |shapes: &Shapes| {
+        let [a, b] = [&data, &other].map(|data| Validator::build(data, shapes).unwrap());
+        assert_eq!((a.results(), a.stats().work), (b.results(), b.stats().work));
+        a.stats().work
+    };
+    let hub = "sh:targetNode ex:hub";
+    // Everybody is looked at once, and the first acquaintance says that there is one.
+    let all = work(&shape(
+        hub,
+        "SELECT $this (COUNT(?x) AS ?value) { $this ex:knows ?x } GROUP BY $this",
+    ));
+    assert!((N as u64..N as u64 + 10).contains(&all), "{all}");
+    let some = work(&shape(
+        hub,
+        "SELECT $this { FILTER EXISTS { $this ex:knows ?x } }",
+    ));
+    assert!(some < 200, "{some}");
+    let ask = shapes(
+        "ex:S sh:targetNode ex:hub ; ex:who true . ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:who ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask \"PREFIX ex: <http://example.org/> ASK { $value ex:knows ?x }\" ] .",
+    );
+    assert!(work(&ask) < 200, "{}", work(&ask));
+    // The limit concerns everybody. An update that finds out is stopped at its budget.
+    let person = "sh:targetClass ex:Person";
+    let limited = shape(
+        person,
+        "SELECT $this { $this ex:age ?a . ex:limit ex:max ?max FILTER(?a > ?max) }",
+    );
+    let v = Validator::build_with(&data, &limited, UpdatePolicy::Dynamic, None).unwrap();
+    let fresh = v.stats().work;
+    // For each person an evaluation and two matches, and the edges to the class are read for its
+    // instances and for its subclasses.
+    assert!(
+        (5 * N as u64..5 * N as u64 + 10).contains(&fresh),
+        "{fresh}"
+    );
+    people.reverse();
+    load(&mut g, &(people.concat() + "ex:limit ex:max 80 ."));
+    let moved = v.at(&g.commit("a lower limit")).unwrap();
+    assert_eq!(
+        (moved.mode(), moved.result_count()),
+        (UpdateMode::Rebuild, N / 90 * 9)
+    );
+    let reason = moved.stats().reason.clone().unwrap();
+    let budget = format!("exceeded its budget of {} units", fresh / 2);
+    assert!(reason.contains(&budget), "{reason}");
+    let spent = moved.stats().work - fresh;
+    assert!(
+        (fresh / 2..fresh / 2 + 10).contains(&spent),
+        "{spent} of {}",
+        fresh / 2
+    );
+    check_equal_to_fresh(&moved, "a lower limit");
+    // One age concerns one person.
+    load(
+        &mut g,
+        &(people.concat().replacen("ex:age 0 ", "ex:age 99 ", 1) + "ex:limit ex:max 80 ."),
+    );
+    let moved = moved.at(&g.commit("one age")).unwrap();
+    assert_eq!(
+        (moved.mode(), moved.result_count()),
+        (UpdateMode::Incremental, N / 90 * 9 + 1)
+    );
+    assert!(moved.stats().work < 20, "{:?}", moved.stats());
+    check_equal_to_fresh(&moved, "one age");
+}
+
 /// Triple terms (SPARQL 1.2) in the queries of shapes: a pattern with one has no path to the focus
 /// node, so a change of any triple that it can match concerns every focus node.
 #[test]

@@ -967,6 +967,8 @@ mod tests {
         /// Other variables with values, and `$PATH`.
         given: &'static [&'static str],
         path: bool,
+        /// Whether there are triple terms.
+        terms: bool,
     }
 
     impl Queries {
@@ -993,7 +995,38 @@ mod tests {
             }
         }
 
+        /// Patterns with a triple term: written out, reified or as an annotation, or made or taken
+        /// apart by functions.
+        fn statement(&mut self) -> String {
+            // Mostly free, so that they match something.
+            let s = self.pick(&["$this", "$this", "?value", "?x", ":n1"]);
+            let o = match self.rng.below(5) {
+                0 => self.term(true),
+                _ => self.pick(&["?value", "?value", "?y", "$this"]).into(),
+            };
+            let p = self.pick(&[":p", "?path", "?path"]);
+            let x = self.pick(&["?s1", "?s2", "?x", "$this", ":n0"]);
+            let v = self.variable();
+            self.names += 1;
+            let n = self.names;
+            match self.rng.below(8) {
+                0 | 1 => format!("{x} :says <<( {s} {p} {o} )>> . "),
+                2 => format!("{x} :says <<( {v} :p <<( {s} {p} {o} )>> )>> . "),
+                3 => format!("<< {s} {p} {o} >> :r {v} . "),
+                4 => format!("<< {s} {p} {o} ~ {x} >> :r {v} . "),
+                5 => format!("{s} {p} {o} {{| :r {v} |}} . "),
+                6 => format!("BIND(TRIPLE({s}, :p, {o}) AS ?t{n}) {x} :says ?t{n} . "),
+                _ => {
+                    let part = self.pick(&["SUBJECT", "OBJECT"]);
+                    format!("{x} :says ?t{n} . BIND({part}(?t{n}) AS ?b{n}) ?b{n} :q {v} . ")
+                }
+            }
+        }
+
         fn triple(&mut self) -> String {
+            if self.terms && self.percent(60) {
+                return self.statement();
+            }
             let paths = [
                 "^:p",
                 ":p/:q",
@@ -1019,6 +1052,9 @@ mod tests {
 
         fn expression(&mut self, depth: usize) -> String {
             let (v, w) = (self.variable(), self.variable());
+            if self.terms && self.percent(20) {
+                return format!("isTRIPLE({v}) || SUBJECT({w}) = {v}");
+            }
             match self.rng.below(9) {
                 0 => format!("{v} = {w}"),
                 1 => format!("{v} != {w}"),
@@ -1127,13 +1163,16 @@ mod tests {
         parameter: Option<&'static str>,
     }
 
-    fn case(seed: u64) -> Case {
+    fn case(seed: u64, terms: bool) -> Case {
         let mut q = Queries {
             rng: Rng::new(seed),
             names: 0,
             given: &[],
             path: false,
+            terms,
         };
+        // A pattern with a triple term is hard to match, so there are fewer of them at once.
+        let depth = if terms { seed as usize % 3 } else { 2 };
         let form = q.rng.below(5);
         let kind = if form == 3 { Kind::Ask } else { Kind::Select };
         q.path = form == 1;
@@ -1143,13 +1182,18 @@ mod tests {
             _ => &[],
         };
         let query = match kind {
-            Kind::Select => q.select(2, true),
-            Kind::Ask => format!("ASK {}", q.group(2)),
+            Kind::Select => q.select(depth, true),
+            Kind::Ask => format!("ASK {}", q.group(depth)),
         };
         let parameter =
             (form == 2 || form == 3).then(|| q.pick(&[":n1", ":n2", ":absent", "1", "\"text\""]));
         let k = parameter.unwrap_or_default();
-        let targets = "sh:targetSubjectsOf :p ; sh:targetNode :n0, :n9, :absent, 1";
+        let more = if terms {
+            " ; sh:targetObjectsOf :says"
+        } else {
+            ""
+        };
+        let targets = format!("sh:targetSubjectsOf :p ; sh:targetNode :n0, :n9, :absent, 1{more}");
         let text = format!(
             "sh:prefixes :voc ; sh:{} \"\"\"{query}\"\"\"",
             match kind {
@@ -1204,12 +1248,23 @@ mod tests {
         }
     }
 
-    fn random_triple(rng: &mut Rng) -> String {
+    fn random_triple(rng: &mut Rng, terms: bool) -> String {
         let values = [
             "1", "2", "0.5", "1.0", "1e0", "0.1e0", "0.2e0", "0.7e0", "1e16", "\"text\"",
         ];
         // n8 and n9 are in the data only now and then, and no query names s.
         let s = rng.below(10).min(rng.below(10));
+        if terms && rng.below(5) < 3 {
+            let says = [":says", ":says", "rdf:reifies"][rng.below(3) as usize];
+            let p = ["p", "p", "q"][rng.below(3) as usize];
+            let (a, b, c) = (rng.below(4), rng.below(4), rng.below(4));
+            let term = match rng.below(4) {
+                0 => format!("<<( :n{a} :{p} 1 )>>"),
+                1 => format!("<<( :n{a} :p <<( :n{b} :{p} :n{c} )>> )>>"),
+                _ => format!("<<( :n{a} :{p} :n{b} )>>"),
+            };
+            return format!(":n{s} {says} {term} .");
+        }
         let p = ["p", "p", "q", "q", "r", "s"][rng.below(6) as usize];
         if rng.below(4) == 0 {
             let v = values[rng.below(values.len() as u64) as usize];
@@ -1220,16 +1275,26 @@ mod tests {
 
     fn commit(g: &mut Graph, triples: &BTreeSet<String>) -> Snapshot {
         let text: String = triples.iter().map(String::as_str).collect();
-        let text = format!("@prefix : <{EX}> . {text}");
+        let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        let text = format!("@prefix : <{EX}> . @prefix rdf: <{rdf}> . {text}");
         rdf::load_into(g, &text, Format::Turtle, &ParseOptions::default()).unwrap();
         g.commit("")
     }
 
     #[test]
     fn one_plan_for_all_nodes_gives_what_values_insertion_gives() {
-        let (mut queries, mut solutions, mut inserted) = (0, 0, 0);
+        for (terms, least) in [(false, [500, 40]), (true, [400, 10])] {
+            let (solutions, inserted) = compare_with_values_insertion(terms);
+            assert!(solutions > least[0], "{solutions} with solutions");
+            assert!(inserted > least[1], "{inserted} with a path of length zero");
+        }
+    }
+
+    /// The numbers of nodes with solutions and of queries with a path that may have length zero.
+    fn compare_with_values_insertion(terms: bool) -> (usize, usize) {
+        let (mut solutions, mut inserted) = (0, 0);
         for seed in 0..400 {
-            let c = case(seed);
+            let c = case(seed, terms);
             let mut given: Vec<Var> = vec!["this".into()];
             if c.kind == Kind::Ask {
                 given.push("value".into());
@@ -1238,16 +1303,25 @@ mod tests {
             let path = c.path.as_ref();
             let q = Prebound::parse(&c.query, &prefixes(), c.kind, given.clone(), path);
             let q = q.unwrap_or_else(|e| panic!("{}: {e}", c.query));
-            queries += 1;
             let mut rng = Rng::new(seed);
-            let triples: BTreeSet<String> = (0..14).map(|_| random_triple(&mut rng)).collect();
+            let triples: BTreeSet<String> =
+                (0..14).map(|_| random_triple(&mut rng, terms)).collect();
             let data = commit(&mut Graph::new_multi(true), &triples);
             let mut runner = Runner::new(&data, &Graphs::default());
-            for i in 0..10 {
-                let node = |i: u64| -> Arc<str> { format!("{EX}n{i}").into() };
+            for i in 0..if terms { 14 } else { 10 } {
+                // The last ones are triple terms, most of them in the data.
+                let node = |i: u64| -> Arc<str> {
+                    match i.checked_sub(10) {
+                        None => format!("{EX}n{i}").into(),
+                        Some(i) => format!("<<( <{EX}n{i}> <{EX}p> <{EX}n{}> )>>", i / 2).into(),
+                    }
+                };
                 let mut values = vec![(given[0].clone(), node(i))];
                 if c.kind == Kind::Ask {
-                    values.push((given[1].clone(), node(rng.below(10))));
+                    values.push((
+                        given[1].clone(),
+                        node(rng.below(if terms { 14 } else { 10 })),
+                    ));
                 }
                 if let Some(k) = c.parameter {
                     let k = Term::from_node_id(&match k {
@@ -1272,22 +1346,31 @@ mod tests {
             }
             inserted += usize::from(!q.loose.is_empty());
         }
-        assert!(
-            queries == 400 && solutions > 500,
-            "{solutions} with solutions"
-        );
-        assert!(inserted > 40, "{inserted} with a path of length zero");
+        (solutions, inserted)
     }
 
     #[test]
     fn validation_follows_random_queries_through_versions() {
+        let [moved, validated, all, violations] = follow_through_versions(false);
+        assert!(moved > 3000 && violations > 5000, "{moved}, {violations}");
+        assert!(validated * 10 < all * 9, "{validated} of {all}");
+        // A triple term does not connect the variables in it, so more nodes are validated.
+        let [moved, validated, all, violations] = follow_through_versions(true);
+        assert!(moved > 3000 && violations > 3000, "{moved}, {violations}");
+        assert!(validated < all, "{validated} of {all}");
+    }
+
+    /// The numbers of updates, of the focus nodes that they validated, of all focus nodes of their
+    /// versions, and of results.
+    fn follow_through_versions(terms: bool) -> [u64; 4] {
         let (mut moved, mut validated, mut fresh_nodes, mut violations) = (0, 0, 0, 0);
         for seed in 0..300 {
-            let c = case(seed);
+            let c = case(seed, terms);
             let shapes = Shapes::parse(&c.shapes, Format::Turtle, None)
                 .unwrap_or_else(|e| panic!("{}: {e}", c.shapes));
             let mut rng = Rng::new(seed + 1000);
-            let mut triples: BTreeSet<String> = (0..14).map(|_| random_triple(&mut rng)).collect();
+            let mut triples: BTreeSet<String> =
+                (0..14).map(|_| random_triple(&mut rng, terms)).collect();
             let mut g = Graph::new_multi(true);
             let first = commit(&mut g, &triples);
             let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
@@ -1295,7 +1378,7 @@ mod tests {
                 .map(|policy| build(&first, policy).unwrap());
             for step in 0..8 {
                 for _ in 0..1 + rng.below(3) {
-                    let t = random_triple(&mut rng);
+                    let t = random_triple(&mut rng, terms);
                     if rng.below(2) == 0 {
                         triples.insert(t);
                     } else {
@@ -1307,7 +1390,7 @@ mod tests {
                 }
                 let next = commit(&mut g, &triples);
                 let fresh = build(&next, UpdatePolicy::Dynamic).unwrap();
-                violations += fresh.result_count();
+                violations += fresh.result_count() as u64;
                 for v in &mut ours {
                     *v = v.at(&next).unwrap();
                     assert_eq!(
@@ -1326,10 +1409,6 @@ mod tests {
             }
         }
         println!("{moved} updates, {validated} of {fresh_nodes} focus nodes, {violations} results");
-        assert!(moved > 3000 && violations > 5000, "{moved}, {violations}");
-        assert!(
-            validated * 10 < fresh_nodes * 9,
-            "{validated} of {fresh_nodes}"
-        );
+        [moved, validated, fresh_nodes, violations]
     }
 }

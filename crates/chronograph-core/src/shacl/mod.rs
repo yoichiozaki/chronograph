@@ -456,7 +456,8 @@ pub struct ShaclStats {
     /// (node, state) pairs visited by the dependency searches.
     pub search_steps: u64,
     /// Work units: adjacency entries (or facts of a reasoner) examined by validation and searches,
-    /// plus search steps. Budgets count these.
+    /// plus search steps; for queries every evaluation and every triple that a pattern matched until
+    /// the answer was known. Budgets count these.
     pub work: u64,
     /// Storage nodes of the result map an update copied or allocated; every other node is
     /// shared with the previous version. 0 for builds and rebuilds.
