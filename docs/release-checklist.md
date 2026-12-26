@@ -12,8 +12,8 @@ Chronograph is unreleased. Before any public package release:
    `python/README.md`; read it and the summary in `pyproject.toml` again before the upload, because a
    published version keeps them.
 2. `python scripts/verify.py --profile quick`, `--profile full` and `--profile dist` pass locally
-   (on a Windows host without the MSVC tools, `full` reports coverage as UNAVAILABLE; the CI job
-   `full profile` must then be green for the release commit).
+   (on a Windows host without the MSVC tools, `full` reports coverage as UNAVAILABLE; the CI jobs
+   `full profile` and `mutation controls` must then be green for the release commit).
 3. CI is green on every matrix entry for the release commit; record the run ID in `STATUS.md`.
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
    `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept;
@@ -39,8 +39,8 @@ Chronograph is unreleased. Before any public package release:
    `linux_aarch64`, which PyPI refuses, and need the glibc of the runner. The ones to upload have to
    be built for a `manylinux` tag, in a container of that policy.
 9. `mypy.stubtest` and `mypy --strict` green in the dist profile; every documentation example runs
-   (`tests/python/test_docs.py`); the property campaign and mutation controls green in the full
-   profile.
+   (`tests/python/test_docs.py`); the property campaign green in the full profile, and every part of
+   the mutation controls.
 10. Snapshot format: if `codec.rs` changed, either the bytes are unchanged for every content (the
     serialization tests compare encodings) or `SNAPSHOT_FORMAT_VERSION` was raised and older
     versions remain readable; `docs/format.md` updated.

@@ -76,7 +76,8 @@ other exception and any malformed expression fail the step until the license is 
 and advisories are mandatory steps: a missing tool is reported as UNAVAILABLE and fails the
 profile. The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler
 runtime, so on a Windows host without the MSVC tools coverage is UNAVAILABLE and the profile cannot
-pass locally; the CI job `full profile` runs the whole profile on Linux. The wheel has no Python
+pass locally; the CI jobs `full profile` and `mutation controls` run the whole profile on Linux
+(the first with `--no-controls`). The wheel has no Python
 runtime dependencies, so there is no Python advisory scan; development and test tools are pinned in
 `requirements-dev.txt` and `requirements-test.txt`.
 
@@ -274,9 +275,9 @@ promoted as `regression_reduction_*` tests.
 ## Mutation controls
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
-never modified), checks that the control tests, the WebAssembly protocol tests, the repository and
-replication tests, the tests of new histories and the core crate's unit tests pass there, then
-applies each mutant and requires its named test to fail:
+never modified), checks that every test binary that the mutants need passes there, then applies each
+mutant and requires its named test to fail. `--shard 2/4` runs the second of four parts, and
+`--match symbols.rs` only the mutants whose name, file or test contains the text.
 
 | Mutant | Caught by |
 |---|---|
@@ -449,9 +450,10 @@ applies each mutant and requires its named test to fail:
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.
 
-All of this takes most of an hour, in the full profile only. That each mutant still applies to the
-sources, that its test exists and that this table lists it is checked in the quick profile
-(`tests/scripts/test_mutation_controls.py`).
+All of this takes more than an hour, in the full profile only; CI runs it as four jobs of their own.
+That each mutant still applies to the sources, that its test exists and that this table lists it is
+checked in the quick profile (`tests/scripts/test_mutation_controls.py`), and so is that the four
+jobs together run every mutant (`tests/scripts/test_ci_matrix.py`).
 
 ## Python-specific checks
 
@@ -472,10 +474,10 @@ commit SHA) run for pushes to `main`, for every pull request and on manual dispa
 another branch runs nothing until a pull request is opened for it.
 
 The jobs of `ci.yml`: the quick profile, rustdoc and doc tests and release-mode tests on Ubuntu and
-Windows (MSVC); the complete full profile on Ubuntu (property campaign, mutation controls, FFI
-pass, smoke benchmark, line coverage, advisories; `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0
-are installed from their release archives after a SHA-256 check); an MSRV job (Rust 1.88.0,
-`chronograph-core`); `wasm`, which builds the real `wasm32` module and runs
+Windows (MSVC); the full profile on Ubuntu (property campaign, FFI pass, smoke benchmark, line
+coverage, advisories; `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 are installed from their
+release archives after a SHA-256 check); the mutation controls in four parts; an MSRV job (Rust
+1.88.0, `chronograph-core`); `wasm`, which builds the real `wasm32` module and runs
 `node tests/wasm/smoke.mjs` through the JavaScript wrapper on the runner's Node.js; `gpu`, which
 runs the GPU kernels' tests on Mesa's software Vulkan driver (lavapipe) with
 `CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU benchmark; and the dist profile for CPython 3.11, 3.12,

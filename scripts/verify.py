@@ -1860,7 +1860,7 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
         python_tests(r, py, outside, "FFI: ")
 
 
-def profile_full(r: Runner) -> None:
+def profile_full(r: Runner, controls: bool = True) -> None:
     profile_quick(r)
     r.run(
         "release-mode test suite (incl. full-size stress subprocesses)",
@@ -1898,7 +1898,10 @@ def profile_full(r: Runner) -> None:
         parse=campaign_counts,
         evidence=campaign,
     )
-    r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
+    if controls:
+        r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
+    else:
+        r.skip("mutation controls", "--no-controls: run scripts/mutation_controls.py as well", mandatory=False)
     ffi_pass(r)
     run_id = f"verify-smoke-{r.out_dir.name}"
     if (
@@ -1974,6 +1977,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="comma-separated CPython versions for the dist profile (default: %(default)s)",
     )
     parser.add_argument("--with-target", action="store_true", help="bench: also run the target profile")
+    parser.add_argument(
+        "--no-controls",
+        action="store_true",
+        help="full: leave out the mutation controls, which CI runs in jobs of their own",
+    )
     args = parser.parse_args(argv)
     env, note = toolchain_environment()
     print(f"[verify] toolchain: {note}")
@@ -1983,7 +1991,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.profile == "dist":
         profile_dist(runner, [p for p in args.pythons.split(",") if p])
     elif args.profile == "full":
-        profile_full(runner)
+        profile_full(runner, controls=not args.no_controls)
     else:
         profile_bench(runner, args.with_target)
     return runner.finish()

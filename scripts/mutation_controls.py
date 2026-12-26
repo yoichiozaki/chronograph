@@ -13,13 +13,18 @@ one mutant to show that the campaign detects it and writes a minimized failure r
 
 POSIX:       python3 scripts/mutation_controls.py
 PowerShell:  python scripts\\mutation_controls.py
+
+``--shard 2/4`` runs the second of four parts, as the jobs of CI do, and ``--match sparql`` only the
+mutations whose name, file or test contains the text.
 """
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,9 +45,13 @@ class Mutation:
     package: str = "chronograph-core"
     target: str = "controls"
 
+    def binary(self) -> list[str]:
+        """The command that runs every test of the test binary."""
+        target = ["--lib"] if self.target == "lib" else ["--test", self.target]
+        return ["cargo", "test", "--locked", "-p", self.package, *target]
+
     def command(self) -> list[str]:
-        binary = ["--lib"] if self.target == "lib" else ["--test", self.target]
-        return ["cargo", "test", "--locked", "-p", self.package, *binary, "--", "--exact", self.test]
+        return [*self.binary(), "--", "--exact", self.test]
 
 
 SSSP = "crates/chronograph-core/src/sssp.rs"
@@ -1446,78 +1455,58 @@ def failed(output: str, test: str) -> bool:
     return f"test {test} ... FAILED" in output
 
 
-def main() -> int:
+def selected(shard: str = "1/1", match: str = "") -> list[int]:
+    """The indexes of the mutations of part ``K/N`` whose name, file or test contains ``match``."""
+    part, _, parts = shard.partition("/")
+    k, n = int(part), int(parts)
+    if not 1 <= k <= n:
+        raise ValueError(f"no part {k} of {n}")
+    return [
+        i
+        for i, m in enumerate(MUTATIONS)
+        if i % n == k - 1 and any(match.lower() in text.lower() for text in (m.name, m.file, m.test))
+    ]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deliberate defects that one named test each must catch.")
+    parser.add_argument("--shard", default="1/1", metavar="K/N", help="only part K of N (default: %(default)s)")
+    parser.add_argument("--match", default="", metavar="TEXT", help="only names, files and tests that contain TEXT")
+    args = parser.parse_args(argv)
+    try:
+        chosen = selected(args.shard, args.match)
+    except ValueError as e:
+        parser.error(f"--shard {args.shard}: {e}")
+    if not chosen:
+        parser.error("no mutation is selected")
     env, note = verify.toolchain_environment()
     runner = verify.Runner("mutation-controls", env, note)
     tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
     try:
-        return run_mutants(runner, env, tmp)
+        return run_mutants(runner, env, tmp, chosen)
     finally:
         verify.remove_temp(tmp)
 
 
-def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
+def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: Sequence[int]) -> int:
     copy_sources(tmp)
     runner.extra["disposable_copy"] = str(tmp)
+    runner.extra["selected"] = f"{len(chosen)} of {len(MUTATIONS)}"
     env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"))
-    base = runner.run(
-        "baseline: control tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "controls"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_wasm = runner.run(
-        "baseline: WebAssembly protocol tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-wasm", "--lib"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_remote = runner.run(
-        "baseline: replication tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "remote"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_repository = runner.run(
-        "baseline: repository tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "repository"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_history = runner.run(
-        "baseline: tests of new histories pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "without_history"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_datalog = runner.run(
-        "baseline: Datalog tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "datalog"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_shacl = runner.run(
-        "baseline: SHACL tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "shacl"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_lib = runner.run(
-        "baseline: core unit tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
+    binaries = {(m.package, m.target): m.binary() for m in (MUTATIONS[i] for i in chosen)}
+    runner.extra["baselines"] = {
+        f"{package} {target}": runner.run(
+            f"baseline: tests of {package} ({target}) pass on the unmodified copy",
+            command,
+            cwd=tmp,
+            env=env,
+            parse=verify.cargo_test_counts,
+        ).status
+        for (package, target), command in binaries.items()
+    }
     results = []
-    for i, m in enumerate(MUTATIONS):
+    for i in chosen:
+        m = MUTATIONS[i]
         path = tmp / m.file
         original = path.read_text(encoding="utf-8").replace("\r\n", "\n")
         if original.count(m.old) != 1:
@@ -1570,14 +1559,6 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         finally:
             path.write_text(original, encoding="utf-8")
     runner.extra["mutations"] = results
-    runner.extra["baseline"] = base.status
-    runner.extra["baseline_wasm"] = base_wasm.status
-    runner.extra["baseline_remote"] = base_remote.status
-    runner.extra["baseline_repository"] = base_repository.status
-    runner.extra["baseline_history"] = base_history.status
-    runner.extra["baseline_datalog"] = base_datalog.status
-    runner.extra["baseline_shacl"] = base_shacl.status
-    runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 
 

@@ -60,11 +60,9 @@ jobs:
   full:
     # The local development host (Windows, windows-gnu Rust) cannot instrument for coverage,
     # so the complete `full` profile also runs here.
-    name: full profile (ubuntu-latest; campaign, mutation controls, coverage, advisories)
+    name: full profile (ubuntu-latest; campaign, coverage, advisories)
     runs-on: ubuntu-latest
-    # 52 minutes with 81 mutation controls (2026-12-22); the 0.5 features raised that to 111
-    # controls and longer suites, which passed 60 minutes.
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       LLVM_COV_VERSION: "0.9.4"
       LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
@@ -101,8 +99,8 @@ jobs:
           install -m 0755 "${audit}/cargo-audit" "$HOME/.cargo/bin/cargo-audit"
           cargo llvm-cov --version
           cargo audit --version
-      - name: Full profile
-        run: python scripts/verify.py --profile full
+      - name: Full profile (the mutation controls are the job below)
+        run: python scripts/verify.py --profile full --no-controls
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -110,6 +108,33 @@ jobs:
           path: |
             build/evidence
             build/bench
+          if-no-files-found: warn
+
+  controls:
+    # Every control builds the library anew, about half a minute each: too many for one job.
+    name: mutation controls (part ${{ matrix.part }} of 4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: Every deliberate defect is caught by its test
+        run: python scripts/mutation_controls.py --shard ${{ matrix.part }}/4
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-controls-${{ matrix.part }}
+          path: build/evidence
           if-no-files-found: warn
 
   msrv:

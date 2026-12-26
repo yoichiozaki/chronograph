@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import mutation_controls
 import verify
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +100,19 @@ class WheelMatrix(unittest.TestCase):
         )
         assert listed, "the `macos` job lost its list of interpreters"
         self.assertLessEqual({v for _, v in macos_legs(self.macos["macos"])}, set(listed.group(1).split()))
+
+
+class Controls(unittest.TestCase):
+    def test_the_parts_run_every_mutation_once(self) -> None:
+        ci = jobs("ci.yml")
+        self.assertIn("python scripts/verify.py --profile full --no-controls", commands(ci["full"]))
+        parts = re.search(r"^        part: \[(.*)\]$", ci["controls"], re.MULTILINE)
+        shard = re.search(
+            r"mutation_controls\.py --shard \$\{\{ matrix\.part \}\}/(\d+)$", ci["controls"], re.MULTILINE
+        )
+        assert parts and shard, "the `controls` job lost its parts or its command"
+        chosen = [i for part in flow_list(parts[1]) for i in mutation_controls.selected(f"{part}/{shard[1]}")]
+        self.assertEqual(sorted(chosen), list(range(len(mutation_controls.MUTATIONS))))
 
 
 class Site(unittest.TestCase):
