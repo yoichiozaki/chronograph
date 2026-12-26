@@ -8,9 +8,14 @@
 // console error, a failed request or a request that leaves the local server: the site must work
 // offline. No scripts/verify.py profile runs these checks; the Pages workflow does, before
 // deploying (see docs/verification.md).
+//
+// The browser, some ten processes and half a gigabyte, ends with its check, however that ends. It
+// is asked to close (Browser.close), and what is left of it is killed: after the checks, whether they
+// pass, fail or throw, after a signal, and at an exit from anywhere else. When this process is
+// killed itself, the pipe between the two breaks, at which the browser closes as well.
 
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve, sep } from "node:path";
@@ -29,6 +34,7 @@ const TYPES = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
 };
+const PROFILE = join(tmpdir(), "chronograph site browser ");
 const KEYS = { " ": 32, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, ArrowUp: 38, End: 35, Enter: 13, Escape: 27, Home: 36, PageDown: 34, PageUp: 33, Tab: 9 };
 
 function browserPath() {
@@ -77,6 +83,7 @@ class Cdp {
     this.next = 1;
     this.pending = new Map();
     this.handlers = new Map();
+    this.ws.addEventListener("close", () => this.abandon("the browser is gone"));
     this.ws.addEventListener("message", (event) => {
       const msg = JSON.parse(event.data);
       if (msg.id && this.pending.has(msg.id)) {
@@ -97,7 +104,14 @@ class Cdp {
     });
   }
 
+  /** Fails every command that waits for a reply, for none will come. */
+  abandon(reason) {
+    for (const { fail } of this.pending.values()) fail(new Error(reason));
+    this.pending.clear();
+  }
+
   send(method, params = {}) {
+    if (this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error(`${method}: the browser is gone`));
     const id = this.next++;
     this.ws.send(JSON.stringify({ id, method, params }));
     return new Promise((ok, fail) => this.pending.set(id, { ok, fail }));
@@ -106,6 +120,64 @@ class Cdp {
   on(method, fn) {
     this.handlers.set(method, [...(this.handlers.get(method) ?? []), fn]);
   }
+}
+
+/** Removes the profiles that earlier checks left because their browser still held them. */
+function sweep() {
+  for (const name of readdirSync(tmpdir())) {
+    const path = join(tmpdir(), name);
+    try {
+      if (path.startsWith(PROFILE) && Date.now() - statSync(path).mtimeMs > 3600e3) rmSync(path, { recursive: true, force: true });
+    } catch {
+      // Another check was faster.
+    }
+  }
+}
+
+/** Starts the browser with DevTools on a port of its own and on a pipe. The pipe breaks when this
+ * process ends, and then the browser closes. `detached` makes a process group for `kill`, and on
+ * Windows it keeps the browser out of the job object that would end it with Node, but by force: its
+ * children can take minutes to notice that.
+ *
+ * @returns {{profile: string, close: () => Promise<void>, closeNow: () => void}} its profile
+ *   directory; both functions ask the browser to close and kill what is left of it soon after */
+function launch(path, flags) {
+  sweep();
+  const profile = mkdtempSync(PROFILE);
+  const proc = spawn(path, ["--headless=new", "--remote-debugging-port=0", "--remote-debugging-pipe", `--user-data-dir=${profile}`, ...flags, "about:blank"], {
+    stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
+    detached: true,
+  });
+  const [commands, replies] = proc.stdio.slice(3);
+  for (const pipe of [commands, replies]) pipe.on("error", () => {}); // it broke: the browser has ended
+  replies.resume();
+  const closed = new Promise((ok) => replies.on("close", ok));
+  const ended = new Promise((ok) => proc.on("exit", ok));
+  const running = () => proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null;
+  const ask = () => running() && commands.write(`${JSON.stringify({ id: 1, method: "Browser.close" })}\0`);
+  const kill = () => {
+    try {
+      if (running() && process.platform === "win32") spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+      else if (running()) process.kill(-proc.pid, "SIGKILL");
+      rmSync(profile, { recursive: true, force: true });
+    } catch {
+      // It ended in between, or still holds its profile: see sweep.
+    }
+  };
+  const close = async () => {
+    if (ask()) {
+      // The browser closes within some 50 ms. Windows can need much longer to take its processes down.
+      await Promise.race([closed, sleep(3000)]);
+      await Promise.race([ended, sleep(500)]);
+    }
+    kill();
+  };
+  // In an exit handler nothing can be awaited, but what is written goes out.
+  const closeNow = () => {
+    if (ask()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    kill();
+  };
+  return { profile, close, closeNow };
 }
 
 async function pageTarget(port) {
@@ -175,26 +247,6 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     console.error(`error: ${site} is not a built site (run scripts/build_site.py first)`);
     process.exit(1);
   }
-  const { server, requests, missing, port } = await serve(site);
-  const profile = mkdtempSync(join(tmpdir(), "chronograph site browser "));
-  const proc = spawn(
-    browser,
-    [
-      "--headless=new",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--disable-background-networking",
-      "--disable-component-update",
-      `--window-size=${size.join(",")}`,
-      ...flags,
-      ...(process.env.CHRONOGRAPH_BROWSER_FLAGS ?? "").split(" ").filter(Boolean),
-      "about:blank",
-    ],
-    { stdio: "ignore" },
-  );
   const problems = [];
   let checks = 0;
   const check = (label, ok, detail = "") => {
@@ -205,9 +257,32 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
       console.log(`not ok - ${label}${detail ? `: ${detail}` : ""}`);
     }
   };
+  // What goes wrong outside `body` counts as well, and the checks still come to their end.
+  for (const event of ["uncaughtException", "unhandledRejection"]) process.on(event, (e) => check("no error outside the checks", false, String(e?.stack ?? e)));
 
+  const { server, requests, missing, port } = await serve(site);
+  const { profile, close, closeNow } = launch(browser, [
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-component-update",
+    `--window-size=${size.join(",")}`,
+    ...flags,
+    ...(process.env.CHRONOGRAPH_BROWSER_FLAGS ?? "").split(" ").filter(Boolean),
+  ]);
+  process.on("exit", closeNow);
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.once(signal, async () => {
+      console.log(`not ok - stopped by ${signal}`);
+      await close();
+      process.exit(1);
+    });
+  }
+
+  let cdp;
   try {
-    const cdp = new Cdp(await pageTarget(await devtoolsPort(profile)));
+    cdp = new Cdp(await pageTarget(await devtoolsPort(profile)));
     await cdp.open();
     const offsite = [], failed = [], errors = [];
     cdp.on("Network.requestWillBeSent", ({ request }) => {
@@ -225,7 +300,8 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     cdp.on("Log.entryAdded", ({ entry }) => {
       if (entry.level === "error") errors.push(entry.text);
     });
-    await Promise.all([cdp.send("Network.enable"), cdp.send("Runtime.enable"), cdp.send("Log.enable"), cdp.send("Page.enable")]);
+    cdp.on("Inspector.targetCrashed", () => cdp.abandon("the page crashed"));
+    await Promise.all(["Network", "Runtime", "Log", "Page", "Inspector"].map((domain) => cdp.send(`${domain}.enable`)));
     const evaluate = async (expression) => {
       const out = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
       if (out.exceptionDetails) throw new Error(`${expression}: ${out.exceptionDetails.exception?.description ?? out.exceptionDetails.text}`);
@@ -271,17 +347,12 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     check("no request failed", failed.length + missing.length === 0, [...failed, ...missing.map((path) => `404 ${path}`)].join(", "));
     check("no script error", errors.length === 0, errors.join(" | "));
   } catch (e) {
-    problems.push(String(e?.stack ?? e));
-    console.log(`not ok - ${e?.message ?? e}`);
+    check("the checks come to their end", false, String(e?.stack ?? e));
   } finally {
-    proc.kill();
+    cdp?.pending.clear(); // nobody waits for these
+    await close();
+    process.off("exit", closeNow);
     server.close();
-    await sleep(300);
-    try {
-      rmSync(profile, { recursive: true, force: true });
-    } catch {
-      // the browser may still hold its profile for a moment
-    }
   }
   console.log(problems.length ? `${problems.length} of ${checks} checks failed` : `${checks} browser checks passed`);
   process.exit(problems.length ? 1 : 0);

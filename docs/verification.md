@@ -112,7 +112,9 @@ they share in `tests/site/browser.mjs`) need a Chrome, Edge or Chromium. The Pag
 of every pull request and on the one it is about to deploy, with the runner's Chrome (`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing
 browser fails instead of skipping), after the playback logic on the report it has just computed.
 `CHRONOGRAPH_BROWSER_FLAGS` adds command-line flags of the browser: with `--disable-gpu` the
-processor draws, as on the runner, which has no graphics card. Locally they run by hand:
+processor draws, as on the runner, which has no graphics card. An error outside the checks counts as
+a failed check, and the browser ends with its check however that ends, also when somebody stops it.
+Locally they run by hand:
 
 ```bash
 rustup target add wasm32-unknown-unknown
