@@ -221,16 +221,18 @@ assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] =
   well (`sh:declare` with `sh:prefix` and `sh:namespace`), and those that the query itself declares.
 - **What a query sees** is the [data graph](#the-data-graph) as its default graph. There are no named
   graphs, so `GRAPH` finds nothing, whatever `graph` selects.
-- **Results.** Every solution of a `SELECT` query is a violation, equal ones too, and so is every value
-  node for which an `ASK` query is false. A solution can say more about its result: `?value` is the
-  value (otherwise that is the focus node for a node shape, and none for a property shape), `?path` the
-  path if it is an IRI, and `?message` the message. Without it the messages are those of the constraint
+- **Results.** Every value node for which an `ASK` query is false gives a result with this value, and
+  every solution of a `SELECT` query gives one, equal ones too. A solution can say more about its result:
+  `?value` is the value (without it that is the focus node for a node shape, and nothing for a property
+  shape), `?path` the path if it is an IRI, and `?message` the message. Otherwise the messages are those
+  of the constraint
   or the validator, else those of the component, else those of the shape. In all of them `{?name}` and
   `{$name}` stand for the values of the solution and of the parameters. `?failure` with the value true
   is no result but an error of the validation, `InvalidValueError`.
-- **Components.** The one or more values of a single parameter are a constraint each; with several
-  parameters a shape has at most one value for each of them. The constraints that a declaration has as
-  a property shape (`sh:nodeKind` above) hold for the values that shapes give. `sh:nodeValidator` and
+- **Components.** If a component has one parameter, each value that a shape gives it is a constraint.
+  With several parameters a shape has at most one value for each, and all together are one constraint.
+  The declaration of a parameter is a property shape, whose constraints (`sh:nodeKind` above) hold for
+  these values. `sh:nodeValidator` and
   `sh:propertyValidator` have `SELECT` queries for one kind of shape, and `sh:validator` has an `ASK`
   query for the kind without one. If there are several validators for a kind, the first one by node ID
   counts; without any the constraint is ignored, as the Recommendation says. A shape needs something
@@ -281,7 +283,8 @@ try:
         ex:Loses sh:not ex:Wins .
     """)
 except cg.InvalidValueError as error:
-    assert "recursive through <http://www.w3.org/ns/shacl#not> (http://example.org/Loses -> " in str(error)
+    why = str(error)
+assert "recursive through <http://www.w3.org/ns/shacl#not> (http://example.org/Loses -> " in why
 ```
 
 - **Negation ends it.** On a cycle through `sh:not`, `sh:xone`, `sh:qualifiedMaxCount` or
