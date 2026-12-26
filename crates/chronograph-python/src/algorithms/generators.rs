@@ -3,18 +3,23 @@
 
 use chronograph_core as core;
 use core::algorithms::generators as make;
+use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use super::{Out, ToPy, snapshot_result};
-use crate::{IntoPyResult, PySnapshot};
+use crate::{IntoPyResult, PySnapshot, arg};
 
 macro_rules! sized {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
         #[pyfunction]
         #[pyo3(signature = (n, *, directed = false))]
-        fn $name(py: Python<'_>, n: usize, directed: bool) -> PyResult<PySnapshot> {
+        fn $name(
+            py: Python<'_>,
+            #[pyo3(from_py_with = arg::n)] n: usize,
+            directed: bool,
+        ) -> PyResult<PySnapshot> {
             Ok(snapshot_result(py.detach(move || make::$name(n, directed)).py()?))
         }
     };
@@ -24,7 +29,10 @@ macro_rules! fixed {
     ($(#[$doc:meta])* $name:ident ($($arg:ident: $t:ty),*)) => {
         $(#[$doc])*
         #[pyfunction]
-        fn $name(py: Python<'_>, $($arg: $t),*) -> PyResult<PySnapshot> {
+        fn $name(
+            py: Python<'_>,
+            $(#[pyo3(from_py_with = arg::$arg)] $arg: $t),*
+        ) -> PyResult<PySnapshot> {
             Ok(snapshot_result(py.detach(move || make::$name($($arg),*)).py()?))
         }
     };
@@ -123,7 +131,7 @@ fixed!(
 #[pyfunction]
 #[pyo3(signature = (*sizes))]
 fn complete_multipartite_graph(py: Python<'_>, sizes: &Bound<'_, PyTuple>) -> PyResult<PySnapshot> {
-    let sizes: Vec<usize> = sizes.extract()?;
+    let sizes: Vec<usize> = arg::sizes(sizes)?;
     Ok(snapshot_result(
         py.detach(move || make::complete_multipartite_graph(&sizes))
             .py()?,
@@ -141,8 +149,12 @@ fn collect<'py, T>(
 
 /// The circulant graph joining ``i`` to ``i +- o (mod n)`` for every offset ``o``.
 #[pyfunction]
-fn circulant_graph(py: Python<'_>, n: usize, offsets: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
-    let offsets: Vec<usize> = collect(offsets, |x| x.extract())?;
+fn circulant_graph(
+    py: Python<'_>,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    offsets: &Bound<'_, PyAny>,
+) -> PyResult<PySnapshot> {
+    let offsets: Vec<usize> = collect(offsets, |x| arg::read(x, &"an item of offsets"))?;
     Ok(snapshot_result(
         py.detach(move || make::circulant_graph(n, &offsets)).py()?,
     ))
@@ -168,9 +180,9 @@ fn karate_club_mr_hi(py: Python<'_>) -> Out<'_> {
 #[pyo3(signature = (n, p, *, seed = 0, directed = false))]
 fn gnp_random_graph(
     py: Python<'_>,
-    n: usize,
-    p: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::p)] p: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     directed: bool,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
@@ -184,9 +196,9 @@ fn gnp_random_graph(
 #[pyo3(signature = (n, m, *, seed = 0, directed = false))]
 fn gnm_random_graph(
     py: Python<'_>,
-    n: usize,
-    m: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::m)] m: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     directed: bool,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
@@ -198,7 +210,12 @@ fn gnm_random_graph(
 /// Barabasi-Albert preferential attachment.
 #[pyfunction]
 #[pyo3(signature = (n, m, *, seed = 0))]
-fn barabasi_albert_graph(py: Python<'_>, n: usize, m: usize, seed: u64) -> PyResult<PySnapshot> {
+fn barabasi_albert_graph(
+    py: Python<'_>,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::m)] m: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::barabasi_albert_graph(n, m, seed))
             .py()?,
@@ -211,10 +228,10 @@ fn barabasi_albert_graph(py: Python<'_>, n: usize, m: usize, seed: u64) -> PyRes
 #[pyo3(signature = (n, m, p, *, seed = 0))]
 fn powerlaw_cluster_graph(
     py: Python<'_>,
-    n: usize,
-    m: usize,
-    p: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::m)] m: usize,
+    #[pyo3(from_py_with = arg::p)] p: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::powerlaw_cluster_graph(n, m, p, seed))
@@ -227,10 +244,10 @@ fn powerlaw_cluster_graph(
 #[pyo3(signature = (n, k, p, *, seed = 0))]
 fn watts_strogatz_graph(
     py: Python<'_>,
-    n: usize,
-    k: usize,
-    p: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::k)] k: usize,
+    #[pyo3(from_py_with = arg::p)] p: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::watts_strogatz_graph(n, k, p, seed))
@@ -243,10 +260,10 @@ fn watts_strogatz_graph(
 #[pyo3(signature = (n, k, p, *, seed = 0))]
 fn newman_watts_strogatz_graph(
     py: Python<'_>,
-    n: usize,
-    k: usize,
-    p: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::k)] k: usize,
+    #[pyo3(from_py_with = arg::p)] p: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::newman_watts_strogatz_graph(n, k, p, seed))
@@ -257,7 +274,12 @@ fn newman_watts_strogatz_graph(
 /// A random ``d``-regular graph on ``n`` nodes, all of them (almost exactly) equally likely.
 #[pyfunction]
 #[pyo3(signature = (d, n, *, seed = 0))]
-fn random_regular_graph(py: Python<'_>, d: usize, n: usize, seed: u64) -> PyResult<PySnapshot> {
+fn random_regular_graph(
+    py: Python<'_>,
+    #[pyo3(from_py_with = arg::d)] d: usize,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::random_regular_graph(d, n, seed))
             .py()?,
@@ -271,11 +293,13 @@ fn stochastic_block_model(
     py: Python<'_>,
     sizes: &Bound<'_, PyAny>,
     p: &Bound<'_, PyAny>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     directed: bool,
 ) -> PyResult<PySnapshot> {
-    let sizes: Vec<usize> = collect(sizes, |x| x.extract())?;
-    let p: Vec<Vec<f64>> = collect(p, |row| collect(row, |x| x.extract()))?;
+    let sizes: Vec<usize> = collect(sizes, |x| arg::read(x, &"an item of sizes"))?;
+    let p: Vec<Vec<f64>> = collect(p, |row| {
+        collect(row, |x| arg::read(x, &"a probability in p"))
+    })?;
     Ok(snapshot_result(
         py.detach(move || make::stochastic_block_model(&sizes, &p, seed, directed))
             .py()?,
@@ -287,11 +311,11 @@ fn stochastic_block_model(
 #[pyo3(signature = (l, k, p_in, p_out, *, seed = 0))]
 fn planted_partition_graph(
     py: Python<'_>,
-    l: usize,
-    k: usize,
-    p_in: f64,
-    p_out: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::l)] l: usize,
+    #[pyo3(from_py_with = arg::k)] k: usize,
+    #[pyo3(from_py_with = arg::p_in)] p_in: f64,
+    #[pyo3(from_py_with = arg::p_out)] p_out: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::planted_partition_graph(l, k, p_in, p_out, seed))
@@ -304,9 +328,9 @@ fn planted_partition_graph(
 #[pyo3(signature = (n, radius, *, seed = 0))]
 fn random_geometric_graph(
     py: Python<'_>,
-    n: usize,
-    radius: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::radius)] radius: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::random_geometric_graph(n, radius, seed))
@@ -317,7 +341,11 @@ fn random_geometric_graph(
 /// A random tournament on ``n`` nodes.
 #[pyfunction]
 #[pyo3(signature = (n, *, seed = 0))]
-fn random_tournament(py: Python<'_>, n: usize, seed: u64) -> PyResult<PySnapshot> {
+fn random_tournament(
+    py: Python<'_>,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::random_tournament(n, seed)).py()?,
     ))
@@ -326,24 +354,31 @@ fn random_tournament(py: Python<'_>, n: usize, seed: u64) -> PyResult<PySnapshot
 /// A uniformly random labeled tree (random Prufer sequence).
 #[pyfunction]
 #[pyo3(signature = (n, *, seed = 0))]
-fn random_labeled_tree(py: Python<'_>, n: usize, seed: u64) -> PyResult<PySnapshot> {
+fn random_labeled_tree(
+    py: Python<'_>,
+    #[pyo3(from_py_with = arg::n)] n: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+) -> PyResult<PySnapshot> {
     Ok(snapshot_result(
         py.detach(move || make::random_labeled_tree(n, seed)).py()?,
     ))
 }
 
-/// Degrees from a Python sequence; `None` if some degree is negative.
-fn degrees(sequence: Vec<i64>) -> Option<Vec<usize>> {
-    sequence
-        .into_iter()
-        .map(|d| usize::try_from(d).ok())
-        .collect()
+/// Degrees from a Python iterable; `None` if some int among them is no degree of any graph
+/// (negative, or beyond the largest graph).
+fn degrees(py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
+    let degrees = collect(sequence, |x| match arg::read::<usize>(x, &"a degree") {
+        Ok(d) => Ok(Some(d)),
+        Err(e) if e.is_instance_of::<PyOverflowError>(py) => Ok(None),
+        Err(e) => Err(e),
+    })?;
+    Ok(degrees.into_iter().collect())
 }
 
 /// A graph with the given degree sequence (Havel-Hakimi).
 #[pyfunction]
 fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
-    let degrees = degrees(collect(degree_sequence, |x| x.extract())?)
+    let degrees = degrees(py, degree_sequence)?
         .ok_or_else(|| core::Error::InvalidArgument("the degree sequence is not graphical".into()));
     let degrees = degrees.py()?;
     Ok(snapshot_result(
@@ -354,7 +389,7 @@ fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyR
 /// Whether a degree sequence is realizable by a simple graph (Erdos-Gallai).
 #[pyfunction]
 fn is_graphical(py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(match degrees(collect(sequence, |x| x.extract())?) {
+    Ok(match degrees(py, sequence)? {
         Some(d) => py.detach(move || make::is_graphical(&d)),
         None => false,
     })

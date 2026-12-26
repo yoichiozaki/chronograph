@@ -43,6 +43,9 @@ to:
   variable. `None` means no bound. The default is `(0, None)`, as in SciPy's `linprog`.
 
 Numbers are `int`s of any size, finite `float`s (their exact binary value) or `Fraction`s.
+Generators serve as well as lists: each row, pair and coefficient is converted before the next one
+is asked for, so a generator may fill one list or dict again and again.
+
 The result is a `LinearProgramResult`:
 
 | Attribute | Optimal | Infeasible | Unbounded |
@@ -55,7 +58,10 @@ The result is a `LinearProgramResult`:
 | `ray` | `[]` | `[]` | a direction of unbounded improvement |
 | `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs` | | |
 
-Every number is a `Fraction`. The dual value of a constraint is the rate at which the optimal
+Every number is a `Fraction`. The lists are new on every access, so changing one never changes the
+result; keep one in a variable when a loop reads it.
+
+The dual value of a constraint is the rate at which the optimal
 objective changes with its right-hand side. A `<=` row has a dual of the objective's sign when
 maximizing (nonnegative) and of the opposite sign when minimizing (nonpositive), and a `>=` row
 the reverse. A reduced cost is the variable's cost minus the duals' combination of its column:
@@ -121,14 +127,15 @@ bits and otherwise as 32-bit limbs (schoolbook multiplication, Knuth's algorithm
 division, Euclid's algorithm finished by Stein's binary algorithm for the gcd), and
 `chronograph_core::Rational`, a fraction in lowest terms with fast paths for 64- and 128-bit
 values. Python integers cross the boundary as bytes, so they are not subject to Python's
-4,300-digit conversion limit.
+4,300-digit conversion limit. That limit still applies to `str(result.objective)`; the `repr` of a
+result gives the size of a number of more than 256 bits, not its digits.
 
 ## Multicommodity flows
 
 `multicommodity_flow(snapshot, commodities, *, objective="max_total", cost="cost")` routes
 several commodities through the same capacities: the edge weights. An undirected edge's
 capacity is shared by both directions, and every edge's by all commodities. `commodities` lists
-`(source, sink)` or `(source, sink, demand)` tuples.
+`(source, sink)` or `(source, sink, demand)` tuples (from a generator too, as above).
 
 | `objective` | Optimizes | Demands |
 |---|---|---|
@@ -147,6 +154,8 @@ The result is a `MulticommodityFlowResult`:
 - `bound`: what the certificate proves, equal to `value` when optimal;
 - `stats`: `rounds`, `exact_rounds`, `columns` (paths generated), `rows` (of the final master
   problem), `float_pivots` and `exact_pivots`.
+
+As for linear programs, the lists and dicts are new on every access.
 
 ```python
 g = cg.Graph(directed=False)

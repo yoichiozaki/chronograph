@@ -13,6 +13,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import chronograph as cg
 
@@ -108,6 +109,34 @@ class ConstellationExample(unittest.TestCase):
         self.assertEqual((table.cut, table.longer), (2, 2))
         table.look(60, gone, cg.sssp(gone, "A"), cities[1:])
         self.assertEqual((table.cut, table.longer, table.asked), (2, 2, 10))
+
+    def test_the_storms_start_from_the_middle_of_a_run_of_any_length(self) -> None:
+        """However many histories a run goes through (one per step here, instead of one per 10 s), the
+        version of its middle is the one that a replay of the events up to then gives."""
+        now, versions = model.launch(self.net), {}
+        graph, stream = now.branch(), self.net.events()
+        for step in range(1, 15):
+            for event in next(stream):
+                now = model.apply(graph, event)
+            versions[step] = now
+        kept = model.version_at(versions[3].timestamp or 0, versions[9], versions[1])
+        self.assertEqual(kept.content_digest(), versions[3].content_digest())
+        for seconds, stretch in ((4, 1), (5, 1), (5, 2), (7, 3), (6, 40)):
+            cities = [c for c in self.net.cities if c.name != "Tokyo"]
+            expected = [
+                f"  {share} % {lost:6} {extra:8.1f} ms"
+                for share, lost, extra in model.storms(versions[2 * seconds], self.net.satellites, "Tokyo", cities)
+            ]
+            out = io.StringIO()
+            with (
+                self.subTest(seconds=seconds, stretch=stretch),
+                mock.patch.object(model, "STRETCH", stretch * model.STEP),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertEqual(model.main(["--seconds", str(seconds)]), 0)
+            text = out.getvalue().splitlines()
+            self.assertIn(f"at {seconds / 2:g} s, ", text[-6])
+            self.assertEqual(text[-5:], expected)
 
     def test_the_command_line_reports_what_it_ran(self) -> None:
         out = io.StringIO()

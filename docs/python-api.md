@@ -641,7 +641,7 @@ assert done.value() == "4" and done.counters.edges_created == 1 and work.weight(
 | Member | Description |
 |---|---|
 | `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
-| `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column; the single value. |
+| `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column (`NotFoundError` for another name); the single value (`InvalidValueError` unless there is one row and one column). |
 | `execute(graph, text, params=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
 | `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
@@ -669,7 +669,7 @@ assert (feed.added.rows, feed.removed.rows) == (((3,),), ((0,),))
 | Member | Description |
 |---|---|
 | `standing_query(snapshot, text, params=None, *, policy="conservative")` | Evaluate a query as a standing query (errors like `query`). |
-| `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version); its columns; its row count; the query. |
+| `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version, made anew on every access if it holds lists or dicts); its columns; its row count; the query. |
 | `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
 | `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
 | `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
@@ -797,7 +797,7 @@ assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") i
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
 | `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
-| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column; the only value; the JSON results format; one dict per row. |
+| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); the JSON results format; one dict per row. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
 | `sparql.to_json(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format. |
 
@@ -909,7 +909,7 @@ matching built-in exception:
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, an integer argument outside its native range (`k_core(k)`, `local_index(..., radius=...)`), distance or size overflow, too many IDs, RDF canonicalization past its work limit | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
@@ -953,7 +953,9 @@ def follow(paths: cg.Paths, target: cg.Snapshot, policy: Policy) -> PathsStats:
 ```
 
 `examples/typed_consumer.py` is checked with `mypy --strict` against the installed wheel in CI,
-and `mypy.stubtest` compares the stubs with the compiled module.
+and `mypy.stubtest` compares the stubs with the compiled module. The annotations of the functions,
+methods and properties that are written in Python also resolve at run time
+(`typing.get_type_hints`), with or without NetworkX.
 
 ## Threads and the GIL
 

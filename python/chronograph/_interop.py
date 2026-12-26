@@ -8,20 +8,37 @@ from __future__ import annotations
 
 import os
 import secrets
+import types
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
 from chronograph._native import Graph, Snapshot
-
-if TYPE_CHECKING:
-    import networkx as nx
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
 #: The node type of a NetworkX graph, which ``from_networkx``'s ``node_id`` converts.
 _Node = TypeVar("_Node", bound=Hashable)
+
+
+@runtime_checkable
+class _NetworkXGraph(Protocol[_Node]):
+    """What :func:`from_networkx` needs of a graph."""
+
+    nodes: Any
+    edges: Any
+
+    def is_directed(self) -> bool: ...
+    def is_multigraph(self) -> bool: ...
+
+
+if TYPE_CHECKING:
+    import networkx as nx
+else:
+    # What the annotations mean at run time (typing.get_type_hints): NetworkX is optional, and only
+    # its stubs have generic classes.
+    nx = types.SimpleNamespace(Graph=_NetworkXGraph)
 
 #: Edges per native batch of the importers (read at each call).
 _CHUNK = 1_000_000
@@ -146,6 +163,14 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
     return out
 
 
+def _require_snapshot(value: object) -> None:
+    """TypeError unless ``value`` is a snapshot: other objects have methods of the same names (an
+    ``int`` has ``to_bytes``)."""
+    if not isinstance(value, Snapshot):
+        hint = " (commit() returns the snapshot of a workspace)" if isinstance(value, Graph) else ""
+        raise TypeError(f"snapshot must be a Snapshot, not {type(value).__name__}{hint}")
+
+
 def from_edges(
     edges: Iterable[Sequence[Any]],
     *,
@@ -266,6 +291,9 @@ def from_networkx(
     ``MultiGraph`` or ``MultiDiGraph`` becomes a multigraph whose parallel edges keep their keys
     (converted with ``str``).
     """
+    # hasattr, unlike isinstance and the protocol, also finds what a proxy forwards.
+    if not all(hasattr(graph, name) for name in ("nodes", "edges", "is_directed", "is_multigraph")):
+        raise TypeError(f"graph must be a NetworkX graph, not {type(graph).__name__}")
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
@@ -318,6 +346,7 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
     nodes, edges and attributes; weights are stored in the ``weight`` edge attribute
     (``weight=None`` leaves them out). :class:`~chronograph.InvalidValueError` if an edge has an
     attribute with the same name as ``weight``. Requires ``networkx``."""
+    _require_snapshot(snapshot)
     try:
         import networkx as nx
     except ImportError as exc:  # pragma: no cover - exercised only without networkx
@@ -368,6 +397,7 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
     """Writes ``snapshot.to_bytes()`` to ``path`` atomically: the data goes to a new temporary
     file in the same directory (created with the default permissions), is flushed to disk and
     then replaces ``path``, so readers never observe a partially written file."""
+    _require_snapshot(snapshot)
     target = Path(path)
     data = snapshot.to_bytes()
     tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")

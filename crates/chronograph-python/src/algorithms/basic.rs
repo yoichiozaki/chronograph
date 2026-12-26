@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, opt_id, refs};
-use crate::{IntoPyResult, PySnapshot, check_id, exc, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, type_name};
 
 // ---------------------------------------------------------------------------------------------
 // Traversal
@@ -24,7 +24,7 @@ fn bfs_edges<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     reverse: bool,
-    depth_limit: Option<usize>,
+    #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     py.detach(move || alg::bfs_edges(&g, &s, reverse, depth_limit))
@@ -53,7 +53,7 @@ fn bfs_predecessors<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
-    depth_limit: Option<usize>,
+    #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     py.detach(move || alg::bfs_predecessors(&g, &s, depth_limit))
@@ -69,7 +69,7 @@ fn bfs_successors<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
-    depth_limit: Option<usize>,
+    #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     py.detach(move || alg::bfs_successors(&g, &s, depth_limit))
@@ -86,7 +86,7 @@ macro_rules! dfs_binding {
             py: Python<'py>,
             snapshot: PyRef<'_, PySnapshot>,
             source: Option<&Bound<'_, PyAny>>,
-            depth_limit: Option<usize>,
+            #[pyo3(from_py_with = arg::depth_limit)] depth_limit: Option<usize>,
         ) -> Out<'py> {
             let (g, s) = (snapshot.inner.clone(), opt_id(source, "source")?);
             py.detach(move || alg::$name(&g, s.as_deref(), depth_limit))
@@ -215,7 +215,7 @@ macro_rules! from_one_binding {
             snapshot: PyRef<'_, PySnapshot>,
             node: &Bound<'_, PyAny>,
             weighted: bool,
-            cutoff: Option<u128>,
+            #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
         ) -> Out<'py> {
             let (g, v) = (snapshot.inner.clone(), check_id(node, $arg)?);
             py.detach(move || alg::$name(&g, &v, weighted, cutoff))
@@ -251,7 +251,7 @@ fn multi_source_shortest_path_length<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     sources: &Bound<'_, PyAny>,
     weighted: bool,
-    cutoff: Option<u128>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
 ) -> Out<'py> {
     let (g, s) = (snapshot.inner.clone(), ids(sources, "sources")?);
     py.detach(move || alg::multi_source_shortest_path_length(&g, &refs(&s), weighted, cutoff))
@@ -375,7 +375,7 @@ fn all_pairs_shortest_path_length<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
-    cutoff: Option<u128>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::all_pairs_shortest_path_length(&g, weighted, cutoff))
@@ -390,7 +390,7 @@ fn all_pairs_shortest_path<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
-    cutoff: Option<u128>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<u128>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::all_pairs_shortest_path(&g, weighted, cutoff))
@@ -421,7 +421,7 @@ fn k_shortest_paths<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
-    k: usize,
+    #[pyo3(from_py_with = arg::k)] k: usize,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -678,8 +678,8 @@ fn betweenness_centrality<'py>(
     weighted: bool,
     normalized: bool,
     endpoints: bool,
-    k: Option<usize>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::k)] k: Option<usize>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     match k {
@@ -738,8 +738,8 @@ fn eigenvector_centrality<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
-    max_iter: u32,
-    tol: f64,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: u32,
+    #[pyo3(from_py_with = arg::tol)] tol: f64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::eigenvector_centrality(&g, weighted, max_iter, tol))
@@ -755,11 +755,11 @@ fn eigenvector_centrality<'py>(
 fn katz_centrality<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    alpha: f64,
-    beta: f64,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
+    #[pyo3(from_py_with = arg::beta)] beta: f64,
     weighted: bool,
-    max_iter: u32,
-    tol: f64,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: u32,
+    #[pyo3(from_py_with = arg::tol)] tol: f64,
     normalized: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -776,8 +776,8 @@ fn hits<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
-    max_iter: u32,
-    tol: f64,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: u32,
+    #[pyo3(from_py_with = arg::tol)] tol: f64,
     normalized: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -807,7 +807,7 @@ fn laplacian_centrality<'py>(
 fn voterank<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    number_of_nodes: Option<usize>,
+    #[pyo3(from_py_with = arg::number_of_nodes)] number_of_nodes: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::voterank(&g, number_of_nodes))

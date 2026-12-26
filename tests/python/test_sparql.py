@@ -58,8 +58,9 @@ import pathlib
 import random
 import re
 import threading
+import types
 import unittest
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 from xml.etree import ElementTree
 
@@ -105,6 +106,32 @@ def _solutions(result: sparql.QueryResult) -> sparql.Solutions:
     return result
 
 
+class Falsy(dict[str, Any]):
+    """A mapping that is false whatever it holds."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class Ambiguous(Mapping[str, Any]):
+    """A mapping that cannot be a condition, and is not a dict."""
+
+    def __init__(self, entries: dict[str, Any]) -> None:
+        self.entries = entries
+
+    def __bool__(self) -> bool:
+        raise ValueError("the truth value of this mapping is ambiguous")
+
+    def __getitem__(self, key: str) -> Any:
+        return self.entries[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.entries)
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+
 class Queries(unittest.TestCase):
     def test_query_forms(self) -> None:
         s = _snapshot()
@@ -119,12 +146,15 @@ class Queries(unittest.TestCase):
         self.assertEqual(rows.rows[1:], ((EX + "bob", rdf.literal(25)), (EX + "carol", rdf.literal(41))))
         self.assertEqual([rdf.value(a or "") for a in rows.column("age")[1:]], [25, 41])
         self.assertEqual(next(iter(rows)), {"who": rows.rows[0][0]})
-        with self.assertRaises(KeyError):
-            rows.column("nope")
+        with self.assertRaisesRegex(cg.NotFoundError, r"^no variable '\?who' among \['who', 'age'\]$") as missing:
+            rows.column("?who")
+        self.assertIsInstance(missing.exception, KeyError)
+        with self.assertRaises(TypeError):
+            rows.column(0)  # type: ignore[arg-type]
         count = sparql.query(s, f"SELECT (COUNT(*) AS ?n) {{ ?s <{EX}age> ?a }}")
         assert isinstance(count, sparql.Solutions)
         self.assertEqual(rdf.value(count.value() or ""), 3)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(cg.InvalidValueError, "^expected one row and one variable, got 3 x 2$"):
             rows.value()
         self.assertIs(sparql.query(s, f"ASK {{ <{EX}bob> <{EX}knows> ?x }}"), True)
         self.assertIs(sparql.query(s, f"ASK {{ <{EX}dan> ?p ?o }}"), False)
@@ -147,6 +177,11 @@ class Queries(unittest.TestCase):
         self.assertEqual(len(rdf.triples(t)), 6)
         for fmt in ("ntriples", "turtle"):
             self.assertEqual(rdf.parse(graph.serialize(fmt), fmt).content_digest(), t.content_digest())
+        for wrong in (None, 1, b"turtle"):
+            with self.assertRaisesRegex(TypeError, f"^format must be a str, not {type(wrong).__name__}$"):
+                graph.serialize(wrong)  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            graph.serialize("n3")
         self.assertEqual(
             sparql.query(t, f"SELECT (COUNT(*) AS ?n) {{ ?a <{EX}friend> ?x . ?x <{EX}is> ?b }}").value(),  # type: ignore[union-attr]
             rdf.literal(3),
@@ -176,6 +211,58 @@ class Queries(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             sparql.query(s, q, {"n": "not a node id\n"})
 
+    def test_a_parameter_may_have_any_number_of_digits(self) -> None:
+        n = 10**5000  # more digits than Python converts by default
+        s = rdf.parse(f"<{EX}a> <{EX}size> 1{'0' * 5000} . <{EX}b> <{EX}size> -1{'0' * 5000} .", "turtle")
+        for value, who in ((n, "a"), (-n, "b")):
+            for text in (f"SELECT * {{ ?who <{EX}size> ?n }}", f"SELECT * {{ ?who <{EX}size> ?m FILTER(?m = ?n) }}"):
+                with self.subTest(who=who, text=text):
+                    found = sparql.query(s, text, {"n": value})
+                    assert isinstance(found, sparql.Solutions)
+                    self.assertEqual(found.column("who"), [EX + who])
+                    self.assertTrue(rdf.value(found.column("n")[0] or "") == value)
+
+    def test_mappings_count_by_their_entries(self) -> None:
+        """Only ``None`` means that ``params`` or ``prefixes`` is absent: the truth value of a
+        mapping says nothing about its entries."""
+        s = _snapshot()
+        made = sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }")
+        assert isinstance(made, sparql.Triples)
+        params: list[Callable[[Any], object]] = [
+            lambda given: sparql.query(s, f"ASK {{ ?who <{EX}age> ?n }}", given),
+            lambda given: sparql.query(s, f"SELECT ?who ?n {{ ?who <{EX}age> ?n }}", given),
+        ]
+        prefixes: list[Callable[[Any], object]] = [
+            lambda given: rdf.serialize(s, "turtle", prefixes=given),
+            lambda given: made.serialize("turtle", prefixes=given),
+            lambda given: rdf.expand("who:a", given),
+            lambda given: rdf.compact(f"{EX}a", given),
+        ]
+        checks_only: list[Callable[[Any], object]] = [
+            lambda given: rdf.serialize(s, "nquads", prefixes=given),
+            lambda given: made.serialize("ntriples", prefixes=given),
+        ]
+        for calls, name, entries in [
+            (params, "params", {"who": EX + "nobody"}),
+            (params, "params", {"who": EX + "bob"}),
+            (prefixes, "prefixes", {"who": EX}),
+            (checks_only, "prefixes", {"who": EX}),
+        ]:
+            for i, call in enumerate(calls):
+                expected = call(entries)
+                for given in (Falsy(entries), Ambiguous(entries), types.MappingProxyType(entries)):
+                    with self.subTest(name=name, call=i, kind=type(given).__name__):
+                        self.assertEqual(call(given), expected)
+                for wrong in ([], [("who", EX)], "", 0, 1, False):
+                    message = f"^{name} must be a mapping, not {type(wrong).__name__}$"
+                    with self.subTest(name=name, call=i, wrong=wrong), self.assertRaisesRegex(TypeError, message):
+                        call(wrong)
+        # The entries decide each of these answers.
+        self.assertIs(params[0](Falsy(who=EX + "nobody")), False)
+        self.assertIs(params[0]({}), True)
+        self.assertEqual(prefixes[2](Falsy(who=EX)), EX + "a")
+        self.assertIn("@prefix who:", str(prefixes[0](Ambiguous({"who": EX}))))
+
     def test_results_json_format(self) -> None:
         s = _snapshot()
         rows = sparql.query(s, f"SELECT ?s ?name ?none {{ ?s <{EX}name> ?name }}")
@@ -198,8 +285,15 @@ class Queries(unittest.TestCase):
             ages["results"]["bindings"], [{"a": {"type": "literal", "value": "25", "datatype": XSD + "integer"}}]
         )
         self.assertEqual(json.loads(sparql.to_json(True)), {"head": {}, "boolean": True})
-        with self.assertRaises(cg.InvalidValueError):
-            sparql.to_json(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
+        writers: list[Callable[[Any], str]] = [sparql.to_json, sparql.to_xml]
+        for write in writers:
+            with self.assertRaisesRegex(cg.InvalidValueError, "are graphs, not result sets"):
+                write(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))
+            for wrong in (123, 0, None, "true", rows.rows, s):
+                with self.assertRaisesRegex(
+                    TypeError, f"^result must be Solutions or a bool, not {type(wrong).__name__}$"
+                ):
+                    write(wrong)
 
     def test_csv_tsv_and_xml_formats_read_back(self) -> None:
         texts = ["", "plain", "a,b", 'say "hi"', "two\nlines\r\n", "tab\there", "<&>]]>", "=1+1", "ü 猫 \U0001f600"]
@@ -255,8 +349,6 @@ class Queries(unittest.TestCase):
         yes = ElementTree.fromstring(sparql.to_xml(True)).find(RESULTS + "boolean")
         assert yes is not None
         self.assertEqual(yes.text, "true")
-        with self.assertRaises(cg.InvalidValueError):
-            sparql.to_xml(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
         control = sparql.Solutions(("x",), ((rdf.literal("bell\x07"),),))
         with self.assertRaisesRegex(cg.InvalidValueError, r"U\+0007"):
             control.to_xml()

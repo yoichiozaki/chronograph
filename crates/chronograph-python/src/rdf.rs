@@ -10,7 +10,7 @@ use core::rdf::{
 use pyo3::prelude::*;
 use pyo3::types::PyString;
 
-use crate::{PyGraph, PySnapshot, buffer_bytes, to_py_err};
+use crate::{PyGraph, PySnapshot, arg, buffer_bytes, to_py_err};
 
 mod exc {
     pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
@@ -82,7 +82,7 @@ fn _rdf_parse(
     format: &str,
     base: Option<String>,
     message: &str,
-    work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
 ) -> PyResult<PySnapshot> {
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
     let (options, message) = (options(base, work_limit), message.to_owned());
@@ -116,7 +116,7 @@ fn _rdf_load_into(
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-    work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
 ) -> PyResult<()> {
     let options = options(base, work_limit);
     import_into(graph, data, format, options, rdf::load_into)
@@ -129,7 +129,7 @@ fn _rdf_append_into(
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-    work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
 ) -> PyResult<()> {
     let options = options(base, work_limit);
     import_into(graph, data, format, options, rdf::append_into)
@@ -159,7 +159,7 @@ fn _rdf_canonicalize(
     format: Option<&str>,
     base: Option<String>,
     hash: &str,
-    work_limit: Option<u64>,
+    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
 ) -> PyResult<String> {
     let hash = HashAlgorithm::from_name(hash).ok_or_else(|| {
         invalid(format!(

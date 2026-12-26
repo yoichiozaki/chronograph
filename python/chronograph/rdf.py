@@ -25,9 +25,10 @@ import decimal
 import os
 import pathlib
 import re
+import types
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias, TypeVar
 
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
@@ -100,23 +101,28 @@ OWL = "http://www.w3.org/2002/07/owl#"
 ATTRIBUTE_NAMESPACE: str = _RDF_ATTRIBUTE_NAMESPACE
 """The namespace of annotation properties for attribute keys that are not IRIs: the attribute
 ``source`` is the property ``<https://yoichiozaki.github.io/chronograph/attr#source>``."""
-PREFIXES: Mapping[str, str] = {"attr": ATTRIBUTE_NAMESPACE, "owl": OWL, "rdf": RDF, "rdfs": RDFS, "xsd": XSD}
-"""The prefixes :func:`serialize`, :func:`expand` and :func:`compact` know without being told."""
+PREFIXES: Mapping[str, str] = types.MappingProxyType(
+    {"attr": ATTRIBUTE_NAMESPACE, "owl": OWL, "rdf": RDF, "rdfs": RDFS, "xsd": XSD}
+)
+"""The prefixes :func:`serialize`, :func:`expand` and :func:`compact` know without being told
+(read-only: pass others as ``prefixes``)."""
 
 Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig"]
 """A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl`` and the
 media types ``application/n-triples``, ``application/n-quads``, ``text/turtle`` and
 ``application/trig`` (case-insensitive)."""
-Source: TypeAlias = "str | bytes | bytearray | memoryview | os.PathLike[str]"
+Source: TypeAlias = str | bytes | bytearray | memoryview | os.PathLike[str]
 """A document: its text (``str``), its UTF-8 bytes, or the path of a file (``os.PathLike``,
 for example :class:`pathlib.Path`; a plain ``str`` is always the text itself)."""
 GraphSelection: TypeAlias = str | Iterable[str | None] | None
 """The graphs of a dataset that are read as one RDF graph: the default graph (``None``), the named
 graph with a node ID, or the union of several of them, with every triple once."""
-NativeValue: TypeAlias = "str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime"
+NativeValue: TypeAlias = str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime
 """The Python value of a literal (see :func:`value`)."""
 
 _EXTENSIONS = {".nt": "ntriples", ".nq": "nquads", ".ttl": "turtle", ".trig": "trig"}
+
+_V = TypeVar("_V")
 
 
 class Triple(NamedTuple):
@@ -183,6 +189,8 @@ def _read(source: Source, format: str | None) -> tuple[str | bytes | bytearray |
                 )
         return path.read_bytes(), format
     if format is None:
+        if not isinstance(source, str):
+            memoryview(source)  # TypeError for what is no document in any format
         raise InvalidValueError("format is required for RDF text (it is inferred only for paths)")
     return source, format
 
@@ -257,8 +265,14 @@ def append_into(
     _rdf_append_into(graph, data, fmt, base, work_limit)
 
 
-def _prefix_pairs(prefixes: Mapping[str, str] | None) -> list[tuple[str, str]]:
-    return list(prefixes.items()) if prefixes else []
+def _entries(name: str, mapping: Mapping[str, _V] | None) -> dict[str, _V]:
+    """The entries of the optional argument ``name``. Only ``None`` stands for no entries: the
+    truth value of a mapping can mean anything, or raise."""
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"{name} must be a mapping, not {type(mapping).__name__}")
+    return dict(mapping)
 
 
 def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
@@ -272,7 +286,7 @@ def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: 
     subjects, attribute values without a literal form) and for named graphs in N-Triples or
     Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
-    return _rdf_serialize(snapshot, format, _prefix_pairs(prefixes))
+    return _rdf_serialize(snapshot, format, list(_entries("prefixes", prefixes).items()))
 
 
 def canonicalize(
@@ -341,6 +355,31 @@ def blank(label: str) -> str:
     return _rdf_blank(label)
 
 
+# Python refuses to convert an int of many digits from and to a str. The limit, never below 640
+# digits, is a setting of the whole process, so these conversions stay below it.
+
+
+def _integer_text(value: int) -> str:
+    """The decimal digits of an ``int`` of any size (also of a subclass with its own ``str``)."""
+    if value.bit_length() <= 2048:
+        return int.__repr__(value)
+    return format(decimal.Decimal(value), "f")
+
+
+def _integer(text: str) -> int:
+    """The ``int`` with the canonical digits ``text``, of any length: groups of 600 digits, then twice
+    as many at a time, which takes less than quadratic time."""
+    digits = text.removeprefix("-")
+    groups = [int(digits[max(end - 600, 0) : end]) for end in range(len(digits), 0, -600)]
+    base = 10**600
+    while len(groups) > 1:
+        if len(groups) % 2:
+            groups.append(0)
+        groups = [low + high * base for low, high in zip(groups[::2], groups[1::2], strict=True)]
+        base *= base
+    return -groups[0] if text.startswith("-") else groups[0]
+
+
 def literal(
     value: NativeValue,
     datatype: str | None = None,
@@ -362,7 +401,7 @@ def literal(
     if isinstance(value, bool):
         lexical, datatype = ("true" if value else "false"), XSD + "boolean"
     elif isinstance(value, int):
-        lexical, datatype = str(value), XSD + "integer"
+        lexical, datatype = _integer_text(value), XSD + "integer"
     elif isinstance(value, float):
         lexical, datatype = _rdf_double(value), XSD + "double"
     elif isinstance(value, decimal.Decimal):
@@ -447,7 +486,7 @@ def value(node_id: str) -> NativeValue:
     if kind == "boolean":
         return canonical == "true"
     if kind == "integer":
-        return int(canonical)
+        return _integer(canonical)
     if kind == "decimal":
         return decimal.Decimal(canonical)
     if number is not None:
@@ -483,11 +522,11 @@ def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
 def expand(curie: str, prefixes: Mapping[str, str] | None = None) -> str:
     """The IRI of the prefixed name ``prefix:local``, using :data:`PREFIXES` extended by
     ``prefixes``. The local part is appended as it is."""
-    return _rdf_expand(curie, list({**PREFIXES, **(prefixes or {})}.items()))
+    return _rdf_expand(curie, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
 
 
 def compact(iri: str, prefixes: Mapping[str, str] | None = None) -> str | None:
     """The prefixed name of an IRI (the longest matching namespace of :data:`PREFIXES`
     extended by ``prefixes``), or ``None`` if no namespace gives a local name that needs no
     escapes."""
-    return _rdf_compact(iri, list({**PREFIXES, **(prefixes or {})}.items()))
+    return _rdf_compact(iri, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))

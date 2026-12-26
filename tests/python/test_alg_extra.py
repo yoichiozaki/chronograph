@@ -1141,10 +1141,13 @@ class MappingArgumentTests(unittest.TestCase):
             alg.numeric_assortativity_coefficient,
             alg.is_proper_coloring,
             alg.multipartite_layout,
+            lambda s, labels: alg.weisfeiler_lehman_graph_hash(s, node_labels=labels),
+            lambda s, labels: alg.weisfeiler_lehman_subgraph_hashes(s, node_labels=labels),
         ]
         for f in not_mappings:
-            with self.assertRaises(TypeError):
-                f(s, [("a", 1)])
+            for wrong in ([("a", 1)], [], 0, "a"):
+                with self.assertRaisesRegex(TypeError, " must be a mapping"):
+                    f(s, wrong)
 
 
 class IterableArgumentTests(unittest.TestCase):

@@ -80,8 +80,9 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
   `DESCRIBE` gives the concise bounded description of each resource: its triples in the default
   graph and, recursively, those of the blank nodes they lead to.
 
-`params` maps variable names to node IDs (`str`) or to Python values that `rdf.literal` turns
-into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`). They form the initial
+`params`, any mapping, maps variable names to node IDs (`str`) or to Python values that
+`rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`);
+anything else is a `TypeError`. They form the initial
 solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
 `?x = 41.0` is true), and `SELECT *` includes it. `base` resolves relative IRIs (a `BASE` in

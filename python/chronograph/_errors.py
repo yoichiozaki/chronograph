@@ -23,6 +23,7 @@ All details live in ``args``, so every exception pickles and compares like a bui
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Literal
 
@@ -446,7 +447,7 @@ class MergeConflictError(InvalidValueError):
 
     @property
     def conflicts(self) -> list[Conflict]:
-        """Every conflict found, in change-set order."""
+        """Every conflict found, in change-set order (new objects on every access)."""
         out = []
         for kind, edge, node, base, ours, theirs, edges, key, keys in self.args[1]:
             out.append(
@@ -454,9 +455,9 @@ class MergeConflictError(InvalidValueError):
                     kind=kind,
                     edge=None if edge is None else (str(edge[0]), str(edge[1])),
                     node=node,
-                    base=base,
-                    ours=ours,
-                    theirs=theirs,
+                    base=copy.deepcopy(base),
+                    ours=copy.deepcopy(ours),
+                    theirs=copy.deepcopy(theirs),
                     edges=tuple((str(u), str(v)) for u, v in edges),
                     key=key,
                     keys=tuple(str(k) for k in keys),
@@ -477,8 +478,10 @@ class ReplayConflictError(MergeConflictError):
 
 
 class LimitExceededError(ChronographError, OverflowError):
-    """A numeric limit would be exceeded: a weight above ``2**64 - 1``, a distance or component
-    size beyond the supported range, or too many distinct node IDs in one lineage."""
+    """A numeric limit would be exceeded: a weight above ``2**64 - 1`` or another number that its
+    argument cannot hold (a negative size or seed, a timestamp outside 64 bits), a distance or
+    component size beyond the supported range, too many distinct node IDs in one lineage, or work
+    beyond a limit such as ``max_facts``."""
 
 
 class NotConnectedError(InvalidValueError):

@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, refs};
-use crate::{IntoPyResult, PySnapshot, check_id};
+use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 /// `(key, value)` pairs of any mapping (a `dict` or an object with `items()`), in its order.
 pub(super) fn mapping_pairs<'py>(
@@ -45,7 +45,7 @@ fn mapping_items<'py>(
 fn float_items(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<(String, f64)>> {
     mapping_items(obj, what)?
         .into_iter()
-        .map(|(k, v)| Ok((k, v.extract::<f64>()?)))
+        .map(|(k, v)| Ok((k, arg::read(&v, &format_args!("a value in {what}"))?)))
         .collect()
 }
 
@@ -174,7 +174,7 @@ fn harmonic_function<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     labels: &Bound<'py, PyAny>,
-    max_iter: usize,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: usize,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -190,8 +190,8 @@ fn local_and_global_consistency<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     labels: &Bound<'py, PyAny>,
-    alpha: f64,
-    max_iter: usize,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: usize,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -221,9 +221,9 @@ fn personalized_pagerank<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     personalization: Option<&Bound<'_, PyAny>>,
-    alpha: f64,
-    max_iter: u32,
-    tol: f64,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: u32,
+    #[pyo3(from_py_with = arg::tol)] tol: f64,
     nstart: Option<&Bound<'_, PyAny>>,
     dangling: Option<&Bound<'_, PyAny>>,
     weighted: bool,
@@ -257,9 +257,9 @@ fn personalized_pagerank<'py>(
 fn random_walks<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    walk_length: usize,
-    walks_per_node: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::walk_length)] walk_length: usize,
+    #[pyo3(from_py_with = arg::walks_per_node)] walks_per_node: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
     start: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
@@ -297,11 +297,11 @@ fn random_walks<'py>(
 fn node2vec_walks<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    walk_length: usize,
-    walks_per_node: usize,
-    p: f64,
-    q: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::walk_length)] walk_length: usize,
+    #[pyo3(from_py_with = arg::walks_per_node)] walks_per_node: usize,
+    #[pyo3(from_py_with = arg::p)] p: f64,
+    #[pyo3(from_py_with = arg::q)] q: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
     start: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
@@ -331,8 +331,8 @@ fn approximate_personalized_pagerank<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     seeds: &Bound<'_, PyAny>,
-    alpha: f64,
-    epsilon: f64,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
+    #[pyo3(from_py_with = arg::epsilon)] epsilon: f64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -367,8 +367,8 @@ fn pagerank_nibble<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     seeds: &Bound<'_, PyAny>,
-    alpha: f64,
-    epsilon: f64,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
+    #[pyo3(from_py_with = arg::epsilon)] epsilon: f64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -475,7 +475,7 @@ fn traveling_salesman_problem<'py>(
     cycle: bool,
     method: Option<&str>,
     weighted: bool,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let nodes = optional_nodes(nodes, "nodes")?;
@@ -542,9 +542,9 @@ fn feedback_arc_set<'py>(
 fn double_edge_swap(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    nswap: usize,
-    max_tries: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::nswap)] nswap: usize,
+    #[pyo3(from_py_with = arg::max_tries)] max_tries: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
@@ -559,8 +559,8 @@ fn double_edge_swap(
 fn connected_double_edge_swap<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    nswap: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::nswap)] nswap: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, kept) = py
@@ -576,9 +576,9 @@ fn connected_double_edge_swap<'py>(
 fn directed_edge_swap(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    nswap: usize,
-    max_tries: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::nswap)] nswap: usize,
+    #[pyo3(from_py_with = arg::max_tries)] max_tries: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
@@ -593,9 +593,9 @@ fn directed_edge_swap(
 fn random_reference(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    niter: usize,
+    #[pyo3(from_py_with = arg::niter)] niter: usize,
     connectivity: bool,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
@@ -610,9 +610,9 @@ fn random_reference(
 fn lattice_reference(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    niter: usize,
+    #[pyo3(from_py_with = arg::niter)] niter: usize,
     connectivity: bool,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
@@ -627,9 +627,9 @@ fn lattice_reference(
 fn sigma<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    niter: usize,
-    nrand: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::niter)] niter: usize,
+    #[pyo3(from_py_with = arg::nrand)] nrand: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::sigma(&g, niter, nrand, seed))
@@ -643,9 +643,9 @@ fn sigma<'py>(
 fn omega<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    niter: usize,
-    nrand: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::niter)] niter: usize,
+    #[pyo3(from_py_with = arg::nrand)] nrand: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::omega(&g, niter, nrand, seed))
@@ -711,7 +711,11 @@ fn max_weight_clique<'py>(
 /// ``(row_ind, col_ind)`` of an optimal assignment for a cost matrix (SciPy semantics).
 #[pyfunction]
 #[pyo3(signature = (cost, *, maximize = false))]
-fn linear_sum_assignment<'py>(py: Python<'py>, cost: Vec<Vec<f64>>, maximize: bool) -> Out<'py> {
+fn linear_sum_assignment<'py>(
+    py: Python<'py>,
+    #[pyo3(from_py_with = arg::cost)] cost: Vec<Vec<f64>>,
+    maximize: bool,
+) -> Out<'py> {
     py.detach(move || alg::linear_sum_assignment(&cost, maximize))
         .py()?
         .to_py(py)
@@ -724,9 +728,9 @@ fn neighborhood_function<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     exact: bool,
-    log2m: u32,
-    seed: u64,
-    max_distance: Option<usize>,
+    #[pyo3(from_py_with = arg::log2m)] log2m: u32,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+    #[pyo3(from_py_with = arg::max_distance)] max_distance: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::neighborhood_function(&g, exact, log2m, seed, max_distance))
@@ -740,10 +744,10 @@ fn neighborhood_function<'py>(
 fn effective_diameter<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    alpha: f64,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
     exact: bool,
-    log2m: u32,
-    seed: u64,
+    #[pyo3(from_py_with = arg::log2m)] log2m: u32,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::effective_diameter(&g, alpha, exact, log2m, seed))
@@ -767,11 +771,11 @@ fn effective_diameter<'py>(
 fn leiden_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    resolution: f64,
+    #[pyo3(from_py_with = arg::resolution)] resolution: f64,
     metric: &str,
-    theta: f64,
-    max_level: Option<usize>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::theta)] theta: f64,
+    #[pyo3(from_py_with = arg::max_level)] max_level: Option<usize>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -832,8 +836,8 @@ fn align_horizontal(align: &str) -> PyResult<bool> {
 fn circular_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    scale: f64,
-    center: Option<Center>,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -849,9 +853,9 @@ fn shell_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     nlist: Option<&Bound<'_, PyAny>>,
-    scale: f64,
-    center: Option<Center>,
-    rotate: Option<f64>,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
+    #[pyo3(from_py_with = arg::rotate)] rotate: Option<f64>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -870,8 +874,8 @@ fn shell_layout<'py>(
 fn random_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    center: Option<Center>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -897,13 +901,13 @@ fn random_layout<'py>(
 fn spring_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    k: Option<f64>,
-    iterations: usize,
-    threshold: f64,
+    #[pyo3(from_py_with = arg::k)] k: Option<f64>,
+    #[pyo3(from_py_with = arg::iterations)] iterations: usize,
+    #[pyo3(from_py_with = arg::threshold)] threshold: f64,
     weighted: bool,
-    scale: f64,
-    center: Option<Center>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -920,10 +924,10 @@ fn spring_layout<'py>(
 fn kamada_kawai_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    iterations: usize,
+    #[pyo3(from_py_with = arg::iterations)] iterations: usize,
     weighted: bool,
-    scale: f64,
-    center: Option<Center>,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -939,8 +943,8 @@ fn spectral_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weighted: bool,
-    scale: f64,
-    center: Option<Center>,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -965,9 +969,9 @@ fn bipartite_layout<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     nodes: &Bound<'_, PyAny>,
     align: &str,
-    scale: f64,
-    center: Option<Center>,
-    aspect_ratio: f64,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
+    #[pyo3(from_py_with = arg::aspect_ratio)] aspect_ratio: f64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
@@ -988,15 +992,16 @@ fn multipartite_layout<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     subset_key: &Bound<'_, PyAny>,
     align: &str,
-    scale: f64,
-    center: Option<Center>,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
     let horizontal = align_horizontal(align)?;
     let mut layers: Vec<(i64, Vec<String>)> = Vec::new();
     for (key, members) in mapping_pairs(subset_key, "subset_key")? {
-        layers.push((key.extract::<i64>()?, ids(&members, "layer")?));
+        let layer: i64 = arg::read(&key, &"a layer of subset_key")?;
+        layers.push((layer, ids(&members, "layer")?));
     }
     py.detach(move || {
         let layers: Vec<(i64, Vec<&str>)> = layers.iter().map(|(k, v)| (*k, refs(v))).collect();
@@ -1012,9 +1017,9 @@ fn multipartite_layout<'py>(
 fn spiral_layout<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    scale: f64,
-    center: Option<Center>,
-    resolution: f64,
+    #[pyo3(from_py_with = arg::scale)] scale: f64,
+    #[pyo3(from_py_with = arg::center)] center: Option<Center>,
+    #[pyo3(from_py_with = arg::resolution)] resolution: f64,
     equidistant: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();

@@ -415,6 +415,48 @@ Versioned knowledge graphs, live queries and exact optimization
 - The [description of `ontology.align`](docs/ontology.md#alignment) states how names are scored; it
   averaged two measures that the matcher never averages.
 
+### Fixed
+
+- **Python: results belong to the caller**
+  ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots);
+  [decision 88](docs/decisions.md)). Changing a list or dict in `StandingQuery.result`, in an exact
+  optimization result or in `MergeConflictError.conflicts` no longer changes what the object returns
+  afterwards (#349).
+- **Python: objects that wrap native ones.** `copy.deepcopy` works for an `ontology.Reasoner` and for
+  the results of `linear_program` and `multicommodity_flow`, and like `copy.copy` returns the same
+  object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
+  of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
+  name the public class, and `ontology.SKOS` is exported (#350).
+- **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
+  `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
+  SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
+  `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
+- **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
+  `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
+  vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of
+  results raise `NotFoundError`, `InvalidValueError` and `NodeNotFoundError` instead of the plain
+  built-ins they are subclasses of, and `sparql.to_json(3)` is a `TypeError` (#439).
+- **Python: annotations resolve at run time.** `typing.get_type_hints` works for every public
+  function, method and property; it failed for eight of them, among them `sparql.query`,
+  `rdf.canonicalize` and `from_networkx` (#362).
+- **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
+  because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
+  a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
+- **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
+  `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
+  by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).
+- **Python: integers of any size in RDF.** `rdf.literal`, `rdf.value` and SPARQL parameters convert
+  integers of more digits than Python's `int`–`str` conversions allow (4,300 by default) (#314).
+- **Python: exact optimization.** `linear_program` and `multicommodity_flow` convert every
+  constraint, bound and commodity before they ask for the next one. A generator that filled one
+  list or dict again and again gave the answer to another program (#387). The `repr` of a result
+  gives the size of a number of more than 256 bits instead of its digits; it raised `ValueError`
+  for one of more than 4,300 digits, in a notebook after every such solution (#425).
+- `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
+  `StopIteration`, because it no longer had the version it goes back to at the end (#385).
+- The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they
+  give their child processes the encoding they read (#423).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

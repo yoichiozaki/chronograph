@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
-use crate::{IntoPyResult, PySnapshot, exc, parse_policy, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
     py: Python<'py>,
@@ -282,8 +282,8 @@ pub(crate) fn datalog(
     snapshot: PyRef<'_, PySnapshot>,
     program: &str,
     policy: &str,
-    max_facts: u64,
-    max_work: u64,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
 ) -> PyResult<PyDatalog> {
     let options = DatalogOptions::new()
         .with_policy(parse_policy(policy)?)

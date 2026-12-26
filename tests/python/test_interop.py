@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import random
+import sys
 import unittest
 from collections.abc import Iterator
 from types import MappingProxyType
@@ -194,6 +195,19 @@ class EdgeLists(unittest.TestCase):
                 ):
                     cg.from_edges(rows(last), multigraph=multigraph)
 
+    def test_objects_of_other_types_are_named_with_or_without_networkx(self) -> None:
+        with mock.patch.dict(sys.modules, {"networkx": None}):  # importing it fails
+            with self.assertRaisesRegex(TypeError, r"^snapshot must be a Snapshot, not Graph \(commit\(\) "):
+                cg.to_networkx(cg.Graph())  # type: ignore[arg-type]
+            for wrong in (3, None, cg.diff(s := cg.from_edges([("a", "b")]), s)):
+                with self.assertRaisesRegex(TypeError, f"^snapshot must be a Snapshot, not {type(wrong).__name__}$"):
+                    cg.to_networkx(wrong)  # type: ignore[arg-type]
+            with self.assertRaises(ImportError):
+                cg.to_networkx(s)
+        for other in (3, None, {"a": ["b"]}, cg.Graph(), s):
+            with self.assertRaisesRegex(TypeError, f"^graph must be a NetworkX graph, not {type(other).__name__}$"):
+                cg.from_networkx(other)
+
     def test_str_subclass_ids_keep_their_identity(self) -> None:
         upper, lower = Folded("A"), Folded("a")
         direct = cg.Graph()
@@ -268,6 +282,18 @@ class NetworkX(unittest.TestCase):
         with self.assertRaises(TypeError):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
+
+    def test_a_proxy_of_a_graph_serves_as_well(self) -> None:
+        class Proxy:
+            def __init__(self, graph: Any) -> None:
+                self._graph = graph
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._graph, name)
+
+        graph = nx.DiGraph()
+        graph.add_edge("a", "b", weight=3)
+        self.assertEqual(cg.from_networkx(Proxy(graph)).edges(), [("a", "b", 3)])
 
     def test_node_id_may_take_the_graph_node_type(self) -> None:
         # Checked by mypy --strict too: a converter of the graph's own node type is accepted.

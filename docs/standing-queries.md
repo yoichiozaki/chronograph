@@ -5,7 +5,9 @@
 `StandingQuery` that follows versions like an index: `at(target)` moves it to a descendant
 version by evaluating only the matches that involve changed elements. Its `result` always equals
 `cg.query(target, text, params)` — the same rows in the same order — and `changes(other)` lists
-the rows that appeared and disappeared between two versions.
+the rows that appeared and disappeared between two versions. A result is the caller's: one whose
+rows hold lists or dicts (relationships, `labels(n)`, `collect(...)`, maps) is made anew every time
+`result` is read, so changing a value in it changes neither the standing query nor what others read.
 
 ```python
 import chronograph as cg

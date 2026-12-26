@@ -46,11 +46,15 @@ class StandingQuery:
     @property
     def result(self) -> QueryResult:
         """The result on this version: equal to :func:`~chronograph.query` of the text on
-        :attr:`snapshot`, row for row and in the same order."""
+        :attr:`snapshot`, row for row and in the same order. Lists and dicts in it belong to the
+        caller: a result that has any is made anew on every access (keep it in a variable to read
+        it repeatedly), so changing one never affects this standing query or another reader."""
         result = self._result
         if result is None:
-            result = QueryResult(tuple(self._native.columns), tuple(self._native.rows()))
-            self._result = result
+            rows, immutable = self._native.rows()
+            result = QueryResult(tuple(self._native.columns), tuple(rows))
+            if immutable:
+                self._result = result
         return result
 
     @property

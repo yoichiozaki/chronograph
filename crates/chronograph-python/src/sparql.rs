@@ -7,7 +7,7 @@ use core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use crate::{PyGraph, PySnapshot, query::error, to_py_err};
+use crate::{PyGraph, PySnapshot, arg, query::error, to_py_err};
 
 fn invalid(message: String) -> PyErr {
     to_py_err(core::Error::InvalidArgument(message))
@@ -49,8 +49,8 @@ fn _sparql_query<'py>(
     bindings: Vec<(String, String)>,
     base: Option<String>,
     now: Option<String>,
-    seed: u64,
-    max_solutions: Option<u64>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let options = QueryOptions {
         base,
@@ -118,8 +118,8 @@ fn _sparql_update(
     text: &str,
     base: Option<String>,
     now: Option<String>,
-    seed: u64,
-    max_solutions: Option<u64>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<(usize, usize, usize)> {
     let options = UpdateOptions {
         base,

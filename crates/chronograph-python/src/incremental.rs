@@ -6,7 +6,7 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
-use crate::{IntoPyResult, PySnapshot, check_id, exc, to_py_err};
+use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, to_py_err};
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
 /// the index of another version of the lineage, updated incrementally.
@@ -121,27 +121,14 @@ impl PyPageRankIndex {
 pub(crate) fn pagerank_index(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
-    damping: f64,
-    tolerance: f64,
+    #[pyo3(from_py_with = arg::damping)] damping: f64,
+    #[pyo3(from_py_with = arg::tolerance)] tolerance: f64,
 ) -> PyResult<PyPageRankIndex> {
     let snap = snapshot.inner.clone();
     let inner = py
         .detach(move || core::PageRankIndex::build(&snap, damping, tolerance))
         .py()?;
     Ok(PyPageRankIndex { inner })
-}
-
-/// The ``radius`` of ``local_index``: an int in the native size range (LimitExceededError
-/// outside it).
-pub(crate) struct Radius(usize);
-
-impl<'a, 'py> FromPyObject<'a, 'py> for Radius {
-    type Error = PyErr;
-
-    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let range = format!("0..=2**{} - 1", usize::BITS);
-        crate::int_value::<usize>(&obj, "radius", &range).map(Radius)
-    }
 }
 
 /// Failure of a local function: chronograph's own or the Python function's exception.
@@ -311,17 +298,13 @@ impl PyLocalIndex {
 /// ``function`` is not callable (also for an empty snapshot, where it is not called yet);
 /// LimitExceededError for a ``radius`` outside ``0..=2**64 - 1`` (the native size range).
 #[pyfunction]
-#[pyo3(
-    signature = (snapshot, function, *, radius = Radius(1)),
-    text_signature = "(snapshot, function, *, radius=1)"
-)]
+#[pyo3(signature = (snapshot, function, *, radius = 1))]
 pub(crate) fn local_index(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     function: Py<PyAny>,
-    radius: Radius,
+    #[pyo3(from_py_with = arg::radius)] radius: usize,
 ) -> PyResult<PyLocalIndex> {
-    let radius = radius.0;
     if !function.bind(py).is_callable() {
         return Err(pyo3::exceptions::PyTypeError::new_err(format!(
             "function must be callable, not {}",

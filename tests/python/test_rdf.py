@@ -4,6 +4,7 @@ documents (the vendored W3C evaluation inputs and randomized graphs)."""
 
 from __future__ import annotations
 
+import array
 import datetime
 import decimal
 import hashlib
@@ -11,8 +12,10 @@ import logging
 import pathlib
 import pickle
 import random
+import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 import chronograph as cg
@@ -64,6 +67,18 @@ class Parsing(unittest.TestCase):
             rdf.parse(doc, "rdfxml")
         with self.assertRaises(TypeError):
             rdf.parse(42, "turtle")  # type: ignore[arg-type]
+
+    def test_what_is_no_document_is_a_type_error(self) -> None:
+        reads: list[Callable[..., object]] = [rdf.parse, rdf.parse_dataset, rdf.canonicalize]
+        for wrong in (3, None, ["<a> <b> <c> ."], cg.Graph()):
+            for fmt in (None, "turtle"):
+                for read in reads:
+                    with self.subTest(wrong=wrong, format=fmt, read=read.__name__), self.assertRaises(TypeError):
+                        read(wrong, fmt)
+        # Text and bytes-like data have no extension that would tell the format.
+        for text in ("", b"", memoryview(b""), array.array("B")):
+            with self.assertRaisesRegex(cg.InvalidValueError, "format is required"):
+                rdf.parse(text)  # type: ignore[arg-type]
 
     def test_every_format_round_trips(self) -> None:
         doc = (
@@ -430,6 +445,33 @@ class Terms(unittest.TestCase):
                 rdf.literal(*args, **kwargs)
         with self.assertRaises(TypeError):
             rdf.literal(object())  # type: ignore[arg-type]
+
+    def test_integers_of_any_size_cross_whatever_the_digit_limit(self) -> None:
+        """Python refuses to convert ints of more digits than a setting of the process allows."""
+
+        class Fancy(int):
+            def __str__(self) -> str:
+                return "a number"
+
+        texts = ["0", "7", "600", "1" + "0" * 639]
+        for digits in (599, 600, 601, 640, 641, 1199, 1200, 1201, 1800, 4300, 4301, 5001, 30000):
+            texts += ["9" * digits, "1" + "0" * (digits - 1), ("1234567890" * 3001)[:digits]]
+        limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, limit)
+        for setting in (limit, 640, 0):
+            sys.set_int_max_str_digits(setting)
+            for text in texts:
+                n = 0
+                for i in range(0, len(text), 500):
+                    n = n * 10 ** len(text[i : i + 500]) + int(text[i : i + 500])
+                for value, lexical in ((n, text), (-n, "-" + text if n else text), (Fancy(n), text)):
+                    with self.subTest(setting=setting, digits=len(text), start=lexical[:8]):
+                        node_id = rdf.literal(value)
+                        self.assertTrue(node_id == f'"{lexical}"^^<{XSD}integer>')
+                        back = rdf.value(node_id)
+                        self.assertTrue(type(back) is int and back == value)
+            self.assertEqual(sys.get_int_max_str_digits(), setting)
+        self.assertTrue(rdf.value(f'"+{"0" * 5000}{"8" * 5000}"^^<{XSD}integer>') == 8 * (10**5000 - 1) // 9)
 
     def test_well_formedness_and_value_order(self) -> None:
         self.assertIs(rdf.is_well_formed(f'"300"^^<{XSD}byte>'), False)

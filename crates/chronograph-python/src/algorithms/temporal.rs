@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt};
 
 use super::{Out, ToPy, snapshot_result};
-use crate::{IntoPyResult, PySnapshot, check_id, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, check_id, type_name};
 
 /// A time bound: an int (64-bit) or a float.
 fn instant(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<core::Value> {
@@ -17,6 +17,9 @@ fn instant(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<core::Value> {
             "{what} must be an int or a float, not {}",
             type_name(obj)
         )));
+    }
+    if obj.is_instance_of::<PyInt>() {
+        return arg::read(obj, &what).map(core::Value::Int);
     }
     crate::attrs::to_value(obj, 0)
 }

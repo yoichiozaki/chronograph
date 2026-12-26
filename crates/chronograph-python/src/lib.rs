@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{
@@ -18,6 +18,7 @@ use pyo3::types::{
 };
 
 mod algorithms;
+mod arg;
 mod attrs;
 mod datalog;
 mod dominators;
@@ -332,46 +333,6 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
         )));
     }
     obj.extract::<u64>()
-}
-
-/// Extracts the fixed-width integer argument ``name``: a value outside the type's ``range``
-/// raises LimitExceededError (an OverflowError; never truncated or wrapped), and other failures
-/// (wrong types) raise what the extraction raises, prefixed with the argument like PyO3 does.
-pub(crate) fn int_arg<'py, T>(obj: &Bound<'py, PyAny>, name: &str, range: &str) -> PyResult<T>
-where
-    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
-{
-    int_value(obj, name, range).map_err(|e| {
-        let py = obj.py();
-        if e.get_type(py).is(py.get_type::<PyTypeError>()) {
-            PyTypeError::new_err(format!("argument '{name}': {}", e.value(py)))
-        } else {
-            e
-        }
-    })
-}
-
-/// Like ``int_arg`` without the prefix (for ``FromPyObject`` implementations, whose errors PyO3
-/// prefixes itself).
-pub(crate) fn int_value<'py, T>(obj: &Bound<'py, PyAny>, name: &str, range: &str) -> PyResult<T>
-where
-    T: for<'a> FromPyObject<'a, 'py, Error = PyErr>,
-{
-    obj.extract::<T>().map_err(|e| {
-        if e.is_instance_of::<PyOverflowError>(obj.py()) {
-            exc::LimitExceededError::new_err((format!("{name} must be in {range}"),))
-        } else {
-            e
-        }
-    })
-}
-
-/// The range of a commit timestamp (``int_arg``).
-const TIMESTAMP_RANGE: &str = "-2**63..=2**63 - 1";
-
-fn timestamp_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
-    obj.map(|t| int_arg::<i64>(t, "timestamp", TIMESTAMP_RANGE))
-        .transpose()
 }
 
 fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
@@ -1096,9 +1057,8 @@ impl PyGraph {
         &self,
         py: Python<'_>,
         message: &str,
-        timestamp: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
     ) -> PyResult<PySnapshot> {
-        let timestamp = timestamp_arg(timestamp)?;
         let mut graph = self.lock(py)?;
         let inner = match timestamp {
             None => graph.commit(message),
@@ -1264,8 +1224,11 @@ impl PySnapshot {
     /// version is later. A commit's time is its timestamp or, without one, that of its nearest
     /// timestamped ancestor; versions with no timestamp on their history count as earliest.
     /// LimitExceededError for a ``timestamp`` outside ``-2**63..=2**63 - 1``.
-    fn as_of(&self, py: Python<'_>, timestamp: &Bound<'_, PyAny>) -> PyResult<Option<PySnapshot>> {
-        let timestamp = int_arg::<i64>(timestamp, "timestamp", TIMESTAMP_RANGE)?;
+    fn as_of(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = arg::timestamp)] timestamp: i64,
+    ) -> PyResult<Option<PySnapshot>> {
         let snap = self.inner.clone();
         Ok(py
             .detach(move || snap.as_of(timestamp))
@@ -2340,9 +2303,8 @@ fn merge(
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
     message: &str,
-    timestamp: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
 ) -> PyResult<PySnapshot> {
-    let timestamp = timestamp_arg(timestamp)?;
     let (a, b, message) = (
         ours.inner.clone(),
         theirs.inner.clone(),
@@ -2632,9 +2594,9 @@ fn dominator_tree<'py>(
 fn _pagerank<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    damping: f64,
+    #[pyo3(from_py_with = arg::damping)] damping: f64,
     max_iterations: u32,
-    tolerance: f64,
+    #[pyo3(from_py_with = arg::tolerance)] tolerance: f64,
 ) -> PyResult<(Bound<'py, PyList>, u32, bool)> {
     let snap = snapshot.inner.clone();
     let options = core::PageRankOptions::new()
@@ -3029,14 +2991,16 @@ impl PyCoreNumbers {
 
     /// Nodes of the k-core (core number at least k), sorted by ID. LimitExceededError for a ``k``
     /// outside ``0..=2**32 - 1``.
-    fn k_core<'py>(&self, py: Python<'py>, k: &Bound<'_, PyAny>) -> PyResult<Bound<'py, PyList>> {
-        let k = int_arg::<u32>(k, "k", "0..=2**32 - 1")?;
+    fn k_core<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = arg::k)] k: u32,
+    ) -> PyResult<Bound<'py, PyList>> {
         names_to_list(py, &self.inner.k_core(k))
     }
 
     /// Number of nodes in the k-core (``k`` as for ``k_core``).
-    fn k_core_size(&self, k: &Bound<'_, PyAny>) -> PyResult<usize> {
-        let k = int_arg::<u32>(k, "k", "0..=2**32 - 1")?;
+    fn k_core_size(&self, #[pyo3(from_py_with = arg::k)] k: u32) -> PyResult<usize> {
         Ok(self.inner.k_core_size(k))
     }
 

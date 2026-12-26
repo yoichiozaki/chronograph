@@ -524,7 +524,8 @@ ontology `b`, sorted by kind, source and target. `relation` is `"="`, or `"<"` /
 subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
 (`owl:equivalentClass`, `owl:equivalentProperty`, `rdfs:subClassOf`, `rdfs:subPropertyOf`) and
 `c.triple("skos")` the SKOS mapping property (`skos:exactMatch`, `skos:broadMatch`,
-`skos:narrowMatch`).
+`skos:narrowMatch`; `ontology.SKOS` is the namespace). Another relation or kind is an
+`InvalidValueError`, as it is in `evaluate`, `repair` and `integrate`.
 
 - **Entities.** A class is an IRI typed `owl:Class` or `rdfs:Class`, a term of an
   `rdfs:subClassOf`, `owl:equivalentClass` or `owl:disjointWith` triple, or the subject or a

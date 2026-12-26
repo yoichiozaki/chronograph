@@ -280,7 +280,10 @@ assert rdf.compact(EX + "flu", {"ex": EX}) == "ex:flu"
 `rdf.value` returns `str`, `bool`, `int` (exact, any size), `decimal.Decimal` (exact), `float`
 (the exact value of an `xsd:float` or `xsd:double`), `datetime.date` or `datetime.datetime`, and
 raises `InvalidValueError` for ill-typed literals, other datatypes and values Python cannot hold
-exactly. `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
+exactly. Integers cross in both directions whatever Python's limit for the digits of
+`int`–`str` conversions (4,300 by default).
+
+`rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
 compared by value, strings by code point, `false < true`, dates and times on the time line, where
 a time without a time zone compares with one that has a time zone only when they are more than
 14 hours apart; incomparable values give `None`. The Rust `xsd` module is the same value space

@@ -9,8 +9,9 @@ import importlib.util
 import os
 import random
 import unittest
+from collections.abc import Iterator
 from fractions import Fraction
-from typing import Literal
+from typing import Any, Literal
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -186,6 +187,27 @@ class MulticommodityFlows(unittest.TestCase):
                 check_flows(s, commodities, res)
             check_certificate(s, commodities, res)
 
+    def test_a_generator_may_reuse_what_it_yields(self) -> None:
+        """Every commodity is read before the next one is asked for."""
+
+        def refilled(commodities: list[Commodity]) -> Iterator[Any]:
+            item: list[Any] = []
+            for commodity in commodities:
+                item[:] = commodity
+                yield item
+            item.clear()
+
+        rng = random.Random(7)
+        for case in range(30):
+            objective: Literal["max_total", "min_cost"] = "max_total" if case % 2 else "min_cost"
+            n = rng.randint(3, 6)
+            s = random_graph(rng, True, n, rng.randint(n, 3 * n), 6)
+            commodities = random_commodities(rng, n, 3, True)
+            expected = alg.multicommodity_flow(s, commodities, objective=objective)
+            got = alg.multicommodity_flow(s, refilled(commodities), objective=objective)
+            for name in ("status", "value", "routed", "flows", "lengths", "potentials", "bound"):
+                self.assertEqual(getattr(got, name), getattr(expected, name), name)
+
     def test_random_instances_match_highs(self) -> None:
         if not HAVE_SCIPY:
             if REQUIRE_SCIPY:
@@ -288,6 +310,14 @@ class MulticommodityFlows(unittest.TestCase):
             check_certificate(s, commodities, res)
             if value is not None:
                 check_flows(s, commodities, res)
+
+    def test_a_repr_is_short_whatever_the_result(self) -> None:
+        s = cg.from_edges([("A", "B", 1)])
+        for demand, shown in ((4, "1/4"), (10**4400, "<a fraction of 1 by 14617 bits>")):
+            res = alg.multicommodity_flow(s, [("A", "B", demand)], objective="max_concurrent")
+            text = f"MulticommodityFlowResult(objective='max_concurrent', status='optimal', value={shown})"
+            self.assertEqual(repr(res), text)
+            self.assertTrue(res.value == Fraction(1, demand))
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)

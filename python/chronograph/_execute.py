@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from chronograph._native import Graph, _execute
 from chronograph._query import QueryResult
-from chronograph._types import AttrInput
+from chronograph._types import AttrInput, AttrValue  # noqa: F401  AttrValue: a field that ExecuteResult inherits
 
 __all__ = ["ExecuteResult", "UpdateCounters", "execute"]
 

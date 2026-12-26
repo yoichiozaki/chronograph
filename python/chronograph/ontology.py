@@ -32,8 +32,9 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import Literal, NamedTuple, TypeAlias
+from typing import Literal, NamedTuple, NoReturn, TypeAlias
 
+from chronograph._errors import InvalidValueError
 from chronograph._native import (
     Snapshot,
     _ontology_align,
@@ -49,6 +50,7 @@ from chronograph._types import DatalogStats
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 
 __all__ = [
+    "SKOS",
     "Conflict",
     "Correspondence",
     "Evaluation",
@@ -144,6 +146,8 @@ class Reasoner:
     __slots__ = ("_native",)
 
     def __init__(self, native: _Reasoner) -> None:
+        if not isinstance(native, _Reasoner):
+            raise TypeError("create reasoners with chronograph.ontology.reasoner()")
         self._native = native
 
     @property
@@ -204,9 +208,9 @@ class Reasoner:
         return self._native.contains(*_triple(triple))
 
     def __contains__(self, triple: object) -> bool:
-        if not isinstance(triple, tuple):
+        if not isinstance(triple, tuple) or len(triple) != 3 or not all(isinstance(term, str) for term in triple):
             return False
-        return self.contains(triple)  # type: ignore[arg-type]
+        return self.contains(triple)
 
     def classes(self) -> list[str]:
         """The named classes: IRIs typed as classes or used in class axioms, sorted."""
@@ -289,6 +293,15 @@ class Reasoner:
         """The same reasoner with another update policy for future :meth:`at` calls."""
         return Reasoner(self._native.with_policy(policy))
 
+    def __copy__(self) -> Reasoner:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Reasoner:
+        return self
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'Reasoner' object")
+
     def __repr__(self) -> str:
         return (
             f"Reasoner(profile={self.profile!r}, version_id={self.version_id!r}, "
@@ -353,13 +366,18 @@ class Correspondence(NamedTuple):
     def triple(self, vocabulary: Literal["owl", "skos"] = "owl") -> Triple:
         """The triple that states it: ``owl:equivalentClass`` / ``owl:equivalentProperty`` or
         ``rdfs:subClassOf`` / ``rdfs:subPropertyOf`` (``"owl"``), or ``skos:exactMatch``,
-        ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``)."""
+        ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``).
+        :class:`~chronograph.InvalidValueError` for another vocabulary, relation or kind."""
+        if vocabulary not in ("owl", "skos"):
+            raise InvalidValueError(f"a vocabulary is 'owl' or 'skos', not {vocabulary!r}")
+        if self.relation not in ("=", "<", ">"):
+            raise InvalidValueError(f"a relation is '=', '<' or '>', not {self.relation!r}")
+        if self.kind not in ("class", "property"):
+            raise InvalidValueError(f"a kind is 'class' or 'property', not {self.kind!r}")
         cls = self.kind == "class"
         if vocabulary == "skos":
             p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[self.relation]
             return Triple(self.source, SKOS + p, self.target)
-        if vocabulary != "owl":
-            raise ValueError(f"vocabulary must be 'owl' or 'skos', not {vocabulary!r}")
         if self.relation == "=":
             return Triple(self.source, OWL + ("equivalentClass" if cls else "equivalentProperty"), self.target)
         sub = RDFS + ("subClassOf" if cls else "subPropertyOf")
@@ -380,14 +398,19 @@ def _correspondence(raw: _RawCorrespondence) -> Correspondence:
 def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCorrespondence]:
     out = []
     for item in alignment:
+        if isinstance(item, str):
+            raise TypeError("an alignment is an iterable of correspondences, not of str")
         c = item if isinstance(item, Correspondence) else Correspondence(*item)  # type: ignore[arg-type]
         if not isinstance(c.source, str) or not isinstance(c.target, str):
             raise TypeError("a correspondence relates two IRIs (str)")
         if isinstance(c.confidence, bool) or not isinstance(c.confidence, int | float):
             raise TypeError(f"a confidence is a float, not {type(c.confidence).__name__}")
-        confidence = float(c.confidence)
+        try:
+            confidence = float(c.confidence)
+        except OverflowError:  # an int beyond the floats
+            confidence = math.inf if c.confidence > 0 else -math.inf
         if not math.isfinite(confidence):
-            raise ValueError(f"a confidence is in [0, 1], not {c.confidence}")
+            raise InvalidValueError(f"a confidence is in [0, 1], not {confidence}")
         if not isinstance(c.relation, str) or not isinstance(c.kind, str) or not isinstance(c.matcher, str):
             raise TypeError("relation, kind and matcher are str")
         out.append((c.source, c.target, c.relation, confidence, c.kind, c.matcher))
@@ -435,7 +458,7 @@ def align(
     ``subsumptions`` adds ``"<"`` / ``">"`` correspondences for classes left without an equivalent
     whose labels contain each other with the same head word. The result depends only on the two
     snapshots' triples and the options, sorted by kind, source and target."""
-    return [_correspondence(c) for c in _ontology_align(a, b, float(threshold), structural, properties, subsumptions)]
+    return [_correspondence(c) for c in _ontology_align(a, b, threshold, structural, properties, subsumptions)]
 
 
 def evaluate(
