@@ -168,14 +168,24 @@ pub fn complete_multipartite_graph(sizes: &[usize]) -> Result<Snapshot> {
     let n = sizes.iter().try_fold(0, |n, &s| nodes_sum(n, s))?;
     let squares: u128 = sizes.iter().map(|&s| s as u128 * s as u128).sum();
     edges_fit((n as u128 * n as u128 - squares) / 2)?;
-    let mut part = room(n as u128, "node count")?;
-    for (i, &s) in sizes.iter().enumerate() {
-        part.extend(std::iter::repeat_n(i, s));
-    }
-    let pairs = (0..n)
-        .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
-        .filter(|&(u, v)| part[u] != part[v]);
-    build(false, n, pairs, "complete multipartite graph")
+    build(
+        false,
+        n,
+        multipartite_pairs(sizes, n),
+        "complete multipartite graph",
+    )
+}
+
+/// The edges of a complete multipartite graph on `n` nodes: every node of a part with the nodes of
+/// the later parts, which are consecutive, so that no pair within a part is looked at.
+fn multipartite_pairs(sizes: &[usize], n: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut start = 0;
+    sizes.iter().flat_map(move |&size| {
+        let part = start..start + size;
+        let after = part.end;
+        start = after;
+        part.flat_map(move |u| (after..n).map(move |v| (u, v)))
+    })
 }
 
 /// Turán graph `T(n, r)`: the complete `r`-partite graph with parts as equal as possible, the
@@ -1169,6 +1179,36 @@ const KITE: &[(&str, &str, u64)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pair of nodes was once tested, also for a graph without edges. Now the pairs looked
+    /// at are the edges.
+    #[test]
+    fn multipartite_pairs_are_the_edges() {
+        let n = 1_000_000;
+        for (sizes, edges) in [
+            (vec![n], 0),
+            (vec![n, 1], n),
+            (vec![0, n, 0, 1], n),
+            (vec![0, 0], 0),
+            (vec![], 0),
+        ] {
+            assert_eq!(
+                multipartite_pairs(&sizes, sizes.iter().sum()).count(),
+                edges
+            );
+        }
+        for sizes in [vec![2, 3, 1], vec![4, 4, 4], vec![1; 7], vec![3, 0, 2]] {
+            let part: Vec<usize> = (0..sizes.len())
+                .flat_map(|i| std::iter::repeat_n(i, sizes[i]))
+                .collect();
+            let n = part.len();
+            let want: Vec<(usize, usize)> = (0..n)
+                .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
+                .filter(|&(u, v)| part[u] != part[v])
+                .collect();
+            assert_eq!(multipartite_pairs(&sizes, n).collect::<Vec<_>>(), want);
+        }
+    }
 
     fn brute_force(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
