@@ -6,6 +6,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { load } from "../../site/playground/chronograph.js";
 import {
   APPEARS,
@@ -24,7 +26,8 @@ import { Curve, FAILS } from "../../site/demo/constellation/history.js";
 import { Network, REFRESH, STRETCH } from "../../site/demo/constellation/network.js";
 import { clockText } from "../../site/demo/constellation/strip.js";
 
-const cg = await load(await readFile(process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm"));
+const wasm = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
+const cg = await load(await readFile(wasm));
 const earth = JSON.parse(await readFile("site/demo/constellation/earth.json", "utf8"));
 const parity = JSON.parse(await readFile("tests/site/constellation_parity.json", "utf8"));
 const net = new Constellation(earth.cities);
@@ -34,8 +37,8 @@ const city = (name) => {
   return i;
 };
 let checks = 0;
-const check = (label, fn) => {
-  fn();
+const check = async (label, fn) => {
+  await fn();
   checks += 1;
   console.log(`ok - constellation: ${label}`);
 };
@@ -102,6 +105,50 @@ function tableOf(network, index) {
   return Array.from(latency, (x) => (Number.isNaN(x) ? null : x));
 }
 
+/** The page's worker in a thread, as a browser runs it. `send` gives it a command; `frame` waits for
+ * one that knows of all commands so far and that `good` accepts. The page draws every frame `slow` ms
+ * after it came. */
+function startWorker({ slow = 0, ...options } = {}) {
+  const module = new URL("../../site/demo/constellation/worker.js", import.meta.url).href;
+  const thread = new Worker(
+    `const { parentPort } = require("node:worker_threads");
+    const { readFile } = require("node:fs/promises");
+    globalThis.postMessage = (message, transfer) => parentPort.postMessage(message, transfer);
+    globalThis.fetch = async (url) => new Response(await readFile(new URL(url)), { headers: { "content-type": "application/wasm" } });
+    globalThis.onmessage = null;
+    // A browser takes turns between messages from the page and those that the worker sends to itself;
+    // Node would hand on a thousand of the latter first.
+    globalThis.MessageChannel = class {
+      port1 = {};
+      port2 = { postMessage: (data) => setImmediate(() => this.port1.onmessage({ data })) };
+    };
+    import(${JSON.stringify(module)}).then(() => parentPort.on("message", (data) => globalThis.onmessage({ data })));`,
+    { eval: true },
+  );
+  let [asked, last, waiting] = [0, null, []];
+  const errors = [];
+  thread.on("message", (message) => {
+    if (message.type === "ready") return;
+    if (message.type === "error") errors.push(message.message);
+    else last = message;
+    waiting = waiting.filter((look) => !look());
+    if (message.type === "frame") setTimeout(() => thread.postMessage({ type: "drawn" }), slow);
+  });
+  const send = (type, fields = {}) => thread.postMessage({ type, n: ++asked, ...fields });
+  const frame = (good = () => true, n = asked) =>
+    new Promise((ok, fail) => {
+      const look = () => {
+        if (errors.length) fail(new Error(errors[0]));
+        else if (last !== null && last.done >= n && good(last)) ok(last);
+        else return false;
+        return true;
+      };
+      if (!look()) waiting.push(look);
+    });
+  send("start", { cities: earth.cities, targets: everywhere, seconds: 20, engine: pathToFileURL(wasm).href, source: city("Tokyo"), mode: "follow", speed: 30, visible: true, ...options });
+  return { send, frame, stop: () => thread.terminate() };
+}
+
 /** Lets the clock run `seconds` of network time at a time budget that never ends. */
 function run(network, seconds) {
   network.playing = true;
@@ -112,7 +159,7 @@ function run(network, seconds) {
 const everywhere = ["London", "New York", "São Paulo", "Sydney", "Johannesburg", "Mumbai", "Los Angeles", "Singapore"].map(city);
 const start = (options = {}) => new Network(cg, net, { source: city("Tokyo"), targets: everywhere, window: 60 * SECOND, ...options });
 
-check("the shells are the authorized ones, and orbits obey Kepler", () => {
+await check("the shells are the authorized ones, and orbits obey Kepler", () => {
   assert.equal(net.satellites, 4408);
   assert.deepEqual(SHELLS.map((s) => s.planes * s.slots), [1584, 1584, 720, 348, 172]);
   assert.equal(new Set(net.ids).size, net.nodes);
@@ -135,7 +182,7 @@ check("the shells are the authorized ones, and orbits obey Kepler", () => {
   assert.ok(Math.abs(inFibre(9560) / 1000 - 46.9) < 0.1);
 });
 
-check("every link lasts and measures what the geometry says", () => {
+await check("every link lasts and measures what the geometry says", () => {
   // Checked against positions computed here, 25 degrees of elevation from its definition.
   const positions = net.positions(77);
   const at = (i) => positions.subarray(3 * i, 3 * i + 3);
@@ -168,7 +215,7 @@ check("every link lasts and measures what the geometry says", () => {
   }
 });
 
-check("the events lead from the links of one step to those of the next, from wherever they start", () => {
+await check("the events lead from the links of one step to those of the next, from wherever they start", () => {
   const cursor = new Cursor(net);
   const links = new Map(net.links(0).map(([a, b, latency]) => [key(a, b), latency]));
   let [last, count, longest] = [0, 0, 0];
@@ -198,7 +245,7 @@ check("the events lead from the links of one step to those of the next, from whe
   assert.ok(longest > 200 * SECOND && longest < 300 * SECOND, `a link to the ground lasted ${longest / SECOND} s`);
 });
 
-check("the events are those of examples/constellation.py", () => {
+await check("the events are those of examples/constellation.py", () => {
   const cursor = new Cursor(net);
   const hash = createHash("sha256");
   let events = 0;
@@ -211,7 +258,7 @@ check("the events are those of examples/constellation.py", () => {
   assert.deepEqual({ events, sha256: hash.digest("hex") }, parity.events);
 });
 
-check("every version holds the links of its moment, and the routes are the fastest", () => {
+await check("every version holds the links of its moment, and the routes are the fastest", () => {
   const network = start();
   assert.equal(cg.call("info", { snapshot: network.main.head }).digest, parity.digests[0]);
   run(network, parity.steps / 4);
@@ -235,7 +282,7 @@ check("every version holds the links of its moment, and the routes are the faste
   network.close();
 });
 
-check("the latency curve is exact at every single version", () => {
+await check("the latency curve is exact at every single version", () => {
   const network = start();
   run(network, 1.5);
   const target = 4;
@@ -258,7 +305,7 @@ check("the latency curve is exact at every single version", () => {
   network.close();
 });
 
-check("any kept moment opens as it was, across cut histories", () => {
+await check("any kept moment opens as it was, across cut histories", () => {
   const network = start({ window: 25 * SECOND });
   run(network, 42);
   const { main } = network;
@@ -292,7 +339,7 @@ check("any kept moment opens as it was, across cut histories", () => {
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
-check("every version that is counted opens by its number, also when several share a microsecond", () => {
+await check("every version that is counted opens by its number, also when several share a microsecond", () => {
   // The changes in their order, from the orbits alone: version n holds the first n of them.
   const events = [];
   for (const cursor = new Cursor(net); cursor.time < 42 * SECOND; ) events.push(...cursor.next());
@@ -353,7 +400,7 @@ check("every version that is counted opens by its number, also when several shar
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
-check("the two changes of the microsecond 7,448 are versions 10 and 11, with a depth and a change each", () => {
+await check("the two changes of the microsecond 7,448 are versions 10 and 11, with a depth and a change each", () => {
   const network = start();
   run(network, 0.01);
   const seen = [10, 11].map((n) => {
@@ -374,7 +421,7 @@ check("the two changes of the microsecond 7,448 are versions 10 and 11, with a d
   network.close();
 });
 
-check("a branch goes on from any single version, with the changes that follow it in its microsecond", () => {
+await check("a branch goes on from any single version, with the changes that follow it in its microsecond", () => {
   const network = start({ window: 40 * SECOND });
   run(network, 11);
   // From the second of three changes in one microsecond the branch makes the third one, and no other again.
@@ -441,7 +488,134 @@ check("a branch goes on from any single version, with the changes that follow it
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
-check("lost satellites branch off, from now or from the past, and the network goes on without them", () => {
+await check("the target stays when the source changes, and the source is never the target", () => {
+  const network = start();
+  const [london, cairo, sydney, moscow] = ["London", "Cairo", "Sydney", "Moscow"].map(city);
+  assert.deepEqual([network.target, network.targets], [everywhere[0], everywhere]);
+  network.setTarget(sydney);
+  network.setSource(london);
+  assert.deepEqual([network.target, network.targets], [sydney, everywhere.filter((c) => c !== london)]);
+  // The source itself: nothing changes, and no city leaves the list for it.
+  network.setTarget(london);
+  assert.deepEqual([network.target, network.targetCities], [sydney, everywhere]);
+  // The target becomes the source: the next one in the list takes its place, the last one at the end.
+  const next = everywhere[everywhere.indexOf(sydney) + 1];
+  network.setSource(sydney);
+  assert.equal(network.target, next);
+  network.setTarget(everywhere.at(-1));
+  network.setSource(everywhere.at(-1));
+  assert.equal(network.target, everywhere.at(-2));
+  network.setTarget(moscow);
+  assert.deepEqual([network.target, network.targets], [moscow, [...everywhere.slice(0, -1), moscow]]);
+  network.setSource(cairo);
+  assert.deepEqual([network.target, network.routes().map((r) => r.city)], [moscow, [...everywhere.slice(0, -1), moscow]]);
+  network.close();
+});
+
+await check("commands that cross the frames mean what they say in the state that they find", async () => {
+  const [tokyo, london, cairo] = ["Tokyo", "London", "Cairo"].map(city);
+  // What is chosen while the engine loads holds from the first frame on.
+  const page = startWorker({ slow: 30 });
+  page.send("source", { source: london });
+  page.send("speed", { speed: 10 });
+  let frame = await page.frame();
+  assert.deepEqual([frame.source, frame.speed, frame.target], [london, 10, everywhere[1]]);
+  // The row of the city that has just become the source, still on display.
+  page.send("source", { source: tokyo });
+  page.send("target", { city: london });
+  assert.equal((await page.frame()).target, london);
+  for (const mode of ["follow", "recompute", "refresh"]) {
+    page.send("mode", { mode });
+    page.send("source", { source: london });
+    page.send("target", { city: london });
+    frame = await page.frame();
+    assert.deepEqual([frame.source, frame.mode, frame.routes.length], [london, mode, everywhere.length - 1]);
+    assert.ok(frame.target !== london && frame.routes.some((r) => r.city === frame.target));
+    // It plays and rewinds as before.
+    page.send("play", { playing: true });
+    const later = frame.time + 200_000;
+    await page.frame(({ time }) => time >= later);
+    page.send("play", { playing: false });
+    page.send("seek", { by: -100_000 });
+    const { time } = await page.frame();
+    page.send("target", { city: cairo });
+    page.send("source", { source: tokyo });
+    page.send("target", { city: london });
+    frame = await page.frame();
+    assert.deepEqual([frame.source, frame.target, frame.time, frame.live], [tokyo, london, time, false]);
+    page.send("seek", { time: Infinity });
+  }
+  // Steps count from where the network is, not from what the page has seen of it.
+  frame = await page.frame();
+  for (let i = 0; i < 5; i++) page.send("step", { by: -1 });
+  for (let i = 0; i < 3; i++) page.send("seek", { by: -1000 });
+  const moved = await page.frame();
+  assert.ok(moved.version < frame.version - 5 && moved.time <= frame.time - 3000 && moved.time > frame.time - 9000, `${moved.time} after ${frame.time}`);
+  // The first hop is that of the route from the new source.
+  page.send("source", { source: cairo });
+  page.send("cut");
+  frame = await page.frame();
+  const [{ gone, target }, ...others] = frame.answers;
+  assert.ok(net.near(cairo, net.positions(frame.time / SECOND)).includes(gone), "a satellite above Cairo");
+  assert.deepEqual([target, others, frame.shown, frame.lines.length, frame.playing], [frame.target, [], 1, 2, true]);
+  await page.stop();
+});
+
+await check("any commands in any order leave a network that agrees with itself", async () => {
+  // Bursts without waiting for a frame; a model of what they mean says what the next frame must show.
+  let seed = 489;
+  const random = (n) => {
+    seed = (Math.imul(seed ^ (seed >>> 15), seed | 1) + 0x6d2b79f5) >>> 0;
+    return seed % n;
+  };
+  const some = [...everywhere, city("Tokyo"), city("Moscow"), city("Cairo")];
+  const page = startWorker();
+  const model = { source: city("Tokyo"), target: everywhere[0], mode: "follow", speed: 30, playing: false };
+  const commands = {
+    source: () => ({ source: (model.source = some[random(some.length)]) }),
+    target: () => {
+      const chosen = some[random(some.length)];
+      if (chosen !== model.source) model.target = chosen;
+      return { city: chosen };
+    },
+    mode: () => ({ mode: (model.mode = ["follow", "recompute", "refresh"][random(3)]) }),
+    speed: () => ({ speed: (model.speed = [1, 10, 30][random(3)]) }),
+    play: () => ({ playing: (model.playing = random(3) > 0) }),
+    seek: () => (random(2) ? { time: random(3 * SECOND) } : { by: random(2 * SECOND) - SECOND }),
+    open: () => ({ version: random(4000) }),
+    step: () => ({ by: random(3) - 1 }),
+    show: () => ({ line: random(2) }),
+    lose: () => ({ losses: Array.from({ length: random(3) }, (_, i) => ({ after: 1000 * i, satellite: random(net.satellites) })) }),
+    cut: () => {
+      model.playing = true;
+      return {};
+    },
+    discard: () => ({}),
+    visible: () => ({ visible: true }),
+  };
+  const names = Object.keys(commands);
+  let previous = 0;
+  for (let burst = 0; burst < 120; burst++) {
+    for (let i = random(6); i >= 0; i--) {
+      const name = names[random(names.length)];
+      page.send(name, commands[name]());
+      // The city that takes the place of a target which became the source is the network's choice.
+      if (model.target === model.source) model.target = null;
+    }
+    const frame = await page.frame();
+    const { source, target, mode, speed, playing } = frame;
+    assert.deepEqual({ source, target: model.target === null ? null : target, mode, speed, playing }, model, `burst ${burst}`);
+    model.target = target;
+    assert.ok(target !== source && frame.routes.some((r) => r.city === target) && frame.routes.every((r) => r.city !== source));
+    const line = frame.lines[frame.shown];
+    assert.ok(frame.first <= frame.version && frame.version <= frame.last && line.oldest <= frame.time && frame.time <= line.time);
+    assert.ok(frame.done > previous && frame.curves.every(({ times, values }) => times.length === values.length));
+    previous = frame.done;
+  }
+  await page.stop();
+});
+
+await check("lost satellites branch off, from now or from the past, and the network goes on without them", () => {
   const network = start();
   run(network, 12);
   const undisturbed = start();
@@ -512,7 +686,7 @@ check("lost satellites branch off, from now or from the past, and the network go
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
-check("a city whose satellites are all gone is cut off, and the comparison says so", () => {
+await check("a city whose satellites are all gone is cut off, and the comparison says so", () => {
   const network = start();
   run(network, 2);
   const reykjavik = city("Reykjavík");
@@ -528,7 +702,7 @@ check("a city whose satellites are all gone is cut off, and the comparison says 
   network.close();
 });
 
-check("computing the table anew at every version gives the same routes, version by version", () => {
+await check("computing the table anew at every version gives the same routes, version by version", () => {
   const [follow, anew] = [start(), start({ mode: "recompute" })];
   run(follow, 0.4);
   run(anew, 0.4);
@@ -592,7 +766,7 @@ function assertWorn(network, expected, label) {
   }
 }
 
-check("a table that is only refreshed now and then is worth the same, watched or looked up later", () => {
+await check("a table that is only refreshed now and then is worth the same, watched or looked up later", () => {
   const network = start({ mode: "refresh" });
   const moments = [0, 7_448, 9_876_000, 14_999_999, 15_000_000, 15_000_001, 22_500_000, 29_999_999, 30_000_000, 31_234_567, 44_999_999];
   const watched = new Map();
@@ -647,7 +821,7 @@ check("a table that is only refreshed now and then is worth the same, watched or
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
-check("the oldest moment that is kept shows the table of the refresh before it", () => {
+await check("the oldest moment that is kept shows the table of the refresh before it", () => {
   const [network, late] = [start({ mode: "refresh", window: 20 * SECOND }), start({ window: 20 * SECOND })];
   for (const n of [network, late]) run(n, 64);
   late.setMode("refresh");
@@ -662,7 +836,7 @@ check("the oldest moment that is kept shows the table of the refresh before it",
   }
 });
 
-check("on a branch the old table stays in use, and is computed again when it is due", () => {
+await check("on a branch the old table stays in use, and is computed again when it is due", () => {
   const network = start({ mode: "refresh" });
   run(network, 16);
   // A plane is lost in the microsecond of a refresh. The table is computed after all of its changes:
@@ -720,7 +894,7 @@ check("on a branch the old table stays in use, and is computed again when it is 
   network.close();
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
-check("a long run needs no more memory than its window", () => {
+await check("a long run needs no more memory than its window", () => {
   const network = start({ window: 20 * SECOND });
   network.speed = 1000;
   run(network, 60);
@@ -746,7 +920,7 @@ check("a long run needs no more memory than its window", () => {
   network.close();
 });
 
-check("the time that a table from scratch takes is measured right, also by a coarse clock and with interruptions", () => {
+await check("the time that a table from scratch takes is measured right, also by a coarse clock and with interruptions", () => {
   // A machine that needs a known time for a table and none for anything else, and that stalls
   // now and then; its clock ticks once per millisecond.
   for (const [cost, tick] of [[0.2, 1], [0.55, 1], [0.9, 1], [0.55, 0.1]]) {
@@ -767,7 +941,7 @@ check("the time that a table from scratch takes is measured right, also by a coa
   }
 });
 
-check("a step function finds its value by time and forgets only what is over", () => {
+await check("a step function finds its value by time and forgets only what is over", () => {
   const curve = new Curve();
   for (const [time, value] of [[10, 1], [20, 2], [30, 2], [40, null], [50, 3]]) curve.push(time, value);
   assert.deepEqual([curve.times, curve.values], [[10, 20, 40, 50], [1, 2, null, 3]]);
@@ -781,7 +955,7 @@ check("a step function finds its value by time and forgets only what is over", (
   assert.deepEqual([copy.at(25), copy.at(45), copy.times.length], [2, null, 4]);
 });
 
-check("the clock shows hours when there are any, and never sixty seconds", () => {
+await check("the clock shows hours when there are any, and never sixty seconds", () => {
   const texts = [[0, 1], [59.97, 1], [59.97, 0], [60, 1], [119.9, 1], [3599.99, 1], [3600, 0], [4512.34, 1]].map(([seconds, digits]) => clockText(seconds * SECOND, digits));
   assert.deepEqual(texts, ["0:00.0", "0:59.9", "0:59", "1:00.0", "1:59.9", "59:59.9", "1:00:00", "1:15:12.3"]);
 });

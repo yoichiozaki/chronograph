@@ -441,7 +441,11 @@ export class Network {
     this.chosen = null;
     /** The version that was opened to show a moment of the past, with its route table. */
     this.view = null;
+    /** The cities whose latency is recorded: `targetCities` without the source. */
     this.targetCities = targets;
+    this.targets = [];
+    /** The one that the timeline shows. */
+    this.target = undefined;
     this.setSource(source);
     /** Links that appeared or disappeared on the line on display since the caller last emptied
      * the list, as `a, b, kind` in a row. */
@@ -483,7 +487,6 @@ export class Network {
   setSource(source) {
     this.sourceCity = source;
     this.source = this.net.satellites + source;
-    this.targets = [];
     for (const line of this.lines) line.aged = null;
     this.setTargets(this.targetCities);
     for (const line of this.lines) {
@@ -493,11 +496,16 @@ export class Network {
     this.look();
   }
 
-  /** The cities whose latency is recorded, from now on for new ones. */
+  /** The cities whose latency is recorded, from now on for new ones. The target stays if it is one of
+   * them; otherwise the next one in the list, or the last, takes its place. */
   setTargets(cities) {
     const before = this.targets;
     this.targetCities = cities;
     this.targets = cities.filter((city) => city !== this.sourceCity);
+    if (!this.targets.includes(this.target)) {
+      const place = cities.indexOf(this.target);
+      this.target = this.targets.find((city) => cities.indexOf(city) > place) ?? this.targets.at(-1);
+    }
     this.targetNamed = new Map(this.targets.map((city, i) => [this.net.cities[city][0], i]));
     for (const line of this.lines) {
       const known = new Map(before.map((city, i) => [city, line.curves[i]]));
@@ -505,6 +513,14 @@ export class Network {
       if (line.table !== null) line.note();
     }
     this.age();
+  }
+
+  /** Chooses the target. A city that is not recorded takes the last place in the list; the source has
+   * no way to itself and is no target. */
+  setTarget(city) {
+    if (city === this.sourceCity) return;
+    if (!this.targets.includes(city)) this.setTargets([...this.targetCities.slice(0, -1), city]);
+    this.target = city;
   }
 
   setMode(mode) {

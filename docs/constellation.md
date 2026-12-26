@@ -153,6 +153,13 @@ storm.remove_node("s2")
 assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_600 + 3_100
 ```
 
+- **One owner of the state.** Only the network in the worker knows what is on display: the line, the
+  version, the city that the routes start from, the target, the mode. The page sends numbered commands
+  and does not wait for them. The worker carries them out in their order and judges them by the state
+  that it finds, because the page may have shown an older one when somebody clicked: a target is a
+  city, not a place in the list, and a step goes on from where the step before it led. Every frame
+  tells the whole state and the number of the last command in it, and the controls follow a frame that
+  knows of all commands. What is chosen while the engine loads waits for it.
 - **Bounded memory.** A snapshot keeps the changes of all commits before it. Every seven and a half
   seconds of network time the worker starts a new history from the same content
   ([`without_history`](semantics.md#endless-histories-without_history)) and keeps the last version of
@@ -217,7 +224,9 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   separate Dijkstra; the recorded latencies with that Dijkstra, version by version; a table that is
   refreshed now and then, watched and looked up later, with one from scratch for the links of its
   refresh whose ways are followed through the links of the moment; the memory after 400,000 versions
-  with its bound; and the measured time of a table from scratch with that of a simulated machine.
+  with its bound; and the measured time of a table from scratch with that of a simulated machine. It
+  runs the worker, too, and sends it hundreds of random commands without waiting for its frames: they
+  must agree with a model of what the commands mean.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
@@ -225,9 +234,9 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the
-  field, the buttons, the keys and the cells, the storm, the keyboard, small screens, reduced motion, a
-  machine without a graphics card, a browser without WebGL, and that it asks no other server for
-  anything.
+  field, the buttons, the keys and the cells, the storm, the keyboard, small screens, reduced motion,
+  what is chosen while the engine loads, quick clicks and keys with a slow worker, a machine without a
+  graphics card, a browser without WebGL, and that it asks no other server for anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

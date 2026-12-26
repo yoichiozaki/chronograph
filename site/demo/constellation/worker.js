@@ -1,6 +1,11 @@
 // The engine side of the Constellation demo: runs the network in a worker, as fast as the clock
 // asks for and the machine allows, and sends the page what it draws.
 //
+// The network here is the only one that knows what is on display. The page sends numbered commands.
+// They are carried out in their order, and judged by the state of the network, because the page may
+// have shown an older one when somebody clicked. A frame tells the whole state and the number of the
+// last command in it.
+//
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { load } from "../../playground/chronograph.js";
@@ -23,8 +28,11 @@ const AROUND = 64;
 
 let cg;
 let network;
-/** The target whose latency the timeline shows, as an index into `network.targets`. */
-let target = 0;
+/** The number of the last command that was carried out, and what the page is to say about commands
+ * since the last frame: `{ gone, target }`, the satellite that was taken out on the way to a city, or
+ * `null` if there was no way. */
+let done = 0;
+let answers = [];
 let visible = true;
 /** The page has drawn the last frame. */
 let ready = true;
@@ -52,9 +60,11 @@ wake.onmessage = () => {
   }
 };
 
+let failed = false;
 function fail(error) {
   network = undefined;
-  postMessage({ type: "error", message: `${error.name}: ${error.message}` });
+  if (!failed) postMessage({ type: "error", message: `${error.name}: ${error.message}` });
+  failed = true;
 }
 
 function round() {
@@ -83,6 +93,8 @@ function frame() {
   const { line } = network;
   const message = {
     type: "frame",
+    done,
+    answers,
     time: network.clock,
     version: network.version,
     first: line.first,
@@ -93,7 +105,7 @@ function frame() {
     achieved: network.achieved,
     mode: network.mode,
     source: network.sourceCity,
-    target: network.targets[target],
+    target: network.target,
     shown: network.shown,
     lines: network.lines.map((l) => ({
       time: l.time,
@@ -119,8 +131,9 @@ function frame() {
     sent.table = time;
   }
   if (changed || time - sent.curves > CURVES) {
+    const place = network.targets.indexOf(network.target);
     message.curves = network.lines.map((l) => {
-      const { times, values } = (l.aged ?? l).curves[target];
+      const { times, values } = (l.aged ?? l).curves[place];
       return { times: times.slice(), values: values.slice() };
     });
     message.activity = [...network.activity];
@@ -135,7 +148,7 @@ function frame() {
   message.flashes = new Uint16Array(network.flashes);
   network.flashes.length = 0;
   transfer.push(message.flashes.buffer);
-  [changed, ready] = [false, false];
+  [changed, ready, answers] = [false, false, []];
   postMessage(message, transfer);
 }
 
@@ -147,9 +160,11 @@ function lost(line) {
 }
 
 const commands = {
-  async start({ cities, source, targets, seconds, engine }) {
+  async start({ cities, targets, seconds, engine, source, mode, speed, visible: on }) {
     cg = await load(new URL(engine, import.meta.url));
-    network = new Network(cg, new Constellation(cities), { source, targets, window: seconds * 1e6 });
+    network = new Network(cg, new Constellation(cities), { source, targets, window: seconds * 1e6, mode });
+    network.speed = speed;
+    commands.visible({ visible: on });
     postMessage({ type: "ready" });
   },
   play({ playing }) {
@@ -164,15 +179,13 @@ const commands = {
   },
   source({ source }) {
     network.setSource(source);
-    target = Math.min(target, network.targets.length - 1);
   },
   target({ city }) {
-    // A city that is not in the list takes the last place.
-    if (!network.targets.includes(city)) network.setTargets([...network.targetCities.slice(0, -1), city]);
-    target = network.targets.indexOf(city);
+    network.setTarget(city);
   },
-  seek({ time }) {
-    network.seek(time);
+  /** To a moment, or `by` microseconds further from the one on display. */
+  seek({ time, by }) {
+    network.seek(time ?? network.clock + by);
   },
   open({ version }) {
     network.open(version);
@@ -187,6 +200,16 @@ const commands = {
     comparison = null;
     network.lose(losses);
   },
+  /** Takes out the first satellite on the way to the target and goes on. */
+  cut() {
+    const { target } = network;
+    const { path } = network.routes().find(({ city }) => city === target);
+    const gone = path.length > 2 ? path[1] : null;
+    answers.push({ gone, target });
+    if (gone === null) return;
+    commands.lose({ losses: [{ after: 0, satellite: gone }] });
+    commands.play({ playing: true });
+  },
   discard() {
     network.discard();
   },
@@ -199,11 +222,17 @@ const commands = {
   },
 };
 
+/** The start loads the engine, which takes a while; commands that come before it is done wait for it. */
+let started = null;
+
 onmessage = async ({ data }) => {
   try {
-    if (data.type !== "start" && network === undefined) return;
-    await commands[data.type](data);
-    if (data.type !== "drawn") changed = true;
+    if (data.type === "start") started = commands.start(data);
+    await started;
+    if (network === undefined) return;
+    if (data.type !== "start") commands[data.type](data);
+    // What was drawn is no command: it has no number and changes nothing.
+    if (data.n !== undefined) [done, changed] = [data.n, true];
     next();
   } catch (error) {
     fail(error);
