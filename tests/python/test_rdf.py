@@ -120,6 +120,17 @@ class Parsing(unittest.TestCase):
                 rdf.Quad(EX + "s", EX + "p", EX + "o", EX + "g"),
             ],
         )
+        # A label of the document is never given to another blank node, in either order.
+        anonymous = "[] <urn:p> [] ."
+        named = "_:g0 { _:g0 <urn:q> _:g2, _:g0 } _:g2 <urn:q> <<( _:g0 <urn:q> _:g2 )>> ."
+        expected = [
+            rdf.Quad("_:g1", "urn:p", "_:g3", None),
+            rdf.Quad("_:g0", "urn:q", "_:g2", "_:g0"),
+            rdf.Quad("_:g0", "urn:q", "_:g0", "_:g0"),
+            rdf.Quad("_:g2", "urn:q", "<<( _:g0 <urn:q> _:g2 )>>", None),
+        ]
+        self.assertEqual(rdf.parse_dataset(f"{anonymous} {named}", "trig"), expected)
+        self.assertEqual(rdf.parse_dataset(f"{named} {anonymous}", "trig"), expected[1:] + expected[:1])
 
     def test_syntax_errors_have_positions(self) -> None:
         with self.assertRaises(cg.RdfSyntaxError) as ctx:

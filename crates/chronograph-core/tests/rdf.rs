@@ -989,34 +989,38 @@ fn dataset() -> impl Strategy<Value = Dataset> {
         })
 }
 
-fn relabelled(d: &Dataset, salt: u64) -> Dataset {
-    fn term(t: &Term, salt: u64) -> Term {
+/// The quads with `name(label)` for every blank node label.
+fn with_labels(quads: &[Quad], name: &dyn Fn(&str) -> String) -> Vec<Quad> {
+    fn term(t: &Term, name: &dyn Fn(&str) -> String) -> Term {
         match t {
-            Term::BlankNode(b) => Term::blank(&format!("q{salt}_{}", b.label())).unwrap(),
+            Term::BlankNode(b) => Term::blank(&name(b.label())).unwrap(),
             Term::Triple(tr) => Term::from(
                 Triple::new(
-                    term(tr.subject(), salt),
+                    term(tr.subject(), name),
                     tr.predicate().clone(),
-                    term(tr.object(), salt),
+                    term(tr.object(), name),
                 )
                 .unwrap(),
             ),
             other => other.clone(),
         }
     }
-    let mut quads: Vec<Quad> = d
-        .quads()
+    quads
         .iter()
         .map(|q| {
             Quad::new(
-                term(q.subject(), salt),
+                term(q.subject(), name),
                 q.predicate().clone(),
-                term(q.object(), salt),
-                q.graph().map(|g| term(g, salt)),
+                term(q.object(), name),
+                q.graph().map(|g| term(g, name)),
             )
             .unwrap()
         })
-        .collect();
+        .collect()
+}
+
+fn relabelled(d: &Dataset, salt: u64) -> Dataset {
+    let mut quads = with_labels(d.quads(), &|label| format!("q{salt}_{label}"));
     quads.reverse();
     Dataset::from_quads(quads)
 }
@@ -1064,6 +1068,139 @@ fn random_datasets_round_trip_through_snapshots_and_every_dataset_format() {
             check_dataset(&d).map_err(TestCaseError::fail)
         })
         .unwrap();
+}
+
+/// Writes a TriG document from a list of choices, with blank nodes everywhere the grammar
+/// allows them: `_:` with the label `{prefix}0` to `{prefix}5`, or without a label.
+struct LabelledDocument<'a> {
+    choices: std::slice::Iter<'a, u8>,
+    prefix: &'a str,
+}
+
+impl LabelledDocument<'_> {
+    fn below(&mut self, n: u8) -> u8 {
+        self.choices.next().unwrap_or(&0) % n
+    }
+
+    fn node(&mut self) -> String {
+        match self.below(5) {
+            0 => "<urn:a>".into(),
+            1 | 2 => "[]".into(),
+            _ => {
+                let n = self.below(6);
+                format!("_:{}{n}", self.prefix)
+            }
+        }
+    }
+
+    fn triple_object(&mut self, depth: u8) -> String {
+        match self.below(3) {
+            0 if depth > 0 => {
+                let (s, o) = (self.node(), self.triple_object(depth - 1));
+                format!("<<( {s} <urn:p> {o} )>>")
+            }
+            _ => self.node(),
+        }
+    }
+
+    fn object(&mut self, depth: u8) -> String {
+        match self.below(8) {
+            0 if depth > 0 => format!("[ <urn:q> {} ]", self.object(depth - 1)),
+            1 if depth > 0 => {
+                let (a, b) = (self.object(depth - 1), self.object(depth - 1));
+                format!("( {a} {b} )")
+            }
+            2 => {
+                let (s, o) = (self.node(), self.triple_object(1));
+                format!("<< {s} <urn:p> {o} >>")
+            }
+            3 => {
+                let (s, o, r) = (self.node(), self.triple_object(1), self.node());
+                format!("<< {s} <urn:p> {o} ~ {r} >>")
+            }
+            _ => self.triple_object(2),
+        }
+    }
+
+    fn statement(&mut self) -> String {
+        let (s, o) = (self.node(), self.object(2));
+        let note = match self.below(6) {
+            0 => "~".into(),
+            1 => format!("~ {}", self.node()),
+            2 => format!("{{| <urn:q> {} |}}", self.object(1)),
+            3 => format!("~ {} {{| <urn:q> {} |}}", self.node(), self.object(1)),
+            _ => String::new(),
+        };
+        let triple = format!("{s} <urn:p> {o} {note} .");
+        match self.below(3) {
+            0 => format!("{} {{ {triple} }}", self.node()),
+            _ => triple,
+        }
+    }
+
+    fn write(choices: &[u8], prefix: &str) -> String {
+        let choices = choices.iter();
+        let mut document = LabelledDocument { choices, prefix };
+        let mut lines = Vec::new();
+        while document.choices.len() > 0 {
+            lines.push(document.statement());
+        }
+        lines.join("\n")
+    }
+}
+
+#[test]
+fn documents_keep_their_blank_node_labels() {
+    let parse = |doc: &str, format: Format| {
+        let mut quads = Vec::new();
+        rdf::parse_quads(doc, format, None, |q| {
+            quads.push(q);
+            Ok(())
+        })
+        .unwrap();
+        quads
+    };
+    // The labels of the subjects, whatever the order of the statements.
+    for (doc, labels) in [
+        ("[] <urn:p> 1 . _:g0 <urn:q> 2 .", ["g1", "g0"]),
+        ("_:g0 <urn:q> 2 . [] <urn:p> 1 .", ["g0", "g1"]),
+        ("[] <urn:p> 1 . _:g1 <urn:q> _:g0.", ["g2", "g1"]),
+        // Labels that only look like a generated one take no number away.
+        ("[] <urn:p> 1 . _:g00 <urn:q> _:g0a .", ["g0", "g00"]),
+        (
+            "[] <urn:p> 1 . _:g18446744073709551616 <urn:q> _:g .",
+            ["g0", "g18446744073709551616"],
+        ),
+    ] {
+        for format in [Format::Turtle, Format::TriG] {
+            let quads = parse(doc, format);
+            let subjects: Vec<String> = quads.iter().map(|q| q.subject().to_node_id()).collect();
+            assert_eq!(subjects, labels.map(|l| format!("_:{l}")), "{doc}");
+        }
+    }
+    // Random documents against the same documents with labels that cannot collide.
+    let collisions = std::cell::Cell::new(0);
+    let mut runner = TestRunner::new(config(343));
+    runner
+        .run(&prop::collection::vec(any::<u8>(), 1..60), |choices| {
+            let doc = LabelledDocument::write(&choices, "g");
+            let free: Vec<String> = (0..500)
+                .map(|n| format!("g{n}"))
+                .filter(|label| !doc.contains(&format!("_:{label}")))
+                .collect();
+            if doc.contains("_:g0") && doc.contains("[]") {
+                collisions.set(collisions.get() + 1);
+            }
+            let apart = parse(&LabelledDocument::write(&choices, "x"), Format::TriG);
+            let expected = with_labels(&apart, &|label| match label.strip_prefix('x') {
+                Some(n) => format!("g{n}"),
+                None => free[label[1..].parse::<usize>().unwrap()].clone(),
+            });
+            prop_assert_eq!(parse(&doc, Format::TriG), expected, "{}", doc);
+            Ok(())
+        })
+        .unwrap();
+    assert!(collisions.get() > 20, "{collisions:?}");
 }
 
 /// Valid documents to corrupt: W3C inputs of every format and a few generated ones.

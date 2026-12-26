@@ -282,7 +282,9 @@ Versioned knowledge graphs, live queries and exact optimization
   position did not count the white space before it.
 - **RDF round trips.** Every document that Turtle and TriG serialization writes can be read again: a
   blank node whose brackets would take a triple term beyond the limit of 64 levels gets its label.
-  The level that an annotation adds counts, when reading and when writing.
+  The level that an annotation adds counts, when reading and when writing. `rdf.parse_dataset` keeps
+  every blank node label of a document: `[]` could take the label `_:g0` before the document used it,
+  and the node that the document called `_:g0` got another one.
 
 ## 0.4.0 — unreleased
 

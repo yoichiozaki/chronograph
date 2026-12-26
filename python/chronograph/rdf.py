@@ -195,8 +195,9 @@ def parse(
 
 def parse_dataset(source: Source, format: Format | str | None = None, *, base: str | None = None) -> list[Quad]:
     """The quads of an RDF document in document order, without building a snapshot. Blank
-    nodes keep the document's labels (Turtle and TriG label anonymous blank nodes ``g0``,
-    ``g1``, ...), and annotations stay reifying triples. Errors as for :func:`parse`."""
+    nodes keep the document's labels (Turtle and TriG label the others ``g0``, ``g1``, ...,
+    leaving out the numbers of labels that occur anywhere in the document), and annotations stay
+    reifying triples. Errors as for :func:`parse`."""
     data, fmt = _read(source, format)
     return [Quad(*q) for q in _rdf_parse_quads(data, fmt, base)]
 

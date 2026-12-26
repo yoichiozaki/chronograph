@@ -132,6 +132,15 @@ fn language_tags_are_case_insensitive() {
 }
 
 #[test]
+fn generated_labels_leave_out_those_of_the_document() {
+    // `_:g0` is another node than the ones without a label, also before it occurs.
+    let doc = "[] <http://ex/p> [] . _:g0 <http://ex/q> _:g2 .";
+    let d = parse_dataset(doc, Format::Turtle, None).unwrap();
+    let expected = "_:g0 <http://ex/q> _:g2 .\n_:g1 <http://ex/p> _:g3 .\n";
+    assert_eq!(d.to_nquads(), expected);
+}
+
+#[test]
 fn documents_at_the_nesting_limit_can_be_read_back() {
     // The parser counts the brackets of a blank node and the triple terms inside them together.
     let mut object = "<http://ex/o>".to_string();

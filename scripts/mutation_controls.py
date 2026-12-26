@@ -81,6 +81,7 @@ RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
 RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
 RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
+RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
@@ -729,6 +730,14 @@ MUTATIONS = [
         "        if d > MAX_INLINE || d + w.term_levels(b) > MAX_NESTING {",
         "        if d > MAX_INLINE {",
         "rdf::tests::documents_at_the_nesting_limit_can_be_read_back",
+        target="lib",
+    ),
+    Mutation(
+        "a blank node without a label takes one that the document uses further on",
+        RDF_TURTLE,
+        "        let reserved = self.reserved.get_or_insert_with(|| numbered_labels(text));",
+        "        let reserved = self.reserved.insert(numbered_labels(&text[..self.lx.pos]));",
+        "rdf::tests::generated_labels_leave_out_those_of_the_document",
         target="lib",
     ),
     Mutation(

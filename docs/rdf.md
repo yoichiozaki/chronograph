@@ -164,7 +164,9 @@ keyed by its edge key (see [multigraphs](semantics.md#multigraphs)), and `added_
 | TriG | `trig`, `application/trig` | `.trig` | yes |
 
 **Reading.** The parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
-without building a snapshot) and accept the full grammars of RDF 1.2:
+without building a snapshot and with the blank node labels of the document, so they can be traced
+back to it; blank nodes without a label get `g0`, `g1`, ..., leaving out the numbers that the
+document uses anywhere) and accept the full grammars of RDF 1.2:
 
 - `@prefix` / `PREFIX`, `@base` / `BASE`, `VERSION` / `@version`, and relative IRIs resolved
   against the base (the `base` argument, then `BASE` directives) per RFC 3986 §5.2; IRIs are

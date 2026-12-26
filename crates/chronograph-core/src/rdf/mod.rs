@@ -166,8 +166,9 @@ pub fn decode(bytes: &[u8]) -> Result<&str> {
 }
 
 /// Parses a document and calls `sink` with every quad, in document order, without building a
-/// dataset. Blank node labels are those of the document (Turtle and TriG label anonymous blank
-/// nodes `g0`, `g1`, ...). `base` resolves relative references in Turtle and TriG.
+/// dataset. Blank nodes keep the labels of the document; Turtle and TriG label the others `g0`,
+/// `g1`, ..., leaving out the numbers of labels that occur anywhere in the document. `base`
+/// resolves relative references in Turtle and TriG.
 pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, sink: F) -> Result<()>
 where
     F: FnMut(Quad) -> Result<()>,
@@ -184,7 +185,8 @@ where
     }
 }
 
-/// Parses a document into a dataset, keeping the document's blank node labels.
+/// Parses a document into a dataset, keeping the document's blank node labels (see
+/// [`parse_quads`]).
 pub fn parse_dataset(text: &str, format: Format, base: Option<&str>) -> Result<Dataset> {
     let mut quads = Vec::new();
     parse_quads(text, format, base, |q| {
