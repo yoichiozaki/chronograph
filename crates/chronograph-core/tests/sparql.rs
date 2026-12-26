@@ -1270,6 +1270,52 @@ fn operators_bind_as_in_the_grammar() {
 }
 
 #[test]
+fn nan_is_not_equal_to_itself() {
+    let s = parse(
+        "PREFIX : <http://example.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+         :f :v 'NaN'^^xsd:float . :d :v 'NaN'^^xsd:double . :e :v 1e0 . :o :v 'NaN'^^:other .",
+        Format::Turtle,
+    );
+    let tests =
+        "(?x = ?x AS ?eq) (?x != ?x AS ?ne) (?x IN (1, ?x) AS ?in) (?x NOT IN (?x, 1) AS ?out)
+                 (?x <= ?x AS ?le) (sameTerm(?x, ?x) AS ?same)";
+    for nans in [
+        "VALUES ?x { 'NaN'^^xsd:float 'NaN'^^xsd:double }",
+        "VALUES ?s { :f :d } ?s :v ?x",
+        "VALUES ?zero { 0e0 'INF'^^xsd:float } BIND(?zero - ?zero + 0e0 / 0e0 AS ?x)",
+    ] {
+        let q = format!(
+            "PREFIX : <http://example.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             SELECT {tests} {{ {nans} }}"
+        );
+        let truth: Vec<Vec<bool>> = select(&s, &q)
+            .iter()
+            .map(|r| r.iter().map(|t| t.starts_with("\"true\"")).collect())
+            .collect();
+        assert_eq!(
+            truth,
+            [[false, true, false, true, false, true]; 2],
+            "{nans}"
+        );
+    }
+    let names = |filter: &str| {
+        let q = format!(
+            "PREFIX : <http://example.org/> SELECT ?s {{ ?s :v ?x FILTER({filter}) }} ORDER BY ?s"
+        );
+        let rows = select(&s, &q);
+        rows.iter()
+            .map(|r| r[0][EX.len() + 1..].trim_end_matches('>').to_string())
+            .collect::<String>()
+    };
+    // Joins compare terms, and a term of an unknown datatype is equal to itself.
+    assert_eq!(
+        (names("?x != ?x"), names("?x = ?x")),
+        ("df".into(), "eo".into())
+    );
+    assert_eq!(select(&s, "SELECT * { ?s ?p ?x . ?t ?p ?x }").len(), 4);
+}
+
+#[test]
 fn regex_and_replace_are_xpath_functions() {
     let s = parse(
         r#"PREFIX : <http://example.org/>

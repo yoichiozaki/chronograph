@@ -302,6 +302,7 @@ Versioned knowledge graphs, live queries and exact optimization
   - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
     from it, is the same for the first query on a snapshot and for later ones. The estimates that
     order a join came from an index only if an earlier query had built it.
+  - `NaN` is not equal to itself (`?x = ?x`, `!=`, `IN`, `NOT IN`); `sameTerm` still holds.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 

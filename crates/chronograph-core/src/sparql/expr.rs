@@ -710,8 +710,10 @@ impl Eval<'_> {
     /// (different value spaces are unequal), other terms by identity; two different literals
     /// of which one has an unsupported datatype (or an ill-typed form) are an error.
     fn equal(&mut self, a: &Val, b: &Val) -> Er<bool> {
+        // A term equals itself unless its value is NaN ("NaN"^^xsd:double and ^^xsd:float).
         if let (Val::Id(x), Val::Id(y)) = (a, b)
             && x == y
+            && !self.store.id(*x).starts_with("\"NaN\"^^")
         {
             return Ok(true);
         }
