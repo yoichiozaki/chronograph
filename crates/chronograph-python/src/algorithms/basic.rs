@@ -767,7 +767,8 @@ fn katz_centrality<'py>(
         .to_py(py)
 }
 
-/// ``(hubs, authorities)`` of HITS by power iteration.
+/// ``(hubs, authorities)`` of HITS by power iteration (uniform without an edge, or if
+/// ``weighted`` without one of positive weight).
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, weighted = false, max_iter = 100, tol = 1e-8, normalized = true))]
 fn hits<'py>(

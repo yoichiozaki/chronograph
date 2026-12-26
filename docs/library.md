@@ -238,6 +238,9 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `subgraph_centrality`, `estrada_index` | Matrix exponential of the adjacency from a dense eigen-decomposition | `O(n^3)` |
 | `communicability`, `communicability_betweenness_centrality` | Matrix exponential of the adjacency by a Taylor polynomial and repeated squaring, adding only nonnegative terms, so even the tiny values between distant nodes keep a small relative error (`LimitExceededError` beyond the floating-point range) | `O(n^3 log n)`; communicability betweenness `O(n^4 log n)` per component |
 
+`hits` gives every node `1/n` where no edge has a strength: in a graph without edges, and with
+`weighted=True` in one whose weights are all 0.
+
 ## Clustering, link prediction and statistics
 
 | Function | Method | Cost |
@@ -529,6 +532,7 @@ inputs with a sensible answer, or has a bug:
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one
   for unreachable pairs.
+- `hits` returns uniform scores where no edge has a strength (NetworkX raises).
 - `powerlaw_cluster_graph` gives every node after the first `m` its `m` edges and draws their other
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,

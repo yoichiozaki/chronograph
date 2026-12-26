@@ -179,6 +179,15 @@ class Centrality(OracleCase):
         lonely = cg.from_edges([], nodes=["a", "b"])
         self.assertEqual(alg.hits(lonely), ({"a": 0.5, "b": 0.5}, {"a": 0.5, "b": 0.5}))
 
+    def test_hits_without_strengths_are_uniform(self) -> None:
+        even = {"a": 1 / 3, "b": 1 / 3, "c": 1 / 3}
+        for directed in (False, True):
+            s = cg.from_edges([("a", "b", 0), ("a", "c", 0)], directed=directed)
+            for normalized in (False, True):
+                self.assertEqual(alg.hits(s, weighted=True, normalized=normalized), (even, even))
+        # Unweighted, both arcs count.
+        self.assertEqual(alg.hits(s), ({"a": 1.0, "b": 0.0, "c": 0.0}, {"a": 0.0, "b": 0.5, "c": 0.5}))
+
     def test_laplacian(self) -> None:
         for seed, weighted in itertools.product(SEEDS, (False, True)):
             s, g = random_pair(seed, 15, 25, directed=False, loops=True)
