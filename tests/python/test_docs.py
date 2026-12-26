@@ -23,13 +23,14 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = [ROOT / "README.md", ROOT / "python" / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
 FENCE = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
-#: What gives a block away that needs an optional package, the package, and the variable that demands it.
+#: The optional packages, how a block that needs one is told by a name in it, and the variable that
+#: demands the package.
 OPTIONAL = {
-    "networkx": ("networkx", "CHRONOGRAPH_REQUIRE_NETWORKX"),
-    "rdflib": ("rdflib", "CHRONOGRAPH_REQUIRE_NETWORKX"),
-    "arrow": ("pyarrow", "CHRONOGRAPH_REQUIRE_ARROW"),
-    "polars": ("polars", "CHRONOGRAPH_REQUIRE_ARROW"),
-    "pandas": ("pandas", "CHRONOGRAPH_REQUIRE_ARROW"),
+    "networkx": (re.compile(r"networkx\b"), "CHRONOGRAPH_REQUIRE_NETWORKX"),
+    "rdflib": (re.compile(r"rdflib\b"), "CHRONOGRAPH_REQUIRE_NETWORKX"),
+    "pyarrow": (re.compile(r"\b(pyarrow|from_arrow|to_arrow)\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+    "polars": (re.compile(r"\bpolars\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+    "pandas": (re.compile(r"\bpandas\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
 }
 
 
@@ -187,10 +188,10 @@ class Documentation(unittest.TestCase):
             with self.subTest(page=path.name):
                 namespace: dict[str, object] = {"__name__": f"docs_{path.stem.replace('-', '_')}"}
                 for line, code in found:
-                    needed = [OPTIONAL[word] for word in OPTIONAL if word in code]
-                    missing = [(p, demand) for p, demand in needed if importlib.util.find_spec(p) is None]
-                    for package, demand in missing:
-                        if os.environ.get(demand) == "1":
+                    needed = [package for package, (name, _) in OPTIONAL.items() if name.search(code)]
+                    missing = [package for package in needed if importlib.util.find_spec(package) is None]
+                    for package in missing:
+                        if os.environ.get(OPTIONAL[package][1]) == "1":
                             self.fail(f"{path.name}:{line} needs {package}, which is not installed")
                     if missing:
                         continue
