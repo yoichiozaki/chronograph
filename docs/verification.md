@@ -117,8 +117,9 @@ test of the real module through the wrapper (`tests/wasm/smoke.mjs`, which also 
 Playground's and the [Ontology Studio](ontology-studio.md)'s application logic) runs in the CI
 job `wasm` (see [below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown`
 Rust target and Node.js installed. The same job runs the playback logic of the
-[Resilience Lab](resilience-lab.md) page (`tests/site/resilience_lab.mjs`) on a small report, and the
-network of [Constellation](constellation.md) on the engine (`tests/site/constellation.mjs`). The
+[Resilience Lab](resilience-lab.md) page (`tests/site/resilience_lab.mjs`) on a small report, the
+network of [Constellation](constellation.md) on the engine (`tests/site/constellation.mjs`) and the
+tests of the benchmarks of the demos (`tests/site/demo_benchmarks.mjs`). The
 headless browser checks of the documentation pages (`tests/site/docs_browser.mjs`) and of the three demos
 on a built site (`tests/site/ontology_studio_browser.mjs`,
 `tests/site/resilience_lab_browser.mjs` and `tests/site/constellation_browser.mjs`, with the harness
@@ -134,6 +135,7 @@ cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronogra
 node tests/wasm/smoke.mjs   # or: node tests/wasm/smoke.mjs path/to/chronograph_wasm.wasm
 node tests/site/resilience_lab.mjs                       # or with a report: ... build/site/demo/resilience/data.json
 node tests/site/constellation.mjs
+node tests/site/demo_benchmarks.mjs
 node tests/site/docs_browser.mjs build/site              # after scripts/build_site.py
 node tests/site/ontology_studio_browser.mjs build/site
 node tests/site/resilience_lab_browser.mjs build/site
@@ -185,6 +187,7 @@ node tests/site/constellation_browser.mjs build/site
 | Documentation site | `tests/site/test_build_site.py`, `tests/site/docs_browser.mjs`, `tests/python/test_api_reference.py` | every link and anchor of the built pages resolves and every page can be reached from the first one; the pages fit 360, 1000 and 1440 pixels, links land below the header, the menu, the lists and the search work from the keyboard and offline; the API reference has every public name of the installed package with the description it shows in Python |
 | Icon | `tests/site/test_build_site.py`, `tests/site/browser.mjs` | every page of the site names the icon for tabs and home screens, shows it beside the name and offers a picture for shared links, and all of these files are there; the pictures carry the digest of the current drawing; the Rust API names its address on the site; no page makes a browser ask for `/favicon.ico` |
 | Constellation | `tests/site/constellation.mjs`, `tests/python/test_constellation.py`, `tests/site/test_build_site.py`, `tests/site/constellation_browser.mjs` | the orbits against Kepler's laws, the links against the definition of 25 degrees and the events against the closed form of the network; one event stream in JavaScript and Python, byte for byte; every link of versions of the present, the past, branches and branches of branches against a replay of the events, and their routes against a separate Dijkstra; the recorded latency at every version; the same tables whether they follow or are computed anew; the cities that an old table cuts off against a walk through the current links; bounded memory and no handle left behind. In a headless browser: the network starts by itself and commits thousands of versions per second, the globe is drawn and moves, the three modes, rewinding, a storm on a branch, keyboard, small screens, reduced motion, no graphics card, no WebGL, offline use |
+| Benchmarks of the demos | `tests/site/demo_benchmarks.mjs` | `scripts/bench_constellation.mjs` and `scripts/bench_ontology_studio.mjs` on the engine under Node.js: a repetition count or a duration that is zero, negative, missing or no number is refused before anything runs; a repetition whose figures are not all finite and positive, or that fails, leaves an earlier report as it was |
 | GPU kernels | `crates/chronograph-gpu/tests/gpu.rs` | breadth-first levels, shortest paths and components equal to the CPU functions, PageRank within 1e-5 (L1) of the CPU, on random directed and undirected graphs with isolated nodes, self-loops, zero weights and several components (1 to 20,000 nodes), at the default grid width and on two-dimensional grids; unknown nodes, invalid arguments, the 32-bit distance bound and empty graphs; run on the local GPU (Vulkan and DirectX 12) and on Mesa lavapipe in CI |
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |

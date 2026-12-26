@@ -4,25 +4,21 @@
 //
 //   node scripts/bench_ontology_studio.mjs [--repetitions 7] [--wasm path] [--out build/bench-ontology-studio]
 //
-// Writes the raw timings of every repetition as JSON to --out and prints the medians as a
-// Markdown table (docs/performance.md, "Ontology Studio (0.5)").
+// Writes the raw timings of every repetition as JSON to --out, once all of them are complete, and
+// prints the medians as a Markdown table (docs/performance.md, "Ontology Studio (0.5)").
 
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { load } from "../site/playground/chronograph.js";
 import { Studio } from "../site/demo/ontology/studio.js";
+import { COUNT, PATH, measured, readOptions, runScript, writeReport } from "./demo_bench.mjs";
 
-const args = process.argv.slice(2);
-const option = (name, fallback) => {
-  const i = args.indexOf(`--${name}`);
-  return i >= 0 ? args[i + 1] : fallback;
+const OPTIONS = {
+  repetitions: [COUNT, 7],
+  wasm: [PATH, "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm"],
+  out: [PATH, "build/bench-ontology-studio"],
 };
-const repetitions = Number(option("repetitions", "7"));
-const wasmPath = option("wasm", "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm");
-const outDir = option("out", "build/bench-ontology-studio");
 const data = new URL("../site/demo/ontology/data/", import.meta.url);
-const bytes = await readFile(wasmPath);
 const bundle = await Studio.readBundle((name) => readFile(new URL(name, data), "utf8"));
 const now = () => performance.now();
 const timed = (fn) => {
@@ -31,15 +27,9 @@ const timed = (fn) => {
   return [result, now() - t0];
 };
 
-const runs = [];
-for (let rep = 0; rep < repetitions + 1; rep++) {
+/** One repetition on an engine of its own: the timings by step. */
+export function measure(cg) {
   const t = {};
-  let cg;
-  [cg, t["engine: compile and instantiate"]] = await (async () => {
-    const t0 = now();
-    const instance = await load(bytes);
-    return [instance, now() - t0];
-  })();
   const studio = new Studio(cg, bundle);
   studio.run();
   const step = (name) => studio.timings.find((x) => x.step === name).ms;
@@ -92,22 +82,38 @@ for (let rep = 0; rep < repetitions + 1; rep++) {
   [out, t["export: Turtle with provenance"]] = timed(() => studio.exportText(resolved.record.version, "turtle"));
   assert.ok(out.data.includes("attr:provenance"));
   [out, t["export: Turtle with the entailments"]] = timed(() => studio.exportText(resolved.record.version, "turtle", true));
-  if (rep > 0) runs.push(t); // the first repetition warms up
+  return { figures: t };
 }
 
 const median = (xs) => {
   const s = [...xs].sort((a, b) => a - b);
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 };
-const keys = Object.keys(runs[0]);
-const summary = keys.map((k) => {
-  const xs = runs.map((r) => r[k]);
-  return { step: k, median: median(xs), min: Math.min(...xs), max: Math.max(...xs) };
-});
-await mkdir(outDir, { recursive: true });
-const file = join(outDir, `node-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
-await writeFile(file, JSON.stringify({ node: process.version, platform: `${process.platform} ${process.arch}`, repetitions, wasm: wasmPath, runs, summary }, null, 1));
-console.log(`| Step | Median | Range |\n|---|---:|---:|`);
-const f = (x) => (x < 10 ? x.toFixed(2) : x.toFixed(1));
-for (const s of summary) console.log(`| ${s.step} | ${f(s.median)} ms | ${f(s.min)}–${f(s.max)} ms |`);
-console.log(`\n${repetitions} repetitions after a warm-up, Node.js ${process.version}; raw data: ${file}`);
+
+/** The script with the arguments `argv`; `once` is what a repetition does with a new engine. */
+export async function main(argv, once = measure) {
+  const { repetitions, wasm, out } = readOptions(argv, OPTIONS);
+  const bytes = await readFile(wasm);
+  const runs = [];
+  for (let repetition = 0; repetition <= repetitions; repetition++) {
+    const [cg, loaded] = await (async () => {
+      const t0 = now();
+      const instance = await load(bytes);
+      return [instance, now() - t0];
+    })();
+    const figures = measured({ "engine: compile and instantiate": loaded, ...once(cg).figures });
+    if (repetition > 0) runs.push(figures); // the first repetition warms up
+  }
+  const summary = Object.keys(runs[0]).map((step) => {
+    const xs = runs.map((r) => r[step]);
+    return { step, median: median(xs), min: Math.min(...xs), max: Math.max(...xs) };
+  });
+  const report = { node: process.version, platform: `${process.platform} ${process.arch}`, repetitions, wasm, runs, summary };
+  const file = await writeReport(out, `node-${new Date().toISOString().replace(/[:.]/g, "-")}.json`, JSON.stringify(report, null, 1));
+  console.log(`| Step | Median | Range |\n|---|---:|---:|`);
+  const f = (x) => (x < 10 ? x.toFixed(2) : x.toFixed(1));
+  for (const s of summary) console.log(`| ${s.step} | ${f(s.median)} ms | ${f(s.min)}–${f(s.max)} ms |`);
+  console.log(`\n${repetitions} repetitions after a warm-up, Node.js ${process.version}; raw data: ${file}`);
+}
+
+await runScript(import.meta.url, main);

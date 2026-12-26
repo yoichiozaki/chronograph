@@ -287,7 +287,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `--only` that names no case, and runs in which a process misses a case or a repetition.
   `chronograph-bench storage --edits 1` applies one edit in the `mixed` cohort, not two, and the
   command refuses settings that measure nothing (`--scenarios 0`) or something else than was asked for
-  (another method, cohorts of the other kind, flags that it ignores).
+  (another method, cohorts of the other kind, flags that it ignores). The benchmarks of the demos refuse
+  counts and durations of zero, and replace a report only with a complete one.
 
 ## 0.4.0 — unreleased
 
