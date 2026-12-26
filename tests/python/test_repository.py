@@ -1063,10 +1063,12 @@ class RemoteReplication(RepoTest):
         halves = [body[:20], body[20:]]
         chunks = "".join(f"{len(h):x}\r\n{h}\r\n" for h in halves) + "0\r\n\r\n"
         # What the server sends at once and what it repeats every 20 ms; the refs or the error.
+        # Four interim responses are read, so the next one ends the request.
+        interim = "HTTP/1.1 100 Continue\r\n\r\n"
         cases: list[tuple[str, str, str | None]] = [
             (f"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}", "", None),
             (f"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Length: {len(body)}\r\n\r\n{body}", "", "conflicting"),
-            ("", "HTTP/1.1 100 Continue\r\n\r\n", "too many interim responses"),
+            (interim * 4, interim, "too many interim responses"),
             ("HTTP/1.1 200 OK\r\n", "X", "timed out"),
         ]
         for start, drip, error in cases:

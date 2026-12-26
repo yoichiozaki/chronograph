@@ -1177,14 +1177,13 @@ fn bodies_without_a_length_are_bounded() {
 #[test]
 fn servers_that_stall_are_given_up() {
     use std::time::{Duration, Instant};
-    // What the server sends at once, and then again and again.
+    // What the server sends at once, and then again and again. Four interim responses are read,
+    // so the next one ends the request however slowly more would follow.
+    let interim = "HTTP/1.1 100 Continue\r\n\r\n";
+    let interims = interim.repeat(4);
     for (start, drip, why) in [
         ("", "", "timed out"),
-        (
-            "",
-            "HTTP/1.1 100 Continue\r\n\r\n",
-            "too many interim responses",
-        ),
+        (&interims, interim, "too many interim responses"),
         ("HTTP/1.1 ", "2", "timed out"),
         ("HTTP/1.1 200 OK\r\nX: ", "a", "timed out"),
         (
@@ -1199,9 +1198,10 @@ fn servers_that_stall_are_given_up() {
         ),
         ("HTTP/1.1 500 Oops\r\n\r\n", "a", "timed out"),
     ] {
+        let first = start.to_string();
         let (url, done) = mock(1, move |_, s| {
             head_of(s);
-            s.write_all(start.as_bytes()).unwrap();
+            s.write_all(first.as_bytes()).unwrap();
             let begun = Instant::now();
             while begun.elapsed() < Duration::from_secs(30) {
                 if s.write_all(drip.as_bytes()).is_err() || (drip.is_empty() && closed(s)) {
