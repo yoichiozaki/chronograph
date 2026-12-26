@@ -205,6 +205,9 @@ fn snapshot_db(s: &Snapshot) -> Db {
                 let w = Term::from(e.weight);
                 add("pedge", vec![a.clone(), b.clone(), k.clone(), w]);
                 add("triple", vec![a.clone(), k.clone(), b.clone()]);
+                let named = e.key.split_once(' ').filter(|(_, name)| !name.is_empty());
+                let (p, name) = named.unwrap_or((&*e.key, ""));
+                add("quad", vec![a.clone(), p.into(), b.clone(), name.into()]);
                 for (name, x) in e.attrs.iter() {
                     let (name, x) = (Term::from(name.clone()), Term::from_value(x).unwrap());
                     add("pattr", vec![a.clone(), b.clone(), k.clone(), name, x]);
@@ -869,7 +872,7 @@ fn expected(db: &Db, p: &Prog) -> BTreeMap<String, Vec<Vec<Term>>> {
 /// whose premises, all listed after it, are the facts of the body's positive atoms, whose negated
 /// atoms are absent and whose comparisons and aggregates hold.
 fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
-    let snapshot_rels = ["node", "edge", "attr", "label"];
+    let snapshot_rels = ["node", "edge", "attr", "label", "quad"];
     let mut facts = BTreeSet::new();
     for (i, st) in steps.iter().enumerate() {
         if !facts.insert((&*st.relation, &st.tuple)) {
@@ -1651,6 +1654,118 @@ fn snapshot_relations_follow_the_documented_mapping() {
     assert_eq!((sd.count("pe").unwrap(), sd.count("tr").unwrap()), (0, 0));
 }
 
+/// The key of a parallel edge is a predicate and the name of a graph, or a predicate alone. A program
+/// that has a relation `quad` of its own keeps it; every other name of the snapshot's is reserved.
+#[test]
+fn quads_split_keys_unless_the_program_defines_the_relation() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["s", "o"]).unwrap();
+    for key in ["p", "p ", "p g", "p g h"] {
+        g.add_parallel_edge("s", "o", Some(key), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+    }
+    let s = g.commit("");
+    let quads = |program: &str| dynamic(&s, program).relation("q").unwrap();
+    let t = |x: &[&str]| x.iter().map(|s| Term::from(*s)).collect::<Vec<Term>>();
+    assert_eq!(
+        quads("q(S, P, O, G) :- quad(S, P, O, G)."),
+        [
+            t(&["s", "p", "o", ""]),
+            t(&["s", "p", "o", "g"]),
+            t(&["s", "p", "o", "g h"]),
+            t(&["s", "p ", "o", ""]),
+        ]
+    );
+    let own = "quad(\"a\", \"b\", \"c\", \"d\"). q(X) :- quad(X, _, _, _).";
+    assert_eq!(quads(own), [t(&["a"])]);
+    assert_eq!(
+        quads("quad(X) :- node(X). q(X) :- quad(X)."),
+        [t(&["o"]), t(&["s"])]
+    );
+    let (message, position) = syntax_error("q(S) :- quad(S, _, _).");
+    assert_eq!((message.as_str(), position), ("quad takes 4 arguments", 8));
+}
+
+/// Closures, sizes and gaps within each named graph equal the naive evaluator's at every version of
+/// random multigraph histories, explanations included.
+#[test]
+fn per_graph_results_match_the_naive_evaluator_along_histories() {
+    let quad = |args: [A; 4]| pos("quad", args.to_vec());
+    let k = || A::C(Term::from("k"));
+    let (x, y, z, g) = (|| v("X"), || v("Y"), || v("Z"), || v("G"));
+    let any = || quad([A::W, A::W, A::W, g()]);
+    let p = Prog {
+        clauses: vec![
+            rule(
+                "all",
+                vec![x(), v("P"), y(), g()],
+                vec![quad([x(), v("P"), y(), g()])],
+            ),
+            rule(
+                "near",
+                vec![g(), x(), y()],
+                vec![quad([x(), k(), y(), g()])],
+            ),
+            rule(
+                "near",
+                vec![g(), x(), z()],
+                vec![pos("near", vec![g(), x(), y()]), quad([y(), k(), z(), g()])],
+            ),
+            rule(
+                "size",
+                vec![g(), v("N")],
+                vec![any(), L::Agg("N".into(), Agg::Count, None, vec![any()])],
+            ),
+            rule(
+                "gap",
+                vec![g(), x(), y()],
+                vec![
+                    pos("near", vec![g(), x(), y()]),
+                    L::Neg("quad".into(), vec![x(), A::W, y(), g()]),
+                ],
+            ),
+        ],
+        strata: vec![vec![0], vec![1, 2], vec![3], vec![4]],
+        defined: [("all", 4), ("near", 3), ("size", 2), ("gap", 3)]
+            .map(|(r, n)| (r.to_string(), n))
+            .into(),
+    };
+    let text = render(&p);
+    let mut largest = 0;
+    for seed in 1..=8u64 {
+        let mut rng = Rng(seed * 7919);
+        let mut g = Graph::new_multi(seed % 2 == 0);
+        for i in 0..4 {
+            g.add_node(&format!("n{i}")).unwrap();
+        }
+        let mut d = dynamic(&g.commit(""), &text);
+        for step in 0..60 {
+            for _ in 0..1 + rng.below(3) {
+                edit_anything(&mut g, &mut rng);
+            }
+            let s = g.commit("");
+            d = d.at(&s).unwrap();
+            assert_eq!(d.mode(), UpdateMode::Incremental);
+            let db = oracle(&p, &s);
+            for index in [&d, &dynamic(&s, &text)] {
+                assert_eq!(
+                    relations(index, &p),
+                    expected(&db, &p),
+                    "seed {seed}, step {step}"
+                );
+                check_explanations(index, &p, &db, &mut rng).unwrap();
+            }
+            // One fact for every parallel edge (and orientation).
+            assert_eq!(
+                d.count("all").unwrap(),
+                db.get(&key("triple", 3)).map_or(0, |t| t.len())
+            );
+            largest = largest.max(d.count("gap").unwrap());
+        }
+    }
+    assert!(largest > 3, "{largest} gaps");
+}
+
 fn syntax_error(program: &str) -> (String, usize) {
     let mut g = Graph::directed();
     g.add_node("a").unwrap();
@@ -2204,7 +2319,7 @@ fn edit_anything(g: &mut Graph, rng: &mut Rng) {
         }
         6 => g.remove_node_attr(&a, "labels"),
         _ if g.is_multigraph() => {
-            let key = ["k", "l"][rng.below(2)];
+            let key = ["k", "k ", "k g", "k g h", "l g"][rng.below(5)];
             let attrs: Vec<(&str, Value)> = match rng.below(3) {
                 0 => vec![("w", Value::from(label))],
                 _ => Vec::new(),
@@ -2230,7 +2345,7 @@ fn edit_anything(g: &mut Graph, rng: &mut Rng) {
 /// not make up for it, and a change that deletes no fact is none.
 #[test]
 fn conservative_rebuilds_follow_the_facts_that_commits_delete() {
-    const RELATIONS: [(&str, usize); 10] = [
+    const RELATIONS: [(&str, usize); 11] = [
         ("node", 1),
         ("edge", 2),
         ("edge", 3),
@@ -2240,6 +2355,7 @@ fn conservative_rebuilds_follow_the_facts_that_commits_delete() {
         ("pedge", 3),
         ("pedge", 4),
         ("triple", 3),
+        ("quad", 4),
         ("pattr", 5),
     ];
     let programs = RELATIONS.map(|(r, n)| {

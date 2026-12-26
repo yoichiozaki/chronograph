@@ -22,6 +22,7 @@ pub(crate) enum Builtin {
     PEdge,
     WPEdge,
     Triple,
+    Quad,
     Attr,
     EAttr,
     PAttr,
@@ -29,13 +30,14 @@ pub(crate) enum Builtin {
 }
 
 impl Builtin {
-    pub(crate) const ALL: [Builtin; 10] = [
+    pub(crate) const ALL: [Builtin; 11] = [
         Builtin::Node,
         Builtin::Edge,
         Builtin::WEdge,
         Builtin::PEdge,
         Builtin::WPEdge,
         Builtin::Triple,
+        Builtin::Quad,
         Builtin::Attr,
         Builtin::EAttr,
         Builtin::PAttr,
@@ -48,6 +50,7 @@ impl Builtin {
             Builtin::Edge | Builtin::WEdge => "edge",
             Builtin::PEdge | Builtin::WPEdge => "pedge",
             Builtin::Triple => "triple",
+            Builtin::Quad => "quad",
             Builtin::Attr => "attr",
             Builtin::EAttr => "eattr",
             Builtin::PAttr => "pattr",
@@ -60,7 +63,7 @@ impl Builtin {
             Builtin::Node => 1,
             Builtin::Edge | Builtin::Label => 2,
             Builtin::WEdge | Builtin::PEdge | Builtin::Triple | Builtin::Attr => 3,
-            Builtin::WPEdge | Builtin::EAttr => 4,
+            Builtin::WPEdge | Builtin::Quad | Builtin::EAttr => 4,
             Builtin::PAttr => 5,
         }
     }
@@ -71,7 +74,7 @@ impl Builtin {
             "edge" => "2 or 3 arguments",
             "pedge" => "3 or 4 arguments",
             "triple" | "attr" => "3 arguments",
-            "eattr" => "4 arguments",
+            "quad" | "eattr" => "4 arguments",
             "pattr" => "5 arguments",
             "label" => "2 arguments",
             _ => return None,
@@ -447,9 +450,10 @@ impl Compiler {
         self.rels.len() - 1
     }
 
-    /// Registers the relation defined by a head.
+    /// Registers the relation defined by a head. A program may define `quad` itself, a name that
+    /// programs without RDF use for facts of their own; it then hides the snapshot relation.
     fn declare(&mut self, head: &AtomAst) -> Result<()> {
-        if Builtin::arities(&head.name).is_some() {
+        if Builtin::arities(&head.name).is_some() && head.name != Builtin::Quad.name() {
             return Err(syntax_error(
                 format!(
                     "{:?} is a snapshot relation and cannot be defined by the program",
@@ -485,7 +489,9 @@ impl Compiler {
 
     /// The relation a body atom reads.
     fn resolve(&mut self, atom: &AtomAst) -> Result<RelId> {
-        if let Some(arities) = Builtin::arities(&atom.name) {
+        if let Some(arities) = Builtin::arities(&atom.name)
+            && !self.defined.contains_key(&atom.name)
+        {
             let b = Builtin::ALL
                 .into_iter()
                 .find(|b| b.name() == atom.name && b.arity() == atom.args.len())

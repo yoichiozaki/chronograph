@@ -61,13 +61,15 @@
 //! | `edge(U, V)`, `edge(U, V, W)` | every edge (the projected edge of a multigraph), with its weight |
 //! | `pedge(U, V, K)`, `pedge(U, V, K, W)` | the parallel edges of a multigraph, by key, with their weight (none in a simple graph) |
 //! | `triple(S, P, O)` | `pedge(S, O, P)`: a multigraph read as RDF triples (subject, predicate, object) |
+//! | `quad(S, P, O, G)` | the same edges with the key split into the predicate and the name of the graph (`""` for the default graph), see [`crate::rdf`] |
 //! | `attr(N, K, V)` | node attributes |
 //! | `eattr(U, V, K, V)` | edge attributes (in a multigraph, the projected edge's records) |
 //! | `pattr(U, V, K, A, V)` | attributes of the parallel edge `K` |
 //! | `label(N, L)` | the string `label` attribute and the strings of the `labels` list |
 //!
 //! Undirected edges hold in both orientations (a self-loop once). Weights are integers, list
-//! and map attribute values are [`Term::List`] and [`Term::Map`] values.
+//! and map attribute values are [`Term::List`] and [`Term::Map`] values. A program that defines a
+//! relation `quad` of its own reads that one; the other names are reserved.
 //!
 //! ```
 //! use chronograph_core::{Graph, UpdateMode, UpdatePolicy};

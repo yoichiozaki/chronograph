@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import copy
 import random
+import re
 import threading
 import unittest
+from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, assert_type
 
 import chronograph as cg
+from chronograph import rdf, sparql
 
 if TYPE_CHECKING:
     from chronograph._native import DatalogStep
@@ -283,6 +286,98 @@ class DatalogTest(unittest.TestCase):
         steps = d.explain("t", ("ex:tom", rdf + "type", "ex:Animal"))
         assert steps is not None
         self.assertEqual({st["relation"] for st in steps}, {"t", "triple"})
+
+    def test_quads_are_maintained_per_graph(self) -> None:
+        """Totals, sizes, closures and gaps per named graph, against SPARQL's GRAPH on every version,
+        through additions, deletions, moves between graphs, merges and history cuts."""
+        program = """
+        value(G, S, N) :- quad(S, <urn:value>, O, G), E = concat("\\"^^<", xsd:integer, ">"), ends_with(O, E),
+            N = to_int(substr(O, 1, strlen(O) - strlen(E) - 1)).
+        total(G, T) :- quad(_, _, _, G), T = sum N : { value(G, _, N) }.
+        size(G, N) :- quad(_, _, _, G), N = count : { quad(_, _, _, G) }.
+        linked(G, X, Y) :- quad(X, <urn:link>, Y, G).
+        linked(G, X, Z) :- linked(G, X, Y), quad(Y, <urn:link>, Z, G).
+        lone(G, S) :- quad(S, <urn:value>, _, G), !quad(S, <urn:link>, _, G).
+        """
+
+        def number(term: str) -> int:
+            return int(term.split('"')[1])
+
+        def per_graph(s: cg.Snapshot, variables: str, where: str, group: str = "") -> list[tuple[str, ...]]:
+            """The solutions of a pattern in the default graph (named "") and in every named graph."""
+            default = sparql.query(s, f"SELECT {variables} {{ {where} }}")
+            named = sparql.query(s, f"SELECT ?g {variables} {{ GRAPH ?g {{ {where} }} }} {group}")
+            assert isinstance(default, sparql.Solutions) and isinstance(named, sparql.Solutions)
+            rows = [("", *row) for row in default.rows] + list(named.rows)
+            return [tuple(str(x) for x in row) for row in rows]
+
+        def expected(s: cg.Snapshot) -> dict[str, set[tuple[object, ...]]]:
+            sizes = {g: number(n) for g, n in per_graph(s, "(COUNT(*) AS ?n)", "?s ?p ?o", "GROUP BY ?g")}
+            sizes = {g: n for g, n in sizes.items() if n}
+            values = per_graph(s, "?s ?n", "?s <urn:value> ?n")
+            totals = {g: number(t) for g, t in per_graph(s, "(SUM(?n) AS ?t)", "?s <urn:value> ?n", "GROUP BY ?g")}
+            gaps = per_graph(s, "?s", "?s <urn:value> ?n FILTER NOT EXISTS { ?s <urn:link> ?o }")
+            return {
+                "value": {(g, x, number(n)) for g, x, n in values},
+                "total": {(g, totals.get(g, 0)) for g in sizes},
+                "size": set(sizes.items()),
+                "linked": set(per_graph(s, "?x ?y", "?x <urn:link>+ ?y")),
+                "lone": set(gaps),
+            }
+
+        nodes = [f"<urn:n{i}>" for i in range(5)]
+        numbers = [f'"{i}"^^<http://www.w3.org/2001/XMLSchema#integer>' for i in (-2, 0, 3)]
+        graphs = ["", "<urn:g1>", "<urn:g2>"]
+        # Every term stays in use, so that branches never disagree about the nodes. The graph is named
+        # by a blank node, whose label follows from the graph's (constant) triples.
+        anchors = {(a, "<urn:anchor>", b, "_:b") for a in nodes for b in nodes + numbers}
+        Quads = set[tuple[str, str, str, str]]
+
+        def load(g: cg.Graph, quads: Quads) -> cg.Snapshot:
+            rdf.load_into(g, "".join(" ".join(filter(None, q)) + " .\n" for q in sorted(quads | anchors)), "nquads")
+            return g.commit("")
+
+        def edited(quads: Quads, rng: random.Random) -> Quads:
+            out = set(quads)
+            for _ in range(rng.randrange(1, 4)):
+                if out and rng.random() < 0.5:
+                    s, p, o, _ = q = rng.choice(sorted(out))
+                    out.remove(q)
+                    if rng.random() < 0.6:
+                        out.add((s, p, o, rng.choice(graphs)))
+                else:
+                    p, objects = rng.choice([("<urn:value>", numbers), ("<urn:link>", nodes)])
+                    out.add((rng.choice(nodes), p, rng.choice(objects), rng.choice(graphs)))
+            return out
+
+        for seed in range(6):
+            rng = random.Random(seed)
+            quads: Quads = {
+                (rng.choice(nodes), p, rng.choice(objects), rng.choice(graphs))
+                for p, objects in [("<urn:value>", numbers), ("<urn:link>", nodes)]
+                for _ in range(12)
+            }
+            s = load(cg.Graph(directed=True, multigraph=True), quads)
+            d = cg.datalog(s, program, policy="dynamic")
+            for step in range(20):
+                ours = edited(quads, rng)
+                target = load(s.branch(), ours)
+                if step % 4 == 3:
+                    theirs = edited(quads, rng)
+                    target = cg.merge(target, load(s.branch(), theirs))
+                    ours = (ours & theirs) | (ours - quads) | (theirs - quads)
+                quads = ours
+                s = target
+                d = d.at(s)
+                if step % 5 == 4:
+                    s = s.without_history()
+                    d = d.at(s)
+                want = expected(s)
+                sizes = Counter(g.strip("<>") for *_, g in quads | anchors)
+                self.assertEqual({(re.sub("^_:.*", "_:b", str(g)), n) for g, n in want["size"]}, set(sizes.items()))
+                self.assertEqual(as_sets(d), want, (seed, step))
+                self.assertEqual(as_sets(cg.datalog(s, program)), want, (seed, step))
+                self.assertEqual(d.mode, "incremental", (seed, step, d.stats["reason"]))
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)

@@ -48,7 +48,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
   comparisons, exact checked integer arithmetic and string functions over the snapshot relations
-  `node`, `edge`, `pedge`, `triple`, `attr`, `eattr`, `pattr` and `label`, and returns a
+  `node`, `edge`, `pedge`, `triple`, `quad`, `attr`, `eattr`, `pattr` and `label` (`quad(S, P, O, G)`
+  reads the triples of every named graph with its name, for results per graph), and returns a
   `Datalog` index (`relation`, `count`, `contains`, `relations`, `explain`, `at`, `with_policy`,
   `mode`, `stats`, `version_id`, `snapshot`). `at(target)` equals a fresh evaluation: counting
   for non-recursive relations, delete-and-rederive in rank order for recursive ones, recomputed

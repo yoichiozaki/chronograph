@@ -7,6 +7,7 @@ use crate::attrs::{Attrs, Value};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
+use crate::rdf::mapping::split_key;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{EdgeAttrChange, VersionMeta};
 
@@ -103,19 +104,20 @@ pub(crate) fn node_facts(s: &Snapshot, h: Handle, used: Used, out: &mut Vec<Fact
     }
 }
 
-const EDGE_RELATIONS: [Builtin; 7] = [
+const EDGE_RELATIONS: [Builtin; 8] = [
     Builtin::Edge,
     Builtin::WEdge,
     Builtin::EAttr,
     Builtin::PEdge,
     Builtin::WPEdge,
     Builtin::Triple,
+    Builtin::Quad,
     Builtin::PAttr,
 ];
 
 /// The facts about the edge with canonical key `(u, v)` (if present in `s`), in both
 /// orientations for an undirected edge between two different nodes: `edge`, `eattr` and, for
-/// multigraphs, `pedge`, `triple` and `pattr`.
+/// multigraphs, `pedge`, `triple`, `quad` and `pattr`.
 pub(crate) fn edge_facts(
     s: &Snapshot,
     names: &NamesView,
@@ -191,6 +193,16 @@ pub(crate) fn edge_facts(
             }
             if used.has(Builtin::Triple) {
                 out.push((Builtin::Triple, vec![na.clone(), k.clone(), nb.clone()]));
+            }
+            if used.has(Builtin::Quad) {
+                // No graph has an empty name, so `""` is the default graph. A key without a graph name
+                // is a predicate as a whole; so no two keys make the same fact.
+                let (p, g) = match split_key(key) {
+                    (p, Some(g)) if !g.is_empty() => (Cell::Term(Term::from(p)), g),
+                    _ => (k.clone(), ""),
+                };
+                let g = Cell::Term(Term::from(g));
+                out.push((Builtin::Quad, vec![na.clone(), p, nb.clone(), g]));
             }
             if used.has(Builtin::PAttr) {
                 for (ak, av) in pattrs.iter() {
@@ -327,8 +339,13 @@ fn record_loses(before: &Value, after: Option<&Value>, used: Used) -> bool {
     };
     match after.and_then(decode_record) {
         None => {
-            used.any(&[Builtin::PEdge, Builtin::WPEdge, Builtin::Triple])
-                || (used.has(Builtin::PAttr) && !attrs.is_empty())
+            const WHOLE: [Builtin; 4] = [
+                Builtin::PEdge,
+                Builtin::WPEdge,
+                Builtin::Triple,
+                Builtin::Quad,
+            ];
+            used.any(&WHOLE) || (used.has(Builtin::PAttr) && !attrs.is_empty())
         }
         Some((w, kept)) => {
             (used.has(Builtin::WPEdge) && w != weight)

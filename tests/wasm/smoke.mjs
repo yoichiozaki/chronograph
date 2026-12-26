@@ -394,6 +394,20 @@ check("Datalog facts and standing-query rows keep the type of their numbers", ()
   cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
 });
 
+check("Datalog rules read named graphs and follow them", () => {
+  const parse = (data) => cg.call("rdf_parse", { data: `PREFIX : <urn:> ${data}`, format: "trig" });
+  const v1 = parse(":a :v 1 . :g1 { :a :v 2 . :b :v 3 } :g2 { :b :v 3 }");
+  const program = "size(G, N) :- quad(_, _, _, G), N = count : { quad(_, <urn:v>, _, G) }.";
+  const index = cg.call("index", { snapshot: v1.snapshot, kind: "datalog", program, policy: "dynamic" });
+  const sizes = (i) => cg.call("index_read", { index: i.index, relation: "size" }).facts;
+  assert.deepEqual(sizes(index), [["", 1], ["urn:g1", 2], ["urn:g2", 1]]);
+  const v2 = cg.call("sparql_update", { parent: v1.snapshot, update: "MOVE <urn:g1> TO <urn:g3>" });
+  const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
+  assert.equal(moved.mode, "incremental");
+  assert.deepEqual(sizes(moved), [["", 1], ["urn:g2", 1], ["urn:g3", 2]]);
+  cg.release([v1.snapshot, v2.snapshot], [index.index, moved.index]);
+});
+
 check("Datalog refuses deep nesting and evaluates long chains within the module's stack", () => {
   const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a" }] });
   const start = "p(Y) :- node(N), X = 7, ";

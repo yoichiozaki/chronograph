@@ -61,8 +61,8 @@ far(X) :- deg(X, N), N >= 2, M = N * 2 + 1, M != 7.
 - **Atoms** `r(t1, …, tn)` take variables, `_` and constants (`r` alone has no arguments).
   Relation names start with a lowercase letter, and a relation has one arity. Heads are atoms of
   relations the program defines (by facts or rules); the [snapshot relations](#snapshot-relations)
-  cannot be heads. `not`, `true`, `false` and the names of the functions and tests below are
-  reserved.
+  cannot be heads, except that a program may define a relation `quad` of its own, which then hides
+  the snapshot's. `not`, `true`, `false` and the names of the functions and tests below are reserved.
 - **Body literals**, separated by commas:
   - atoms, and negated atoms `!r(…)` or `not r(…)`;
   - comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` between expressions; `X = expression` assigns `X`
@@ -89,6 +89,7 @@ lists and maps (as whole values, which equality compares exactly).
 | `edge(U, V)`, `edge(U, V, W)` | every edge, with its weight; in a [multigraph](semantics.md#multigraphs) the projected edge and its weight |
 | `pedge(U, V, K)`, `pedge(U, V, K, W)` | the parallel edges of a multigraph, by key, with their weight (none in a simple graph) |
 | `triple(S, P, O)` | `pedge(S, O, P)`: a multigraph read as RDF triples |
+| `quad(S, P, O, G)` | the same edges with the key split into the predicate `P` and the name `G` of the graph that holds the triple, `""` for the default graph (see [RDF](rdf.md#the-mapping)) |
 | `attr(N, K, X)` | node `N` has attribute `K` with value `X` |
 | `eattr(U, V, K, X)` | the edge has attribute `K` with value `X` (in a multigraph, the projected edge's attributes: parallel key ↦ record, see [multigraphs](semantics.md#multigraphs)) |
 | `pattr(U, V, K, A, X)` | the parallel edge `K` has attribute `A` with value `X` |
@@ -119,6 +120,28 @@ t(X, rdf:type, D) :- t(X, rdf:type, C), t(C, rdfs:subClassOf, D).               
 owl = cg.datalog(kb.commit("kb"), rules)
 types = [o for s, p, o in owl.relation("t") if s == "ex:tom" and p.endswith("#type")]
 assert types == ["ex:Animal", "ex:Cat", "ex:Mammal"]
+```
+
+- **Named graphs.** The key of a triple in a [named graph](rdf.md#the-mapping) is the predicate, a
+  space and the node ID of the graph's name. `triple` returns the key as it is, so a predicate
+  written as a constant finds the default graph only. `quad(S, P, O, G)` splits it, so rules can
+  select a graph, join within one, or keep counts and totals per graph. `G` is the name's node ID
+  (the IRI, `_:b` for a blank node) or `""`, the name of no graph, for the default graph. The key that
+  `pattr` takes is `concat(P, " ", G)` in a named graph and `P` in the default graph.
+
+```python
+from chronograph import rdf
+
+sources = rdf.parse("""PREFIX : <urn:>
+:x :says :a .   :g1 { :x :says :a , :b . :y :says :a }   :g2 { :y :says :c }""", "trig")
+statements = cg.datalog(sources, """
+size(G, N) :- quad(_, _, _, G), N = count : { quad(_, <urn:says>, _, G) }.
+single(S, O, G) :- quad(S, <urn:says>, O, G), N = count : { quad(S, <urn:says>, O, _) }, N = 1.
+""", policy="dynamic")
+assert statements.relation("size") == [("", 1), ("urn:g1", 3), ("urn:g2", 1)]
+assert statements.relation("single") == [
+    ("urn:x", "urn:b", "urn:g1"), ("urn:y", "urn:a", "urn:g1"), ("urn:y", "urn:c", "urn:g2"),
+]
 ```
 
 ## Semantics
