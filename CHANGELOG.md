@@ -287,6 +287,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Playground.**
   Results show every value as it is, where infinities, `-0.0` and `1.0` had become `null`, `0` and
   `1` (#404).
+  IDs and keys reach the engine as they were entered, spaces, line breaks and the empty key included;
+  a text that starts with a quote is read as a JSON string (#378, #382).
 
 ## 0.4.0 — unreleased
 

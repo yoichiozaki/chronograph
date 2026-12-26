@@ -2,7 +2,7 @@
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
 import { ChronographError, load } from "./chronograph.js";
-import { compareValues, edgeKey, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, toNumber, truncate } from "./values.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -81,6 +81,12 @@ function showError(box, e) {
 }
 
 const field = (form, name) => form.elements.namedItem(name);
+/** The string that a field for an ID or a key holds, exactly; the forms never trim or parse it
+ * otherwise (see readText). */
+const textOf = (form, name, what) => readText(field(form, name).value, what);
+/** Writes a string into such a field so that textOf reads the same one: assigned as it is, the
+ * ID "A\nB" would lose its line break and name the node AB. */
+const fill = (form, name, text) => { field(form, name).value = fieldText(text); };
 const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
 const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));
 const isHeadView = () => !S.view?.derived && S.view?.version === S.branches.get(S.branch);
@@ -794,14 +800,14 @@ function render() {
     else if (groupOf.has(n.id)) c.style.fill = PALETTE[groupOf.get(n.id) % PALETTE.length];
     if (showLabels) {
       const t = svg("text", { x: r + 3, y: 4 }, g);
-      t.textContent = n.id;
+      t.textContent = fieldText(n.id);
     }
     if (values && values.has(n.id)) {
       const t = svg("text", { class: "value", x: r + 3, y: 15 }, g);
       t.textContent = fmt(values.get(n.id));
     }
     const title = svg("title", {}, g);
-    title.textContent = `${n.id}${Object.keys(n.attrs ?? {}).length ? `\n${formatValue(n.attrs)}` : ""}`;
+    title.textContent = `${fieldText(n.id)}${Object.keys(n.attrs ?? {}).length ? `\n${formatValue(n.attrs)}` : ""}`;
     elements.nodes.set(n.id, { g, r });
   }
   updatePositions();
@@ -947,17 +953,16 @@ function select(id, add) {
   const node = $("form-node");
   const edge = $("form-edge");
   const attr = $("form-attr");
-  // IDs are copied exactly (whitespace and "->" included): the forms never parse them.
   if (a !== undefined) {
-    field(node, "node").value = a;
-    field(edge, "u").value = a;
-    field(attr, "node").value = a;
-    field(attr, "u").value = a;
+    fill(node, "node", a);
+    fill(edge, "u", a);
+    fill(attr, "node", a);
+    fill(attr, "u", a);
     setAttrKind(b === undefined ? "node" : "edge");
   }
   if (b !== undefined) {
-    field(edge, "v").value = b;
-    field(attr, "v").value = b;
+    fill(edge, "v", b);
+    fill(attr, "v", b);
     const e = findEdge(a, b);
     if (e) field(edge, "weight").value = String(e.weight);
   }
@@ -997,10 +1002,10 @@ function renderInspector() {
   const node = data.nodes.find((n) => n.id === a);
   if (!b) {
     if (!node) {
-      parts.push(h("p", {}, `Node ${a} is not in this version.`));
+      parts.push(h("p", {}, `Node ${fieldText(a)} is not in this version.`));
     } else {
       const degree = data.edges.filter((e) => e.u === a || e.v === a).length;
-      parts.push(h("h3", {}, `Node ${a}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))));
+      parts.push(h("h3", {}, `Node ${fieldText(a)}`), h("dl", {}, h("dt", {}, "edges"), h("dd", {}, String(degree)), h("dt", {}, "attributes"), h("dd", {}, formatValue(node.attrs))));
     }
     if (!S.view.derived) {
       const events = cg.call("node_history", { snapshot: rec.snapshot, id: a });
@@ -1008,7 +1013,7 @@ function renderInspector() {
     }
   } else {
     const e = findEdge(a, b);
-    parts.push(h("h3", {}, `Edge ${a} ${rec.directed ? "→" : "–"} ${b}`));
+    parts.push(h("h3", {}, `Edge ${fieldText(a)} ${rec.directed ? "→" : "–"} ${fieldText(b)}`));
     parts.push(e ? h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))) : h("p", {}, "No such edge in this version."));
     if (!S.view.derived) {
       const events = cg.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
@@ -1223,7 +1228,7 @@ function runAlgorithm() {
       render();
       if (isNodeValues(result?.scores ?? result, new Set(content(rec).nodes.map((n) => n.id)))) {
         const pairs = [...(result.scores ?? result)].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
-        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, id), h("td", {}, fmt(v)))))));
+        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
       }
       out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
     }
@@ -1261,7 +1266,7 @@ function indexMarks() {
     const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
     marks.values = new Map(data.distances);
     for (const [child, parent] of data.tree) marks.edges.add(edgeKey(parent, child, directed));
-    marks.label = `distance from ${S.index.source} (index)`;
+    marks.label = `distance from ${fieldText(S.index.source)} (index)`;
   } else if (S.index.kind === "components") {
     marks.groups = data.components;
     marks.label = "components (index)";
@@ -1279,13 +1284,15 @@ function buildIndex() {
   const kind = $("index-kind").value;
   const fields = { snapshot: rec.snapshot, kind };
   const [a] = pick();
-  const source = $("index-source").value.trim() || a;
-  if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
   if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
   try {
+    // An empty field names no node, so it stands for the selected or the first one.
+    const typed = $("index-source").value;
+    const source = typed === "" ? a : readText(typed, "Source node");
+    if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
     const info = cg.call("index", fields);
     S.index = { ...info, kind, source, branch: S.branch };
-    $("index-source").value = kind === "shortest_paths" ? source : $("index-source").value;
+    if (kind === "shortest_paths") $("index-source").value = fieldText(source);
     logIndex(`built on “${rec.message}”`, info);
     viewVersion(rec.version);
     indexOverlay();
@@ -1347,15 +1354,31 @@ async function importFile(file) {
 
 // ---------------------------------------------------------------- wiring
 
+/** A field of one line drops the line breaks of what is pasted or dropped into it, so that the ID
+ * "A\nB" would become AB, another node's. It becomes the JSON string "A\nB" instead. */
+function keepLineBreaks(input) {
+  const insert = (event, data) => {
+    if (!/[\r\n]/.test(data)) return;
+    event.preventDefault();
+    const pasted = event.type === "paste";
+    const before = pasted ? input.value.slice(0, input.selectionStart) : "";
+    const after = pasted ? input.value.slice(input.selectionEnd) : "";
+    input.value = before.startsWith('"') ? before + JSON.stringify(data).slice(1, -1) + after : fieldText(before + data + after);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  input.addEventListener("paste", (event) => insert(event, event.clipboardData.getData("text/plain")));
+  input.addEventListener("drop", (event) => insert(event, event.dataTransfer.getData("text/plain")));
+}
+
 function setupForms() {
+  for (const input of document.querySelectorAll("input[data-exact]")) keepLineBreaks(input);
   const formError = (e) => setStatus(describe(e), true);
   const button = (event) => event.submitter?.name;
   $("form-node").addEventListener("submit", (event) => {
     event.preventDefault();
     const f = event.target;
     try {
-      // IDs are exact: no trimming, so IDs with surrounding whitespace stay addressable.
-      const id = field(f, "node").value;
+      const id = textOf(f, "node", "ID");
       if (button(event) === "remove") stage({ op: "remove_node", id });
       else stage({ op: "add_node", id, attrs: jsonInput(field(f, "attrs").value, "Attributes") });
     } catch (e) { formError(e); }
@@ -1364,7 +1387,7 @@ function setupForms() {
     event.preventDefault();
     const f = event.target;
     try {
-      const [u, v] = [field(f, "u").value, field(f, "v").value];
+      const [u, v] = [textOf(f, "u", "From"), textOf(f, "v", "To")];
       const which = button(event);
       if (which === "remove") stage({ op: "remove_edge", u, v });
       else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
@@ -1376,9 +1399,9 @@ function setupForms() {
     const f = event.target;
     try {
       const edge = field(f, "kind").value === "edge";
-      const [id, u, v] = [field(f, "node").value, field(f, "u").value, field(f, "v").value];
+      const [id, u, v] = edge ? [undefined, textOf(f, "u", "From"), textOf(f, "v", "To")] : [textOf(f, "node", "Node ID")];
       if (edge ? !u || !v : !id) throw new Error(edge ? "enter both endpoints of the edge" : "enter the node ID");
-      const key = field(f, "key").value.trim();
+      const key = textOf(f, "key", "Key");
       const remove = button(event) === "remove";
       const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
       if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
@@ -1395,7 +1418,7 @@ function setupForms() {
       timestamp = t ? parseInteger(t, "the timestamp") : undefined;
     } catch (e) { formError(e); return; }
     const message = field(f, "message");
-    if (commitPending(message.value.trim() || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
+    if (commitPending(message.value || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
   });
   field($("form-commit"), "discard").addEventListener("click", () => { S.pending = []; S.failedEdit = -1; renderPending(); render(); });
 }

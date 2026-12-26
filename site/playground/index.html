@@ -88,15 +88,18 @@
       </nav>
 
       <section data-panel="edit" class="pg-tab-panel">
+        <p class="muted small" id="exact-help">IDs and keys are taken exactly as they stand, spaces included. A text that
+          starts with a quote is read as a JSON string: <code>"A\nB"</code> has a line break, <code>""</code> is
+          the empty key.</p>
         <form id="form-node" class="pg-form">
           <h3>Node</h3>
-          <label>ID <input name="node" required placeholder="Tokyo"></label>
+          <label>ID <input name="node" required placeholder="Tokyo" aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           <label>Attributes (JSON) <input name="attrs" placeholder='{"kind": "hub"}'></label>
           <div class="row"><button name="add">Add</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <form id="form-edge" class="pg-form">
           <h3>Edge</h3>
-          <div class="row"><label>From <input name="u" required></label><label>To <input name="v" required></label></div>
+          <div class="row"><label>From <input name="u" required data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" required data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
           <label>Weight (nonnegative integer) <input name="weight" inputmode="numeric" value="1"></label>
           <div class="row"><button name="add">Add</button><button name="set">Set weight</button><button name="remove" class="danger">Remove</button></div>
         </form>
@@ -106,9 +109,9 @@
             <label><input type="radio" name="kind" value="node" checked> of a node</label>
             <label><input type="radio" name="kind" value="edge"> of an edge</label>
           </div>
-          <label data-kind="node">Node ID <input name="node"></label>
-          <div class="row" data-kind="edge" hidden><label>From <input name="u"></label><label>To <input name="v"></label></div>
-          <div class="row"><label>Key <input name="key" required></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
+          <label data-kind="node">Node ID <input name="node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <div class="row" data-kind="edge" hidden><label>From <input name="u" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
+          <div class="row"><label>Key <input name="key" required aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
           <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <div class="pg-pending">
@@ -150,7 +153,7 @@
           <option value="components">Connected components</option>
           <option value="pagerank">PageRank (dynamic push)</option>
         </select></label>
-        <label>Source node (shortest paths) <input id="index-source"></label>
+        <label>Source node (shortest paths) <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         <label>Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
         <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
         <div id="index-error" class="pg-error" hidden></div>

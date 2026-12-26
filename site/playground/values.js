@@ -106,6 +106,19 @@ export function fieldText(text) {
   return text === "" || /^["\s]|\s$/.test(text) || HIDDEN.test(text) || !composed(text) ? quote(text) : text;
 }
 
+/** The string that the text of a field stands for: exactly the text, or if it starts with a quote
+ * the JSON string that it is. Throws an Error naming `what` on a quote that starts no JSON
+ * string. */
+export function readText(text, what = "the text") {
+  if (!text.startsWith('"')) return text;
+  try {
+    if (!text.endsWith('"')) throw new SyntaxError("JSON.parse would pass over blanks at the end");
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${what}: a text that starts with a quote is read as a JSON string, but this is not one; write ${quote(text)} for the text itself`);
+  }
+}
+
 const OTHER_VALUE = /^(?:-?\d+(?:\.\d+)?(?:e[-+]?\d+)?|-?Infinity|NaN(?:\(.*\))?|true|false|null|[[{].*)$/i;
 
 /** One cell of a table of results: a string as fieldText writes it, but quoted as well if it

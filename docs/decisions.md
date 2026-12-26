@@ -1296,3 +1296,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **`typed` is an option of the request.** The engine tells `1.0` from `1`, JavaScript does not.
       Results stay plain numbers, with which programs compute; whoever sends attributes back or shows
       their type asks for it. Rejected: typed results for all (every caller would have to unwrap them).
+    - **One notation for IDs and keys.** A field takes the text as it stands, spaces included, and a
+      text that starts with a quote as a JSON string. So every string can be entered, also the empty
+      one and one with a line break, and the page shows it in the form in which it can be entered.
+      Rejected: trimming (it names another node), and quotes around everything (nobody should need JSON
+      for `Tokyo`).

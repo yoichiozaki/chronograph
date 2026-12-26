@@ -112,4 +112,64 @@ await browserChecks(page, async (t) => {
   await press(await centre(circle("a")));
   const shown = await evaluate(`$("#inspector").textContent`);
   check("the inspector shows them too", shown.includes('{"int": 1, "m0": -0.0, "neg": -Infinity, "nested": {"list": [-Infinity, null]}, "one": 1.0, "pos": Infinity}'), shown);
+
+  // --- IDs and keys reach the engine as they were entered: spaces, the empty key, line breaks.
+  await evaluate(`act.sample("empty")`);
+  await evaluate(`(() => {
+    for (const id of ["x", " x ", "y"]) act.submit("#form-node", "add", { node: id, attrs: '{"a": 1, " a ": 2}' });
+    act.submit("#form-edge", "add", { u: " x ", v: "y", weight: "1" });
+    act.commit();
+    const attr = (values) => act.submit("#form-attr", "set", values);
+    attr({ kind: "node", node: "x", key: " a ", value: "9" });
+    attr({ kind: "node", node: " x ", key: '""', value: "0" });
+    attr({ kind: "node", node: " x ", key: "  ", value: "3" });
+    attr({ kind: "edge", u: " x ", v: "y", key: " k ", value: "4" });
+    act.commit();
+  })()`);
+  let content = await saved();
+  check("attributes go to the node and the key that were named, spaces included",
+    same(content.nodes.map((n) => [n.id, n.attrs]), [[" x ", { "": 0, "  ": 3, " a ": 2, a: 1 }], ["x", { " a ": 9, a: 1 }], ["y", { " a ": 2, a: 1 }]]) && same(content.edges[0].attrs, { " k ": 4 }),
+    JSON.stringify(content));
+  const source = await evaluate(`(() => { $("#index-source").value = " x "; $("#build-index").click(); return [$("#index-source").value, $("#legend").textContent, all("#canvas .node").filter((n) => n.querySelector(".value")).length]; })()`);
+  check("the source of the index is exact, and labels show its spaces", source[0] === '" x "' && source[1].includes('distance from " x " (index)') && source[2] === 2, JSON.stringify(source));
+  const quoted = await evaluate(`act.submit("#form-node", "add", { node: '"x"@en' }), $("#status").textContent`);
+  check("a quote that starts no JSON string is refused with the right form", quoted.includes(String.raw`"\"x\"@en"`), quoted);
+
+  await evaluate(`act.open("lines.cgs", ["A\\nB", "AB", "A\\rB", "C"].map((id) => ({ op: "add_node", id })).concat([{ op: "add_edge", u: "A\\nB", v: "C", weight: 1 }, { op: "add_edge", u: "AB", v: "C", weight: 2 }, { op: "add_edge", u: "A\\rB", v: "C", weight: 3 }]))`);
+  for (const id of ["A\nB", "AB", "A\rB"]) {
+    await press(await centre(circle(id)));
+    await evaluate(`act.submit("#form-attr", "set", { key: "picked", value: ${JSON.stringify(JSON.stringify(id))} })`);
+  }
+  await evaluate("act.commit()");
+  content = await saved();
+  check("a node picked on the canvas is the one that is edited, whatever its ID holds", same(content.nodes.map((n) => [n.id, n.attrs.picked]), [["A\nB", "A\nB"], ["A\rB", "A\rB"], ["AB", "AB"], ["C", undefined]]), JSON.stringify(content.nodes));
+  await press(await centre(circle("A\nB")));
+  await t.mouse("mousePressed", ...(await centre(circle("C"))), { modifiers: 8 });
+  await t.mouse("mouseReleased", ...(await centre(circle("C"))), { modifiers: 8 });
+  await evaluate(`act.submit("#form-edge", "set", { weight: "7" })`);
+  await evaluate("act.commit()");
+  content = await saved();
+  check("so are the ends of an edge", same(content.edges.map((e) => [e.u, e.v, e.weight]), [["A\nB", "C", 7], ["A\rB", "C", 3], ["AB", "C", 2]]), JSON.stringify(content.edges));
+  await press(await centre(circle("A\nB")));
+  const heading = await evaluate(`[$("#inspector h3").textContent, $("#form-node").elements.node.value]`);
+  await evaluate(`act.submit("#form-node", "remove")`);
+  await evaluate("act.commit()");
+  content = await saved();
+  check("removing the picked node removes no other", same(content.nodes.map((n) => n.id), ["A\rB", "AB", "C"]) && same(heading, [String.raw`Node "A\nB"`, String.raw`"A\nB"`]), JSON.stringify([heading, content.nodes]));
+  const pasted = await evaluate(`(() => {
+    const field = $("#form-node").elements.node;
+    const paste = (text) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      return field.dispatchEvent(new ClipboardEvent("paste", { clipboardData, cancelable: true, bubbles: true }));
+    };
+    field.value = "";
+    const plain = paste("AB");
+    paste("A\\nB");
+    const first = field.value;
+    field.setSelectionRange(first.length - 1, first.length - 1);
+    paste("\\r");
+    return [plain, first, field.value];
+  })()`);
+  check("a pasted line break is kept instead of joining the lines", same(pasted, [true, String.raw`"A\nB"`, String.raw`"A\nB\r"`]), JSON.stringify(pasted));
 });

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
-import { compareValues, edgeKey, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, toNumber, truncate } from "../../site/playground/values.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -197,5 +197,20 @@ check("IDs in edit descriptions stay visible and never read as edges", () => {
   assert.equal(formatId("b\0c"), '"b\\u0000c"');
   assert.equal(formatId(""), '""');
   assert.equal(formatId("東京"), "東京");
+});
+check("a field names every string, and shows each in a form that can be entered", () => {
+  const plain = ["Tokyo", "Shin-Osaka", "New York", "a->b", "null", "42", "{}", "\\n", "it's", 'say "hi"', "東京", "\u00e9", "\u{1f600}"];
+  const quoted = [["", '""'], [" x ", '" x "'], ["x ", '"x "'], ["A\nB", '"A\\nB"'], ["A\rB", '"A\\rB"'], ["\t", '"\\t"'], ['"x"', '"\\"x\\""'], ["a  b", '"a \\u0020b"'],
+    ["a\u00a0b", '"a\\u00a0b"'], ["\u200b", '"\\u200b"'], ["e\u0301", '"e\\u0301"'], ["\ud800", '"\\ud800"']];
+  for (const text of plain) assert.equal(fieldText(text), text);
+  for (const [text, shown] of quoted) assert.equal(fieldText(text), shown);
+  // Whatever is entered stands for itself, and what is shown for the string that it names.
+  for (const text of [...plain, " x ", "a  b", "  "]) assert.equal(readText(text), text);
+  const letters = ["a", " ", '"', "\\", "\n", "\u0301", "e", "\u200b", "\ud83d", "\ude00", "{", "0"];
+  const all = [""];
+  for (let i = 0; all.length < 3000; i++) all.push(...letters.map((c) => all[i] + c));
+  assert.ok(all.every((text) => readText(fieldText(text)) === text));
+  assert.equal(new Set(all.map(fieldText)).size, new Set(all).size);
+  for (const bad of ['"', '"a', '"a" ', '"x"@en', '"a\nb"']) assert.throws(() => readText(bad, "Key"), (e) => e.message.startsWith("Key: ") && readText(e.message.match(/write (".*") for/)[1]) === bad);
 });
 console.log(`${checks} playground checks passed`);
