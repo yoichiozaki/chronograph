@@ -247,7 +247,7 @@ def _definitions(file: Path, docs: dict[str, str]) -> dict[str, Entry]:
                 doc = after.value.value
             if isinstance(node, ast.AnnAssign) and ast.unparse(node.annotation).endswith("TypeAlias"):
                 value = node.value
-                text = value.value if isinstance(value, ast.Constant) else ast.unparse(value) if value else ""
+                text = str(value.value) if isinstance(value, ast.Constant) else ast.unparse(value) if value else ""
                 out[target.id] = Entry(target.id, "type", [f"{target.id} = {text}"], doc)
             else:
                 text = f": {ast.unparse(node.annotation)}" if isinstance(node, ast.AnnAssign) else ""

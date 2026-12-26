@@ -244,6 +244,7 @@ class Mapping(unittest.TestCase):
         self.assertEqual(back.parallel_edge_count, 2)
         self.assertEqual(back.parallel_edge(s, o, p), (1, {"k": "v"}))
         reifiers = sparql.query(snapshot, f"SELECT ?r {{ ?r <{rdf.RDF}reifies> ?t }}")
+        assert isinstance(reifiers, sparql.Solutions)
         self.assertEqual(reifiers.rows, ((f"{label}x1",),))
 
     def test_snapshots_of_the_graph_api_round_trip(self) -> None:
