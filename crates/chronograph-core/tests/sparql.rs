@@ -3526,6 +3526,41 @@ const PATTERNS: &[(&str, &[Template], &[Template])] = &[
     ),
 ];
 
+/// Triples about `c`, one of them with an annotation, and the graph that they are in. If `c`, `d` and `r`
+/// are blank nodes, `r` is no node of a snapshot, and `c` is the object, the subject, the name of the
+/// graph or inside a triple term. A dataset can have any number of these structures, all alike.
+fn annotated(shape: usize, [c, d, r]: [&str; 3]) -> (String, Vec<String>) {
+    let (annotated, more) = [
+        (format!("<urn:a> <urn:p> {c}"), None),
+        (
+            format!("{c} <urn:p> \"1\""),
+            Some(format!("<urn:b> <urn:q> {c}")),
+        ),
+        (format!("{c} <urn:p> {d}"), Some(format!("{d} <urn:q> {c}"))),
+        ("<urn:a> <urn:p> <urn:b>".to_string(), None),
+        (format!("<urn:a> <urn:q> <<( <urn:b> <urn:p> {c} )>>"), None),
+    ][shape]
+        .clone();
+    let reifier = [
+        format!("{r} {REIFIES} <<( {annotated} )>>"),
+        format!("{r} <urn:q> \"note\""),
+    ];
+    let triples = [annotated].into_iter().chain(more).chain(reifier);
+    let graph = if shape == 3 { c } else { "" };
+    (graph.to_string(), triples.collect())
+}
+
+/// How many shapes [`annotated`] knows.
+const ANNOTATED: usize = 5;
+
+/// The structure number `i` of such a shape as a document.
+fn annotated_document(shape: usize, i: usize) -> String {
+    let names = ["c", "d", "r"].map(|n| format!("_:{n}{i}"));
+    let (graph, triples) = annotated(shape, [&names[0], &names[1], &names[2]]);
+    let lines = triples.iter().map(|t| format!("{t} {graph} .\n"));
+    lines.collect()
+}
+
 /// A dataset with blank nodes in every position, reifiers, and structures that are alike.
 fn random_document(rng: &mut Rng) -> String {
     let node = |rng: &mut Rng| {
@@ -3551,14 +3586,15 @@ fn random_document(rng: &mut Rng) -> String {
             }
         }
     }
-    let shape = rng.below(8);
+    let shape = rng.below(8 + ANNOTATED);
     for i in 0..1 + rng.below(4) {
         doc += &match shape {
             0 => format!("_:c{i} <urn:p> \"1\" .\n"),
             1 => format!("_:c{i} <urn:p> _:d{i} .\n"),
             2 => format!("<urn:a> <urn:p> <urn:b> _:c{i} .\n"),
             3 => format!("_:c{i} <urn:p> _:d{i} .\n_:d{i} <urn:p> _:c{i} .\n"),
-            _ => String::new(),
+            4..8 => String::new(),
+            _ => annotated_document(shape - 8, i),
         };
     }
     doc
@@ -3910,6 +3946,59 @@ fn check_random_updates(seed: u64, steps: usize, mixed: bool) -> usize {
         }
     }
     changes
+}
+
+#[test]
+fn copies_are_counted_by_the_blank_nodes_that_are_there() {
+    // A copy lacks the blank node that is the attributes of a triple. Which canonical number that one
+    // has depends on the structure.
+    let mut hidden = BTreeSet::new();
+    for shape in 0..ANNOTATED {
+        let doc: String = (0..5).map(|i| annotated_document(shape, i)).collect();
+        let s = parse(&doc, Format::NQuads);
+        let mut g = s.branch();
+        let same_as_loading = |g: &mut Graph, what: &str| {
+            let after = g.commit(what);
+            let dataset = rdf::to_dataset(&after).unwrap();
+            let loaded = parse(&dataset.to_nquads(), Format::NQuads);
+            assert_eq!(after.nodes(), loaded.nodes(), "shape {shape}: {what}");
+            assert_eq!(after.content_digest(), loaded.content_digest(), "{what}");
+            dataset.len()
+        };
+        let size = same_as_loading(&mut g, "five copies");
+        let edges = s.parallel_edges().unwrap();
+        let ids: String = edges
+            .iter()
+            .map(|e| format!("{} {} {} ", e.u, e.v, e.key))
+            .collect();
+        hidden.extend((0..2).filter(|n| !ids.contains(&format!("_{n} "))));
+
+        let (graph, triples) = annotated(shape, ["?c", "?d", "?r"]);
+        let all = triples.join(" . ");
+        let all = match &*graph {
+            "" => all,
+            graph => format!("GRAPH {graph} {{ {all} }}"),
+        };
+        // The first copy, one in the middle, and the last one.
+        for (left, at) in [(4, 0), (3, 2), (2, 2)] {
+            let one = format!("{{ SELECT ?c {{ {all} }} ORDER BY ?c OFFSET {at} LIMIT 1 }}");
+            for text in [
+                format!("INSERT {{ ?c <urn:more> 1 }} WHERE {{ {one} }}"),
+                "DELETE WHERE { ?c <urn:more> 1 }".to_string(),
+                format!("DELETE {{ {all} }} WHERE {{ {one} {all} }}"),
+            ] {
+                let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+                assert!(stats.deleted + stats.inserted > 0, "shape {shape}: {text}");
+                same_as_loading(&mut g, &text);
+            }
+            assert_eq!(same_as_loading(&mut g, "one copy less"), size / 5 * left);
+        }
+        // One more goes to the end of those that are left.
+        let (one_more, options) = (annotated_document(shape, 0), ParseOptions::default());
+        rdf::append_into(&mut g, &one_more, Format::NQuads, &options).unwrap();
+        assert_eq!(same_as_loading(&mut g, "one copy more"), size / 5 * 3);
+    }
+    assert_eq!(hidden, BTreeSet::from([0, 1]));
 }
 
 #[test]

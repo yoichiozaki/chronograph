@@ -1495,6 +1495,14 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a SPARQL update looks for the copies of a structure by the first blank node, which can be an annotation",
+        SPARQL_CHANGE,
+        "family.nodes.insert(node);",
+        "family.nodes.insert(node.map(|_| 0));",
+        "copies_are_counted_by_the_blank_nodes_that_are_there",
+        target="sparql",
+    ),
+    Mutation(
         "a SPARQL update finds the blank nodes in triple terms and names of graphs of an older version",
         SPARQL_PLACES,
         "        places.move_to(src);\n",

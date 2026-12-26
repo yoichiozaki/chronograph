@@ -452,6 +452,7 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | a SPARQL update removes a node with attributes together with its last triple | `an_update_changes_what_it_says_and_nothing_else` (`tests/sparql.rs`) |
 | a SPARQL update leaves the weight between two nodes as it was before their triples changed | `an_update_changes_what_it_says_and_nothing_else` (`tests/sparql.rs`) |
 | a SPARQL update leaves a gap in the numbers of equal blank node structures | `random_updates_equal_loading_the_resulting_dataset` (`tests/sparql.rs`) |
+| a SPARQL update looks for the copies of a structure by the first blank node, which can be an annotation | `copies_are_counted_by_the_blank_nodes_that_are_there` (`tests/sparql.rs`) |
 | a SPARQL update finds the blank nodes in triple terms and names of graphs of an older version | `sparql::places::tests::a_moved_index_equals_a_new_one` (core unit) |
 | SHACL shapes that no target leads to are not checked | `unused_definitions_are_checked_but_change_no_validation` (`tests/shacl.rs`) |
 | a rebuilt SHACL validator reports every result as removed and inserted | `counters_report_only_the_results_that_changed` (`tests/shacl.rs`) |
