@@ -21,6 +21,9 @@ pub(crate) type Slot = usize;
 /// The projected variables of a query and their slots.
 pub(crate) type Columns = Vec<(Arc<str>, Slot)>;
 
+/// Expressions and the slots they are assigned to, in order.
+type Assigned = Vec<(Slot, CExpr)>;
+
 /// A position of a triple pattern: a variable or a term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PTerm {
@@ -189,8 +192,15 @@ fn err<T>(position: usize, message: impl Into<String>) -> Result<T> {
     }))
 }
 
-/// Compiles an aggregate and returns the slot that will hold its value.
-type OnAggregate<'a, 's> = &'a mut dyn FnMut(&mut Translator<'s>, &ast::Aggregate) -> Result<Slot>;
+/// What an expression reads besides constants: a variable, or the value of an aggregate.
+#[derive(Clone, Copy)]
+enum Name<'a> {
+    Var(&'a Var),
+    Aggregate(&'a ast::Aggregate),
+}
+
+/// Gives the slot that holds what a name stands for in some clause of a query.
+type Names<'a, 's> = &'a mut dyn FnMut(&mut Translator<'s>, Name<'_>) -> Result<Slot>;
 
 /// A group graph pattern on its way: the elements translated so far.
 struct Partial {
@@ -208,6 +218,24 @@ impl Partial {
     fn join(&mut self, b: Op) {
         let op = std::mem::replace(&mut self.op, Op::Unit);
         self.op = join(op, b);
+    }
+}
+
+/// A query level after its pattern: the names its clauses may use (sections 11.4 and 18.2.4).
+struct Level {
+    grouped: bool,
+    /// The variables in scope in the pattern. `GROUP BY` and `SELECT` may not assign to them,
+    /// even where grouping hides them.
+    pattern: HashSet<Var>,
+    /// After grouping, the only variables that expressions may name outside aggregates: the
+    /// grouped ones, then those of `VALUES` and the names `SELECT` assigns.
+    visible: HashSet<Var>,
+    aggs: Vec<(Slot, Agg)>,
+}
+
+impl Level {
+    fn hides(&self, v: &Var) -> bool {
+        self.grouped && !self.visible.contains(v)
     }
 }
 
@@ -495,57 +523,59 @@ impl<'s> Translator<'s> {
 
     // ----- expressions -----
 
+    /// Compiles an expression of a pattern, which has no aggregates.
     pub(crate) fn expr(&mut self, e: &Expr) -> Result<CExpr> {
-        self.expr_with(e, &mut |_, _| {
-            err(
+        self.expr_with(e, &mut |t, name| match name {
+            Name::Var(v) => Ok(t.slot(v)),
+            Name::Aggregate(_) => err(
                 0,
                 "aggregates are only allowed in SELECT, HAVING and ORDER BY",
-            )
+            ),
         })
     }
 
-    /// Compiles `e`; `agg` compiles an aggregate (in order of appearance) and returns the
-    /// slot that holds its value.
-    fn expr_with(&mut self, e: &Expr, agg: OnAggregate<'_, 's>) -> Result<CExpr> {
+    /// Compiles `e`; `names` gives the slots of its variables and aggregates (in order of
+    /// appearance), except inside `EXISTS`, whose pattern has the variables of the scope.
+    fn expr_with(&mut self, e: &Expr, names: Names<'_, 's>) -> Result<CExpr> {
         match e {
-            Expr::Var(v) => Ok(CExpr::Var(self.slot(v))),
+            Expr::Var(v) => names(self, Name::Var(v)).map(CExpr::Var),
             Expr::Term(t) => Ok(CExpr::Const(self.store.intern(t))),
-            Expr::Bound(v) => Ok(CExpr::Bound(self.slot(v))),
-            Expr::Not(a) => self.boxed(a, agg).map(CExpr::Not),
-            Expr::Neg(a) => self.boxed(a, agg).map(CExpr::Neg),
-            Expr::Plus(a) => self.boxed(a, agg).map(CExpr::Plus),
-            Expr::Or(args) => self.exprs(args, agg).map(CExpr::Or),
-            Expr::And(args) => self.exprs(args, agg).map(CExpr::And),
-            Expr::Builtin(b, args) => self.exprs(args, agg).map(|args| CExpr::Builtin(*b, args)),
+            Expr::Bound(v) => names(self, Name::Var(v)).map(CExpr::Bound),
+            Expr::Not(a) => self.boxed(a, names).map(CExpr::Not),
+            Expr::Neg(a) => self.boxed(a, names).map(CExpr::Neg),
+            Expr::Plus(a) => self.boxed(a, names).map(CExpr::Plus),
+            Expr::Or(args) => self.exprs(args, names).map(CExpr::Or),
+            Expr::And(args) => self.exprs(args, names).map(CExpr::And),
+            Expr::Builtin(b, args) => self.exprs(args, names).map(|a| CExpr::Builtin(*b, a)),
             Expr::Cmp(op, a, b) => {
-                let a = self.boxed(a, agg)?;
-                self.boxed(b, agg).map(|b| CExpr::Cmp(*op, a, b))
+                let a = self.boxed(a, names)?;
+                self.boxed(b, names).map(|b| CExpr::Cmp(*op, a, b))
             }
             Expr::In(a, list, not) => {
-                let a = self.boxed(a, agg)?;
-                self.exprs(list, agg).map(|list| CExpr::In(a, list, *not))
+                let a = self.boxed(a, names)?;
+                self.exprs(list, names).map(|list| CExpr::In(a, list, *not))
             }
             Expr::Arith(a, rest) => {
-                let a = self.boxed(a, agg)?;
-                self.terms(rest, agg).map(|rest| CExpr::Arith(a, rest))
+                let a = self.boxed(a, names)?;
+                self.terms(rest, names).map(|rest| CExpr::Arith(a, rest))
             }
             Expr::Function(iri, args) => match (cast_target(iri.as_str()), &args[..]) {
-                (Some(dt), [a]) => self.boxed(a, agg).map(|a| CExpr::Cast(dt, a)),
+                (Some(dt), [a]) => self.boxed(a, names).map(|a| CExpr::Cast(dt, a)),
                 _ => Ok(CExpr::Unknown),
             },
             Expr::Exists(g, not) => self.group(g).map(|op| CExpr::Exists(Box::new(op), *not)),
-            Expr::Aggregate(a) => agg(self, a).map(CExpr::Var),
+            Expr::Aggregate(a) => names(self, Name::Aggregate(a)).map(CExpr::Var),
         }
     }
 
-    fn boxed(&mut self, e: &Expr, agg: OnAggregate<'_, 's>) -> Result<Box<CExpr>> {
-        self.expr_with(e, agg).map(Box::new)
+    fn boxed(&mut self, e: &Expr, names: Names<'_, 's>) -> Result<Box<CExpr>> {
+        self.expr_with(e, names).map(Box::new)
     }
 
-    fn exprs(&mut self, es: &[Expr], agg: OnAggregate<'_, 's>) -> Result<Vec<CExpr>> {
+    fn exprs(&mut self, es: &[Expr], names: Names<'_, 's>) -> Result<Vec<CExpr>> {
         let mut out = Vec::with_capacity(es.len());
         for e in es {
-            out.push(self.expr_with(e, agg)?);
+            out.push(self.expr_with(e, names)?);
         }
         Ok(out)
     }
@@ -554,11 +584,11 @@ impl<'s> Translator<'s> {
     fn terms(
         &mut self,
         rest: &[(ArithOp, Expr)],
-        agg: OnAggregate<'_, 's>,
+        names: Names<'_, 's>,
     ) -> Result<Vec<(ArithOp, CExpr)>> {
         let mut out = Vec::with_capacity(rest.len());
         for (op, e) in rest {
-            out.push((*op, self.expr_with(e, agg)?));
+            out.push((*op, self.expr_with(e, names)?));
         }
         Ok(out)
     }
@@ -568,157 +598,66 @@ impl<'s> Translator<'s> {
     /// Compiles a query in the current scope.
     pub(crate) fn query(&mut self, q: &ast::Query) -> Result<(Op, Columns)> {
         let outermost = self.scopes.len() == 1;
-        let mut op = self.group(&q.pattern)?;
-        let mut where_vars = scope_vars_group(&q.pattern);
+        let op = self.group(&q.pattern)?;
+        let mut input = scope_vars_group(&q.pattern);
         if outermost {
-            for v in &self.params {
-                if !where_vars.contains(v) {
-                    where_vars.push(v.clone());
-                }
-            }
+            extend_new(&mut input, self.params.iter());
         }
-        let projection: Option<&Vec<ast::Projection>> = match &q.form {
-            Form::Select { projection, .. } => projection.as_ref(),
-            _ => None,
+        self.modifiers(q, op, input)
+    }
+
+    /// The clauses after the pattern (sections 18.2.4 and 18.2.5); `op` gives its solutions and
+    /// `input` are the variables in scope in it.
+    fn modifiers(&mut self, q: &ast::Query, mut op: Op, input: Vec<Var>) -> Result<(Op, Columns)> {
+        let (star, items) = match &q.form {
+            Form::Select { projection, .. } => (projection.is_none(), projection.as_deref()),
+            _ => (false, None),
         };
+        let items = items.unwrap_or_default();
         let grouped = !q.group_by.is_empty()
-            || projection.is_some_and(|p| {
-                p.iter()
-                    .any(|x| x.expr.as_ref().is_some_and(Expr::has_aggregate))
-            })
-            || q.having.iter().any(Expr::has_aggregate)
+            || items
+                .iter()
+                .any(|item| item.expr.as_ref().is_some_and(Expr::has_aggregate))
+            || q.having.iter().any(|(e, _)| e.has_aggregate())
             || q.order_by.iter().any(|o| o.expr.has_aggregate());
-        let mut aggs: Vec<(Slot, Agg)> = Vec::new();
-        let mut keys: Vec<Slot> = Vec::new();
-        let mut visible: Vec<Var> = Vec::new();
-        if grouped {
-            if matches!(
-                q.form,
-                Form::Select {
-                    projection: None,
-                    ..
-                }
-            ) {
-                return err(
-                    q.position,
-                    "SELECT * is not allowed with GROUP BY or aggregates",
-                );
-            }
-            // "GROUP BY (?x + ?y AS ?z) ... is equivalent to { ... BIND (?x + ?y AS ?z) } GROUP BY
-            // ?z" (section 11.2): later keys and the aggregates see ?z.
-            let mut assigned = Vec::new();
-            for (e, alias) in &q.group_by {
-                let named = match (alias, e) {
-                    (Some(v), _) | (None, Expr::Var(v)) => Some(v),
-                    // A key without a name: it groups, but SELECT cannot name it.
-                    (None, _) => None,
-                };
-                let value = match (alias, e) {
-                    (None, Expr::Var(_)) => None,
-                    _ => Some(self.expr(e)?),
-                };
-                let slot = match named {
-                    Some(v) => {
-                        visible.push(v.clone());
-                        self.slot(v)
-                    }
-                    None => self.fresh(),
-                };
-                assigned.extend(value.map(|e| (slot, e)));
-                keys.push(slot);
-            }
-            if !assigned.is_empty() {
-                op = then(op, Step::Extend(assigned));
-            }
-            where_vars = visible.clone();
+        if grouped && star {
+            return err(
+                q.position,
+                "SELECT * is not allowed with GROUP BY or aggregates",
+            );
         }
-        let mut agg_fn = |t: &mut Translator<'s>, a: &ast::Aggregate| -> Result<Slot> {
-            let expr = match &a.expr {
-                Some(e) => Some(t.expr(e)?),
-                None => None,
-            };
-            let s = t.fresh();
-            aggs.push((
-                s,
-                Agg {
-                    func: a.func,
-                    distinct: a.distinct,
-                    expr,
-                    separator: a.separator.clone().unwrap_or_else(|| " ".into()),
-                },
-            ));
-            Ok(s)
+        let mut level = Level {
+            grouped,
+            pattern: input.iter().cloned().collect(),
+            visible: HashSet::new(),
+            aggs: Vec::new(),
         };
-        // HAVING, SELECT expressions and ORDER BY, with aggregates replaced by slots.
-        let having: Vec<CExpr> = q
-            .having
-            .iter()
-            .map(|h| self.expr_with(h, &mut agg_fn))
-            .collect::<Result<_>>()?;
-        let mut select_exprs: Vec<(Slot, CExpr, &ast::Projection)> = Vec::new();
-        let mut columns: Vec<(Arc<str>, Slot)> = Vec::new();
-        let values_vars: Vec<Var> = q
-            .values
-            .as_ref()
-            .map(|v| v.vars.clone())
-            .unwrap_or_default();
-        let mut scope: HashSet<Var> = where_vars.iter().cloned().collect();
-        scope.extend(values_vars.iter().cloned());
-        if let Some(items) = projection {
-            for item in items {
-                match &item.expr {
-                    None => {
-                        if grouped && !scope.contains(&item.var) {
-                            return err(
-                                item.position,
-                                format!(
-                                    "?{} is neither grouped nor an aggregate; with GROUP BY, \
-                                     SELECT may only name grouped variables",
-                                    item.var
-                                ),
-                            );
-                        }
-                        let s = self.slot(&item.var);
-                        if !columns.iter().any(|(n, _)| **n == *item.var) {
-                            columns.push((item.var.clone(), s));
-                        }
-                    }
-                    Some(e) => {
-                        if scope.contains(&item.var) {
-                            return err(
-                                item.position,
-                                format!("?{} is already in scope; choose another name", item.var),
-                            );
-                        }
-                        if grouped {
-                            let mut used = Vec::new();
-                            e.vars(&mut used);
-                            if let Some(v) = used.iter().find(|v| !scope.contains(*v)) {
-                                return err(
-                                    item.position,
-                                    format!("?{v} is used outside an aggregate but not grouped"),
-                                );
-                            }
-                        }
-                        let ce = self.expr_with(e, &mut agg_fn)?;
-                        let s = self.slot(&item.var);
-                        scope.insert(item.var.clone());
-                        columns.push((item.var.clone(), s));
-                        select_exprs.push((s, ce, item));
-                    }
-                }
-            }
+        let (keys, assigned) = self.grouping(q, &mut level)?;
+        if !assigned.is_empty() {
+            op = then(op, Step::Extend(assigned));
         }
-        let order: Vec<(CExpr, bool)> = q
-            .order_by
-            .iter()
-            .map(|o| Ok((self.expr_with(&o.expr, &mut agg_fn)?, o.descending)))
-            .collect::<Result<_>>()?;
+        let mut having = Vec::with_capacity(q.having.len());
+        for (e, at) in &q.having {
+            having.push(self.level_expr(e, *at, &mut level)?);
+        }
+        let values = q.values.iter().flat_map(|v| &v.vars);
+        level.visible.extend(values.clone().cloned());
+        let (assigned, columns) = if star {
+            // The visible variables of the pattern (and VALUES), in order of appearance.
+            let mut vars = input;
+            extend_new(&mut vars, values);
+            vars.retain(|v| !v.starts_with("_:"));
+            let columns = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
+            (Vec::new(), columns.collect())
+        } else {
+            self.projection(items, &mut level)?
+        };
+        let order = self.order(q, &mut level)?;
         if grouped {
             op = Op::Group {
                 input: Box::new(op),
                 keys,
-                aggs,
+                aggs: level.aggs,
             };
         }
         if !having.is_empty() {
@@ -728,38 +667,146 @@ impl<'s> Translator<'s> {
             let t = self.table(v);
             op = join(op, t);
         }
-        if !select_exprs.is_empty() {
-            let items = select_exprs.into_iter().map(|(s, e, _)| (s, e)).collect();
-            op = then(op, Step::Extend(items));
+        if !assigned.is_empty() {
+            op = then(op, Step::Extend(assigned));
         }
         if !order.is_empty() {
             op = Op::OrderBy(Box::new(op), order);
         }
-        if projection.is_none() && matches!(q.form, Form::Select { .. }) {
-            // SELECT *: the visible variables of the pattern (and VALUES), in order of
-            // appearance.
-            let mut vars = scope_vars_group(&q.pattern);
-            if outermost {
-                for v in &self.params {
-                    if !vars.contains(v) {
-                        vars.push(v.clone());
+        Ok((op, columns))
+    }
+
+    /// The conditions of `GROUP BY`: the slots to group by, and the expressions to assign to
+    /// some of them before.
+    ///
+    /// "GROUP BY (?x + ?y AS ?z) ... is equivalent to { ... BIND (?x + ?y AS ?z) } GROUP BY ?z"
+    /// (section 11.2): later conditions and the aggregates see `?z`, and it must be new.
+    fn grouping(&mut self, q: &ast::Query, level: &mut Level) -> Result<(Vec<Slot>, Assigned)> {
+        let mut keys = Vec::with_capacity(q.group_by.len());
+        let mut assigned = Vec::new();
+        let mut aliases: HashSet<&Var> = HashSet::new();
+        for (e, alias) in &q.group_by {
+            if let (Expr::Var(v), None) = (e, alias) {
+                level.visible.insert(v.clone());
+                keys.push(self.slot(v));
+                continue;
+            }
+            let e = self.expr(e)?;
+            let slot = match alias {
+                Some((v, at)) => {
+                    if level.pattern.contains(v) || !aliases.insert(v) {
+                        return err(
+                            *at,
+                            format!("GROUP BY assigns ?{v}, which is already in scope"),
+                        );
                     }
+                    level.visible.insert(v.clone());
+                    self.slot(v)
                 }
+                // A condition without a name: it groups, but SELECT cannot name it.
+                None => self.fresh(),
+            };
+            assigned.push((slot, e));
+            keys.push(slot);
+        }
+        Ok((keys, assigned))
+    }
+
+    /// The items of `SELECT`: the assignments of `AS`, and the columns.
+    fn projection(
+        &mut self,
+        items: &[ast::Projection],
+        level: &mut Level,
+    ) -> Result<(Assigned, Columns)> {
+        let mut assigned = Vec::new();
+        let mut columns = Vec::with_capacity(items.len());
+        let mut projected: HashSet<&Var> = HashSet::with_capacity(items.len());
+        for item in items {
+            let v = &item.var;
+            if let Some(e) = &item.expr {
+                if projected.contains(v) || level.pattern.contains(v) || level.visible.contains(v) {
+                    return err(
+                        item.position,
+                        format!("?{v} is already in scope; choose another name"),
+                    );
+                }
+                let e = self.level_expr(e, item.position, level)?;
+                assigned.push((self.slot(v), e));
+                level.visible.insert(v.clone());
+            } else if level.hides(v) {
+                return err(
+                    item.position,
+                    format!(
+                        "?{v} is neither grouped nor an aggregate; with GROUP BY, SELECT may only \
+                         name grouped variables"
+                    ),
+                );
             }
-            for v in values_vars {
-                if !vars.contains(&v) {
-                    vars.push(v);
-                }
-            }
-            for v in vars {
-                if v.starts_with("_:") {
-                    continue;
-                }
-                let s = self.slot(&v);
-                columns.push((v, s));
+            if projected.insert(v) {
+                columns.push((v.clone(), self.slot(v)));
             }
         }
-        Ok((op, columns))
+        Ok((assigned, columns))
+    }
+
+    /// An expression of `SELECT` or `HAVING`, at byte offset `at`.
+    fn level_expr(&mut self, e: &Expr, at: usize, level: &mut Level) -> Result<CExpr> {
+        self.expr_with(e, &mut |t, name| match name {
+            Name::Aggregate(a) => t.aggregate(a, level),
+            Name::Var(v) if level.hides(v) => err(
+                at,
+                format!("?{v} is used outside an aggregate but not grouped"),
+            ),
+            Name::Var(v) => Ok(t.slot(v)),
+        })
+    }
+
+    /// The conditions of `ORDER BY`. A variable of the pattern that grouping hides is sampled
+    /// ("For each unaggregated variable V in X: Replace V with Sample(V)", section 18.2.4.1).
+    fn order(&mut self, q: &ast::Query, level: &mut Level) -> Result<Vec<(CExpr, bool)>> {
+        let mut samples: HashMap<Var, Slot> = HashMap::new();
+        let mut order = Vec::with_capacity(q.order_by.len());
+        for o in &q.order_by {
+            let e = self.expr_with(&o.expr, &mut |t, name| match name {
+                Name::Aggregate(a) => t.aggregate(a, level),
+                Name::Var(v) if level.hides(v) && level.pattern.contains(v) => {
+                    if let Some(&s) = samples.get(v) {
+                        return Ok(s);
+                    }
+                    let sample = ast::Aggregate {
+                        func: AggFunc::Sample,
+                        distinct: false,
+                        expr: Some(Expr::Var(v.clone())),
+                        separator: None,
+                    };
+                    let s = t.aggregate(&sample, level)?;
+                    samples.insert(v.clone(), s);
+                    Ok(s)
+                }
+                Name::Var(v) => Ok(t.slot(v)),
+            })?;
+            order.push((e, o.descending));
+        }
+        Ok(order)
+    }
+
+    /// Adds an aggregate to those of the query level and returns the slot of its value.
+    fn aggregate(&mut self, a: &ast::Aggregate, level: &mut Level) -> Result<Slot> {
+        let expr = match &a.expr {
+            Some(e) => Some(self.expr(e)?),
+            None => None,
+        };
+        let s = self.fresh();
+        level.aggs.push((
+            s,
+            Agg {
+                func: a.func,
+                distinct: a.distinct,
+                expr,
+                separator: a.separator.clone().unwrap_or_else(|| " ".into()),
+            },
+        ));
+        Ok(s)
     }
 
     /// A subquery: its own variable scope; only the projected variables are visible outside.
@@ -868,6 +915,12 @@ fn cast_target(iri: &str) -> Option<&'static str> {
         xsd::DATE_TIME => xsd::DATE_TIME,
         _ => return None,
     })
+}
+
+/// Appends those of `more` that `vars` does not have.
+fn extend_new<'v>(vars: &mut Vec<Var>, more: impl Iterator<Item = &'v Var>) {
+    let mut known: HashSet<Var> = vars.iter().cloned().collect();
+    vars.extend(more.filter(|v| known.insert((*v).clone())).cloned());
 }
 
 /// The in-scope variables of a group graph pattern (section 18.2.1), in order of first

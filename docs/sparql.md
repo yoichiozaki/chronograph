@@ -89,10 +89,11 @@ the query takes precedence). `max_solutions` bounds the solutions any step of th
 may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
 
 Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
-queries and for invalid ones (a `GROUP BY` query that projects a variable it neither groups by
-nor aggregates, a blank node label used in two basic graph patterns, ...); `GraphKindError` for
-a snapshot that is not a directed multigraph; `InvalidValueError` for unsupported features
-(below) and for data that is not RDF.
+queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is
+neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
+`?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
+basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
+`InvalidValueError` for unsupported features (below) and for data that is not RDF.
 
 No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
 lists, collections and blank node property lists nest at most 128 levels, all counted together;
@@ -145,7 +146,7 @@ its options and the content of the snapshot, not on its history, on the platform
 seeds, so two snapshots with the same content digest give the same rows in the same order.
 `ORDER BY` is stable, and orders terms of different kinds as: unbound, blank nodes, IRIs,
 numbers, booleans, date-times, dates, strings, language-tagged strings, other literals, triple
-terms. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and
+terms. In a grouped query it takes the `SAMPLE` of a variable that is not grouped. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and
 `xsd:double` (NaN last), date-times on the time line.
 
 Nothing depends on the environment: `NOW()` is the `now` option (an `xsd:dateTime` lexical form

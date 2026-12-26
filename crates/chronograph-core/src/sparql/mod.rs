@@ -164,12 +164,16 @@ fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Re
     let base = q.base.clone().or_else(|| options.base.clone());
     let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
     let mut bindings = Vec::with_capacity(options.bindings.len());
+    let mut names = HashSet::with_capacity(options.bindings.len());
     for (name, term) in &options.bindings {
         let name = name.strip_prefix(['?', '$']).unwrap_or(name);
         if name.is_empty() || name.starts_with("_:") {
             return Err(Error::InvalidArgument(format!(
                 "{name:?} is not a variable name"
             )));
+        }
+        if !names.insert(name) {
+            return Err(Error::InvalidArgument(format!("?{name} is bound twice")));
         }
         bindings.push((Arc::<str>::from(name), term.clone()));
     }

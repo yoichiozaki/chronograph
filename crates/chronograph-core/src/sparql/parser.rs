@@ -6,7 +6,7 @@
 //! What a text can repeat without nesting (the operands of an operator, the elements of a group,
 //! the steps of a path) is a list in the trees, so the length of a text costs no stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::Boxed as Result;
 use super::ast::*;
@@ -1189,7 +1189,8 @@ impl<'a> Parser<'a> {
                 if self.eat("(")? {
                     let e = self.expression()?;
                     let v = if self.eat_word("AS")? {
-                        Some(self.var()?)
+                        let at = self.start;
+                        Some((self.var()?, at))
                     } else {
                         None
                     };
@@ -1210,8 +1211,9 @@ impl<'a> Parser<'a> {
         if self.eat_word("HAVING")? {
             let was = std::mem::replace(&mut self.aggregates, true);
             loop {
+                let at = self.start;
                 match self.try_constraint()? {
-                    Some(e) => q.having.push(e),
+                    Some(e) => q.having.push((e, at)),
                     None if q.having.is_empty() => return self.unexpected("a HAVING condition"),
                     None => break,
                 }
@@ -1319,7 +1321,15 @@ impl<'a> Parser<'a> {
             self.advance()?;
         } else {
             self.expect("(")?;
-            while let Some(v) = self.var_token()? {
+            let mut seen = HashSet::new();
+            loop {
+                let at = self.start;
+                let Some(v) = self.var_token()? else {
+                    break;
+                };
+                if !seen.insert(v.clone()) {
+                    return self.err_at(at, format!("VALUES lists ?{v} twice"));
+                }
                 vars.push(v);
             }
             self.expect(")")?;

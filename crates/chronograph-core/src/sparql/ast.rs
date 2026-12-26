@@ -340,18 +340,6 @@ impl Expr {
             | Expr::Aggregate(_) => {}
         }
     }
-
-    /// The variables the expression mentions outside aggregates and `EXISTS` patterns, in order
-    /// of first mention.
-    pub(crate) fn vars(&self, out: &mut Vec<Var>) {
-        self.visit(&mut |e| {
-            if let Expr::Var(v) | Expr::Bound(v) = e
-                && !out.contains(v)
-            {
-                out.push(v.clone());
-            }
-        });
-    }
 }
 
 /// `FROM` and `FROM NAMED` (or `USING` and `USING NAMED`) clauses.
@@ -397,8 +385,11 @@ pub(crate) struct Query {
     pub(crate) form: Form,
     pub(crate) dataset: Option<DatasetClause>,
     pub(crate) pattern: Group,
-    pub(crate) group_by: Vec<(Expr, Option<Var>)>,
-    pub(crate) having: Vec<Expr>,
+    /// The grouping conditions, each with the variable it is assigned to (`AS ?var`) and the
+    /// byte offset of that variable.
+    pub(crate) group_by: Vec<(Expr, Option<(Var, usize)>)>,
+    /// The conditions of `HAVING` with their byte offsets.
+    pub(crate) having: Vec<(Expr, usize)>,
     pub(crate) order_by: Vec<OrderCondition>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: u64,

@@ -249,6 +249,11 @@ fn options_bindings_seed_and_now() {
         r.solutions().unwrap().get(0, "s").unwrap().to_string(),
         "<http://example.org/a>"
     );
+    options
+        .bindings
+        .push(("?o".into(), Term::from(rdf::Literal::string("1"))));
+    let e = sparql::query(&s, "ASK {}", &options).unwrap_err();
+    assert!(e.to_string().contains("?o is bound twice"), "{e}");
     // RAND, UUID and STRUUID are deterministic sequences of the seed.
     let q = "SELECT (RAND() AS ?r) (STRUUID() AS ?u) {}";
     let run = |seed: u64| {
@@ -664,6 +669,89 @@ fn a_named_grouping_expression_is_assigned_before_grouping() {
         "SELECT ?r (SAMPLE(?r) AS ?same) { VALUES ?x { 1 2 } } GROUP BY (STRUUID() AS ?r)",
     );
     assert!(rows.len() == 2 && rows.iter().all(|r| r[0] == r[1]));
+}
+
+#[test]
+fn names_are_assigned_once_and_grouping_hides_the_others() {
+    // `^` marks where the error is reported.
+    for text in [
+        // The names of SELECT must be new to the pattern, grouped or not, to VALUES and to the
+        // names of SELECT and GROUP BY before.
+        "SELECT (SUM(?x) AS ^?x) { VALUES ?x { 1 2 } }",
+        "SELECT (?x + 1 AS ^?x) { VALUES ?x { 1 2 } }",
+        "SELECT ?x (1 AS ^?x) {}",
+        "SELECT (1 AS ?x) (2 AS ^?x) {}",
+        "SELECT (1 AS ^?v) {} VALUES ?v { 2 }",
+        "SELECT (COUNT(*) AS ^?k) { ?s ?p ?o } GROUP BY (STR(?s) AS ?k)",
+        "SELECT * { { SELECT (MIN(?o) AS ^?o) { ?s ?p ?o } } }",
+        // So must those of GROUP BY.
+        "SELECT ?x { VALUES ?x { 1 2 } } GROUP BY (?x + 1 AS ^?x)",
+        "ASK { ?s ?p ?o } GROUP BY (STR(?s) AS ?k) (STR(?p) AS ^?k)",
+        // HAVING sees the grouped variables, not those of the pattern, of SELECT or of VALUES.
+        "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 2 } } HAVING ^(?x > 0)",
+        "SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 0) ^BOUND(?o)",
+        "SELECT ?s (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s HAVING ^(?n > 1)",
+        "SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING ^(?v > 1) VALUES ?v { 2 }",
+        "SELECT ^?o { ?s ?p ?o } GROUP BY ?s",
+        "SELECT (?s AS ?a) (?o AS ^?b) { ?s ?p ?o } GROUP BY ?s",
+        "SELECT * { VALUES (?x ?y ^?x) { (1 2 3) } }",
+    ] {
+        let at = text.find('^').unwrap();
+        match Query::parse(&text.replace('^', ""), None) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, at, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    assert!(Update::parse("DELETE WHERE { ?x ?p ?o }", None).is_ok());
+    let twice = "INSERT { ?x ?x ?x } WHERE { { SELECT (SUM(?x) AS ?x) { VALUES ?x { 1 } } } }";
+    assert!(Update::parse(twice, None).is_err());
+
+    let s = parse("", Format::Turtle);
+    let columns = |q: &str| {
+        let r =
+            sparql::query(&s, q, &QueryOptions::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
+        r.solutions().unwrap().variables().join(" ")
+    };
+    // A variable may be projected again, and one that nothing binds too.
+    assert_eq!(
+        columns("SELECT ?y ?x ?x ?none { VALUES (?x ?y) { (1 2) } }"),
+        "y x none"
+    );
+    assert_eq!(columns("SELECT (1 AS ?x) ?x {}"), "x");
+    let pattern = "{ VALUES (?k ?o) { (1 3) (2 1) (3 2) (2 9) } }";
+    for (query, expected) in [
+        // Aggregates may be compared, and a name that only an aggregate mentions is new.
+        ("SELECT (COUNT(?o) AS ?n) { P } HAVING (SUM(?k) > 0)", "4"),
+        ("SELECT (COUNT(?q) AS ?q) { P }", "0"),
+        (
+            "SELECT ?k { P } GROUP BY ?k HAVING (?k > 1 && COUNT(*) < 2)",
+            "3",
+        ),
+        // Without grouping, HAVING is a FILTER.
+        ("SELECT ?o { P } HAVING (?o > 2)", "3 9"),
+        // The pattern of EXISTS has variables of its own.
+        (
+            "SELECT ?k { P } GROUP BY ?k HAVING EXISTS { VALUES ?o { 7 } FILTER(?o = 7) }",
+            "1 2 3",
+        ),
+        // ORDER BY samples what grouping hides, and sees the names of SELECT.
+        ("SELECT ?k { P } GROUP BY ?k ORDER BY ?o", "2 3 1"),
+        (
+            "SELECT ?k { P } GROUP BY ?k ORDER BY DESC(?o + SUM(?o)) ?k",
+            "2 1 3",
+        ),
+        (
+            "SELECT ?k (COUNT(*) AS ?n) { P } GROUP BY ?k ORDER BY DESC(?n) DESC(?k)",
+            "2 3 1",
+        ),
+    ] {
+        let rows = select(&s, &query.replace("{ P }", pattern));
+        let first: Vec<&str> = rows
+            .iter()
+            .map(|r| r[0].split('"').nth(1).unwrap())
+            .collect();
+        assert_eq!(first.join(" "), expected, "{query}");
+    }
 }
 
 #[test]

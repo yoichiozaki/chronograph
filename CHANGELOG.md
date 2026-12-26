@@ -279,6 +279,10 @@ Versioned knowledge graphs, live queries and exact optimization
     filters, and the same one in all expressions for one solution.
   - `GROUP BY (?x + 1 AS ?k)` binds `?k` for the aggregates and the later keys (`SUM(?k)` was
     unbound and `COUNT(?k)` zero).
+  - Names are checked: `AS ?x` is a `QuerySyntaxError` where `?x` is in scope in the pattern of a
+    grouped query, already projected, or assigned twice by `GROUP BY`, and so is a variable that
+    is not grouped in `HAVING`. Such queries gave empty results or two columns of one name.
+    `ORDER BY` samples a variable that is not grouped instead of ignoring it.
 
 ## 0.4.0 — unreleased
 
