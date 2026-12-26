@@ -205,7 +205,7 @@ brute-force enumeration of journeys.
 | `latest_departure_times` | One reverse pass towards a target | `O(n + c log c)` |
 | `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + c log c + c d)` |
 | `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
-| `time_window` | The graph of the contacts with `start <= time < end` (a new lineage). Ints and floats compare by value, as in Python, so contacts at one instant are in the same windows | `O(n + m + c)` for `c` contacts, plus copying the kept attributes |
+| `time_window` | The graph of the contacts with `start <= time < end` (a new lineage). Ints and floats compare by value, as in Python, so contacts at one instant are in the same windows | `O(n log n + m log m + c)` for `c` contacts, plus copying the kept attributes |
 
 `d` is the number of non-dominated pairs kept per node (at most the contacts reaching it). Within
 one instant, a contact is revisited only when an instantaneous contact improves the node it

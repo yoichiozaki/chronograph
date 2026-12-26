@@ -150,6 +150,17 @@ class TemporalPaths(unittest.TestCase):
                     want = [c for c in contacts(s) if low <= c[2] < high]
                     self.assertEqual(contacts(alg.time_window(s, low, high)), want, (low, high))
 
+    def test_a_window_keeps_nodes_weights_and_attributes(self) -> None:
+        g = cg.Graph(directed=True)
+        g.add_node("hub", {"kind": "center"})
+        g.add_nodes([f"leaf{i:04}" for i in range(2000)])
+        for i in range(2000):
+            g.add_edge("hub", f"leaf{i:04}", i, {"time": i % 10, "n": i})
+        w = alg.time_window(g.commit("star"), 3, 5)
+        want = [("hub", f"leaf{i:04}", i, {"n": i, "time": i % 10}) for i in range(2000) if i % 10 in (3, 4)]
+        self.assertEqual(w.edges(data=True), want)
+        self.assertEqual((w.node_count, w.node_attrs("hub")), (2001, {"kind": "center"}))
+
 
 if __name__ == "__main__":
     unittest.main()
