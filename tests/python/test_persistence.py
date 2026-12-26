@@ -170,6 +170,25 @@ class Files(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(os.listdir(tmp)), ["graph.chrono"])
 
+    def test_only_a_snapshot_can_replace_a_file(self) -> None:
+        class Duck:
+            def to_bytes(self) -> bytes:
+                return b"quack"
+
+        s = sample()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graph.chrono"
+            cg.save(s, path)
+            for wrong in (0, 3, 255, True, False, 2.5, "a", b"data", None, Duck(), cg.sssp(s, "a"), cg.Graph()):
+                for target in (path, Path(tmp) / "new"):
+                    with self.subTest(wrong=wrong), self.assertRaises(TypeError) as caught:
+                        cg.save(wrong, target)  # type: ignore[arg-type]
+                    self.assertIn(f"must be a Snapshot, not {type(wrong).__name__}", str(caught.exception))
+                    self.assertEqual("commit()" in str(caught.exception), isinstance(wrong, cg.Graph))
+            self.assertEqual(os.listdir(tmp), ["graph.chrono"])
+            self.assertEqual(path.read_bytes(), s.to_bytes())
+            self.assertEqual(cg.load(path).edges(), s.edges())
+
     def test_load_rejects_other_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "notes.txt"

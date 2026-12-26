@@ -788,7 +788,8 @@ abandoned incremental attempt as well as the rebuild's.
   Version IDs, history and indexes are not stored: build indexes again after loading.
 - `save(snapshot, path)` writes atomically (temporary file in the same directory, flushed and
   synced, then renamed; on POSIX the directory is synced too), so readers never observe a partial
-  file. `load(path)` reads it back.
+  file; anything but a snapshot is a `TypeError` and leaves the file alone. `load(path)` reads it
+  back.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
   `copy.copy` and `copy.deepcopy` of snapshots, indexes and diffs return the same object
   (they are immutable). `Graph`, `Paths` and `Components` cannot be pickled.

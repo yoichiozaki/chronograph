@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import random
+import sys
 import unittest
 from collections.abc import Iterator
 from types import MappingProxyType
@@ -193,6 +194,19 @@ class EdgeLists(unittest.TestCase):
                     self.assertRaises(error),
                 ):
                     cg.from_edges(rows(last), multigraph=multigraph)
+
+    def test_objects_of_other_types_are_named_with_or_without_networkx(self) -> None:
+        with mock.patch.dict(sys.modules, {"networkx": None}):  # importing it fails
+            with self.assertRaisesRegex(TypeError, r"^snapshot must be a Snapshot, not Graph \(commit\(\) "):
+                cg.to_networkx(cg.Graph())  # type: ignore[arg-type]
+            for wrong in (3, None, cg.diff(s := cg.from_edges([("a", "b")]), s)):
+                with self.assertRaisesRegex(TypeError, f"^snapshot must be a Snapshot, not {type(wrong).__name__}$"):
+                    cg.to_networkx(wrong)  # type: ignore[arg-type]
+            with self.assertRaises(ImportError):
+                cg.to_networkx(s)
+        for other in (3, None, {"a": ["b"]}, cg.Graph(), s):
+            with self.assertRaisesRegex(TypeError, f"^graph must be a NetworkX graph, not {type(other).__name__}$"):
+                cg.from_networkx(other)
 
     def test_str_subclass_ids_keep_their_identity(self) -> None:
         upper, lower = Folded("A"), Folded("a")

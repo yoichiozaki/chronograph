@@ -175,6 +175,8 @@ def _read(source: Source, format: str | None) -> tuple[str | bytes | bytearray |
                 )
         return path.read_bytes(), format
     if format is None:
+        if not isinstance(source, str):
+            memoryview(source)  # TypeError for what is no document in any format
         raise InvalidValueError("format is required for RDF text (it is inferred only for paths)")
     return source, format
 

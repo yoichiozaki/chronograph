@@ -274,6 +274,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: results belong to the caller** ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots)).
   Changing a list or dict in `StandingQuery.result`, in an exact optimization result or in
   `MergeConflictError.conflicts` no longer changes what the object returns afterwards (#349).
+- **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
+  because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
+  a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
   `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
   by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).

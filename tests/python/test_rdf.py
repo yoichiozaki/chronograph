@@ -4,6 +4,7 @@ documents (the vendored W3C evaluation inputs and randomized graphs)."""
 
 from __future__ import annotations
 
+import array
 import datetime
 import decimal
 import logging
@@ -12,6 +13,7 @@ import pickle
 import random
 import tempfile
 import unittest
+from collections.abc import Callable
 from typing import Any
 
 import chronograph as cg
@@ -63,6 +65,18 @@ class Parsing(unittest.TestCase):
             rdf.parse(doc, "rdfxml")
         with self.assertRaises(TypeError):
             rdf.parse(42, "turtle")  # type: ignore[arg-type]
+
+    def test_what_is_no_document_is_a_type_error(self) -> None:
+        reads: list[Callable[..., object]] = [rdf.parse, rdf.parse_dataset, rdf.canonicalize]
+        for wrong in (3, None, ["<a> <b> <c> ."], cg.Graph()):
+            for fmt in (None, "turtle"):
+                for read in reads:
+                    with self.subTest(wrong=wrong, format=fmt, read=read.__name__), self.assertRaises(TypeError):
+                        read(wrong, fmt)
+        # Text and bytes-like data have no extension that would tell the format.
+        for text in ("", b"", memoryview(b""), array.array("B")):
+            with self.assertRaisesRegex(cg.InvalidValueError, "format is required"):
+                rdf.parse(text)  # type: ignore[arg-type]
 
     def test_every_format_round_trips(self) -> None:
         doc = (
