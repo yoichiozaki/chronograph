@@ -316,9 +316,11 @@ pyshacl must agree on each, except on the listed rules that the other two do not
 comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
 from the root of its history, and 72 versions in Python — are checked against a fresh validation
-of every version, and nine [mutation controls](verification.md#mutation-controls) cover the
+of every version, and eleven [mutation controls](verification.md#mutation-controls) cover the
 dependency search (inverse steps, nested shapes), target and class-hierarchy changes, the
-conservative policy, sibling versions, qualified value shapes and the regular-expression engine.
+conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified value
+shapes and the regular-expression engine. Selections of graphs are checked against snapshots that
+hold the same triples in their default graph, version by version under both policies.
 The regular-expression engine is also checked against a backtracking reference matcher on random
 patterns and texts.
 

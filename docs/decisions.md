@@ -1279,3 +1279,37 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+81. **Shapes graphs are checked by the letter, ontologies are merged as RDF merges them, and indexes
+    read the graphs they are given.** A review found the same habit in SHACL and the ontology toolkit:
+    where an input had several readings or none, the code silently took one, and a gate passed.
+    - **Every syntax rule, for every shape.** A property path with one member or two operators, a
+      second `sh:minCount`, a class that is a string: SHACL calls such a shapes graph ill-formed and
+      wants a failure. The rules of the Recommendation's appendix B decide, also for shapes that no
+      target leads to and for deactivated ones, because a library of definitions is checked before
+      anything uses it. What we reject beyond the W3C's shapes graph for shapes graphs (a literal in
+      the place of a shape, a negative count, an invalid pattern, recursion) has no meaning, or none
+      that SHACL defines. A deactivated shape ends a recursion: every node conforms to it. Rejected:
+      warnings, which nobody reads in a pipeline.
+    - **Changed results are counted, not reports.** `inserted_results` and `removed_results` are the
+      difference of two versions as multisets, however the second one was computed; before, a
+      rebuild reported everything that stayed as removed and inserted.
+    - **An RDF merge, not a union.** Stable labels are hashes of content, so equal labels in two
+      documents mean equal descriptions, not the same thing. Under simple entailment the union says the
+      same as the merge, but it has fewer nodes, and labels that programs chose mean nothing at all.
+      `integrate` and `repair` therefore keep blank nodes apart, with the copy numbers a parser would
+      give. In one lineage a node of the last common version is the same node on both sides. The
+      price: integrating two releases of one ontology doubles its anonymous axioms. That is what
+      `load_into` and `merge` are for.
+    - **Evidence is never dropped.** A class and a property correspondence of the same IRIs are one SKOS
+      triple. `integrate` refuses them if their confidences or matchers differ. Rejected: a reifier for
+      each (whoever reads the attributes of the edge would find none, for a rare case), and keeping
+      the more confident one (that is the caller's choice).
+    - **A selection of graphs is one RDF graph.** `rdf::Graphs` is the default graph, a named graph or a
+      union, in which a triple counts once. The reasoner filters where it loads the snapshot, not with
+      a rule of its program: a rule would load every graph, and a removal in any of them would
+      rebuild under the conservative policy. Inferred triples go where the reasoner reads; a union
+      needs a target. Rejected: copying the selected graphs into a snapshot of their own (a new
+      lineage, so nothing to update), one index per graph (entailments and shapes cross graphs), and
+      "all graphs" as the meaning of no selection (`None` is the default graph in the whole API).
+      With this, the reason of decision 72 for keeping the cases of the Studio in the default graph
+      is gone; the Studio stays as it is, because its story needs no second concept.

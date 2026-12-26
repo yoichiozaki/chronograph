@@ -75,7 +75,7 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies on a branch, with each correspondence's confidence, matcher and provenance as
   edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
   `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
-  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; ten
+  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; twelve
   mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
@@ -99,7 +99,7 @@ Versioned knowledge graphs, live queries and exact optimization
   operations. The 98 SHACL Core tests of the W3C test suite are vendored with their license and
   all pass; pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
-  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Nine
+  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Eleven
   mutation controls.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).

@@ -785,9 +785,14 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   Python tests and the [benchmark](performance.md#ontology-reasoning-alignment-and-repair-05).
 - **Repair.** Exact repairs are checked against an enumeration of every subset of small
   alignments: they leave no new unsatisfiable class and no lighter subset does.
+- **Graphs.** Random histories over four graphs compare reasoners of six selections, moved under both
+  policies, with reasoners of the same triples in one default graph.
+- **Merges.** Random datasets with isomorphic blank nodes, triple terms and named graphs are merged
+  and compared by RDFC-1.0 with one document that has the statements of both, and in Python with
+  rdflib reading both documents into one graph.
 - **Mutation controls.** [Verification](verification.md#mutation-controls) lists the deliberate
   bugs in the rule sets, the incremental path, the repair search, the alignment's tie-breaking and
-  the integration's provenance that these tests must catch.
+  the integration's provenance and blank nodes that these tests must catch.
 
 [owlrl]: https://github.com/RDFLib/OWL-RL
 
