@@ -4,8 +4,10 @@ updates, transactions, replication, corruption detection and errors."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
+import io
 import os
 import pathlib
 import pickle
@@ -19,8 +21,10 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 import chronograph as cg
+from chronograph import __main__ as command_line
 
 
 def history(seed: int, commits: int = 25) -> list[cg.Snapshot]:
@@ -974,7 +978,12 @@ class RemoteReplication(RepoTest):
         self.assertIn("a token is required", err)
         self.assertEqual(cg.Repository(path).get_ref("main"), local.get_ref("main"))
         missing = subprocess.run(
-            [*command, str(self.root / "missing")], capture_output=True, text=True, timeout=60, check=False
+            [*command, str(self.root / "missing")],
+            capture_output=True,
+            text=True,
+            errors="replace",  # the cause in the language of the system
+            timeout=60,
+            check=False,
         )
         self.assertEqual(missing.returncode, 1, missing.stderr)
         self.assertIn("not a chronograph repository", missing.stderr)
@@ -982,6 +991,86 @@ class RemoteReplication(RepoTest):
             [*command, str(path), "--port", "70000"], capture_output=True, text=True, timeout=60, check=False
         )
         self.assertEqual(port.returncode, 2, port.stderr)
+
+    def test_the_command_line_never_drops_a_token_silently(self) -> None:
+        path = str(self.repo("served").path)
+        command = [sys.executable, "-I", "-m", "chronograph", "serve", path]
+        plain = {k: v for k, v in os.environ.items() if not k.startswith("CHRONOGRAPH_")}
+        # In a process of its own: nothing is printed (the URL comes once the server listens).
+        for args, env, error in [
+            (["--token-env", "MY_MISSING_TOKEN"], {}, "MY_MISSING_TOKEN: the environment variable is not set"),
+            ([], {"CHRONOGRAPH_TOKEN": ""}, "CHRONOGRAPH_TOKEN: the environment variable is empty"),
+        ]:
+            with self.subTest(args=args, env=env):
+                done = subprocess.run(
+                    [*command, *args], capture_output=True, text=True, timeout=60, check=False, env=plain | env
+                )
+                self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                self.assertIn(error, done.stderr)
+
+        # The other decisions, with a stand-in for the library that only records what would be served.
+        served: list[tuple[str, str | None]] = []
+
+        class Server:
+            url = "http://stand-in"
+
+            def wait(self) -> None: ...
+
+            def drain(self, timeout: float) -> bool:
+                return True
+
+        class Library:
+            ChronographError = cg.ChronographError
+
+            class Repository:
+                def __init__(self, path: str) -> None:
+                    self.path = path
+
+                def serve(self, host: str, port: int, *, token: str | None) -> Server:
+                    served.append((host, token))
+                    return Server()
+
+        everywhere = ["--host", "0.0.0.0"]
+        secret = {"CHRONOGRAPH_TOKEN": "s", "OTHER": "o", "EMPTY": ""}
+        empty = {"CHRONOGRAPH_TOKEN": ""}
+        cases: list[tuple[list[str], dict[str, str], int, str | None]] = [
+            ([], {}, 0, None),
+            ([], secret, 0, "s"),
+            (["--host", "localhost"], {}, 0, None),
+            (["--host", "127.0.0.2"], {}, 0, None),
+            (["--host", "::1"], {}, 0, None),
+            (["--token-env", "OTHER"], secret, 0, "o"),
+            (["--token-env", "EMPTY"], secret, 2, None),
+            (["--token-env", "MISSING"], secret, 2, None),
+            (["--token-env", "CHRONOGRAPH_TOKEN"], {}, 2, None),
+            (everywhere, secret, 0, "s"),
+            (everywhere, {}, 2, None),
+            (["--host", "::"], {}, 2, None),
+            (["--host", "192.0.2.1"], {}, 2, None),
+            (["--host", "no such host"], {}, 2, None),
+            ([*everywhere, "--token-env", "MISSING"], secret, 2, None),
+            ([*everywhere, "--allow-no-token"], {}, 0, None),
+            ([*everywhere, "--allow-no-token"], empty, 0, None),
+            # The option allows to go without a token, it does not switch one off.
+            ([*everywhere, "--allow-no-token"], secret, 0, "s"),
+        ]
+        for args, env, status, token in cases:
+            with (
+                self.subTest(args=args, env=env),
+                mock.patch.object(command_line, "cg", Library),
+                mock.patch.dict(os.environ, plain | env, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                served.clear()
+                self.assertEqual(command_line.main(["serve", path, *args]), status, err.getvalue())
+                host = args[1] if args[:1] == ["--host"] else "127.0.0.1"
+                self.assertEqual(served, [(host, token)] if status == 0 else [])
+                if status == 0:
+                    self.assertIn("a token is required" if token else "no token", err.getvalue())
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+            command_line.main(["serve", path, "--token-env", "OTHER", "--allow-no-token"])
+        self.assertEqual(stop.exception.code, 2)
 
     def test_interrupted_command_line_completes_requests_in_progress(self) -> None:
         origin = self.repo("origin")

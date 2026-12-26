@@ -288,6 +288,10 @@ Versioned knowledge graphs, live queries and exact optimization
   one second per KiB moved, so a server that keeps sending interim responses or single bytes can
   no longer hold it; chunked answers are decoded, and conflicting lengths and oversized answers
   are errors. A server gives up on clients that stall by the same rule (#426).
+  `python -m chronograph serve` no longer serves without a token when the variable that
+  `--token-env` names is not set or a token is empty: it exits with status 2, as it does without a
+  token on an address that other machines can reach, unless `--allow-no-token` is given; the
+  documentation says that pickles of a `RemoteRepository` contain its token (#442).
 
 ## 0.4.0 — unreleased
 

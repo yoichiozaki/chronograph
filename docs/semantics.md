@@ -909,20 +909,23 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ### Replication over HTTP
 
-- `repo.serve(host="127.0.0.1", port=0, *, token=None)` serves a repository from background
-  threads and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
+- `repo.serve(host="127.0.0.1", port=0, *, token=None)` serves a repository from background threads
+  and returns a `RepositoryServer` (`.url`, `.address`, `.running`, `stop()`,
   `drain(timeout=30.0)`, `wait(timeout=None)`, a context manager that stops it on exit). Port 0
-  picks a free port; the default host accepts local connections only. With a `token` (visible
-  ASCII without spaces), every request must send it as `Authorization: Bearer <token>`. `stop()`
-  only stops accepting connections (requests in progress complete on their own threads);
-  `drain()` also refuses the requests not executing yet (clients retry them), closes idle
-  connections, and waits up to `timeout` seconds for the requests being executed, ref updates
-  and lock files included, returning whether they all completed. From a shell,
-  `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted,
-  then drains for at most 30 seconds before it exits (exit status 1 if requests had to be
-  abandoned); it prints the URL as its first line, and takes the token from the environment
-  variable `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process
-  listings.
+  picks a free port; the default host accepts local connections only. With a `token` (visible ASCII
+  without spaces), every request must send it as `Authorization: Bearer <token>`. `stop()` only
+  stops accepting connections (requests in progress complete on their own threads); `drain()` also
+  refuses the requests not executing yet (clients retry them), closes idle connections, and waits
+  up to `timeout` seconds for the requests being executed, ref updates and lock files included,
+  returning whether they all completed. From a shell,
+  `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted, then
+  drains for at most 30 seconds before it exits (exit status 1 if requests had to be abandoned); it
+  prints the URL as its first line, and takes the token from the environment variable
+  `CHRONOGRAPH_TOKEN` (`--token-env` names another), so it never appears in process listings. A
+  token that is missing never turns the protection off: a variable named with `--token-env` that is
+  not set, or either variable when it is empty, ends the command with status 2 before it opens a
+  port, and so does a `--host` that other machines can reach when there is no token, unless
+  `--allow-no-token` says that this is meant.
 - `RemoteRepository(url, *, token=None, timeout=30.0)` names a served repository
   (`http://host[:port][/prefix]`; the host is a name or IPv4 address of ASCII letters, digits, `.`,
   `-` and `_`, or an IPv6 address in brackets, and anything else raises `InvalidValueError`); it
@@ -935,7 +938,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   take longer than the timeout, but a server that sends a byte (or an interim response) now and
   then cannot hold a client. Answers may be chunked, as proxies do; contradictory lengths,
   oversized answers and unknown transfer codings raise `RepositoryError` ([what a client
-  accepts](format.md#replication-protocol)).
+  accepts](format.md#replication-protocol)). A pickled `RemoteRepository` contains its token in
+  plain text (a worker process could not use it otherwise), so keep such pickles as secret as the
+  token, or create the object where it is used.
 - The server checks every object it receives exactly like a local repository (its content must
   hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
   under the same lock files as local writers, so local processes and remote clients can write to

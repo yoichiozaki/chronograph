@@ -426,7 +426,8 @@ impl PyRepository {
     /// Serves this repository over HTTP on ``host``:``port`` (port 0 picks a free port) from
     /// background threads, so that other processes and machines can ``push``, ``fetch``,
     /// ``pull`` and ``clone_from`` it through ``RemoteRepository(server.url, token=token)``.
-    /// With ``token``, every request must carry it (visible ASCII without spaces). The default
+    /// With ``token``, every request must carry it (visible ASCII without spaces); without one,
+    /// whoever can connect can read and write. The default
     /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
     /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
@@ -496,7 +497,8 @@ pub(crate) fn _open_repository(
 /// a server that sends a byte now and then cannot hold a client). Network
 /// failures, a wrong token and unexpected replies raise RepositoryError; the errors the server
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
-/// does not connect. Pickles with its URL, token and timeout.
+/// does not connect. Pickles with its URL, token and timeout; the token is in the pickle in plain
+/// text, so keep it as secret as the token itself.
 #[pyclass(name = "RemoteRepository", module = "chronograph", frozen)]
 pub(crate) struct PyRemoteRepository {
     inner: core::RemoteRepository,
