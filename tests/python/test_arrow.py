@@ -730,6 +730,7 @@ class Import(ArrowCase):
                 s = cg.from_arrow(edges, pa.table({"id\0": ["b"], "id": ["a"]}))
                 self.assertEqual(s.edges(data=True), [("a", "b", 1, {"weight\0note": 7, "x": value})])
                 self.assertEqual(s.node_attrs("a"), {"id\0": "b"})
+        self.assertEqual(cg.from_arrow(table, weight="weight\0note").edges(), [("a", "b", 7)])
         with self.assertRaisesRegex(cg.InvalidValueError, r"^the edges have no column 'x\\x00' \(for source\)"):
             cg.from_arrow(table, source="x\0")
 

@@ -1215,7 +1215,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 
 | Situation | Rust `Error` | Python |
 |---|---|---|
-| Non-`str` ID, `bool` or another type where a number is expected (`weight=True`, `seed="7"`), wrong tuple shape | (type system) | `TypeError` (built-in) |
+| Non-`str` ID, `bool` or another type where a number is expected (`weight=True`, `seed="7"`), another type where a `bool` or a name is expected (`attributes="false"`, `weight=3` in `to_networkx`), wrong tuple shape | (type system) | `TypeError` (built-in) |
 | Unsupported attribute value or non-`str` attribute key | (type system) | `TypeError` (built-in) |
 | Empty node ID where a node is created or named by a change set (lookups treat `""` as an unknown ID) | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
