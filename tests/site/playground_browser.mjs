@@ -471,4 +471,45 @@ await browserChecks(page, async (t) => {
   await evaluate(`$("#tab-inspect").click(); $("#inspect-second").value = ""; $("#inspect-node").value = "b"; $("#inspect-node").dispatchEvent(new Event("change")); $("#inspector .pg-edges button").click()`);
   const table = await evaluate(`[all("#inspector tbody tr").map((r) => [...r.cells].map((c) => c.textContent).join("|")), all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), $("#inspector h4").textContent]`);
   check("the inspector lists them, with the history of the smallest weight", same(table, [['""|8|{"fare": 1}', 'air|40|{"ratio": 1.0}', 'rail|10|{"fare": 5}'], "absent → 1,1 → 10,10 → 7,7 → 8", "History of the smallest weight"]), JSON.stringify(table));
+
+  // --- Flows: complete arguments, and marks for what every commodity uses.
+  const flow = (args) => evaluate(`(() => {
+    const args = ${JSON.stringify(args ?? null)};
+    if (args) $("#algorithm-args").value = args;
+    $("#run-algorithm").click();
+    return { args: $("#algorithm-args").value, error: $("#algorithm-error").textContent, legend: all("#legend > span").map((e) => e.textContent), edges: Object.fromEntries(all("#canvas .edge.marked").map((g) => {
+      const line = g.querySelector(".line");
+      return [g.dataset.edge, [g.querySelector("text").textContent.split(" · ")[1], line.hasAttribute("marker-start"), line.hasAttribute("marker-end"), getComputedStyle(line).stroke]];
+    })) };
+  })()`);
+  await evaluate(`act.sample("rail"); $("#tab-algorithms").click(); $("#algorithm").value = "multicommodity_flow"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }))`);
+  const proposed = await flow();
+  check("the page proposes complete arguments for flows of several commodities", proposed.args === '{"commodities": [["Atami", "Toyohashi"]]}' && proposed.error === "" && same(proposed.legend, ["multicommodity_flow: value 8", "Atami → Toyohashi: 8"]) && same(Object.keys(proposed.edges), ['["Atami","Mishima"]', '["Hamamatsu","Shizuoka"]', '["Hamamatsu","Toyohashi"]', '["Mishima","Shizuoka"]']) && Object.values(proposed.edges).every(([label]) => label === "flow 8"), JSON.stringify(proposed));
+  const taken = await evaluate(`(() => {
+    const [one, two] = [$("#inspect-node"), $("#inspect-second")];
+    [one.value, two.value] = ["Omiya", "Kyoto"];
+    one.dispatchEvent(new Event("change"));
+    $("#fill-args").click();
+    return $("#algorithm-args").value;
+  })()`);
+  check("and takes the selected nodes for them", taken === '{"commodities": [["Omiya", "Kyoto"]]}', taken);
+  const opposed = await flow('{"commodities":[["Tokyo","Nagoya",1],["Nagoya","Tokyo",1]]}');
+  const used = Object.values(opposed.edges);
+  check("two commodities against each other mark every edge between them, both ways", opposed.error === "" && same(opposed.legend, ["multicommodity_flow: value 2", "Tokyo → Nagoya: 1 of 1", "Nagoya → Tokyo: 1 of 1"]) && used.length === 9 && used.every(([label, start, end]) => label === "flow 1 + 1" && start && end), JSON.stringify(opposed));
+  await evaluate(`act.sample("timetable")`);
+  const directed = await flow('{"commodities":[["Tokyo","Osaka",10],["Osaka","Tokyo",10]]}');
+  const [there, here] = [directed.edges['["Tokyo","Osaka"]'], directed.edges['["Osaka","Tokyo"]']];
+  check("where each has edges of its own, they have its colour", Object.keys(directed.edges).length === 2 && there?.[0] === "flow 10" && here?.[0] === "flow 10" && there[3] === "rgb(37, 99, 235)" && here[3] === "rgb(219, 39, 119)" && same(directed.legend, ["multicommodity_flow: value 20", "Tokyo → Osaka: 10 of 10", "Osaka → Tokyo: 10 of 10"]), JSON.stringify(directed));
+  const still = await evaluate(`(async () => {
+    const where = () => all("#canvas .node").map((n) => n.getAttribute("transform")).join();
+    act.sample("rail");
+    const before = where();
+    $("#algorithm").value = "circular_layout";
+    $("#algorithm-args").value = "{}";
+    $("#run-algorithm").click();
+    act.sample("rail");
+    await new Promise((r) => setTimeout(r, 700));
+    return where() === before;
+  })()`);
+  check("a layout still on its way does not move the nodes of the next graph", still);
 });

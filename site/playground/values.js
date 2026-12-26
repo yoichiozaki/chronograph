@@ -128,6 +128,11 @@ export function formatCell(value) {
   return OTHER_VALUE.test(value) ? quote(value) : fieldText(value);
 }
 
+/** An exact rational of the engine, `"p/q"`, without a denominator of 1. */
+export function formatRational(text) {
+  return text.endsWith("/1") ? text.slice(0, -2) : text;
+}
+
 const plain = (v) => (v instanceof Float64 ? v.value : v);
 
 /** A key for the edge between `u` and `v` (in either order when undirected). Node IDs may hold

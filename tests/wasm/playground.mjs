@@ -4,6 +4,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { template, visualize } from "../../site/playground/algorithms.js";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
@@ -271,5 +272,61 @@ check("opposite arcs and loops are drawn apart from each other and from the node
   const p = { x: 0, y: 0, r: 8 };
   assert.ok(Math.abs(freeAngle(p, [{ x: 0, y: 9 }, { x: -9, y: 0 }]) - 1.5 * Math.PI) < 1e-9);
   assert.ok(Math.abs(freeAngle(p, [p]) - Math.PI) < 1e-9, "a loop is no neighbour");
+});
+/** A small graph; `edges` are `[u, v, weight]`. */
+const graph = (directed, ids, edges, options = {}) => cg.create({ directed, ...options, edits: [
+  ...ids.map((id) => ({ op: "add_node", id })),
+  ...edges.map(([u, v, weight]) => ({ op: options.multigraph ? "add_parallel_edge" : "add_edge", u, v, weight })),
+] });
+/** Runs an algorithm the way the page does. */
+const drawn = ({ snapshot, directed, version }, name, args) => {
+  const ids = new Set(cg.content(snapshot).nodes.map((n) => n.id));
+  return visualize(name, cg.run(snapshot, name, args), args, { ids, directed, version });
+};
+check("every algorithm runs with the arguments that the page proposes, and its result can be drawn", () => {
+  const triangle = [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1], ["d", "e", 2]];
+  const samples = [
+    graph(false, [..."abcde"], triangle), graph(true, [..."abcde"], triangle),
+    graph(true, [..."abc"], [["a", "b", 2], ["b", "c", 3], ["c", "a", 4]]), graph(false, [..."abc"], [["a", "b", 2], ["b", "c", 3], ["a", "c", 4]]),
+    graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 4]]),
+    graph(true, ["a", "b"], [["a", "b", 2], ["a", "b", 3]], { multigraph: true }),
+  ];
+  const { algorithms } = cg.version();
+  assert.ok(algorithms.includes("multicommodity_flow"));
+  for (const name of algorithms) {
+    let runs = 0;
+    for (const rec of samples) {
+      const ids = cg.content(rec.snapshot).nodes.map((n) => n.id);
+      for (const selected of [[], ["b"], ["b", "a"], ["b", "b"]]) {
+        const args = template(name, { ids, selected, snapshot: rec.snapshot });
+        try {
+          drawn(rec, name, args);
+          runs += 1;
+        } catch (e) {
+          // Some need a tree, a graph without cycles and so on, but none misses an argument.
+          assert.ok(e.kind && e.name !== "RequestError", `${name} ${JSON.stringify(args)}: ${e}`);
+        }
+      }
+    }
+    assert.ok(runs, `${name} runs on none of the samples`);
+  }
+  cg.release([...new Set(samples.map((s) => s.snapshot))]);
+});
+check("flows mark the edges they use, their direction and the amounts of every commodity", () => {
+  const line = graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 5]]);
+  const back = drawn(line, "maximum_flow", { source: "c", sink: "a" });
+  assert.deepEqual([[...back.edgeLabels], [...back.arrows], back.label], [[['["a","b"]', "flow 2"], ['["b","c"]', "flow 2"]], ['["b","a"]', '["c","b"]'], "maximum_flow: value 2"]);
+  const both = drawn(line, "multicommodity_flow", { commodities: [["d", "a", 1], ["a", "c", "1/2"]] });
+  assert.deepEqual(Object.fromEntries(both.edgeLabels), { '["a","b"]': "flow 1 + 1/2", '["b","c"]': "flow 1 + 1/2", '["c","d"]': "flow 1" });
+  assert.deepEqual([...both.arrows].sort(), ['["a","b"]', '["b","a"]', '["b","c"]', '["c","b"]', '["d","c"]']);
+  assert.deepEqual([[...both.edgeGroups], both.parts, both.label], [[['["c","d"]', 0]], ["d → a: 1 of 1", "a → c: 1/2 of 1/2"], "multicommodity_flow: value 3/2"]);
+  // In a directed graph the opposite ways are two edges, one for each.
+  const ring = graph(true, ["x", "y"], [["x", "y", 3], ["y", "x", 1]]);
+  const apart = drawn(ring, "multicommodity_flow", { commodities: [["x", "y"], ["y", "x", float(2)]] });
+  assert.deepEqual([[...apart.edgeLabels], [...apart.edgeGroups], apart.parts], [[['["x","y"]', "flow 3"], ['["y","x"]', "flow 1"]], [['["x","y"]', 0], ['["y","x"]', 1]], ["x → y: 3", "y → x: 1 of 2.0"]]);
+  // Nothing flows: nothing is marked, and the label says why.
+  const none = drawn(line, "multicommodity_flow", { commodities: [["a", "d", 10]], objective: "min_cost" });
+  assert.deepEqual([none.edges.size, none.arrows.size, none.label, none.parts], [0, 0, "multicommodity_flow: infeasible", ["a → d: 0 of 10"]]);
+  cg.release([line.snapshot, ring.snapshot]);
 });
 console.log(`${checks} playground checks passed`);

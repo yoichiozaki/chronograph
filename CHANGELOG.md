@@ -300,6 +300,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
   touch screens, whose width the page now fits (#380).
   Opposite edges and loops are drawn apart, each with its weight beside it (#422).
+  `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
+  with its amounts (#389).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
 
 ## 0.4.0 — unreleased

@@ -1,6 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
+import { emptyMarks, FEATURED, nodeValues, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
@@ -37,12 +38,6 @@ const S = {
   order: 0,
   transform: { x: 0, y: 0, k: 1 },
 };
-
-/** Marks drawn over the graph; `version` is the version they were computed on, and they are
- * drawn only while that version is viewed. */
-function emptyMarks(version = null) {
-  return { version, nodes: new Set(), edges: new Set(), path: [], values: null, groups: null, edgeLabels: new Map(), label: "", ofIndex: false };
-}
 
 // ---------------------------------------------------------------- helpers
 
@@ -825,7 +820,9 @@ function applyLayout(pairs, animate = true) {
   }
   const start = new Map([...target.keys()].map((id) => [id, { ...(S.positions.get(id) ?? target.get(id)) }]));
   const t0 = performance.now();
+  const { positions } = S;
   const step = (now) => {
+    if (S.positions !== positions) return; // another graph has taken the place of this one
     const t = Math.min(1, (now - t0) / 500);
     const ease = t * (2 - t);
     for (const [id, p] of target) {
@@ -949,8 +946,12 @@ function render() {
     if (marks.edges.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
     const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);
+    const group = marks.edgeGroups.get(key);
+    if (group !== undefined) g.style.setProperty("--mark", PALETTE[group % PALETTE.length]);
     const line = svg("path", { class: "line" }, g);
-    if (m.directed) line.setAttribute("marker-end", "url(#arrow)");
+    // Without a direction of its own an edge shows which way something flows along it.
+    const ends = m.directed ? { end: true } : { start: marks.arrows.has(edgeKey(e.v, e.u, true)), end: marks.arrows.has(edgeKey(e.u, e.v, true)) };
+    for (const [end, arrow] of Object.entries(ends)) if (arrow) line.setAttribute(`marker-${end}`, "url(#arrow)");
     if (e.state === "staged") line.setAttribute("stroke-dasharray", "5 4");
     // A line is too thin to point at.
     const hit = svg("path", { class: "hit" }, g);
@@ -960,7 +961,7 @@ function render() {
     const title = svg("title", {}, g);
     title.textContent = `${fieldText(e.u)} ${m.directed ? "→" : "–"} ${fieldText(e.v)}: ${e.label}${Object.keys(e.attrs ?? {}).length ? `\n${formatValue(e.attrs)}` : ""}`;
     const twin = m.directed && e.u !== e.v && m.edges.has(edgeKey(e.v, e.u, true));
-    elements.edges.push({ e, lines: [line, hit], text, ends: { end: m.directed }, twin, around: e.u === e.v ? around.get(e.u) : null });
+    elements.edges.push({ e, lines: [line, hit], text, ends, twin, around: e.u === e.v ? around.get(e.u) : null });
   }
   for (const n of m.nodes.values()) {
     const classes = ["node"];
@@ -1024,7 +1025,8 @@ function renderLegend(marks, least, most) {
   } else if (marks.groups) {
     items.push(h("span", {}, `${marks.label}: ${marks.groups.length} groups`));
   } else if (marks.label) {
-    items.push(h("span", {}, marks.label));
+    items.push(h("span", {}, marks.label), ...marks.parts.map((part, i) => h("span", {}, h("i", { style: `background:${PALETTE[i % PALETTE.length]}` }), part)));
+    if (marks.edgeGroups.size && marks.edgeGroups.size < marks.edges.size) items.push(h("span", {}, h("i", { style: "background:var(--mark)" }), "several"));
   }
   if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
   if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
@@ -1371,112 +1373,13 @@ function runQuery() {
 
 // ---------------------------------------------------------------- algorithms
 
-const FEATURED = [
-  "pagerank", "betweenness_centrality", "closeness_centrality", "louvain_communities", "leiden_communities", "label_propagation",
-  "core_number", "shortest_path", "k_shortest_paths", "minimum_spanning_forest", "maximum_flow", "minimum_cut", "articulation_points",
-  "bridges", "greedy_color", "max_clique", "topological_sort", "traveling_salesman_problem", "kamada_kawai_layout", "spring_layout",
-];
-
-function pick() {
+/** Fills in the arguments that the page proposes for the chosen algorithm: from the selected nodes,
+ * as far as the viewed version has them. */
+function proposeArguments() {
   const rec = viewed();
   const ids = content(rec).nodes.map((n) => n.id);
-  const a = S.selected[0] ?? ids[0] ?? "a";
-  const b = S.selected[1] ?? ids[ids.length - 1] ?? "b";
-  return [a, b, ids];
-}
-
-function template(name) {
-  const [a, b, ids] = pick();
-  const rec = viewed();
-  switch (name) {
-    case "shortest_path": case "shortest_path_length": case "all_shortest_paths": case "bidirectional_dijkstra": case "has_path":
-    case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
-      return { source: a, target: b };
-    case "k_shortest_paths": return { source: a, target: b, k: 3 };
-    case "single_source_shortest_path_length": return { node: a };
-    case "bfs": case "dfs": case "bfs_edges": return { source: a };
-    case "descendants": case "ancestors": return { node: a };
-    case "dominator_tree": return { root: a };
-    case "bfs_layers": return { sources: [a] };
-    case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
-    case "voronoi_cells": return { centers: [a, b] };
-    case "steiner_tree": return { terminals: [a, b, ids[Math.floor(ids.length / 2)] ?? a] };
-    case "common_neighbors": return { u: a, v: b };
-    case "k_clique_communities": case "k_truss": return { k: 3 };
-    case "modularity": return { communities: [ids] };
-    case "random_walks": return { walk_length: 6, seed: 1 };
-    case "is_isomorphic": return { other: rec.snapshot };
-    case "earliest_arrival_times": return { source: a, start: 0 };
-    case "earliest_arrival_path": return { source: a, target: b, start: 0 };
-    case "shortest_temporal_distances": return { source: a };
-    case "subgraph": return { nodes: [a, b] };
-    case "ego_graph": return { n: a, radius: 1 };
-    case "personalized_pagerank": return { personalization: { [a]: 1 } };
-    case "spring_layout": return { seed: 1 };
-    case "louvain_communities": case "leiden_communities": return name === "leiden_communities" ? { metric: "modularity" } : {};
-    default: return {};
-  }
-}
-
-const isNodeList = (x, ids) => Array.isArray(x) && x.every((v) => typeof v === "string" && ids.has(v));
-const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => isNodeList(g, ids));
-const isNodeValues = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && ids.has(p[0]) && (typeof p[1] === "number" || typeof p[1] === "bigint"));
-const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
-const isEdgeList = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length >= 2 && ids.has(p[0]) && ids.has(p[1]));
-
-const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|dominator_tree|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
-
-function visualize(name, result, rec) {
-  const ids = new Set(content(rec).nodes.map((n) => n.id));
-  const marks = emptyMarks(rec.version);
-  marks.label = name;
-  const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
-  let r = result;
-  if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
-    for (const e of r) {
-      const key = edgeKey(e[0], e[1], rec.directed);
-      marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
-    }
-    return marks;
-  }
-  if (r && typeof r === "object" && !Array.isArray(r)) {
-    if (r.scores) r = r.scores;
-    else if (r.authorities) r = r.authorities;
-    else if (r.communities) r = r.communities;
-    else if (r.cells) r = r.cells.map(([, members]) => members);
-    else if (r.partition) r = r.partition;
-    else if (r.flows) {
-      for (const [u, v, f] of r.flows) if (f > 0) { const key = edgeKey(u, v, rec.directed); marks.edges.add(key); marks.edgeLabels.set(key, `flow ${f}`); }
-      marks.label = `${name}: value ${r.value}`;
-      return marks;
-    } else if (r.path) r = r.path;
-    else if (r.nodes) r = r.nodes;
-  }
-  if (isLayout(r, ids)) {
-    applyLayout(r);
-    marks.label = `${name} applied to the canvas`;
-  } else if (isNodeValues(r, ids)) {
-    marks.values = new Map(r);
-  } else if (asPath && isNodeList(r, ids)) {
-    marks.path = r;
-  } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
-    marks.path = isNodeList(r[0], ids) ? r[0] : r[0][1];
-    marks.label = `${name}: first of ${r.length} shown`;
-  } else if (isGroups(r, ids)) {
-    marks.groups = r;
-  } else if (isNodeList(r, ids)) {
-    r.forEach((id) => marks.nodes.add(id));
-  } else if (isEdgeList(r, ids)) {
-    for (const e of r) {
-      const key = edgeKey(e[0], e[1], rec.directed);
-      marks.edges.add(key);
-      if (e.length > 2 && typeof e[2] !== "object") marks.edgeLabels.set(key, fmt(e[2]));
-    }
-  } else {
-    marks.label = "";
-  }
-  return marks;
+  const selected = S.selected.filter((id) => ids.includes(id));
+  $("algorithm-args").value = formatValue(template($("algorithm").value, { ids, selected, snapshot: rec.snapshot }));
 }
 
 function runAlgorithm() {
@@ -1513,10 +1416,13 @@ function runAlgorithm() {
       out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
         h("button", { type: "button", class: "primary", onclick: view }, "View it"));
     } else {
-      S.marks = visualize(name, result, rec);
+      const ids = new Set(content(rec).nodes.map((n) => n.id));
+      S.marks = visualize(name, result, args, { ids, directed: rec.directed, version: rec.version });
       render();
-      if (isNodeValues(result?.scores ?? result, new Set(content(rec).nodes.map((n) => n.id)))) {
-        const pairs = [...(result.scores ?? result)].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
+      if (S.marks.layout) applyLayout(S.marks.layout);
+      const values = nodeValues(result, ids);
+      if (values) {
+        const pairs = [...values].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
         out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
       }
       out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
@@ -1584,14 +1490,13 @@ function buildIndex() {
   const rec = head();
   const kind = $("index-kind").value;
   const fields = { snapshot: rec.snapshot, kind };
-  const [a] = pick();
   if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
   let info;
   let source;
   try {
     // An empty field names no node, so it stands for the selected or the first one.
     const typed = $("index-source").value;
-    source = typed === "" ? a : readText(typed, "Source node");
+    source = typed === "" ? S.selected[0] ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
     if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
     info = cg.call("index", fields);
   } catch (e) {
@@ -1834,9 +1739,8 @@ function setup(version) {
     h("optgroup", { label: "Featured" }, FEATURED.filter((a) => version.algorithms.includes(a)).map((a) => h("option", { value: a }, a))),
     h("optgroup", { label: `All ${version.algorithms.length} algorithms` }, rest.map((a) => h("option", { value: a }, a))),
   );
-  const fill = () => { $("algorithm-args").value = JSON.stringify(template(algorithms.value)); };
-  algorithms.addEventListener("change", fill);
-  $("fill-args").addEventListener("click", fill);
+  algorithms.addEventListener("change", proposeArguments);
+  $("fill-args").addEventListener("click", proposeArguments);
   $("run-algorithm").addEventListener("click", runAlgorithm);
   $("build-index").addEventListener("click", buildIndex);
   $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
@@ -1858,7 +1762,7 @@ async function main() {
     engine.classList.add("ready");
     setup(version);
     loadSample("rail");
-    $("algorithm-args").value = JSON.stringify(template($("algorithm").value));
+    proposeArguments();
     window.chronograph = cg; // for exploration from the developer console
   } catch (e) {
     engine.textContent = `engine failed to load: ${e.message}`;
