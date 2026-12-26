@@ -1019,8 +1019,9 @@ fn local_index_recomputes_the_whole_radius() {
     assert_eq!(moved.value("a"), Some(chronograph_core::Value::Int(5)));
 }
 
-/// Beale's example cycles under Dantzig's rule; the exact simplex switches to Bland's rule after a
-/// run of degenerate pivots and must terminate.
+/// The dual program of Beale's example, on which the dual method cycles when it always takes the
+/// largest infeasibility; the exact simplex switches to Bland's rule after a run of degenerate pivots
+/// and must terminate.
 #[test]
 fn lp_beale_example_terminates() {
     use chronograph_core::Rational;
@@ -1030,19 +1031,21 @@ fn lp_beale_example_terminates() {
         let q = |s: &str| s.parse::<Rational>().unwrap();
         let zero = || Some(Rational::zero());
         let mut lp = LinearProgram::minimize();
-        let x: Vec<usize> = ["-3/4", "150", "-1/50", "6"]
+        let x: Vec<usize> = ["0", "0", "1"]
             .iter()
             .map(|c| lp.add_variable(q(c), zero(), None).unwrap())
             .collect();
         let rows = [
-            (["1/4", "-60", "-1/25", "9"], "0"),
-            (["1/2", "-90", "-1/50", "3"], "0"),
-            (["0", "0", "1", "0"], "1"),
+            (["1/4", "1/2", "0"], "3/4"),
+            (["-60", "-90", "0"], "-150"),
+            (["-1/25", "-1/50", "1"], "1/50"),
+            (["9", "3", "0"], "-6"),
         ];
         for (coefs, rhs) in rows {
             let row: Vec<(usize, Rational)> =
                 x.iter().zip(coefs).map(|(&j, a)| (j, q(a))).collect();
-            lp.add_constraint(row, Relation::LessEqual, q(rhs)).unwrap();
+            lp.add_constraint(row, Relation::GreaterEqual, q(rhs))
+                .unwrap();
         }
         let s = lp
             .solve_with(LpOptions::new().with_float_guidance(false))
@@ -1052,13 +1055,13 @@ fn lp_beale_example_terminates() {
     let objective = rx
         .recv_timeout(std::time::Duration::from_secs(20))
         .expect("the exact simplex cycles on Beale's example");
-    assert_eq!(objective, Some("-1/20".parse().unwrap()));
+    assert_eq!(objective, Some("1/20".parse().unwrap()));
 }
 
 /// The floating-point simplex cannot tell the costs 1 and 1 + 2^-60 apart and stops at the wrong
-/// vertex; the exact simplex must pivot away from it instead of trusting it.
+/// vertex; the exact solution at it must show that, and lead away from it.
 #[test]
-fn lp_exact_pivots_correct_a_misleading_float_basis() {
+fn lp_exact_reduced_costs_refute_a_misleading_float_basis() {
     use chronograph_core::lp::{LinearProgram, Relation};
     use chronograph_core::{BigInt, Rational};
     let one = || Rational::one();
@@ -1074,10 +1077,9 @@ fn lp_exact_pivots_correct_a_misleading_float_basis() {
         .unwrap();
     let s = lp.solve().unwrap();
     assert_eq!(s.values(), &[Rational::zero(), one()]);
-    assert!(s.stats().exact_pivots >= 1, "{:?}", s.stats());
 }
 
-/// An infeasible program is answered with phase-1 multipliers that prove it.
+/// An infeasible program is answered with multipliers that prove it.
 #[test]
 fn lp_infeasible_programs_return_verified_farkas_multipliers() {
     use chronograph_core::Rational;
@@ -1099,30 +1101,29 @@ fn lp_infeasible_programs_return_verified_farkas_multipliers() {
     }
 }
 
-/// Column generation must price paths with the master problem's edge prices: the second path
-/// of this instance is only found once the first one's edges are priced.
+/// Column generation must price paths with the master problem's edge prices: this instance needs more
+/// paths than the passes find that look for the first ones, and without prices all are alike.
 #[test]
 fn multicommodity_pricing_uses_the_edge_prices() {
     use chronograph_core::Rational;
     use chronograph_core::algorithms::{Commodity, FlowObjective, multicommodity_flow};
     let mut g = Graph::directed();
-    g.add_nodes(["a", "b", "c", "s", "t"]).unwrap();
-    g.add_edges([
-        ("s", "a", 1),
-        ("a", "t", 1),
-        ("s", "b", 1),
-        ("b", "c", 1),
-        ("c", "t", 1),
-    ])
-    .unwrap();
-    let snapshot = g.commit("two routes");
+    g.add_nodes(["s", "t"]).unwrap();
+    for i in 0..40 {
+        let via = format!("m{i:02}");
+        g.add_node(&via).unwrap();
+        g.add_edge("s", &via, 1).unwrap();
+        g.add_edge(&via, "t", 1).unwrap();
+    }
+    let snapshot = g.commit("forty routes");
     let flow = multicommodity_flow(
         &snapshot,
         &[Commodity::new("s", "t", None)],
         FlowObjective::MaxTotal,
     )
     .unwrap();
-    assert_eq!(flow.value(), Some(&Rational::from(2)));
+    assert_eq!(flow.value(), Some(&Rational::from(40)));
+    assert!(flow.stats().rounds > 1, "{:?}", flow.stats());
 }
 
 fn datalog_dynamic(s: &chronograph_core::Snapshot, program: &str) -> chronograph_core::Datalog {

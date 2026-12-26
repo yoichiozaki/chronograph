@@ -2762,83 +2762,134 @@ scan 20,000 nodes each; for large imports, prefer the batch methods of `Graph`.
 
 ## Exact linear programs and multicommodity flows (0.5)
 
-[`linear_program` and `multicommodity_flow`](linear-programming.md) through the Python API
-(release wheel, CPython 3.13.17, Windows 11, Intel Core i7-12700K, 2026-12-22). Other builds
-were running on the machine, so the numbers are indicative. The raw output is under
-`build/perf262/`, which is not committed.
+[`linear_program`, `LinearProgram` and `multicommodity_flow`](linear-programming.md) through the
+Python API, measured by `scripts/bench_linear_programs.py` (release wheel, CPython 3.13.17, SciPy
+1.18.1, Windows 11, Intel Core i7-12700K, 2026-12-27). *Before* is commit 59c0f32, whose simplex
+priced by Dantzig's rule and updated its factors with an eta file, on the same data; *after* is the
+engine of [decision 96](decisions.md) (#269). Other builds were running on the machine, so the times
+are indicative; the pivots and rounds are the same in every run. The raw output is under
+`build/perf269/`, which is not committed.
 
-**Linear programs.** Best of three runs with floating-point guidance (the default), one run
-without it (`float_guidance=False`), and SciPy 1.18.1's HiGHS (`linprog(method="highs")`, sparse
-`A_ub`, best of three) on the same data. The transportation problems have random supplies of 20–60
-and demands that use 90% of them, with unit costs 1–40. The random programs have about 12 nonzero
-coefficients per row in −9…9, right-hand sides 1–50 and upper bounds 1–10; their optimal values
-are fractions with 24 to 112 digits.
+**Linear programs.** The fastest of 84 solves (three before), and of SciPy's HiGHS
+(`linprog(method="highs")`, sparse matrices) on the same data. The transportation problems have
+random supplies of 20–60 and demands that use 90% of them, with unit costs 1–40. The random programs
+have about 12 coefficients per row in −9…9, right-hand sides 1–50 and upper bounds 1–10; the values
+of the one with 1,000 variables are fractions with denominators of 51 digits. The numbers of a
+result become `Fraction`s on the first access to a list, which is not part of these times: 2 ms for
+the values of the largest transportation problem, nearly all of them zero, and 32 ms for its reduced
+costs.
 
-| Program | Variables | Rows | Nonzeros | Guided | Exact only | HiGHS | Float pivots |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| transportation 12 × 30 | 360 | 42 | 720 | 1.9 ms | 11.6 ms | 2.5 ms | 253 |
-| transportation 30 × 100 | 3,000 | 130 | 6,000 | 13.5 ms | 479 ms | 6.9 ms | 621 |
-| transportation 60 × 200 | 12,000 | 260 | 24,000 | 61 ms | | 27 ms | 1,982 |
-| transportation 100 × 300 | 30,000 | 400 | 60,000 | 363 ms | | 58 ms | 7,301 |
-| random 50 × 30 | 50 | 30 | 370 | 0.5 ms | 17.3 ms | 1.8 ms | 49 |
-| random 200 × 100 | 200 | 100 | 1,210 | 5.3 ms | 651 ms | 2.5 ms | 364 |
-| random 500 × 250 | 500 | 250 | 2,999 | 92 ms | | 5.3 ms | 2,436 |
-| random 1,000 × 500 | 1,000 | 500 | 6,085 | 1.30 s | | 12 ms | 14,118 |
+| Program | Variables | Rows | Before | Pivots | After | Pivots | HiGHS | Its iterations |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| transportation 12 × 30 | 360 | 42 | 2.7 ms | 237 | 0.5 ms | 49 | 2.1 ms | 56 |
+| transportation 30 × 100 | 3,000 | 130 | 14.2 ms | 618 | 3.6 ms | 153 | 8.4 ms | 158 |
+| transportation 60 × 200 | 12,000 | 260 | 68.6 ms | 2,055 | 15.5 ms | 279 | 30.9 ms | 329 |
+| transportation 100 × 300 | 30,000 | 400 | 460 ms | 7,635 | 41.0 ms | 444 | 76.0 ms | 508 |
+| transportation 200 × 600 | 120,000 | 800 | 4.93 s | 26,583 | 233 ms | 965 | 365 ms | 1,071 |
+| random 50 × 30 | 50 | 30 | 1.0 ms | 92 | 0.2 ms | 14 | 1.5 ms | 15 |
+| random 200 × 100 | 200 | 100 | 19.0 ms | 992 | 1.0 ms | 64 | 2.7 ms | 63 |
+| random 500 × 250 | 500 | 250 | 368 ms | 6,025 | 6.1 ms | 192 | 5.9 ms | 172 |
+| random 1,000 × 500 | 1,000 | 500 | 3.03 s | 24,694 | 14.7 ms | 358 | 14.2 ms | 414 |
+| random 2,000 × 1000 | 2,000 | 1,000 | 690 ms | 7,360 | 52.2 ms | 819 | 38.5 ms | 830 |
 
-- **The floating-point basis was always optimal.** No program needed an exact pivot after the
-  floating-point simplex, so the exact part was one rational factorization and solve of the final
-  basis, plus the check of the certificate. HiGHS agreed with every optimum (relative difference
-  at most 4e-16).
-- **Guidance pays off.** Without guidance, every pivot is rational, which is 6–120× slower.
-- **Against HiGHS.** On the smallest programs the solver is faster than HiGHS, whose call has a
-  fixed cost. On the larger ones it is 2–6× slower on the transportation problems and up to 108×
-  slower on the random programs. It has no presolve, prices by Dantzig's rule, and updates its LU
-  factors with an eta file; the gap grows with the number of pivots.
+- **As many pivots as HiGHS**, whose dual method is of the same kind. An exact answer takes less
+  time than a floating-point one from HiGHS for the transportation problems and the small random
+  programs, and at most 1.4 times as much for the others. The random program with 1,000 variables is
+  solved 206 times as fast as before.
+- **The basis of the floating-point simplex was always optimal.** No program needed an exact pivot,
+  so the exact part was the solution of two systems by lifting and the check of the certificate.
+  HiGHS agreed with every optimum (relative difference at most 9e-16).
 
-**One commodity.** On square grids with random capacities 5–30, from one corner to the opposite
-one (best of three), `multicommodity_flow` returns the value of `maximum_flow_value` (Dinic),
-but costs 2–3 orders of magnitude more: 9.8 ms against 0.02 ms on 400 nodes, 16 ms against
-0.12 ms on 2,500, and 0.22 s against 0.69 ms on 10,000 nodes (140 pricing rounds, one path each).
+**Agreement with HiGHS.** 5,000 random programs of up to 120 variables and constraints: integers,
+tenths, coefficients of 0.001 to 4,000, and networks with coefficients of ±1, with variables and
+constraints of every kind (1,582 optimal, 838 infeasible, 2,580 unbounded). HiGHS confirmed the
+status and the optimum of 4,927 (relative difference at most 5e-08). For the other 73 it gave none
+or another answer than the certificate, which the script then checks from the definitions, in
+Python's fractions. 1 program needed the exact simplex, with 9 pivots.
 
-**Multicommodity flows.** One run on square grids with the same capacities, with random commodities
-whose demands are 1–6, and unit costs 1–9 for `"min_cost"`:
+**Multicommodity flows.** Square grids with capacities 5–30, random commodities whose demands are
+1–6, and unit costs 1–9 for `"min_cost"`. The larger grids were not measured before.
 
-| Grid (nodes, edges) | Commodities | Objective | Time | Rounds | Paths | Rows | Float pivots |
-|---|---:|---|---:|---:|---:|---:|---:|
-| 10 × 10 (100, 180) | 10 | max total | 0.6 ms | 2 | 14 | 78 | 12 |
-| | | max concurrent | 13.6 ms | 38 | 186 | 159 | 509 |
-| | | min cost | 1.0 ms | 5 | 24 | 103 | 35 |
-| 20 × 20 (400, 760) | 40 | max total | 9.4 ms | 7 | 122 | 480 | 93 |
-| | | max concurrent | 7.01 s | 95 | 1,899 | 735 | 36,286 |
-| | | min cost | 26 ms | 15 | 257 | 651 | 373 |
-| 30 × 30 (900, 1,740) | 100 | max total | 8.79 s | 36 | 2,723 | 1,396 | 37,457 |
-| | | max concurrent | 199.7 s | 154 | 7,231 | 1,653 | 301,651 |
-| | | min cost | 15.8 s | 66 | 4,064 | 1,652 | 72,559 |
+| Grid (nodes, edges) | Commodities | Objective | Before | Rounds | Pivots | After | Rounds | Paths | Rows | Pivots |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 × 10 (100, 180) | 10 | max total | 0.3 ms | 1 | 10 | 0.2 ms | 1 | 10 | 62 | 10 |
+| | | max concurrent | 9.8 ms | 52 | 274 | 1.2 ms | 1 | 93 | 177 | 40 |
+| | | min cost | 1.0 ms | 6 | 35 | 0.6 ms | 1 | 20 | 73 | 16 |
+| 20 × 20 (400, 760) | 40 | max total | 31.4 ms | 19 | 360 | 12.4 ms | 1 | 512 | 790 | 53 |
+| | | max concurrent | 15.28 s | 134 | 58,545 | 38.1 ms | 5 | 533 | 776 | 803 |
+| | | min cost | 119 ms | 34 | 1,423 | 21.3 ms | 5 | 190 | 475 | 165 |
+| 30 × 30 (900, 1,740) | 100 | max total | 1.78 s | 24 | 10,579 | 63.8 ms | 1 | 1,326 | 1,838 | 172 |
+| | | max concurrent | 244.67 s | 136 | 277,216 | 193 ms | 3 | 1,277 | 1,827 | 1,686 |
+| | | min cost | 4.34 s | 41 | 26,793 | 145 ms | 6 | 745 | 1,270 | 825 |
+| 40 × 40 (1,600, 3,120) | 200 | max total | | | | 290 ms | 1 | 2,824 | 3,308 | 415 |
+| | | max concurrent | | | | 1.05 s | 2 | 2,640 | 3,267 | 4,313 |
+| | | min cost | | | | 1.86 s | 10 | 2,748 | 2,637 | 8,848 |
+| 50 × 50 (2,500, 4,900) | 300 | max total | | | | 753 ms | 1 | 4,366 | 5,199 | 1,389 |
+| | | max concurrent | | | | 3.17 s | 2 | 4,108 | 5,156 | 7,547 |
+| | | min cost | | | | 48.59 s | 16 | 6,765 | 4,392 | 61,321 |
 
-- **The exact work is small.** Every instance needed one exact round (two for `"min_cost"`: one
-  per phase) and no exact pivot.
-- **Hard instances.** Concurrent flows and many long paths are costly: the master problem
-  grows, and every round needs hundreds of pivots.
-- **Where the time goes.** An instrumented build (not committed) profiled a 25 × 25 grid with 70
-  commodities (max concurrent; 122 s, 231,280 pivots):
-  - factorizations took 30% of the time (3,868 of them, 9.6 ms each, 30,900 nonzeros on average);
-  - solves with the basis took 46% (`ftran` 27%, `btran` 19%);
-  - pricing took 18% and ratio tests 2%.
-- **Not degeneracy.** On the 20 × 20 grid, only 440 of the 35,013 pivots were degenerate and 16
-  used Bland's rule: the cost comes from the number of pivots and from what each one costs.
-- **Possible improvements.** Devex or steepest-edge pricing, hypersparse solves, and LU updates
-  of the Forrest–Tomlin kind would address these.
+- **The hard case is not hard any more.** The largest concurrent flow of 100 commodities took 245 s
+  and 136 rounds, and takes 193 ms and 3.
+- **Where that comes from**, as measured while the engine was built. Paths with the fewest edges
+  among equally short ones took the 20 × 20 grid from 17 s to 0.9 s. First paths from prices took
+  the 30 × 30 grid from 115 rounds to a few. Lifting takes 0.2 s for the last basis of the 50 × 50
+  grid, whose factorization in rational numbers took 100 s. A pivot, 0.9 ms on the 30 × 30 grid
+  before, takes about 0.1 ms with Forrest–Tomlin updates and hypersparse solves. For minimum costs,
+  a price on what is not routed in place of phase 1, and twice as many passes for the first paths,
+  saved 49% and 39% of the pivots on the two largest grids.
+- **What is left** are minimum-cost flows of many commodities through a network that is nearly full:
+  every round of the 50 × 50 grid takes thousands of pivots. From the same bases, HiGHS takes as
+  many for such master problems.
 
-**Resilience Lab.** The full data script (`scripts/resilience_data.py` with its defaults: 2,000
-events) took 90.5 s and 87.9 s in two runs, of which 52.9 s and 50.3 s for the product families:
-84 flows of 3,846 commodities each on the network of 1,424 nodes and 6,866 arcs, with a median
-of 0.62 s and 0.60 s and at most 1.10 s. The median master problem had 9 rounds, 12,811 paths
-and 5,361 rows. Each run made 552,986 floating-point pivots and no exact pivot. The rest of the
-pipeline took 37.6 s and 37.7 s. On the lab's small test network (397 nodes, 1,741 arcs, 765
-commodities), column generation took 63 ms. The arc formulation of the same problem (5,988
-variables, 2,929 rows), solved by `linear_program`, took 131 ms, and both gave 60,963 pallets per
-day. `tests/python/test_resilience_lab.py` (33 tests, three runs of the small parameters with 40
-events each) took 38 s.
+**One commodity.** On square grids with random capacities 5–30, from one corner to the opposite one,
+`multicommodity_flow` returns the value of `maximum_flow_value` (Dinic), but costs 1–2 orders of
+magnitude more: 0.9 ms against 0.02 ms on 400 nodes, 7 ms against 0.1 ms on 2,500, and 31 ms against
+0.5 ms on 10,000 nodes (48 pricing rounds, one path each).
+
+**Scenarios** (#459). One program and 50 variants of it that differ in one cost, bound or right-hand
+side, or in all right-hand sides by up to 5; medians, from the quietest of six runs.
+`linear_program` builds each variant anew, `solve()` is that of a changed `LinearProgram`, and the
+last one starts from the basis of the original.
+
+| Program | Change | `linear_program` | `solve()` | `solve(basis=...)` | Pivots | With the basis |
+|---|---|---:|---:|---:|---:|---:|
+| transportation 30 × 100 | one cost | 4.3 ms | 2.0 ms | 1.2 ms | 154 | 4 |
+| | one bound | 3.6 ms | 1.8 ms | 1.0 ms | 151 | 2 |
+| | one right-hand side | 3.6 ms | 1.8 ms | 1.0 ms | 151 | 0 |
+| | all right-hand sides | 4.1 ms | 1.8 ms | 1.8 ms | 114 | 30 |
+| random 200 × 100 | one cost | 1.6 ms | 1.2 ms | 0.5 ms | 64 | 0 |
+| | one bound | 1.3 ms | 0.9 ms | 0.5 ms | 63 | 4 |
+| | one right-hand side | 1.7 ms | 1.2 ms | 0.5 ms | 64 | 0 |
+| | all right-hand sides | 1.1 ms | 0.8 ms | 0.4 ms | 57 | 5 |
+| transportation 60 × 200 | one cost | 20.0 ms | 8.4 ms | 5.7 ms | 283 | 8 |
+| | one bound | 17.4 ms | 7.5 ms | 5.1 ms | 280 | 1 |
+| | one right-hand side | 16.7 ms | 7.4 ms | 4.7 ms | 279 | 0 |
+| | all right-hand sides | 15.2 ms | 5.6 ms | 5.2 ms | 215 | 35 |
+| random 1,000 × 500 | one cost | 16.6 ms | 15.3 ms | 5.0 ms | 358 | 0 |
+| | one bound | 18.8 ms | 17.0 ms | 6.0 ms | 393 | 4 |
+| | one right-hand side | 19.6 ms | 19.3 ms | 7.3 ms | 374 | 1 |
+| | all right-hand sides | 20.5 ms | 18.5 ms | 10.5 ms | 396 | 88 |
+
+- **A basis saves the pivots**, nearly all of them after one change. What remains is the exact
+  solution and the certificate, which every answer needs: 33% to 51% of the time of a solve from
+  scratch for the random programs, 55% to 68% for the transportation problems. Against
+  `linear_program` for every variant, a changed program and a basis are 2.0 to 3.7 times as fast.
+- **Where pivots are cheap, it saves little time.** From scratch, the transportation problems start
+  from an empty basis, whose first pivots cost next to nothing. After a change of all right-hand
+  sides, the basis takes a quarter or a sixth of the pivots and about as much time.
+
+**Resilience Lab.** The product families of the data script (`scripts/resilience_data.py` with its
+defaults) are 84 flows of 3,846 commodities each on the network of 1,424 nodes and 6,866 arcs. They
+took 62 s before and take 33 s, a median of 0.74 s and 0.39 s each, on the same busy machine (53 s
+and 50 s before on a quieter one, in runs of 90 s and 88 s in all). The median master problem had 9
+rounds, 12,811 paths and 5,361 rows, and has 1 round, 31,191 paths and 6,805 rows. The totals and
+the lanes that the certificates price are the same; in 33 of the 41 events another split of the
+undelivered demand among the families is returned, which is as good. The rest of the pipeline took
+37.6 s and 37.7 s. On the lab's small test network (397 nodes, 1,741 arcs, 765 commodities), column
+generation took 63 ms, the arc formulation of the same problem (5,988 variables, 2,929 rows), solved
+by `linear_program`, 131 ms, and both gave 60,963 pallets per day (before).
+`tests/python/test_resilience_lab.py` (33 tests, three runs of the small parameters with 40 events
+each) took 38 s.
 
 The replays (#270, same machine) add 25 s to the data script, 107 s in all: 132 timelines with 848
 states. The minimum-cost flows of the goods took 14.8 s of it: 654 different networks of about
@@ -3108,6 +3159,8 @@ cargo run --release --locked -p chronograph-core --example shacl_updates        
 # Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes
 python scripts/alignment_eval.py              # OAEI tracks; needs the installed package and rdflib, downloads 0.4 MB
+# Exact linear programs, multicommodity flows and scenarios, and 5,000 random programs against HiGHS (needs SciPy):
+python scripts/bench_linear_programs.py --large --repeat 9 --out build/linear-programs.json   # --quick for the small ones only
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:

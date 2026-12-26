@@ -72,6 +72,7 @@ WASM_API = "crates/chronograph-wasm/src/api.rs"
 BIGINT = "crates/chronograph-core/src/bigint.rs"
 LP = "crates/chronograph-core/src/lp/mod.rs"
 SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
+LIFT = "crates/chronograph-core/src/lp/lift.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 GENERATORS = "crates/chronograph-core/src/algorithms/generators.rs"
 ISOMORPHISM = "crates/chronograph-core/src/algorithms/isomorphism.rs"
@@ -586,24 +587,32 @@ MUTATIONS = [
         "lp_beale_example_terminates",
     ),
     Mutation(
-        "the exact simplex trusts the floating-point basis (no exact pivots)",
-        LP,
-        "    match ex.run(Phase::Two, None) {",
-        "    match ex.run(Phase::Two, Some(0)) {",
-        "lp_exact_pivots_correct_a_misleading_float_basis",
+        "a basis found in floating point counts as optimal whatever its exact reduced costs are",
+        LIFT,
+        "            if !right {",
+        "            if false && !right {",
+        "lp_exact_reduced_costs_refute_a_misleading_float_basis",
     ),
     Mutation(
-        "an infeasible program reports the phase-2 duals as Farkas multipliers",
+        "a solution lifted from its residues is taken before it is long enough to be certain",
+        LIFT,
+        "        (sides + 2 < modulus.bits()).then_some(Fractions {",
+        "        (sides + 2 < u64::MAX).then_some(Fractions {",
+        "lp::lift::tests::solutions_match_the_rational_factorization",
+        target="lib",
+    ),
+    Mutation(
+        "an infeasible program reports the duals of its last basis as Farkas multipliers",
         LP,
-        "y: ex.duals(Phase::One),",
-        "y: ex.duals(Phase::Two),",
+        "            let y = exact.rho().iter();",
+        "            let y = exact.duals().iter();",
         "lp_infeasible_programs_return_verified_farkas_multipliers",
     ),
     Mutation(
         "column generation prices paths without the master problem's edge prices",
         MULTICOMMODITY,
-        "            len[e as usize] = len[e as usize].plus(&price);",
-        "            let _ = (&price, e);",
+        "            len[e as usize] = len[e as usize].add(&price(self.commodity_rows + r));",
+        "            let _ = (&price, r, e);",
         "multicommodity_pricing_uses_the_edge_prices",
     ),
     Mutation(

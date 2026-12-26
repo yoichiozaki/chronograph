@@ -367,6 +367,33 @@ class LinearPrograms(HighsTestCase):
             compared += self.compare_with_highs(res, c, rows, bounds, maximize)
         self.assertGreater(compared, 140)
 
+    def test_larger_programs_match_highs(self) -> None:
+        """Sparse programs, mostly through a common point: the floating-point simplex finds the basis of
+        every one, and the exact simplex has nothing to correct."""
+        self.require_scipy()
+        rng = random.Random(269)
+        seen: dict[str, int] = {}
+        compared = 0
+        for _ in range(80):
+            n, m = rng.randint(20, 80), rng.randint(20, 60)
+            c, _, bounds, maximize = random_program(rng, n, 0)
+            point = [rng.choice([b for b in pair if b is not None]) for pair in bounds]
+            rows: list[Row] = []
+            relations: list[Relation] = ["<=", ">=", "=="]
+            for _ in range(m):
+                coef = {rng.randrange(n): Fraction(rng.randint(1, 9) * rng.choice([-1, 1]), 3) for _ in range(5)}
+                at = sum((a * point[j] for j, a in coef.items()), Fraction(0))
+                slack = Fraction(rng.randint(0, 4) - (40 if rng.random() < 0.006 else 0))
+                relation = rng.choice(relations)
+                rows.append((coef, relation, at + {"<=": slack, ">=": -slack, "==": Fraction(0)}[relation]))
+            res = alg.linear_program(c, rows, bounds=bounds, maximize=maximize)
+            self.assertEqual(res.stats["exact_pivots"], 0)
+            check_certificate(res, c, rows, bounds, maximize)
+            compared += self.compare_with_highs(res, c, rows, bounds, maximize)
+            seen[res.status] = seen.get(res.status, 0) + 1
+        self.assertGreater(min(seen.values()), 3, seen)
+        self.assertEqual((len(seen), compared), (3, 80))
+
     def test_larger_sparse_program_against_highs(self) -> None:
         # A transportation problem: 12 plants, 30 customers, integral data.
         self.require_scipy()

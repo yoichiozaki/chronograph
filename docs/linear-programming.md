@@ -60,7 +60,8 @@ The result is a `LinearProgramResult`:
 | `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs` | | |
 
 Every number is a `Fraction`. The lists are new on every access, so changing one never changes the
-result; keep one in a variable when a loop reads it.
+result; keep one in a variable when a loop reads it. The `Fraction`s of a list are made on the first
+access, which takes some time for a program with many variables.
 
 The dual value of a constraint is the rate at which the optimal
 objective changes with its right-hand side. A `<=` row has a dual of the objective's sign when
@@ -93,39 +94,54 @@ assert free.status == "unbounded" and free.x == [1, 0] and free.ray == [1, 1]
 ### Method
 
 The method follows Applegate, Cook, Dash and Espinoza, *Exact solutions to linear programming
-problems* (2007), the idea behind QSopt_ex:
+problems* (2007), the idea behind QSopt_ex, and Gleixner, Steffy and Wolter, *Iterative refinement
+for linear programming* (2016), the one behind SoPlex:
 
 1. Every constraint gets a logical variable `s_i = a_i · x` that carries its relation as bounds,
    so the program becomes `A x - s = 0` with bounds on every variable.
-2. A floating-point bounded-variable primal simplex finds a candidate basis. Its basis is a
-   sparse LU factorization (singletons first, then Markowitz pivots among the sparsest columns
-   with a threshold of 0.1), updated with an eta file and refactored after at most 96 updates
-   (sooner when the updates are dense). It prices partially (all columns after a degenerate
-   step) and uses Harris's ratio test. It only proposes a basis, so it may give up. After
-   `20 (m + n) + 10,000` pivots for `m` constraints and `n` variables, or `200 (m + n)` if that is
-   less, it hands over the basis it has. When a number leaves the range of a `float`, a
-   coefficient above `1.8e308` or a product of smaller ones, its basis means nothing and is
-   dropped.
-3. The candidate basis is factored again in rational arithmetic, and the exact values and duals
-   are computed from it. If they are primal and dual feasible, they are the answer: this is the
-   usual case, and none of the measured programs needed an exact pivot.
-4. Otherwise the exact simplex continues from that basis: a composite phase 1 (Wolfe's) and
-   then phase 2, with Dantzig's rule and ties broken by the smallest index. After 25
-   consecutive degenerate pivots it switches to Bland's rule until the objective moves again,
-   so it terminates on every input (`bland_pivots` counts the exact pivots that this rule
-   selected). Beale's classic example cycles under Dantzig's rule alone, and a
-   [mutation control](verification.md#mutation-controls) checks that the switch is there. A
-   singular basis is repaired by swapping in logical variables.
-5. The certificate is built from the final basis and checked.
+2. A floating-point simplex finds a basis. It first multiplies the rows, columns, costs and bounds
+   by powers of two that bring the numbers near 1. While a basic variable violates a bound, the
+   *dual* method repairs that: steepest-edge prices (Forrest and Goldfarb 1992), a ratio test that
+   lets variables with two bounds go from one to the other, and costs that are changed a little at
+   random, always in the same way, against ties. From the feasible basis that it ends with, or
+   starts with, the *primal* method with devex prices (Harris 1973) minimizes the true costs. The
+   basis is a sparse LU factorization (single entries first, then Markowitz pivots with a threshold
+   of 0.1) that follows the pivots by Forrest–Tomlin updates and is made anew after 100 of them, and
+   solves with few entries touch only what they reach (Gilbert and Peierls 1988).
+3. The basis has one exact solution, and that decides: whether it proves that the program is
+   optimal, infeasible or unbounded. The systems of the basis are solved by p-adic lifting (Dixon
+   1982): a factorization modulo a prime of 62 bits gives the digits of the solution one after the
+   other, and fractions with a common denominator are read off them once there are enough to be
+   certain. No number of the factorization is longer than a word.
+4. If the exact solution contradicts the floating-point one, by something that its tolerances hid,
+   the program is moved there: bounds less the values, reduced costs in place of the costs, and both
+   magnified until what is wrong is as large as 1. Another floating-point solve goes on from the
+   same basis, up to 20 times.
+5. Where that gets stuck, the exact simplex continues from the basis, the same methods in rational
+   arithmetic with a rational factorization. After 25 consecutive degenerate pivots it switches to
+   Bland's rule until the objective moves again, so it terminates on every input (`bland_pivots`
+   counts the exact pivots that this rule selected). The dual of Beale's classic example cycles
+   without the rule, and a [mutation control](verification.md#mutation-controls) checks that the
+   switch is there.
+6. The certificate is built from the final basis and checked.
 
-`float_guidance=False` skips step 2 and runs the exact simplex from the logical basis. The
-status and the optimal value are the same; when the optimum is not unique, `x` and the duals
-can be another optimal solution. Either way the result is deterministic: ties are broken by
-index, and nothing depends on hashing or threads.
+The floating-point simplex only proposes, so it may give up. After `20 (m + n) + 10,000` pivots for
+`m` constraints and `n` variables, or `200 (m + n)` if that is less, and as many again for step 4, it
+hands over the basis it has. When a number leaves the range of a `float`, a coefficient above
+`1.8e308` or a product of smaller ones, its basis means nothing and is dropped. A singular basis is
+repaired by swapping in logical variables. `exact_pivots` tells whether step 5 was needed: for none of
+the measured programs, and for one of the 5,000 random ones that are
+[compared with HiGHS](performance.md#exact-linear-programs-and-multicommodity-flows-05).
+
+`float_guidance=False` skips steps 2 to 4 and runs the exact simplex from the given basis, or from
+the one of the logical variables. The status and the optimal value are the same; when the optimum is
+not unique, `x` and the duals can be another optimal solution. Either way the result is
+deterministic: ties are broken by index, the random changes come from a fixed seed, and nothing
+depends on hashing or threads.
 
 The arithmetic is `chronograph_core::BigInt`, a signed integer stored inline when it fits 64
 bits and otherwise as 32-bit limbs (schoolbook multiplication, Knuth's algorithm D for
-division, Euclid's algorithm finished by Stein's binary algorithm for the gcd), and
+division, Lehmer's algorithm finished by Stein's binary algorithm for the gcd), and
 `chronograph_core::Rational`, a fraction in lowest terms with fast paths for 64- and 128-bit
 values. Python integers cross the boundary as bytes, so they are not subject to Python's
 4,300-digit conversion limit. That limit still applies to `str(result.objective)`; the `repr` of a
@@ -273,19 +289,25 @@ The [Resilience Lab](resilience-lab.md#product-families) reads its bottlenecks t
 
 Path-based column generation (Ford and Fulkerson, 1958) on the exact solver:
 
-1. The restricted master problem starts with a fewest-edge path per commodity. It has a row per
-   commodity with a constraint and a row per edge that some generated path uses.
+1. The restricted master problem has a row per commodity with a constraint, a row per edge that some
+   generated path uses, and a column per path. The first paths are the best ones that the commodities
+   have without each other. Where these do not fit the capacities together, the multiplicative-weights
+   method (Plotkin, Shmoys and Tardos 1995; Garg and Könemann 2007) finds more: in up to 15 passes (30
+   for `"min_cost"`), every commodity sends its demand along the path that is cheapest at the moment,
+   and every use of an edge raises its price by the share of the capacity that it takes. That solves
+   the problem nearly, so the prices of the first master problem are nearly the final ones.
 2. Pricing runs one Dijkstra search per distinct source under the master problem's dual edge
    prices (plus the unit costs for `"min_cost"`), and adds every path whose reduced cost is
-   negative.
-3. Rounds use the floating-point simplex, warm-started from the previous basis, while it finds
-   paths (and while its numbers fit a `float`: a demand above `1.8e308` makes every round exact).
-   Then the master problem is solved exactly and priced again with its exact duals: shortest
-   paths on integers scaled by the common denominator of the lengths when it fits 64 bits, on
-   rationals otherwise. The process stops only when no path of any commodity has a negative
-   reduced cost in exact arithmetic.
-4. `"min_cost"` first minimizes the flow on artificial columns (phase 1): a positive minimum
-   means that the demands cannot be routed, and its duals give the infeasibility certificate.
+   negative. Of the shortest paths it takes one with the fewest edges.
+3. Rounds use the floating-point simplex, which keeps its basis and its factorization from one to the
+   next, while it finds paths. Then the last basis is proved, or corrected, as above, and priced again
+   with its exact duals: shortest paths on integers scaled by the common denominator of the lengths.
+   The process stops only when no path of any commodity has a negative reduced cost in exact
+   arithmetic.
+4. For `"min_cost"`, artificial columns take what the paths do not route. They cost ten times as much
+   as the dearest path at first, which usually empties them within a few rounds. Otherwise their flow
+   is minimized on its own (phase 1): a positive minimum means that the demands cannot be routed, and
+   its duals give the infeasibility certificate.
 
 Self-loops and edges of capacity 0 carry nothing. Multigraphs are read through their projection
 (one edge per connected pair, with the smallest parallel weight), like the rest of the
@@ -306,7 +328,6 @@ because its costs are edge attributes.
   - a concurrent problem without a positive demand;
   - an invalid `cost` attribute, or `"min_cost"` on a multigraph.
 - `NodeNotFoundError` for an unknown commodity endpoint.
-
 - `LimitExceededError` for the number of a variable or constraint that is negative or beyond 64
   bits.
 
@@ -367,42 +388,58 @@ cg.release([], [], [program]);
 
 ## Cost
 
-The floating-point simplex does almost all the work. The exact part factors the final basis
-once more and solves with it in rational arithmetic, so its cost grows with the size of the
-numbers involved; the exact simplex runs only when the floating-point basis is not optimal. A
-multicommodity flow solves one master problem per round; the rounds and the size of the master
-problem are in `stats`. On the Resilience Lab's network (3,846 commodities, about 12,800 paths
-and 5,400 rows at the end) a solve takes about 0.6 s. Maximum concurrent flows with many long
-paths are the hard case: 7 s for 40 commodities on a 20 × 20 grid, 200 s for 100 commodities on
-a 30 × 30 grid ([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
+The floating-point simplex takes about as many pivots as HiGHS, and an exact solution about as long as
+a floating-point one from HiGHS: 15 ms for a random program with 1,000 variables and 500 constraints,
+whose values are fractions with denominators of 51 digits, and 0.2 s for a transportation problem with
+120,000 variables. The exact part solves two systems with the final basis and checks the certificate, so
+its cost grows with the size of the numbers involved. The basis of an earlier solve saves the pivots, not
+that part: after one change, a solve from it takes between a third and two thirds of the time.
+
+A multicommodity flow solves one master problem per round; the rounds and the size of the master
+problem are in `stats`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes 0.2 s,
+and that of 300 commodities on a 50 × 50 grid some seconds
+([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
 
 The solver has no presolve, no interior-point method and no integer variables.
 
 ## Verification
 
 - **Arithmetic.** `BigInt` and `Rational` against `u128` arithmetic in Rust, including the
-  rare add-back step of long division (found by simulating algorithm D), and against Python's
-  `int` and `Fraction` through a test hook.
+  rare add-back step of long division (found by simulating algorithm D), the gcd against Euclid's
+  algorithm with one division per step, and all of it against Python's `int` and `Fraction` through a
+  test hook.
+- **Exact solutions of a basis.** The lifted solutions of 900 random bases against a factorization in
+  rational numbers, with coefficients of up to 100 bits; and every claim about 600 more bases, true or
+  false, against the exact simplex: only true ones are proved.
 - **Linear programs.** 400 random programs (Rust) and 120 more (Python) against an
-  enumeration of every vertex; Beale's example; Klee–Minty cubes; assignment problems;
+  enumeration of every vertex; Beale's example and its dual; Klee–Minty cubes; assignment problems;
   infeasible and unbounded programs. 150 random programs keep their optimum in other units
   (variables and rows multiplied by powers of two up to `2**1200`), with and without guidance. A
   shortest path on a 25 × 25 grid, a program in which nearly every pivot is degenerate, against
-  Bellman and Ford's method, without an exact pivot. In Python, 150 random programs and a
-  360-variable transportation problem against SciPy's HiGHS (CPython 3.13, where SciPy is
-  pinned; skipped elsewhere). Tampered certificates are rejected.
+  Bellman and Ford's method, without an exact pivot. 80 programs of up to 40 variables and
+  constraints, and transportation problems whose units differ by `2**60` or whose costs differ by
+  less than a float shows, against the exact simplex, which their guided solves do not need. In
+  Python, 230 random programs and a 360-variable transportation problem against SciPy's HiGHS
+  (CPython 3.13, where SciPy is pinned; skipped elsewhere). A certificate is accepted for another
+  program only where the answer is the same, by enumeration: 3,200 programs that differ in one or two
+  places from the one that it was made for. `scripts/bench_linear_programs.py` compares any number of
+  random programs with HiGHS, and checks the certificate in Python where the two disagree.
 - **Scenarios.** Random programs through 600 rounds of changes in Rust and 160 in Python, each solved
   from the basis of the round before, against an enumeration of every vertex, and 200 larger ones
   against HiGHS. Bases of random letters, of dependent columns and of the wrong size give the right
   answer or are refused. One change to a transportation problem takes less than a quarter of the
-  pivots of a solve from scratch, and none takes no pivot.
+  pivots of a solve from scratch, and no change takes none.
 - **Multicommodity flows.** One commodity against `maximum_flow_value` (Dinic) and the
   incremental `max_flow` on random graphs (150 cases in Rust, 80 in Python). The path
   formulation against the arc formulation solved as a plain linear program (240 cases in Rust,
   90 in Python), against an enumeration of the vertices of the path formulation over all simple
-  paths (tiny graphs: at least 200 compared), and against HiGHS (60 cases). The tests check
-  every certificate again with their own Bellman–Ford searches on exact rationals.
-- **Mutation controls.** Five deliberate bugs, each caught by a named test: no switch to
-  Bland's rule, an exact simplex that trusts the floating-point basis, phase-2 duals reported
-  as Farkas multipliers, pricing without the edge prices, and long division without its
-  add-back step ([verification](verification.md#mutation-controls)).
+  paths (tiny graphs: at least 200 compared), and against HiGHS (60 cases). A 12 × 12 grid with 30
+  commodities, in three units and with costs that no float holds exactly, with a limit on the rounds
+  and pivots. Demands that fit the capacities, or do not, by one part in 10¹⁹. The tests check every
+  certificate again with their own Bellman–Ford searches on exact rationals, and it is accepted for
+  another problem, with a different capacity, cost or demand, only where the answer is the same.
+- **Mutation controls.** Six deliberate bugs, each caught by a named test: no switch to
+  Bland's rule, a floating-point basis that counts as optimal whatever its exact reduced costs are, a
+  lifted solution that is taken before it is certain, the duals of the last basis reported as Farkas
+  multipliers, pricing without the edge prices, and long division without its add-back step
+  ([verification](verification.md#mutation-controls)).

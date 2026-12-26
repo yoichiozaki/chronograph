@@ -439,9 +439,11 @@ the recovery chains and onto derived project states the flow index updated incre
 times and rebuilt twice; 449 derived states were rebuilt from scratch and matched.
 
 The product families took 47 s: 84 exact multicommodity flows (2 per reference event and 2 for the
-intact network), a median of 0.56 s and at most 0.97 s each. A median master problem held 12,811
-paths and 5,361 rows after 9 pricing rounds. The floating-point basis was optimal in exact
-arithmetic in all 84 flows, so the exact simplex never pivoted.
+intact network), a median of 0.56 s and at most 0.97 s each. With the solver as it is now they take
+about half as long ([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
+A median master problem holds 31,191 paths and 6,805 rows, and one pricing round is enough. The
+floating-point basis was optimal in exact arithmetic in all 84 flows, so the exact simplex never
+pivoted.
 
 The replays took 25 s and 20,736 of the snapshots: 132 timelines (three years and 63 events, each
 on both networks) with 848 states, onto which the flow and path indexes moved 1,675 times
@@ -500,7 +502,7 @@ node tests/site/resilience_lab_browser.mjs build/site                          #
   planner still move one commodity; the product families are evaluated exactly, but only for the
   intact network and the reference events, before and after the portfolio. Each customer needs
   the families in fixed proportions, no family substitutes for another, and contracted plant
-  regions are not modelled. Exact multicommodity flows cost about 0.6 s each on this network,
+  regions are not modelled. Exact multicommodity flows cost about 0.3 s each on this network,
   where an incremental single-commodity update costs about a millisecond, so planning with them
   would need far fewer events or an incremental multicommodity method.
 - **Steady states between repairs.** Within a checkpoint span the flow is a steady state: no

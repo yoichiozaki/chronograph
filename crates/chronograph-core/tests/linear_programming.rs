@@ -4,6 +4,7 @@
 //! certificates of infeasible and unbounded programs checked from their definitions. Warm starts are
 //! compared with solves from scratch and with the same enumeration.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -44,31 +45,51 @@ fn beale() -> LinearProgram {
     lp
 }
 
+/// The dual program of Beale's example, on which the dual method cycles in the same way.
+fn beale_dual() -> LinearProgram {
+    let mut lp = LinearProgram::minimize();
+    let y = [0, 0, 1].map(|b| lp.add_variable(r(b), Some(r(0)), None).unwrap());
+    for (row, c) in [
+        (["1/4", "1/2", "0"], "3/4"),
+        (["-60", "-90", "0"], "-150"),
+        (["-1/25", "-1/50", "1"], "1/50"),
+        (["9", "3", "0"], "-6"),
+    ] {
+        let row = y.iter().zip(row).map(|(&y, a)| (y, q(a)));
+        lp.add_constraint(row, Relation::GreaterEqual, q(c))
+            .unwrap();
+    }
+    lp
+}
+
 #[test]
 fn beale_example_terminates() {
-    for guidance in [false, true] {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let lp = beale();
-            let s = lp
-                .solve_with(LpOptions::new().with_float_guidance(guidance))
-                .unwrap();
-            tx.send((
-                s.status(),
-                s.objective().cloned(),
-                s.values().to_vec(),
-                s.stats(),
-            ))
-            .unwrap();
-        });
-        let (status, objective, values, stats) = rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the simplex method cycles on Beale's example");
-        assert_eq!(status, LpStatus::Optimal);
-        assert_eq!(objective, Some(q("-1/20")));
-        assert_eq!(values, [q("1/25"), r(0), r(1), r(0)]);
-        if !guidance {
-            assert!(stats.exact_pivots > 0 && stats.float_pivots == 0);
+    let primal = [q("1/25"), r(0), r(1), r(0)];
+    let dual = [r(0), q("3/2"), q("1/20")];
+    for (lp, best, values) in [
+        (beale(), q("-1/20"), primal.as_slice()),
+        (beale_dual(), q("1/20"), &dual),
+    ] {
+        for guidance in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let lp = lp.clone();
+            std::thread::spawn(move || {
+                let options = LpOptions::new().with_float_guidance(guidance);
+                tx.send(lp.solve_with(options).unwrap()).unwrap();
+            });
+            let s = rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the simplex method cycles on Beale's example");
+            assert_eq!(
+                (s.status(), s.objective()),
+                (LpStatus::Optimal, Some(&best))
+            );
+            assert_eq!(s.values(), values);
+            let stats = s.stats();
+            assert_eq!(
+                (stats.float_pivots > 0, stats.exact_pivots > 0),
+                (guidance, !guidance)
+            );
         }
     }
 }
@@ -641,23 +662,156 @@ fn guidance_ends_on_degenerate_programs() {
     );
 }
 
+/// The guiding simplex works with numbers of a fixed precision, but the units of the program do not
+/// have to suit it, and what is too small for it to see still counts. It does not take the exact
+/// simplex to get that right.
 #[test]
-fn tampered_certificates_are_rejected() {
-    let mut lp = LinearProgram::maximize();
-    let x = lp.add_variable(r(3), Some(r(0)), Some(r(3))).unwrap();
-    let y = lp.add_variable(r(2), Some(r(0)), None).unwrap();
-    lp.add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(4))
-        .unwrap();
-    let s = lp.solve().unwrap();
-    assert_eq!(s.objective(), Some(&r(11)));
-    // The same certificate does not prove a program with another right-hand side.
-    let mut other = LinearProgram::maximize();
-    other.add_variable(r(3), Some(r(0)), Some(r(3))).unwrap();
-    other.add_variable(r(2), Some(r(0)), None).unwrap();
-    other
-        .add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(5))
-        .unwrap();
-    assert!(s.verify(&other).is_err());
+fn guidance_adapts_its_scale() {
+    let mut rng = Rng(269);
+    for case in 0..6 {
+        let lp = transportation(&mut rng, 6, 12);
+        let mut unit = |far: i64| power_of_two(rng.int(-far, far));
+        let mut other = LinearProgram::minimize();
+        let mut units = Vec::new();
+        for j in 0..lp.variable_count() {
+            // In the even cases with other units, in the odd ones with other costs by less than the
+            // rounding error of an f64.
+            let (cost, u) = if case % 2 == 0 {
+                (lp.cost(j).clone(), unit(30))
+            } else {
+                (lp.cost(j) + &(&unit(2) * &power_of_two(-70)), r(1))
+            };
+            other.add_variable(&cost * &u, Some(r(0)), None).unwrap();
+            units.push(u);
+        }
+        for i in 0..lp.constraint_count() {
+            let (row, relation, rhs) = lp.constraint(i);
+            let (u, rhs) = if case % 2 == 0 {
+                (unit(30), rhs.clone())
+            } else {
+                (r(1), rhs - &(&unit(2) * &power_of_two(-70)))
+            };
+            let row = row.iter().map(|(j, a)| (*j, &(a * &units[*j]) * &u));
+            other.add_constraint(row, relation, &rhs * &u).unwrap();
+        }
+        let exact = other
+            .solve_with(LpOptions::new().with_float_guidance(false))
+            .unwrap();
+        let guided = other.solve().unwrap();
+        assert_eq!(guided.objective(), exact.objective(), "case {case}");
+        let same = guided.objective() == lp.solve().unwrap().objective();
+        assert_eq!(same, case % 2 == 0, "case {case}");
+        assert_eq!(guided.stats().exact_pivots, 0, "case {case}");
+    }
+}
+
+/// Programs beyond what can be enumerated, with variables and constraints of every kind: the guided
+/// and the exact solve agree, and the first does not need the second.
+#[test]
+fn larger_programs_agree_with_the_exact_simplex() {
+    let mut rng = Rng(31);
+    let mut seen = [0usize; 3];
+    for case in 0..80 {
+        let (n, m) = (rng.int(10, 40) as usize, rng.int(10, 40) as usize);
+        let mut lp = LinearProgram::new([Goal::Minimize, Goal::Maximize][case % 2]);
+        let mut point = Vec::new();
+        for _ in 0..n {
+            let low = rng.int(-5, 5);
+            let up = low + rng.int(0, 9);
+            let (lo, hi) = match rng.int(0, 9) {
+                0 => (None, None),
+                1 => (Some(low), None),
+                2 => (None, Some(up)),
+                _ => (Some(low), Some(up)),
+            };
+            lp.add_variable(r(rng.int(-9, 9)), lo.map(r), hi.map(r))
+                .unwrap();
+            point.push([low, up][rng.int(0, 1) as usize]);
+        }
+        for _ in 0..m {
+            let row: BTreeMap<usize, i64> = (0..rng.int(1, 5))
+                .map(|_| (rng.int(0, n as i64 - 1) as usize, rng.int(-4, 4)))
+                .collect();
+            // Usually through a point that satisfies all of them.
+            let at: i64 = row.iter().map(|(&j, a)| a * point[j]).sum();
+            let off = if rng.int(0, 200) == 0 { 50 } else { 0 };
+            let (relation, rhs) = match rng.int(0, 4) {
+                0 => (Relation::Equal, at + off),
+                1 | 2 => (Relation::LessEqual, at + rng.int(0, 2) - off),
+                _ => (Relation::GreaterEqual, at - rng.int(0, 2) + off),
+            };
+            let row = row.into_iter().map(|(j, a)| (j, r(a)));
+            lp.add_constraint(row, relation, r(rhs)).unwrap();
+        }
+        let guided = lp.solve().unwrap();
+        let exact = lp
+            .solve_with(LpOptions::new().with_float_guidance(false))
+            .unwrap();
+        assert_eq!(
+            (guided.status(), guided.objective()),
+            (exact.status(), exact.objective()),
+            "case {case}"
+        );
+        assert_eq!(guided.stats().exact_pivots, 0, "case {case}");
+        seen[guided.status() as usize] += 1;
+    }
+    assert!(seen.iter().all(|&k| k >= 5), "{seen:?}");
+}
+
+/// The certificate of a program proves something about another one, with a change in one or two
+/// places, only if the answers of both are the same: every condition of the check counts.
+#[test]
+fn certificates_of_other_programs_are_rejected() {
+    let mut rng = Rng(11);
+    let mut seen = [[0usize; 2]; 3];
+    for case in 0..400 {
+        let lp = random_program(&mut rng);
+        let s = lp.solve().unwrap();
+        for _ in 0..8 {
+            let goal = match (rng.int(0, 5), lp.goal()) {
+                (0, Goal::Minimize) => Goal::Maximize,
+                (0, Goal::Maximize) => Goal::Minimize,
+                (_, goal) => goal,
+            };
+            let mut other = LinearProgram::new(goal);
+            for j in 0..lp.variable_count() {
+                let (low, up) = lp.bounds(j);
+                other
+                    .add_variable(lp.cost(j).clone(), low.cloned(), up.cloned())
+                    .unwrap();
+            }
+            let changed = rng.int(0, 5) as usize;
+            for i in 0..lp.constraint_count() {
+                let (row, mut relation, rhs) = lp.constraint(i);
+                let mut row = row.to_vec();
+                if i == changed {
+                    match row.first_mut() {
+                        Some((_, a)) if rng.int(0, 1) == 0 => *a = &*a + &q("1/2"),
+                        _ => {
+                            let others =
+                                [Relation::LessEqual, Relation::Equal, Relation::GreaterEqual];
+                            relation = others[rng.int(0, 2) as usize];
+                        }
+                    }
+                }
+                other.add_constraint(row, relation, rhs.clone()).unwrap();
+            }
+            if rng.int(0, 1) == 0 {
+                change_one(&mut other, &mut rng);
+            }
+            let accepted = s.verify(&other).is_ok();
+            if accepted {
+                let (status, best) = enumerated(&other);
+                assert_eq!(
+                    (s.status(), s.objective()),
+                    (status, best.as_ref()),
+                    "case {case}: the certificate of {lp:?} for {other:?}"
+                );
+            }
+            seen[s.status() as usize][usize::from(accepted)] += 1;
+        }
+    }
+    assert!(seen.iter().flatten().all(|&k| k >= 100), "{seen:?}");
 }
 
 fn pivots(s: &LpSolution) -> u64 {
@@ -724,7 +878,7 @@ fn a_basis_saves_the_pivots_of_a_fresh_solve() {
     let mut rng = Rng(459);
     for guidance in [true, false] {
         let options = LpOptions::new().with_float_guidance(guidance);
-        let base = transportation(&mut rng, 8, 16);
+        let base = transportation(&mut rng, 20, 50);
         let first = base.solve_with(options).unwrap();
         let again = base.solve_from(first.basis(), options).unwrap();
         assert_eq!(pivots(&again), 0);
@@ -742,8 +896,8 @@ fn a_basis_saves_the_pivots_of_a_fresh_solve() {
                 lp.set_bounds(j, Some(r(0)), Some(x - &r(1))).unwrap()
             }),
             ("right-hand side", |lp, _, _| {
-                let more = lp.constraint(8).2 + &r(2);
-                lp.set_rhs(8, more).unwrap()
+                let more = lp.constraint(20).2 + &r(2);
+                lp.set_rhs(20, more).unwrap()
             }),
         ];
         for (what, change) in changes {

@@ -16,7 +16,7 @@ use chronograph_core::{BigInt, Rational};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::sync::MutexExt;
+use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
 };
@@ -105,17 +105,21 @@ fn right_hand_side(obj: &Bound<'_, PyAny>) -> PyResult<Rational> {
 struct Fractions<'py> {
     py: Python<'py>,
     class: Bound<'py, PyAny>,
+    /// Most numbers of a sparse solution are this one.
+    zero: Bound<'py, PyAny>,
 }
 
 impl<'py> Fractions<'py> {
     fn new(py: Python<'py>) -> PyResult<Self> {
-        Ok(Fractions {
-            py,
-            class: py.import("fractions")?.getattr("Fraction")?,
-        })
+        let class = py.import("fractions")?.getattr("Fraction")?;
+        let zero = class.call0()?;
+        Ok(Fractions { py, class, zero })
     }
 
     fn one(&self, r: &Rational) -> PyResult<Bound<'py, PyAny>> {
+        if r.is_zero() {
+            return Ok(self.zero.clone());
+        }
         let num = big_to_int(self.py, r.numer())?;
         if r.is_integer() {
             return self.class.call1((num,));
@@ -304,6 +308,24 @@ impl PyLinearProgramBasis {
     }
 }
 
+/// A vector of a result as ``Fraction``s, which are made when somebody asks for it: often only the
+/// objective of a scenario counts, and to make thousands of them takes as long as a solve from a good
+/// basis.
+struct Converted(PyOnceLock<Py<PyTuple>>);
+
+impl Converted {
+    const fn new() -> Self {
+        Converted(PyOnceLock::new())
+    }
+
+    fn list<'py>(&self, py: Python<'py>, values: &[Rational]) -> PyResult<Bound<'py, PyList>> {
+        let made = self
+            .0
+            .get_or_try_init(py, || Fractions::new(py)?.tuple(values))?;
+        Ok(made.bind(py).to_list())
+    }
+}
+
 /// The exact result of linear_program() and LinearProgram.solve() and its checked certificate.
 /// Immutable: the lists it returns are new on every access.
 #[pyclass(
@@ -312,14 +334,13 @@ impl PyLinearProgramBasis {
     frozen
 )]
 pub(crate) struct PyLinearProgramResult {
-    status: &'static str,
+    solution: LpSolution,
     objective: Option<Py<PyAny>>,
-    x: Py<PyTuple>,
-    duals: Py<PyTuple>,
-    reduced_costs: Py<PyTuple>,
-    ray: Py<PyTuple>,
     basis: Py<PyLinearProgramBasis>,
-    stats: LpStats,
+    x: Converted,
+    duals: Converted,
+    reduced_costs: Converted,
+    ray: Converted,
 }
 
 #[pymethods]
@@ -327,7 +348,7 @@ impl PyLinearProgramResult {
     /// "optimal", "infeasible" or "unbounded".
     #[getter]
     fn status(&self) -> &'static str {
-        self.status
+        self.solution.status().as_str()
     }
 
     /// The optimal objective value (a Fraction), or None unless optimal.
@@ -339,27 +360,27 @@ impl PyLinearProgramResult {
     /// Variable values (Fractions): an optimal solution, or for an unbounded program a feasible
     /// point the ray starts from; empty if infeasible.
     #[getter]
-    fn x<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        self.x.bind(py).to_list()
+    fn x<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.x.list(py, self.solution.values())
     }
 
     /// Per constraint: the dual values (shadow prices) if optimal, the Farkas multipliers if
     /// infeasible, empty if unbounded.
     #[getter]
-    fn duals<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        self.duals.bind(py).to_list()
+    fn duals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.duals.list(py, self.solution.duals())
     }
 
     /// Per variable, if optimal: cost minus the duals' combination of its column.
     #[getter]
-    fn reduced_costs<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        self.reduced_costs.bind(py).to_list()
+    fn reduced_costs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.reduced_costs.list(py, self.solution.reduced_costs())
     }
 
     /// If unbounded: a direction along which x stays feasible and the objective improves.
     #[getter]
-    fn ray<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
-        self.ray.bind(py).to_list()
+    fn ray<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.ray.list(py, self.solution.ray())
     }
 
     /// The basis that the solve ended with, whatever the status: a start for solving the program
@@ -372,7 +393,7 @@ impl PyLinearProgramResult {
     /// Work counters (a new dict on every access).
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        lp_stats(py, &self.stats)
+        lp_stats(py, &self.solution.stats())
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -386,31 +407,23 @@ impl PyLinearProgramResult {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!(
             "LinearProgramResult(status='{}', objective={})",
-            self.status,
+            self.status(),
             shown(py, self.objective.as_ref())?
         ))
     }
 }
 
-fn lp_result(py: Python<'_>, s: &LpSolution) -> PyResult<PyLinearProgramResult> {
-    let f = Fractions::new(py)?;
+fn lp_result(py: Python<'_>, solution: LpSolution) -> PyResult<PyLinearProgramResult> {
+    let objective = Fractions::new(py)?.optional(solution.objective())?;
+    let inner = solution.basis().clone();
     Ok(PyLinearProgramResult {
-        status: s.status().as_str(),
-        objective: s
-            .objective()
-            .map(|o| f.one(o).map(Bound::unbind))
-            .transpose()?,
-        x: f.tuple(s.values())?,
-        duals: f.tuple(s.duals())?,
-        reduced_costs: f.tuple(s.reduced_costs())?,
-        ray: f.tuple(s.ray())?,
-        basis: Py::new(
-            py,
-            PyLinearProgramBasis {
-                inner: s.basis().clone(),
-            },
-        )?,
-        stats: s.stats(),
+        objective: objective.map(Bound::unbind),
+        basis: Py::new(py, PyLinearProgramBasis { inner })?,
+        solution,
+        x: Converted::new(),
+        duals: Converted::new(),
+        reduced_costs: Converted::new(),
+        ray: Converted::new(),
     })
 }
 
@@ -537,7 +550,7 @@ fn solve(
             None => lp.solve_with(options),
         })
         .py()?;
-    lp_result(py, &solution)
+    lp_result(py, solution)
 }
 
 /// Solves a linear program exactly and returns its answer with a certificate checked in
