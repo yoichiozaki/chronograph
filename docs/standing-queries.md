@@ -203,7 +203,9 @@ let line = sq.timeline(&[v2.clone()])?;   // Vec<QueryChanges>
 In the [WebAssembly protocol](wasm.md#operations) a standing query is an index of kind
 `"standing_query"` (`query`, `params`, `policy`), moved with `index_at` and read with
 `index_read` (`{columns, rows}`); `standing_changes` (`index`, `other`) and `standing_timeline`
-(`index`, `snapshots`) return `{version, added, removed}` feeds.
+(`index`, `snapshots`) return `{version, added, removed}` feeds. Integral floats in rows are `$float`
+tags, `Float64` objects in the JavaScript wrapper, so that a feed tells `1.0` from `1` and applies to
+the rows read before it.
 
 Measurements: [performance](performance.md#standing-queries-05). Decision:
 [71](decisions.md).

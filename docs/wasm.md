@@ -89,7 +89,7 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | Form | Meaning |
 |---|---|
 | `{"$int": "<decimal>"}` | an integer outside ±(2^53 − 1) (JavaScript's safe range), for example a `u64` weight or a distance; accepted on input for any integer |
-| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets and conflicts; input: any float) |
+| `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets, conflicts, Datalog facts and standing queries; input: any float) |
 | `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
 The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
@@ -186,7 +186,7 @@ digest, as the content is the same.
 | `paths_changes` | `index`, `other`: two `shortest_paths` indexes of one source and direction in one lineage | `[[node, distance in index, distance in other], ...]`: the nodes of both versions whose distance differs (`null` = unreachable) |
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
-| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query` |
+| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
 | `standing_changes` | `index`, `other`: two `standing_query` indexes of one query in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
 | `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
@@ -263,8 +263,11 @@ old, new]], node_attr_changes: [[node, key, old, new]], edge_attr_changes: [[u, 
 new]]}`, with `null` for "not set"; missing lists are empty. A change set replays exactly: its
 integral float values (at any depth) are `$float` tags, which the wrapper returns as `Float64`
 objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
-never becomes the integer `1`. Conflict details (`base`, `ours`, `theirs`) use the same form;
-everywhere else integral floats are plain numbers.
+never becomes the integer `1`. The same form keeps the types of conflict details (`base`, `ours`,
+`theirs`), of [Datalog](datalog.md#webassembly) facts and bindings, which can be sent back to
+`index_read` and `explain`, and of the rows of [standing queries](standing-queries.md)
+(`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
+row and adds another. Everywhere else integral floats are plain numbers.
 
 ## Algorithms and generators
 

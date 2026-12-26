@@ -363,6 +363,37 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("Datalog facts and standing-query rows keep the type of their numbers", () => {
+  const nested = { list: [float(1), 1, [float(2)]], map: { f: float(0), i: 0, $int: float(3) } };
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a", attrs: { x: 1, zero: -0, half: 0.5, inf: Infinity, big: 2n ** 62n, nested } }] });
+  const program = 'r(1). r(1.0). v(K, V) :- attr("a", K, V).';
+  const { index } = cg.call("index", { snapshot, kind: "datalog", program });
+  const { relations } = cg.call("datalog", { snapshot, program });
+  const why = (relation, fact) => cg.call("explain", { index, relation, fact })[0];
+  for (const relation of ["r", "v"]) {
+    const { facts } = cg.call("index_read", { index, relation });
+    assert.deepEqual(facts, relations[relation]);
+    for (const fact of facts) {
+      assert.deepEqual(cg.call("index_read", { index, relation, fact }), { contains: true }, String(fact));
+      assert.deepEqual(why(relation, fact).fact, fact);
+    }
+  }
+  assert.deepEqual(relations.r, [[1], [float(1)]]);
+  assert.deepEqual(relations.r.map((fact) => why("r", fact).text), ["r(1).", "r(1.0)."]);
+  assert.deepEqual(why("v", ["nested", nested]).bindings, { K: "nested", V: nested });
+  // A change of type is a change, and a feed applies to the rows it follows.
+  const query = "MATCH (n) RETURN n.x, n.nested";
+  const before = cg.call("index", { snapshot, kind: "standing_query", query });
+  const next = cg.execute(snapshot, "MATCH (n) SET n.x = 1.0");
+  const after = cg.call("index_at", { index: before.index, snapshot: next.snapshot });
+  const rows = (q) => cg.call("index_read", { index: q.index }).rows;
+  const feed = cg.call("standing_changes", { index: before.index, other: after.index });
+  assert.deepEqual([rows(before), rows(after)], [[[1, nested]], [[float(1), nested]]]);
+  assert.deepEqual([feed.removed, feed.added], [rows(before), rows(after)]);
+  assert.deepEqual(cg.call("standing_timeline", { index: before.index, snapshots: [next.snapshot] }), [feed]);
+  cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
+});
+
 check("Datalog refuses deep nesting and evaluates long chains within the module's stack", () => {
   const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a" }] });
   const start = "p(Y) :- node(N), X = 7, ";

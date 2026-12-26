@@ -287,6 +287,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Rebuilds say how much changed**: `changed_facts` (Datalog and reasoners), `changed_nodes` and
   `changed_edges` (standing queries) and `changed_triples` (SHACL) also count when an update
   rebuilds without trying. They were 0 for the very removal that `reason` named (#355).
+- **WebAssembly**: Datalog facts and bindings and the rows of standing queries and their feeds keep
+  the type of integral floats (`Float64` in the wrapper, as in change sets). A fact such as `r(1.0)`
+  came back as `1`, which `index_read` and `explain` then denied, and a change from `1` to `1.0`
+  looked like the same row removed and added (#342).
 
 ## 0.4.0 — unreleased
 

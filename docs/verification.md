@@ -283,6 +283,8 @@ mutant and requires its named test to fail:
 | the WebAssembly protocol accepts integral floats as weights | `tests::weights_stay_exact_unsigned_integers` (wasm) |
 | the WebAssembly protocol does not escape tag-like attribute maps | `tests::attribute_values_and_query_parameters_round_trip` (wasm) |
 | a WebAssembly commit keeps the edits before a failing one | `tests::edits_apply_all_or_nothing` (wasm) |
+| WebAssembly Datalog facts lose the type of integral floats | `datalog::tests::facts_keep_the_type_of_their_numbers` (wasm) |
+| WebAssembly rows and feeds of standing queries lose the type of integral floats | `standing::tests::rows_and_feeds_keep_the_type_of_their_numbers` (wasm) |
 | a repository stores a received object whose parent it lacks (history gap) | `malformed_and_hostile_requests_are_rejected` (remote) |
 | a repository server accepts any token | `tokens_are_enforced` (remote) |
 | a push that loses a race reports a ref conflict instead of re-checking | `racing_pushes_fail_as_not_fast_forward` (remote) |
