@@ -324,11 +324,12 @@ class ArtifactMetadata(unittest.TestCase):
     def sdist(self, metadata: list[str] | None = None, top: str | None = None, without: str = "") -> str | None:
         """The problems that check_sdist finds in an archive with a file of each required name, and
         with others of the same names further down."""
+        core = {"src/lib.rs", "tests/tck.rs", "tests/data/tck/LICENSE", "tests/data/tck/Match1.feature"}
         files = ["pyproject.toml", "Cargo.lock", "Cargo.toml", "README.md", *verify.LICENSE_FILES]
-        files += [f"crates/chronograph-{crate}/src/lib.rs" for crate in ("core", "python")]
+        files += ["crates/chronograph-python/src/lib.rs", *(f"crates/chronograph-core/{file}" for file in core)]
         modules = ("__init__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed")
         files += [f"python/chronograph/{module}" for module in modules]
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=core):
             path = Path(tmp) / f"{self.release}.tar.gz"
             with tarfile.open(path, "w:gz") as t:
                 text = "\n".join(self.metadata if metadata is None else metadata) + "\n\n"
@@ -342,9 +343,78 @@ class ArtifactMetadata(unittest.TestCase):
 
     def test_a_file_of_the_same_name_further_down_does_not_count(self) -> None:
         self.assertIsNone(self.sdist())
-        for name in ("README.md", "LICENSE-MIT", "Cargo.toml"):
+        # A test of the core crate cannot run without its fixtures.
+        fixture = "crates/chronograph-core/tests/data/tck/Match1.feature"
+        for name in ("README.md", "LICENSE-MIT", "Cargo.toml", fixture):
             with self.subTest(name):
                 self.assertEqual(self.sdist(without=name), f"PROBLEMS: missing {name}")
+
+
+class PackedCrate(unittest.TestCase):
+    """The crate that cargo packs is complete and declares what the project does, and its tests, those
+    of the vendored suites included, run from the archive."""
+
+    CORE = frozenset(
+        {"Cargo.toml", "README.md", "LICENSE-MIT", "src/lib.rs", "tests/tck.rs", "tests/data/tck/a.feature"}
+    )
+
+    def crate(self, files: set[str], license_: str = "MIT OR Apache-2.0", readme: str = '"README.md"') -> str:
+        """The first line that check_crate reports for an archive with these files."""
+        release = f"chronograph-core-{verify.project_version()}"
+        manifest = f'[package]\nname = "chronograph-core"\nlicense = "{license_}"\nreadme = {readme}\n'
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=set(self.CORE)):
+            path = Path(tmp) / f"{release}.crate"
+            with tarfile.open(path, "w:gz") as t:
+                for name in sorted(files):
+                    data = manifest.encode() if name == "Cargo.toml" else b""
+                    member = tarfile.TarInfo(f"{release}/{name}")
+                    member.size = len(data)
+                    t.addfile(member, io.BytesIO(data))
+            ok, details = verify.check_crate(path)
+        self.assertEqual(ok, not details.startswith("PROBLEMS: "))
+        return details.splitlines()[0]
+
+    def test_the_archive_holds_the_whole_directory(self) -> None:
+        complete = {*self.CORE, *verify.CARGO_FILES}
+        self.assertRegex(self.crate(complete), r"^9 files, ")
+        self.assertEqual(self.crate(complete - {"LICENSE-MIT"}), "PROBLEMS: not packed: LICENSE-MIT")
+        # The crate as it was: a test without the files that it reads.
+        fixture = "tests/data/tck/a.feature"
+        self.assertEqual(self.crate(complete - {fixture}), f"PROBLEMS: not packed: {fixture}")
+        self.assertEqual(self.crate(complete - {"Cargo.lock"}), "PROBLEMS: not packed: Cargo.lock")
+        self.assertEqual(self.crate({*complete, "notes.txt"}), "PROBLEMS: unexpected notes.txt")
+        self.assertIn("license is 'GPL-3.0-only'", self.crate(complete, license_="GPL-3.0-only"))
+        self.assertIn("readme is False", self.crate(complete, readme="false"))
+
+    def test_the_conformance_tests_must_be_among_those_that_ran(self) -> None:
+        output = "".join(f"test {name} ... ok\n" for name in verify.CONFORMANCE_TESTS) + CARGO_OK
+        self.assertIsNone(check(verify.PackageTests(), output))
+        self.assertIn("not among the tests that passed: opencypher_tck", check(verify.PackageTests(), CARGO_OK) or "")
+        ignored = output.replace("test opencypher_tck ... ok", "test opencypher_tck ... ignored")
+        self.assertIn("opencypher_tck", check(verify.PackageTests(), ignored) or "")
+        self.assertIn("0 tests passed", check(verify.PackageTests(), CARGO_ZERO) or "")
+        # The names are those of tests in the crate.
+        tests = "\n".join(p.read_text(encoding="utf-8") for p in (REAL_ROOT / verify.CORE / "tests").glob("*.rs"))
+        self.assertEqual([name for name in verify.CONFORMANCE_TESTS if f"\nfn {name}() {{" not in tests], [])
+
+    def test_its_licenses_are_those_of_the_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "ROOT", Path(tmp)):
+            for name in ("Cargo.toml", "pyproject.toml", *verify.LICENSE_FILES, "crates/chronograph-core/Cargo.toml"):
+                (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / name).write_bytes((REAL_ROOT / name).read_bytes())
+            core = Path(tmp) / verify.CORE
+            suite = core / "tests" / "data" / "suite"
+            suite.mkdir(parents=True)
+            missing = "LICENSE-MIT is not a copy of LICENSE-MIT; crates/chronograph-core/LICENSE-APACHE is not a copy"
+            self.assertIn(missing, verify.check_license_metadata()[1])
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                (core / name).write_bytes((REAL_ROOT / name).read_bytes())
+            problem = "crates/chronograph-core/tests/data/suite: no license file"
+            self.assertEqual(verify.check_license_metadata(), (False, problem))
+            (suite / "LICENSE.md").touch()
+            self.assertTrue(verify.check_license_metadata()[0])
+            (core / "LICENSE-MIT").write_text("Copyright someone else\n", encoding="utf-8")
+            self.assertFalse(verify.check_license_metadata()[0])
 
 
 # A small checkout: inputs of the builds and checks, and what is none (generated output, the ledger).
@@ -373,6 +443,7 @@ NO_INPUTS = (
     "tests/.venv/lib/y.py",
     "build/site/demo/ontology/data/bundle.json",
     "dist/x.whl",
+    "site/.DS_Store",
     "STATUS.md",
 )
 # The files of the repository that no build and no check reads: whoever adds a file elsewhere decides

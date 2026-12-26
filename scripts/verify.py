@@ -11,7 +11,8 @@ Profiles
          stress subprocesses, mutation controls, benchmark smoke.
   dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
          CPython version from outside the checkout (acceptance, API tests, examples, mypy
-         --strict typed consumer), sdist install, external Cargo consumer, SHA-256 sums.
+         --strict typed consumer), sdist install, the packed core crate (its files, its tests run
+         from the unpacked archive, an external Cargo consumer), SHA-256 sums.
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
@@ -81,6 +82,8 @@ FINGERPRINT_INPUTS = (
 # it out, because writing a result down would outdate it.
 LEDGER = "STATUS.md"
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
+# Written by file managers; git ignores them.
+SKIP_FILES = {".DS_Store", "Thumbs.db"}
 PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/site", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
@@ -141,6 +144,26 @@ class GpuTests(CargoTests):
                 f"no GPU adapter ({missing.group(1)}): {len(ignored)} kernel tests ignored (allowed platform skip)"
             )
         return "neither a GPU adapter nor a skip reason in the output (run with --nocapture)", ""
+
+
+# The tests of the core crate that read vendored suites (tests/data). A package without these files, or
+# without these tests, still compiles.
+CONFORMANCE_TESTS = ("opencypher_tck", "w3c_rdf_test_suites", "w3c_shacl_core_tests", "w3c_sparql11_suite")
+
+
+@dataclass(frozen=True)
+class PackageTests(CargoTests):
+    """The tests of a packed crate: the conformance tests must be among those that passed."""
+
+    def check(self, counts: dict[str, int], output: str) -> tuple[str | None, str]:
+        problem, _ = super().check(counts, output)
+        if problem:
+            return problem, ""
+        passed = set(re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE))
+        absent = [name for name in CONFORMANCE_TESTS if name not in passed]
+        if absent:
+            return f"not among the tests that passed: {', '.join(absent)}", ""
+        return None, f"{counts['passed']} tests, {', '.join(CONFORMANCE_TESTS)} among them"
 
 
 @dataclass(frozen=True)
@@ -416,7 +439,7 @@ def skip_reasons(output: str) -> list[str]:
 def fingerprint_files(root: Path = ROOT) -> list[str]:
     """The files that the evidence fingerprint covers, relative to ``root``, in the order in which
     they are hashed: those of fingerprint_inputs() and below them, without generated output
-    (SKIP_DIRS). Only the part of a path below ``root`` counts, so it does not matter where the
+    (SKIP_DIRS, SKIP_FILES). Only the part of a path below ``root`` counts, so it does not matter where the
     checkout lies, and the order is that of the names (paths compare differently on Windows)."""
 
     def unreadable(error: OSError) -> None:
@@ -430,7 +453,8 @@ def fingerprint_files(root: Path = ROOT) -> list[str]:
         elif path.is_dir():
             for directory, below, names in os.walk(path, onerror=unreadable):
                 below[:] = [name for name in below if name not in SKIP_DIRS]
-                found.update((Path(directory) / name).relative_to(root).as_posix() for name in names)
+                kept = [name for name in names if name not in SKIP_FILES]
+                found.update((Path(directory) / name).relative_to(root).as_posix() for name in kept)
     return sorted(found)
 
 
@@ -728,13 +752,22 @@ ACCEPTANCE_TESTS = 8
 
 LICENSE_EXPRESSION = "MIT OR Apache-2.0"
 LICENSE_FILES = ("LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt")
+CORE = "crates/chronograph-core"
 
 
 def check_license_metadata() -> tuple[bool, str]:
-    """Every Cargo manifest and pyproject.toml declare the project license; the files exist."""
+    """Every Cargo manifest and pyproject.toml declare the project license, and the files exist: also
+    in the core crate, which is published on its own, and in each suite that its tests vendor."""
     import tomllib
 
     problems = [f"missing {name}" for name in LICENSE_FILES if not (ROOT / name).is_file()]
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        copy = ROOT / CORE / name
+        if not copy.is_file() or copy.read_bytes() != (ROOT / name).read_bytes():
+            problems.append(f"{CORE}/{name} is not a copy of {name}")
+    for suite in sorted(path for path in (ROOT / CORE / "tests" / "data").iterdir() if path.is_dir()):
+        if not any((suite / name).is_file() for name in ("LICENSE", "LICENSE.md")):
+            problems.append(f"{suite.relative_to(ROOT).as_posix()}: no license file")
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     if workspace["workspace"]["package"].get("license") != LICENSE_EXPRESSION:
         problems.append("Cargo.toml [workspace.package] license")
@@ -747,7 +780,10 @@ def check_license_metadata() -> tuple[bool, str]:
         problems.append(f"pyproject.toml: license {project.get('license')!r}")
     if sorted(project.get("license-files", [])) != sorted(LICENSE_FILES):
         problems.append(f"pyproject.toml: license-files {project.get('license-files')!r}")
-    note = f"{LICENSE_EXPRESSION} in Cargo.toml, every crate and pyproject.toml; {', '.join(LICENSE_FILES)} present"
+    note = (
+        f"{LICENSE_EXPRESSION} in Cargo.toml, every crate and pyproject.toml; {', '.join(LICENSE_FILES)} present; "
+        f"license files in {CORE} and in every suite of its tests/data"
+    )
     return not problems, "; ".join(problems) or note
 
 
@@ -890,7 +926,8 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
 
 def check_sdist(sdist: Path) -> tuple[bool, str]:
     """Whether a source distribution is what the project declares: its file name, the metadata, the
-    license files and the sources, all below one directory, without instruction files and output."""
+    license files and the sources (the whole core crate, so that its tests run there too), all below
+    one directory, without instruction files and output."""
     import tarfile
 
     release = release_name()
@@ -918,6 +955,7 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         "python/chronograph/py.typed",
         "README.md",
         *LICENSE_FILES,
+        *(f"{CORE}/{name}" for name in sorted(core_files())),
     ):
         if not any(f"{top}/{req}" in names for top in tops):
             problems.append(f"missing {req}")
@@ -926,6 +964,41 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         if rel.startswith(("target/", "build/", ".git/", "CHRONOGRAPH.md", "STATUS.md", "START_HERE.md")):
             problems.append(f"unexpected {rel}")
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + "\n".join(names))
+
+
+def core_files() -> set[str]:
+    """The files of the core crate, relative to its directory."""
+    return {name.removeprefix(f"{CORE}/") for name in fingerprint_files() if name.startswith(f"{CORE}/")}
+
+
+# What cargo adds to an archive, and the size that crates.io accepts.
+CARGO_FILES = {"Cargo.toml.orig", "Cargo.lock", ".cargo_vcs_info.json"}
+CRATE_LIMIT = 10 * 1024 * 1024
+
+
+def check_crate(crate: Path) -> tuple[bool, str]:
+    """Whether the packed core crate is what the project declares and complete: the name and version,
+    the license, the readme, every file of its directory, and nothing else."""
+    import tarfile
+    import tomllib
+
+    release = f"chronograph-core-{project_version()}"
+    with tarfile.open(crate) as t:
+        names = {member.name for member in t.getmembers() if member.isfile()}
+        manifest = t.extractfile(f"{release}/Cargo.toml") if f"{release}/Cargo.toml" in names else None
+        package = tomllib.loads(manifest.read().decode())["package"] if manifest else {}
+    problems = []
+    if crate.name != f"{release}.crate" or crate.stat().st_size > CRATE_LIMIT:
+        problems.append(f"{crate.name} ({crate.stat().st_size} bytes) is not {release}.crate, or above {CRATE_LIMIT}")
+    declared = {"name": "chronograph-core", "license": LICENSE_EXPRESSION, "readme": "README.md"}
+    for field_, value in declared.items():
+        if package.get(field_) != value:
+            problems.append(f"Cargo.toml: {field_} is {package.get(field_)!r}, expected {value!r}")
+    packed = {name.removeprefix(f"{release}/") for name in names}
+    problems += [f"not packed: {name}" for name in sorted((core_files() | {"Cargo.lock"}) - packed)]
+    problems += [f"unexpected {name}" for name in sorted(packed - core_files() - CARGO_FILES)]
+    listing = f"{len(names)} files, {crate.stat().st_size} bytes\n" + "\n".join(sorted(names))
+    return not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + listing
 
 
 PROVENANCE = (
@@ -1252,13 +1325,16 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
             parse=unittest_counts,
             evidence=UnitTests(total=ACCEPTANCE_TESTS),
         )
-    # External Cargo consumer outside the workspace.
+    package = packed_crate(r, tmp)
+    if package is None:
+        r.skip("external Cargo consumer", "the core crate could not be packed", mandatory=True)
+        return
+    # External Cargo consumer outside the workspace, of the crate as it would be published.
     consumer = tmp / "cargo consumer"
     (consumer / "src").mkdir(parents=True)
-    core_path = (ROOT / "crates" / "chronograph-core").as_posix()
     (consumer / "Cargo.toml").write_text(
         '[package]\nname = "external-consumer"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n'
-        f'[dependencies]\nchronograph-core = {{ path = "{core_path}" }}\n\n[workspace]\n',
+        f'[dependencies]\nchronograph-core = {{ path = "{package.as_posix()}" }}\n\n[workspace]\n',
         encoding="utf-8",
     )
     (consumer / "src" / "main.rs").write_text(EXTERNAL_CONSUMER_MAIN, encoding="utf-8")
@@ -1288,6 +1364,40 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         ["cargo", "run", "--quiet", "--manifest-path", example / "Cargo.toml"],
         cwd=example,
     )
+
+
+def packed_crate(r: Runner, tmp: Path) -> Path | None:
+    """Packs the core crate as for crates.io, checks its files and runs its whole test suite from the
+    unpacked archive, where no other file of the repository is at hand. Returns that directory."""
+    import tarfile
+
+    argv = ["cargo", "package", "--locked", "--allow-dirty", "--no-verify", "-p", "chronograph-core"]
+    step = r.run("cargo package chronograph-core", [*argv, "--target-dir", tmp / "crate"])
+    crates = sorted((tmp / "crate" / "package").glob("*.crate"))
+    if step.status != "PASS" or not crates:
+        return None
+    r.check("crate contents and metadata", lambda: check_crate(crates[0]))
+    # A workspace of its own: cargo looks for one in every directory above a package, and the scratch
+    # directory may lie in a checkout.
+    workspace = tmp / "unpacked crate"
+    with tarfile.open(crates[0]) as t:
+        t.extractall(workspace, filter="data")
+    package = workspace / crates[0].stem
+    (workspace / "Cargo.toml").write_text(
+        f'[workspace]\nresolver = "3"\nmembers = ["{package.name}"]\n', encoding="utf-8"
+    )
+    shutil.copy2(package / "Cargo.lock", workspace / "Cargo.lock")
+    shutil.copy2(ROOT / "rust-toolchain.toml", workspace / "rust-toolchain.toml")
+    r.run(
+        "tests of the unpacked crate (all of them, outside the checkout)",
+        ["cargo", "test", "--locked"],
+        cwd=workspace,
+        env=dict(r.env, CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0"),
+        parse=cargo_test_counts,
+        evidence=PackageTests(),
+        timeout=3600,
+    )
+    return package
 
 
 def campaign_counts(output: str) -> dict[str, int]:

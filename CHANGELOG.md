@@ -117,7 +117,7 @@ Versioned knowledge graphs, live queries and exact optimization
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
   `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
   others with reasons; a reference interpreter on map models checks random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
@@ -271,6 +271,9 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Fixed
 
+- **Packages that stand on their own**: the crate `chronograph-core` contains everything that its tests
+  read (`cargo test` failed in the packed crate for want of the openCypher scenarios), a readme and both
+  license files, and its tests run from the packed archive before a release.
 - **Evidence of verification runs**: the fingerprint of the sources no longer leaves out every file
   below a directory when the checkout lies in a directory named `target`, `.venv` or like a cache, and
   is the same on Windows as on Linux and macOS. It covers the demos with their data, the workflows and

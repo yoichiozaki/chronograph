@@ -447,13 +447,14 @@ clauses are evaluated from scratch on every version. See [standing queries](stan
 
 The [openCypher Technology Compatibility Kit](https://github.com/opencypher/openCypher/tree/main/tck)
 (TCK) defines the language by scenarios: a graph, a query, and the expected rows, side effects
-or error. [`tests/tck`](../tests/tck/README.md) vendors, unmodified and with their Apache-2.0
+or error. [`tests/data/tck`](../crates/chronograph-core/tests/data/tck/README.md) of the core crate
+vendors, unmodified and with their Apache-2.0
 license and notice, the 75 feature files of the clauses this page describes (`CREATE`,
 `MERGE`, `SET`, `REMOVE`, `DELETE`, `UNWIND`, `WITH`, `UNION`, `OPTIONAL MATCH`) and of
 conditional, quantifier, list comprehension, pattern predicate and existential subquery
 expressions: 637 scenarios (1,359 cases once scenario outlines are expanded), which
 `cargo test -p chronograph-core --test tck` runs against `execute`. 540 pass. The other 97 are
-listed with their reasons in [`tests/tck/exclusions.txt`](../tests/tck/exclusions.txt), and the
+listed with their reasons in [`exclusions.txt`](../crates/chronograph-core/tests/data/tck/exclusions.txt), and the
 runner fails when a listed scenario passes or another one fails:
 
 | Reason | Scenarios |

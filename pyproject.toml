@@ -51,9 +51,6 @@ exclude = [
     { path = ".github/**/*", format = "sdist" },
     { path = "build/**/*", format = "sdist" },
 ]
-# The core crate's conformance test reads the vendored openCypher TCK from tests/tck; ship it in the
-# sdist so that `cargo test` also passes in an unpacked source distribution.
-include = [{ path = "tests/tck/**/*", format = "sdist" }]
 
 [tool.ruff]
 line-length = 120

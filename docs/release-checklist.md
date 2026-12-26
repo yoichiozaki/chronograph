@@ -5,9 +5,10 @@ Chronograph is unreleased. Before any public package release:
 1. **Owner decisions** (made on 2026-12-21 under the owner's delegation): the license is MIT OR
    Apache-2.0 ([decision 36](decisions.md)) and the registry names are `chronograph-vg` on PyPI and
    `chronograph-core` on crates.io ([decision 37](decisions.md)). Right before the first upload,
-   check that both names are still free (registries reserve nothing before an upload), set
-   `publish = true` for `chronograph-core` only, copy `LICENSE-MIT` and `LICENSE-APACHE` into
-   `crates/chronograph-core` and confirm them in `cargo package --list -p chronograph-core`.
+   check that both names are still free (registries reserve nothing before an upload) and set
+   `publish = true` for `chronograph-core` only. Nothing else is missing in the crate: its directory
+   has its readme, copies of both license files (the quick profile compares them) and the test data,
+   and the dist profile runs its tests from the packed archive.
 2. `python scripts/verify.py --profile quick`, `--profile full` and `--profile dist` pass locally
    (on a Windows host without the MSVC tools, `full` reports coverage as UNAVAILABLE; the CI job
    `full profile` must then be green for the release commit).

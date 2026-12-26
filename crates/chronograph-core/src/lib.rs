@@ -147,5 +147,10 @@ pub use version::VersionId;
 /// Crate version, shared with the Python package.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The example of the crate's README, run as a documentation test.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 #[cfg(test)]
 mod tests;
