@@ -6,6 +6,8 @@ import copy
 import dataclasses
 import gc
 import inspect
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -16,7 +18,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, assert_type
 
 import chronograph as cg
-from chronograph import algorithms, ontology, rdf, shacl, sparql
+from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
 
 
 def tokyo() -> cg.Snapshot:
@@ -676,6 +678,74 @@ class Ownership(unittest.TestCase):
         self.assertIs(names.result, names.result)
         with self.assertRaises(TypeError):
             rdf.PREFIXES["ex"] = "http://ex/"  # type: ignore[index]
+
+
+class Annotations(unittest.TestCase):
+    """``typing.get_type_hints`` resolves the annotations of everything public, for the tools that make
+    schemas and documentation from them. (Functions and methods of the native module have none.)"""
+
+    def annotated(self) -> Iterator[tuple[str, Any]]:
+        """Every public function, class, method and property getter that is written in Python."""
+        for module in (cg, algorithms, generators, rdf, sparql, shacl, ontology):
+            for name in module.__all__:
+                shown = getattr(module, name)
+                if inspect.isfunction(shown):
+                    yield f"{module.__name__}.{name}", shown
+                elif inspect.isclass(shown):
+                    yield f"{module.__name__}.{name}", shown
+                    for owner in (c for c in shown.__mro__ if c.__module__.startswith("chronograph")):
+                        for key, member in vars(owner).items():
+                            function = member.fget if isinstance(member, property) else member
+                            function = getattr(function, "__func__", function)
+                            # The methods that NamedTuple writes belong to a module of their own.
+                            if inspect.isfunction(function) and function.__module__ == owner.__module__:
+                                yield f"{module.__name__}.{name}.{key}", function
+
+    def test_every_annotation_resolves(self) -> None:
+        resolved = 0
+        for label, obj in self.annotated():
+            with self.subTest(label):
+                hints = typing.get_type_hints(obj)
+                resolved += len(hints)
+                if inspect.isfunction(obj):
+                    signature = inspect.signature(obj)
+                    names = {n for n, p in signature.parameters.items() if p.annotation is not p.empty}
+                    if signature.return_annotation is not signature.empty:
+                        names.add("return")
+                    self.assertEqual(names, set(hints))
+        self.assertGreater(resolved, 500)
+
+    def test_annotations_name_what_they_describe(self) -> None:
+        document = str | bytes | bytearray | memoryview | os.PathLike[str]
+        self.assertEqual(typing.get_type_hints(rdf.parse)["source"], document)
+        self.assertEqual(typing.get_type_hints(rdf.canonicalize)["source"], cg.Snapshot | document)
+        self.assertEqual(typing.get_type_hints(sparql.query)["return"], sparql.Solutions | bool | sparql.Triples)
+        s = cg.from_edges([("a", "b")])
+        zoo = rdf.parse("", "nt")
+        checks: list[tuple[Any, dict[str, Any]]] = [
+            (cg.StandingQuery, dict(cg.standing_query(s, "MATCH (n) RETURN n").stats)),
+            (ontology.Reasoner, dict(ontology.reasoner(zoo).stats)),
+            (shacl.Validator, dict(shacl.validator(zoo, shacl.Shapes("")).stats)),
+        ]
+        for cls, stats in checks:
+            with self.subTest(cls=cls.__name__):
+                described = typing.get_type_hints(typing.get_type_hints(cls.stats.fget)["return"])
+                self.assertEqual(set(described), set(stats))
+                for key, value in stats.items():
+                    kinds = typing.get_args(described[key]) or (described[key],)
+                    self.assertIn(value if key == "mode" else type(value), kinds, key)
+
+    def test_networkx_stays_optional(self) -> None:
+        code = """
+import sys, typing
+sys.modules["networkx"] = None  # importing it would raise
+import chronograph as cg
+graph = typing.get_type_hints(cg.from_networkx)["graph"]
+assert isinstance(typing.get_type_hints(cg.to_networkx)["return"], type(graph))
+assert not isinstance(cg.Graph(), typing.get_origin(graph))
+"""
+        run = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", code], capture_output=True, encoding="utf-8")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
 
 
 class Interpreter(unittest.TestCase):

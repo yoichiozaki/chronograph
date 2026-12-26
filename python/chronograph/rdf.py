@@ -108,10 +108,10 @@ Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig"]
 """A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl`` and the
 media types ``application/n-triples``, ``application/n-quads``, ``text/turtle`` and
 ``application/trig`` (case-insensitive)."""
-Source: TypeAlias = "str | bytes | bytearray | memoryview | os.PathLike[str]"
+Source: TypeAlias = str | bytes | bytearray | memoryview | os.PathLike[str]
 """A document: its text (``str``), its UTF-8 bytes, or the path of a file (``os.PathLike``,
 for example :class:`pathlib.Path`; a plain ``str`` is always the text itself)."""
-NativeValue: TypeAlias = "str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime"
+NativeValue: TypeAlias = str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime
 """The Python value of a literal (see :func:`value`)."""
 
 _EXTENSIONS = {".nt": "ntriples", ".nq": "nquads", ".ttl": "turtle", ".trig": "trig"}

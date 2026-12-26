@@ -15,6 +15,8 @@ from typing import Any, Literal, Never, Self, TypedDict, TypeVar, final, overloa
 from typing_extensions import Buffer
 
 from chronograph._types import AttrInput, AttrValue
+from chronograph._types import DatalogStats as DatalogStats
+from chronograph._types import StandingStats as StandingStats
 
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
@@ -1043,20 +1045,6 @@ class Dominators:
 DatalogValue = bool | int | float | str | list[AttrValue | None] | dict[str, AttrValue | None]
 DatalogInput = bool | int | float | str | Sequence[AttrInput | None] | Mapping[str, AttrInput | None]
 
-class DatalogStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_facts: int
-    inserted_facts: int
-    deleted_facts: int
-    overdeleted_facts: int
-    rederived_facts: int
-    derivations: int
-    iterations: int
-    work: int
-    copied_blocks: int
-
 class DatalogStep(TypedDict):
     relation: str
     fact: tuple[DatalogValue, ...]
@@ -1305,20 +1293,6 @@ def _execute(
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
 
 # Standing queries (wrapped by chronograph.StandingQuery).
-
-class StandingStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_nodes: int
-    changed_edges: int
-    seeds: int
-    delta_rows: int
-    added_rows: int
-    removed_rows: int
-    affected_groups: int
-    work: int
-    copied_blocks: int
 
 StandingChanges = tuple[str, list[tuple[AttrValue | None, ...]], list[tuple[AttrValue | None, ...]]]
 

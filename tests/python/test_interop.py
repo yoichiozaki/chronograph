@@ -283,6 +283,18 @@ class NetworkX(unittest.TestCase):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
 
+    def test_a_proxy_of_a_graph_serves_as_well(self) -> None:
+        class Proxy:
+            def __init__(self, graph: Any) -> None:
+                self._graph = graph
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._graph, name)
+
+        graph = nx.DiGraph()
+        graph.add_edge("a", "b", weight=3)
+        self.assertEqual(cg.from_networkx(Proxy(graph)).edges(), [("a", "b", 3)])
+
     def test_node_id_may_take_the_graph_node_type(self) -> None:
         # Checked by mypy --strict too: a converter of the graph's own node type is accepted.
         def name(node: int) -> str:

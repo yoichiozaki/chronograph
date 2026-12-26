@@ -42,7 +42,7 @@ __all__ = [
     "update",
 ]
 
-Param: TypeAlias = "str | rdf.NativeValue"
+Param: TypeAlias = str | rdf.NativeValue
 """A parameter value: a node ID (``str``), or a Python value that :func:`chronograph.rdf.literal`
 turns into a literal (``int``, ``float``, ``bool``, :class:`~decimal.Decimal`,
 :class:`~datetime.date`, :class:`~datetime.datetime`)."""
@@ -149,7 +149,7 @@ class Triples:
         return rdf.serialize(self.to_snapshot(), format, prefixes=prefixes)
 
 
-QueryResult: TypeAlias = "Solutions | bool | Triples"
+QueryResult: TypeAlias = Solutions | bool | Triples
 """What :func:`query` returns: :class:`Solutions` for ``SELECT``, ``bool`` for ``ASK``,
 :class:`Triples` for ``CONSTRUCT`` and ``DESCRIBE``."""
 

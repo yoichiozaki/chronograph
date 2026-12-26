@@ -7,14 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NoReturn
+from typing import Literal, NoReturn
 
 from chronograph._native import Snapshot, _standing_query, _StandingQuery
 from chronograph._query import QueryResult
-from chronograph._types import AttrInput, AttrValue
-
-if TYPE_CHECKING:
-    from chronograph._native import StandingStats
+from chronograph._types import AttrInput, AttrValue, StandingStats
 
 __all__ = ["QueryChanges", "StandingQuery", "standing_query"]
 

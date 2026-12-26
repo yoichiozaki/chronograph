@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, TypeAlias
+from typing import Literal, NamedTuple, NoReturn, TypeAlias
 
 from chronograph._native import (
     Snapshot,
@@ -44,10 +44,8 @@ from chronograph._native import (
     _ontology_rules,
     _Reasoner,
 )
+from chronograph._types import DatalogStats
 from chronograph.rdf import OWL, RDFS, Triple
-
-if TYPE_CHECKING:
-    from chronograph._native import DatalogStats
 
 __all__ = [
     "SKOS",

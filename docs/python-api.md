@@ -944,7 +944,9 @@ def label(snapshot: cg.Snapshot, node: str) -> cg.AttrValue | None:
 ```
 
 `examples/typed_consumer.py` is checked with `mypy --strict` against the installed wheel in CI,
-and `mypy.stubtest` compares the stubs with the compiled module.
+and `mypy.stubtest` compares the stubs with the compiled module. The annotations of the functions,
+methods and properties that are written in Python also resolve at run time
+(`typing.get_type_hints`), with or without NetworkX.
 
 ## Threads and the GIL
 

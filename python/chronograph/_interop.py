@@ -8,20 +8,37 @@ from __future__ import annotations
 
 import os
 import secrets
+import types
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
 from chronograph._native import Graph, Snapshot
-
-if TYPE_CHECKING:
-    import networkx as nx
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
 #: The node type of a NetworkX graph, which ``from_networkx``'s ``node_id`` converts.
 _Node = TypeVar("_Node", bound=Hashable)
+
+
+@runtime_checkable
+class _NetworkXGraph(Protocol[_Node]):
+    """What :func:`from_networkx` needs of a graph."""
+
+    nodes: Any
+    edges: Any
+
+    def is_directed(self) -> bool: ...
+    def is_multigraph(self) -> bool: ...
+
+
+if TYPE_CHECKING:
+    import networkx as nx
+else:
+    # What the annotations mean at run time (typing.get_type_hints): NetworkX is optional, and only
+    # its stubs have generic classes.
+    nx = types.SimpleNamespace(Graph=_NetworkXGraph)
 
 #: Edges per native batch of the importers (read at each call).
 _CHUNK = 1_000_000
@@ -274,6 +291,7 @@ def from_networkx(
     ``MultiGraph`` or ``MultiDiGraph`` becomes a multigraph whose parallel edges keep their keys
     (converted with ``str``).
     """
+    # hasattr, unlike isinstance and the protocol, also finds what a proxy forwards.
     if not all(hasattr(graph, name) for name in ("nodes", "edges", "is_directed", "is_multigraph")):
         raise TypeError(f"graph must be a NetworkX graph, not {type(graph).__name__}")
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
