@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import inspect
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-import api_reference  # noqa: E402
+
+
+def generator() -> Any:
+    """The module, loaded from the checkout's scripts directory."""
+    name = "chronograph_api_reference"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "api_reference.py")
+        assert spec is not None and spec.loader is not None
+        sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules[name])
+    return sys.modules[name]
 
 
 def words(text: str | None) -> list[str]:
@@ -19,6 +30,7 @@ def words(text: str | None) -> list[str]:
 
 class ApiReference(unittest.TestCase):
     def test_every_public_name_has_its_signature_and_description(self) -> None:
+        api_reference = generator()
         for page in api_reference.collect():
             module = importlib.import_module(
                 "chronograph" if page.name == "chronograph" else f"chronograph.{page.name}"
