@@ -244,7 +244,8 @@ assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] =
   floating-point numbers), solutions that `ORDER BY` leaves tied are taken in the order of their terms.
 - **What is an error.** The Recommendation does not allow `MINUS`, `VALUES`, `SERVICE`, `AS` with a
   variable that has a value already, and subqueries that do not return all of these variables. Queries
-  read the data graph, so `FROM` is not allowed either. The optional variables `$shapesGraph` and
+  read the data graph, so `FROM` is not allowed either. `$PATH` can be the predicate of a triple pattern
+  and nothing else, not even the predicate of a triple term. The optional variables `$shapesGraph` and
   `$currentShape` are not supported. All of this, a query that is not valid, a prefix without a
   declaration and values that break the declaration of a parameter are reported when the shapes are
   compiled, with the name of the shape or component.
@@ -405,7 +406,7 @@ assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).re
   the types that nodes gain or lose by it are among the changed triples.
 - **Queries** of a shapes graph read the entailments as well. The SPARQL engine reads snapshots, so an
   update or a validation that has to run a query writes the entailed triples of its version into one
-  first, for itself alone. That costs a pass over all of them.
+  first, for itself alone. That costs a pass over all of them, however small the change is.
 - **Closed shapes** (`sh:closed`) see every entailment: under OWL 2 RL that includes
   `x owl:sameAs x` for every node, which `sh:ignoredProperties` can allow.
 - The reasoner has the graphs that it was made for, so `validator` takes no `graph` with it, and
@@ -565,10 +566,10 @@ check. The comparisons with pyshacl are skipped without it; `scripts/verify.py` 
 
 The Recommendation defines variables with values by inserting a table of the values into every group of
 the query. Queries here run with one plan for all focus nodes instead, so 800 random queries, half of
-them with triple terms, are evaluated both ways for 10 to 14 nodes each. For recursive shapes there is no oracle to ask (pyshacl stops
-after a few rounds of a shape, whatever the nodes, and takes the rest for valid): 150 random sets of
-shapes are compared with a model of the definition, which starts with all nodes and strikes out what
-fails until nothing does.
+them with triple terms, are evaluated both ways for 10 to 14 nodes each. For recursive shapes there is
+no oracle to ask (pyshacl stops after a few rounds of a shape, whatever the nodes, and takes the rest
+for valid): 150 random sets of shapes are compared with a model of the definition, which starts with all
+nodes and strikes out what fails until nothing does.
 
 Randomized version histories are checked against a fresh validation of every version: 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
@@ -597,6 +598,12 @@ patterns and texts.
   the [measurements](performance.md#shacl-validation-05) that is up to about twice the time of a
   constraint of SHACL Core that says the same, fresh and in an update. A change that matches a pattern
   without a [connection](#incremental-validation) to the focus nodes costs as much as a fresh validation.
+- A pattern of a query that is found by its predicate alone, such as `?limits ex:latest ?max`, needs the
+  [index of the snapshot](sparql.md#queries), which is a pass over its triples. So
+  an update that runs the query costs that pass, however small the change is. Start from a term
+  (`ex:limits ex:latest ?max`) or from a connected variable where you can. `work` counts neither this pass
+  nor the one that writes the entailments of a [reasoner](#validating-what-an-ontology-entails) down for
+  queries.
 - Recursive shapes cost an evaluation for every shape and node that the focus node leads to, and
   another one when an assumption about it turns out wrong. They use a queue, not the stack, so ways may
   be long.

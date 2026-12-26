@@ -2351,6 +2351,61 @@ fn queries_read_the_data_graph_and_nothing_else() {
     assert_eq!(subjects(&[None, Some(&g), Some(&h)]), ["a", "c", "e"]);
 }
 
+/// The queries of a validation of entailments see what follows from all graphs of the reasoner, and
+/// neither the other graphs nor the marks that writing entailments down leaves.
+#[test]
+fn queries_read_what_a_reasoner_entails_from_its_graphs() {
+    let shapes = shapes(&format!(
+        "{VOC} ex:S sh:targetClass ex:Person ; sh:sparql ex:Untitled , ex:Marked , ex:Named .
+         ex:Untitled sh:prefixes ex:voc ; sh:select \"\"\"SELECT $this ?value {{ $this ex:teaches ?value .
+           ?value a ex:Course FILTER NOT EXISTS {{ ?value ex:title ?title }} }}\"\"\" .
+         ex:Marked sh:select \"SELECT $this ?value {{ ?value ?says <<( $this ?p ?o )>> }}\" .
+         ex:Named sh:select \"SELECT $this ?value {{ GRAPH ?value {{ $this ?p ?o }} }}\" ."
+    ));
+    let doc = |data: &str| {
+        let onto = "ex:teaches rdfs:domain ex:Person ; rdfs:range ex:Course .";
+        let eve = "ex:eve a ex:Person ; ex:teaches ex:law . ex:law a ex:Course .";
+        format!("{PREFIXES} <urn:onto> {{ {onto} }} <urn:data> {{ {data} }} {eve}")
+    };
+    let mut g = Graph::new_multi(true);
+    let mut commit = |data: &str| {
+        rdf::load_into(&mut g, &doc(data), Format::TriG, &ParseOptions::default()).unwrap();
+        g.commit("")
+    };
+    let first = commit("ex:ann ex:teaches ex:logic , ex:sets . ex:sets ex:title 'Sets' .");
+    let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")]).unwrap();
+    let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    let reasoner = Reasoner::build_on(&first, &graphs, Profile::Rdfs, options).unwrap();
+    let mut v = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic).unwrap();
+    let untitled = |v: &Validator| -> Vec<String> {
+        let of = |r: &ValidationResult| format!("{} {}", r.focus_node(), r.value().unwrap());
+        v.results().iter().map(|r| of(r).replace(EX, "")).collect()
+    };
+    assert_eq!(untitled(&v), ["ann logic"]);
+    check_equal_to_materialized(&v, "first");
+    for (data, expected) in [
+        (
+            "ex:ann ex:teaches ex:logic , ex:sets .",
+            vec!["ann logic", "ann sets"],
+        ),
+        (
+            "ex:ann ex:teaches ex:sets . ex:bob ex:teaches ex:logic . ex:logic ex:title 'Logic' .",
+            vec!["ann sets"],
+        ),
+        ("ex:bob ex:teaches ex:logic .", vec!["bob logic"]),
+    ] {
+        v = v.at(&commit(data)).unwrap();
+        assert_eq!(
+            (v.mode(), untitled(&v)),
+            (
+                UpdateMode::Incremental,
+                expected.iter().map(|s| s.to_string()).collect()
+            )
+        );
+        check_equal_to_materialized(&v, data);
+    }
+}
+
 #[test]
 fn queries_nest_as_deep_as_sparql_allows() {
     // What comes before, what opens a level, the innermost part, what closes a level and what comes
