@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
-use crate::cancel::Compute;
+use crate::cancel::{Compute, Objects};
 use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
@@ -50,8 +50,9 @@ fn tuple_to_py<'py>(py: Python<'py>, t: &[Term]) -> PyResult<Bound<'py, PyTuple>
 }
 
 fn facts_to_py<'py>(py: Python<'py>, facts: &[Vec<Term>]) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
+    let (list, objects) = (PyList::empty(py), Objects::default());
     for f in facts {
+        objects.next(py)?;
         list.append(tuple_to_py(py, f)?)?;
     }
     Ok(list)

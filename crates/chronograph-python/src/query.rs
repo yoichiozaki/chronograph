@@ -8,7 +8,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
 
-use crate::attrs::{to_value, value_to_py};
+use crate::attrs::{to_value, value_to_py_each};
+use crate::cancel::Compute;
 use crate::{PyGraph, exc, to_py_err, type_name};
 
 /// Query parameters from a mapping of `str` names to attribute values (or None).
@@ -55,16 +56,18 @@ pub(crate) fn error(text: &str, e: core::Error) -> PyErr {
     }
 }
 
-/// Result rows as a list of tuples.
+/// Result rows as a list of tuples. `each` is called for every object, and an error of it ends the
+/// conversion.
 pub(crate) fn rows<'py>(
     py: Python<'py>,
     rows: &[Vec<core::Value>],
+    each: &dyn Fn() -> PyResult<()>,
 ) -> PyResult<Bound<'py, PyList>> {
     let out = PyList::empty(py);
     for row in rows {
         let items = row
             .iter()
-            .map(|v| value_to_py(py, v))
+            .map(|v| value_to_py_each(py, v, each))
             .collect::<PyResult<Vec<_>>>()?;
         out.append(PyTuple::new(py, items)?)?;
     }
@@ -83,12 +86,11 @@ fn _execute<'py>(
 ) -> PyResult<(Vec<String>, Bound<'py, PyList>, Bound<'py, PyDict>)> {
     let values = self::params(params)?;
     let owned = text.to_owned();
-    let result = {
-        let mut guard = graph.lock(py)?;
-        let g: &mut core::Graph = &mut guard;
-        py.detach(move || core::execute(g, &owned, &values))
-    }
-    .map_err(|e| error(text, e))?;
+    let result = graph
+        .taken(py, |g| {
+            py.compute(move || core::execute(g, &owned, &values))
+        })?
+        .map_err(|e| error(text, e))?;
     let c = &result.counters;
     let counters = PyDict::new(py);
     counters.set_item("nodes_created", c.nodes_created)?;
@@ -98,7 +100,9 @@ fn _execute<'py>(
     counters.set_item("properties_set", c.properties_set)?;
     counters.set_item("labels_added", c.labels_added)?;
     counters.set_item("labels_removed", c.labels_removed)?;
-    Ok((result.columns, rows(py, &result.rows)?, counters))
+    // The statement is done, so nothing stops the call any more.
+    let rows = rows(py, &result.rows, &|| Ok(()))?;
+    Ok((result.columns, rows, counters))
 }
 
 /// Adds ``_execute`` to the extension module.

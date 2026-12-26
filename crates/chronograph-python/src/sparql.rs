@@ -7,7 +7,7 @@ use core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, Objects, list};
 use crate::{PyGraph, PySnapshot, arg, query::error, to_py_err};
 
 fn invalid(message: String) -> PyErr {
@@ -66,8 +66,9 @@ fn _sparql_query<'py>(
         .map_err(|e| error(text, e))?;
     match result {
         QueryResult::Solutions(sol) => {
-            let rows = PyList::empty(py);
+            let (rows, objects) = (PyList::empty(py), Objects::default());
             for row in sol.rows() {
+                objects.next(py)?;
                 let ids: Vec<Option<String>> = row
                     .iter()
                     .map(|t| t.as_ref().map(Term::to_node_id))
@@ -93,10 +94,7 @@ fn _sparql_query<'py>(
             ],
         ),
         QueryResult::Graph(triples) => {
-            let list = PyList::empty(py);
-            for t in &triples {
-                list.append(triple_ids(t))?;
-            }
+            let list = list(py, triples.iter().map(triple_ids))?;
             PyTuple::new(
                 py,
                 [
@@ -129,12 +127,11 @@ fn _sparql_update(
         max_solutions,
     };
     let owned = text.to_owned();
-    let stats = {
-        let mut guard = graph.lock(py)?;
-        let g: &mut core::Graph = &mut guard;
-        py.detach(move || sparql::update(g, &owned, &options))
-    }
-    .map_err(|e| error(text, e))?;
+    let stats = graph
+        .taken(py, |g| {
+            py.compute(move || sparql::update(g, &owned, &options))
+        })?
+        .map_err(|e| error(text, e))?;
     Ok((stats.operations, stats.deleted, stats.inserted))
 }
 

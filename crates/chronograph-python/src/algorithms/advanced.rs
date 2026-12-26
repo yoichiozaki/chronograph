@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, refs};
-use crate::cancel::Compute;
+use crate::cancel::{Compute, items};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 /// `(key, value)` pairs of any mapping (a `dict` or an object with `items()`), in its order.
@@ -16,14 +16,13 @@ pub(super) fn mapping_pairs<'py>(
     obj: &Bound<'py, PyAny>,
     what: &str,
 ) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-    let items = match obj.cast::<PyDict>() {
+    let pairs = match obj.cast::<PyDict>() {
         Ok(d) => d.items().into_any(),
         Err(_) => obj
             .call_method0("items")
             .map_err(|_| PyTypeError::new_err(format!("{what} must be a mapping")))?,
     };
-    items
-        .try_iter()?
+    items(&pairs)?
         .map(|item| {
             let item = item?;
             Ok((item.get_item(0)?, item.get_item(1)?))

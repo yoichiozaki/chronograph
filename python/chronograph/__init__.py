@@ -28,7 +28,8 @@ Commit order is discrete version history, not real-world time. Nodes and edges c
 versioned attributes (``g.add_node("a", {"kind": "user"})``, ``snapshot.node_attrs("a")``)
 that diffs, merges, histories and serialization include. Every error raised for an invalid
 operation is a :class:`ChronographError` (see ``chronograph._errors`` for the hierarchy) and
-leaves all objects unchanged.
+leaves all objects unchanged. Ctrl+C stops native calls, and :class:`cancellation` does so after a
+timeout or from another thread.
 """
 
 from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
@@ -38,6 +39,8 @@ from chronograph._errors import (
     AttributeNotFoundError,
     ChronographError,
     CommitNotFoundError,
+    ComputationCancelledError,
+    ComputationTimeoutError,
     Conflict,
     ConvergenceError,
     DuplicateAttributeError,
@@ -77,6 +80,7 @@ from chronograph._execute import ExecuteResult, UpdateCounters, execute
 from chronograph._interop import from_edges, from_networkx, load, save, to_networkx
 from chronograph._native import (
     SNAPSHOT_FORMAT_VERSION,
+    CancellationToken,
     CommitInfo,
     Components,
     CoreNumbers,
@@ -103,6 +107,7 @@ from chronograph._native import (
     articulation_points,
     bfs,
     bridges,
+    cancellation,
     common_ancestor,
     connectivity,
     core_numbers,
@@ -138,10 +143,13 @@ __all__ = [
     "AttrInput",
     "AttrValue",
     "AttributeNotFoundError",
+    "CancellationToken",
     "ChronographError",
     "CommitInfo",
     "CommitNotFoundError",
     "Components",
+    "ComputationCancelledError",
+    "ComputationTimeoutError",
     "Conflict",
     "ConvergenceError",
     "CoreNumbers",
@@ -208,6 +216,7 @@ __all__ = [
     "articulation_points",
     "bfs",
     "bridges",
+    "cancellation",
     "common_ancestor",
     "connectivity",
     "core_numbers",

@@ -4,7 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, changes_to_dict, check_id, parse_policy};
 
 fn dominator_stats<'py>(py: Python<'py>, s: &core::DominatorStats) -> PyResult<Bound<'py, PyDict>> {
@@ -103,11 +103,7 @@ impl PyDominators {
     fn tree<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let me = self.inner.clone();
         let pairs = py.compute(move || me.tree())?;
-        let d = PyDict::new(py);
-        for (n, idom) in &pairs {
-            d.set_item(&**n, &**idom)?;
-        }
-        Ok(d)
+        dict(py, pairs.iter().map(|(n, idom)| (&**n, &**idom)))
     }
 
     /// The same index with another update policy for future at() calls. O(1).

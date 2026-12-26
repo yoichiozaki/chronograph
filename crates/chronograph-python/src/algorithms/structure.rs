@@ -12,7 +12,7 @@ use super::advanced::mapping_pairs;
 use super::{
     Out, ToPy, dict_items, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result,
 };
-use crate::cancel::Compute;
+use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, extract_pair};
 
 macro_rules! plain {
@@ -359,7 +359,7 @@ fn numeric_assortativity_coefficient(
         map.insert(check_id(&k, "node")?, arg::read(&v, &"a value in values")?);
     }
     let g = snapshot.inner.clone();
-    Ok(py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))?)
+    py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))
 }
 
 /// Attribute assortativity of the categorical node ``labels`` (a mapping from node to any
@@ -384,8 +384,7 @@ fn attribute_assortativity_coefficient(
         map.insert(check_id(&k, "node")?, id);
     }
     let g = snapshot.inner.clone();
-    Ok(py
-        .compute(move || alg::attribute_assortativity_coefficient(&g, |id| map.get(id).copied()))?)
+    py.compute(move || alg::attribute_assortativity_coefficient(&g, |id| map.get(id).copied()))
 }
 
 plain!(
@@ -552,10 +551,7 @@ fn all_pairs_lowest_common_ancestor<'py>(
     let found = py
         .compute(move || alg::all_pairs_lowest_common_ancestor(&g, &pair_refs(&p)))
         .py()?;
-    let d = PyDict::new(py);
-    for ((u, v), w) in &found {
-        d.set_item((&**u, &**v), &**w)?;
-    }
+    let d = dict(py, found.iter().map(|((u, v), w)| ((&**u, &**v), &**w)))?;
     Ok(d.into_any())
 }
 
@@ -733,7 +729,7 @@ fn is_simple_path(
 ) -> PyResult<bool> {
     let g = snapshot.inner.clone();
     let v = ids(nodes, "nodes")?;
-    Ok(py.compute(move || alg::is_simple_path(&g, &refs(&v)))?)
+    py.compute(move || alg::is_simple_path(&g, &refs(&v)))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,12 +1,13 @@
 //! Bindings of the incremental whole-graph measures: ``PageRankIndex`` and ``LocalIndex``.
 
 use chronograph_core as core;
+use core::cancel::shield;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
-use crate::cancel::Compute;
+use crate::cancel::{Compute, Objects, dict};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, to_py_err};
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
@@ -35,11 +36,8 @@ impl PyPageRankIndex {
 
     /// ``{node: score}`` for every node, in ID order.
     fn scores<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let out = PyDict::new(py);
-        for (id, x) in self.inner.scores() {
-            out.set_item(&*id, x)?;
-        }
-        Ok(out)
+        let scores = py.compute(|| self.inner.scores())?;
+        dict(py, scores.iter().map(|(id, x)| (&**id, *x)))
     }
 
     /// Guaranteed bound on the L1 distance of the scores from the exact PageRank, at most
@@ -159,9 +157,7 @@ fn call(
     snapshot: &Py<PySnapshot>,
     node: &str,
 ) -> Result<core::Value, Failure> {
-    let out = function
-        .bind(py)
-        .call1((snapshot.clone_ref(py), node))
+    let out = shield(|| function.bind(py).call1((snapshot.clone_ref(py), node)))
         .map_err(Failure::Python)?;
     let value = to_value(&out, 0).map_err(Failure::Python)?;
     if value.depth() > core::MAX_VALUE_DEPTH {
@@ -191,11 +187,9 @@ impl PyLocalIndex {
                 inner: target.inner.clone(),
             },
         )?;
-        let inner = self
-            .inner
-            .at(&target.inner, |_, node| {
-                call(py, &self.function, &view, node)
-            })
+        let value = |_: &core::Snapshot, node: &str| call(py, &self.function, &view, node);
+        let inner = py
+            .compute_attached(|| self.inner.at(&target.inner, value))?
             .map_err(raise)?;
         Ok(PyLocalIndex {
             inner,
@@ -212,8 +206,9 @@ impl PyLocalIndex {
         other: PyRef<'_, PyLocalIndex>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let d = PyDict::new(py);
+        let (d, objects) = (PyDict::new(py), Objects::default());
         for (node, old, new) in py.compute(move || a.diff(&b)).py()? {
+            objects.next(py)?;
             d.set_item(&*node, (value_to_py(py, &old)?, value_to_py(py, &new)?))?;
         }
         Ok(d)
@@ -230,8 +225,9 @@ impl PyLocalIndex {
 
     /// ``{node: value}`` for every node, in ID order.
     fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let out = PyDict::new(py);
-        for (id, v) in self.inner.values() {
+        let (out, objects) = (PyDict::new(py), Objects::default());
+        for (id, v) in py.compute(|| self.inner.values())? {
+            objects.next(py)?;
             out.set_item(&*id, value_to_py(py, &v)?)?;
         }
         Ok(out)
@@ -334,9 +330,9 @@ pub(crate) fn local_index(
             inner: snapshot.inner.clone(),
         },
     )?;
-    let inner = core::LocalIndex::build(&snapshot.inner, radius, |_, node| {
-        call(py, &function, &view, node)
-    })
-    .map_err(raise)?;
+    let value = |_: &core::Snapshot, node: &str| call(py, &function, &view, node);
+    let inner = py
+        .compute_attached(|| core::LocalIndex::build(&snapshot.inner, radius, value))?
+        .map_err(raise)?;
     Ok(PyLocalIndex { inner, function })
 }

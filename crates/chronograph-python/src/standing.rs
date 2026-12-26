@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::attrs::value_to_py;
-use crate::cancel::Compute;
+use crate::cancel::{Compute, Objects};
 use crate::{PySnapshot, parse_policy, query};
 
 fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
@@ -31,11 +31,9 @@ fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>
 type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
 
 fn changes<'py>(py: Python<'py>, c: &QueryChanges) -> PyResult<Changes<'py>> {
-    Ok((
-        c.version_id.to_string(),
-        query::rows(py, &c.added)?,
-        query::rows(py, &c.removed)?,
-    ))
+    let objects = Objects::default();
+    let rows = |rows| query::rows(py, rows, &|| objects.next(py));
+    Ok((c.version_id.to_string(), rows(&c.added)?, rows(&c.removed)?))
 }
 
 /// A query maintained across versions (wrapped by ``chronograph.StandingQuery``).
@@ -67,7 +65,9 @@ impl PyStandingQuery {
             .iter()
             .flatten()
             .any(|v| matches!(v, core::Value::List(_) | core::Value::Map(_)));
-        Ok((query::rows(py, &result.rows)?, !containers))
+        let objects = Objects::default();
+        let rows = query::rows(py, &result.rows, &|| objects.next(py))?;
+        Ok((rows, !containers))
     }
 
     /// Number of rows of the result.

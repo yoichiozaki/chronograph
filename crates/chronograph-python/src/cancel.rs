@@ -6,11 +6,13 @@
 //! blocks around the call stop them. Edits and commits, which finish once they have begun, only
 //! detach.
 //!
-//! The blocks are in a context variable, so they hold for the code of an asyncio task and for
-//! `asyncio.to_thread`, and not for other tasks and threads.
+//! The innermost block is in a context variable, so blocks hold for the code of an asyncio task and
+//! for `asyncio.to_thread`, and not for other tasks and threads. A context is copied, for example
+//! when a task starts, and can be left in another order than it was entered (generators): a block
+//! that has been left stays in such a context, but it does not count any more.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use chronograph_core as core;
@@ -23,7 +25,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::{arg, exc, to_py_err};
 
 /// How long a computation in the main thread goes on before it looks for signals (again).
-const PAUSE: Duration = Duration::from_millis(50);
+pub(crate) const PAUSE: Duration = Duration::from_millis(50);
 /// Objects converted before the next look for signals and tokens: well below a millisecond.
 const OBJECTS: usize = 1024;
 
@@ -33,8 +35,8 @@ static BLOCK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 thread_local! {
     /// The exception that a signal handler has raised during the computation of this thread.
     static RAISED: RefCell<Option<PyErr>> = const { RefCell::new(None) };
-    /// Whether this is the main thread of the process with this ID (a fork makes another thread
-    /// the main one).
+    /// Whether this is the main thread of the process with this ID (after a fork, it is the one
+    /// that forked).
     static MAIN: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
 }
 
@@ -52,43 +54,105 @@ fn handles_signals(py: Python<'_>) -> PyResult<bool> {
     Ok(main)
 }
 
-/// The token of the innermost block around the running code.
-fn block(py: Python<'_>) -> PyResult<Option<Py<PyCancellationToken>>> {
-    match BLOCK.get(py) {
-        None => Ok(None),
-        Some(block) => {
-            let token = block.bind(py).call_method0("get")?;
-            Ok(token.extract::<Option<Py<PyCancellationToken>>>()?)
+/// What a token stands for, and with it a block.
+struct Link {
+    own: CancelToken,
+    /// Those of the token that the block was given.
+    given: Vec<CancelToken>,
+    /// The block around it.
+    outer: Option<Arc<Link>>,
+    /// Once the block has been left, what the token stands for: what had stopped the block, or else
+    /// `own`, whose time does not count any more.
+    left: OnceLock<CancelToken>,
+}
+
+impl Link {
+    fn new(own: CancelToken, given: Vec<CancelToken>, outer: Option<Arc<Link>>) -> Arc<Link> {
+        Arc::new(Link {
+            own,
+            given,
+            outer,
+            left: OnceLock::new(),
+        })
+    }
+
+    /// The tokens that stop a call under this one, the outermost first.
+    fn tokens(&self) -> Vec<CancelToken> {
+        if let Some(token) = self.left.get() {
+            return vec![token.clone()];
+        }
+        let mut tokens = Vec::new();
+        let mut next = Some(self);
+        while let Some(link) = next {
+            if link.left.get().is_none() {
+                tokens.push(link.own.clone());
+                tokens.extend(link.given.iter().rev().cloned());
+            }
+            next = link.outer.as_deref();
+        }
+        tokens.reverse();
+        tokens
+    }
+
+    /// The first one of the tokens that is cancelled.
+    fn stopped(&self) -> Option<CancelToken> {
+        self.tokens().into_iter().find(CancelToken::is_cancelled)
+    }
+
+    /// Ends the block.
+    fn leave(&self) {
+        let token = self.stopped().unwrap_or_else(|| {
+            self.own.clear_deadline();
+            self.own.clone()
+        });
+        let _ = self.left.set(token);
+    }
+}
+
+impl Drop for Link {
+    /// Lets go of the blocks around it one at a time, however many there are.
+    fn drop(&mut self) {
+        let mut next = self.outer.take();
+        while let Some(mut link) = next.and_then(Arc::into_inner) {
+            next = link.outer.take();
         }
     }
+}
+
+/// The innermost block around the running code that has not been left.
+fn block(py: Python<'_>) -> PyResult<Option<Arc<Link>>> {
+    let mut next = innermost(py)?;
+    while let Some(link) = &next
+        && link.left.get().is_some()
+    {
+        next = link.outer.clone();
+    }
+    Ok(next)
+}
+
+/// The block in the context variable.
+fn innermost(py: Python<'_>) -> PyResult<Option<Arc<Link>>> {
+    let Some(variable) = BLOCK.get(py) else {
+        return Ok(None);
+    };
+    let token = variable.bind(py).call_method0("get")?;
+    if token.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(
+        token.cast::<PyCancellationToken>()?.get().link.clone(),
+    ))
 }
 
 /// Handles signals, and stops if a token of the blocks around the running code is cancelled.
 pub(crate) fn check(py: Python<'_>) -> PyResult<()> {
     py.check_signals()?;
-    match block(py)? {
-        Some(token) => token.get().check(),
+    match block(py)?.and_then(|block| block.stopped()) {
         None => Ok(()),
+        Some(token) => Err(to_py_err(core::Error::Cancelled {
+            timed_out: token.is_timed_out(),
+        })),
     }
-}
-
-/// Calls `f` under the tokens, the first one outermost, and with a question if `main`.
-fn under<T>(tokens: &[CancelToken], main: bool, f: impl FnOnce() -> T) -> core::Result<T> {
-    fn go(tokens: &[CancelToken], f: &mut dyn FnMut()) -> core::Result<()> {
-        match tokens {
-            [] => f(),
-            [token, inner @ ..] => return cancel::run(token, || go(inner, f))?,
-        }
-        Ok(())
-    }
-    let (mut f, mut out) = (Some(f), None);
-    let mut call = || out = f.take().map(|f| f());
-    if main {
-        cancel::run_while(&CancelToken::new(), PAUSE, ask, || go(tokens, &mut call))??;
-    } else {
-        go(tokens, &mut call)?;
-    }
-    Ok(out.expect("the closure was called"))
 }
 
 /// Lets the interpreter handle signals; whether the computation may go on.
@@ -100,6 +164,11 @@ fn ask() -> bool {
             false
         }
     })
+}
+
+/// What stopped a computation: an exception of a signal handler, or else a token.
+fn reason(e: core::Error) -> PyErr {
+    RAISED.take().unwrap_or_else(|| to_py_err(e))
 }
 
 pub(crate) trait Compute {
@@ -115,24 +184,20 @@ pub(crate) trait Compute {
 
 impl Compute for Python<'_> {
     fn compute<T: Send>(self, f: impl FnOnce() -> T + Send) -> PyResult<T> {
-        let (block, main) = (block(self)?, handles_signals(self)?);
-        let tokens = block.as_ref().map_or(&[][..], |token| &token.get().tokens);
+        let tokens = block(self)?.map_or_else(Vec::new, |block| block.tokens());
+        let main = handles_signals(self)?;
         if tokens.is_empty() && !main {
             return Ok(self.detach(f));
         }
-        self.detach(|| under(tokens, main, f)).map_err(stopped)
+        self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
+            .map_err(reason)
     }
 
     fn compute_attached<T>(self, f: impl FnOnce() -> T) -> PyResult<T> {
-        let (block, main) = (block(self)?, handles_signals(self)?);
-        let tokens = block.as_ref().map_or(&[][..], |token| &token.get().tokens);
-        under(tokens, main, f).map_err(stopped)
+        let tokens = block(self)?.map_or_else(Vec::new, |block| block.tokens());
+        let main = handles_signals(self)?;
+        cancel::run_while(&tokens, PAUSE, move || !main || ask(), f).map_err(reason)
     }
-}
-
-/// What stopped a computation: an exception of a signal handler, or else a token.
-fn stopped(e: core::Error) -> PyErr {
-    RAISED.take().unwrap_or_else(|| to_py_err(e))
 }
 
 /// A list of `items`, with a [`check`] now and then.
@@ -149,7 +214,7 @@ pub(crate) fn dict<'py, K: IntoPyObject<'py>, V: IntoPyObject<'py>>(
     py: Python<'py>,
     items: impl IntoIterator<Item = (K, V)>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (dict, mut objects) = (PyDict::new(py), Objects::default());
+    let (dict, objects) = (PyDict::new(py), Objects::default());
     for (key, value) in items {
         objects.next(py)?;
         dict.set_item(key, value)?;
@@ -173,15 +238,26 @@ impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Checked<T> {
     }
 }
 
+/// The items of an iterable, with a [`check`] now and then.
+pub(crate) fn items<'py>(
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>>> {
+    let (py, objects) = (obj.py(), Objects::default());
+    Ok(obj.try_iter()?.map(move |item| {
+        objects.next(py)?;
+        item
+    }))
+}
+
 /// Counts the objects of a loop that converts them, for a [`check`] now and then.
 #[derive(Default)]
-pub(crate) struct Objects(usize);
+pub(crate) struct Objects(Cell<usize>);
 
 impl Objects {
     #[inline]
-    pub(crate) fn next(&mut self, py: Python<'_>) -> PyResult<()> {
-        self.0 += 1;
-        if self.0.is_multiple_of(OBJECTS) {
+    pub(crate) fn next(&self, py: Python<'_>) -> PyResult<()> {
+        self.0.set(self.0.get() + 1);
+        if self.0.get().is_multiple_of(OBJECTS) {
             check(py)?;
         }
         Ok(())
@@ -203,34 +279,13 @@ fn token(timeout: Option<f64>) -> PyResult<CancelToken> {
         .map_or_else(|_| CancelToken::new(), CancelToken::with_timeout))
 }
 
-/// Stops native work, by hand or when its time is up. ``with cancellation(token):`` makes it hold
-/// for the calls in the block, and ``cancel()`` stops them, from any thread; the same token can be
-/// used in any number of threads and blocks. With ``timeout`` (seconds, from now on) it is
-/// cancelled by itself. It cannot be reset: calls that start under a cancelled token fail at once.
+/// A switch that stops native calls, by hand or when its time is up. ``with cancellation(token):``
+/// makes it hold for the calls in the block, in any number of blocks and threads, and
+/// ``cancel()`` stops them, from any thread. With ``timeout`` (seconds, from now on) it is
+/// cancelled by itself. It cannot be reset: calls under a cancelled token fail at once.
 #[pyclass(name = "CancellationToken", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyCancellationToken {
-    /// Those whose cancellation is one of this token, and at the end its own.
-    tokens: Vec<CancelToken>,
-}
-
-impl PyCancellationToken {
-    fn own(&self) -> &CancelToken {
-        self.tokens.last().expect("a token has one of its own")
-    }
-
-    /// The token that says what this one is: its own, unless another one was cancelled before.
-    fn fired(&self) -> Option<&CancelToken> {
-        self.tokens.iter().rev().find(|token| token.is_cancelled())
-    }
-
-    fn check(&self) -> PyResult<()> {
-        match self.fired() {
-            None => Ok(()),
-            Some(token) => Err(to_py_err(core::Error::Cancelled {
-                timed_out: token.is_timed_out(),
-            })),
-        }
-    }
+    link: Arc<Link>,
 }
 
 #[pymethods]
@@ -238,65 +293,68 @@ impl PyCancellationToken {
     #[new]
     #[pyo3(signature = (timeout = None))]
     fn new(#[pyo3(from_py_with = arg::timeout)] timeout: Option<f64>) -> PyResult<Self> {
-        Ok(PyCancellationToken {
-            tokens: vec![token(timeout)?],
-        })
+        let link = Link::new(token(timeout)?, Vec::new(), None);
+        Ok(PyCancellationToken { link })
     }
 
     /// Stops the native calls that run under this token, and all that will. Returns at once; the
     /// calls raise ComputationCancelledError when they have stopped.
     fn cancel(&self) {
-        self.own().cancel();
+        self.link.own.cancel();
     }
 
-    /// Whether the token is cancelled, by hand or because its time is up.
+    /// Whether the token is cancelled, by hand or because its time is up. The token of a block also
+    /// is while one of those around the block is. The time of a block ends with it: afterwards, only
+    /// ``cancel()`` cancels its token.
     #[getter]
     fn cancelled(&self) -> bool {
-        self.fired().is_some()
+        self.link.stopped().is_some()
     }
 
     /// Whether the token is cancelled because its time is up.
     #[getter]
     fn timed_out(&self) -> bool {
-        self.fired().is_some_and(CancelToken::is_timed_out)
+        self.link
+            .stopped()
+            .is_some_and(|token| token.is_timed_out())
     }
 
-    fn __repr__(&self) -> String {
-        let state = match (self.cancelled(), self.timed_out()) {
-            (false, _) => "open",
-            (_, true) => "timed out",
-            (_, false) => "cancelled",
-        };
-        format!("CancellationToken({state})")
+    fn __repr__(&self) -> &'static str {
+        match self.link.stopped().map(|token| token.is_timed_out()) {
+            None => "<CancellationToken: open>",
+            Some(true) => "<CancellationToken: timed out>",
+            Some(false) => "<CancellationToken: cancelled>",
+        }
     }
 }
 
-/// A block whose native calls can be stopped: when ``timeout`` seconds have passed since the block
-/// was entered, when ``token`` is cancelled, or when the token that ``with`` returns is, which is one
+/// A block whose native calls can be stopped: when ``timeout`` seconds have passed since it was
+/// entered, when ``token`` is cancelled, or when the token that ``with`` returns is, which is one
 /// for this block alone::
 ///
 ///     with chronograph.cancellation(timeout=2.0):
 ///         scores = chronograph.algorithms.betweenness_centrality(snapshot)
 ///
 /// The call that is stopped raises ComputationTimeoutError (also a TimeoutError) or
-/// ComputationCancelledError, and gives no partial result; all graphs, snapshots and indexes are as
-/// before it. Later calls in the block fail at once. Edits and commits are not stopped, and neither
-/// is Python code.
+/// ComputationCancelledError. It gives no partial result, and all graphs, snapshots and indexes are
+/// as before it. Later calls in the block fail at once. Edits and commits are not stopped, and
+/// neither is Python code.
 ///
-/// The block holds for the code that runs in it, with the functions it calls, the asyncio task it
-/// is in and ``asyncio.to_thread``. Other threads need a block of their own, with the same token.
-/// Blocks nest: a call stops for each of those around it.
+/// The block holds for the code that runs in it: for the functions it calls, in the asyncio task it
+/// is in (and tasks started there, until the block has been left), and with
+/// ``asyncio.to_thread``. Other threads need a block of their own, with the same token. Blocks
+/// nest: a call stops for each of those around it.
 #[pyclass(name = "cancellation", module = "chronograph", frozen)]
 pub(crate) struct PyCancellation {
     token: Option<Py<PyCancellationToken>>,
     timeout: Option<f64>,
-    /// What gives the context variable the value from before the block, while the block runs.
-    entered: Mutex<Option<Py<PyAny>>>,
+    /// While the block runs.
+    link: Mutex<Option<Arc<Link>>>,
 }
 
 impl PyCancellation {
-    fn entered(&self) -> std::sync::MutexGuard<'_, Option<Py<PyAny>>> {
-        self.entered.lock().unwrap_or_else(|e| e.into_inner())
+    fn link(&self) -> MutexGuard<'_, Option<Arc<Link>>> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -312,34 +370,31 @@ impl PyCancellation {
         Ok(PyCancellation {
             token,
             timeout,
-            entered: Mutex::new(None),
+            link: Mutex::new(None),
         })
     }
 
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyCancellationToken>> {
         let variable = BLOCK.get_or_try_init(py, || {
-            let none = PyDict::new(py);
-            none.set_item("default", py.None())?;
             let class = py.import("contextvars")?.getattr("ContextVar")?;
-            let variable = class.call(("chronograph.cancellation",), Some(&none))?;
+            let default = dict(py, [("default", py.None())])?;
+            let variable = class.call(("chronograph.cancellation",), Some(&default))?;
             Ok::<_, PyErr>(variable.unbind())
         })?;
-        let mut tokens = Vec::new();
-        for token in [block(py)?.as_ref(), self.token.as_ref()]
-            .into_iter()
-            .flatten()
+        let given = self.token.as_ref().map(|token| token.get().link.tokens());
+        let own = token(self.timeout)?;
+        let link = Link::new(own, given.unwrap_or_default(), block(py)?);
         {
-            tokens.extend_from_slice(&token.get().tokens);
+            let mut entered = self.link();
+            if entered.is_some() {
+                return Err(PyRuntimeError::new_err(
+                    "this cancellation block is entered already",
+                ));
+            }
+            *entered = Some(link.clone());
         }
-        tokens.push(token(self.timeout)?);
-        let token = Py::new(py, PyCancellationToken { tokens })?;
-        if self.entered().is_some() {
-            return Err(PyRuntimeError::new_err(
-                "this cancellation block is entered already",
-            ));
-        }
-        let before = variable.bind(py).call_method1("set", (&token,))?.unbind();
-        *self.entered() = Some(before);
+        let token = Py::new(py, PyCancellationToken { link })?;
+        variable.bind(py).call_method1("set", (&token,))?;
         Ok(token)
     }
 
@@ -350,12 +405,20 @@ impl PyCancellation {
         exc_type: &Bound<'_, PyAny>,
         exc_value: &Bound<'_, PyAny>,
         traceback: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
+    ) -> PyResult<()> {
         let _ = (exc_type, exc_value, traceback);
-        let before = self.entered().take();
-        if let (Some(before), Some(variable)) = (before, BLOCK.get(py)) {
-            variable.bind(py).call_method1("reset", (before,))?;
+        let link = self.link().take();
+        let Some(link) = link else { return Ok(()) };
+        link.leave();
+        if let Some(variable) = BLOCK.get(py)
+            && innermost(py)?.is_some_and(|innermost| Arc::ptr_eq(&innermost, &link))
+        {
+            let outer = link.outer.clone();
+            let outer = outer.map(|link| Py::new(py, PyCancellationToken { link }));
+            variable
+                .bind(py)
+                .call_method1("set", (outer.transpose()?,))?;
         }
-        Ok(false)
+        Ok(())
     }
 }

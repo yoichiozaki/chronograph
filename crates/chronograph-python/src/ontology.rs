@@ -10,9 +10,9 @@ use core::ontology::{
     RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, list};
 use crate::datalog::datalog_stats;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, to_py_err};
@@ -106,23 +106,23 @@ impl PyReasoner {
         datalog_stats(py, self.inner.stats())
     }
 
-    fn triples(&self, py: Python<'_>) -> PyResult<Vec<Triple>> {
+    fn triples<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.triples())
+        list(py, py.compute(move || me.triples())?)
     }
 
-    fn inferred(&self, py: Python<'_>) -> PyResult<Vec<Triple>> {
+    fn inferred<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.inferred())
+        list(py, py.compute(move || me.inferred())?)
     }
 
     fn contains(&self, s: &str, p: &str, o: &str) -> bool {
         self.inner.contains(s, p, o)
     }
 
-    fn classes(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+    fn classes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.classes())
+        list(py, py.compute(move || me.classes())?)
     }
 
     fn is_subclass(&self, a: &str, b: &str) -> bool {
@@ -134,28 +134,31 @@ impl PyReasoner {
         py.compute(move || me.superclasses(&c))
     }
 
-    fn subsumptions(&self, py: Python<'_>) -> PyResult<Vec<(String, String)>> {
+    fn subsumptions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.subsumptions())
+        list(py, py.compute(move || me.subsumptions())?)
     }
 
-    fn equivalent_classes(&self, py: Python<'_>) -> PyResult<Vec<Vec<String>>> {
+    fn equivalent_classes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.equivalent_classes())
+        list(py, py.compute(move || me.equivalent_classes())?)
     }
 
-    fn unsatisfiable_classes(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+    fn unsatisfiable_classes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.unsatisfiable_classes())
+        list(py, py.compute(move || me.unsatisfiable_classes())?)
     }
 
     fn is_unsatisfiable(&self, c: &str) -> bool {
         self.inner.is_unsatisfiable(c)
     }
 
-    fn inconsistencies(&self, py: Python<'_>) -> PyResult<Vec<(String, Vec<String>)>> {
+    fn inconsistencies<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || inconsistency_tuples(me.inconsistencies()))
+        list(
+            py,
+            py.compute(move || inconsistency_tuples(me.inconsistencies()))?,
+        )
     }
 
     /// ``(version_id, added, removed)`` from this version to ``other``.

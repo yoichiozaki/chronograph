@@ -113,8 +113,10 @@ struct Switch {
 }
 
 const OPEN: u8 = 0;
-const CANCELLED: u8 = 1;
-const TIMED_OUT: u8 = 2;
+/// Open, and the deadline does not count any more.
+const UNTIMED: u8 = 1;
+const CANCELLED: u8 = 2;
+const TIMED_OUT: u8 = 3;
 
 impl CancelToken {
     /// A token that only [`CancelToken::cancel`] cancels.
@@ -152,6 +154,14 @@ impl CancelToken {
         }
     }
 
+    /// From now on, only [`CancelToken::cancel`] cancels the token. If it is cancelled already, it
+    /// stays so.
+    pub fn clear_deadline(&self) {
+        if self.stopped(Instant::now).is_none() {
+            self.switch(UNTIMED);
+        }
+    }
+
     /// Whether the token is cancelled, by hand or because its time is up.
     pub fn is_cancelled(&self) -> bool {
         self.stopped(Instant::now).is_some()
@@ -170,16 +180,21 @@ impl CancelToken {
             }
             state => state,
         };
-        (state != OPEN).then_some(state == TIMED_OUT)
+        (state > UNTIMED).then_some(state == TIMED_OUT)
     }
 
-    /// Puts an open token into `state`; the state it is in then.
-    fn switch(&self, state: u8) -> u8 {
-        let old = self
-            .0
-            .state
-            .compare_exchange(OPEN, state, Memory::AcqRel, Memory::Acquire);
-        old.map_or_else(|other| other, |_| state)
+    /// Puts an open token into state `to`, but no untimed one into [`TIMED_OUT`]; the state it is in
+    /// then.
+    fn switch(&self, to: u8) -> u8 {
+        let (success, failure) = (Memory::AcqRel, Memory::Acquire);
+        let mut state = self.0.state.load(failure);
+        while state == OPEN || state == UNTIMED && to != TIMED_OUT {
+            match self.0.state.compare_exchange(state, to, success, failure) {
+                Ok(_) => return to,
+                Err(now) => state = now,
+            }
+        }
+        state
     }
 }
 

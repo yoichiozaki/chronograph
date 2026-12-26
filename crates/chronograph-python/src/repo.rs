@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::Remote;
+use core::cancel::shield;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, list};
 use crate::{IntoPyResult, PyGraph, PySnapshot, arg, to_py_err, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
@@ -271,7 +272,7 @@ impl PyRepository {
             return Ok(false);
         };
         let repo = &self.inner;
-        Ok(py.compute(move || repo.contains(id))?)
+        py.compute(move || repo.contains(id))
     }
 
     /// Stores every commit of ``snapshot``'s history that is not stored yet, with those of the
@@ -299,19 +300,17 @@ impl PyRepository {
     /// The commits of ``commit_id``'s history, oldest first: every commit once and after those it
     /// builds on. For a merge that is the history of its parent, then what the merge brought in,
     /// then the merge.
-    fn log(&self, py: Python<'_>, commit_id: &str) -> PyResult<Vec<PyCommitInfo>> {
+    fn log<'py>(&self, py: Python<'py>, commit_id: &str) -> PyResult<Bound<'py, PyList>> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let commits = py.compute(move || repo.log(id)).py()?;
-        Ok(commits
-            .into_iter()
-            .map(|c| PyCommitInfo {
-                commit_id: c.id.to_string(),
-                parent: c.parent.map(|p| p.to_string()),
-                merged: c.merged.map(|m| m.to_string()),
-                message: c.message,
-                timestamp: c.timestamp,
-            })
-            .collect())
+        let info = |c: core::CommitInfo| PyCommitInfo {
+            commit_id: c.id.to_string(),
+            parent: c.parent.map(|p| p.to_string()),
+            merged: c.merged.map(|m| m.to_string()),
+            message: c.message,
+            timestamp: c.timestamp,
+        };
+        list(py, commits.into_iter().map(info))
     }
 
     /// Whether the history of commit ``descendant`` holds commit ``ancestor``: whether they are
@@ -403,21 +402,20 @@ impl PyRepository {
     /// neither descends from the tip nor has merged it. Returns the published version.
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
-        let result = py.detach(|| {
-            repo.update(name, |tip| {
-                Python::attach(|py| {
-                    let arg = tip.map(|t| PySnapshot { inner: t.clone() });
-                    let out = edit.bind(py).call1((arg,)).map_err(UpdateFailure::Python)?;
-                    match out.cast::<PySnapshot>() {
-                        Ok(snap) => Ok(snap.get().inner.clone()),
-                        Err(_) => Err(UpdateFailure::Python(PyTypeError::new_err(format!(
-                            "the update function must return a Snapshot, not {}",
-                            type_name(&out)
-                        )))),
-                    }
-                })
+        let edit = |tip: Option<&core::Snapshot>| {
+            Python::attach(|py| {
+                let arg = tip.map(|t| PySnapshot { inner: t.clone() });
+                let out = edit.bind(py).call1((arg,)).map_err(UpdateFailure::Python)?;
+                match out.cast::<PySnapshot>() {
+                    Ok(snap) => Ok(snap.get().inner.clone()),
+                    Err(_) => Err(UpdateFailure::Python(PyTypeError::new_err(format!(
+                        "the update function must return a Snapshot, not {}",
+                        type_name(&out)
+                    )))),
+                }
             })
-        });
+        };
+        let result = py.compute(|| repo.update(name, |tip| shield(|| edit(tip))))?;
         match result {
             Ok(inner) => Ok(PySnapshot { inner }),
             Err(UpdateFailure::Core(e)) => Err(to_py_err(e)),
@@ -977,10 +975,8 @@ impl PyTransaction {
         }
         let repo = &self.repo.get().inner;
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
-        let mut guard = graph.get().lock(py)?;
-        let workspace: &mut core::Graph = &mut guard;
-        let published = py
-            .detach(move || -> core::Result<Option<core::Snapshot>> {
+        let publish = |workspace: &mut core::Graph| {
+            py.compute(move || -> core::Result<Option<core::Snapshot>> {
                 // A new ref whose block neither edited nor committed: nothing to publish.
                 if base.is_none()
                     && workspace.parent_id().is_none()
@@ -1002,8 +998,9 @@ impl PyTransaction {
                         .map(Some),
                 }
             })
-            .py()?;
-        self.state = TxState::Committed(published);
+            .py()
+        };
+        self.state = TxState::Committed(graph.get().taken(py, publish)?);
         Ok(false)
     }
 

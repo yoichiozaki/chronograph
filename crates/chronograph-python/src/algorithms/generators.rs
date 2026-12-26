@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use super::{Out, ToPy, snapshot_result};
-use crate::cancel::Compute;
+use crate::cancel::{Compute, items};
 use crate::{IntoPyResult, PySnapshot, arg};
 
 macro_rules! sized {
@@ -145,7 +145,7 @@ fn collect<'py, T>(
     obj: &Bound<'py, PyAny>,
     f: impl Fn(&Bound<'py, PyAny>) -> PyResult<T>,
 ) -> PyResult<Vec<T>> {
-    obj.try_iter()?.map(|item| f(&item?)).collect()
+    items(obj)?.map(|item| f(&item?)).collect()
 }
 
 /// The circulant graph joining ``i`` to ``i +- o (mod n)`` for every offset ``o``.

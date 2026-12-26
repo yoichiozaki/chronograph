@@ -45,6 +45,7 @@ from chronograph._types import (
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
     "_RDF_ATTRIBUTE_NAMESPACE",
+    "CancellationToken",
     "CommitInfo",
     "Components",
     "CoreNumbers",
@@ -171,6 +172,7 @@ __all__ = [
     "bipartite_vertex_cover",
     "boundary_expansion",
     "bridges",
+    "cancellation",
     "cartesian_product",
     "caveman_graph",
     "center",
@@ -1146,6 +1148,31 @@ class Transaction:
         exc_value: BaseException | None,
         traceback: types.TracebackType | None,
     ) -> bool: ...
+
+@final
+class CancellationToken:
+    """A switch that stops native calls, by hand or when its time is up (see
+    :class:`cancellation`)."""
+
+    def __new__(cls, timeout: float | None = None) -> Self: ...
+    def cancel(self) -> None: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def timed_out(self) -> bool: ...
+
+@final
+class cancellation:
+    """A block whose native calls can be stopped."""
+
+    def __new__(cls, token: CancellationToken | None = None, *, timeout: float | None = None) -> Self: ...
+    def __enter__(self) -> CancellationToken: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: types.TracebackType | None,
+    ) -> None: ...
 
 @final
 class PageRankIndex:

@@ -4,7 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, check_id, edges_to_list, parse_policy};
 
 fn forest_stats<'py>(
@@ -119,11 +119,12 @@ impl PySpanningForest {
         other: PyRef<'_, PySpanningForest>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let d = PyDict::new(py);
-        for (u, v, old, new) in py.compute(move || a.diff(&b)).py()? {
-            d.set_item((&*u, &*v), (old, new))?;
-        }
-        Ok(d)
+        let changes = py.compute(move || a.diff(&b)).py()?;
+        let changes = changes.iter();
+        dict(
+            py,
+            changes.map(|(u, v, old, new)| ((&**u, &**v), (*old, *new))),
+        )
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

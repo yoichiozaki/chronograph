@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use chronograph_core as core;
 use core::algorithms as alg;
+use core::cancel::shield;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};
@@ -321,14 +322,14 @@ fn astar(
     let goal = PyString::new(py, &t);
     let failure: RefCell<Option<PyErr>> = RefCell::new(None);
     let mut estimate = |node: &str| -> core::Result<u128> {
-        h.call1((node, &goal))
+        shield(|| h.call1((node, &goal)))
             .and_then(|x| heuristic_value(&x))
             .map_err(|e| {
                 *failure.borrow_mut() = Some(e);
                 core::Error::InvalidArgument("the heuristic failed".into())
             })
     };
-    let found = alg::astar_path(&g, &s, &t, weighted, &mut estimate);
+    let found = py.compute_attached(|| alg::astar_path(&g, &s, &t, weighted, &mut estimate))?;
     if let Some(e) = failure.into_inner() {
         return Err(e);
     }

@@ -717,10 +717,10 @@ fn _arrow_add_nodes(
     parts: Vec<PyRows<'_>>,
 ) -> PyResult<()> {
     let parts = Rows::read(parts, names.len())?;
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(|| add_nodes(g, &parts, &names))
-        .map_err(|r| r.error("nodes", first, &names))
+    graph.taken(py, |g| {
+        py.detach(|| add_nodes(g, &parts, &names))
+            .map_err(|r| r.error("nodes", first, &names))
+    })
 }
 
 /// Adds a batch of rows of the edge table to the workspace that `from_arrow` fills (see
@@ -735,10 +735,10 @@ fn _arrow_add_edges(
     default_weight: Weight,
 ) -> PyResult<()> {
     let parts = Rows::read(parts, names.len())?;
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(|| add_edges(g, &parts, &names, default_weight.0))
-        .map_err(|r| r.error("edges", first, &names))
+    graph.taken(py, |g| {
+        py.detach(|| add_edges(g, &parts, &names, default_weight.0))
+            .map_err(|r| r.error("edges", first, &names))
+    })
 }
 
 // --- writing ----------------------------------------------------------------------------------

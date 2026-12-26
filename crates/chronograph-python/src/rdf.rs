@@ -10,9 +10,9 @@ use core::rdf::{
     ParseOptions, Prefixes, Quad, RdfView, Term, TermRef, Triple,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, items, list};
 use crate::{PyGraph, PySnapshot, arg, buffer_bytes, to_py_err};
 
 mod exc {
@@ -106,9 +106,10 @@ fn import_into(
 ) -> PyResult<()> {
     let py = data.py();
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(move || import(g, &text, format, &options))
+    graph
+        .taken(py, |g| {
+            py.compute(move || import(g, &text, format, &options))
+        })?
         .map_err(rdf_err)
 }
 
@@ -192,14 +193,14 @@ type QuadTuple = (String, String, String, Option<String>);
 /// The quads of a document in document order, with the document's blank node labels.
 #[pyfunction]
 #[pyo3(signature = (data, format, base=None))]
-fn _rdf_parse_quads(
-    py: Python<'_>,
+fn _rdf_parse_quads<'py>(
+    py: Python<'py>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-) -> PyResult<Vec<QuadTuple>> {
+) -> PyResult<Bound<'py, PyList>> {
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
-    py.compute(move || {
+    let quads = py.compute(move || {
         let mut out = Vec::new();
         rdf::parse_quads(&text, format, base.as_deref(), |q| {
             out.push((
@@ -211,14 +212,17 @@ fn _rdf_parse_quads(
             Ok(())
         })
         .map(|()| out)
-    })?
-    .map_err(rdf_err)
+    })?;
+    list(py, quads.map_err(rdf_err)?)
 }
 
 #[pyfunction]
-fn _rdf_quads(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<QuadTuple>> {
+fn _rdf_quads<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+) -> PyResult<Bound<'py, PyList>> {
     let s = snapshot.inner.clone();
-    py.compute(move || {
+    let quads = py.compute(move || -> core::Result<Vec<QuadTuple>> {
         let view = RdfView::new(&s)?;
         Ok(view
             .quads()
@@ -232,8 +236,8 @@ fn _rdf_quads(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<Q
                 )
             })
             .collect())
-    })?
-    .map_err(rdf_err)
+    })?;
+    list(py, quads.map_err(rdf_err)?)
 }
 
 /// Reads the terms of an rdflib graph: strings of the three classes `(URIRef, BNode, Literal)`.
@@ -346,7 +350,7 @@ fn _rdf_from_terms(
         blanks: HashMap::new(),
     };
     let mut read: Vec<Quad> = Vec::new();
-    for quad in quads.try_iter()? {
+    for quad in items(quads)? {
         let quad = quad?.cast_into::<PyTuple>()?;
         read.push(match reader.quad(&quad) {
             Ok(quad) => quad,
@@ -419,12 +423,13 @@ fn plain_terms(s: &core::Snapshot) -> core::Result<(Vec<PlainTerm>, Vec<PlainQua
 
 /// See [`plain_terms`].
 #[pyfunction]
-fn _rdf_to_terms(
-    py: Python<'_>,
+fn _rdf_to_terms<'py>(
+    py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-) -> PyResult<(Vec<PlainTerm>, Vec<PlainQuad>)> {
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
     let s = snapshot.inner.clone();
-    py.compute(move || plain_terms(&s))?.map_err(rdf_err)
+    let (terms, quads) = py.compute(move || plain_terms(&s))?.map_err(rdf_err)?;
+    Ok((list(py, terms)?, list(py, quads)?))
 }
 
 /// `(kind, value, datatype, language, direction, subject, predicate, object)`.

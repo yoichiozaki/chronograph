@@ -5,9 +5,9 @@ use chronograph_core as core;
 use core::rdf::{self, Format};
 use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 
-use crate::cancel::Compute;
+use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, buffer_bytes, parse_policy, to_py_err};
@@ -107,7 +107,7 @@ type ResultTuple = (
 );
 
 /// `(version_id, added, removed)`.
-type Changes = (String, Vec<ResultTuple>, Vec<ResultTuple>);
+type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
 
 /// A predicate path is its IRI, any other path SPARQL property path syntax.
 fn path_text(p: &Path) -> String {
@@ -215,9 +215,10 @@ impl PyValidator {
     }
 
     /// Every result as a tuple, sorted.
-    fn results(&self, py: Python<'_>) -> PyResult<Vec<ResultTuple>> {
+    fn results<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let me = self.inner.clone();
-        py.compute(move || me.results().iter().map(result_tuple).collect())
+        let results = py.compute(move || me.results())?;
+        list(py, results.iter().map(result_tuple))
     }
 
     /// The results of one focus node, sorted.
@@ -251,18 +252,19 @@ impl PyValidator {
     }
 
     /// ``(version_id, added, removed)`` from this version to ``other``.
-    fn changes(&self, py: Python<'_>, other: PyRef<'_, PyValidator>) -> PyResult<Changes> {
+    fn changes<'py>(
+        &self,
+        py: Python<'py>,
+        other: PyRef<'_, PyValidator>,
+    ) -> PyResult<Changes<'py>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        py.compute(move || {
-            let c = a.changes(&b)?;
-            let tuples = |results: &[ValidationResult]| results.iter().map(result_tuple).collect();
-            Ok((
-                c.version_id.to_string(),
-                tuples(&c.added),
-                tuples(&c.removed),
-            ))
-        })
-        .py()
+        let c = py.compute(move || a.changes(&b)).py()?;
+        let tuples = |results: &[ValidationResult]| list(py, results.iter().map(result_tuple));
+        Ok((
+            c.version_id.to_string(),
+            tuples(&c.added)?,
+            tuples(&c.removed)?,
+        ))
     }
 
     fn with_policy(&self, policy: &str) -> PyResult<PyValidator> {

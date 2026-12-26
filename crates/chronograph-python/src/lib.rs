@@ -6,12 +6,13 @@
 //! native reference it needs has been cloned into owned values. Errors map to the exception
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
-use std::ops::RangeInclusive;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::ops::{Deref, DerefMut, RangeInclusive};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{
@@ -435,7 +436,7 @@ fn names_to_list<'py>(py: Python<'py>, names: &[Arc<str>]) -> PyResult<Bound<'py
 }
 
 fn groups_to_list<'py>(py: Python<'py>, groups: &[Vec<Arc<str>>]) -> PyResult<Bound<'py, PyList>> {
-    let (out, mut objects) = (PyList::empty(py), Objects::default());
+    let (out, objects) = (PyList::empty(py), Objects::default());
     for g in groups {
         objects.next(py)?;
         out.append(names_to_list(py, g)?)?;
@@ -456,7 +457,7 @@ fn changes_to_dict<'py, T, V: IntoPyObject<'py>>(
     changes: Vec<core::ValueChange<T>>,
     value: impl Fn(T) -> V,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (d, mut objects) = (PyDict::new(py), Objects::default());
+    let (d, objects) = (PyDict::new(py), Objects::default());
     for (node, old, new) in changes {
         objects.next(py)?;
         d.set_item(&*node, (value(old), value(new)))?;
@@ -490,34 +491,122 @@ fn history_to_list<'py>(
 /// are serialized (each call is atomic); prefer one Graph per thread and share Snapshots.
 #[pyclass(name = "Graph", module = "chronograph", frozen, weakref)]
 struct PyGraph {
-    /// Locked only while Rust code runs: never while Python code (iterators, conversions) runs,
-    /// so a call cannot deadlock against itself or the interpreter.
-    inner: Mutex<core::Graph>,
+    /// Locked only for a moment, while the interpreter waits: never while Python code (iterators,
+    /// conversions) runs, so a call cannot deadlock against itself or the interpreter. Calls that
+    /// may need longer take the workspace out (see [`PyGraph::taken`]).
+    inner: Mutex<Workspace>,
+    /// Notified when a workspace is back.
+    back: Condvar,
+}
+
+enum Workspace {
+    Here(Box<core::Graph>),
+    /// A call on this thread has it.
+    Taken(ThreadId),
+    /// The call that had it panicked.
+    Lost,
+}
+
+/// The workspace of a locked [`PyGraph`], which is there.
+struct Locked<'a>(MutexGuard<'a, Workspace>);
+
+impl Deref for Locked<'_> {
+    type Target = core::Graph;
+
+    fn deref(&self) -> &core::Graph {
+        match &*self.0 {
+            Workspace::Here(graph) => graph,
+            _ => unreachable!("the workspace is there"),
+        }
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut core::Graph {
+        match &mut *self.0 {
+            Workspace::Here(graph) => graph,
+            _ => unreachable!("the workspace is there"),
+        }
+    }
 }
 
 impl PyGraph {
     fn wrap(graph: core::Graph) -> Self {
         PyGraph {
-            inner: Mutex::new(graph),
+            inner: Mutex::new(Workspace::Here(Box::new(graph))),
+            back: Condvar::new(),
         }
     }
 
-    /// Locks the workspace, detaching from the interpreter while waiting for another thread.
-    fn lock(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, core::Graph>> {
-        self.inner.lock_py_attached(py).map_err(|_| {
-            PyRuntimeError::new_err("this Graph is unusable: an earlier operation panicked")
-        })
+    /// Locks the workspace, detaching from the interpreter while waiting for another thread. That can
+    /// be interrupted, like a computation. RuntimeError if a call further up on this thread has the
+    /// workspace: then this is a signal handler (or a finalizer) that has interrupted it.
+    fn lock(&self, py: Python<'_>) -> PyResult<Locked<'_>> {
+        let unusable =
+            || PyRuntimeError::new_err("this Graph is unusable: an earlier operation panicked");
+        loop {
+            let workspace = self.inner.lock_py_attached(py).map_err(|_| unusable())?;
+            match &*workspace {
+                Workspace::Here(_) => return Ok(Locked(workspace)),
+                Workspace::Lost => return Err(unusable()),
+                Workspace::Taken(by) if *by == thread::current().id() => {
+                    return Err(PyRuntimeError::new_err(
+                        "this Graph is in use by the call that this code (a signal handler or \
+                         finalizer) has interrupted",
+                    ));
+                }
+                Workspace::Taken(_) => drop(workspace),
+            }
+            cancel::check(py)?;
+            py.detach(|| {
+                let workspace = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(&*workspace, Workspace::Taken(_)) {
+                    drop(self.back.wait_timeout(workspace, cancel::PAUSE));
+                }
+            });
+        }
     }
 
-    /// Runs `f` on the locked workspace with the interpreter detached (for batch edits).
+    /// Runs `f`, which may take long and can detach, on the workspace. Other threads that need it
+    /// wait meanwhile.
+    fn taken<T>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut core::Graph) -> PyResult<T>,
+    ) -> PyResult<T> {
+        /// Puts the workspace back, whatever happens.
+        struct Back<'a>(&'a PyGraph, Option<Box<core::Graph>>);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                let workspace = match self.1.take() {
+                    Some(graph) if !thread::panicking() => Workspace::Here(graph),
+                    _ => Workspace::Lost,
+                };
+                *(self.0.inner.lock()).unwrap_or_else(PoisonError::into_inner) = workspace;
+                self.0.back.notify_all();
+            }
+        }
+        let mut locked = self.lock(py)?;
+        let taken = Workspace::Taken(thread::current().id());
+        let Workspace::Here(graph) = std::mem::replace(&mut *locked.0, taken) else {
+            unreachable!("the workspace is there")
+        };
+        drop(locked);
+        let mut back = Back(self, Some(graph));
+        f(back
+            .1
+            .as_mut()
+            .expect("the workspace, until it is put back"))
+    }
+
+    /// Runs the edit `f` on the workspace with the interpreter detached. It finishes once it has
+    /// begun.
     fn detached<T: Send>(
         &self,
         py: Python<'_>,
         f: impl FnOnce(&mut core::Graph) -> core::Result<T> + Send,
     ) -> PyResult<T> {
-        let mut guard = self.lock(py)?;
-        let graph: &mut core::Graph = &mut guard;
-        py.detach(move || f(graph)).py()
+        self.taken(py, |graph| py.detach(move || f(graph)).py())
     }
 
     /// Applies the batch edit `op` to `items`, converted from Python by `convert_items` or a
@@ -540,26 +629,33 @@ impl PyGraph {
         let Some(failure) = failure else {
             return self.detached(py, move |g| op(g, items));
         };
-        if items.is_empty() {
+        if items.is_empty() || interrupts(py, &failure) {
             return Err(failure);
         }
         let named_empty = items.iter().any(names_empty);
         items.push(sentinel);
-        let mut guard = self.lock(py)?;
-        let graph: &mut core::Graph = &mut guard;
-        if graph.has_node("") {
-            // Cannot happen (empty IDs are rejected everywhere), but then the sentinel could
-            // succeed.
-            return Err(failure);
-        }
-        match py.detach(move || op(graph, items)) {
-            Err(core::Error::NodeNotFound(id)) if id.is_empty() && !named_empty => Err(failure),
-            Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(_) => {
-                Err(failure)
+        self.taken(py, |graph| {
+            if graph.has_node("") {
+                // Cannot happen (empty IDs are rejected everywhere), but then the sentinel could
+                // succeed.
+                return Err(failure);
             }
-            Err(e) => Err(to_py_err(e)),
-        }
+            match py.detach(move || op(graph, items)) {
+                Err(core::Error::NodeNotFound(id)) if id.is_empty() && !named_empty => Err(failure),
+                Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(_) => {
+                    Err(failure)
+                }
+                Err(e) => Err(to_py_err(e)),
+            }
+        })
     }
+}
+
+/// Whether an exception is no error of an item but wants to end what is going on
+/// (`KeyboardInterrupt`, a cancellation), so that nothing else should be looked at before.
+fn interrupts(py: Python<'_>, failure: &PyErr) -> bool {
+    !failure.is_instance_of::<PyException>(py)
+        || failure.is_instance_of::<exc::ComputationCancelledError>(py)
 }
 
 /// Converts the items of an iterable in input order until the first failure (of a conversion
@@ -569,7 +665,7 @@ fn convert_items<T>(
     items: &Bound<'_, PyAny>,
     mut convert: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
 ) -> PyResult<(Vec<T>, Option<PyErr>)> {
-    let (mut out, mut objects) = (Vec::new(), Objects::default());
+    let (mut out, objects) = (Vec::new(), Objects::default());
     for item in items.try_iter()? {
         objects.next(items.py())?;
         match item.and_then(|item| convert(&item)) {
@@ -583,7 +679,7 @@ fn convert_items<T>(
 /// Node attribute items `(node, key, value)` from ``{node: {key: value}}``, in input order, until
 /// the first conversion failure (see `PyGraph::batch`).
 fn node_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
-    let (mut out, mut objects) = (Vec::new(), Objects::default());
+    let (mut out, objects) = (Vec::new(), Objects::default());
     for entry in attrs::mapping_items(values)?.iter() {
         objects.next(values.py())?;
         let converted = (|| {
@@ -604,7 +700,7 @@ fn node_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<NodeAttrItem>, Op
 /// Edge attribute items `(u, v, key, value)` from ``{(u, v): {key: value}}`` (see
 /// `node_attr_items`).
 fn edge_attr_items(values: &Bound<'_, PyAny>) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
-    let (mut out, mut objects) = (Vec::new(), Objects::default());
+    let (mut out, objects) = (Vec::new(), Objects::default());
     for entry in attrs::mapping_items(values)?.iter() {
         objects.next(values.py())?;
         let converted = (|| {
@@ -890,6 +986,9 @@ impl PyGraph {
         let Some(failure) = failure else {
             return self.detached(py, move |g| g.add_nodes(batch));
         };
+        if interrupts(py, &failure) {
+            return Err(failure);
+        }
         // The IDs before the failure come first in input order.
         self.detached(py, move |g| {
             let mut seen = std::collections::HashSet::with_capacity(batch.len());
@@ -956,7 +1055,7 @@ impl PyGraph {
     /// workspace unchanged. Applying the same change set twice is a no-op the second time.
     fn apply_diff(&self, py: Python<'_>, changes: PyRef<'_, PyDiff>) -> PyResult<()> {
         let changes = changes.inner.clone();
-        self.detached(py, move |g| g.apply_diff(&changes))
+        self.taken(py, |g| py.compute(move || g.apply_diff(&changes)).py())
     }
 
     /// Whether the node exists in the working state.
@@ -1283,7 +1382,7 @@ impl PySnapshot {
     /// LineageError for a version of another lineage or one not on this history (a sibling);
     /// InvalidValueError for a malformed ID.
     fn ancestor(&self, py: Python<'_>, version_id: &str) -> PyResult<PySnapshot> {
-        let id: core::VersionId = version_id.parse().py()?;
+        let id = version_id.parse::<core::VersionId>().py()?;
         let snap = self.inner.clone();
         let inner = py.compute(move || snap.ancestor(id)).py()?;
         Ok(PySnapshot { inner })
@@ -1384,7 +1483,7 @@ impl PySnapshot {
             return names_to_list(py, &nodes);
         }
         let nodes = py.compute(move || snap.nodes_with_attrs())?;
-        let (out, mut objects) = (PyList::empty(py), Objects::default());
+        let (out, objects) = (PyList::empty(py), Objects::default());
         for (id, attrs) in &nodes {
             objects.next(py)?;
             out.append((&**id, attrs_to_dict(py, attrs)?))?;
@@ -1402,7 +1501,7 @@ impl PySnapshot {
             return edges_to_list(py, &edges);
         }
         let edges = py.compute(move || snap.edges_with_attrs())?;
-        let (out, mut objects) = (PyList::empty(py), Objects::default());
+        let (out, objects) = (PyList::empty(py), Objects::default());
         for (u, v, w, attrs) in &edges {
             objects.next(py)?;
             out.append((&**u, &**v, *w, attrs_to_dict(py, attrs)?))?;
@@ -2058,7 +2157,7 @@ type DiffLists<'py> = (
 fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
     let mut out = Vec::new();
     if let Some(items) = items {
-        let mut objects = Objects::default();
+        let objects = Objects::default();
         for item in items.try_iter()? {
             objects.next(items.py())?;
             out.push(check_id(&item?, "node id")?.into());
@@ -2070,7 +2169,7 @@ fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
 fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::WeightedEdge>> {
     let mut out = Vec::new();
     if let Some(items) = items {
-        let mut objects = Objects::default();
+        let objects = Objects::default();
         for item in items.try_iter()? {
             objects.next(items.py())?;
             let (u, v, w) = extract_triple(&item?)?;
@@ -2094,7 +2193,7 @@ fn extract_node_attr_changes(
 ) -> PyResult<Vec<core::NodeAttrDiff>> {
     let mut out = Vec::new();
     if let Some(items) = items {
-        let mut objects = Objects::default();
+        let objects = Objects::default();
         for item in items.try_iter()? {
             objects.next(items.py())?;
             let item = item?;
@@ -2119,7 +2218,7 @@ fn extract_edge_attr_changes(
 ) -> PyResult<Vec<core::EdgeAttrDiff>> {
     let mut out = Vec::new();
     if let Some(items) = items {
-        let mut objects = Objects::default();
+        let objects = Objects::default();
         for item in items.try_iter()? {
             objects.next(items.py())?;
             let item = item?;
@@ -2153,7 +2252,7 @@ impl PyDiff {
             Some(v) => value(py, v),
             None => Ok(py.None().into_bound(py)),
         };
-        let (out, mut objects) = (PyList::empty(py), Objects::default());
+        let (out, objects) = (PyList::empty(py), Objects::default());
         for (node, key, old, new) in &self.inner.node_attr_changes {
             objects.next(py)?;
             out.append((&**node, &**key, slot(old)?, slot(new)?))?;
@@ -2170,7 +2269,7 @@ impl PyDiff {
             Some(v) => value(py, v),
             None => Ok(py.None().into_bound(py)),
         };
-        let (out, mut objects) = (PyList::empty(py), Objects::default());
+        let (out, objects) = (PyList::empty(py), Objects::default());
         for (u, v, key, old, new) in &self.inner.edge_attr_changes {
             objects.next(py)?;
             out.append((&**u, &**v, &**key, slot(old)?, slot(new)?))?;
@@ -2446,7 +2545,7 @@ fn amend(
     changes: PyRef<'_, PyDiff>,
     message: &str,
 ) -> PyResult<PySnapshot> {
-    let id: core::VersionId = version_id.parse().py()?;
+    let id = version_id.parse::<core::VersionId>().py()?;
     let (s, d, m) = (
         snapshot.inner.clone(),
         changes.inner.clone(),
@@ -2470,7 +2569,7 @@ fn revert(
     version_id: &str,
     message: &str,
 ) -> PyResult<PySnapshot> {
-    let id: core::VersionId = version_id.parse().py()?;
+    let id = version_id.parse::<core::VersionId>().py()?;
     let (s, m) = (snapshot.inner.clone(), message.to_owned());
     let inner = py.compute(move || core::revert(&s, id, &m)).py()?;
     Ok(PySnapshot { inner })
@@ -2491,7 +2590,9 @@ fn _query<'py>(
     let result = py
         .compute(move || core::query(&snap, &owned, &values))?
         .map_err(|e| query::error(text, e))?;
-    Ok((result.columns, query::rows(py, &result.rows)?))
+    let objects = Objects::default();
+    let rows = query::rows(py, &result.rows, &|| objects.next(py))?;
+    Ok((result.columns, rows))
 }
 /// Breadth-first visit order from source (source first, neighbors in ID order).
 #[pyfunction]
@@ -3381,6 +3482,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<repo::PyGcReport>()?;
     m.add_class::<repo::PyRemoteRepository>()?;
     m.add_class::<repo::PyRepositoryServer>()?;
+    m.add_class::<cancel::PyCancellationToken>()?;
+    m.add_class::<cancel::PyCancellation>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
     m.add_function(wrap_pyfunction!(repo::_open_remote_repository, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;

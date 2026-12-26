@@ -86,9 +86,20 @@ fn a_cancelled_token_stops_what_starts_later_and_a_finished_result_is_kept() {
     let token = CancelToken::with_deadline(Instant::now());
     assert_eq!(cancel::run(&token, || called = true), Err(TIMED_OUT));
     assert!(!called);
-    // A time that never comes.
+    token.clear_deadline();
+    assert!(token.is_timed_out(), "its time was up before");
+    // A time that never comes, and one that does not count any more.
     let token = CancelToken::with_timeout(Duration::MAX);
     assert_eq!(cancel::run(&token, || 1), Ok(1));
+    let token = CancelToken::with_timeout(millis(200));
+    let out = cancel::run(&token, || {
+        token.clear_deadline();
+        std::thread::sleep(millis(300));
+        alg::number_connected_components(&s)
+    });
+    assert_eq!(out, Ok(Ok(1)));
+    token.cancel();
+    assert!(token.is_cancelled() && !token.is_timed_out());
 }
 
 #[test]

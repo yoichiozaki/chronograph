@@ -17,6 +17,7 @@ use pyo3::types::{
     PySequence, PyString, PyTuple,
 };
 
+use crate::cancel::items;
 use crate::{exc, type_name};
 
 /// Converts a Python object to an attribute value (see the module documentation).
@@ -71,11 +72,11 @@ pub(crate) fn to_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<core::V
 }
 
 fn list_value(obj: &Bound<'_, PyAny>, depth: usize) -> PyResult<core::Value> {
-    let mut items = Vec::new();
-    for item in obj.try_iter()? {
-        items.push(to_value(&item?, depth + 1)?);
+    let mut values = Vec::new();
+    for item in items(obj)? {
+        values.push(to_value(&item?, depth + 1)?);
     }
-    Ok(core::Value::List(items.into()))
+    Ok(core::Value::List(values.into()))
 }
 
 fn map_value(items: Bound<'_, PyList>, depth: usize) -> PyResult<core::Value> {
@@ -144,7 +145,16 @@ pub(crate) fn value_to_py<'py>(
     py: Python<'py>,
     value: &core::Value,
 ) -> PyResult<Bound<'py, PyAny>> {
-    convert(py, value, &|py, x| Ok(PyFloat::new(py, x).into_any()))
+    value_to_py_each(py, value, &|| Ok(()))
+}
+
+/// [`value_to_py`], with a call of `each` for every object; an error of it ends the conversion.
+pub(crate) fn value_to_py_each<'py>(
+    py: Python<'py>,
+    value: &core::Value,
+    each: &dyn Fn() -> PyResult<()>,
+) -> PyResult<Bound<'py, PyAny>> {
+    convert(py, value, &|py, x| Ok(PyFloat::new(py, x).into_any()), each)
 }
 
 /// Like [`value_to_py`], but every NaN becomes an object that pickles as
@@ -154,19 +164,26 @@ pub(crate) fn value_to_pickle<'py>(
     py: Python<'py>,
     value: &core::Value,
 ) -> PyResult<Bound<'py, PyAny>> {
-    convert(py, value, &|py, x| {
+    let float = |py, x: f64| {
         if x.is_nan() {
             Ok(Bound::new(py, ExactFloat { bits: x.to_bits() })?.into_any())
         } else {
             Ok(PyFloat::new(py, x).into_any())
         }
-    })
+    };
+    convert(py, value, &float, &|| Ok(()))
 }
 
-fn convert<'py, F>(py: Python<'py>, value: &core::Value, float: &F) -> PyResult<Bound<'py, PyAny>>
+fn convert<'py, F>(
+    py: Python<'py>,
+    value: &core::Value,
+    float: &F,
+    each: &dyn Fn() -> PyResult<()>,
+) -> PyResult<Bound<'py, PyAny>>
 where
     F: Fn(Python<'py>, f64) -> PyResult<Bound<'py, PyAny>>,
 {
+    each()?;
     Ok(match value {
         core::Value::Null => py.None().into_bound(py),
         core::Value::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
@@ -176,14 +193,14 @@ where
         core::Value::List(items) => {
             let list = PyList::empty(py);
             for item in items.iter() {
-                list.append(convert(py, item, float)?)?;
+                list.append(convert(py, item, float, each)?)?;
             }
             list.into_any()
         }
         core::Value::Map(map) => {
             let dict = PyDict::new(py);
             for (k, v) in map.iter() {
-                dict.set_item(&**k, convert(py, v, float)?)?;
+                dict.set_item(&**k, convert(py, v, float, each)?)?;
             }
             dict.into_any()
         }
