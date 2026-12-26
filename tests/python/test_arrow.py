@@ -1117,6 +1117,104 @@ class Pandas(unittest.TestCase):
         s = cg.from_arrow(frame[:1], nodes)
         self.assertEqual(s.nodes(data=True), [("a", {"size": 1}), ("b", {}), ("z", {"size": 2})])
 
+    def test_an_index_is_told_by_its_name_whatever_that_looks_like(self) -> None:
+        import pandas as pd
+
+        ends, node = {"source": ["s"], "target": ["t"]}, {"id": ["n"]}
+        # PyArrow gives the second name to an index without one.
+        for name in ("row", "__index_level_0__", "__index_level_5__", "", None):
+            for index in (pd.Index([71], name=name), pd.RangeIndex(71, 72, name=name)):
+                attrs = {} if name is None else {name: 71}
+                with self.subTest(index=index):
+                    s = cg.from_arrow(pd.DataFrame(ends, index=index), pd.DataFrame(node, index=index))
+                    self.assertEqual(s.edges(data=True), [("s", "t", 1, attrs)])
+                    self.assertEqual(s.node_attrs("n"), attrs)
+
+    def test_random_indexes(self) -> None:
+        import pandas as pd
+
+        names = [None, None, "row", "x", "__index_level_0__", "__index_level_1__", 0, 1, 2, ("a", "b")]
+        read = refused = 0
+        for seed in range(300):
+            rng = random.Random(seed)
+            rows, labels = rng.randrange(4), rng.sample(names, rng.choice([1, 1, 2, 3]))
+            columns: dict[Any, list[Any]] = {"id": [f"n{i}" for i in range(rows)]}
+            columns.update((name, [7] * rows) for name in rng.sample(["x", "y", "row"], rng.randrange(3)))
+            levels: list[list[Any]] = [
+                rng.choice(
+                    [[rng.randrange(9) for _ in range(rows)], [rng.choice(["x", "y", None]) for _ in range(rows)]]
+                )
+                # What a level without a name holds does not matter.
+                if name is not None
+                else [rng.choice([1, "x", None, 0.5]) for _ in range(rows)]
+                for name in labels
+            ]
+            index: Any
+            if len(labels) == 1 and rng.random() < 0.3:
+                index, levels = pd.RangeIndex(5, 5 + rows, name=labels[0]), [list(range(5, 5 + rows))]
+            elif len(labels) == 1 and rng.random() < 0.5:
+                index = pd.Index(levels[0], name=labels[0])
+            else:
+                index = pd.MultiIndex.from_arrays(levels, names=labels)
+            frame = pd.DataFrame(columns, index=index, dtype=None if rows else object)
+            named = [(str(name), level) for name, level in zip(labels, levels, strict=True) if name is not None]
+            edges = pd.DataFrame({"source": [], "target": []}, dtype=object)
+            with self.subTest(seed=seed, labels=labels, columns=list(columns)):
+                if {name for name, _ in named} & set(columns):
+                    refused += 1
+                    message = r"^the nodes have two columns '(x|row)', one of which is the index \(rename it, or "
+                    with self.assertRaisesRegex(cg.InvalidValueError, message):
+                        cg.from_arrow(edges, frame)
+                    continue
+                read += 1
+                cells = [*columns.items(), *named]
+                expected = [
+                    (f"n{i}", {name: column[i] for name, column in cells[1:] if column[i] is not None})
+                    for i in range(rows)
+                ]
+                self.assertEqual(typed(cg.from_arrow(edges, frame).nodes(data=True)), typed(expected))
+        self.assertGreater(min(read, refused), 20)
+
+    def test_tables_that_were_made_from_data_frames(self) -> None:
+        import pandas as pd
+
+        ends = {"source": ["s"], "target": ["t"]}
+        index = pd.MultiIndex.from_tuples([(71, 72)], names=["__index_level_0__", None])
+        table = pa.Table.from_pandas(pd.DataFrame(ends, index=index))
+        self.assertEqual(table.column_names, ["source", "target", "__index_level_0__", "__index_level_1__"])
+        for data in (table, Stream(table)):
+            s = cg.from_arrow(data)
+            self.assertEqual(s.edges(data=True), [("s", "t", 1, {"__index_level_0__": 71})])
+        # The columns of a table are those that it has: an argument can name the other one, too, ...
+        s = cg.from_arrow(table, weight="__index_level_1__")
+        self.assertEqual(s.edges(data=True), [("s", "t", 72, {"__index_level_0__": 71})])
+        # ... and a range is none that PyArrow only notes in the metadata.
+        ranges = pd.DataFrame(ends, index=pd.RangeIndex(71, 72, name="row"))
+        self.assertEqual(cg.from_arrow(pa.Table.from_pandas(ranges)).edges(data=True), [("s", "t", 1, {})])
+        table = pa.Table.from_pandas(ranges, preserve_index=True)
+        self.assertEqual(cg.from_arrow(table).edges(data=True), [("s", "t", 1, {"row": 71})])
+        # An index about which the metadata say nothing else is not left out.
+        lost = table.replace_schema_metadata({"pandas": '{"index_columns": ["row"]}'})
+        self.assertEqual(cg.from_arrow(lost).edges(data=True), [("s", "t", 1, {"row": 71})])
+
+    def test_data_frames_that_are_refused(self) -> None:
+        import pandas as pd
+
+        frame = pd.DataFrame({"source": ["a"], "target": ["b"]})
+        for column, message in (
+            ([1j], "Unsupported numpy type"),
+            ([2**70], "too big"),
+            ([object()], "Could not convert"),
+        ):
+            with (
+                self.subTest(column=column),
+                self.assertRaisesRegex(TypeError, f"^the edges cannot be read .*{message}"),
+            ):
+                cg.from_arrow(frame.assign(x=column))
+        twice = pd.DataFrame([["a", "b", 1, 2]], columns=["source", "target", "x", "x"])
+        with self.assertRaisesRegex(cg.InvalidValueError, "^the edges have two columns 'x'$"):
+            cg.from_arrow(twice)
+
 
 class WithoutPyArrow(unittest.TestCase):
     """What the functions say where PyArrow is not installed."""

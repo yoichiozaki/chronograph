@@ -678,8 +678,9 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
 - **Columns.** The arguments name the columns that hold the ends of an edge, its weight and its key,
   and the ID of a node; every other column is an attribute. IDs and keys are strings, weights
   integers. The columns `weight` and `key` may be missing, and `weight=None` or `key=None` makes them
-  attributes. With `multigraph=True` every row is a parallel edge, with an automatic key where
-  `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
+  attributes. The index of a pandas data frame is a column if it has a name, as after
+  `df.groupby(["source", "target"]).sum()`. With `multigraph=True` every row is a parallel edge, with
+  an automatic key where `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
 - **Types.** Booleans, integers, floats, strings, lists, structs, maps with string keys and
   dictionary-encoded columns become attributes, and a null means that the attribute is not set
   ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or

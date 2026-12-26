@@ -6,7 +6,6 @@ native module copies the memory of whole columns, so no cell becomes a Python ob
 
 from __future__ import annotations
 
-import re
 import sys
 import types
 from collections import Counter
@@ -99,6 +98,36 @@ def _told_names(data: Any) -> Iterator[str]:
             types.append(part)
 
 
+def _once(title: str, names: Iterable[Any], hint: str = "") -> None:
+    """InvalidValueError if two columns have the same name."""
+    repeated = [name for name, n in Counter(names).items() if n > 1]
+    if repeated:
+        raise InvalidValueError(f"the {title} have two columns {repeated[0]!r}{hint}")
+
+
+def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
+    """The PyArrow table of a pandas data frame, in which every level of the index is a column if it has a
+    name. (PyArrow itself makes up names for the other levels, and keeps a range in the metadata alone.)"""
+    index = frame.index
+    named = {i: name for i, name in enumerate(index.names) if name is not None}
+    _once(title, frame.columns)
+    _once(
+        title,
+        [*frame.columns, *named.values()],
+        ", one of which is the index (rename it, or leave it out with reset_index(drop=True))",
+    )
+    frames = [frame]
+    if named:
+        # By their positions: a level can have a number as its name.
+        levels = index.to_frame(index=False, name=range(index.nlevels) if hasattr(index, "levels") else 0)
+        frames.append(levels.iloc[:, list(named)].set_axis(list(named.values()), axis=1))
+    tables = [pyarrow.Table.from_pandas(part, preserve_index=False) for part in frames]
+    return pyarrow.Table.from_arrays(
+        [column for table in tables for column in table.columns],
+        names=[name for table in tables for name in table.column_names],
+    )
+
+
 def _reader(pyarrow: Any, title: str, data: Any) -> Any:
     """The record batch reader of a table. The names in a stream between libraries are C strings, which
     end at the first NUL. So what PyArrow and pandas made is not read through one, and
@@ -111,7 +140,7 @@ def _reader(pyarrow: Any, title: str, data: Any) -> Any:
     elif isinstance(data, pyarrow.ChunkedArray) and pyarrow.types.is_struct(data.type):
         data = pyarrow.Table.from_struct_array(data)
     elif frame and isinstance(data, frame) and type(data).__arrow_c_stream__ is frame.__arrow_c_stream__:
-        data = pyarrow.Table.from_pandas(data)  # as pandas does for a stream
+        data = _from_pandas(pyarrow, title, data)
     if isinstance(data, pyarrow.Table):
         return data.to_reader()
     for name in _told_names(data):
@@ -257,13 +286,16 @@ class _Table:
         self.arrays = _Arrays(pyarrow)
         try:
             self.reader = _reader(pyarrow, title, data)
-        except (pyarrow.ArrowInvalid, pyarrow.ArrowTypeError) as exc:
+        except (
+            pyarrow.ArrowInvalid,
+            pyarrow.ArrowTypeError,
+            pyarrow.ArrowNotImplementedError,
+            OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
+        ) as exc:
             raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
         schema = self.reader.schema
         names: list[str] = schema.names
-        repeated = [name for name, n in Counter(names).items() if n > 1]
-        if repeated:
-            raise InvalidValueError(f"the {title} have two columns {repeated[0]!r}")
+        _once(title, names)
         at = {name: i for i, name in enumerate(names)}
         #: The names and positions of the columns for the native module: the roles, None for a column
         #: that the table lacks, and then the attributes.
@@ -279,9 +311,12 @@ class _Table:
             self.positions.append(None if name is None else at[name])
             if name is not None:
                 self.check_role(argument, name, schema.field(at[name]).type)
-        # The index of a pandas data frame is a column like the others if it has a name.
-        index = (schema.pandas_metadata or {}).get("index_columns", ())
-        unnamed = {name for name in index if isinstance(name, str) and re.fullmatch(r"__index_level_\d+__", name)}
+        # The metadata of a table that was made from a pandas data frame tell which of its columns are the
+        # index, and the names of its levels there. Those that had none are no attributes.
+        metadata = schema.pandas_metadata or {}
+        labels = {column.get("field_name"): column["name"] for column in metadata.get("columns", ())}
+        index = [field for field in metadata.get("index_columns", ()) if isinstance(field, str)]  # others are ranges
+        unnamed = {field for field in index if labels.get(field, field) is None}
         for name, i in at.items():
             if i not in self.positions and name not in unnamed:
                 self.names.append(name)
@@ -359,7 +394,8 @@ def from_arrow(
     either orientation), unless ``multigraph=True``: then every row becomes a parallel edge, with
     its key in the column ``key``, or an automatic key without a value. A table may lack a column
     ``weight`` or ``key``, but not one that another name was given for; ``weight=None`` or
-    ``key=None`` make such a column an attribute.
+    ``key=None`` make such a column an attribute. The index of a pandas data frame is a column if it
+    has a name, and ignored without one.
 
     Attributes can hold columns of booleans, integers, floats and strings, of lists, structs and
     maps with string keys of these, and dictionary-encoded ones. A null means that there is no value: the
