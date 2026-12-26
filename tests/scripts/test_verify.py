@@ -1,9 +1,11 @@
-"""Self-tests of the evidence gates of scripts/verify.py: outputs that exit 0 without proving what
-a step promises must not pass. Fixture outputs follow cargo's and unittest's formats."""
+"""Self-tests of scripts/verify.py: outputs that exit 0 without proving what a step promises must not
+pass (fixture outputs follow cargo's and unittest's formats), the checks of the artifacts must refuse
+defective ones, and the evidence fingerprint must change with every input."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -211,6 +213,81 @@ class InstalledArtifacts(unittest.TestCase):
                 verify.sdist_package_files(sdist),
                 {"chronograph/__init__.py": b"x = 1\n", "chronograph/py.typed": b""},
             )
+
+
+# A small checkout: every input of the builds and checks, and output that they generate.
+INPUTS = {
+    "pyproject.toml": '[project]\nname = "x"\nreadme = "README.md"\nlicense-files = ["LICENSE-*", "NOTICE.txt"]\n',
+    "README.md": "readme\n",
+    "LICENSE-MIT": "mit\n",
+    "LICENSE-APACHE": "apache\n",
+    "NOTICE.txt": "notices\n",
+    "requirements-test.txt": "networkx==3.7\n",
+    "docs/page.md": "page\n",
+    "python/x.py": "x = 1\n",
+    "crates/a/src/lib.rs": "fn a() {}\n",
+    "crates/a/tests/data/CRLF.nt": "<s> <p> <o> .\r\n",
+}
+GENERATED = (
+    "target/release/out",
+    "crates/a/target/debug/out",
+    "python/__pycache__/x.pyc",
+    "tests/.venv/lib/y.py",
+    "build/evidence/log",
+    "dist/x.whl",
+)
+
+
+class Fingerprint(unittest.TestCase):
+    """The evidence fingerprint changes with every input of the builds and the checks, and only with
+    those, wherever the checkout lies."""
+
+    def checkout(self, *above: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name, *above)
+        for name, text in {**INPUTS, **dict.fromkeys(GENERATED, "generated\n")}.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(text.encode())
+        return root
+
+    def test_every_input_and_only_inputs_change_it(self) -> None:
+        first = verify.source_fingerprint(self.checkout())
+        self.assertEqual(first["files"], len(INPUTS))
+        for above in ((), ("target", "project"), (".venv",), ("__pycache__", "a", "b")):
+            root = self.checkout(*above)
+            self.assertEqual(verify.source_fingerprint(root), first, f"below {above}")
+            seen = {first["sha256"]}
+            for name, text in INPUTS.items():
+                with self.subTest(changed=name, below=above):
+                    (root / name).write_bytes(text.encode() + b"# changed\n")
+                    changed = verify.source_fingerprint(root)["sha256"]
+                    (root / name).write_bytes(text.encode())
+                    self.assertNotIn(changed, seen)
+                    seen.add(changed)
+            for name in GENERATED:
+                (root / name).write_text("other output\n", encoding="utf-8")
+            self.assertEqual(verify.source_fingerprint(root), first)
+
+    def test_it_is_the_same_on_every_platform(self) -> None:
+        # Names in the order of their characters (upper case first, unlike paths on Windows) and
+        # bytes as they are: a test file that needs its CRLF is another input without them.
+        root = self.checkout()
+        names = sorted(INPUTS)
+        self.assertNotEqual(names, sorted(names, key=str.lower))
+        data = b"".join(name.encode() + b"\0" + INPUTS[name].encode() + b"\0" for name in names)
+        self.assertEqual(verify.source_fingerprint(root)["sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_a_directory_that_cannot_be_read_is_not_left_out(self) -> None:
+        scandir = os.scandir
+
+        def denied(path: str) -> Any:
+            if Path(path).name == "src":
+                raise PermissionError(path)
+            return scandir(path)
+
+        with mock.patch.object(os, "scandir", denied), self.assertRaises(PermissionError):
+            verify.source_fingerprint(self.checkout())
 
 
 class CampaignEvidence(unittest.TestCase):

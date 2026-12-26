@@ -269,6 +269,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Evidence of verification runs**: the fingerprint of the sources no longer leaves out every file
+  below a directory when the checkout lies in a directory named `target`, `.venv` or like a cache, and
+  is the same on Windows as on Linux and macOS.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

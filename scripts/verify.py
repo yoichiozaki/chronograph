@@ -399,22 +399,35 @@ def skip_reasons(output: str) -> list[str]:
     return reasons
 
 
-def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
-    digest = hashlib.sha256()
-    files = 0
+def fingerprint_files(root: Path = ROOT) -> list[str]:
+    """The files that the evidence fingerprint covers, relative to ``root``, in the order in which
+    they are hashed: those of fingerprint_inputs() and below them, without generated output
+    (SKIP_DIRS). Only the part of a path below ``root`` counts, so it does not matter where the
+    checkout lies, and the order is that of the names (paths compare differently on Windows)."""
+
+    def unreadable(error: OSError) -> None:
+        raise error  # by default os.walk leaves such a directory out
+
+    found = set()
     for entry in fingerprint_inputs(root):
         path = root / entry
         if path.is_file():
-            candidates = [path]
-        elif path.exists():
-            candidates = sorted(p for p in path.rglob("*") if p.is_file() and not SKIP_DIRS.intersection(p.parts))
-        else:
-            candidates = []
-        for p in candidates:
-            digest.update(p.relative_to(root).as_posix().encode() + b"\0")
-            digest.update(p.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-            files += 1
-    info: dict[str, object] = {"sha256": digest.hexdigest(), "files": files}
+            found.add(entry)
+        elif path.is_dir():
+            for directory, below, names in os.walk(path, onerror=unreadable):
+                below[:] = [name for name in below if name not in SKIP_DIRS]
+                found.update((Path(directory) / name).relative_to(root).as_posix() for name in names)
+    return sorted(found)
+
+
+def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
+    """SHA-256 over the name and the content of every file of fingerprint_files(), byte for byte:
+    .gitattributes gives every checkout the same line endings, and some test files need theirs."""
+    digest = hashlib.sha256()
+    files = fingerprint_files(root)
+    for name in files:
+        digest.update(name.encode() + b"\0" + (root / name).read_bytes() + b"\0")
+    info: dict[str, object] = {"sha256": digest.hexdigest(), "files": len(files)}
     git = shutil.which("git")
     if git and (root / ".git").exists():
         head = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
