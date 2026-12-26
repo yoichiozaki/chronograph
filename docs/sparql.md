@@ -168,13 +168,19 @@ leaves the variable unbound, `&&` and `||` use the three-valued logic of section
 (`chronograph_core::regex`). The pattern language is XML Schema's (`\p{Lu}`, `\d` as
 `\p{Nd}`, `\i`, `\c`, class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
 reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and `x`, and `q`
-(the pattern is a plain string). `$1` to `$n` in a replacement are the groups and `$0` the whole
-match, `\$` and `\\` a literal `$` and `\`. The text may be any string literal, and `REPLACE`
-keeps its language tag. Matching takes time linear in the length of the text, also for `REPLACE`
+(the pattern is a plain string). The text may be any string literal, and `REPLACE` keeps its
+language tag. Matching takes time linear in the length of the text, also for `REPLACE`
 (which finds all matches in one pass), so no pattern can make a query hang. A pattern whose groups
 or class subtractions nest more than 128 levels deep, or that has more than 100,000 instructions
 once its counted repetitions are expanded, is invalid; so is a replacement that uses so many groups
 of so large a pattern that their positions would take more than 16 MiB.
+
+In a replacement, `$N` is what group `N` matched and `$0` the whole match, and `\$` and `\\` are a
+literal `$` and `\`. As the Recommendation defines it, `N` is "the decimal number formed by taking
+all the digits that consecutively follow the `$` character", so zeros in front do not count: `$01`
+is `$1`, and `$00` is `$0`. If there is no group `N`, it stands for the empty string up to 9; beyond 9
+its last digit is literal and the rule applies to the digits before it. To write a digit after the
+whole match, put the pattern in a group: `REPLACE("ab", "(ab)", "$10")` is `"ab0"`.
 
 As in XPath, an invalid pattern or flag, a `REPLACE` pattern that matches the empty string and
 an invalid replacement are errors of the expression (a `FILTER` rejects the solution, a `BIND`

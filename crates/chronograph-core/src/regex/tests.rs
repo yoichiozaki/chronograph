@@ -81,6 +81,59 @@ fn xpath_replace_examples() {
 }
 
 #[test]
+fn group_numbers_take_all_the_digits_after_the_dollar() {
+    // The rules of fn:replace, word for word (F&O 2.0, 7.6.3 and F&O 3.1, 5.6.4): "S is the number
+    // of parenthesized sub-expressions in the regular expression, and N is the decimal number
+    // formed by taking all the digits that consecutively follow the $ character".
+    fn expand(digits: &str, s: usize, matched: &str) -> String {
+        let n: u128 = digits.parse().unwrap();
+        if n == 0 {
+            // "the variable is replaced by the substring matched by the regular expression as a
+            // whole"
+            matched.to_string()
+        } else if n <= s as u128 {
+            // "... by the substring captured by the Nth parenthesized sub-expression"
+            matched[n as usize - 1..n as usize].to_string()
+        } else if n <= 9 {
+            // "... by the zero-length string"
+            String::new()
+        } else {
+            // "the last digit of N is taken to be a literal character [...], and the rules are
+            // reapplied using the number N formed by stripping off this last digit"
+            let (rest, last) = digits.split_at(digits.len() - 1);
+            expand(rest, s, matched) + last
+        }
+    }
+    let letters = "abcdefghijkl";
+    let short =
+        (1..=3).flat_map(|n| (0..10usize.pow(n)).map(move |i| format!("{i:0n$}", n = n as usize)));
+    let mut numbers: Vec<String> = short.collect();
+    numbers.extend(
+        [
+            "00012",
+            "0000000000000000000000000000001",
+            "123456789012345678901234567890",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(numbers.len(), 1113);
+    for s in 0..=letters.len() {
+        let groups: String = letters[..s].chars().map(|c| format!("({c})")).collect();
+        let re = Regex::new(&format!("{groups}{}", &letters[s..]), "").unwrap();
+        for digits in &numbers {
+            assert_eq!(
+                re.replace(letters, &format!("${digits}")).unwrap(),
+                expand(digits, s, letters),
+                "${digits} with {s} groups"
+            );
+        }
+    }
+    // A digit after the match needs a group: `$00` is `$0`.
+    assert_eq!(replace("ab", "ab", "$00", ""), "ab");
+    assert_eq!(replace("ab", "(ab)", "$10", ""), "ab0");
+}
+
+#[test]
 fn case_insensitivity_follows_case_variants() {
     // A range matches the case variants of its characters, also in subtractions and
     // negations; categories are unaffected.

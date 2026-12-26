@@ -205,10 +205,16 @@ impl Regex {
     }
 
     /// Replaces every non-overlapping match in `text` (leftmost first) by `replacement`, as
-    /// `fn:replace` does: `$0` is the whole match, `$1` to `$9` and beyond the groups (a group
-    /// that did not take part, or a number above the group count up to 9, gives the empty
-    /// string; digits beyond the group count are literal), `\$` and `\\` are a literal `$` and
-    /// `\`. With the `q` flag the replacement is literal. `InvalidArgument` if the pattern
+    /// `fn:replace` does: `$N` is what group `N` matched and `$0` the whole match (the empty
+    /// string for a group that did not take part), `\$` and `\\` are a literal `$` and `\`.
+    ///
+    /// `N` is "the decimal number formed by taking all the digits that consecutively follow the
+    /// `$` character" (F&O 3.1, 5.6.4), so zeros in front do not count: `$01` is `$1`, and `$00`
+    /// is `$0`. If there is no group `N`, then up to 9 it stands for the empty string, and beyond
+    /// 9 its last digit is literal and the rule applies to the digits before it: with one group,
+    /// `$12` is `$1` and a `2`.
+    ///
+    /// With the `q` flag the replacement is literal. `InvalidArgument` if the pattern
     /// matches the empty string (it would match everywhere), if the replacement has a `$`
     /// without a digit or a lone `\`, or if it uses so many groups of so large a pattern that
     /// their positions would take more than 16 MiB.
