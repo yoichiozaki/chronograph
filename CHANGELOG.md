@@ -374,6 +374,10 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Fixed
 
+- **Appending RDF** (`rdf.append_into`, `rdf_append` in WebAssembly) costs what the document holds: a
+  person with a name in 0.1 ms on a workspace of a million triples instead of 1.5 s, because the whole
+  workspace was read each time. It leaves alone what RDF does not see (weights, attributes of nodes,
+  isolated nodes), like SPARQL updates; such a workspace was refused.
 - **IDs of ontology work**: `ontology.repair` keeps no ID of the second ontology in the lineage of
   the first, which it only reads, and an `ontology.integrate` that exceeds the limits of reasoning
   takes its IDs back, like every other failed operation (#294, #370). With a limit of one step, a

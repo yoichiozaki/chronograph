@@ -1400,7 +1400,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       uniting their attributes would invent a statement and choosing one would lose the other. At
       first every append read the whole workspace for this; the writer of SPARQL updates (decision 79)
       looks only at the blank nodes and annotations that the document concerns, so appends use it.
-      A document that is much larger than the workspace takes about three times as long that way.
+      A document that is much larger than the workspace takes four times as long as loading it.
       Rejected: choosing the way by size (a workspace with labels of its own would be relabelled or
       not depending on the size of a document), and leaving out blank nodes that seem to say nothing
       new (nobody can tell from outside whether two persons with one name are one).

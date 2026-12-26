@@ -2424,6 +2424,19 @@ Reading the syntax was a fifth of `parse` and is now half of it. The rest is num
 sorting their node IDs, the stable labels, folding, and writing the tries and buckets; bytes have the
 content in order, so they need only the last step.
 
+Adding documents to a branch of the large snapshot (`append_into`; medians of 3 runs, 2026-12-27, the
+same machine, again under load) costs what the documents hold. Every append used to read and compare
+the whole workspace, which took 1.5 to 1.9 s on a similar one of 1,040,000 triples:
+
+| Document | Time |
+|---|---:|
+| a person: a blank node with a name and a link from an entity | 60 ms |
+| a second one, now that the workspace has an index of its blank nodes | 0.05 ms |
+| a dataset of a hundredth of the size (10,900 triples) | 149 ms |
+| the adverse case: all 1,090,000 triples to a workspace that has one | 8.3 s |
+
+In the last case nearly everything is new, and `parse` reads the same document in 1.8 s.
+
 RDFC-1.0 work depends on the structure, not the size: blank nodes that differ in their own
 triples, like the 20,000 addresses here, need no Hash N-Degree Quads at all. For indistinguishable
 blank nodes, `Dataset::canonicalize` with an unlimited work limit reported these
