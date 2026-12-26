@@ -303,10 +303,12 @@ paths, filters, expressions with `REGEX` and `REPLACE`, aggregates, named graphs
 generated datasets must give the same solutions as multisets (up to blank node renaming, numbers
 by value), the same booleans and isomorphic graphs, and 250 generated update requests must leave
 the same dataset. rdflib departs from the specification in more than a dozen places
-(multiplicities of joins and of `*` and `?` paths, the scope of variables in nested groups,
+(multiplicities of joins and of `*`, `?` and `!` paths, the scope of variables in nested groups,
 error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions among others);
 the test module lists them, the generators avoid them, and a test pins each one, so that a fixed
-rdflib shows up. Rust tests check that results do not depend on the history of a snapshot, an
+rdflib shows up. The same module transcribes the definitions of property paths (section 18.4) and
+compares the multisets they give for 500 generated paths, alone, joined with bindings of their
+ends, in `OPTIONAL` and in `EXISTS`. Rust tests check that results do not depend on the history of a snapshot, an
 update model (random ground updates against a reference set of quads, with the content digest of
 the result), blank nodes and annotations in updates, atomicity, the regular-expression functions
 and the results formats.

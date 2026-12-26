@@ -252,6 +252,34 @@ fn solutions_are_multisets_and_paths_follow_the_spec() {
         ),
         [["<http://example.org/d>"]]
     );
+    // They are sets: one solution per pair, however many predicates link it. An alternative is a
+    // union, also between the forward and the inverse predicates.
+    let s = parse(
+        "PREFIX : <http://example.org/> :a :p :b ; :q :b , :c ; :r :c . :b :p :a . :a :p :a .
+         :g { :a :p :b ; :q :b }",
+        Format::TriG,
+    );
+    let count = |pattern: &str| {
+        let q = format!("PREFIX : <http://example.org/> SELECT * {{ {pattern} }}");
+        select(&s, &q).len()
+    };
+    for (pattern, solutions) in [
+        (":a !:z :b", 1),
+        (":a !() ?x", 3),
+        ("?x !(:z|:q) ?y", 4),
+        ("?x !:p :c", 1),
+        (":b !^:z ?x", 1),
+        ("?x !^:z ?y", 4),
+        (":a !(:z|^:z) :b", 2),
+        (":a !(:z|^:z) :a", 2),
+        (":a (:p|:q) :b", 2),
+        (":a (!:z)+ ?x", 3),
+        (":c (!^:z)/(!:r) ?x", 3),
+        ("GRAPH ?g { ?x !:z ?y }", 1),
+        (":a !:p ?x . ?x !:p ?y", 0),
+    ] {
+        assert_eq!(count(pattern), solutions, "{pattern}");
+    }
     // Cycles terminate.
     assert_eq!(
         select(
@@ -259,7 +287,7 @@ fn solutions_are_multisets_and_paths_follow_the_spec() {
             "PREFIX : <http://example.org/> SELECT ?x { :a (:p|:q)* ?x }"
         )
         .len(),
-        4
+        3
     );
 }
 

@@ -291,6 +291,8 @@ Versioned knowledge graphs, live queries and exact optimization
   - `<a> p* ?x` and `<a> p? ?x` match `<a>` itself also when `VALUES`, a parameter or another
     pattern binds `?x`; the solution was lost if the graph does not have `<a>`. A sequence inside
     `(p?/q?)+` does not match a term outside the graph to itself.
+  - A negated property set gives a pair of nodes once, however many predicates link it:
+    `?x !:p ?y` had one solution per triple, which inflated counts.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 

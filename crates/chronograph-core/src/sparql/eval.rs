@@ -635,14 +635,17 @@ impl<'a> Eval<'a> {
         Ok(self.store.in_graph(t, &graph)?)
     }
 
-    /// The `(start, end)` pairs of a path with optionally bound ends. Closures are sets: each
-    /// pair occurs once.
+    /// The `(start, end)` pairs of a path with optionally bound ends, once each (but see
+    /// [`Eval::negated_pairs`]): the operators that stay paths are sets.
     fn path_pairs(
         &mut self,
         s: Option<Tid>,
         path: &PathOp,
         o: Option<Tid>,
     ) -> Result<Vec<(Tid, Tid)>> {
+        if let PathOp::Negated(..) = path {
+            return self.negated_pairs(path, s, o);
+        }
         match (s, o) {
             (Some(x), _) => {
                 // With both ends bound a closure stops as soon as it reaches the end.
@@ -664,16 +667,9 @@ impl<'a> Eval<'a> {
             (None, None) => {
                 let graph = self.graph.clone();
                 let mut out = Vec::new();
-                match path {
-                    PathOp::Negated(..) => {
-                        self.negated_pairs(path, None, None, &mut out)?;
-                    }
-                    _ => {
-                        for x in self.store.graph_nodes(&graph)? {
-                            for e in self.path_from(x, path, true)? {
-                                out.push((x, e));
-                            }
-                        }
+                for x in self.store.graph_nodes(&graph)? {
+                    for e in self.path_from(x, path, true)? {
+                        out.push((x, e));
                     }
                 }
                 Ok(out)
@@ -681,9 +677,8 @@ impl<'a> Eval<'a> {
         }
     }
 
-    /// The ends of `path` from `start` (forward) or the starts that reach `start` (backward).
-    /// Closures and their insides have set semantics; a top-level negated property set keeps
-    /// one result per triple.
+    /// The ends of `path` from `start` (forward) or the starts that reach `start` (backward), as
+    /// a set: only closures and what is inside them are evaluated from node to node.
     fn path_from(&mut self, start: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
         match path {
             PathOp::Link(p) => self.link(start, *p, forward),
@@ -702,14 +697,14 @@ impl<'a> Eval<'a> {
     }
 
     fn negated(&mut self, start: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
-        let mut pairs = Vec::new();
-        if forward {
-            self.negated_pairs(path, Some(start), None, &mut pairs)?;
-            Ok(pairs.into_iter().map(|(_, e)| e).collect())
+        let ends = if forward {
+            let pairs = self.negated_pairs(path, Some(start), None)?;
+            pairs.into_iter().map(|(_, e)| e).collect()
         } else {
-            self.negated_pairs(path, None, Some(start), &mut pairs)?;
-            Ok(pairs.into_iter().map(|(b, _)| b).collect())
-        }
+            let pairs = self.negated_pairs(path, None, Some(start))?;
+            pairs.into_iter().map(|(b, _)| b).collect()
+        };
+        Ok(unique(ends))
     }
 
     /// The other ends of the triples of `node` with predicate `p`.
@@ -800,39 +795,47 @@ impl<'a> Eval<'a> {
         Ok(out)
     }
 
-    /// The pairs of a negated property set: one per triple whose predicate is not excluded.
+    /// The pairs of a negated property set. `!(a|^b)` is the union of `!(a)` and `!(^b)`, and
+    /// each of these is a set: a pair occurs once, however many predicates link it
+    /// ("{ μ | ∃ triple(μ'(μ,x), p, μ'(μ,y)) in G, such that the IRI of p ∉ S }", section 18.4).
     fn negated_pairs(
         &mut self,
         path: &PathOp,
         s: Option<Tid>,
         o: Option<Tid>,
-        out: &mut Vec<(Tid, Tid)>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(Tid, Tid)>> {
         let PathOp::Negated(fwd, inv) = path else {
             unreachable!("a negated property set")
         };
-        let graph = self.graph.clone();
-        let forward_part = !fwd.is_empty() || inv.is_empty();
-        if forward_part {
-            self.store
-                .match_quads(s, None, o, &graph, &mut |_, a, p, b| {
-                    if !fwd.contains(&p) {
-                        out.push((a, b));
-                    }
-                    Ok(())
-                })?;
+        let mut out = Vec::new();
+        if !fwd.is_empty() || inv.is_empty() {
+            out = self.linked_except(fwd, s, o)?;
         }
         if !inv.is_empty() {
-            // `^p` in the set: links from the end to the start whose predicate is not excluded.
-            self.store
-                .match_quads(o, None, s, &graph, &mut |_, a, p, b| {
-                    if !inv.contains(&p) {
-                        out.push((b, a));
-                    }
-                    Ok(())
-                })?;
+            let pairs = self.linked_except(inv, o, s)?;
+            out.extend(pairs.into_iter().map(|(a, b)| (b, a)));
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// The pairs of a subject and an object that a predicate not in `except` links, once each.
+    fn linked_except(
+        &mut self,
+        except: &[Tid],
+        s: Option<Tid>,
+        o: Option<Tid>,
+    ) -> Result<Vec<(Tid, Tid)>> {
+        let graph = self.graph.clone();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        self.store
+            .match_quads(s, None, o, &graph, &mut |_, a, p, b| {
+                if !except.contains(&p) && seen.insert((a, b)) {
+                    out.push((a, b));
+                }
+                Ok(())
+            })?;
+        Ok(out)
     }
 
     // ----- grouping -----

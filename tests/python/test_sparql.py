@@ -13,9 +13,11 @@ comparisons, checked against the specification and pinned by
   active graph does not have it (18.4: such a path ranges over the nodes of the graph); another
   entry of ``CUSTOM_EVALS`` drops these solutions;
 - zero-or-more and zero-or-one paths (``p*``, ``p?``) yield a node twice when the empty path
-  and a cycle or loop both reach it (18.5 reaches each node once): queries with such paths are
+  and a cycle or loop both reach it, and a negated property set a pair of nodes once for every
+  predicate that links them (all are sets of mappings, 18.4): queries with such paths are
   compared as sets of solutions, without them in aggregates, and ``CONSTRUCT`` (whose blank
-  nodes are per solution) over distinct solutions;
+  nodes are per solution) over distinct solutions; ``PathsAgainstTheDefinition`` compares their
+  multiplicities with a transcription of the definitions;
 - its property paths take a literal whose value is false (``0``, ``""``) for an unbound
   variable: the generated data has no such literal;
 - ``E && false`` is an error instead of false when ``E`` is one (17.2): every filter atom is
@@ -522,7 +524,7 @@ P = [f"<{EX}p{i}>" for i in range(3)]
 Q = [f"<{EX}q{i}>" for i in range(2)]
 VARS = ["?a", "?b", "?c", "?d"]
 INTEGER = XSD + "integer"
-STAR_PATH = re.compile(r"[>)][*?]")
+SET_PATH = re.compile(r"(?P<star>[>)])[*?]|!\((?=<)")
 VARIABLE = re.compile(r"\?[a-d]\b")
 FROM = f"FROM <{EX}g1> FROM NAMED <{EX}g2>"
 NUMERIC = {XSD + t for t in ("integer", "decimal", "double", "float", "int", "long")}
@@ -700,11 +702,17 @@ def gen_group(rng: random.Random, depth: int = 0, variables: list[str] | None = 
     return " ".join(parts + values)
 
 
+def without_set_paths(g: str) -> str:
+    """``g`` without the paths rdflib gives duplicates for: ``p+`` for ``p*`` and ``p?``, and ``p``
+    for ``!(p)``."""
+    return SET_PATH.sub(lambda m: f"{m['star']}+" if m["star"] else "(", g)
+
+
 def gen_query(rng: random.Random) -> str:
     g = gen_group(rng)
     k = rng.random()
     if k < 0.2 or 0.42 <= k < 0.46:
-        g = STAR_PATH.sub(lambda m: m.group(0)[0] + "+", g)
+        g = without_set_paths(g)
     if k < 0.12:
         v = gen_var(rng)
         if k < 0.04:
@@ -715,7 +723,7 @@ def gen_query(rng: random.Random) -> str:
         return (
             f"SELECT ?s (SUM(?o) AS ?sum) (MIN(?o) AS ?min) (MAX(?o) AS ?max) (AVG(?o) AS ?avg) (COUNT(?o) AS ?n) "
             f"WHERE {{ ?s {P[2]} ?o FILTER(isNumeric(?o)) "
-            f"{STAR_PATH.sub(lambda m: m.group(0)[0] + '+', gen_triple(rng))} }} "
+            f"{without_set_paths(gen_triple(rng))} }} "
             "GROUP BY ?s HAVING (COUNT(?o) > 1)"
         )
     if k < 0.26:
@@ -728,8 +736,8 @@ def gen_query(rng: random.Random) -> str:
             "ORDER BY DESC(?o) LIMIT 2"
         )
     if k < 0.42:
-        # rdflib's duplicates of p* and p? solutions would give extra blank nodes.
-        where = f"{{ SELECT DISTINCT * WHERE {{ {g} }} }}" if STAR_PATH.search(g) else g
+        # rdflib's duplicates of p*, p? and !(p) solutions would give extra blank nodes.
+        where = f"{{ SELECT DISTINCT * WHERE {{ {g} }} }}" if SET_PATH.search(g) else g
         return f"CONSTRUCT {{ ?a <{EX}q> ?b . ?b <{EX}r> [ <{EX}v> ?c ] }} WHERE {{ {where} }}"
     if k < 0.46:
         return f"SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?m) WHERE {{ {g} }}"
@@ -1027,7 +1035,7 @@ class AgainstRdflib(unittest.TestCase):
             self.assertTrue(all(row[names.index(v)] is None for row in theirs), f"{v} is missing: {msg}")
         a = [tuple(_value(_rdflib_term(x)) for x in row) for row in ours.rows]
         b = [tuple(_value(row[names.index(v)] if v in names else None) for v in ours.variables) for row in theirs]
-        if STAR_PATH.search(q):
+        if SET_PATH.search(q):
             a, b = list(dict.fromkeys(a)), list(dict.fromkeys(b))
         self.assertTrue(same_rows(a, b), msg + f"\nours: {sorted(map(repr, a))}\nrdflib: {sorted(map(repr, b))}")
         return "select"
@@ -1121,6 +1129,10 @@ class AgainstRdflib(unittest.TestCase):
             self.assertEqual(got, expected, q)
         construct = f"CONSTRUCT {{ ?o <{EX}r> ?x }} WHERE {{ ?x <{EX}p> ?o }}"
         self.assertEqual((len(sparql.query(s, construct)), len(self._dataset(data).query(construct).graph)), (2, 3))  # type: ignore[arg-type]
+        parallel = f"<{EX}n0> <{EX}p> <{EX}n1> .\n<{EX}n0> <{EX}q> <{EX}n1> .\n"
+        q = f"SELECT * {{ ?x !(<{EX}r>) ?y }}"
+        got = (len(sparql.query(rdf.parse(parallel, "nquads"), q)), len(self._dataset(parallel).query(q)))  # type: ignore[arg-type]
+        self.assertEqual(got, (1, 2))
         with self.assertRaisesRegex(Exception, "NegatedPath"):
             list(self._dataset(data).query(f"SELECT * {{ ?x !(^<{EX}p>) ?y }}"))
         chain = f"<{EX}n0> <{EX}p> <{EX}n1> .\n<{EX}n1> <{EX}p> <{EX}n2> .\n<{EX}n2> <{EX}p> <{EX}n3> .\n"
@@ -1164,6 +1176,183 @@ class AgainstRdflib(unittest.TestCase):
                 self.assertEqual(counts, expected, text)
         finally:
             rdflib.plugins.sparql.CUSTOM_EVALS.update({self.JOIN: join, self.PATHS: paths})
+
+
+# --- property paths against section 18.4 --------------------------------------------------------
+
+Solution = dict[str, str]
+Bag = collections.Counter[frozenset[tuple[str, str]]]
+
+
+def _join(a: Iterable[Solution], b: list[Solution]) -> list[Solution]:
+    return [{**m, **n} for m in a for n in b if all(n.get(v, t) == t for v, t in m.items())]
+
+
+def _solutions_of(bag: Bag) -> list[Solution]:
+    return [dict(m) for m in bag.elements()]
+
+
+class PathModel:
+    """The definitions of section 18.4 of SPARQL 1.1, one method for each: the multiset of
+    solution mappings of ``Path(X, path, Y)`` over a set of triples. A path is a tuple of its
+    operator and its operands, a variable a string that starts with ``?``."""
+
+    def __init__(self, triples: Iterable[tuple[str, str, str]]) -> None:
+        self.triples = set(triples)
+        self.nodes = {t for s, _, o in self.triples for t in (s, o)}
+        self.fresh = itertools.count()
+
+    def eval(self, x: str, path: Any, y: str) -> Bag:
+        if x == y and x.startswith("?"):
+            # One variable at both ends: the solutions that give both ends the same term.
+            other = f"?end{next(self.fresh)}"
+            both = _solutions_of(self.eval(x, path, other))
+            return collections.Counter(frozenset({(x, m[x])}) for m in both if m[x] == m[other])
+        return getattr(self, path[0])(x, y, *path[1:])  # type: ignore[no-any-return]
+
+    def pairs(self, x: str, y: str, found: Iterable[tuple[str, str]]) -> Bag:
+        """One mapping for every pair of ``found`` that agrees with the ends."""
+        out: Bag = collections.Counter()
+        for pair in found:
+            if all(end.startswith("?") or end == t for end, t in zip((x, y), pair, strict=True)):
+                out[frozenset((end, t) for end, t in zip((x, y), pair, strict=True) if end.startswith("?"))] += 1
+        return out
+
+    def link(self, x: str, y: str, iri: str) -> Bag:
+        return self.pairs(x, y, ((s, o) for s, p, o in self.triples if p == iri))
+
+    def inv(self, x: str, y: str, path: Any) -> Bag:
+        return self.eval(y, path, x)
+
+    def seq(self, x: str, y: str, p: Any, q: Any) -> Bag:
+        v = f"?v{next(self.fresh)}"
+        joined = _join(_solutions_of(self.eval(x, p, v)), _solutions_of(self.eval(v, q, y)))
+        return collections.Counter(frozenset((k, t) for k, t in m.items() if k != v) for m in joined)
+
+    def alt(self, x: str, y: str, p: Any, q: Any) -> Bag:
+        return self.eval(x, p, y) + self.eval(x, q, y)
+
+    def nps(self, x: str, y: str, iris: frozenset[str]) -> Bag:
+        return self.pairs(x, y, {(s, o) for s, p, o in self.triples if p not in iris})
+
+    def opt(self, x: str, y: str, path: Any) -> Bag:
+        zero: set[tuple[str, str]] = {(n, n) for n in self.nodes}
+        if not (x.startswith("?") and y.startswith("?")):
+            zero = {(end, end) for end in (x, y) if not end.startswith("?")}
+        return collections.Counter(set(self.pairs(x, y, zero)) | set(self.eval(x, path, y)))
+
+    def step(self, x: str, path: Any) -> list[str]:
+        return [m["?n"] for m in _solutions_of(self.eval(x, path, "?n"))]
+
+    def alp(self, x: str, path: Any, visited: set[str]) -> None:
+        if x not in visited:
+            visited.add(x)
+            for n in self.step(x, path):
+                self.alp(n, path, visited)
+
+    def star(self, x: str, y: str, path: Any) -> Bag:
+        def reach(t: str) -> set[str]:
+            visited: set[str] = set()
+            self.alp(t, path, visited)
+            return visited
+
+        return self.closure(x, y, path, "star", reach)
+
+    def plus(self, x: str, y: str, path: Any) -> Bag:
+        def reach(t: str) -> set[str]:
+            visited: set[str] = set()
+            for n in self.step(t, path):
+                self.alp(n, path, visited)
+            return visited
+
+        return self.closure(x, y, path, "plus", reach)
+
+    def closure(self, x: str, y: str, path: Any, name: str, reach: Callable[[str], set[str]]) -> Bag:
+        if x.startswith("?") and y.startswith("?"):
+            return self.pairs(x, y, {(t, n) for t in self.nodes for n in reach(t)})
+        if x.startswith("?"):
+            return self.eval(y, (name, ("inv", path)), x)
+        return self.pairs(x, y, {(x, n) for n in reach(x)})
+
+
+class PathsAgainstTheDefinition(unittest.TestCase):
+    IRIS = ("urn:p", "urn:q", "urn:r")
+    OUTSIDE = ("urn:out", rdf.literal(7))
+
+    def _path(self, rng: random.Random, depth: int) -> tuple[str, Any]:
+        """A path as text and as the algebra has it."""
+        k = rng.random()
+        iri = rng.choice(self.IRIS)
+        if k < 0.15 or depth == 0:
+            return f"<{iri}>", ("link", iri)
+        if k < 0.3:
+            forward, inverse = (rng.sample(self.IRIS, rng.randrange(3)) for _ in range(2))
+            text = f"!({'|'.join([f'<{i}>' for i in forward] + [f'^<{i}>' for i in inverse])})"
+            backward = ("inv", ("nps", frozenset(inverse)))
+            if not inverse:
+                return text, ("nps", frozenset(forward))
+            return text, ("alt", ("nps", frozenset(forward)), backward) if forward else backward
+        text, path = self._path(rng, depth - 1)
+        if k < 0.4:
+            return f"^({text})", ("inv", path)
+        if k < 0.75:
+            mark, name = rng.choice([("*", "star"), ("+", "plus"), ("?", "opt")])
+            return f"({text}){mark}", (name, path)
+        second, other = self._path(rng, depth - 1)
+        mark, name = rng.choice([("/", "seq"), ("|", "alt")])
+        return f"({text}{mark}{second})", (name, path, other)
+
+    def test_paths_are_the_multisets_of_section_18_4(self) -> None:
+        rng = random.Random(315)
+        kinds: collections.Counter[str] = collections.Counter()
+        repeated = outside = 0
+        for _ in range(500):
+            nodes = [f"urn:n{i}" for i in range(rng.randint(1, 4))]
+            triples = {(rng.choice(nodes), rng.choice(self.IRIS), rng.choice(nodes)) for _ in range(rng.randrange(8))}
+            graph = rng.choice(["", " <urn:g>"]) if triples else ""
+            noise = "" if graph else "<urn:out> <urn:p> <urn:n0> <urn:h> .\n"
+            s = rdf.parse("".join(f"<{a}> <{p}> <{b}>{graph} .\n" for a, p, b in triples) + noise, "nquads")
+            model = PathModel(triples)
+            terms = [*nodes, *self.OUTSIDE]
+            x, y = (rng.choice(["?x", "?y", "?x", rng.choice(terms)]) for _ in range(2))
+            text, path = self._path(rng, 3)
+
+            def show(t: str) -> str:
+                return t if t.startswith(("?", '"')) else f"<{t}>"
+
+            pattern = f"{show(x)} {text} {show(y)}"
+            pattern = f"GRAPH <urn:g> {{ {pattern} }}" if graph else pattern
+            found = _solutions_of(model.eval(x, path, y))
+            # What binds the ends before: rows of terms and UNDEF.
+            before = [
+                {v: t for v in ("?x", "?y") if (t := rng.choice([*terms, None])) is not None}
+                for _ in range(rng.randint(1, 4))
+            ]
+            rows = " ".join(f"({' '.join(show(m[v]) if v in m else 'UNDEF' for v in ('?x', '?y'))})" for m in before)
+            values = f"VALUES (?x ?y) {{ {rows} }}"
+            kind = rng.choice(["alone", "alone", "join", "values last", "optional", "exists"])
+            if kind == "alone":
+                q, expected = pattern, found
+            elif kind == "join":
+                q, expected = f"{values} {pattern}", _join(before, found)
+            elif kind == "values last":
+                q, expected = f"{pattern} {values}", _join(before, found)
+            elif kind == "optional":
+                q = f"{values} OPTIONAL {{ {pattern} }}"
+                expected = [n for m in before for n in _join([m], found) or [m]]
+            else:
+                q = f"{values} FILTER EXISTS {{ {pattern} }}"
+                expected = [m for m in before if model.eval(m.get(x, x), path, m.get(y, y))]
+            got = _solutions(sparql.query(s, f"SELECT * {{ {q} }}"))
+            key = [frozenset((f"?{v}", t) for v, t in zip(got.variables, r, strict=True) if t) for r in got.rows]
+            want = [frozenset(m.items()) for m in expected]
+            msg = f"\n{q}\n{sorted(triples)}\nours: {sorted(map(sorted, key))}\nmodel: {sorted(map(sorted, want))}"
+            self.assertEqual(collections.Counter(key), collections.Counter(want), msg)
+            kinds[kind] += len(want) > 0
+            repeated += len(set(want)) < len(want)
+            outside += any(t in self.OUTSIDE for m in want for _, t in m)
+        self.assertTrue(all(kinds[k] > 10 for k in ("alone", "join", "values last", "optional", "exists")), kinds)
+        self.assertGreater(min(repeated, outside), 30)
 
 
 @unittest.skipIf(rdflib is None, "rdflib is not installed")
