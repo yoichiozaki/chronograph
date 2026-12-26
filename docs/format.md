@@ -239,7 +239,7 @@ hex digits; *ID lists* are IDs one per line.
 |---|---|---|
 | `GET /refs` | | `200`: one `name id` line per ref, sorted by name |
 | `GET /refs/<name>` | | `200`: the commit ID and a newline; `404` `RefNotFound` |
-| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit, whose history must hold the ref's, under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` |
+| `POST /refs/<name>` | a commit ID | fast-forwards the ref to the stored commit, whose history must hold the ref's, under its lock: `200` with the ID; `404` `CommitNotFound`; `409` `NotFastForward` or `NestedRef` |
 | `GET /chain/<id>/<limit>` | | `200`: up to `limit` commits (`1 ≤ limit ≤ 4096`) of the history of `id`, each on a line with the commits that it links to: `id`, `id parent` or `id parent merged`. `id` comes first, then those that it links to, then those that these link to, and so on, every commit once. There are fewer than `limit` only where the history ends |
 | `POST /chain/<limit>` | an ID list (at most `limit`) | `200`: the same for the histories of several commits together, which come first |
 | `POST /objects/has` | an ID list (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order, then a newline |
@@ -275,6 +275,7 @@ first line and its fields on the following ones, which clients turn back into th
 | `405` | `MethodNotAllowed` | a method the path does not take (with `Allow`) |
 | `409` | `NotFastForward` | name, current and new commit on the next lines |
 | `409` | `RefConflict` | name, expected and actual commit on the next lines (`-` for none) |
+| `409` | `NestedRef` | on the next line which refs keep the ref from being created: one that it would be nested below, or some that are nested below it (`a` and `a/b`) |
 | `413` | `TooLarge` | a declared body larger than the path accepts |
 | `500` | `Io` | a failure of the server's file system (details stay in the server) |
 | `501` | `NotImplemented` | a transfer encoding |

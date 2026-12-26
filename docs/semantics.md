@@ -865,16 +865,17 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   compare versions, so load what they combine through one handle. Loads that run at the same time
   through one handle return the same lineage. Other handles and processes build their own lineages.
   `forget()` drops the memory.
-- **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
-  and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
-  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one
-  while the other exists raises `RepositoryError`); deleting the last ref nested below a name
-  removes its directories, so the name can become a ref again. Names are compared **exactly** on
-  every file system: `MAIN` is not `main`. Windows and macOS keep both in one file, however, so a
-  ref cannot be created beside a ref, or a directory of nested refs, whose name differs from its
-  own only in letter case (`InvalidValueError` naming the other one). The rule is the same
-  everywhere, so every repository can be copied to every platform. Refs that already differ only in
-  case, which earlier versions could create on Linux, can still be read, moved and deleted there.
+- **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_` and
+  `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at most
+  200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one while the
+  other exists raises `RepositoryError`, also by a `push` to a server); deleting the last ref nested
+  below a name removes its directories, so the name can become a ref again. Names are compared
+  **exactly** on every file system: `MAIN` is not `main`. Windows and macOS keep both in one file,
+  however, so a ref cannot be created beside a ref, or a directory of nested refs, whose name
+  differs from its own only in letter case (`InvalidValueError` naming the other one). The rule is
+  the same everywhere, so every repository can be copied to every platform. Refs that already differ
+  only in case, which earlier versions could create on Linux, can still be read, moved and deleted
+  there.
 - `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
   (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises `RefConflictError`

@@ -1499,13 +1499,24 @@ impl Repository {
     /// Checks that ref `name` can be created: no ref, and no directory of refs, may have the same
     /// name in other letters' case, because many file systems take the two for one file. The rule
     /// is the same on every file system, so that a repository can be copied to any other
-    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`). An empty directory left
-    /// behind is no obstacle and is removed.
+    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`).
     fn check_new_ref(&self, name: &str) -> Result<()> {
+        match self.obstacle(name)? {
+            None => Ok(()),
+            Some(Obstacle::Name(why)) => Err(Error::InvalidArgument(why)),
+            Some(Obstacle::Nested(path, message)) => Err(Error::Io {
+                path: path.display().to_string(),
+                message,
+            }),
+        }
+    }
+
+    /// What keeps ref `name` from being created, if anything does. An empty directory left behind
+    /// is no obstacle and is removed.
+    pub(crate) fn obstacle(&self, name: &str) -> Result<Option<Obstacle>> {
         let refuse = |why: String| {
-            Err(Error::InvalidArgument(format!(
-                "ref {name:?} cannot be created: {why}"
-            )))
+            let why = format!("ref {name:?} cannot be created: {why}");
+            Ok(Some(Obstacle::Name(why)))
         };
         if name
             .split('/')
@@ -1513,11 +1524,9 @@ impl Repository {
         {
             return refuse("names ending with \".lock\" are lock files".into());
         }
-        let nested = |path: &Path, while_what: String| {
-            Err(Error::Io {
-                path: path.display().to_string(),
-                message: format!("ref {name:?} cannot be created while {while_what}"),
-            })
+        let nested = |path: PathBuf, while_what: String| {
+            let message = format!("ref {name:?} cannot be created while {while_what}");
+            Ok(Some(Obstacle::Nested(path, message)))
         };
         let mut path = self.root.join("refs");
         let mut above = String::new();
@@ -1539,15 +1548,15 @@ impl Repository {
             above.push_str(part);
             if above != name {
                 if path.is_file() {
-                    return nested(&path, format!("ref {above:?} exists"));
+                    return nested(path, format!("ref {above:?} exists"));
                 }
                 above.push('/');
             }
         }
         if path.is_dir() && remove_empty_dirs(&path).is_err() && path.is_dir() {
-            return nested(&path, "refs nested below it exist".into());
+            return nested(path, "refs nested below it exist".into());
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Every ref and the commit it points to, sorted by name.
@@ -2118,6 +2127,14 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+/// What keeps a ref from being created (see [`Repository::obstacle`]), and how that is said.
+pub(crate) enum Obstacle {
+    /// Its name, which not every file system can tell from another.
+    Name(String),
+    /// Another ref at this path, or refs in the directory there: `a` and `a/b` cannot both exist.
+    Nested(PathBuf, String),
 }
 
 /// `tip` as the last version of a history that begins at `cut`, one of its ancestors (see

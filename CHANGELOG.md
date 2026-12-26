@@ -717,7 +717,9 @@ Versioned knowledge graphs, live queries and exact optimization
   rule (#426). `python -m chronograph serve` no longer serves without a token when the variable
   that `--token-env` names is not set or a token is empty: it exits with status 2, as it does
   without a token on an address that other machines can reach, unless `--allow-no-token` is given;
-  the documentation says that pickles of a `RemoteRepository` contain its token (#442).
+  the documentation says that pickles of a `RemoteRepository` contain its token (#442). A `push` of
+  a ref that cannot exist beside one of the server's (`a/b` beside `a`) says so, as with a local
+  repository, where it reported `HTTP 500`.
 
 ## 0.4.0 — unreleased
 

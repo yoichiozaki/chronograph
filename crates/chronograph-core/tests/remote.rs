@@ -483,6 +483,35 @@ fn malformed_and_hostile_requests_are_rejected() {
 }
 
 /// The error kinds and header limits published in docs/format.md ("Replication protocol").
+/// `a` and `a/b` cannot both be refs. A server says which one is in the way in the words of a local
+/// repository, without its path.
+#[test]
+fn a_push_names_the_nested_refs_that_are_in_the_way() {
+    let above = "ref \"a/b\" cannot be created while ref \"a\" exists";
+    let below = "ref \"a\" cannot be created while refs nested below it exist";
+    for (there, here, expected) in [("a", "a/b", above), ("a/b", "a", below)] {
+        let tmp = TempDir::new();
+        let origin = Repository::init(tmp.join("origin")).unwrap();
+        origin.publish(there, &base(), None).unwrap();
+        let mine = Repository::init(tmp.join("mine")).unwrap();
+        mine.publish(here, &base(), None).unwrap();
+        let before = origin.refs().unwrap();
+        let place = |pushed: Result<CommitId, Error>| match pushed {
+            Err(Error::Io { path, message }) => {
+                assert_eq!(message, expected);
+                path
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(place(mine.push(&origin, here)).contains("origin"));
+        let server = RepositoryServer::start(origin, "127.0.0.1:0", None).unwrap();
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        assert_eq!(place(mine.push(&remote, here)), server.url());
+        assert_eq!(remote.remote_refs().unwrap(), before);
+        server.stop();
+    }
+}
+
 #[test]
 fn error_kinds_and_header_limits_match_the_protocol_page() {
     let tmp = TempDir::new();
@@ -562,6 +591,7 @@ fn error_kinds_and_header_limits_match_the_protocol_page() {
             "CommitNotFound",
         ),
         ("GET /refs/nope HTTP/1.1\r\n\r\n".into(), 404, "RefNotFound"),
+        (post("/refs/main/x", &v1.to_string()), 409, "NestedRef"),
         (
             "DELETE /refs/main HTTP/1.1\r\n\r\n".into(),
             405,

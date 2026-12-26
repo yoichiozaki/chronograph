@@ -13,7 +13,7 @@
 //! |---|---|
 //! | `GET /refs` | `200`: one `name id` line per ref |
 //! | `GET /refs/<name>` | `200` with the commit ID, or `404` |
-//! | `POST /refs/<name>` with a commit ID | the ref fast-forwards to the stored commit (compare-and-swap under the server's lock): `200`, `404` or `409` |
+//! | `POST /refs/<name>` with a commit ID | the ref fast-forwards to the stored commit (compare-and-swap under the server's lock): `200`, `404` or `409` (also for a new ref nested below another one, or the other way round) |
 //! | `GET /chain/<id>/<limit>` | `200`: up to `limit` commits (at most 4096) of the history of `id`, `id` first and the nearest ones first, each on a line with the IDs it links to: `id`, `id parent` or `id parent merged` |
 //! | `POST /chain/<limit>` with commit IDs, one per line (at most `limit`) | the same for the histories of several commits together, which are listed first |
 //! | `POST /objects/has` with commit IDs, one per line (at most 4096) | `200`: `1` (stored) or `0` for each ID, in order |
@@ -42,7 +42,8 @@
 //!
 //! Error bodies are text: the error kind on the first line, its fields on the following lines;
 //! clients turn them back into the [`Error`] the server saw (`NotFastForward`, `RefConflict`,
-//! `CommitNotFound`, `RefNotFound`, `InvalidFormat`, `InvalidArgument`, `Locked`). With a
+//! `CommitNotFound`, `RefNotFound`, `InvalidFormat`, `InvalidArgument`, `Locked`, and `NestedRef`,
+//! the `Io` of a ref that cannot be created beside another one: `a/b` beside `a`). With a
 //! token, every request needs `Authorization: Bearer <token>` (`401` otherwise); a second token
 //! may allow reading only (`403` for `POST /refs/<name>`, `POST /objects` and
 //! `PUT /objects/<id>`; see [`ServerOptions`]). The server checks the token, the path and the declared size before it reads a body (uploads of 1 MiB or
@@ -86,8 +87,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::repo::{
-    BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Remote, Repository, check_ref_name,
-    sha256,
+    BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Obstacle, Remote, Repository,
+    check_ref_name, sha256,
 };
 
 /// Largest object a server accepts and a client reads.
@@ -793,6 +794,10 @@ impl RemoteRepository {
                 name: field(0),
                 expected: optional(1),
                 actual: optional(2),
+            },
+            (409, "NestedRef") => Error::Io {
+                path: self.url(),
+                message: fields.join("\n"),
             },
             (400, "InvalidFormat") => Error::InvalidFormat(fields.join("\n")),
             (400, "InvalidArgument") => Error::InvalidArgument(fields.join("\n")),
@@ -1835,7 +1840,14 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
             if !repo.contains(id) {
                 return Err(Error::CommitNotFound(id.to_string()));
             }
-            Repository::fast_forward(repo, &name, id).map(|id| Reply::text(200, format!("{id}\n")))
+            let moved = Repository::fast_forward(repo, &name, id);
+            if let Err(Error::Io { .. }) = moved
+                && let Ok(Some(Obstacle::Nested(_, why))) = repo.obstacle(&name)
+            {
+                // The path stays on the server, but the client may know which refs are in the way.
+                return Ok(Reply::text(409, format!("NestedRef\n{why}")));
+            }
+            moved.map(|id| Reply::text(200, format!("{id}\n")))
         }
         Action::Chain(id, limit) => {
             let (chain, next) = repo.ancestors(id, limit)?;
