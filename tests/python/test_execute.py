@@ -97,6 +97,29 @@ class Writes(unittest.TestCase):
         self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
         self.assertEqual(g.node_count, 5_003)
 
+    def test_delete_takes_lists(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=True)
+        for text, rows, deleted in [
+            ("MATCH (n) WITH collect(n) AS ns DETACH DELETE ns RETURN ns", (([None] * 3,),), (3, 2)),
+            ("MATCH (a)-[rs*2]->(b) DELETE rs RETURN rs, a", (([None, None], "a"),), (0, 2)),
+            ("MATCH (a)-[r]->(b) DETACH DELETE [a, [null, a], r]", (), (2, 2)),
+        ]:
+            with self.subTest(text=text):
+                g = s.branch()
+                r = cg.execute(g, text)
+                self.assertEqual((r.rows, (r.counters.nodes_deleted, r.counters.edges_deleted)), (rows, deleted))
+                self.assertEqual((g.node_count, g.edge_count), (3 - deleted[0], 2 - deleted[1]))
+        g = s.branch()
+        g.add_node("pending")
+        for text in (
+            "MATCH (n) WITH collect(n) + [1] AS mixed DETACH DELETE mixed",
+            "MATCH (n) WITH collect(n) AS ns DELETE ns",
+            "MATCH (n) DELETE [1, 2]",
+        ):
+            with self.subTest(text=text), self.assertRaises(cg.InvalidValueError):
+                cg.execute(g, text)
+        self.assertEqual((g.node_count, g.edge_count), (4, 2))
+
     def test_foreach_forgets_what_its_iterations_delete(self) -> None:
         g = cg.Graph()
         g.add_node("a", {"old": 1})

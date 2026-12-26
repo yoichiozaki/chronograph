@@ -279,6 +279,9 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - `DELETE` takes lists of nodes and relationships, as documented: collected ones, the trail of a
+    variable-length relationship, or lists written there. An expression that can never give an
+    element is an error before the statement runs.
   - What an iteration of `FOREACH` deletes is `null` in the iterations and rows after it. A later
     `SET` brought a deleted node back without its attributes, and a variable of a deleted
     relationship named the one created after it between the same nodes.

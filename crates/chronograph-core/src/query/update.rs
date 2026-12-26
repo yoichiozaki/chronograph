@@ -10,7 +10,7 @@ use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
 use super::matcher::{ClausePlan, Matcher, Step};
 use super::store::{EdgeState, Store};
-use super::syntax::{Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
+use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
 use super::value::{Slots, V, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
@@ -374,6 +374,41 @@ fn plan_remove<'q>(
     })
 }
 
+/// Whether `e` may give something to delete: a node, a relationship, null or a list of those. Any
+/// other expression is refused before the statement runs, whether or not a row reaches it; what
+/// a variable or a property holds is known only then.
+fn deletable(e: &Expr) -> bool {
+    match e {
+        Expr::Null | Expr::Var(_) | Expr::Prop(..) | Expr::Index(..) => true,
+        Expr::List(items) => items.iter().all(deletable),
+        // `+` with a list gives a list.
+        Expr::Chain(first, rest) => rest.iter().fold(deletable(first), |list, (op, x)| {
+            *op == BinOp::Add && (list || deletable(x))
+        }),
+        Expr::Slice(x, ..) => deletable(x),
+        Expr::ListComp { list, map, .. } => deletable(map.as_deref().unwrap_or(list)),
+        Expr::Case { whens, default, .. } => {
+            let default = default.as_deref();
+            default.is_none_or(deletable) || whens.iter().any(|(_, x)| deletable(x))
+        }
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "startnode" | "endnode" => true,
+            "coalesce" | "head" | "last" | "tail" | "reverse" => args.iter().any(deletable),
+            _ => false,
+        },
+        Expr::Lit(_)
+        | Expr::Param(_)
+        | Expr::Map(_)
+        | Expr::Neg(_)
+        | Expr::Not(_)
+        | Expr::Compare(..)
+        | Expr::IsNull(..)
+        | Expr::HasLabels(..)
+        | Expr::Quantified { .. }
+        | Expr::Exists(_) => false,
+    }
+}
+
 fn plan_delete<'q>(
     planner: &mut Planner<'q, '_>,
     plan: &Plan<'q>,
@@ -383,26 +418,10 @@ fn plan_delete<'q>(
 ) -> Result<WriteOp<'q>> {
     for t in targets {
         planner.check_expr(t, Names::of(&plan.layouts[layout]))?;
-        // Expressions that can never be a node or a relationship.
-        if matches!(
-            t,
-            Expr::Lit(_)
-                | Expr::Param(_)
-                | Expr::Chain(..)
-                | Expr::Compare(..)
-                | Expr::Neg(_)
-                | Expr::Not(_)
-                | Expr::IsNull(..)
-                | Expr::HasLabels(..)
-                | Expr::List(_)
-                | Expr::Map(_)
-                | Expr::Slice(..)
-                | Expr::ListComp { .. }
-                | Expr::Quantified { .. }
-                | Expr::Exists(_)
-        ) {
+        if !deletable(t) {
             return Err(err(
-                "DELETE needs nodes or relationships (labels are removed with REMOVE)",
+                "DELETE needs nodes or relationships, or lists of them (labels are removed with \
+                 REMOVE)",
             ));
         }
     }
@@ -990,11 +1009,14 @@ fn forget_in_rows(rows: &mut [Row], store: &Store, since: u64) {
     }
 }
 
-/// Collects the elements a `DELETE` names in a value (nodes, relationships, and those inside
-/// lists and maps), refusing other values.
+/// Collects the elements that a target of `DELETE` gives: a node, a relationship, or those of a
+/// list, also of lists in it. Null gives none; any other value is refused.
 fn deleted_in(v: V, nodes: &mut BTreeSet<u32>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
     match v {
         V::Null => Ok(()),
+        V::List(items) => items
+            .into_iter()
+            .try_for_each(|x| deleted_in(x, nodes, edges)),
         V::Node(n) => {
             nodes.insert(n);
             Ok(())

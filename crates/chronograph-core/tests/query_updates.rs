@@ -974,6 +974,160 @@ fn remove_and_delete() {
     assert_eq!(r.rows, [vec![Value::Null]]);
 }
 
+/// The targets of DELETE may be lists of elements: collected ones, the trail of a variable-length
+/// relationship, or a list written there, nested ones and nulls included.
+#[test]
+fn delete_takes_lists_of_elements() {
+    // a -> b -> c -> d, and e alone.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d", "e"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("c", "d", 1)])
+        .unwrap();
+    let base = g.commit("base");
+    let null = Value::Null;
+    let nulls = |n: usize| list(vec![Value::Null; n]);
+    let ids = "MATCH (a), (b), (c), (d), (e) \
+               WHERE [id(a), id(b), id(c), id(d), id(e)] = ['a', 'b', 'c', 'd', 'e'] ";
+    // (statement, first row, nodes and edges deleted)
+    for (text, row, deleted) in [
+        (
+            "MATCH (n) WITH collect(n) AS ns DETACH DELETE ns RETURN ns".to_string(),
+            vec![nulls(5)],
+            (5, 3),
+        ),
+        // Each edge is on several trails, and counts once.
+        (
+            "MATCH (a)-[rs*2]->(b) DELETE rs RETURN rs, id(a)".into(),
+            vec![nulls(2), s("a")],
+            (0, 3),
+        ),
+        (
+            "MATCH (n)-[rs*0..]->(m) DELETE rs, n RETURN count(*)".into(),
+            vec![i(11)],
+            (5, 3),
+        ),
+        (
+            format!("{ids} DETACH DELETE [a, null, [b, a, [[]]]] RETURN a, c = c"),
+            vec![null.clone(), Value::Bool(true)],
+            (2, 2),
+        ),
+        // Every expression that gives a list or an element of one.
+        (
+            format!("{ids} WITH [a, b] AS l, [e] AS k DETACH DELETE l[1..], l + k, k RETURN l, k"),
+            vec![nulls(2), nulls(1)],
+            (3, 2),
+        ),
+        (
+            format!("{ids} DETACH DELETE [x IN [a, b, c] WHERE id(x) <> 'b'] RETURN a, id(b), c"),
+            vec![null.clone(), s("b"), null.clone()],
+            (2, 3),
+        ),
+        (
+            format!(
+                "{ids} DETACH DELETE [x IN [1, 2] | e], CASE WHEN true THEN [a] ELSE 1 END RETURN 1"
+            ),
+            vec![i(1)],
+            (2, 1),
+        ),
+        (
+            format!(
+                "{ids} DETACH DELETE head([[a, e]]), coalesce(null, [e]), reverse([null]) RETURN 1"
+            ),
+            vec![i(1)],
+            (2, 1),
+        ),
+        (
+            "MATCH (a)-[r]->(b) DELETE startNode(r), [r, endNode(r)] RETURN count(*)".into(),
+            vec![i(3)],
+            (4, 3),
+        ),
+        (
+            "MATCH (n) DELETE [], [null], null RETURN count(*)".into(),
+            vec![i(5)],
+            (0, 0),
+        ),
+    ] {
+        let mut w = base.branch();
+        let r = x(&mut w, &text);
+        assert_eq!(r.rows[0], row, "{text}");
+        let c = r.counters;
+        assert_eq!((c.nodes_deleted, c.edges_deleted), deleted, "{text}");
+        assert_eq!(w.node_count(), 5 - deleted.0 as usize, "{text}");
+        assert_eq!(w.edge_count(), 3 - deleted.1 as usize, "{text}");
+    }
+    // Every parallel edge between the ends of a trail's edges.
+    let mut m = Graph::new_multi(true);
+    m.add_nodes(["a", "b", "c"]).unwrap();
+    for (u, v) in [("a", "b"), ("a", "b"), ("b", "c")] {
+        m.add_parallel_edge(u, v, None, 1, [("type", s("T"))])
+            .unwrap();
+    }
+    let r = x(&mut m, "MATCH ()-[rs*2]->() DELETE rs RETURN rs");
+    assert_eq!(
+        (r.rows, r.counters.edges_deleted),
+        (vec![vec![nulls(2)]], 3)
+    );
+    // A node on the list that keeps a relationship is an error, and so is anything else in a list,
+    // wherever it is; nothing changes, pending edits included.
+    let mut w = base.branch();
+    w.add_node("pending").unwrap();
+    for (text, why) in [
+        (
+            "MATCH (n) WITH collect(n) AS ns DELETE ns",
+            "it still has relationships",
+        ),
+        (
+            "MATCH (n) WITH collect(n) + [1] AS l DETACH DELETE l",
+            "got a integer",
+        ),
+        (
+            "MATCH (n) WITH [[n], [{n: n}]] AS l DETACH DELETE l",
+            "got a map",
+        ),
+        ("MATCH (n) DETACH DELETE n, [id(n), 'x'][0]", "got a string"),
+        ("MATCH (n) WITH {n: n} AS m DETACH DELETE m", "got a map"),
+    ] {
+        let e = execute(&mut w, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(why), "{text}: {e}");
+    }
+    let changes = diff(&base, &w.commit("")).unwrap();
+    assert_eq!(changes.added_nodes, ["pending".into()]);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    // What can never be deleted is an error on every graph.
+    for text in [
+        "MATCH (n) DELETE 1",
+        "MATCH (n) DELETE [n, 1]",
+        "MATCH (n) DELETE [1, 2]",
+        "MATCH (n) DELETE {n: n}",
+        "MATCH (n) DELETE [1] + 2",
+        "MATCH (n) DELETE [n] - 1",
+        "MATCH (n) DELETE [x IN [n] | id(x)]",
+        "MATCH (n) DELETE [x IN labels(n) WHERE true]",
+        "MATCH (n) DELETE range(1, 2)[0..1]",
+        "MATCH (n) DELETE CASE WHEN true THEN 1 ELSE 'x' END",
+        "MATCH (n) DELETE coalesce(id(n), 1)",
+        "MATCH (n) DELETE id(n)",
+        "MATCH (n) DELETE n = n",
+        "MATCH (n) DELETE NOT true",
+        "MATCH (n) DELETE n IS NULL",
+        "MATCH (n) DELETE n:L",
+        "MATCH (n) DELETE EXISTS { (n) }",
+        "MATCH (n) FOREACH (x IN [1] | DELETE x - 1)",
+    ] {
+        for g in [&mut Graph::directed(), &mut base.branch()] {
+            match execute(g, text, &BTreeMap::new()) {
+                Err(Error::InvalidArgument(m)) => {
+                    assert!(
+                        m.contains("DELETE needs nodes or relationships"),
+                        "{text}: {m}"
+                    );
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn foreach_and_clauses_read_earlier_writes() {
     let mut g = Graph::directed();

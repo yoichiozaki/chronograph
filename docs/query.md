@@ -355,11 +355,15 @@ order.
   out to `null`, whether or not the element has it, so `SET x = {a: 1}, x.b = 2` is a conflict on
   `b`, and so is `SET x = {b: 2}` for another row. Properties are applied before labels.
 - `REMOVE` removes the properties and labels it names, at once.
-- `DELETE` deletes the nodes and relationships its expressions give (lists included; `null` is
-  ignored), at once. A node that still has a relationship that the clause does not delete is
-  an error unless the clause is `DETACH DELETE`, which deletes the node's relationships too.
-  Afterwards every reference to a deleted element in the rows, in lists and maps too, is
-  `null`, and stays so if a relationship is created again between the same nodes.
+- `DELETE` deletes the nodes and relationships its expressions give, at once; `null` is ignored.
+  An expression may also give a list of them, with lists in it too, such as a collected one
+  (`WITH collect(n) AS ns DETACH DELETE ns`) or the trail of a variable-length relationship
+  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One that can
+  never give an element, like `1 + 1`, is an error whether or not a row reaches it. A node that
+  still has a relationship that the clause does not delete is an error unless the clause is
+  `DETACH DELETE`, which deletes the node's relationships too. Afterwards every reference to a
+  deleted element in the rows, in lists and maps too, is `null`, and stays so if a relationship is
+  created again between the same nodes.
 - `FOREACH (x IN list | clauses)` runs its clauses, which must change the graph, once per
   element of each row's list, in order. What an iteration deletes is `null` in the later ones, in
   the elements still to come and in the rows after the clause.

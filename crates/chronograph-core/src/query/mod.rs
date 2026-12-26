@@ -91,10 +91,11 @@
 //!   (assigning one value twice is not). Setting a property to null removes it; `x = map` also
 //!   removes the properties the map does not name.
 //! * `REMOVE` (`x.key`, `n:Label`) applies its removals at once.
-//! * `DELETE` deletes the nodes and relationships it names at once; a node that keeps a
-//!   relationship the clause does not delete is an error, unless the clause is `DETACH DELETE`,
-//!   which deletes the node's relationships too. Afterwards every reference to a deleted element
-//!   in the rows (in lists and maps too) is null. Null targets are ignored.
+//! * `DELETE` deletes the nodes and relationships it names, or those in the lists it names, at
+//!   once; a node that keeps a relationship the clause does not delete is an error, unless the
+//!   clause is `DETACH DELETE`, which deletes the node's relationships too. Afterwards every
+//!   reference to a deleted element in the rows (in lists and maps too) is null. Null targets are
+//!   ignored.
 //! * `FOREACH (x IN list | clauses)` runs its clauses (which change the graph) once per element
 //!   of each row's list, in order.
 //!

@@ -167,7 +167,8 @@ enum Clause {
     With(Vec<&'static str>),
     Set(Vec<SetI>),
     Remove(Vec<RemI>),
-    Delete(bool, Vec<&'static str>),
+    /// `DELETE` or `DETACH DELETE` (`true`) of variables, one by one or (`true`) as a list.
+    Delete(bool, Vec<&'static str>, bool),
     Return(Vec<Ex>),
     Count,
 }
@@ -308,11 +309,15 @@ fn text(clauses: &[Clause]) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Clause::Delete(detach, vars) => format!(
-                "{}DELETE {}",
-                if *detach { "DETACH " } else { "" },
-                vars.join(", ")
-            ),
+            Clause::Delete(detach, vars, listed) => {
+                let detach = if *detach { "DETACH " } else { "" };
+                let targets = vars.join(", ");
+                if *listed {
+                    format!("{detach}DELETE [{targets}, null]")
+                } else {
+                    format!("{detach}DELETE {targets}")
+                }
+            }
             Clause::Return(items) => format!(
                 "RETURN {}",
                 items
@@ -952,7 +957,7 @@ impl Interp {
                 }
                 rows
             }
-            Clause::Delete(detach, vars) => {
+            Clause::Delete(detach, vars, _) => {
                 let mut nodes = BTreeSet::new();
                 let mut edges = BTreeSet::new();
                 for row in &rows {
@@ -1181,7 +1186,7 @@ fn random_foreach(rng: &mut Rng, nodes: &Vars, rels: &Vars, ints: &Vars, depth: 
             }
             3 if depth == 0 => random_foreach(rng, &nodes, &rels, &ints, 1),
             4 | 5 if !targets.is_empty() => {
-                Clause::Delete(rng.below(3) != 0, vec![*rng.pick(&targets)])
+                Clause::Delete(rng.below(3) != 0, vec![*rng.pick(&targets)], false)
             }
             _ if !targets.is_empty() => Clause::Set(random_set(rng, &targets, &nodes, &ints)),
             _ => continue,
@@ -1351,7 +1356,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     vars.push(*rng.pick(&targets));
                 }
                 vars.dedup();
-                Clause::Delete(rng.below(2) == 0, vars)
+                Clause::Delete(rng.below(2) == 0, vars, rng.below(3) == 0)
             }
             _ => continue,
         };
