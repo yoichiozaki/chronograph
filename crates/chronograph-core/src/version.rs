@@ -97,9 +97,9 @@ impl Lineage {
     }
 
     /// The [`VersionMeta::order`] of a commit that is made now. The numbers in between are for merges
-    /// and for commits that a repository makes again.
+    /// and for commits that a repository makes again. They last for 2⁴⁸ commits of a lineage.
     pub(crate) fn next_order(&self) -> u64 {
-        const STEP: u64 = 1 << 20;
+        const STEP: u64 = 1 << 16;
         self.newest.fetch_add(STEP, Ordering::Relaxed) + STEP
     }
 
