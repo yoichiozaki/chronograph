@@ -3,11 +3,11 @@
 //! against an independent model: the expected dataset, computed quad by quad and loaded
 //! through the RDF mapping, must have the same content digest as the updated workspace.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Error, Graph, Snapshot};
+use chronograph_core::{Error, Graph, Snapshot, Value, diff};
 
 const EX: &str = "http://example.org/";
 
@@ -1078,7 +1078,8 @@ fn exists_gives_its_solution_to_subqueries() {
     // A subquery as the whole pattern, and an assignment to a variable that is bound outside.
     let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
     let is = |t: &str, names: &str| names.split(' ').any(|n| t == format!("<{EX}{n}>"));
-    let kept: [(&str, &dyn Fn(&[String]) -> bool); 4] = [
+    type Keep<'a> = &'a dyn Fn(&[String]) -> bool;
+    let kept: [(&str, Keep<'_>); 4] = [
         ("{ SELECT ?x { ?x :p ?z } }", &|r| is(&r[0], "a b")),
         ("{ { SELECT (:a AS ?x) {} } }", &|r| is(&r[0], "a")),
         ("{ BIND(1 + 1 AS ?n) }", &|r| r[1] == two || r[1] == "-"),
@@ -1695,7 +1696,11 @@ impl Rng {
     }
 
     fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
-        items[(self.next() % items.len() as u64) as usize]
+        items[self.below(items.len())]
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
     }
 }
 
@@ -1767,8 +1772,10 @@ fn ground_updates_equal_loading_the_resulting_dataset() {
     }
 }
 
+const REIFIES: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+
 fn reifies() -> &'static str {
-    "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
+    REIFIES
 }
 
 #[test]
@@ -1819,6 +1826,20 @@ fn updates_with_blank_nodes_and_annotations_follow_the_mapping() {
             }),
         ),
         ("CLEAR DEFAULT", String::new()),
+        // The reifier that the first operation leaves is an annotation again after the second.
+        (
+            "PREFIX : <http://example.org/> DELETE DATA { :flu :causedBy :virus } ;
+             INSERT DATA { :flu :causedBy :virus }",
+            with(""),
+        ),
+        // The triple and its annotation, in another graph.
+        (
+            "MOVE DEFAULT TO <http://example.org/g>",
+            lines
+                .iter()
+                .map(|l| l.replace(" .\n", " <http://example.org/g> .\n"))
+                .collect(),
+        ),
     ];
     for (text, expected) in &cases {
         let mut g = base.branch();
@@ -1863,6 +1884,757 @@ fn updates_with_blank_nodes_and_annotations_follow_the_mapping() {
     assert_eq!(named.graph_names().len(), 1);
     assert_eq!(named.len(), 2 * rdf::to_dataset(&base).unwrap().len());
 }
+
+#[test]
+fn an_update_changes_what_it_says_and_nothing_else() {
+    let update = |g: &mut Graph, text: &str| {
+        sparql::update(g, text, &UpdateOptions::default()).unwrap_or_else(|e| panic!("{text}: {e}"))
+    };
+    let none = || Vec::<(&str, Value)>::new();
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["urn:a", "urn:b", "urn:unused", "carol"])
+        .unwrap();
+    g.set_node_attr("urn:a", "v", 1).unwrap();
+    g.add_parallel_edge("urn:a", "urn:b", Some("urn:p"), 42, none())
+        .unwrap();
+    // This edge is no triple.
+    g.add_parallel_edge("urn:b", "carol", Some("knows"), 3, none())
+        .unwrap();
+    let start = g.commit("not only RDF");
+    let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let of_loading = |doc: &str| -> String {
+        let nodes = parse(doc, Format::Turtle).nodes();
+        nodes
+            .iter()
+            .find(|n| n.starts_with("_:"))
+            .unwrap()
+            .to_string()
+    };
+    let blank = of_loading("[] <urn:q> 1 .");
+    let forget = format!("DELETE WHERE {{ ?b <urn:q> {one} }}");
+    type Expected<'a> = (&'a str, Vec<&'a str>, Vec<&'a str>, Vec<[&'a str; 4]>);
+    // An update, the nodes it adds and removes, and the edges it changes: ends and weights.
+    let cases: Vec<Expected<'_>> = vec![
+        (
+            "INSERT DATA { [] <urn:q> 1 }",
+            vec![one, &blank],
+            vec![],
+            vec![[&blank, one, "-", "1"]],
+        ),
+        // The edge between two nodes has the smallest weight of its triples.
+        (
+            "INSERT DATA { <urn:a> <urn:q> <urn:b> }",
+            vec![],
+            vec![],
+            vec![["urn:a", "urn:b", "42", "1"]],
+        ),
+        (
+            "DELETE DATA { <urn:a> <urn:q> <urn:b> }",
+            vec![],
+            vec![],
+            vec![["urn:a", "urn:b", "1", "42"]],
+        ),
+        (
+            "DELETE { <urn:a> ?p ?o } INSERT { <urn:a> ?p <urn:c> } WHERE { <urn:a> ?p ?o }",
+            vec!["urn:c"],
+            vec![],
+            vec![["urn:a", "urn:b", "42", "-"], ["urn:a", "urn:c", "-", "1"]],
+        ),
+        // A node goes with its last triple, unless it has attributes.
+        (
+            "DELETE DATA { <urn:a> <urn:p> <urn:c> }",
+            vec![],
+            vec!["urn:c"],
+            vec![["urn:a", "urn:c", "1", "-"]],
+        ),
+        (
+            &forget,
+            vec![],
+            vec![one, &blank],
+            vec![[&blank, one, "1", "-"]],
+        ),
+    ];
+    let mut before = start.clone();
+    for (text, added, removed, edges) in cases {
+        update(&mut g, text);
+        let after = g.commit(text);
+        let d = diff(&before, &after).unwrap();
+        let strings = |ids: &[std::sync::Arc<str>]| -> Vec<String> {
+            ids.iter().map(|id| id.to_string()).collect()
+        };
+        assert_eq!(strings(&d.added_nodes), added, "{text}");
+        assert_eq!(strings(&d.removed_nodes), removed, "{text}");
+        let show = |w: Option<u64>| w.map_or("-".into(), |w| w.to_string());
+        let mut changed: Vec<[String; 4]> = Vec::new();
+        for (u, v, before, after) in (d.added_edges.iter().map(|(u, v, w)| (u, v, None, Some(*w))))
+            .chain(
+                d.removed_edges
+                    .iter()
+                    .map(|(u, v, w)| (u, v, Some(*w), None)),
+            )
+            .chain(
+                d.weight_changes
+                    .iter()
+                    .map(|(u, v, a, b)| (u, v, Some(*a), Some(*b))),
+            )
+        {
+            changed.push([u.to_string(), v.to_string(), show(before), show(after)]);
+        }
+        changed.sort();
+        assert_eq!(changed, edges, "{text}");
+        assert!(d.node_attr_changes.is_empty(), "{text}");
+        // As many parallel edges as edges, because each of them has or gets one triple only.
+        assert_eq!(d.edge_attr_changes.len(), edges.len(), "{text}");
+        // The version can be written and read again.
+        let copy = Snapshot::from_bytes(&after.to_bytes()).unwrap();
+        assert_eq!(copy.content_digest(), after.content_digest(), "{text}");
+        before = after;
+    }
+}
+
+/// Attributes that no annotation can stand for.
+fn tags() -> Vec<(&'static str, Value)> {
+    vec![("tags", Value::from(vec![Value::Int(1)]))]
+}
+
+#[test]
+fn blank_nodes_with_more_than_rdf_keep_their_labels() {
+    let doc = "<urn:a> <urn:p> [ <urn:q> \"1\" , [ <urn:p> \"2\" ] ] .";
+    let update = "INSERT { ?x <urn:q> <urn:a> } WHERE { <urn:a> <urn:p> ?x }";
+    let document = parse(doc, Format::Turtle);
+    let grown = |g: &mut Graph| {
+        sparql::update(g, update, &UpdateOptions::default()).unwrap();
+        g.commit("grown")
+    };
+    let end = |s: &Snapshot, u: &str| s.neighbors(u).unwrap()[0].0.to_string();
+    let x = end(&document, "urn:a");
+    let nodes = document.nodes();
+    let y = nodes.iter().find(|n| n.starts_with("_:") && ***n != *x);
+    let y = y.unwrap().to_string();
+    // Nothing but RDF: the labels of loading the result.
+    let result = parse(&doc.replace("\"1\"", "\"1\" , <urn:a>"), Format::Turtle);
+    let s = grown(&mut document.branch());
+    assert_eq!(s.content_digest(), result.content_digest());
+    assert!(!s.has_node(&x) && !s.has_node(&y));
+    // Something else at one of the two blank nodes, at a triple, or in a triple term.
+    type Add<'a> = &'a dyn Fn(&mut Graph) -> chronograph_core::Result<()>;
+    let term = format!("<<( {x} <urn:p> \"1\" )>>");
+    let additions: [(&str, Add<'_>); 6] = [
+        ("attribute", &|g| g.set_node_attr(&y, "v", 1)),
+        ("weight", &|g| {
+            g.set_parallel_edge(&x, "\"1\"", "urn:q", 7, Vec::<(&str, Value)>::new())
+        }),
+        ("attributes of a triple", &|g| {
+            g.set_parallel_edge(&x, "\"1\"", "urn:q", 1, tags())
+        }),
+        ("edge that is no triple", &|g| {
+            g.add_parallel_edge(&y, "urn:a", Some("knows"), 1, tags())
+                .map(|_| ())
+        }),
+        ("triple term without a triple", &|g| g.add_node(&term)),
+        ("name of a graph of such edges", &|g| {
+            let key = format!("knows {x}");
+            g.add_parallel_edge("urn:a", "urn:a", Some(&key), 1, tags())
+                .map(|_| ())
+        }),
+    ];
+    for (name, add) in additions {
+        let mut g = document.branch();
+        add(&mut g).unwrap();
+        let before = g.commit(name);
+        let d = diff(&before, &grown(&mut g)).unwrap();
+        let added: Vec<_> = d
+            .added_edges
+            .iter()
+            .map(|(u, v, w)| (&**u, &**v, *w))
+            .collect();
+        assert_eq!(added, [(&*x, "urn:a", 1)], "{name}");
+        // The edge and its triple.
+        assert_eq!(
+            (d.len(), d.edge_attr_changes.len()),
+            (2, 1),
+            "{name}: {d:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reifier_with_more_than_rdf_stays_a_node() {
+    let doc = format!("_:r {REIFIES} <<( <urn:a> <urn:p> <urn:b> )>> ; <urn:q> \"note\" .");
+    let document = parse(&doc, Format::Turtle);
+    let r = document
+        .nodes()
+        .iter()
+        .find(|n| n.starts_with("_:"))
+        .unwrap()
+        .to_string();
+    let assert_triple = "INSERT DATA { <urn:a> <urn:p> <urn:b> }";
+    let options = UpdateOptions::default();
+    // The note becomes an attribute of the triple as soon as that is asserted.
+    let mut g = document.branch();
+    sparql::update(&mut g, assert_triple, &options).unwrap();
+    let s = g.commit("folded");
+    let edge = s.parallel_edge("urn:a", "urn:b", "urn:p").unwrap();
+    assert_eq!(edge.attrs.get("urn:q"), Some(&Value::from("note")));
+    assert_eq!(s.nodes().len(), 2);
+    // An attribute has no attributes and no weight, so what has them stays what it is.
+    type Add<'a> = &'a dyn Fn(&mut Graph) -> chronograph_core::Result<()>;
+    let note = "\"note\"";
+    let additions: [Add<'_>; 3] = [
+        &|g| g.set_node_attr(&r, "v", 1),
+        &|g| g.set_parallel_edge(&r, note, "urn:q", 7, Vec::<(&str, Value)>::new()),
+        &|g| g.set_parallel_edge(&r, note, "urn:q", 1, tags()),
+    ];
+    for (i, add) in additions.into_iter().enumerate() {
+        let mut g = document.branch();
+        add(&mut g).unwrap();
+        let before = g.commit("more");
+        sparql::update(&mut g, assert_triple, &options).unwrap();
+        let after = g.commit("asserted");
+        let edge = after.parallel_edge("urn:a", "urn:b", "urn:p").unwrap();
+        assert!(edge.attrs.is_empty(), "{i}");
+        let d = diff(&before, &after).unwrap();
+        assert!(
+            d.removed_nodes.is_empty() && d.removed_edges.is_empty(),
+            "{i}"
+        );
+        assert!(
+            d.node_attr_changes.is_empty() && d.weight_changes.is_empty(),
+            "{i}"
+        );
+        assert_eq!(d.edge_attr_changes.len(), 1, "{i}");
+    }
+
+    // Neither does an annotation replace other attributes of its triple, nor do these disappear with
+    // the triple.
+    let doc = format!(
+        "<urn:a> <urn:p> <urn:b> . <urn:c> <urn:about> _:r .
+         _:r {REIFIES} <<( <urn:a> <urn:p> <urn:b> )>> ; <urn:q> \"note\" ."
+    );
+    let forget = "DELETE WHERE { <urn:c> <urn:about> ?r }";
+    for tagged in [false, true] {
+        let mut g = parse(&doc, Format::Turtle).branch();
+        if tagged {
+            g.set_parallel_edge("urn:a", "urn:b", "urn:p", 1, tags())
+                .unwrap();
+        }
+        g.commit("about");
+        sparql::update(&mut g, forget, &options).unwrap();
+        let s = g.commit("forgotten");
+        let edge = s.parallel_edge("urn:a", "urn:b", "urn:p").unwrap();
+        let keys: Vec<&str> = edge.attrs.keys().map(|k| &**k).collect();
+        assert_eq!(keys, [if tagged { "tags" } else { "urn:q" }]);
+        assert_eq!(s.nodes().iter().any(|n| n.starts_with("_:")), tagged);
+        let delete = sparql::update(&mut g, "DELETE DATA { <urn:a> <urn:p> <urn:b> }", &options);
+        match delete {
+            Err(Error::InvalidArgument(e)) if tagged => assert!(e.contains("\"tags\""), "{e}"),
+            r => assert!(r.is_ok() && !tagged, "{r:?}"),
+        }
+        assert_eq!(g.has_uncommitted_edits(), !tagged);
+    }
+}
+
+/// A quad of a template: variables, blank nodes and terms in the syntax of N-Triples, and the name
+/// of the graph, empty for the default graph.
+type Template = [&'static str; 4];
+
+/// Patterns with templates for `DELETE` and `INSERT`.
+const PATTERNS: &[(&str, &[Template], &[Template])] = &[
+    (
+        "?s ?p ?o",
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?s", "?p", "\"1\"", ""],
+            ["?s", "<urn:p>", "?o", ""],
+        ],
+        &[
+            ["?s", "<urn:q>", "_:n", ""],
+            ["_:n", "<urn:p>", "?o", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+            ["_:n", "<urn:p>", "_:m", ""],
+            ["_:m", "<urn:p>", "_:n", ""],
+            ["?s", "<urn:p>", "\"1\"", ""],
+            ["?o", "<urn:q>", "?s", ""],
+            ["?s", "?p", "?o", ""],
+            ["?s", "?p", "?o", "<urn:g>"],
+        ],
+    ),
+    (
+        "GRAPH ?g { ?s ?p ?o }",
+        &[["?s", "?p", "?o", "?g"], ["?s", "?p", "?o", ""]],
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?g", "<urn:p>", "\"1\"", "?g"],
+            ["<urn:a>", "<urn:p>", "<urn:b>", "?g"],
+            ["?g", "<urn:q>", "?s", ""],
+            ["_:n", "<urn:p>", "?o", "?g"],
+        ],
+    ),
+    (
+        "?s ?p ?o . ?o ?q ?x",
+        &[["?s", "?p", "?o", ""], ["?o", "?q", "?x", ""]],
+        &[
+            ["?x", "<urn:p>", "?s", ""],
+            ["?s", "?q", "_:n", ""],
+            ["?o", "<urn:q>", "\"2\"", ""],
+        ],
+    ),
+    (
+        "?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t . ?r ?p ?o",
+        &[["?r", "?p", "?o", ""], ["?r", REIFIES, "?t", ""]],
+        &[
+            ["_:n", REIFIES, "?t", ""],
+            ["_:n", "<urn:q>", "\"copy\"", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+            ["?r", "<urn:p>", "\"more\"", ""],
+            ["?r", "<urn:q>", "\"note\"", ""],
+            ["<urn:a>", "<urn:q>", "?r", ""],
+            ["?r", "<urn:q>", "<urn:a>", ""],
+            ["?r", "?p", "?o", "<urn:g>"],
+            ["<urn:a>", "<urn:p>", "?t", ""],
+        ],
+    ),
+    (
+        "GRAPH ?g { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t . ?r ?p ?o }",
+        &[["?r", "?p", "?o", "?g"], ["?r", REIFIES, "?t", "?g"]],
+        &[
+            ["_:n", REIFIES, "?t", "?g"],
+            ["_:n", "<urn:q>", "\"copy\"", "?g"],
+            ["?r", "?p", "?o", ""],
+            ["?r", REIFIES, "?t", ""],
+        ],
+    ),
+    (
+        "?s ?p ?o BIND(BNODE() AS ?n) BIND(BNODE('k') AS ?m)",
+        &[["?s", "?p", "?o", ""]],
+        &[
+            ["?n", "<urn:p>", "\"1\"", ""],
+            ["?s", "?p", "?o", "?n"],
+            ["<urn:a>", "<urn:p>", "<urn:b>", "?n"],
+            ["?n", "<urn:p>", "?m", ""],
+            ["?m", "<urn:p>", "?n", "?n"],
+            ["_:n", "<urn:p>", "?n", ""],
+        ],
+    ),
+    (
+        "<urn:a> <urn:p> ?o",
+        &[["<urn:a>", "<urn:p>", "?o", ""]],
+        &[
+            ["_:n", "<urn:p>", "?o", ""],
+            ["?o", "<urn:p>", "_:n", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+        ],
+    ),
+    // `INSERT DATA` and `DELETE DATA`.
+    (
+        "",
+        &[
+            ["<urn:a>", "<urn:p>", "<urn:a>", ""],
+            ["<urn:a>", "<urn:p>", "\"1\"", ""],
+            ["<urn:b>", "<urn:p>", "<urn:a>", ""],
+            ["<urn:a>", "<urn:q>", "\"2\"", "<urn:g>"],
+        ],
+        &[
+            ["<urn:a>", "<urn:p>", "<urn:a>", ""],
+            ["<urn:a>", "<urn:p>", "\"1\"", ""],
+            ["<urn:b>", "<urn:p>", "<urn:a>", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+            ["_:n", "<urn:p>", "_:m", ""],
+            ["_:m", "<urn:p>", "_:n", ""],
+            ["_:n", "<urn:q>", "<urn:a>", "<urn:g>"],
+        ],
+    ),
+];
+
+/// A dataset with blank nodes in every position, reifiers, and structures that are alike.
+fn random_document(rng: &mut Rng) -> String {
+    let node = |rng: &mut Rng| {
+        rng.pick(&[
+            "<urn:a>", "<urn:b>", "_:x", "_:y", "_:z", "_:u", "_:v", "_:w",
+        ])
+    };
+    let graph = |rng: &mut Rng| rng.pick(&["", "", "", "<urn:g>", "_:x", "_:g"]);
+    let mut doc = String::new();
+    for _ in 0..2 + rng.below(8) {
+        let (s, p, g) = (node(rng), rng.pick(&["<urn:p>", "<urn:q>"]), graph(rng));
+        let any = node(rng);
+        let o = rng.pick(&["\"1\"", "\"2\"", "<urn:a>", any]);
+        doc += &format!("{s} {p} {o} {g} .\n");
+        if rng.below(3) == 0 {
+            // A reifier of this triple or, now and then, of one that nobody asserts.
+            let r = rng.pick(&["_:r", "_:s", "_:t", "_:x", "<urn:r>"]);
+            let s = if rng.below(4) == 0 { node(rng) } else { s };
+            let g = if rng.below(5) == 0 { graph(rng) } else { g };
+            doc += &format!("{r} {REIFIES} <<( {s} {p} {o} )>> {g} .\n");
+            if rng.below(4) > 0 {
+                doc += &format!("{r} <urn:q> \"note\" {g} .\n");
+            }
+        }
+    }
+    let shape = rng.below(8);
+    for i in 0..1 + rng.below(4) {
+        doc += &match shape {
+            0 => format!("_:c{i} <urn:p> \"1\" .\n"),
+            1 => format!("_:c{i} <urn:p> _:d{i} .\n"),
+            2 => format!("<urn:a> <urn:p> <urn:b> _:c{i} .\n"),
+            3 => format!("_:c{i} <urn:p> _:d{i} .\n_:d{i} <urn:p> _:c{i} .\n"),
+            _ => String::new(),
+        };
+    }
+    doc
+}
+
+type Quads = BTreeSet<Quad>;
+
+/// A random update, and the quads that it deletes and inserts in `s`, whose dataset is `quads`:
+/// `None` if its pattern reads something that is not RDF.
+fn random_update(rng: &mut Rng, s: &Snapshot, quads: &Quads) -> (String, Option<(Quads, Quads)>) {
+    let iri = |id: &str| (!id.is_empty()).then(|| Term::iri(id).unwrap());
+    if rng.below(8) == 0 {
+        let kind = rng.pick(&["ADD", "COPY", "MOVE", "CLEAR"]);
+        let (from, to) = (rng.pick(&["", "urn:g"]), rng.pick(&["", "urn:g", "urn:h"]));
+        let of = |g: &str| {
+            let name = iri(g);
+            quads.iter().filter(move |q| q.graph() == name.as_ref())
+        };
+        let name = |g: &str| match g {
+            "" => "DEFAULT".to_string(),
+            g => format!("GRAPH <{g}>"),
+        };
+        if kind == "CLEAR" {
+            let text = format!("CLEAR SILENT {}", name(from));
+            return (text, Some((of(from).cloned().collect(), Quads::new())));
+        }
+        let text = format!("{kind} SILENT {} TO {}", name(from), name(to));
+        let (mut deleted, mut inserted) = (Quads::new(), Quads::new());
+        if from != to && (from.is_empty() || of(from).next().is_some()) {
+            deleted.extend(of(to).filter(|_| kind != "ADD").cloned());
+            deleted.extend(of(from).filter(|_| kind == "MOVE").cloned());
+            for q in of(from) {
+                let (s, p, o) = (
+                    q.subject().clone(),
+                    q.predicate().clone(),
+                    q.object().clone(),
+                );
+                inserted.insert(Quad::new(s, p, o, iri(to)).unwrap());
+            }
+        }
+        return (text, Some((deleted, inserted)));
+    }
+    let (pattern, delete, insert) = PATTERNS[rng.below(PATTERNS.len())];
+    let mut choose = |from: &[Template], most: usize| -> Vec<Template> {
+        let n = rng.below(most + 1);
+        (0..n).map(|_| from[rng.below(from.len())]).collect()
+    };
+    let (mut delete, insert) = (choose(delete, 2), choose(insert, 3));
+    let data = pattern.is_empty();
+    if data && !insert.is_empty() {
+        delete.clear();
+    }
+    let (offset, limit) = (rng.below(4), 1 + rng.below(3));
+    let group = format!("{{ SELECT * {{ {pattern} }} OFFSET {offset} LIMIT {limit} }}");
+    // The solutions come from a query, which other tests compare with rdflib.
+    let query = if data {
+        "SELECT * {}".to_string()
+    } else {
+        format!("SELECT * {{ {group} }}")
+    };
+    let solutions = sparql::query(s, &query, &QueryOptions::default()).ok();
+    let instances = |templates: &[Template]| -> Option<Quads> {
+        let rows = solutions.as_ref()?.solutions().unwrap();
+        let mut out = Quads::new();
+        for i in 0..rows.len() {
+            let value = |t: &str| match t.split_at(1) {
+                ("?", name) => rows.get(i, name).cloned(),
+                ("_", _) => Some(Term::blank(&format!("new-{i}-{}", &t[2..])).unwrap()),
+                ("<", _) => iri(&t[1..t.len() - 1]),
+                _ => Some(Term::from_node_id(t).unwrap()),
+            };
+            for [s, p, o, g] in templates {
+                let graph = if g.is_empty() { None } else { value(g) };
+                if let (Some(s), Some(Term::Iri(p)), Some(o)) = (value(s), value(p), value(o))
+                    && (g.is_empty() || graph.is_some())
+                {
+                    out.extend(Quad::new(s, p, o, graph));
+                }
+            }
+        }
+        Some(out)
+    };
+    let texts = |templates: &[Template]| -> String {
+        let quad = |[s, p, o, g]: &Template| match *g {
+            "" => format!("{s} {p} {o} . "),
+            g => format!("GRAPH {g} {{ {s} {p} {o} }} "),
+        };
+        templates.iter().map(quad).collect()
+    };
+    let text = match (data, delete.is_empty()) {
+        (true, true) => format!("INSERT DATA {{ {}}}", texts(&insert)),
+        (true, false) => format!("DELETE DATA {{ {}}}", texts(&delete)),
+        _ => format!(
+            "DELETE {{ {}}} INSERT {{ {}}} WHERE {{ {group} }}",
+            texts(&delete),
+            texts(&insert)
+        ),
+    };
+    let effect = instances(&delete).zip(instances(&insert));
+    (text, effect)
+}
+
+/// The ends and the key of a parallel edge.
+type EdgeId = [String; 3];
+
+fn edge_id(q: &Quad) -> EdgeId {
+    let graph = q
+        .graph()
+        .map_or(String::new(), |g| format!(" {}", g.to_node_id()));
+    let key = q.predicate().as_str().to_string() + &graph;
+    [q.subject().to_node_id(), q.object().to_node_id(), key]
+}
+
+/// The dataset of a version, and what RDF does not see of it.
+#[derive(Debug, Default)]
+struct Held {
+    quads: Quads,
+    attributes: BTreeMap<String, String>,
+    /// Weights other than 1.
+    weights: BTreeMap<EdgeId, u64>,
+    /// Edges that are no triples, and triples with attributes that are no annotation.
+    foreign: BTreeMap<EdgeId, String>,
+    /// Nodes without an edge.
+    lonely: BTreeSet<String>,
+}
+
+impl Held {
+    fn of(s: &Snapshot) -> Held {
+        let mut held = Held::default();
+        // The triples alone, which can be read as RDF.
+        let mut pure = Graph::new_multi(true);
+        for n in s.nodes() {
+            let attrs = s.node_attrs(&n).unwrap();
+            if !attrs.is_empty() {
+                held.attributes.insert(n.to_string(), format!("{attrs:?}"));
+            }
+            if s.out_degree(&n).unwrap() + s.in_degree(&n).unwrap() == 0 {
+                held.lonely.insert(n.to_string());
+            }
+        }
+        for e in s.parallel_edges().unwrap() {
+            let id = [e.u.to_string(), e.v.to_string(), e.key.to_string()];
+            let triple = e.key.contains(':');
+            let annotated = !e.attrs.values().any(|v| matches!(v, Value::List(_)));
+            if e.weight != 1 {
+                held.weights.insert(id.clone(), e.weight);
+            }
+            if !triple || !annotated {
+                held.foreign.insert(id, format!("{:?}", e.attrs));
+            }
+            if triple {
+                for n in [&e.u, &e.v] {
+                    if !pure.has_node(n) {
+                        pure.add_node(n).unwrap();
+                    }
+                }
+                let attrs = e.attrs.iter().filter(|_| annotated);
+                let attrs = attrs.map(|(k, v)| (k.clone(), v.clone()));
+                pure.add_parallel_edge(&e.u, &e.v, Some(&e.key), 1, attrs)
+                    .unwrap();
+            }
+        }
+        let dataset = rdf::to_dataset(&pure.commit("")).unwrap();
+        held.quads = dataset.into_quads().into_iter().collect();
+        held
+    }
+
+    /// The blank nodes that `quads` connect with something here that RDF does not see.
+    fn tied(&self, quads: &Quads) -> BTreeSet<String> {
+        let blanks = |text: &str| -> BTreeSet<String> {
+            let words = text.split(' ').filter(|w| w.starts_with("_:"));
+            words.map(str::to_string).collect()
+        };
+        let nodes = self.attributes.keys().chain(&self.lonely).cloned();
+        let edges = self.weights.keys().chain(self.foreign.keys());
+        let texts = nodes.chain(edges.map(|id| id.join(" ")));
+        let mut tied: BTreeSet<String> = texts.flat_map(|t| blanks(&t)).collect();
+        loop {
+            let quads = quads.iter().map(|q| blanks(&q.to_nquads()));
+            let more = quads.filter(|b| !b.is_disjoint(&tied) && !b.is_subset(&tied));
+            let more: Vec<String> = more.flatten().collect();
+            if more.is_empty() {
+                return tied;
+            }
+            tied.extend(more);
+        }
+    }
+}
+
+/// Adds what RDF does not see: attributes and weights here and there and nodes without triples;
+/// with `foreign` also edges that are no triples, and attributes that no literal can stand for.
+fn add_other_data(rng: &mut Rng, g: &mut Graph, foreign: bool) {
+    let s = g.commit("so far");
+    let (nodes, edges) = (s.nodes(), s.parallel_edges().unwrap());
+    for n in &nodes {
+        if rng.below(5) == 0 {
+            g.set_node_attr(n, "rank", rng.below(9) as i64).unwrap();
+        }
+    }
+    for e in &edges {
+        let attrs: Vec<(&str, Value)> = match rng.below(20) {
+            0 if foreign => vec![("tags", Value::from(vec![Value::Int(1)]))],
+            _ => e.attrs.iter().map(|(k, v)| (&**k, v.clone())).collect(),
+        };
+        let weight = [0, 2, 42, u64::MAX, e.weight, e.weight][rng.below(16).min(5)];
+        g.set_parallel_edge(&e.u, &e.v, &e.key, weight, attrs)
+            .unwrap();
+    }
+    if rng.below(3) == 0 {
+        let id = rng.pick(&["urn:unused", "carol", "_:lonely", "\"text\""]);
+        if !g.has_node(id) {
+            g.add_node(id).unwrap();
+        }
+        if foreign && !nodes.is_empty() {
+            let n = &nodes[rng.below(nodes.len())];
+            let since: &[(&str, Value)] = &[("since", Value::Int(1))];
+            let attrs = since[rng.below(2)..].to_vec();
+            // (Unless there is one already.)
+            let _ = g.add_parallel_edge(n, id, Some("knows"), 3, attrs);
+        }
+    }
+}
+
+/// Runs random updates on a random workspace. After each one it holds the dataset that the
+/// deleted and inserted quads give, and everything that RDF does not see is as it was. Without such
+/// data, it holds exactly what loading that dataset gives.
+fn check_random_updates(seed: u64, steps: usize, mixed: bool) -> usize {
+    let mut rng = Rng(seed);
+    let mut g = parse(&random_document(&mut rng), Format::NQuads).branch();
+    let mut changes = 0;
+    for step in 0..steps {
+        if mixed && step % 3 == 0 {
+            // (Patterns that read foreign data are errors, so most workspaces have none.)
+            add_other_data(&mut rng, &mut g, seed.is_multiple_of(4));
+        }
+        let before = g.commit("before");
+        let held = Held::of(&before);
+        let (text, effect) = random_update(&mut rng, &before, &held.quads);
+        let lines = |quads: &Quads| quads.iter().map(Quad::to_nquads).collect::<String>();
+        let shown = || format!("seed {seed}, step {step}: {text}\n{held:#?}");
+        let result = sparql::update(&mut g, &text, &UpdateOptions::default());
+        let stats = match (&effect, result) {
+            (Some(_), Ok(stats)) => stats,
+            (None, Ok(_)) => continue,
+            // An error comes from data that is not RDF, and changes nothing.
+            (_, Err(e)) => {
+                assert!(!held.foreign.is_empty(), "{e}\n{}", shown());
+                assert!(!g.has_uncommitted_edits(), "{}", shown());
+                continue;
+            }
+        };
+        let (deleted, inserted) = effect.unwrap();
+        let mut expected: Quads = held.quads.difference(&deleted).cloned().collect();
+        expected.extend(inserted);
+        let gone: Quads = held.quads.difference(&expected).cloned().collect();
+        let added = expected.difference(&held.quads).count();
+        assert_eq!(
+            (stats.deleted, stats.inserted),
+            (gone.len(), added),
+            "{}",
+            shown()
+        );
+        // (An equal blank node in the place of another one is no edit.)
+        let changed = !gone.is_empty() || added > 0;
+        assert!(changed || !g.has_uncommitted_edits(), "{}", shown());
+        changes += usize::from(changed);
+
+        let after = g.commit("after");
+        let now = Held::of(&after);
+        let dataset = |quads: &Quads| rdf::Dataset::from_quads(quads.iter().cloned());
+        assert!(
+            dataset(&now.quads)
+                .is_isomorphic(&dataset(&expected), &Default::default())
+                .unwrap(),
+            "{}\nexpected\n{}\ngot\n{}",
+            shown(),
+            lines(&expected),
+            lines(&now.quads)
+        );
+        let copy = Snapshot::from_bytes(&after.to_bytes());
+        let copy = copy.unwrap_or_else(|e| panic!("{e}\n{}", shown()));
+        assert_eq!(copy.content_digest(), after.content_digest());
+        if !mixed {
+            let loaded = rdf::from_dataset(&dataset(&now.quads), None, "loaded").unwrap();
+            let loaded_lines = lines(&Held::of(&loaded).quads);
+            assert_eq!(lines(&now.quads), loaded_lines, "{}", shown());
+            assert_eq!(
+                after.content_digest(),
+                loaded.content_digest(),
+                "{}",
+                shown()
+            );
+            continue;
+        }
+        assert_eq!(now.attributes, held.attributes, "{}", shown());
+        assert_eq!(now.foreign, held.foreign, "{}", shown());
+        let gone: BTreeSet<EdgeId> = gone.iter().map(edge_id).collect();
+        let mut weights = held.weights.clone();
+        weights.retain(|id, _| !gone.contains(id));
+        assert_eq!(now.weights, weights, "{}", shown());
+        for n in &held.lonely {
+            assert!(after.has_node(n), "{n} is gone: {}", shown());
+        }
+        for n in now.lonely.difference(&held.lonely) {
+            assert!(now.attributes.contains_key(n), "{n} is left: {}", shown());
+        }
+        // Blank nodes with such data, or connected to one, are the nodes they were. (A reifier that
+        // is the attributes of an edge has a label in queries only, `_:r…`.)
+        let mut tied = now.tied(&expected);
+        tied.retain(|b| !b.starts_with("_:r"));
+        for q in &expected {
+            if let Term::Triple(t) = q.object()
+                && q.predicate().to_string() == REIFIES
+            {
+                let (s, p, o) = (t.subject(), t.predicate(), t.object());
+                let graph = q.graph().cloned();
+                let q_annotated = Quad::new(s.clone(), p.clone(), o.clone(), graph).unwrap();
+                let id = edge_id(&q_annotated);
+                let edge = after.parallel_edge(&id[0], &id[1], &id[2]);
+                if edge.is_ok_and(|e| !e.attrs.is_empty()) && !now.foreign.contains_key(&id) {
+                    tied.remove(&q.subject().to_node_id());
+                }
+            }
+        }
+        for q in held.quads.intersection(&expected) {
+            let words = q.to_nquads();
+            let mut blanks = words.split(' ').filter(|w| w.starts_with("_:")).peekable();
+            if blanks.peek().is_some() && blanks.all(|b| tied.contains(b)) {
+                assert!(
+                    now.quads.contains(q),
+                    "{q:?} moved: {}\ngot\n{}",
+                    shown(),
+                    lines(&now.quads)
+                );
+            }
+        }
+    }
+    changes
+}
+
+#[test]
+fn random_updates_equal_loading_the_resulting_dataset() {
+    let changes: usize = (0..150)
+        .map(|seed| check_random_updates(seed, 8, false))
+        .sum();
+    assert!(changes > 500, "{changes}");
+}
+
+#[test]
+fn random_updates_leave_alone_what_rdf_does_not_see() {
+    let changes: usize = (0..150)
+        .map(|seed| check_random_updates(seed, 9, true))
+        .sum();
+    assert!(changes > 500, "{changes}");
+}
+
 #[test]
 fn a_failing_update_changes_nothing() {
     let base = parse(DOC, Format::Turtle);

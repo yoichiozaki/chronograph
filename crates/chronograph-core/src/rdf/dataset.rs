@@ -238,32 +238,42 @@ fn blank_labels<'q>(t: &'q Term, out: &mut Vec<&'q Arc<str>>) {
     }
 }
 
-/// Stable labels for the blank nodes of `quads` (a set of quads that all mention blank
-/// nodes), invariant under isomorphism.
-///
-/// Blank nodes that occur in a common quad (also inside triple terms or as graph names) belong
-/// to one component. Each component is canonicalized on its own with RDFC-1.0, and its
-/// canonical N-Quads are hashed (SHA-256) into `H`. A blank node is labelled `b` followed by the
-/// first 32 hexadecimal digits of `H` (all 64 if two different components share those 32), then
-/// `x` and a copy number for the second and later of several isomorphic components, then `_`
-/// and its canonical number for components of more than one blank node. A label therefore
-/// depends only on its component: re-importing a graph keeps the labels of every component that
-/// did not change. The work limit (`None` for the default) bounds all the canonicalizations.
-pub(crate) fn stable_labels(
-    quads: &[&Quad],
-    work_limit: Option<u64>,
-) -> Result<HashMap<Arc<str>, Arc<str>>> {
+/// Appends the labels of the blank nodes of a quad, also of those inside triple terms.
+pub(crate) fn quad_labels<'q>(q: &'q Quad, out: &mut Vec<&'q Arc<str>>) {
+    blank_labels(&q.subject, out);
+    blank_labels(&q.object, out);
+    if let Some(g) = &q.graph {
+        blank_labels(g, out);
+    }
+}
+
+/// Blank nodes that hang together: any two of them occur in a common quad (also inside triple
+/// terms or as its graph name) or are linked by a chain of such quads.
+pub(crate) struct Component {
+    /// The SHA-256 of the canonical N-Quads of the quads that mention them, in hexadecimal.
+    hash: String,
+    /// Their labels and canonical numbers.
+    pub(crate) nodes: Vec<(Arc<str>, usize)>,
+}
+
+impl Component {
+    /// The part of the hash that is in the labels, unless another component shares it.
+    pub(crate) fn key(&self) -> &str {
+        &self.hash[..32]
+    }
+}
+
+/// The components of the blank nodes of `quads` (a set of quads that all mention blank nodes),
+/// in the order of their first quads, each canonicalized with RDFC-1.0. The work limit (`None`
+/// for the default) bounds all the canonicalizations.
+pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec<Component>> {
     let mut index: HashMap<&Arc<str>, usize> = HashMap::new();
     let mut parent: Vec<usize> = Vec::new();
     let mut quad_node: Vec<usize> = Vec::with_capacity(quads.len());
     let mut labels = Vec::new();
     for q in quads {
         labels.clear();
-        blank_labels(&q.subject, &mut labels);
-        blank_labels(&q.object, &mut labels);
-        if let Some(g) = &q.graph {
-            blank_labels(g, &mut labels);
-        }
+        quad_labels(q, &mut labels);
         let mut first: Option<usize> = None;
         for &label in &labels {
             let n = *index.entry(label).or_insert_with(|| {
@@ -282,9 +292,6 @@ pub(crate) fn stable_labels(
         }
         quad_node.push(first.expect("every quad mentions a blank node"));
     }
-    if parent.is_empty() {
-        return Ok(HashMap::new());
-    }
     let mut budget = Budget::new(work_limit.unwrap_or_else(|| default_work_limit(parent.len())));
     // Components in order of their first quad.
     let mut component_of_root: HashMap<usize, usize> = HashMap::new();
@@ -297,20 +304,66 @@ pub(crate) fn stable_labels(
         });
         components[c].push(q);
     }
-    struct Labelled {
-        hash: String,
-        labeling: canon::Labeling,
-    }
     let mut done = Vec::with_capacity(components.len());
     for quads in &components {
         let labeling = canon::label(quads, HashAlgorithm::Sha256, &mut budget)?;
         let mut h = Sha256::new();
         h.update(labeling.nquads(quads).as_bytes());
-        done.push(Labelled {
+        done.push(Component {
             hash: hex(&h.finish()),
-            labeling,
+            nodes: labeling
+                .labels
+                .into_iter()
+                .zip(labeling.canonical)
+                .collect(),
         });
     }
+    Ok(done)
+}
+
+/// The stable label of the blank node with the canonical number `node` (`None` if it is the only
+/// one of its component) in the copy number `copy` of the component with this key.
+pub(crate) fn stable_label(key: &str, copy: usize, node: Option<usize>) -> String {
+    let mut label = format!("b{key}");
+    if copy > 0 {
+        label.push_str(&format!("x{copy}"));
+    }
+    if let Some(n) = node {
+        label.push_str(&format!("_{n}"));
+    }
+    label
+}
+
+/// The arguments of [`stable_label`] for `label`, if it is such a label.
+pub(crate) fn parse_stable_label(label: &str) -> Option<(&str, usize, Option<usize>)> {
+    let (rest, node) = match label.rsplit_once('_') {
+        Some((rest, n)) => (rest, Some(n.parse().ok()?)),
+        None => (label, None),
+    };
+    let (rest, copy) = match rest.rsplit_once('x') {
+        Some((rest, n)) => (rest, n.parse().ok()?),
+        None => (rest, 0),
+    };
+    let key = rest.strip_prefix('b')?;
+    (stable_label(key, copy, node) == label).then_some((key, copy, node))
+}
+
+/// Stable labels for the blank nodes of `quads` (a set of quads that all mention blank
+/// nodes), invariant under isomorphism.
+///
+/// Blank nodes that occur in a common quad (also inside triple terms or as graph names) belong
+/// to one component. Each component is canonicalized on its own with RDFC-1.0, and its
+/// canonical N-Quads are hashed (SHA-256) into `H`. A blank node is labelled `b` followed by the
+/// first 32 hexadecimal digits of `H` (all 64 if two different components share those 32), then
+/// `x` and a copy number for the second and later of several isomorphic components, then `_`
+/// and its canonical number for components of more than one blank node. A label therefore
+/// depends only on its component: re-importing a graph keeps the labels of every component that
+/// did not change. The work limit (`None` for the default) bounds all the canonicalizations.
+pub(crate) fn stable_labels(
+    quads: &[&Quad],
+    work_limit: Option<u64>,
+) -> Result<HashMap<Arc<str>, Arc<str>>> {
+    let done = components(quads, work_limit)?;
     // Copies (isomorphic components) and short-key collisions.
     let mut copies: HashMap<&str, usize> = HashMap::new();
     let mut copy_number = Vec::with_capacity(done.len());
@@ -332,25 +385,16 @@ pub(crate) fn stable_labels(
             }
         }
     }
-    let mut out = HashMap::with_capacity(parent.len());
+    let mut out = HashMap::with_capacity(done.iter().map(|d| d.nodes.len()).sum());
     for (d, copy) in done.iter().zip(copy_number) {
-        let key = if collided.contains(&d.hash[..32]) {
+        let key = if collided.contains(d.key()) {
             &d.hash[..]
         } else {
-            &d.hash[..32]
+            d.key()
         };
-        let mut base = format!("b{key}");
-        if copy > 0 {
-            base.push_str(&format!("x{copy}"));
-        }
-        let single = d.labeling.labels.len() == 1;
-        for (label, c) in d.labeling.labels.iter().zip(&d.labeling.canonical) {
-            let name = if single {
-                base.clone()
-            } else {
-                format!("{base}_{c}")
-            };
-            out.insert(label.clone(), Arc::from(name));
+        for (label, n) in &d.nodes {
+            let n = (d.nodes.len() > 1).then_some(*n);
+            out.insert(label.clone(), Arc::from(stable_label(key, copy, n)));
         }
     }
     Ok(out)

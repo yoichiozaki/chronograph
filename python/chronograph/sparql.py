@@ -352,10 +352,12 @@ def update(
     reads the workspace as the operations before it left it. Supported: ``INSERT DATA``,
     ``DELETE DATA``, ``DELETE WHERE``, ``DELETE`` / ``INSERT ... WHERE`` (with ``WITH`` and
     ``USING``), ``CLEAR``, ``DROP``, ``CREATE``, ``ADD``, ``MOVE`` and ``COPY``; ``LOAD`` is
-    refused (it would fetch a document) unless ``SILENT``. The workspace stays under the RDF
-    mapping: blank nodes get the labels loading the resulting dataset would give, and
-    annotations fold into edge attributes where they can. Options and errors as for
-    :func:`query`."""
+    refused (it would fetch a document) unless ``SILENT``. The triples of the workspace stay under
+    the RDF mapping: blank nodes get the labels loading the resulting dataset would give, and
+    annotations fold into edge attributes where they can. Everything that RDF does not see stays as
+    it is: weights, attributes of nodes, nodes without triples and edges whose key is not a
+    predicate IRI; a blank node with such data, or connected to one that has some, keeps its label.
+    Options and errors as for :func:`query`."""
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     operations, deleted, inserted = _sparql_update(graph, text, base, now, seed, max_solutions)

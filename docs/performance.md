@@ -2449,7 +2449,12 @@ sessions share it, so the numbers are indicative.
 |---|---:|---:|
 | `DELETE { ?e ex:value ?v } INSERT { ?e ex:value ?w } WHERE { ?e a ex:Class7 ; ex:value ?v BIND(?v + 1 AS ?w) }` | 2,000 / 2,000 | 38.5 ms |
 | `INSERT DATA` of 1,000 triples | 0 / 1,000 | 8.2 ms |
-| `INSERT { ?e ex:note [ ex:text "checked" ] } WHERE { ?e a ex:Class7 }` | 0 / 4,000 | 5.61 s |
+| `INSERT { ?e ex:note [ ex:text "checked" ] } WHERE { ?e a ex:Class7 }` | 0 / 4,000 | 0.22 s |
+| `INSERT DATA { [] ex:text "second" }`, not the first such update of the workspace | 0 / 1 | 0.08 ms |
+
+The last two rows were measured on 2026-12-26 (`build/sparql-bench-final2.json`), after updates with
+blank nodes had been rewritten, while other builds kept the processor 30 to 100 % busy. Four runs gave
+0.18 to 0.25 s and 0.06 to 0.09 ms; most other rows took 1.1 to 2 times as long as in the tables.
 
 Patterns with a bound end read adjacency lists, so stars and chains cost 4–6 µs per solution,
 and selective queries a few milliseconds. Two stars joined on a value are planned through the
@@ -2457,9 +2462,12 @@ value (its incoming edges) rather than through the second class, which has 2,000
 because triple patterns are ordered by the degree of their bound ends; a closure between two
 bound nodes stops when it reaches the end. (In a development run before these two changes, on the
 same machine, the join took 1.25 s for two classes without a common value and the `ASK` 0.97 s;
-that run's output was not kept.) Ground updates edit the parallel edges they touch; an update that
-creates blank nodes re-derives the RDF mapping of the whole workspace (stable labels and folding),
-which costs about as much as building the snapshot.
+that run's output was not kept.) Updates edit the parallel edges they touch. The first one that
+involves a blank node or an annotation also reads every node ID and edge key of the workspace, for an
+index of blank nodes. That is most of the 0.22 s, and the next such update starts from that index.
+Before, every update that created blank nodes derived the RDF mapping of the whole workspace again,
+which cost about as much as building the snapshot: 5.61 s in the first run, and 6.5 to 7.9 s with the
+load of the second.
 
 ## Incremental Datalog (0.5)
 

@@ -55,12 +55,14 @@
 
 mod algebra;
 mod ast;
+mod change;
 mod eval;
 mod expr;
 mod formats;
 mod hash;
 mod numeric;
 mod parser;
+pub(crate) mod places;
 mod regex;
 mod results;
 pub(crate) mod store;
@@ -85,6 +87,8 @@ pub use update::UpdateStats;
 /// pointer, which keeps their stack frames small.
 type Boxed<T> = Result<T, Box<Error>>;
 
+/// For `map_err` on a [`Boxed`] result.
+#[allow(clippy::boxed_local)]
 fn unbox(e: Box<Error>) -> Error {
     *e
 }
@@ -146,6 +150,7 @@ fn settings(
         seed,
         base: base.clone(),
         max_solutions: max,
+        update: false,
     })
 }
 
@@ -408,6 +413,12 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
 /// would fetch a document), except with `SILENT`. Empty graphs are not represented, so
 /// `CREATE` changes nothing and `CLEAR` / `DROP` of a graph without triples is an error
 /// unless `SILENT`. Errors as for [`query`].
+///
+/// The triples of the workspace stay under the mapping of [`crate::rdf`]: blank nodes have the
+/// labels that loading the resulting dataset would give, and reifiers fold into annotations.
+/// Everything that RDF does not see stays as it is: weights, attributes of nodes, nodes without
+/// triples and edges whose key is no predicate. A blank node with such data, or connected to one
+/// that has some, keeps its label.
 pub fn update(graph: &mut Graph, text: &str, options: &UpdateOptions) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     Update::parse(text, options.base.as_deref())?.run(graph, options)

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::Boxed as Result;
 use super::algebra::{CExpr, Exists};
 use super::ast::{ArithOp, Builtin, CmpOp};
+use super::change::new_label;
 use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
@@ -790,12 +791,16 @@ impl Eval<'_> {
         )
     }
 
-    /// A fresh blank node label that no node of the store uses.
+    /// A fresh blank node label that nothing in the store uses.
     pub(crate) fn fresh_blank(&mut self) -> Arc<str> {
+        if self.settings.update {
+            self.bnodes += 1;
+            return new_label("sparql", self.bnodes);
+        }
         loop {
             self.bnodes += 1;
             let label = format!("sparql{}", self.bnodes);
-            if self.store.find_term(&format!("_:{label}")).is_none() {
+            if !self.store.uses_label(&label) {
                 return label.into();
             }
         }

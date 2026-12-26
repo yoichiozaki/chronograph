@@ -101,6 +101,9 @@ pub(crate) struct Settings {
     pub(crate) base: Option<String>,
     /// The most solutions any operator may hold (`None`: no limit).
     pub(crate) max_solutions: Option<u64>,
+    /// Whether the solutions are those of an update, which gives new blank nodes their labels when
+    /// it writes them.
+    pub(crate) update: bool,
 }
 
 /// The random numbers behind `RAND()`, `UUID()` and `STRUUID()`: a reproducible sequence

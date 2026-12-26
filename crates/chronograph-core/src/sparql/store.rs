@@ -7,9 +7,9 @@
 //! (predicates that are not nodes, computed values, constants that occur nowhere) gets an ID in
 //! the query's own table. A term has exactly one ID, so comparing IDs is comparing terms.
 //!
-//! Patterns with only the predicate bound, and the annotation triples that edge attributes
-//! stand for, need an [`Index`]: one pass over the edges in node ID order, kept with the
-//! snapshot after its first use (like the dense adjacency of the algorithm library).
+//! Patterns with only the predicate bound, the annotation triples that edge attributes stand for,
+//! and labels for new blank nodes need an [`Index`]: one pass over the edges in node ID order,
+//! kept with the snapshot after its first use (like the dense adjacency of the algorithm library).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -18,9 +18,8 @@ use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::decode_record;
-use crate::rdf::mapping::{key_to_iri, split_key, value_to_literal};
-use crate::rdf::{Iri, Quad, RDF_REIFIES, Term, Triple};
-use crate::sha256::{Sha256, hex};
+use crate::rdf::mapping::{mark_blanks, reifier, split_key};
+use crate::rdf::{Iri, Quad, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
 
@@ -92,6 +91,12 @@ impl Source {
             .filter(|&h| self.state.contains(h))
     }
 
+    /// The record of a parallel edge, given the node IDs of its ends and its key.
+    pub(crate) fn record(&self, s: &str, o: &str, key: &str) -> Option<&Value> {
+        let edge = (self.find(s)?, self.find(o)?);
+        self.state.edge_attr_map(edge)?.get(key)
+    }
+
     /// The live nodes in node ID order.
     fn sorted_nodes(&self) -> Vec<Handle> {
         let mut hs: Vec<Handle> = Vec::with_capacity(self.state.node_count());
@@ -132,6 +137,9 @@ pub(crate) struct Index {
     keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>>,
     /// Node IDs of the named graphs, sorted.
     pub(crate) graphs: Vec<Arc<str>>,
+    /// Labels of blank nodes that need not be nodes: inside triple terms, names of graphs, and
+    /// the reifiers of the annotations.
+    hidden: HashSet<Arc<str>>,
     pub(crate) annotations: std::result::Result<Annotations, Error>,
     /// See [`Index::shared_blanks`].
     shared: OnceLock<HashMap<Arc<str>, Vec<usize>>>,
@@ -156,8 +164,15 @@ impl Index {
     pub(crate) fn build(src: &Source) -> Index {
         let mut by_key: HashMap<Arc<str>, Vec<(Handle, Handle)>> = HashMap::new();
         let mut annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)> = Vec::new();
+        let mut hidden: HashSet<Arc<str>> = HashSet::new();
         let state = &src.state;
         for h in src.sorted_nodes() {
+            let id = src.names.get(h);
+            if id.starts_with("<<(")
+                && let Ok(t) = Term::from_node_id(id)
+            {
+                mark_blanks(&t, &mut hidden);
+            }
             for a in state.out(h) {
                 let Some(records) = state.edge_attr_map((h, a.node)) else {
                     continue;
@@ -186,12 +201,15 @@ impl Index {
         }
         let mut graphs: Vec<Arc<str>> = keys_by_graph.keys().flatten().cloned().collect();
         graphs.sort_unstable();
-        let annotations = build_annotations(src, &graphs, annotated);
+        let blank = graphs.iter().filter_map(|g| g.strip_prefix("_:"));
+        hidden.extend(blank.map(Arc::<str>::from));
+        let annotations = build_annotations(src, annotated, &mut hidden);
         Index {
             by_key,
             keys,
             keys_by_graph,
             graphs,
+            hidden,
             annotations,
             shared: OnceLock::new(),
         }
@@ -247,27 +265,19 @@ fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
     }
 }
 
-/// The reifiers of the annotated edges, labelled as `rdf::serialize` labels them: `r` and 32
-/// hexadecimal digits of the SHA-256 of the triple's N-Quads line, `x` and a number if that
-/// label is taken.
+/// The reifiers of the annotated edges, with the labels and triples that `rdf::serialize` writes.
 fn build_annotations(
     src: &Source,
-    graphs: &[Arc<str>],
     annotated: Vec<(Handle, Handle, Arc<str>, Arc<Attrs>)>,
+    hidden: &mut HashSet<Arc<str>>,
 ) -> Result<Annotations> {
     let mut out = Annotations::default();
     if annotated.is_empty() {
         return Ok(out);
     }
-    let term = |id: &str| {
-        Term::from_node_id(id)
-            .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
-    };
-    let mut generated: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let taken = |label: &str, generated: &std::collections::HashSet<String>| {
-        let id = format!("_:{label}");
-        generated.contains(label) || src.find(&id).is_some() || graphs.iter().any(|g| **g == *id)
-    };
+    let no_rdf =
+        |why: String| Error::InvalidArgument(format!("the snapshot does not hold RDF: {why}"));
+    let term = |id: &str| Term::from_node_id(id).map_err(|e| no_rdf(e.to_string()));
     for (h, v, key, attrs) in annotated {
         let (s, o) = (src.names.get(h), src.names.get(v));
         let (predicate, graph) = split_key(&key);
@@ -277,35 +287,14 @@ fn build_annotations(
             object: term(o)?,
             graph: graph.map(term).transpose()?,
         };
-        let mut hash = Sha256::new();
-        hash.update(quad.to_nquads().as_bytes());
-        let base = format!("r{}", &hex(&hash.finish())[..32]);
-        let mut label = base.clone();
-        let mut n = 0;
-        while taken(&label, &generated) {
-            n += 1;
-            label = format!("{base}x{n}");
-        }
-        generated.insert(label.clone());
-        let triple = Term::from(crate::rdf::Triple::unchecked(
-            quad.subject.clone(),
-            quad.predicate.clone(),
-            quad.object.clone(),
-        ));
-        let mut quads: Vec<(Arc<str>, Arc<str>)> =
-            vec![(RDF_REIFIES.into(), triple.to_node_id().into())];
-        for (k, value) in attrs.iter() {
-            let property = key_to_iri(k).map_err(|e| {
-                Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}"))
-            })?;
-            let literal = value_to_literal(value).map_err(|why| {
-                Error::InvalidArgument(format!(
-                    "the snapshot does not hold RDF: attribute {k:?} of {} has no literal form: {why}",
-                    quad.to_nquads().trim_end()
-                ))
-            })?;
-            quads.push((property.into(), Term::Literal(literal).to_node_id().into()));
-        }
+        let taken =
+            |label: &str| hidden.contains(label) || src.find(&format!("_:{label}")).is_some();
+        let (label, triples) = reifier(&quad, &attrs, taken).map_err(no_rdf)?;
+        hidden.insert(label.clone());
+        let quads: Vec<(Arc<str>, Arc<str>)> = triples
+            .into_iter()
+            .map(|(p, o)| (p.as_arc().clone(), o.to_node_id().into()))
+            .collect();
         let i = out.items.len();
         let label: Arc<str> = format!("_:{label}").into();
         out.by_label.insert(label.clone(), i);
@@ -482,7 +471,14 @@ impl Store {
 
     /// The term (decoded from its node ID).
     pub(crate) fn term(&self, t: Tid) -> Result<Term> {
-        Term::from_node_id(self.id(t))
+        let id = self.id(t);
+        if t.handle().is_none()
+            && let Some(label) = id.strip_prefix("_:")
+        {
+            // Not from the data: an update labels its new blank nodes in a way that no data can.
+            return Ok(Term::blank_unchecked(label.into()));
+        }
+        Term::from_node_id(id)
             .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
     }
 
@@ -639,7 +635,7 @@ impl Store {
     }
 
     /// `t` with the shared blank nodes of the graph at position `i` renamed: `_:b` to `_:b-2`
-    /// for the second graph, and `x` appended while the query knows a term of that name.
+    /// for the second graph, and `x` appended while something else has that label.
     fn rename_blanks(&mut self, t: &Term, i: usize) -> Term {
         match t {
             Term::BlankNode(_) => {
@@ -652,7 +648,7 @@ impl Store {
                     return new.clone();
                 }
                 let mut id = format!("{}-{}", key.1, i + 1);
-                while self.find_term(&id).is_some() {
+                while self.uses_label(&id[2..]) {
                     id.push('x');
                 }
                 self.intern_id(&id);
@@ -961,5 +957,59 @@ impl Store {
             .find(id)
             .map(Tid::node)
             .or_else(|| self.lookup_extra(id))
+    }
+
+    /// The annotation whose reifier has this label in queries. Only a pattern can have found it, so
+    /// there is none if no index was built.
+    fn annotation(&self, label: &str) -> Option<&Annotation> {
+        let index = match &self.snapshot {
+            Some(s) => s.inner.sparql.get(),
+            None => self.local.get(),
+        }?;
+        let annotations = index.annotations.as_ref().ok()?;
+        let i = annotations.by_label.get(&*format!("_:{label}"))?;
+        Some(&annotations.items[*i])
+    }
+
+    /// The triple that a reifier annotates which attributes stand for, by its label in queries.
+    /// An error if the attributes are those of an edge that is no triple.
+    pub(crate) fn annotated(&self, label: &str) -> Result<Option<Quad>> {
+        let Some(a) = self.annotation(label) else {
+            return Ok(None);
+        };
+        let term = |id: &str| {
+            Term::from_node_id(id)
+                .map_err(|e| Error::InvalidArgument(format!("the snapshot does not hold RDF: {e}")))
+        };
+        let Term::Triple(t) = term(&a.quads[0].1)? else {
+            unreachable!("rdf:reifies relates an annotation to its triple");
+        };
+        Ok(Some(Quad {
+            subject: t.subject().clone(),
+            predicate: t.predicate().clone(),
+            object: t.object().clone(),
+            graph: a.graph.as_deref().map(term).transpose()?,
+        }))
+    }
+
+    /// Whether a quad is one of an annotation, and `None` if its subject is no reifier that
+    /// attributes stand for.
+    pub(crate) fn has_annotation(&self, q: &Quad) -> Option<bool> {
+        let Term::BlankNode(b) = &q.subject else {
+            return None;
+        };
+        let a = self.annotation(b.label())?;
+        let (o, graph) = (
+            q.object.to_node_id(),
+            q.graph.as_ref().map(Term::to_node_id),
+        );
+        let same = |(p, x): &(Arc<str>, Arc<str>)| **p == *q.predicate.as_str() && **x == *o;
+        Some(a.graph.as_deref() == graph.as_deref() && a.quads.iter().any(same))
+    }
+
+    /// Whether a blank node of the data (a node, inside a triple term or the name of a graph) or
+    /// of the query has this label.
+    pub(crate) fn uses_label(&self, label: &str) -> bool {
+        self.find_term(&format!("_:{label}")).is_some() || self.index().hidden.contains(label)
     }
 }

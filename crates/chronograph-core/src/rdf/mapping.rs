@@ -55,7 +55,7 @@ pub(crate) fn iri_to_key(property: &str) -> String {
 
 /// The annotation property of an attribute key: the key itself if it is an absolute IRI,
 /// otherwise the key percent-encoded in [`ATTRIBUTE_NAMESPACE`].
-pub(crate) fn key_to_iri(key: &str) -> Result<String> {
+fn key_to_iri(key: &str) -> std::result::Result<String, String> {
     if iri::is_absolute(key) {
         let short = key
             .strip_prefix(ATTRIBUTE_NAMESPACE)
@@ -63,9 +63,9 @@ pub(crate) fn key_to_iri(key: &str) -> Result<String> {
         if let Some(k) = short
             && !iri::is_absolute(&k)
         {
-            return Err(invalid(format!(
+            return Err(format!(
                 "attribute key {key:?} is the annotation property of the key {k:?}; use {k:?}"
-            )));
+            ));
         }
         return Ok(key.to_string());
     }
@@ -126,7 +126,7 @@ fn str_of<'v>(map: &'v Attrs, key: &str) -> Option<&'v str> {
 
 /// The literal of an attribute value, the inverse of [`literal_to_value`]; values that would
 /// not read back as themselves are rejected.
-pub(crate) fn value_to_literal(v: &Value) -> std::result::Result<Literal, String> {
+fn value_to_literal(v: &Value) -> std::result::Result<Literal, String> {
     let lit = match v {
         Value::Str(s) => Literal::string(s),
         Value::Bool(b) => {
@@ -200,6 +200,11 @@ pub(crate) type Folded = Vec<(Quad, Option<Arc<Attrs>>)>;
 /// attributes are the literal values (see [`literal_to_value`]) keyed by
 /// [`iri_to_key`] of the predicates.
 pub(crate) fn fold(quads: Vec<Quad>) -> Folded {
+    fold_unless(quads, |_, _| false)
+}
+
+/// [`fold`], but the triples of a reifier stay triples if `keep(reifier, triple it annotates)`.
+pub(crate) fn fold_unless(quads: Vec<Quad>, keep: impl Fn(&Term, &Quad) -> bool) -> Folded {
     let mut elsewhere: HashSet<Arc<str>> = HashSet::new();
     let mut as_subject: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
     for (i, q) in quads.iter().enumerate() {
@@ -262,6 +267,9 @@ pub(crate) fn fold(quads: Vec<Quad>) -> Folded {
     for (at, mut list) in candidates {
         if list.len() == 1 {
             let (rows, attrs) = list.pop().expect("one candidate");
+            if keep(&quads[rows[0]].subject, &quads[at]) {
+                continue;
+            }
             for r in rows {
                 removed[r] = true;
             }
@@ -279,7 +287,8 @@ pub(crate) fn fold(quads: Vec<Quad>) -> Folded {
         .collect()
 }
 
-fn mark_blanks(t: &Term, out: &mut HashSet<Arc<str>>) {
+/// Adds the labels of the blank nodes in `t`, also of those inside triple terms.
+pub(crate) fn mark_blanks(t: &Term, out: &mut HashSet<Arc<str>>) {
     match t {
         Term::BlankNode(b) => {
             out.insert(b.label_arc().clone());
@@ -303,7 +312,7 @@ pub(crate) struct Content {
 }
 
 /// The record of a parallel edge of weight 1 without attributes, shared by all of them.
-fn plain_record() -> Value {
+pub(crate) fn plain_record() -> Value {
     static PLAIN: OnceLock<Value> = OnceLock::new();
     PLAIN
         .get_or_init(|| record(1, Arc::new(Attrs::new())))
@@ -500,7 +509,7 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
     let mut handles: Vec<Handle> = Vec::with_capacity(state.node_count());
     state.nodes.for_each(|h, _| handles.push(h as Handle));
     handles.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
-    let mut blank_labels: HashSet<String> = HashSet::new();
+    let mut labels: HashSet<Arc<str>> = HashSet::new();
     for &h in &handles {
         let id = names.get(h);
         let term = Term::from_node_id(id).map_err(|e| {
@@ -524,9 +533,7 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
                 "node {id:?} has outgoing edges, but only IRIs and blank nodes can be subjects"
             )));
         }
-        if let Term::BlankNode(b) = &term {
-            blank_labels.insert(b.label().to_string());
-        }
+        mark_blanks(&term, &mut labels);
         terms.insert(h, term);
     }
     let mut quads: Vec<Quad> = Vec::with_capacity(snapshot.edge_count());
@@ -572,9 +579,7 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
                                          graph name {g:?} is not an IRI or a blank node"
                                     ))
                                 })?;
-                            if let Term::BlankNode(b) = &t {
-                                blank_labels.insert(b.label().to_string());
-                            }
+                            mark_blanks(&t, &mut labels);
                             graphs.insert(g.to_string(), t.clone());
                             t
                         }
@@ -593,52 +598,62 @@ pub(crate) fn unfold_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
             }
         }
     }
-    let reifies = Iri::unchecked(RDF_REIFIES.into());
-    let mut generated: HashSet<String> = HashSet::new();
     for (quad, attrs) in annotated {
-        let mut h = Sha256::new();
-        h.update(quad.to_nquads().as_bytes());
-        let base = format!("r{}", &hex(&h.finish())[..32]);
-        let mut label = base.clone();
-        let mut n = 0;
-        while blank_labels.contains(&label) || generated.contains(&label) {
-            n += 1;
-            label = format!("{base}x{n}");
-        }
-        generated.insert(label.clone());
-        let r = Term::blank_unchecked(label.into());
-        let triple = Term::from(Triple::unchecked(
+        let (label, triples) =
+            reifier(&quad, &attrs, |label| labels.contains(label)).map_err(invalid)?;
+        let subject = Term::blank_unchecked(label.clone());
+        quads.extend(triples.into_iter().map(|(predicate, object)| Quad {
+            subject: subject.clone(),
+            predicate,
+            object,
+            graph: quad.graph.clone(),
+        }));
+        labels.insert(label);
+    }
+    Ok(quads)
+}
+
+/// The label of a reifier, and the predicates and objects of its triples, `rdf:reifies` first.
+pub(crate) type Reifier = (Arc<str>, Vec<(Iri, Term)>);
+
+/// The blank node that the attributes of a triple's edge stand for. Its label is `r` and 32
+/// hexadecimal digits of the SHA-256 of the triple's N-Quads line, with `x` and a number if
+/// `taken` holds for it, which must know every blank node of the data.
+pub(crate) fn reifier(
+    quad: &Quad,
+    attrs: &Attrs,
+    taken: impl Fn(&str) -> bool,
+) -> std::result::Result<Reifier, String> {
+    static REIFIES: OnceLock<Arc<str>> = OnceLock::new();
+    let line = quad.to_nquads();
+    let shown = line.trim_end();
+    let mut h = Sha256::new();
+    h.update(line.as_bytes());
+    let base = format!("r{}", &hex(&h.finish())[..32]);
+    let mut label = base.clone();
+    let mut n = 0;
+    while taken(&label) {
+        n += 1;
+        label = format!("{base}x{n}");
+    }
+    let mut triples: Vec<(Iri, Term)> = Vec::with_capacity(attrs.len() + 1);
+    triples.push((
+        Iri::unchecked(REIFIES.get_or_init(|| RDF_REIFIES.into()).clone()),
+        Term::from(Triple::unchecked(
             quad.subject.clone(),
             quad.predicate.clone(),
             quad.object.clone(),
-        ));
-        quads.push(Quad {
-            subject: r.clone(),
-            predicate: reifies.clone(),
-            object: triple,
-            graph: quad.graph.clone(),
-        });
-        for (k, value) in attrs.iter() {
-            let property = key_to_iri(k).map_err(|e| {
-                invalid(format!(
-                    "parallel edge {}: {e}",
-                    quad.to_nquads().trim_end()
-                ))
-            })?;
-            let literal = value_to_literal(value).map_err(|why| {
-                invalid(format!(
-                    "attribute {k:?} = {value:?} of {} cannot be written as an RDF annotation: \
-                     {why}",
-                    quad.to_nquads().trim_end()
-                ))
-            })?;
-            quads.push(Quad {
-                subject: r.clone(),
-                predicate: Iri::unchecked(property.into()),
-                object: Term::Literal(literal),
-                graph: quad.graph.clone(),
-            });
-        }
+        )),
+    ));
+    for (key, value) in attrs.iter() {
+        let property = key_to_iri(key).map_err(|why| format!("parallel edge {shown}: {why}"))?;
+        let literal = value_to_literal(value).map_err(|why| {
+            format!(
+                "attribute {key:?} = {value:?} of {shown} cannot be written as an RDF annotation: \
+                 {why}"
+            )
+        })?;
+        triples.push((Iri::unchecked(property.into()), Term::Literal(literal)));
     }
-    Ok(quads)
+    Ok((label.into(), triples))
 }

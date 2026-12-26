@@ -518,6 +518,26 @@ class Updates(unittest.TestCase):
         with self.assertRaises(cg.GraphKindError):
             sparql.update(cg.Graph(directed=True), "INSERT DATA { <http://a> <http://b> <http://c> }")
 
+    def test_updates_leave_alone_what_rdf_does_not_see(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes(["urn:a", "urn:b", "urn:unused"])
+        g.set_node_attr("urn:a", "v", 1)
+        g.add_parallel_edge("urn:a", "urn:b", 42, key="urn:p")
+        before = g.commit("a graph")
+        result = sparql.update(g, "INSERT DATA { [] <urn:q> 1 }")
+        self.assertEqual(result, sparql.UpdateResult(operations=1, deleted=0, inserted=1))
+        after = g.commit("and a blank node")
+        change = cg.diff(before, after)
+        self.assertEqual((len(change.added_nodes), change.removed_nodes), (2, []))
+        self.assertEqual((len(change.added_edges), change.removed_edges, change.weight_changes), (1, [], []))
+        self.assertEqual(change.node_attr_changes, [])
+        self.assertEqual((after.weight("urn:a", "urn:b"), after.node_attrs("urn:a")), (42, {"v": 1}))
+        # A query sees the triple and nothing else, and what is more than RDF is not written as RDF.
+        rows = sparql.query(before, "SELECT * { ?s ?p ?o }")
+        self.assertEqual(_solutions(rows).rows, (("urn:a", "urn:p", "urn:b"),))
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.serialize(before)
+
 
 # --- rdflib oracle -----------------------------------------------------------------------------
 
@@ -1093,7 +1113,35 @@ class AgainstRdflib(unittest.TestCase):
             delta = len(ours) - len(rdf.quads(before))
             self.assertEqual(delta, result.inserted - result.deleted, msg)
             changed += bool(result.inserted or result.deleted)
+
+            # The same on a graph that holds more than RDF: the same triples, and the rest stays.
+            g = before.branch()
+            for u, v, key, _ in before.parallel_edges():
+                if rng.random() < 0.3:
+                    g.set_parallel_edge(u, v, key, weight=rng.randint(2, 99))
+            for n in before.nodes():
+                if rng.random() < 0.2:
+                    g.set_node_attr(n, "rank", rng.randint(0, 9))
+            g.add_nodes(["urn:unused", "no term"])
+            more = g.commit("more")
+            self.assertEqual(sparql.update(g, text), result, msg)
+            after = g.commit("updated")
+            self.assertTrue(rdflib.compare.isomorphic(_quads_graph(self._quads(after)), _quads_graph(theirs)), msg)
+            weights = {(u, v, key): w for u, v, key, w in more.parallel_edges()}
+            for u, v, key, w in after.parallel_edges():
+                self.assertEqual(w, weights.get((u, v, key), 1), f"{u} {key} {v}: {msg}")
+            ranked = [{n: s.node_attrs(n) for n in s.nodes() if s.node_attrs(n)} for s in (more, after)]
+            self.assertEqual(ranked[1], ranked[0], msg)
+            self.assertTrue("urn:unused" in after and "no term" in after, msg)
         self.assertGreater(changed, self.UPDATES // 2)
+
+    def _quads(self, s: cg.Snapshot) -> list[tuple[Any, Any, Any, Any]]:
+        """The triples that queries see, with their graphs."""
+        found = []
+        for q in ("SELECT ?s ?p ?o ?g { ?s ?p ?o }", "SELECT ?s ?p ?o ?g { GRAPH ?g { ?s ?p ?o } }"):
+            for a, b, c, d in _solutions(sparql.query(s, q)).rows:
+                found.append((_rdflib_term(a), _rdflib_term(b), _rdflib_term(c), _rdflib_term(d)))
+        return found
 
     def test_examples_of_each_deviation(self) -> None:
         """The deviations of rdflib listed in the module docstring, each pinned (our answer,

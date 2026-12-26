@@ -315,6 +315,15 @@ Versioned knowledge graphs, live queries and exact optimization
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 - **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
+  - An update that inserted or deleted a blank node or an annotation wrote the whole workspace anew
+    from its triples: every weight became 1, and attributes of nodes, nodes without triples and edges
+    that are no triples were lost. An update now writes what it changes and leaves everything else
+    alone, and costs accordingly: 2,000 new blank nodes in 1,090,000 triples took 5.6 s and take
+    0.2 s.
+  - An update that added or deleted one of several triples between two nodes left the weight of their
+    edge as it was, although that is the smallest of its parallel edges, and `Snapshot.from_bytes`
+    refused the bytes of such a version. Replacing the last triple of a node with attributes removed
+    the attributes.
   - `UpdateResult` counted a quad that an operation deletes and inserts again if the update
     involved blank nodes or annotations. It has the net effect of each operation in every case.
   - `UUID()`, `STRUUID()` and `RAND()` began the sequence of the seed again in every operation, so

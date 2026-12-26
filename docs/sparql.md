@@ -93,7 +93,10 @@ queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a
 neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
 `?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
 basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
-`InvalidValueError` for unsupported features (below) and for data that is not RDF.
+`InvalidValueError` for unsupported features (below) and where a pattern reads data that is not RDF:
+an edge whose key is not a predicate IRI, a node ID that is not a term, an attribute that no literal
+can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
+pattern can ask for them: a query does not see them, and `rdf.serialize` refuses such a snapshot.
 
 No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
 lists, collections and blank node property lists nest at most 128 levels, all counted together;
@@ -247,9 +250,46 @@ because Chronograph does not fetch documents (`LOAD SILENT` does nothing); use `
 The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
 label loading the resulting dataset would give it, so equal content has equal snapshots, and
 reifier triples fold into annotations (edge attributes) where they can. Templates with a blank
-node create a fresh one for each solution. Updates of ground triples without annotations edit
-the workspace directly; the others rebuild the RDF content of the workspace once per operation
-that needs it.
+node create a new one for each solution, with a label that nothing in the workspace uses, also not
+inside a triple term or as the name of a graph.
+
+An update changes what it says and nothing else. A workspace can hold more than RDF sees, and all of
+that stays as it is: weights, attributes of nodes, nodes without triples, and edges whose key is not
+a predicate IRI. In particular:
+
+- a triple keeps its weight as long as no update deletes it; a new triple is a parallel edge of
+  weight 1;
+- a node goes with its last triple unless it has attributes;
+- a blank node that has attributes, a weight on one of its triples or an edge that is no triple keeps
+  its label, and so do the blank nodes connected to it. No document gives such a structure, so there
+  is no label that loading would give. If it is a reifier, it stays a node;
+- a deleted triple leaves its annotation behind, as the triples of a reifier. If an attribute of it
+  has no literal form (a list), the update is an error.
+
+```python
+roads = cg.Graph(directed=True, multigraph=True)
+roads.add_nodes([EX + "a", EX + "b", EX + "unused"])
+roads.set_node_attr(EX + "a", "visits", 7)
+roads.add_parallel_edge(EX + "a", EX + "b", 42, key=EX + "road")
+before = roads.commit("roads")
+sparql.update(roads, f'INSERT DATA {{ [] <{EX}note> "checked" }}')
+after = roads.commit("a note")
+assert after.weight(EX + "a", EX + "b") == 42 and after.node_attrs(EX + "a") == {"visits": 7}
+change = cg.diff(before, after)
+assert len(change.added_nodes) == 2 and change.removed_nodes == []  # the blank node and "checked"
+```
+
+An operation costs what its `WHERE` clause reads, like a query, and what it changes: the triples, all
+triples of the blank nodes in them and of those connected to these, and the annotations of the
+triples. The size of the workspace does not matter, except for two indexes:
+
+- The index of edge keys, which a pattern needs whose subject is unbound, unless its object is an IRI
+  or a blank node, and which `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY` need. A snapshot
+  keeps it for later queries, but every operation that needs it builds its own.
+- The index of the blank nodes inside triple terms and in the names of graphs, which an update needs
+  that involves a blank node or an annotation. The first such update reads every node ID and edge key.
+  The workspace, its versions and their branches keep the index, and later updates read only what has
+  changed.
 
 ## What is supported
 
@@ -321,16 +361,22 @@ error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions
 the test module lists them, the generators avoid them, and a test pins each one, so that a fixed
 rdflib shows up. The same module transcribes the definitions of property paths (section 18.4) and
 compares the multisets they give for 500 generated paths, alone, joined with bindings of their
-ends, in `OPTIONAL` and in `EXISTS`. Rust tests check that results do not depend on the history of a snapshot, an
-update model (random ground updates against a reference set of quads, with the content digest of
-the result), blank nodes and annotations in updates, atomicity, the regular-expression functions
-and the results formats.
+ends, in `OPTIONAL` and in `EXISTS`. The generated update requests run a second time on graphs with
+weights, attributes and isolated nodes, which must stay.
+
+Rust tests check that results do not depend on the history of a snapshot, atomicity, the
+regular-expression functions and the results formats, and updates against a model: random datasets
+with blank nodes (also in triple terms and as names of graphs), annotations and copies of the same
+structure, and random updates of them. The result must have the content digest of loading the dataset
+that a set of quads gives, and on graphs that hold more than RDF the same triples and all of the rest.
 
 ## Performance
 
 On a generated dataset of 1,090,000 triples (200,000 entities) in one snapshot, selective stars
 take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0.77 s, a
 closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
-first query that reads a predicate alone builds an index of the snapshot's edge keys (0.18 s here),
-which later queries on the same version reuse. An update that creates blank nodes re-derives the
-mapping of the whole workspace (5.6 s here). See [the measurements](performance.md#sparql-05).
+first query that reads a predicate alone or creates blank nodes (whose labels must occur nowhere in
+the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
+same version reuse. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index of
+blank nodes that the workspace keeps from then on, and a later one that creates a single one 0.1 ms.
+See [the measurements](performance.md#sparql-05).
