@@ -362,7 +362,7 @@ finite: it multiplies the product of two shares of the total degree, which is at
 
 | Function | Method | Cost |
 |---|---|---|
-| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement, then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | exponential worst case |
+| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement (class by class, all but the largest part of a split class again), then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | refinement and order `O((n + m) log^2 n)`; the search exponential in the worst case, nearly linear when no choice has to be taken back |
 | `subgraph_isomorphisms`, `is_subgraph_isomorphic` | Induced (default) or not (monomorphisms); mappings pattern → host | exponential worst case |
 | `weisfeiler_lehman_graph_hash`, `weisfeiler_lehman_subgraph_hashes` | Weisfeiler–Lehman with BLAKE2b, identical to NetworkX ≥ 3.5 (node labels, edge weights) | `O(iterations · m log m)` |
 

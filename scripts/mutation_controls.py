@@ -72,6 +72,7 @@ LP = "crates/chronograph-core/src/lp/mod.rs"
 SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 GENERATORS = "crates/chronograph-core/src/algorithms/generators.rs"
+ISOMORPHISM = "crates/chronograph-core/src/algorithms/isomorphism.rs"
 STATS = "crates/chronograph-core/src/algorithms/stats.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
@@ -570,6 +571,22 @@ MUTATIONS = [
         "        for _ in 0..4 * edges.len() {",
         "        for _ in 0..0 * edges.len() {",
         "algorithms::generators::tests::regular_graphs_are_equally_likely",
+        target="lib",
+    ),
+    Mutation(
+        "color refinement never splits by the parts of a class that was split",
+        ISOMORPHISM,
+        "                queue.extend(classes.split(color, &list));",
+        "                classes.split(color, &list);",
+        "algorithms::isomorphism::tests::refinement_matches_recoloring_in_rounds",
+        target="lib",
+    ),
+    Mutation(
+        "an isomorphism search keeps skipping the host nodes that a taken-back choice frees",
+        ISOMORPHISM,
+        "                    level.open = level.open.min(level.cursor - 1);",
+        "                    level.open = level.open.min(level.cursor);",
+        "algorithms::isomorphism::tests::leaves_are_matched_in_every_order",
         target="lib",
     ),
     Mutation(
