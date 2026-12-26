@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { pathEdges, template, visualize } from "../../site/playground/algorithms.js";
-import { float, Float64, load } from "../../site/playground/chronograph.js";
+import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
 
@@ -63,7 +63,8 @@ check("JSON typed into forms keeps integers exact and floats floats", () => {
   const proto = parseJson('{"__proto__": 1}');
   assert.equal(Object.getPrototypeOf(proto), Object.prototype);
   assert.deepEqual(Object.keys(proto), ["__proto__"]);
-  for (const bad of ["", "{", "[1,]", '{"a":1,"a":2}', "01", "1.", "NaN", "'a'", "1e400", '"\\x"', "[1] 2", '"a\nb"']) {
+  for (const bad of ["", "{", "[1,]", '{"a":1,"a":2}', "01", "1.", "'a'", "1e400", '"\\x"', "[1] 2", '"a\nb"',
+    "nan", "-NaN", "Infinity1", "+Infinity", "- Infinity", "inf", "{NaN: 1}", "NaN()", "NaN(0x1)", "NaN(7ff8000000000001)", "NaN(0x7ff8000000000001", "NaN(0x7ff0000000000000)", "NaN(0x3ff0000000000000)"]) {
     assert.throws(() => parseJson(bad), SyntaxError, bad);
   }
   // Adjacent large integers stay distinct in the engine, and integral floats stay floats.
@@ -87,6 +88,43 @@ check("staged values display exactly", () => {
     '{"count": 9007199254740993, "f": 1.0, "l": [2.5, -0.0, "x"]}');
   assert.equal(formatValue(new Float64(1e21)), "1e+21");
   assert.equal(formatValue([NaN, Infinity, -Infinity, null, true]), "[NaN, Infinity, -Infinity, null, true]");
+});
+
+check("what is shown can be entered: every value reads back as itself", () => {
+  const nan = Float64.fromBits("0xfff8000000000001");
+  assert.deepEqual(parseJson("[NaN, Infinity, -Infinity, -0.0, NaN(0xfff8000000000001), NaN(0xFFF8000000000001), NaN(0x7ff8000000000000)]"), [NaN, Infinity, -Infinity, -0, nan, nan, NaN]);
+  let state = 7;
+  const next = (n) => {
+    state = (state * 1103515245 + 12345) % 2 ** 31;
+    return Math.floor((state / 2 ** 31) * n);
+  };
+  const bits = () => Array.from({ length: 16 }, () => next(16).toString(16)).join("");
+  const special = ["0x7ff8000000000000", "0xfff8000000000000", "0x7ff0000000000001", "0x7ff0000000000000", "0xfff0000000000000", "0x8000000000000000", "0x0000000000000000", "0x0000000000000001", "0x7fefffffffffffff", "0x4340000000000001"];
+  const texts = ["", " ", '"', "\\", "\n", "\u200b", "e\u0301", "NaN", "Infinity", "$int", "$float", "$map", "__proto__", "constructor", "1.0", "\u{1f600}", "a  b"];
+  /** A value as the engine returns it, without a map or list deeper than three. */
+  const any = (depth) => {
+    switch (next(depth < 3 ? 9 : 7)) {
+      case 0: return decode({ $float: special[next(special.length)] });
+      case 1: return decode({ $float: `0x${bits()}` });
+      case 2: return decode({ $float: `0x${next(2) ? "7" : "f"}ff${bits().slice(3)}` });
+      case 3: return parseInteger(BigInt.asIntN(64, BigInt(`0x${bits()}`) >> BigInt(next(64))).toString());
+      case 4: return next(2) === 1;
+      case 5: return next(100) / 8;
+      case 6: return texts[next(texts.length)];
+      case 7: return Array.from({ length: next(4) }, () => any(depth + 1));
+      default: return Object.fromEntries(Array.from({ length: next(4) }, () => [texts[next(texts.length)], any(depth + 1)]));
+    }
+  };
+  const wire = (value) => JSON.stringify(encode(value));
+  for (let i = 0; i < 4000; i++) {
+    const value = any(0);
+    for (const text of [formatValue(value), formatPretty(value, 20)]) assert.equal(wire(parseJson(text)), wire(value), text);
+  }
+  // Into the engine and back: the same bits.
+  const attrs = parseJson('{"a": NaN(0xfff8000000000001), "b": [-Infinity, {"c": NaN, "d": -0.0}], "e": Infinity, "f": 1.0, "g": 1}');
+  const s = cg.create({ edits: [{ op: "add_node", id: "x", attrs }] });
+  assert.equal(formatValue(cg.call("content", { snapshot: s.snapshot, typed: true }).nodes[0].attrs), formatValue(attrs));
+  cg.release([s.snapshot]);
 });
 
 check("results show every value as it is", () => {

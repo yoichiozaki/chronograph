@@ -488,6 +488,20 @@ await browserChecks(page, async (t) => {
   const table = await evaluate(`[all("#inspector tbody tr").map((r) => [...r.cells].map((c) => c.textContent).join("|")), all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), $("#inspector h4").textContent]`);
   check("the inspector lists them, with the history of the smallest weight", same(table, [['""|8|{"fare": 1}', 'air|40|{"ratio": 1.0}', 'rail|10|{"fare": 5}'], "absent → 1,1 → 10,10 → 7,7 → 8", "History of the smallest weight"]), JSON.stringify(table));
 
+  // What the form shows can be sent as it stands, also the numbers that JSON lacks.
+  await evaluate(`(async () => {
+    const { Float64 } = await import(new URL("chronograph.js", location.href));
+    const attrs = { fare: 123, neg: -Infinity, odd: [Float64.fromBits("0xfff8000000000001")], one: new Float64(1), ratio: Infinity, unknown: NaN, zero: -0 };
+    await act.open("limits.cgs", [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_parallel_edge", u: "a", v: "b", key: "rail", weight: 10, attrs }], { multigraph: true });
+    $("#tab-edit").click();
+    for (const name of ["u", "v"]) { const f = $("#form-edge").elements[name]; f.value = { u: "a", v: "b" }[name]; f.dispatchEvent(new Event("input", { bubbles: true })); }
+  })()`);
+  const heavier = await change("rail", "set", { weight: "40" });
+  const failure = await status();
+  await evaluate("act.commit()");
+  content = await saved();
+  check("a new weight leaves infinities and the bits of a NaN as they are", heavier !== undefined && same(content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)]), [["rail", 40, '{"fare": 123, "neg": -Infinity, "odd": [NaN(0xfff8000000000001)], "one": 1.0, "ratio": Infinity, "unknown": NaN, "zero": -0.0}']]), JSON.stringify([failure, content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)])]));
+
   // --- A cycle is marked with the edge that closes it.
   const cycle = (edges) => evaluate(`(async () => {
     await act.open("cycle.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat(${JSON.stringify(edges)}.map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))));

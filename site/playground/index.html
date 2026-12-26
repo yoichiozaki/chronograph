@@ -96,10 +96,13 @@
         <p class="muted small" id="exact-help">IDs and keys are taken exactly as they stand, spaces included. A text that
           starts with a quote is read as a JSON string: <code>"A\nB"</code> has a line break, <code>""</code> is
           the empty key.</p>
+        <p class="muted small" id="value-help">Values are JSON, where <code>1</code> is an integer and <code>1.0</code>
+          a float, and the numbers that JSON lacks as the page shows them: <code>Infinity</code>,
+          <code>-Infinity</code>, <code>NaN</code>.</p>
         <form id="form-node" class="pg-form">
           <h3>Node</h3>
           <label>ID <input name="node" required placeholder="Tokyo" aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-          <label>Attributes (JSON) <input name="attrs" placeholder='{"kind": "hub"}'></label>
+          <label>Attributes (JSON) <input name="attrs" placeholder='{"kind": "hub"}' aria-describedby="value-help"></label>
           <div class="row"><button name="add">Add</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <form id="form-edge" class="pg-form">
@@ -113,7 +116,7 @@
             <label>Key <input name="key" placeholder="to add: the next free number" aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           </div>
           <label>Weight (nonnegative integer) <input name="weight" inputmode="numeric" value="1"></label>
-          <label data-graph="multi" hidden>Attributes (JSON) <input name="attrs" placeholder="to set: those it has"></label>
+          <label data-graph="multi" hidden>Attributes (JSON) <input name="attrs" placeholder="to set: those it has" aria-describedby="value-help"></label>
           <div class="row"><button name="add">Add</button><button name="set">Set weight</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <form id="form-attr" class="pg-form">
@@ -125,7 +128,7 @@
           <label data-kind="node">Node ID <input name="node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
           <div class="row" data-kind="edge" hidden><label>From <input name="u" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>To <input name="v" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
             <label data-graph="multi" hidden>Key of the edge <input name="parallel" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label></div>
-          <div class="row"><label>Key <input name="key" required aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>Value (JSON) <input name="value" placeholder='"blue"'></label></div>
+          <div class="row"><label>Key <input name="key" required aria-describedby="exact-help" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label><label>Value (JSON) <input name="value" placeholder='"blue"' aria-describedby="value-help"></label></div>
           <div class="row"><button name="set">Set</button><button name="remove" class="danger">Remove</button></div>
         </form>
         <div class="pg-pending">

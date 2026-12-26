@@ -53,7 +53,8 @@ function quote(text) {
 
 /** Display text for a value read by parseJson or returned by the engine, JSON-like but exact:
  * BigInt digits, `1.0` for a Float64, NaN (with its bits if they are not the ordinary ones),
- * infinities and `-0.0`. Never throws on BigInt, unlike JSON.stringify. */
+ * infinities and `-0.0`. parseJson reads it back as the same value, so that a form can show a value
+ * for editing. Never throws on BigInt, unlike JSON.stringify. */
 export function formatValue(value) {
   switch (typeof value) {
     case "bigint":
@@ -174,6 +175,8 @@ export function formatNumber(value) {
   return Math.abs(x) >= 1000 || Math.abs(x) < 0.001 ? x.toExponential(3) : x.toFixed(4);
 }
 
+const WORDS = [["true", true], ["false", false], ["null", null], ["Infinity", Infinity], ["-Infinity", -Infinity], ["NaN", NaN]];
+const NAN_BITS = /\(0x[\da-f]{16}\)/iy;
 const NUMBER = /-?(?:0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
 const SPACE = /[ \t\n\r]*/y;
 const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
@@ -181,7 +184,9 @@ const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
 /** Parses JSON text like `JSON.parse`, but reads numbers the way the engine does instead of
  * rounding them: integer literals stay exact (BigInt outside the safe range) and literals with
  * a fraction or an exponent are floats (Float64 when the value is integral, so that `1.0` is not
- * sent as the integer 1). Duplicate keys are an error rather than silently dropped. */
+ * sent as the integer 1). The numbers that JSON lacks are read as formatValue writes them:
+ * `Infinity`, `-Infinity`, `NaN`, and `NaN(0xfff8000000000001)` for one with bits of its own.
+ * Duplicate keys are an error rather than silently dropped. */
 export function parseJson(text) {
   let i = 0;
   const fail = (message) => {
@@ -243,11 +248,10 @@ export function parseJson(text) {
       }
     }
     if (c === '"') return string();
-    for (const [word, v] of [["true", true], ["false", false], ["null", null]]) {
-      if (text.startsWith(word, i)) {
-        i += word.length;
-        return v;
-      }
+    const word = WORDS.find(([w]) => text.startsWith(w, i));
+    if (word) {
+      i += word[0].length;
+      return word[0] === "NaN" && text[i] === "(" ? nan() : word[1];
     }
     NUMBER.lastIndex = i;
     const m = NUMBER.exec(text);
@@ -257,6 +261,15 @@ export function parseJson(text) {
     const x = Number(m[0]);
     if (!Number.isFinite(x)) fail(`number ${m[0]} out of range`);
     return Number.isInteger(x) && !Object.is(x, -0) ? new Float64(x) : x;
+  };
+  /** A NaN by its bits. */
+  const nan = () => {
+    NAN_BITS.lastIndex = i;
+    const m = NAN_BITS.exec(text);
+    const x = m && Float64.fromBits(m[0].slice(1, -1));
+    if (!m || !Number.isNaN(x.value)) fail("expected the 64 bits of a NaN, as in NaN(0xfff8000000000001),");
+    i = NAN_BITS.lastIndex;
+    return x.bits === undefined ? NaN : x;
   };
   const string = () => {
     STRING.lastIndex = i;
