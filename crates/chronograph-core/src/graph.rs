@@ -23,7 +23,7 @@ use crate::sha256::{Sha256, hex};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
-    VersionMeta, is_descendant,
+    VersionMeta, is_descendant, kept_beyond,
 };
 
 /// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
@@ -2797,9 +2797,10 @@ pub struct StorageFootprint {
     /// Bytes of the attribute tries and edge-attribute buckets that are not shared (the
     /// attribute maps themselves are not counted).
     pub attribute_bytes: u64,
-    /// Bytes of the version metadata and change sets of the commits after the other version up
-    /// to this one, if the other version is an ancestor of this one (0 otherwise); attribute
-    /// keys and values inside change sets are not counted.
+    /// Bytes of the version metadata and change sets that this version keeps alive and the other
+    /// one does not, if the other version is an ancestor of this one (0 otherwise): of the commits
+    /// after it, and of the versions that these merged, with their histories. Attribute keys and
+    /// values inside change sets are not counted.
     pub history_bytes: u64,
 }
 
@@ -2826,8 +2827,10 @@ impl Snapshot {
     /// Diagnostic: the heap bytes of this snapshot's graph storage that `other` does not share
     /// (an allocation counts unless it is the very allocation `other` holds at the same
     /// position: node handle, direction, trie position). Against a branch's base version this
-    /// is what retaining the branch costs; against an empty snapshot it is the whole graph
-    /// storage. `O(unshared trie nodes + their slots)`, plus the history between the versions.
+    /// is what retaining the branch costs, the histories of merged versions included (see
+    /// [`StorageFootprint::history_bytes`]); against an empty snapshot it is the whole graph
+    /// storage. `O(unshared trie nodes + their slots)`, plus a walk through the versions newer
+    /// than the oldest one that only this snapshot keeps.
     pub fn storage_footprint(&self, other: &Snapshot) -> StorageFootprint {
         use crate::pvec::arc_slice_bytes;
         type Nodes = NodeTrie;
@@ -2869,14 +2872,8 @@ impl Snapshot {
                 }
             });
         if other.is_ancestor_of(self) {
-            let mut cur = &*self.inner.meta;
-            while !std::ptr::eq(cur, &*other.inner.meta) {
-                f.history_bytes += history_bytes(cur);
-                cur = cur
-                    .parent
-                    .as_deref()
-                    .expect("an ancestor is on the parent chain");
-            }
+            let kept = kept_beyond(self.meta(), other.meta());
+            f.history_bytes = kept.into_iter().map(history_bytes).sum();
         }
         f
     }

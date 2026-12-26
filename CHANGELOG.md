@@ -298,6 +298,9 @@ Versioned knowledge graphs, live queries and exact optimization
   longer walk the whole history before it. The step from a version to its cut costs the same
   however long that history is (#273), and the cut shares the message of the version instead of
   copying it (#274).
+- `Snapshot::storage_footprint` (Rust) counts the histories that merge commits keep alive, each
+  version once. A branch that had merged a long side history reported the history bytes of an empty
+  commit (#303).
 - Work on a small version no longer grows with what other branches of its lineage hold. A batch of
   edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
   the library's view of a version that uses few of them sorts and indexes its own nodes only

@@ -924,6 +924,41 @@ fn a_merge_keeps_the_version_it_merged_alive_until_it_is_dropped() {
 }
 
 #[test]
+fn storage_footprints_count_merged_histories_once() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let start = g.commit("start");
+    let history = |s: &Snapshot, base: &Snapshot| s.storage_footprint(base).history_bytes;
+    // A version merged into the base already, and one more commit on the same branch.
+    let mut early = start.branch();
+    let first = early.commit(&"f".repeat(1000));
+    let base = merge(&start, &first, "").unwrap();
+    let plain = history(&base.branch().commit(""), &base);
+    // The side branch goes on from the merged version: 3 more commits with large messages.
+    let mut side = first.branch();
+    let sides = [2000, 3000, 4000].map(|n| {
+        side.add_node(&n.to_string()).unwrap();
+        side.commit(&"s".repeat(n))
+    });
+    let costs = [&sides[0], &sides[1], &sides[2]].map(|s| history(s, &first));
+    assert!(costs[0] > 2000 && costs[2] > costs[1] + 4000);
+    // One merge keeps the first two of them, the next one the third, and a merge of an old
+    // version nothing new.
+    let one = merge(&base, &sides[1], "").unwrap();
+    let delta = history(&one, &base) - costs[1];
+    assert!((plain..plain + 200).contains(&delta), "{delta}");
+    let two = merge(&one, &sides[2], "").unwrap();
+    let three = merge(&two, &sides[0], "").unwrap();
+    let all = costs[2] + 3 * plain;
+    let kept = history(&three, &base);
+    assert!((all..all + 3 * 200).contains(&kept), "{kept}, {all}");
+    assert_eq!(history(&three, &two), plain);
+    // Not an ancestor: nothing is attributed to the history.
+    assert_eq!(history(&sides[2], &base), 0);
+}
+
+#[test]
 fn finding_a_merged_commit_visits_each_newer_version_once() {
     use crate::graph::work;
     use crate::version::{VERSIONS_SEARCHED, contained};

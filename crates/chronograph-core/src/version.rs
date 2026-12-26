@@ -478,6 +478,38 @@ pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&Versio
     }
 }
 
+/// The versions that `tip` keeps alive and `base` does not, newest first and each once: those that
+/// parent links and merge records lead to from `tip` but not from `base`. Every link leads to an
+/// older version, so when a version is visited, all links to it have been followed and it is known
+/// whether one of them came from `base`. The walk ends when `base` holds everything left:
+/// `O(r log w)` for the `r` versions visited and a frontier of `w` of them.
+pub(crate) fn kept_beyond<'a>(tip: &'a VersionMeta, base: &'a VersionMeta) -> Vec<&'a VersionMeta> {
+    let mut kept = Vec::new();
+    let mut frontier = BinaryHeap::from([(Newest(tip), false), (Newest(base), true)]);
+    // Entries of the frontier that only links from `tip` led to.
+    let mut open = 1;
+    while open > 0 {
+        let (Newest(version), mut held) = frontier.pop().expect("an open entry is left");
+        open -= usize::from(!held);
+        // Entries for one version come out in a row.
+        while let Some((Newest(next), also)) = frontier.peek()
+            && next.seq == version.seq
+        {
+            held |= *also;
+            open -= usize::from(!*also);
+            frontier.pop();
+        }
+        if !held {
+            kept.push(version);
+        }
+        for older in [&version.parent, &version.merged].into_iter().flatten() {
+            frontier.push((Newest(older), held));
+            open += usize::from(!held);
+        }
+    }
+    kept
+}
+
 /// A version of one lineage ordered by its sequence number, that is by creation order.
 struct Newest<'a>(&'a VersionMeta);
 
