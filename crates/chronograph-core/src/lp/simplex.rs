@@ -13,6 +13,11 @@
 //! switches to Bland's rule (smallest index, ties in the ratio test to the smallest index) until
 //! the objective moves again, which rules out cycling (Bland 1977). The floating-point engine
 //! prices partially and uses Harris's two-pass ratio test with tolerances.
+//!
+//! The floating-point engine only ever proposes a basis ([`guide`]), so it may fail but must not
+//! panic, run on for long or mislead: it stops at the first number that leaves the range of
+//! `f64`, whose basis is then not used, and after a number of pivots that the size of the program
+//! bounds.
 
 use std::cmp::Ordering;
 
@@ -70,19 +75,23 @@ impl<T: Num> Form<T> {
 }
 
 impl Form<Rational> {
-    /// The same program in `f64`.
-    pub(crate) fn to_f64(&self) -> Form<f64> {
-        let conv = |v: &Option<Rational>| v.as_ref().map(Rational::to_f64);
-        Form {
+    /// The same program in `f64`, `None` if a number is beyond its range.
+    fn to_f64(&self) -> Option<Form<f64>> {
+        let number = |v: &Rational| Some(v.to_f64()).filter(|x| x.is_finite());
+        let bound = |v: &Option<Rational>| match v {
+            Some(v) => number(v).map(Some),
+            None => Some(None),
+        };
+        Some(Form {
             m: self.m,
             n: self.n,
             start: self.start.clone(),
             index: self.index.clone(),
-            value: self.value.iter().map(Rational::to_f64).collect(),
-            cost: self.cost.iter().map(Rational::to_f64).collect(),
-            lower: self.lower.iter().map(conv).collect(),
-            upper: self.upper.iter().map(conv).collect(),
-        }
+            value: self.value.iter().map(number).collect::<Option<_>>()?,
+            cost: self.cost.iter().map(number).collect::<Option<_>>()?,
+            lower: self.lower.iter().map(bound).collect::<Option<_>>()?,
+            upper: self.upper.iter().map(bound).collect::<Option<_>>()?,
+        })
     }
 }
 
@@ -117,8 +126,10 @@ pub(crate) enum End<T> {
     /// Phase 2: variable `q` improves without limit in direction `dir` (`+1` or `-1`); `alpha`
     /// is its column in the basis.
     Unbounded { q: usize, dir: i8, alpha: Vec<T> },
-    /// The pivot limit was reached, or the floating-point engine lost accuracy.
+    /// The pivot limit was reached, or rounding left the floating-point engine without a step.
     Stopped,
+    /// Floating point only: a number left the range of `f64`, so the basis means nothing.
+    Overflow,
 }
 
 /// Work counters.
@@ -145,6 +156,11 @@ pub(crate) struct Simplex<'a, T: Num> {
     degenerate_run: u32,
     bland: bool,
     cursor: usize,
+}
+
+/// Whether every value is a number (exact ones always are).
+fn finite<T: Num>(values: &[T]) -> bool {
+    T::EXACT || values.iter().all(|v| v.approx().is_finite())
 }
 
 fn bound_value<T: Num>(f: &Form<T>, j: usize, s: State) -> T {
@@ -389,14 +405,17 @@ impl<'a, T: Num> Simplex<'a, T> {
     /// The entering variable and its direction, or `None` at optimality.
     fn price(&mut self, y: &[T], phase: Phase) -> Option<(usize, i8)> {
         let total = self.f.n + self.f.m;
-        let chunk = if T::EXACT || total <= 2000 {
+        // Partial pricing saves time where steps make progress. After a degenerate one it only
+        // prolongs the run, up to cycling, so all columns are read as the exact engine does.
+        let chunk = if T::EXACT || total <= 2000 || self.degenerate_run > 0 {
             total
         } else {
             (total / 8).max(1000)
         };
         let mut best: Option<(usize, i8, T)> = None;
         let mut scanned = 0;
-        let mut j = if T::EXACT {
+        // Bland's rule takes the smallest index of all.
+        let mut j = if T::EXACT || self.bland {
             0
         } else {
             self.cursor % total.max(1)
@@ -406,25 +425,19 @@ impl<'a, T: Num> Simplex<'a, T> {
                 let d = self.reduced_cost(y, j, phase);
                 if let Some(dir) = self.improving(j, &d) {
                     if self.bland {
-                        // Bland's rule: the smallest index (exact pricing always scans from 0).
-                        if best.as_ref().is_none_or(|b| j < b.0) {
-                            best = Some((j, dir, d));
-                        }
-                        if T::EXACT {
-                            break;
-                        }
-                    } else {
-                        let better = match &best {
-                            None => true,
-                            Some((bj, _, bd)) => match d.abs_cmp(bd) {
-                                Ordering::Greater => true,
-                                Ordering::Equal => j < *bj,
-                                Ordering::Less => false,
-                            },
-                        };
-                        if better {
-                            best = Some((j, dir, d));
-                        }
+                        best = Some((j, dir, d));
+                        break;
+                    }
+                    let better = match &best {
+                        None => true,
+                        Some((bj, _, bd)) => match d.abs_cmp(bd) {
+                            Ordering::Greater => true,
+                            Ordering::Equal => j < *bj,
+                            Ordering::Less => false,
+                        },
+                    };
+                    if better {
+                        best = Some((j, dir, d));
                     }
                 }
             }
@@ -503,16 +516,18 @@ impl<'a, T: Num> Simplex<'a, T> {
                 .min_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)))
                 .expect("nonempty")
         } else {
-            // Harris: the largest pivot among the ratios within the relaxed minimum.
+            // Harris: the largest pivot among the ratios within the relaxed minimum, or under
+            // Bland's rule the smallest index among those with a pivot worth dividing by.
             let relaxed = cands
                 .iter()
                 .map(|c| c.0.approx() + PRIMAL_TOL / c.2.max(PIVOT_TOL))
                 .fold(f64::INFINITY, f64::min);
-            cands
-                .iter()
-                .filter(|c| c.0.approx() <= relaxed)
-                .max_by(|a, b| a.2.total_cmp(&b.2).then(b.1.cmp(&a.1)))
-                .expect("the minimum qualifies")
+            let within = || cands.iter().filter(|c| c.0.approx() <= relaxed);
+            let largest = within().map(|c| c.2).fold(0.0, f64::max);
+            within()
+                .filter(|c| c.2 == largest || (self.bland && c.2 >= 0.01 * largest))
+                .min_by_key(|c| c.1)
+                .unwrap_or(&cands[0])
         };
         Some((pick.0.clone(), pick.3))
     }
@@ -521,6 +536,9 @@ impl<'a, T: Num> Simplex<'a, T> {
     pub(crate) fn run(&mut self, phase: Phase, limit: Option<u64>) -> End<T> {
         let start = self.work.pivots;
         loop {
+            if !finite(&self.x) {
+                return End::Overflow;
+            }
             if phase == Phase::One && !self.infeasible() {
                 return End::Optimal;
             }
@@ -528,8 +546,8 @@ impl<'a, T: Num> Simplex<'a, T> {
                 return End::Stopped;
             }
             let y = self.duals(phase);
-            if !T::EXACT && y.iter().any(|v| !v.approx().is_finite()) {
-                return End::Stopped;
+            if !finite(&y) {
+                return End::Overflow;
             }
             let Some((q, dir)) = self.price(&y, phase) else {
                 return End::Optimal;
@@ -539,6 +557,9 @@ impl<'a, T: Num> Simplex<'a, T> {
                 column[r as usize] = a;
             }
             let alpha = self.lu.ftran(column);
+            if !finite(&alpha) {
+                return End::Overflow;
+            }
             let Some((t, leave)) = self.ratio(q, dir, &alpha, phase) else {
                 if phase == Phase::One {
                     // Impossible in exact arithmetic (the phase-1 objective is bounded).
@@ -546,10 +567,10 @@ impl<'a, T: Num> Simplex<'a, T> {
                 }
                 return End::Unbounded { q, dir, alpha };
             };
-            self.pivot(q, dir, &alpha, &t, leave);
-            if !T::EXACT && self.x.iter().any(|v| !v.approx().is_finite()) {
-                return End::Stopped;
+            if !finite(std::slice::from_ref(&t)) {
+                return End::Overflow;
             }
+            self.pivot(q, dir, &alpha, &t, leave);
         }
     }
 
@@ -603,6 +624,42 @@ impl<'a, T: Num> Simplex<'a, T> {
                 }
             }
         }
+    }
+}
+
+/// What a floating-point solve found for the exact one.
+#[derive(Debug, Default)]
+pub(crate) struct Guide {
+    /// The basis it ended with: a start for the exact simplex. `None` if the program or its solve
+    /// left the range of `f64`.
+    pub(crate) basis: Option<Hint>,
+    /// The duals of that basis, if it is optimal in floating point.
+    pub(crate) duals: Option<Vec<f64>>,
+    pub(crate) work: Work,
+}
+
+/// Solves `form` in floating point, from the basis `start` or that of the logicals.
+pub(crate) fn guide(form: &Form<Rational>, start: Option<&Hint>) -> Guide {
+    let Some(float) = form.to_f64() else {
+        return Guide::default();
+    };
+    // Far beyond what programs need, unless rounding keeps the simplex from ending. A small one
+    // must not pay for 10,000 pivots, which cost more than solving it exactly.
+    let size = (form.m + form.n) as u64;
+    let limit = (200 * size).min(20 * size + 10_000);
+    let mut s = Simplex::<f64>::new(&float, start);
+    let mut end = s.run(Phase::One, Some(limit));
+    let mut duals = None;
+    if matches!(end, End::Optimal) && !s.infeasible() {
+        end = s.run(Phase::Two, Some(limit - s.work.pivots));
+        if matches!(end, End::Optimal) {
+            duals = Some(s.duals(Phase::Two));
+        }
+    }
+    Guide {
+        basis: (!matches!(end, End::Overflow)).then(|| s.hint()),
+        duals,
+        work: s.work,
     }
 }
 

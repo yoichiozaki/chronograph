@@ -279,6 +279,16 @@ class MulticommodityFlows(unittest.TestCase):
         self.assertEqual(res.value, Fraction(0))  # no edge has a cost attribute
         self.assertEqual(res.routed, [Fraction(3, 2), Fraction(1, 4)])
 
+    def test_demands_beyond_floats(self) -> None:
+        s = cg.from_edges([("a", "b", 2), ("b", "c", 3), ("a", "c", 4)], directed=False)
+        commodities: list[Commodity] = [("a", "c", 10**400), ("a", "b", 1)]
+        for objective, value in (("max_total", 6), ("max_concurrent", Fraction(6, 10**400 + 1)), ("min_cost", None)):
+            res = alg.multicommodity_flow(s, commodities, objective=objective)  # type: ignore[arg-type]
+            self.assertEqual(res.value, value)
+            check_certificate(s, commodities, res)
+            if value is not None:
+                check_flows(s, commodities, res)
+
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b"])

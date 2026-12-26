@@ -428,52 +428,57 @@ fn choose(
     }
 }
 
+/// A small random program; every variable keeps one finite bound so that the region has vertices.
+fn random_program(rng: &mut Rng) -> LinearProgram {
+    let n = rng.int(1, 4) as usize;
+    let m = rng.int(0, 4) as usize;
+    let goal = if rng.int(0, 1) == 0 {
+        Goal::Minimize
+    } else {
+        Goal::Maximize
+    };
+    let mut lp = LinearProgram::new(goal);
+    for _ in 0..n {
+        let (lo, up) = match rng.int(0, 3) {
+            0 => (Some(r(rng.int(-3, 0))), None),
+            1 => (None, Some(r(rng.int(0, 3)))),
+            2 => {
+                let l = rng.int(-3, 2);
+                (Some(r(l)), Some(r(l + rng.int(0, 3))))
+            }
+            _ => (Some(r(0)), None),
+        };
+        lp.add_variable(
+            Rational::new(rng.int(-5, 5), rng.int(1, 3)).unwrap(),
+            lo,
+            up,
+        )
+        .unwrap();
+    }
+    for _ in 0..m {
+        let mut row: Vec<(usize, Rational)> = Vec::new();
+        for j in 0..n {
+            if rng.int(0, 3) > 0 {
+                row.push((j, r(rng.int(-4, 4))));
+            }
+        }
+        let rel = match rng.int(0, 4) {
+            0 => Relation::Equal,
+            1 | 2 => Relation::LessEqual,
+            _ => Relation::GreaterEqual,
+        };
+        lp.add_constraint(row, rel, r(rng.int(-6, 8))).unwrap();
+    }
+    lp
+}
+
 #[test]
 fn random_programs_match_vertex_enumeration() {
     let mut rng = Rng(2026);
     let huge = Rational::from(BigInt::from(10u64.pow(9)));
     let mut seen = [0usize; 3];
     for case in 0..400 {
-        let n = rng.int(1, 4) as usize;
-        let m = rng.int(0, 4) as usize;
-        let goal = if rng.int(0, 1) == 0 {
-            Goal::Minimize
-        } else {
-            Goal::Maximize
-        };
-        let mut lp = LinearProgram::new(goal);
-        for _ in 0..n {
-            // Every variable keeps one finite bound so that the region has vertices.
-            let (lo, up) = match rng.int(0, 3) {
-                0 => (Some(r(rng.int(-3, 0))), None),
-                1 => (None, Some(r(rng.int(0, 3)))),
-                2 => {
-                    let l = rng.int(-3, 2);
-                    (Some(r(l)), Some(r(l + rng.int(0, 3))))
-                }
-                _ => (Some(r(0)), None),
-            };
-            lp.add_variable(
-                Rational::new(rng.int(-5, 5), rng.int(1, 3)).unwrap(),
-                lo,
-                up,
-            )
-            .unwrap();
-        }
-        for _ in 0..m {
-            let mut row: Vec<(usize, Rational)> = Vec::new();
-            for j in 0..n {
-                if rng.int(0, 3) > 0 {
-                    row.push((j, r(rng.int(-4, 4))));
-                }
-            }
-            let rel = match rng.int(0, 4) {
-                0 => Relation::Equal,
-                1 | 2 => Relation::LessEqual,
-                _ => Relation::GreaterEqual,
-            };
-            lp.add_constraint(row, rel, r(rng.int(-6, 8))).unwrap();
-        }
+        let lp = random_program(&mut rng);
         let expected = match best_vertex(&lp, None) {
             None => LpStatus::Infeasible,
             Some(best) => {
@@ -505,6 +510,130 @@ fn random_programs_match_vertex_enumeration() {
     }
     // The generator covers every outcome.
     assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
+}
+
+/// `2^e` for any integer `e`.
+fn power_of_two(e: i64) -> Rational {
+    let p = Rational::from_f64(2f64.powi((e % 1000) as i32)).unwrap();
+    let step = Rational::from_f64(2f64.powi(if e < 0 { -1000 } else { 1000 })).unwrap();
+    (0..(e / 1000).abs()).fold(p, |p, _| &p * &step)
+}
+
+/// The status and the optimum do not depend on the units of the variables and the rows, however
+/// far they take the numbers beyond the range of `f64`. The guiding simplex once panicked on rows
+/// beyond it: infinity divided by infinity left it without a pivot.
+#[test]
+fn guidance_survives_every_scale() {
+    let mut rng = Rng(276);
+    for case in 0..150 {
+        let lp = random_program(&mut rng);
+        let expected = lp.solve().unwrap();
+        let far = [40, 400, 1200][case % 3];
+        // x[j] = 2^f[j] x'[j], and row i multiplied by 2^e[i]; or only the rows, by the same.
+        let mut scale = |k: usize| -> Vec<i64> { (0..k).map(|_| rng.int(-far, far)).collect() };
+        let (mut f, mut e) = (scale(lp.variable_count()), scale(lp.constraint_count()));
+        if case % 2 == 0 {
+            f.fill(0);
+            e.fill(far);
+        }
+        let mut scaled = LinearProgram::new(lp.goal());
+        for (j, &f) in f.iter().enumerate() {
+            let (lo, up) = lp.bounds(j);
+            let bound = |b: Option<&Rational>| b.map(|b| b * &power_of_two(-f));
+            scaled
+                .add_variable(lp.cost(j) * &power_of_two(f), bound(lo), bound(up))
+                .unwrap();
+        }
+        for (i, &e) in e.iter().enumerate() {
+            let (row, relation, rhs) = lp.constraint(i);
+            let row: Vec<_> = row
+                .iter()
+                .map(|(j, a)| (*j, a * &power_of_two(e + f[*j])))
+                .collect();
+            scaled
+                .add_constraint(row, relation, rhs * &power_of_two(e))
+                .unwrap();
+        }
+        for guidance in [false, true] {
+            let s = scaled
+                .solve_with(LpOptions::new().with_float_guidance(guidance))
+                .unwrap();
+            assert_eq!(s.status(), expected.status(), "case {case}, {guidance}");
+            assert_eq!(
+                s.objective(),
+                expected.objective(),
+                "case {case}, {guidance}"
+            );
+        }
+    }
+}
+
+/// Every number fits a `f64`, but what the simplex computes from them does not.
+#[test]
+fn guidance_survives_overflow_within_the_solve() {
+    let x = |v: f64| Rational::from_f64(v).unwrap();
+    // minimize -y, 1e-8 x - 1e305 y == -0.9e300, |x| <= 1e308, y >= 0: x is at its upper bound.
+    let mut lp = LinearProgram::minimize();
+    let a = lp
+        .add_variable(r(0), Some(x(-1e308)), Some(x(1e308)))
+        .unwrap();
+    let b = lp.add_variable(r(-1), Some(r(0)), None).unwrap();
+    lp.add_constraint([(a, x(1e-8)), (b, x(-1e305))], Relation::Equal, x(-0.9e300))
+        .unwrap();
+    let y = &(&(&x(1e-8) * &x(1e308)) + &x(0.9e300)) / &x(1e305);
+    for guidance in [false, true] {
+        let s = lp
+            .solve_with(LpOptions::new().with_float_guidance(guidance))
+            .unwrap();
+        assert_eq!(s.objective(), Some(&-&y));
+        assert_eq!(s.values(), &[x(1e308), y.clone()]);
+    }
+}
+
+/// A shortest path as a flow program: nearly every step is degenerate. The guiding simplex, which
+/// looked at an eighth of the columns at a time, cycled here up to its limit of 70,500 pivots, and
+/// the basis it left cost the exact simplex another 13,000.
+#[test]
+fn guidance_ends_on_degenerate_programs() {
+    let side = 25;
+    let mut rng = Rng(2);
+    let mut lp = LinearProgram::minimize();
+    let mut rows = vec![Vec::new(); side * side];
+    let mut arcs = Vec::new();
+    for u in 0..side * side {
+        let below = (u + side < side * side).then_some(u + side);
+        let right = (u % side + 1 < side).then_some(u + 1);
+        for v in below.into_iter().chain(right) {
+            for (from, to) in [(u, v), (v, u)] {
+                let cost = rng.int(1, 20);
+                let x = lp.add_variable(r(cost), Some(r(0)), None).unwrap();
+                rows[from].push((x, r(1)));
+                rows[to].push((x, r(-1)));
+                arcs.push((from, to, cost));
+            }
+        }
+    }
+    let last = rows.len() - 1;
+    for (v, row) in rows.into_iter().enumerate() {
+        let supply = i64::from(v == 0) - i64::from(v == last);
+        lp.add_constraint(row, Relation::Equal, r(supply)).unwrap();
+    }
+    let s = lp.solve().unwrap();
+    // Bellman–Ford.
+    let mut distance = vec![i64::MAX / 2; last + 1];
+    distance[0] = 0;
+    while arcs.iter().fold(false, |changed, &(u, v, cost)| {
+        let shorter = distance[u] + cost < distance[v];
+        distance[v] = distance[v].min(distance[u] + cost);
+        changed | shorter
+    }) {}
+    assert_eq!(s.objective(), Some(&r(distance[last])));
+    let size = (lp.variable_count() + lp.constraint_count()) as u64;
+    let stats = s.stats();
+    assert!(
+        stats.exact_pivots == 0 && stats.float_pivots < 2 * size,
+        "{stats:?}"
+    );
 }
 
 #[test]
