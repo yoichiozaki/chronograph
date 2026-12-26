@@ -649,7 +649,10 @@ are; a triple of both ontologies keeps the annotations of `a`. The result:
   annotations (`attr:confidence`, `attr:matcher`, `attr:provenance`). A correspondence whose
   triple an ontology already asserts is not written again (`already_asserted`).
   `vocabulary="skos"` writes SKOS mapping properties instead of OWL axioms; they carry no OWL
-  semantics, so the taxonomy keeps the two ontologies apart.
+  semantics, so the taxonomy keeps the two ontologies apart. SKOS does not tell classes from
+  properties either: when two IRIs denote both a class and a property, their two correspondences
+  are one SKOS triple. It is written once if both have the same confidence and matcher; otherwise
+  `integrate` raises `InvalidValueError` rather than drop the evidence of one.
 - `taxonomy`: a simple directed graph with a node per group of equivalent named classes (its
   smallest IRI; attributes `members` and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an
   edge to each direct superclass group: the transitive reduction of the entailed subsumptions
@@ -658,9 +661,9 @@ are; a triple of both ontologies keeps the annotations of `a`. The result:
   subproperty of `rdfs:subClassOf`, comes from the ontologies whose triples mention it.
 - `correspondences`, `repair` and `report`: the correspondences kept, the repair, and the
   counts `triples`, `classes`, `groups`, `merged_groups`, `taxonomy_edges`, `correspondences`,
-  `removed`, `written`, `already_asserted`, `cross_subsumptions` (entailed subsumptions between
-  classes of different ontologies that are not equivalences), `inconsistencies`, and the list
-  `unsatisfiable`.
+  `removed`, `written` (new triples of correspondences), `already_asserted`,
+  `cross_subsumptions` (entailed subsumptions between classes of different ontologies that are
+  not equivalences), `inconsistencies`, and the list `unsatisfiable`.
 
 ## WebAssembly
 

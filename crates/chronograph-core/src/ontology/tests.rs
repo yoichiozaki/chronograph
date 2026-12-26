@@ -2342,6 +2342,84 @@ fn classes_that_only_the_reasoner_finds_have_a_source() {
 }
 
 #[test]
+fn correspondences_that_share_a_triple_keep_their_evidence() {
+    // The same IRIs are a class and a property, so a pair has two correspondences, which are one
+    // SKOS triple but two OWL axioms.
+    let punned = |c: &str| snapshot(&[(c, "rdf:type", "owl:Class"), (c, "rdfs:domain", c)], &[]);
+    let (a, b) = (punned(":X"), punned(":Y"));
+    let class = eq(":X", ":Y", 0.9);
+    for relation in [Relation::Equivalent, Relation::Subsumed, Relation::Subsumes] {
+        for (confidence, matcher) in [(0.9, "test"), (0.8, "test"), (0.9, "other")] {
+            let mut class = class.clone();
+            class.relation = relation;
+            let mut property = class.clone();
+            property.kind = EntityKind::Property;
+            (property.confidence, property.matcher) = (confidence, matcher.into());
+            let given = [class.clone(), property.clone()];
+            for vocabulary in [Vocabulary::Owl, Vocabulary::Skos] {
+                let options = IntegrateOptions::new().with_vocabulary(vocabulary);
+                let out = integrate(&a, &b, &given, &options);
+                let same = (class.confidence, &class.matcher) == (confidence, &property.matcher);
+                if vocabulary == Vocabulary::Skos && !same {
+                    let e = out.unwrap_err().to_string();
+                    let both = format!("({class} and {property})");
+                    assert!(e.contains("different evidence") && e.contains(&both), "{e}");
+                    continue;
+                }
+                // Every correspondence finds its evidence on its triple, and the report counts
+                // the triples.
+                let out = out.unwrap();
+                let view = crate::rdf::RdfView::new(&out.snapshot).unwrap();
+                for c in &given {
+                    let (s, p, o) = c.triple(vocabulary);
+                    let attrs = view.annotations(&s, &p, &o, None).expect("written");
+                    assert_eq!(attrs.get("confidence"), Some(&Value::Float(c.confidence)));
+                    assert_eq!(
+                        attrs.get("matcher"),
+                        Some(&Value::Str(c.matcher.as_str().into()))
+                    );
+                }
+                let annotated = view
+                    .quads()
+                    .iter()
+                    .filter(|q| !q.annotations().is_empty())
+                    .count();
+                assert_eq!(out.report.written, annotated);
+                assert_eq!(annotated, if vocabulary == Vocabulary::Owl { 2 } else { 1 });
+                // What an ontology asserts already is not written, whatever its evidence.
+                let mut other = property.clone();
+                other.confidence = 0.1;
+                let again = [class.clone(), other];
+                let again = integrate(&out.snapshot, &b, &again, &options).unwrap();
+                assert_eq!(
+                    (again.report.written, again.report.already_asserted),
+                    (0, 2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn integration_reasons_within_the_limits_of_its_options() {
+    let a = classes(&[":A", ":B"], &[], &[(":A", ":B")]);
+    let b = classes(&[":Z"], &[], &[]);
+    let limits = |o: RepairOptions| {
+        let options = IntegrateOptions::new()
+            .with_repair_options(o)
+            .with_repair(false);
+        integrate(&a, &b, &[eq(":A", ":Z", 1.0)], &options)
+    };
+    assert!(limits(RepairOptions::new()).is_ok());
+    for tight in [
+        RepairOptions::new().with_max_facts(10),
+        RepairOptions::new().with_max_work(10),
+    ] {
+        assert!(matches!(limits(tight), Err(crate::Error::LimitExceeded(_))));
+    }
+}
+
+#[test]
 fn integration_repairs_incoherent_alignments() {
     let a = classes(
         &[":X1", ":X2", ":X3"],

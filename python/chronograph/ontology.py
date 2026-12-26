@@ -565,8 +565,9 @@ class Integration:
     """The repair, unless disabled."""
     report: dict[str, int | list[str]]
     """Counts: ``triples``, ``classes``, ``groups``, ``merged_groups``, ``taxonomy_edges``,
-    ``correspondences``, ``removed``, ``written``, ``already_asserted``,
-    ``cross_subsumptions``, ``inconsistencies``, and the list ``unsatisfiable``."""
+    ``correspondences``, ``removed``, ``written`` (new triples of correspondences),
+    ``already_asserted``, ``cross_subsumptions``, ``inconsistencies``, and the list
+    ``unsatisfiable``."""
 
 
 def integrate(
@@ -590,7 +591,11 @@ def integrate(
     ``confidence``, ``matcher`` and ``provenance``, written as RDF 1.2 annotations by
     :func:`chronograph.rdf.serialize`. ``vocabulary`` writes the correspondences as OWL axioms
     or as SKOS mapping properties. The taxonomy and the report come from a reasoner (``profile``)
-    over the result."""
+    over the result.
+
+    :class:`~chronograph.InvalidValueError` for the alignments that :func:`repair` rejects, and
+    for a class and a property correspondence of the same two IRIs that would be one SKOS triple
+    with different evidence."""
     snapshot, taxonomy, kept, repaired, report = _ontology_integrate(
         a,
         b,

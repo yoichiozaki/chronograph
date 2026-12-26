@@ -109,6 +109,25 @@ impl RepairOptions {
         self.profile = profile;
         self
     }
+
+    /// Sets the limit of facts of each reasoning.
+    pub fn with_max_facts(mut self, facts: u64) -> Self {
+        self.max_facts = facts;
+        self
+    }
+
+    /// Sets the limit of work units of each reasoning.
+    pub fn with_max_work(mut self, work: u64) -> Self {
+        self.max_work = work;
+        self
+    }
+
+    /// The limits of a reasoner.
+    pub(crate) fn datalog(&self) -> DatalogOptions {
+        DatalogOptions::new()
+            .with_max_facts(self.max_facts)
+            .with_max_work(self.max_work)
+    }
 }
 
 /// A set of correspondences that makes a class unsatisfiable, and the derivation.
@@ -182,7 +201,8 @@ impl Repair {
     }
 }
 
-type TripleIds = (String, String, String);
+/// The node IDs of a triple.
+pub(crate) type TripleIds = (String, String, String);
 
 /// Reasoning over the ontologies plus a subset of the alignment's triples.
 struct Session {
@@ -446,10 +466,7 @@ pub fn repair(
 ) -> Result<Repair> {
     let alignment = check_alignment(alignment)?;
     let base = union(a, b, "ontologies")?;
-    let datalog = DatalogOptions::new()
-        .with_policy(UpdatePolicy::Conservative)
-        .with_max_facts(options.max_facts)
-        .with_max_work(options.max_work);
+    let datalog = options.datalog().with_policy(UpdatePolicy::Conservative);
     let r0 = Reasoner::build_with(&base, options.profile, datalog)?;
     let preexisting: BTreeSet<String> = r0.unsatisfiable_classes().into_iter().collect();
     let triples: Vec<TripleIds> = alignment

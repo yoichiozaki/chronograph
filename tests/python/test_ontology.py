@@ -846,6 +846,26 @@ class Integrations(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             ontology.integrate(pair.a, pair.b, found, vocabulary="rdf")  # type: ignore[arg-type]
 
+    def test_a_class_and_a_property_correspondence_never_lose_evidence(self) -> None:
+        # The IRIs are classes and properties at once, which SKOS does not tell apart.
+        a, b = (
+            rdf.parse(
+                f'<http://ex/{x}> a <{rdf.OWL}Class>, <{rdf.OWL}ObjectProperty> ; <{rdf.RDFS}label> "Unit" .',
+                "turtle",
+            )
+            for x in "AB"
+        )
+        cls, prop = ontology.align(a, b)
+        self.assertEqual((cls.kind, prop.kind), ("class", "property"))
+        for vocabulary, written in (("owl", 2), ("skos", 1)):
+            out = ontology.integrate(a, b, [cls, prop], vocabulary=vocabulary)  # type: ignore[arg-type]
+            self.assertEqual(out.report["written"], written)
+            self.assertEqual(len(out.snapshot.edge_attrs("http://ex/A", "http://ex/B")), written)
+        reviewed = prop._replace(confidence=0.7, matcher="manual")
+        self.assertEqual(ontology.integrate(a, b, [cls, reviewed]).report["written"], 2)
+        with self.assertRaisesRegex(cg.InvalidValueError, "different evidence.*0.700, manual"):
+            ontology.integrate(a, b, [cls, reviewed], vocabulary="skos")
+
 
 if __name__ == "__main__":
     unittest.main()

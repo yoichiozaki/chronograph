@@ -287,6 +287,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - `ontology.align` reads names that are nodes: the synonyms of OBO's first OWL form
   (`oboInOwl:hasRelatedSynonym` to a node with an `rdfs:label`) and SKOS-XL labels
   (`skosxl:prefLabel`, `altLabel` and `hiddenLabel` to a node with a `skosxl:literalForm`).
+- **`integrate(vocabulary="skos")` no longer drops the confidence and the matcher of a
+  correspondence** when a class and a property correspondence of the same IRIs are one SKOS triple:
+  it refuses them if their evidence differs, and `written` counts the triples written.
 - **Classes that only an `owl:unionOf` or `owl:intersectionOf` axiom names** are aligned, and the
   taxonomy of `integrate` tells which ontology they come from: `ontologies` was empty for them, and
   `merged_groups` and `cross_subsumptions` missed them.

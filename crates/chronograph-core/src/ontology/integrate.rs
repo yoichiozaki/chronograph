@@ -5,15 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
 use crate::rdf::{RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities};
 use super::reasoner::Reasoner;
-use super::repair::{Repair, RepairOptions, check_alignment, repair};
-use super::{OWL_NOTHING, OWL_THING, Profile};
+use super::repair::{Repair, RepairOptions, TripleIds, check_alignment, repair};
+use super::{OWL_NOTHING, OWL_THING};
 
 /// The attribute keys of a correspondence's triple in an integrated snapshot: its confidence,
 /// its matcher and the provenance given to [`integrate`]. Written as the annotations
@@ -97,7 +97,8 @@ pub struct IntegrateOptions {
     /// Whether to [repair](super::repair) the alignment first (its OWL reading), so that it
     /// makes no class unsatisfiable.
     pub repair: bool,
-    /// Options of the repair; its profile is also the rule set of the taxonomy and the report.
+    /// Options of the repair; its profile and its limits of reasoning are also those of the
+    /// taxonomy and the report.
     pub repair_options: RepairOptions,
     /// How the correspondences are written.
     pub vocabulary: Vocabulary,
@@ -175,7 +176,8 @@ pub struct IntegrationReport {
     pub correspondences: usize,
     /// Correspondences removed by the repair.
     pub removed: usize,
-    /// Correspondences written as new triples.
+    /// New triples written for correspondences: one each, except that a class and a property
+    /// correspondence with the same evidence share a SKOS triple.
     pub written: usize,
     /// Correspondences whose triple an ontology already asserted.
     pub already_asserted: usize,
@@ -215,6 +217,12 @@ pub struct Integration {
 /// are kept as they are), and records each correspondence's confidence, matcher and
 /// provenance as attributes of its triple, which RDF serialization writes as RDF 1.2
 /// annotations. The taxonomy and the report come from a reasoner over the result.
+///
+/// A triple holds the evidence of one correspondence. SKOS does not tell classes from
+/// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
+/// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ. Also
+/// `InvalidArgument` for the alignments that [`repair`] rejects, and `LimitExceeded` when
+/// reasoning exceeds the limits of the repair options.
 pub fn integrate(
     a: &Snapshot,
     b: &Snapshot,
@@ -222,6 +230,28 @@ pub fn integrate(
     options: &IntegrateOptions,
 ) -> Result<Integration> {
     let alignment = check_alignment(alignment)?;
+    let view_a = RdfView::new(a)?;
+    let view_b = RdfView::new(b)?;
+    let asserted =
+        |(s, p, o): &TripleIds| view_a.contains(s, p, o, None) || view_b.contains(s, p, o, None);
+    // A triple records the evidence of one correspondence, so two may share it only if they
+    // have the same evidence.
+    let mut evidence: BTreeMap<TripleIds, &Correspondence> = BTreeMap::new();
+    for c in &alignment {
+        let t = c.triple(options.vocabulary);
+        if asserted(&t) {
+            continue;
+        }
+        let first = evidence.entry(t).or_insert(c);
+        if (first.confidence, &first.matcher) != (c.confidence, &c.matcher) {
+            return Err(Error::InvalidArgument(format!(
+                "a class and a property correspondence with different evidence are the same \
+                 triple in the vocabulary {:?} ({first} and {c}): keep one of them, or write \
+                 them as OWL axioms",
+                options.vocabulary.as_str()
+            )));
+        }
+    }
     let repaired = if options.repair {
         Some(repair(a, b, &alignment, &options.repair_options)?)
     } else {
@@ -231,8 +261,6 @@ pub fn integrate(
         Some(r) => r.kept_correspondences(),
         None => alignment.clone(),
     };
-    let view_a = RdfView::new(a)?;
-    let view_b = RdfView::new(b)?;
     let mut items: Records = view_b
         .quads()
         .into_iter()
@@ -246,12 +274,17 @@ pub fn integrate(
         })
         .collect();
     let mut already = 0usize;
+    let mut written: BTreeSet<TripleIds> = BTreeSet::new();
     for c in &kept {
-        let (s, p, o) = c.triple(options.vocabulary);
-        if view_a.contains(&s, &p, &o, None) || view_b.contains(&s, &p, &o, None) {
+        let t = c.triple(options.vocabulary);
+        if asserted(&t) {
             already += 1;
             continue;
         }
+        if !written.insert(t.clone()) {
+            continue;
+        }
+        let (s, p, o) = t;
         let attrs: Attrs = [
             (Arc::<str>::from("confidence"), Value::Float(c.confidence)),
             (Arc::from("matcher"), Value::Str(c.matcher.as_str().into())),
@@ -267,14 +300,14 @@ pub fn integrate(
     let mut g = a.branch();
     add_records(&mut g, items)?;
     let snapshot = g.commit(&options.message);
-    let profile: Profile = options.repair_options.profile;
-    let reasoner = Reasoner::build(&snapshot, profile)?;
+    let reasoning = &options.repair_options;
+    let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
     let (taxonomy, mut report) = taxonomy(&reasoner, a, b)?;
     report.triples = snapshot.parallel_edge_count()?;
     report.correspondences = alignment.len();
     report.removed = repaired.as_ref().map_or(0, |r| r.removed.len());
     report.already_asserted = already;
-    report.written = kept.len() - already;
+    report.written = written.len();
     report.unsatisfiable = reasoner.unsatisfiable_classes();
     report.inconsistencies = reasoner.inconsistencies().len();
     Ok(Integration {
