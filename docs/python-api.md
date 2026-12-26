@@ -683,13 +683,13 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
 - **Types.** Booleans, integers, floats, strings, lists, structs, maps with string keys and
   dictionary-encoded columns become attributes, and a null means that the attribute is not set
   ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
-  decimals, is a `TypeError` that names it before any row is read: cast it (`pl.col("day").cast(pl.String)`)
-  or leave it out.
+  decimals, is a `TypeError` that names it before any row is read: leave it out or cast it, for example
+  with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
 - **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
   'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
 - **Memory.** No cell becomes a Python object: the columns are copied as they are, and the import runs
-  with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so a
-  `RecordBatchReader` or a query of DuckDB can deliver more edges than fit into one table. The
+  with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so the rows of
+  a `RecordBatchReader` or of a DuckDB query are never in memory all at once. The
   [measurements](performance.md#tables-and-rdflib-graphs-05) compare this with tuples.
 - **`to_arrow`** has a row per edge or node, sorted by ID, and a column per attribute, sorted by name,
   whose type follows from the values: `bool`, `int64`, `double`, `string`, lists and structs. Weights are
