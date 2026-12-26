@@ -3168,6 +3168,9 @@ below it compared fewer: those of the `advance` rows and the network's newest on
   was busy with other builds, which allows comparisons only. In three runs, each with both programs
   in turn in one process (30 times 10 s of network time and 240 moments of the past for each), the
   medians per version were 1 to 4% higher and those of opening a version 22 to 28% lower.
+- The two medians of 60 are the upper one of the two values in the middle: that is what the script took
+  then. Now it takes the mean of the two, like the benchmark of the Ontology Studio. In five runs on a
+  busy machine, on 2026-12-27, that made them 0.001 to 0.23 ms lower.
 - One request for a list of commits takes a quarter of the time that three requests per commit take.
 - In Python, `examples/constellation.py --seconds 60` took 5.3 µs per version, and the same loop in
   Rust 3.1 µs, of which the edit takes 1.2, the commit 0.3 and the index 1.6 (346 µs from scratch).

@@ -1,5 +1,5 @@
 // What the benchmarks of the demos (bench_constellation.mjs, bench_ontology_studio.mjs) share: the
-// command line, and a report that exists only once every repetition has measured something.
+// command line, the median, and a report that exists only once every repetition has measured something.
 
 import { realpathSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
@@ -42,6 +42,13 @@ export function measured(figures) {
     if (!Number.isFinite(value) || value <= 0) throw new Error(`nothing was measured for "${name}" (${value})`);
   }
   return figures;
+}
+
+/** The median of some numbers: the middle one, or the mean of the two in the middle. */
+export function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = sorted.length / 2;
+  return (sorted[Math.ceil(middle) - 1] + sorted[Math.floor(middle)]) / 2;
 }
 
 /** Writes a report as a whole, and returns its path: whoever stops the script keeps an earlier one. */

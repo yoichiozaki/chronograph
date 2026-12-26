@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { load } from "../site/playground/chronograph.js";
 import { ALIGNMENT_QUERY, Studio } from "../site/demo/ontology/studio.js";
-import { COUNT, PATH, measured, readOptions, runScript, writeReport } from "./demo_bench.mjs";
+import { COUNT, PATH, measured, median, readOptions, runScript, writeReport } from "./demo_bench.mjs";
 
 const OPTIONS = {
   repetitions: [COUNT, 7],
@@ -150,10 +150,6 @@ export function measure(cg, now) {
   return { figures: done.figures, compared: verify(cg, done) };
 }
 
-const median = (xs) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-};
 
 /** The script with the arguments `argv`; `once` is what a repetition does with a new engine. */
 export async function main(argv, once = measure) {
