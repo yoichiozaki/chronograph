@@ -35,7 +35,9 @@ Chronograph is unreleased. Before any public package release:
    OS/architecture (`tests/scripts/test_ci_matrix.py`), so check in the run that every such leg
    built and installed its wheel; checksums published with the artifacts; an
    sdist built and installed from scratch. Document that the 3.15+ wheel needs pip 26.1+ or a
-   current uv.
+   current uv. **Open:** the Linux wheels of CI have the platform tags `linux_x86_64` and
+   `linux_aarch64`, which PyPI refuses, and need the glibc of the runner. The ones to upload have to
+   be built for a `manylinux` tag, in a container of that policy.
 9. `mypy.stubtest` and `mypy --strict` green in the dist profile; every documentation example runs
    (`tests/python/test_docs.py`); the property campaign and mutation controls green in the full
    profile.
