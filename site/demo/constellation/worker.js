@@ -112,7 +112,7 @@ function frame() {
       time: l.time,
       oldest: l.oldest,
       begin: l.begin,
-      lost: l.failed(l === line ? network.version : l.versionAt(network.clock), network.clock),
+      lost: l.failed(l === line ? network.version : l.versionAt(network.clock)),
     })),
     routes: network.routes(),
     outage: network.outage(),
@@ -156,7 +156,7 @@ function frame() {
 /** Which satellites are lost in the version on display (1), by number. */
 function lost(line) {
   const out = new Uint8Array(network.net.satellites);
-  for (const { satellite } of line.losses.slice(0, line.failed(network.version, network.clock))) out[satellite] = 1;
+  for (const { satellite } of line.losses.slice(0, line.failed(network.version))) out[satellite] = 1;
   return out;
 }
 

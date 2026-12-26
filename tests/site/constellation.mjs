@@ -156,6 +156,9 @@ function run(network, seconds) {
   network.playing = false;
 }
 
+/** How long after the version on display `time` is: a branch begins with that version. */
+const until = (network, time) => time - network.line.timeOf(network.version);
+
 const everywhere = ["London", "New York", "São Paulo", "Sydney", "Johannesburg", "Mumbai", "Los Angeles", "Singapore"].map(city);
 const start = (options = {}) => new Network(cg, net, { source: city("Tokyo"), targets: everywhere, window: 60 * SECOND, ...options });
 
@@ -274,10 +277,13 @@ await check("every version holds the links of its moment, and the routes are the
   for (const cursor = new Cursor(net); cursor.step < 100; ) events += cursor.next().length;
   assert.equal(versions, events);
   assert.equal(network.check(), 0);
-  // The path adds up to the latency.
-  for (const { latency, path } of network.routes()) {
-    assert.equal(path[0], network.source);
-    assert.equal(path.slice(1).reduce((sum, node, i) => sum + links.get(key(path[i], node)), 0), latency);
+  // The path adds up to the latency, in the table that follows and in the one that is shown at rest.
+  for (const playing of [true, false]) {
+    network.playing = playing;
+    for (const { latency, path } of network.routes()) {
+      assert.equal(path[0], network.source);
+      assert.equal(path.slice(1).reduce((sum, node, i) => sum + links.get(key(path[i], node)), 0), latency);
+    }
   }
   network.close();
 });
@@ -310,10 +316,12 @@ await check("any kept moment opens as it was, across cut histories", () => {
   run(network, 42);
   const { main } = network;
   assert.ok(main.stretches.length >= 2 && main.log.from === STRETCH * Math.floor((42 * SECOND) / STRETCH));
-  assert.equal(main.oldest, 17 * SECOND);
+  // The oldest version is the first one that was made within the last 25 seconds.
+  const next = new Cursor(net, (17 * SECOND) / STEP).next()[0].time;
+  assert.ok(next > 17 * SECOND && main.oldest === next && main.timeOf(main.first - 1) <= 17 * SECOND);
   assert.ok(main.stretches[0].log.from <= main.start && main.start <= main.oldest);
   assert.ok([...main.stretches, main].every(({ log }, i) => !i || log.from === main.stretches[i - 1].to));
-  for (const time of [17 * SECOND, 19_999_999, 20_000_000, 20_000_001, 31_234_567, 40_000_000, 41_700_123]) {
+  for (const time of [next, 19_999_999, 20_000_000, 20_000_001, 31_234_567, 40_000_000, 41_700_123]) {
     network.seek(time);
     assert.equal(network.clock, time);
     assert.equal(network.live, false);
@@ -357,7 +365,7 @@ await check("every version that is counted opens by its number, also when severa
   }
   // Every version of the present holds what its number says, on both sides of the cuts of its history.
   run(network, 41);
-  const first = events.filter((e) => e.time <= 17 * SECOND).length;
+  const first = events.filter((e) => e.time <= 17 * SECOND).length + 1;
   assert.deepEqual([main.first, main.last, network.kept], [first, events.length, events.length - first + 1]);
   const cuts = main.stretches.map((s) => s.log.last).filter((n) => n > first);
   assert.ok(cuts.length >= 3);
@@ -372,8 +380,7 @@ await check("every version that is counted opens by its number, also when severa
     const n = i + 1;
     if (!samples.has(n)) return;
     network.open(n);
-    assert.deepEqual([network.version, network.live], [n, n === events.length]);
-    assert.equal(network.clock, Math.max(time, main.oldest));
+    assert.deepEqual([network.version, network.live, network.clock], [n, n === events.length, time]);
     const index = network.table();
     assert.deepEqual(sorted(linksOf(network.live ? main.head : network.view.snapshot).links), sorted(links), `version ${n}`);
     if (n % 5 === 0) assert.deepEqual(tableOf(network, index), dijkstra(links, network.source));
@@ -450,14 +457,14 @@ await check("a branch goes on from any single version, with the changes that fol
   const plane = net.planeOf.flatMap((p, i) => (p === 3 ? [i] : []));
   network.seek(STRETCH - 1);
   const { version } = network;
-  network.lose(plane.map((satellite) => ({ after: 1, satellite })));
+  network.lose(plane.map((satellite) => ({ after: until(network, STRETCH), satellite })));
   run(network, 1);
   assert.equal(network.branch.stretches.at(-1).log.last, version + plane.length);
   for (const lost of [0, 1, 5, 21, 22]) {
     network.open(version + lost);
     network.table();
     assert.equal(linksOf(network.view.snapshot).nodes.size, net.nodes - lost);
-    assert.equal(network.line.failed(network.version, network.clock), lost);
+    assert.equal(network.line.failed(network.version), lost);
     if (lost) assert.deepEqual({ ...network.change(), links: 0 }, { time: STRETCH, place: lost, of: 22, kind: FAILS, a: plane[lost - 1], b: plane[lost - 1], links: 0 });
   }
   // From the fifth of them on, the other 17 satellites keep flying.
@@ -484,7 +491,7 @@ await check("a branch goes on from any single version, with the changes that fol
   run(sharp, 93);
   sharp.seek(92_250_000 - 1);
   assert.equal(sharp.version, 157_820);
-  sharp.lose([{ after: 1, satellite: 100 }]);
+  sharp.lose([{ after: until(sharp, 92_250_000), satellite: 100 }]);
   run(sharp, 0.01);
   sharp.open(157_821);
   assert.deepEqual([sharp.change().kind, sharp.change().of], [FAILS, 2]);
@@ -589,7 +596,9 @@ await check("commands that cross the frames mean what they say in the state that
   for (let i = 0; i < 5; i++) page.send("step", { by: -1 });
   for (let i = 0; i < 3; i++) page.send("seek", { by: -1000 });
   const moved = await page.frame();
-  assert.ok(moved.version < frame.version - 5 && moved.time <= frame.time - 3000 && moved.time > frame.time - 9000, `${moved.time} after ${frame.time}`);
+  const { first, times } = frame.around;
+  assert.equal(moved.time, times[frame.version - 5 - first] - 3000);
+  assert.equal(moved.version, first + times.filter((time) => time <= moved.time).length - 1);
   // A number that the line does not have is answered, and the display stays.
   page.send("step", { by: -1 });
   page.send("open", { version: moved.last + 1 });
@@ -669,14 +678,17 @@ await check("lost satellites branch off, from now or from the past, and the netw
   // A plane at once, then others one after the other.
   const plane = net.planeOf.flatMap((p, i) => (p === 3 ? [i] : []));
   const losses = [...plane.map((satellite) => ({ after: 0, satellite })), ...[...Array(300).keys()].map((i) => ({ after: 20_000 * i, satellite: 100 + 7 * i }))];
+  // The branch begins when the version on display was made.
+  const begin = network.main.timeOf(network.version);
+  assert.ok(begin > 6_095_000 && begin < 6_100_000);
   network.lose(losses);
   const { branch, main } = network;
   assert.equal(network.shown, 1);
-  assert.deepEqual([branch.time, branch.begin, main.time], [6_100_000, 6_100_000, 12 * SECOND]);
+  assert.deepEqual([network.clock, branch.time, branch.begin, main.time], [begin, begin, begin, 12 * SECOND]);
   // The recorded latencies of the common past are its own, those of the known future are not.
   branch.curves.forEach((curve, i) => {
     assert.ok(curve.times.every((time) => time <= branch.time));
-    for (const time of [0, 2 * SECOND, 6_100_000]) assert.equal(curve.at(time), main.curves[i].at(time));
+    for (const time of [0, 2 * SECOND, begin]) assert.equal(curve.at(time), main.curves[i].at(time));
   });
   assert.equal(network.compare(), null, "the lines are at different moments");
   // The twin's future is computed while the known one waits.
@@ -684,15 +696,15 @@ await check("lost satellites branch off, from now or from the past, and the netw
   run(network, 4);
   assert.equal(main.versions, versions);
   const lost = new Map();
-  for (const { after, satellite } of losses) if (!lost.has(satellite)) lost.set(satellite, 6_100_000 + Math.max(1, after));
+  for (const { after, satellite } of losses) if (!lost.has(satellite)) lost.set(satellite, begin + Math.max(1, after));
   const { nodes, links } = linksOf(branch.head);
-  assert.deepEqual(sorted(links), sorted(linksAt(10_100_000, lost)));
-  const gone = [...lost].filter(([, time]) => time <= 10_100_000).map(([i]) => i);
+  assert.deepEqual(sorted(links), sorted(linksAt(network.clock, lost)));
+  const gone = [...lost].filter(([, time]) => time <= network.clock).map(([i]) => i);
   assert.equal(nodes.size, net.nodes - gone.length);
   assert.equal(branch.lostCount, gone.length);
   assert.deepEqual(tableOf(network, branch.table), dijkstra(links, network.source));
   // Both lines run on together, and the one without losses is what it would have been.
-  run(network, 5.9);
+  run(network, (16 * SECOND - network.clock) / SECOND);
   run(undisturbed, 4);
   assert.deepEqual([main.time, branch.time], [16 * SECOND, 16 * SECOND]);
   const digest = (n, line) => cg.call("info", { snapshot: n.lines[line].head }).digest;
@@ -709,13 +721,13 @@ await check("lost satellites branch off, from now or from the past, and the netw
   assert.deepEqual(sorted(linksOf(network.view.snapshot).links), sorted(linksAt(3 * SECOND)));
   // A branch of the branch, from a moment when only the first losses had happened. Losing a
   // satellite again changes nothing.
-  network.seek(6_100_001);
+  network.seek(begin + 1);
   network.lose([{ after: 0, satellite: plane[0] }, { after: 0, satellite: 4000 }]);
   assert.equal(network.branch.lostCount, plane.length + (plane.includes(100) ? 0 : 1));
   run(network, 1);
-  const few = new Map([...lost].filter(([, time]) => time <= 6_100_001));
-  few.set(4000, 6_100_002);
-  assert.deepEqual(sorted(linksOf(network.branch.head).links), sorted(linksAt(7_100_001, few)));
+  const few = new Map([...lost].filter(([, time]) => time <= begin + 1));
+  few.set(4000, begin + 2);
+  assert.deepEqual(sorted(linksOf(network.branch.head).links), sorted(linksAt(network.clock, few)));
   // A branch keeps the older stretches of the history too.
   network.show(0);
   network.seek(14 * SECOND);
@@ -765,11 +777,23 @@ await check("computing the table anew at every version gives the same routes, ve
   anew.close();
 });
 
+/** When the version of a moment was made: at the last change until then. */
+function madeAt(time, lost = new Map()) {
+  const gone = [...lost.values()].filter((at) => at <= time);
+  for (let step = Math.floor(time / STEP); step >= 0; step--) {
+    const events = new Cursor(net, step).next().filter((e) => e.time <= time && ![e.a, e.b].some((node) => (lost.get(node) ?? Infinity) <= e.time));
+    const last = Math.max(...events.map((e) => e.time), ...gone);
+    if (last > step * STEP) return last;
+  }
+  return 0;
+}
+
 /** What a table is worth that is computed at every multiple of REFRESH and used until the next,
  * worked out apart: the table from scratch for the links of that moment, and the way of every node in
- * it followed through the links of this one. `lost` as in `linksAt`. */
+ * it followed through the links of this one. `since` when it was computed is a matter of when the
+ * version of `time` was made. `lost` as in `linksAt`. */
 const scratch = new Map();
-function wornTable(source, time, { lost = new Map(), since = REFRESH * Math.floor(time / REFRESH), links } = {}) {
+function wornTable(source, time, { lost = new Map(), since = REFRESH * Math.floor(madeAt(time, lost) / REFRESH), links } = {}) {
   const near = (moment) => linksAt(moment, lost, Math.max(0, Math.floor(moment / STEP) - 1));
   const then = near(since);
   const [name, gone] = [`${source} ${since} ${[...lost].filter(([, at]) => at <= since).length}`, (i) => (lost.get(i) ?? Infinity) <= since];
@@ -813,7 +837,9 @@ function assertWorn(network, expected, label) {
 
 await check("a table that is only refreshed now and then is worth the same, watched or looked up later", () => {
   const network = start({ mode: "refresh" });
-  const moments = [0, 7_448, 9_876_000, 14_999_999, 15_000_000, 15_000_001, 22_500_000, 29_999_999, 30_000_000, 31_234_567, 44_999_999];
+  // The tables that are due after 15 and 30 seconds come into use with the next changes.
+  const [second, third] = [15, 30].map((time) => new Cursor(net, (time * SECOND) / STEP).next()[0].time);
+  const moments = [0, 7_448, 9_876_000, 14_999_999, 15_000_000, second - 1, second, second + 1, 22_500_000, 29_999_999, 30_000_000, third, 31_234_567, 44_999_999];
   const watched = new Map();
   for (const time of moments) {
     run(network, (time - network.clock) / SECOND);
@@ -822,8 +848,8 @@ await check("a table that is only refreshed now and then is worth the same, watc
     assertWorn(network, expected, `at ${time}`);
     watched.set(time, [expected, network.outage()]);
   }
-  assert.deepEqual([0, 15_000_000, 30_000_000].map((time) => watched.get(time)[0].cut), [0, 0, 0]);
-  assert.ok(watched.get(9_876_000)[0].cut > 5 && watched.get(44_999_999)[0].cut > 5);
+  assert.deepEqual([0, second, third].map((time) => watched.get(time)[0].cut), [0, 0, 0]);
+  assert.ok([9_876_000, 15_000_000, second - 1, 30_000_000, 44_999_999].every((time) => watched.get(time)[0].cut > 5));
   // Somebody who turns the clock back sees the same, and so does somebody who chooses the mode then.
   const late = start();
   run(late, 44.999999);
@@ -866,21 +892,124 @@ await check("a table that is only refreshed now and then is worth the same, watc
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
-await check("the oldest moment that is kept shows the table of the refresh before it", () => {
+await check("the oldest version that is kept shows the table that was in use then", () => {
   const [network, late] = [start({ mode: "refresh", window: 20 * SECOND }), start({ window: 20 * SECOND })];
-  for (const n of [network, late]) run(n, 64);
-  late.setMode("refresh");
-  for (const n of [network, late]) {
-    n.seek(0);
-    assert.equal(n.clock, 44 * SECOND);
-    const expected = wornTable(n.source, 44 * SECOND, { since: 30 * SECOND });
-    assertWorn(n, expected, "in the oldest moment");
-    assert.equal(n.outage().share, expected.cut / (net.cities.length - 1), "no time has passed there");
-    assert.ok(n.main.aged.tables.length <= 3);
-    n.close();
+  // It is made after 44 seconds, just before a table is due, and just after.
+  for (const [time, since] of [[64 * SECOND, 30], [64_999_500, 30], [65 * SECOND, 45]]) {
+    for (const n of [network, late]) {
+      n.setMode(n === late ? "follow" : "refresh");
+      n.seek(Infinity);
+      run(n, (time - n.clock) / SECOND);
+      n.setMode("refresh");
+      n.seek(0);
+      assert.ok(n.version === n.main.first && n.clock > time - 20 * SECOND && n.clock < time - 20 * SECOND + 5000);
+      const expected = wornTable(n.source, n.clock, { since: since * SECOND });
+      assertWorn(n, expected, `in the oldest version at ${time}`);
+      assert.equal(n.outage().share, expected.cut / (net.cities.length - 1), "no time has passed there");
+      assert.ok(n.main.aged.tables.length <= 3 && n.main.aged.tables[0].due === since * SECOND);
+    }
   }
+  network.close();
+  late.close();
 });
 
+await check("a version has one state, whatever was clicked to get there", () => {
+  const network = start({ window: 40 * SECOND });
+  /** All that the page shows of the version on display. */
+  const state = (n) => JSON.stringify([n.version, n.outage(), n.routes(), [...n.field().latency], [...n.field().next], n.change(), n.line.failed(n.version)]);
+  // The newest version at rest shows what it shows later, when others have followed: also the same one of
+  // two equally fast routes.
+  const newest = [];
+  for (let i = 0; i < 20; i++) {
+    run(network, 0.1);
+    for (const mode of ["follow", "refresh"]) {
+      network.setMode(mode);
+      assert.ok(network.live);
+      newest.push([mode, network.version, state(network)]);
+    }
+    network.setMode("follow");
+  }
+  run(network, 28);
+  for (const [mode, version, was] of newest) {
+    network.setMode(mode);
+    network.open(version);
+    assert.equal(state(network), was, `version ${version}, once the newest`);
+  }
+  network.setMode("follow");
+  network.seek(Infinity);
+  run(network, 16);
+
+  /** The states of a version by all ways that lead to it. */
+  const states = (n, version, mode = "refresh") => {
+    const { line } = n;
+    const [from, to] = [line.timeOf(version), version === line.last ? line.time : line.timeOf(version + 1) - 1];
+    const ways = {
+      "its number": () => n.open(version),
+      "its number, twice": () => n.open(version) && n.open(version),
+      "one version further": () => n.open(Math.min(line.last, version + 1)) && n.step(version - n.version),
+      "one version back": () => n.open(Math.max(line.first, version - 1)) && n.step(version - n.version),
+      "the mode chosen there": () => {
+        n.setMode(mode === "follow" ? "refresh" : "follow");
+        n.open(version);
+        n.setMode(mode);
+      },
+    };
+    if (from <= to) {
+      ways["the moment it was made"] = () => n.seek(from);
+      ways["the last moment before the next one"] = () => n.seek(to);
+      ways["that moment, then its number"] = () => (n.seek(to), n.open(version));
+    }
+    return Object.entries(ways).map(([way, go]) => {
+      if (n.mode !== mode) n.setMode(mode);
+      n.seek(0);
+      go();
+      return [way, state(n)];
+    });
+  };
+  const same = (n, version, mode) => {
+    const [[, one], ...others] = states(n, version, mode);
+    for (const [way, other] of others) assert.equal(other, one, `version ${version} by ${way}`);
+    return JSON.parse(one)[1];
+  };
+  // The tables due after 15, 30 and 45 seconds split no version: version 25,587 was made 286 µs before
+  // the first of them and keeps the table that it had, the next one has the new table.
+  const { main } = network;
+  assert.ok(main.timeOf(25_587) === 14_999_714 && main.timeOf(25_588) > 15 * SECOND);
+  assert.deepEqual([same(network, 25_587).cut, same(network, 25_588).cut], [32, 0]);
+  for (const time of [30 * SECOND, 45 * SECOND]) for (const by of [-1, 0, 1]) same(network, main.versionAt(time) + by);
+  for (const version of [main.first, 18_238, 18_239, 18_240, main.versionAt(22.5 * SECOND), main.last]) {
+    same(network, version);
+    same(network, version, "follow");
+  }
+  // So has a branch that starts there: the same versions, made at the same times.
+  const branches = [];
+  for (const go of [() => network.seek(15 * SECOND), () => network.open(25_587)]) {
+    network.setMode("refresh");
+    network.show(0);
+    network.seek(0);
+    go();
+    network.lose([{ after: 0, satellite: 100 }, { after: 5_000_000, satellite: 200 }]);
+    const begun = [network.clock, state(network)];
+    run(network, 0.0002);
+    const lost = [network.clock, state(network)];
+    run(network, 16);
+    const { branch } = network;
+    const changes = [];
+    branch.changes(25_580, branch.last, (change) => changes.push(change));
+    branches.push([begun, lost, network.clock, state(network), changes, branch.aged.curves, branch.aged.cuts, branch.aged.tables.map((t) => [t.due, t.version]), cg.call("info", { snapshot: branch.head }).digest]);
+  }
+  assert.deepEqual(branches[1], branches[0]);
+  assert.deepEqual([branches[0][0][0], JSON.parse(branches[0][0][1])[1].cut], [14_999_714, 32]);
+  // On the branch, too; and what both lines have in common is the same on both.
+  const { branch } = network;
+  assert.deepEqual(branch.aged.tables.map((t) => [t.due, t.version]), [[0, 0], [15 * SECOND, 25_588], [30 * SECOND, branch.versionAt(30 * SECOND)]]);
+  for (const version of [25_588, 25_589, branch.versionAt(30 * SECOND), branch.versionAt(30 * SECOND) + 1, branch.last]) same(network, version);
+  const [[, there]] = states(network, 25_587);
+  network.show(0);
+  assert.equal(states(network, 25_587)[0][1], there);
+  network.close();
+  assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
+});
 await check("on a branch the old table stays in use, and is computed again when it is due", () => {
   const network = start({ mode: "refresh" });
   run(network, 16);
@@ -889,9 +1018,9 @@ await check("on a branch the old table stays in use, and is computed again when 
   const plane = net.planeOf.flatMap((p, i) => (p === 3 ? [i] : []));
   network.seek(15 * SECOND - 1);
   const { version } = network;
-  network.lose(plane.map((satellite) => ({ after: 1, satellite })));
+  network.lose(plane.map((satellite) => ({ after: until(network, 15 * SECOND), satellite })));
   run(network, 1);
-  assert.deepEqual(network.branch.aged.tables.map((t) => [t.time, t.version]), [[0, 0], [15 * SECOND, version + plane.length]]);
+  assert.deepEqual(network.branch.aged.tables.map((t) => [t.due, t.version]), [[0, 0], [15 * SECOND, version + plane.length]]);
   const five = new Map(plane.slice(0, 5).map((satellite) => [satellite, 15 * SECOND]));
   network.open(version + 5);
   assertWorn(network, wornTable(network.source, 15 * SECOND, { lost: five, since: 0 }), "between two losses");
@@ -899,10 +1028,15 @@ await check("on a branch the old table stays in use, and is computed again when 
   network.lose([{ after: 250_000, satellite: 4000 }]);
   assertWorn(network, wornTable(network.source, 15 * SECOND, { lost: five, since: 0 }), "where the branch begins");
   assert.equal(network.branch.aged.tables.length, 1);
+  // Also when somebody chooses the mode there, before the other changes of the microsecond.
+  network.setMode("follow");
+  network.setMode("refresh");
+  assert.equal(network.branch.aged.tables.length, 1);
+  assertWorn(network, wornTable(network.source, 15 * SECOND, { lost: five, since: 0 }), "where the mode is chosen");
   run(network, 0.5);
   const lost = new Map([...five, [4000, 15_250_000]]);
   assertWorn(network, wornTable(network.source, 15_500_000, { lost }), "on the branch");
-  assert.deepEqual(network.branch.aged.tables.map((t) => t.time), [0, 15 * SECOND]);
+  assert.deepEqual(network.branch.aged.tables.map((t) => t.due), [0, 15 * SECOND]);
   assert.equal(network.check(), 0);
   // Take out the first satellite above Tokyo: all routes through it are cut off at once, until the
   // table is due. The network as it is keeps its own.
@@ -915,16 +1049,17 @@ await check("on a branch the old table stays in use, and is computed again when 
   const through = net.cities.filter((_, c) => network.old().users[path[1]]?.includes(c) && !network.old().missing[c]).length;
   network.lose([{ after: 0, satellite: path[1] }]);
   assert.equal(network.outage().cut, cut, "the same table to begin with");
+  const failure = network.branch.begin + 1;
   run(network, 0.000001);
   assert.deepEqual([through > 5, network.outage().cut], [true, cut + through]);
   run(network, 9);
-  assertWorn(network, wornTable(network.source, 29_000_001, { lost: new Map([[path[1], 20_000_001]]) }), "before the refresh");
+  assertWorn(network, wornTable(network.source, network.clock, { lost: new Map([[path[1], failure]]) }), "before the refresh");
   const before = network.outage().cut;
-  run(network, 1);
+  run(network, 30.01 - network.clock / SECOND);
   assert.ok(network.outage().cut < 5 && before >= through - 3, `${before}, then ${network.outage().cut}`);
   network.show(0);
-  assert.equal(network.clock, 30_000_001);
-  assertWorn(network, wornTable(network.source, 30_000_001), "on the network as it is");
+  assert.equal(network.clock, 30.01 * SECOND);
+  assertWorn(network, wornTable(network.source, network.clock), "on the network as it is");
   // A link that comes back takes its cities back, at its new latency; this happens in no real minute.
   network.seek(29 * SECOND);
   const old = network.old();
@@ -939,6 +1074,7 @@ await check("on a branch the old table stays in use, and is computed again when 
   network.close();
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
+
 await check("a long run needs no more memory than its window", () => {
   const network = start({ window: 20 * SECOND });
   network.speed = 1000;

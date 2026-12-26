@@ -113,15 +113,18 @@ class OldTable {
  * finished stretches of its history, from which every version in between can be opened: the log of
  * a stretch says which change made which version, and when. */
 class Line {
-  constructor(network, { head, time, log = new Log(time, 0), stretches = [], floor = 0, losses = [], known = 0, common = Infinity, curves, tables, watched }) {
+  constructor(network, { head, time, whole = true, log = new Log(time, 0), stretches = [], floor = 0, losses = [], known = 0, common = Infinity, curves, tables }) {
     this.network = network;
     this.head = head;
     this.time = time;
+    /** Whether all changes of the microsecond `time` are made: not so where a branch begins between
+     * them. */
+    this.whole = whole;
     /** The changes since the history of `head` starts, and the finished stretches before:
      * `{ snapshot, to, log }`, the oldest first. */
     this.log = log;
     this.stretches = stretches;
-    /** Moments before this one cannot be opened. */
+    /** Versions before this one cannot be opened. */
     this.floor = floor;
     /** When this line began, and with which version. That one may lie between the changes of one
      * microsecond: `known` of them, not counting losses, are in it. */
@@ -144,11 +147,12 @@ class Line {
     /** The latency of the targets at every version. */
     this.curves = curves ?? network.targets.map(() => new Curve());
     this.build();
-    /** In the mode "refresh": the tables of the time that is kept, `{ time, version, field }`, and
+    /** In the mode "refresh": the tables of the versions that are kept, `{ due, version, field }`, and
      * what they were worth until the next one: the latency of the targets and the number of cities
-     * that were cut off, at every version. `now` is the last table as it is worth at `head`. */
+     * that were cut off, at every version. `now` is the table in use at `head`, as it is worth there,
+     * and `next` the one that comes into use with the next change, or `null`. */
     this.aged = null;
-    this.age(tables, watched);
+    this.age(tables);
   }
 
   forget(satellite) {
@@ -179,21 +183,22 @@ class Line {
     network.targets.forEach((city, i) => this.curves[i].push(this.time, network.latency(this.table, city)));
   }
 
-  /** In the mode "refresh", works out from the log what tables were worth that are computed at every
-   * multiple of REFRESH and used until the next. It is the same whether one watched it or goes back
-   * to it. `tables` are known already; those after `until` are still to come. */
-  age(tables = [], until = this.time) {
+  /** In the mode "refresh", works out from the log what tables were worth that are due at every multiple
+   * of REFRESH and used until the next. It is the same whether one watched it or goes back to it.
+   * `tables` are known already. */
+  age(tables = []) {
     const { network } = this;
     if (network.mode !== "refresh") {
       this.aged = null;
       return;
     }
-    this.aged = { tables: [], now: null, curves: network.targets.map(() => new Curve()), cuts: new Curve() };
-    for (let time = this.start; time <= until; time += REFRESH) {
-      const version = this.versionAt(time);
-      const { field } = tables.find((t) => t.time === time && t.version === version) ?? { field: this.field(version) };
-      this.refresh({ time, version, field });
-      this.changes(version, this.versionAt(Math.min(this.time, time + REFRESH)), (change) => this.outdate(change));
+    this.aged = { tables: [], now: null, next: null, curves: network.targets.map(() => new Curve()), cuts: new Curve() };
+    const until = this.whole ? this.time : this.time - 1;
+    for (let due = this.start; due <= until; due += REFRESH) {
+      const version = this.versionAt(due);
+      const { field } = tables.find((t) => t.due === due && t.version === version) ?? { field: this.field(version) };
+      this.refresh({ due, version, field });
+      this.changes(version, this.versionAt(Math.min(this.time, due + REFRESH)), (change) => this.outdate(change));
     }
   }
   /** The table of a version, computed from scratch: in one that followed the changes, another of two
@@ -206,28 +211,51 @@ class Line {
     network.cg.release(snapshot === this.head ? [] : [snapshot], [index]);
     return field;
   }
-  /** Goes over to a new table. */
+  /** A table is due. The current version keeps the one that it has, whatever the clock says: a version
+   * has one table. The new one comes into use with the next change, or at once if the current version was
+   * made in the very microsecond in which the table is due. */
   refresh(table) {
-    const { network, aged } = this;
+    const { aged } = this;
     aged.tables.push(table);
-    aged.now = new OldTable(network.net, network.source, table.field);
-    this.record(table.time, network.targets);
+    aged.next = table;
+    if (aged.now === null || this.timeOf(table.version) === table.due) {
+      this.renew();
+      this.record(table.due);
+    }
+  }
+  /** Goes over to the table that waits. */
+  renew() {
+    const { network, aged } = this;
+    aged.now = new OldTable(network.net, network.source, aged.next.field);
+    aged.next = null;
   }
   /** What a change does to the routes of the table in use. */
   outdate(change) {
-    const cities = this.aged.now.apply(change);
-    if (cities.length) this.record(change.time, cities);
+    const { aged } = this;
+    const renewed = aged.next !== null;
+    if (renewed) this.renew();
+    const cities = aged.now.apply(change);
+    if (renewed) this.record(change.time);
+    else if (cities.length) this.record(change.time, cities);
   }
-  record(time, cities) {
+  /** Notes what the table is worth now for those cities, of the targets, that a change concerns. */
+  record(time, cities = this.network.targets) {
     const { now, curves, cuts } = this.aged;
     this.network.targets.forEach((city, i) => cities.includes(city) && curves[i].push(time, now.reach(city)));
     cuts.push(time, now.cut);
   }
-  /** The old table in use at a version that is on display at `time`, as it was worth there. */
-  oldTable(version, time) {
+  /** When the table was due that is in use at a version. */
+  due(version) {
+    const time = this.timeOf(version);
+    const due = REFRESH * Math.floor(time / REFRESH);
+    return due === time && !this.final(version) ? due - REFRESH : due;
+  }
+  /** The old table in use at a version, as it was worth there. */
+  oldTable(version) {
     const { tables, now } = this.aged;
-    const table = tables.findLast((t) => t.time <= time && t.version <= version);
-    if (table === tables.at(-1) && version === this.last) return now;
+    if (version === this.last) return now;
+    const due = this.due(version);
+    const table = tables.find((t) => t.due === due);
     const old = new OldTable(this.network.net, this.network.source, table.field);
     this.changes(table.version, version, (change) => old.apply(change));
     return old;
@@ -267,7 +295,7 @@ class Line {
     while (this.time < until) {
       const end = this.log.from + STRETCH;
       let stop = Math.min(until, end);
-      const refresh = this.aged === null ? Infinity : this.aged.tables.at(-1).time + REFRESH;
+      const refresh = this.aged === null ? Infinity : this.aged.tables.at(-1).due + REFRESH;
       stop = Math.min(stop, refresh);
       const size = network.mode === "recompute" ? 1 : BATCH;
       let events;
@@ -276,8 +304,8 @@ class Line {
         for (let event; events.length < size && (event = this.take(stop)) !== null; ) events.push(event);
         if (events.length) this.commit(events);
       } while (events.length === size);
-      this.time = stop;
-      if (stop === refresh) this.refresh({ time: stop, version: this.last, field: this.field(this.last) });
+      [this.time, this.whole] = [stop, true];
+      if (stop === refresh) this.refresh({ due: stop, version: this.last, field: this.field(this.last) });
       if (stop === end) this.cut();
     }
   }
@@ -335,20 +363,23 @@ class Line {
     for (const curve of this.curves) curve.trim(this.oldest);
     if (this.aged === null) return;
     const { tables, curves, cuts } = this.aged;
-    while (tables[1]?.time <= this.oldest) tables.shift();
+    while (tables[0].due < this.start) tables.shift();
     for (const curve of [...curves, cuts]) curve.trim(this.oldest);
   }
 
-  /** The earliest time that can still be opened, and the number of the version there. */
-  get oldest() {
-    return Math.max(this.floor, this.time - this.network.window);
-  }
+  /** The number of the oldest version that can be opened, the first one that was made in the window, or
+   * the last one if none was. */
   get first() {
-    return this.versionAt(this.oldest);
+    const since = this.time - this.network.window;
+    return since < 0 ? this.floor : Math.max(this.floor, Math.min(this.last, this.versionAt(since) + 1));
   }
-  /** When the table was computed that the mode "refresh" uses in the oldest moment. */
+  /** When that one was made: the earliest time that can be opened. */
+  get oldest() {
+    return this.timeOf(this.first);
+  }
+  /** When the table was due that the mode "refresh" uses there. What was made before is not needed. */
   get start() {
-    return REFRESH * Math.floor(this.oldest / REFRESH);
+    return this.due(this.first);
   }
 
   /** The number of the version at `time`: the last one of its microsecond. */
@@ -362,6 +393,10 @@ class Line {
   /** When a version was made. */
   timeOf(version) {
     return this.stretch(version).log.timeOf(version);
+  }
+  /** Whether a version is the last one of its microsecond, which no change follows there. */
+  final(version) {
+    return version === this.last ? this.whole : version === this.versionAt(this.timeOf(version));
   }
   /** Calls `visit` with the changes that lead from one version to another. */
   changes(from, to, visit) {
@@ -385,33 +420,35 @@ class Line {
     return opened;
   }
 
-  /** How many satellites are lost in a version that is on display at `time`. */
-  failed(version, time) {
+  /** How many satellites are lost in a version. */
+  failed(version) {
+    const time = this.timeOf(version);
     const before = this.losses.filter((l) => l.time < time).length;
     const now = this.losses.filter((l) => l.time === time).length;
     return before + Math.min(now, version - this.versionAt(time - 1));
   }
 
-  /** A line of its own from a version on that is on display at `time`. */
-  fork(version, time, losses) {
+  /** A line of its own from a version on, in which satellites are lost: `[{ after, satellite }]`, in the
+   * order of the time that passes until then (µs since the version was made). */
+  fork(version, losses) {
     const { cg } = this.network;
-    const failed = this.failed(version, time);
+    const time = this.timeOf(version);
+    const failed = this.failed(version);
     const inside = this.stretches.findIndex((s) => time < s.to || (time === s.to && version < s.log.last));
     const older = inside < 0 ? this.stretches : this.stretches.slice(0, inside);
     const stretch = this.stretches[inside] ?? { snapshot: this.head, log: this.log };
     return new Line(this.network, {
       head: this.open(version, stretch),
       time,
+      whole: this.final(version),
       log: stretch.log.until(version),
       stretches: older.map((s) => ({ ...s, snapshot: cg.call("as_of", { snapshot: s.snapshot, time: s.to, digest: false }).snapshot })),
-      floor: this.oldest,
-      losses: [...this.losses.slice(0, failed), ...losses],
+      floor: this.first,
+      losses: [...this.losses.slice(0, failed), ...losses.map(({ after, satellite }) => ({ time: time + Math.max(1, after), satellite }))],
       known: version - this.versionAt(time - 1) - this.losses.slice(0, failed).filter((l) => l.time === time).length,
       common: Math.min(version, this.common),
       curves: this.curves.map((curve) => curve.before(time)),
       tables: this.aged?.tables.filter((t) => t.version <= version),
-      // A table is computed after all changes of its microsecond: some may still follow.
-      watched: version < this.versionAt(time) ? time - 1 : time,
     });
   }
 
@@ -439,8 +476,10 @@ export class Network {
     /** The number of the version on display if it was chosen by its number: the clock alone stands
      * for the last version of its microsecond. */
     this.chosen = null;
-    /** The version that was opened to show a moment of the past, with its route table. */
+    /** The version that was opened to show a moment of the past, with its route table, and the table of
+     * the newest version at rest. */
     this.view = null;
+    this.still = null;
     /** The cities whose latency is recorded: `targetCities` without the source. */
     this.targetCities = targets;
     this.targets = [];
@@ -631,12 +670,13 @@ export class Network {
   }
 
   /** Shows a version by its number and returns whether there is one, among those that the line on
-   * display still keeps. If not, nothing changes. */
+   * display still keeps. If not, nothing changes, and neither if it is on display already. */
   open(version) {
     const { line } = this;
     if (!Number.isInteger(version) || version < line.first || version > line.last) return false;
+    if (version === this.version) return true;
     this.chosen = version;
-    this.clock = Math.max(line.oldest, line.timeOf(version));
+    this.clock = line.timeOf(version);
     this.look();
     return true;
   }
@@ -654,17 +694,13 @@ export class Network {
     this.seek(this.clock);
   }
 
-  /** Loses satellites, `[{ after, satellite }]` in the order of the time that passes until then
-   * (µs from the moment on display): a branch from the version on display, which replaces an
-   * earlier branch. */
+  /** Loses satellites, `[{ after, satellite }]` as in `Line.fork`: a branch from the version on display,
+   * which replaces an earlier branch. It begins when that version was made, so it is the same however
+   * one got there. */
   lose(losses) {
     const { line, version } = this;
-    const gone = new Set(line.losses.slice(0, line.failed(version, this.clock)).map((l) => l.satellite));
-    const branch = line.fork(
-      version,
-      this.clock,
-      losses.filter((l) => !gone.has(l.satellite)).map(({ after, satellite }) => ({ time: this.clock + Math.max(1, after), satellite })),
-    );
+    const gone = new Set(line.losses.slice(0, line.failed(version)).map((l) => l.satellite));
+    const branch = line.fork(version, losses.filter((l) => !gone.has(l.satellite)));
     if (this.lines.length > 1) this.lines.pop().close();
     this.lines.push(branch);
     this.show(1);
@@ -677,11 +713,12 @@ export class Network {
     this.show(0);
   }
 
-  /** Closes the older version that was opened for the display. */
+  /** Closes what was opened for the display. */
   look() {
-    if (this.view === null) return;
-    this.cg.release([this.view.snapshot], this.view.index === null ? [] : [this.view.index]);
-    this.view = null;
+    const { view, still } = this;
+    if (view !== null) this.cg.release([view.snapshot], view.index === null ? [] : [view.index]);
+    if (still !== null) this.cg.release([], [still]);
+    [this.view, this.still] = [null, null];
   }
 
   /** The version on display if it is not the newest one, opened now; `opened` is how long that took. */
@@ -695,17 +732,21 @@ export class Network {
     return this.view;
   }
 
-  /** The exact route table of the version on display. */
+  /** The exact route table of the version on display. While the network runs, that is the one that follows
+   * it. At rest it is computed from scratch, for the newest version as for the older ones: of two equally
+   * fast routes, a table that followed the changes may have kept the other one, and a version shows the
+   * same whenever one comes back to it. */
   table() {
     const view = this.past();
-    return view === null ? this.line.table : (view.index ??= this.compute(view.snapshot));
+    if (view !== null) return (view.index ??= this.compute(view.snapshot));
+    return this.playing ? this.line.table : (this.still ??= this.compute(this.line.head));
   }
 
   /** The old table on display in the mode "refresh", `null` in the others. */
   old() {
     if (this.mode !== "refresh") return null;
     const view = this.past();
-    const old = view?.old ?? this.line.oldTable(this.version, this.clock);
+    const old = view?.old ?? this.line.oldTable(this.version);
     if (view !== null) view.old = old;
     return old;
   }
@@ -727,12 +768,13 @@ export class Network {
   }
 
   /** What an old table costs, `null` if the one on display is not old: how many cities are cut off,
-   * and which share of them it was on average, from the oldest moment that is kept until this one. */
+   * and which share of them it was on average, from the oldest version that is kept until this one. */
   outage() {
     const old = this.old();
     if (old === null) return null;
-    const { aged, oldest } = this.line;
-    return { cut: old.cut, share: (this.clock > oldest ? aged.cuts.average(oldest, this.clock) : old.cut) / (this.net.cities.length - 1) };
+    const { line, version } = this;
+    const [from, to] = [line.oldest, line.timeOf(version)];
+    return { cut: old.cut, share: (to > from ? line.aged.cuts.average(from, to) : old.cut) / (this.net.cities.length - 1) };
   }
 
   /** What made the version on display, as the engine tells it from the version before: when, what

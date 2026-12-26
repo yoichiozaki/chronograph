@@ -57,12 +57,14 @@ can compute tomorrow's tables today and switch to them in time. Failures, weathe
 and they are the reason to follow a graph change by change.
 
 In its third mode the page computes a table from scratch at every multiple of 15 seconds of the network's
-time and uses it until the next one. What it is worth in between follows from its routes and the
+time. The table comes into use with the next change, 0.6 ms later on average, and stays in use until the
+one after it does. So a version that lasts from before such a moment until after it keeps the table that
+it had: a table belongs to versions, not to the clock. What it is worth follows from its routes and the
 changes since: which links of them are gone, and how long the others take now. That is a matter of the
-version alone. So the counter, the routes, the globe and the timeline say the same about a moment,
-whether one watched it, goes back to it, or chooses the mode only then, and a branch goes on with the
-table that is in use where it begins. The exact table follows underneath all the while; back in the
-first mode, nothing is missing.
+version alone. So the counter, the routes, the globe and the timeline say the same about a version,
+whether one watched it, goes back to its moment, asks for its number, or chooses the mode only then, and
+a branch goes on with the table that is in use where it begins. The exact table follows underneath all
+the while; back in the first mode, nothing is missing.
 
 ## How many satellites can fail
 
@@ -166,7 +168,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   the finished stretch. From those, every version in between can be opened. What is older than the
   table that was in use five minutes ago is freed, and memory stops growing.
 - **Rewinding** is [`as_of`](semantics.md#timestamps-and-time-travel) on the stretch that contains
-  the moment, and a new index for the version it returns.
+  the moment, and a new index for the version it returns. When the clock stands still, the newest version
+  gets one, too: of two equally fast routes, the index that followed the changes may have kept the other,
+  and a version should look the same whenever one comes back to it.
 - **Single versions.** The model computes times to the microsecond, and changes share one now and then:
   the 102,568 versions of the first minute have 99,687 different times. A moment stands for the last
   version of its microsecond. So the versions are numbered, from the launch, version 0, on, and the
@@ -174,8 +178,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   To open version *n*, it asks for the moment of that version and goes back from there with
   [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
   version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
-  others follow in its microsecond, the branch makes their changes next. Its own versions are numbered on
-  from there. How many can be opened, and which numbers, is said of the line on display; a number that
+  others follow in its microsecond, the branch makes their changes next. It begins when that version was
+  made, not at the moment that the clock shows, so it is the same however one got there, and its own
+  versions are numbered on from there. How many can be opened, and which numbers, is said of the line on display; a number that
   this line does not have, or has no longer, opens nothing, and the page says which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables.
@@ -225,10 +230,11 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   first second, and those that share a microsecond, with the event of their number; the routes with a
   separate Dijkstra; the recorded latencies with that Dijkstra, version by version; a table that is
   refreshed now and then, watched and looked up later, with one from scratch for the links of its
-  refresh whose ways are followed through the links of the moment; the memory after 400,000 versions
-  with its bound; and the measured time of a table from scratch with that of a simulated machine. It
-  runs the worker, too, and sends it hundreds of random commands without waiting for its frames: they
-  must agree with a model of what the commands mean.
+  refresh whose ways are followed through the links of the moment; the versions around every refresh, and
+  the branches from them, by each way that leads there, which must all show the same; the memory after
+  400,000 versions with its bound; and the measured time of a table from scratch with that of a simulated
+  machine. It runs the worker, too, and sends it hundreds of random commands without waiting for its
+  frames: they must agree with a model of what the commands mean.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first

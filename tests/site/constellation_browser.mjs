@@ -313,6 +313,27 @@ await browserChecks(
     await until(`/^Until the next refresh/.test(${text("mode-note")})`, "the old table again");
     await t.sleep(300);
     check("switched off and on again, too, and the exact routes are there in between", !exact.routes.includes("cut off") && JSON.stringify(await outage()) === JSON.stringify(paused), JSON.stringify([exact, await outage()]));
+    // Version 25,587 is on display after 15 seconds, when a table is due. It keeps the one that it had,
+    // whether one goes to that moment or to that number; the next version has the new one.
+    await evaluate(click("#play"));
+    await until(`Number(document.getElementById("strip").getAttribute("aria-valuenow")) >= 16`, "sixteen seconds", 120000);
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused"`, "the pause");
+    await evaluate(`document.getElementById("strip").focus()`);
+    await t.key("Home");
+    await until(`${text("clock")} === "0:00.0"`, "the launch");
+    await t.key("PageUp");
+    const worth = async (version) => {
+      await until(`document.getElementById("version").value === "${version}" && ${text("strip-title")}.includes("Version ${version.toLocaleString("en-US")} ")`, `version ${version}`).catch(() => {});
+      const { note, routes, clock } = await outage();
+      return { clock, state: `${note} ${routes}` };
+    };
+    const byTime = await worth(25587);
+    await t.text(".");
+    const renewed = await worth(25588);
+    await t.text(",");
+    const byNumber = await worth(25587);
+    check("a version has one table, by its time and by its number", byTime.clock === "0:15.0" && byTime.state === byNumber.state && byTime.state.includes("32 of 119 cities were cut off") && renewed.state.includes(" 0 of 119 cities were cut off"), JSON.stringify([byTime, renewed, byNumber]));
 
     // The engine takes two seconds to load. What can be chosen before counts, the rest has to wait.
     let undo = await t.before(`window.Worker = class extends Worker {
