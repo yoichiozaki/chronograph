@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Boxed as Result;
-use super::algebra::{Agg, Atom, CExpr, Op, PTerm, PathOp, Slot, Step};
+use super::algebra::{Agg, Atom, CExpr, Op, Over, PTerm, PathOp, Slot, Step};
 use super::ast::AggFunc;
 use super::expr::{Fail, Val};
 use super::store::{GraphSel, Store, Tid, UNBOUND};
@@ -862,15 +862,18 @@ impl<'a> Eval<'a> {
     /// The value of an aggregate over the solutions `members` of `rows` (`None`: an error, the
     /// variable stays unbound).
     fn aggregate(&mut self, agg: &Agg, rows: &mut [Row], members: &[usize]) -> Result<Option<Tid>> {
-        let Some(expr) = &agg.expr else {
-            // COUNT(*) and COUNT(DISTINCT *).
-            let n = if agg.distinct {
-                let mut seen: HashSet<&[Tid]> = HashSet::new();
-                members.iter().filter(|&&i| seen.insert(&rows[i])).count()
-            } else {
-                members.len()
-            };
-            return Ok(Some(self.integer(n as u64)));
+        let expr = match &agg.over {
+            Over::Values(e) => e,
+            Over::Solutions(slots) => {
+                let n = if agg.distinct {
+                    let solution = |&i: &usize| slots.iter().map(|&s| rows[i][s]).collect();
+                    let distinct: HashSet<Vec<Tid>> = members.iter().map(solution).collect();
+                    distinct.len()
+                } else {
+                    members.len()
+                };
+                return Ok(Some(self.integer(n as u64)));
+            }
         };
         let mut values: Vec<Tid> = Vec::with_capacity(members.len());
         let mut errors = 0usize;

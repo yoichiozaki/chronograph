@@ -612,6 +612,45 @@ fn a_blank_node_of_a_string_belongs_to_one_solution() {
 }
 
 #[test]
+fn distinct_solutions_differ_in_a_variable_of_the_query() {
+    let s = parse(
+        "PREFIX : <http://example.org/> :a :p :b, :c . :b :q :d . :c :q :d . :l :list (1 2 2) .",
+        Format::Turtle,
+    );
+    let ask = |select: &str, pattern: &str| {
+        let q = format!("PREFIX : <http://example.org/> SELECT {select} {{ {pattern} }}");
+        self::select(&s, &q)
+    };
+    let number = |t: &str| t.split('"').nth(1).unwrap().parse::<usize>().unwrap();
+    let list = "?l :list/<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>* [ ?p 2 ]";
+    for (pattern, all, distinct) in [
+        // The middle of a sequence, a blank node and the cells of a list are not variables.
+        (":a :p/:q ?d", 2, 1),
+        ("[] :q ?d", 2, 1),
+        ("_:x :q ?d", 2, 1),
+        (list, 2, 1),
+        ("?s :q ?d", 2, 2),
+        // A variable counts even if only a subquery or an optional part binds it.
+        ("{ SELECT ?d { ?s :q ?d } }", 2, 1),
+        ("{ SELECT ?s ?d { ?s :q ?d } }", 2, 2),
+        ("[] :q ?d OPTIONAL { :a :p ?x }", 4, 2),
+        ("?s :q ?d FILTER EXISTS { [] :p ?s }", 2, 2),
+    ] {
+        assert_eq!(ask("*", pattern).len(), all, "{pattern}");
+        assert_eq!(ask("DISTINCT *", pattern).len(), distinct, "{pattern}");
+        let counts = ask("(COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?m)", pattern);
+        let counts = (number(&counts[0][0]), number(&counts[0][1]));
+        assert_eq!(counts, (all, distinct), "{pattern}");
+    }
+    let grouped = select(
+        &s,
+        "SELECT (COUNT(DISTINCT *) AS ?n) { [] ?p ?o } GROUP BY ?p HAVING (COUNT(*) > 1) ORDER BY ?p",
+    );
+    let grouped: Vec<usize> = grouped.iter().map(|r| number(&r[0])).collect();
+    assert_eq!(grouped, [2, 1, 2, 3], "p, q, rdf:first, rdf:rest");
+}
+
+#[test]
 fn a_named_grouping_expression_is_assigned_before_grouping() {
     let s = parse("", Format::Turtle);
     let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");

@@ -718,7 +718,7 @@ def gen_query(rng: random.Random) -> str:
         where = f"{{ SELECT DISTINCT * WHERE {{ {g} }} }}" if STAR_PATH.search(g) else g
         return f"CONSTRUCT {{ ?a <{EX}q> ?b . ?b <{EX}r> [ <{EX}v> ?c ] }} WHERE {{ {where} }}"
     if k < 0.46:
-        return f"SELECT (COUNT(*) AS ?n) WHERE {{ {g} }}"
+        return f"SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?m) WHERE {{ {g} }}"
     if k < 0.5:
         return f"SELECT * {FROM} WHERE {{ {g} }}"
     return f"SELECT * WHERE {{ {g} }}"

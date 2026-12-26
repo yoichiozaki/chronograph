@@ -98,8 +98,16 @@ pub(crate) enum CExpr {
 pub(crate) struct Agg {
     pub(crate) func: AggFunc,
     pub(crate) distinct: bool,
-    pub(crate) expr: Option<CExpr>,
+    pub(crate) over: Over,
     pub(crate) separator: String,
+}
+
+/// What an aggregate is computed over.
+#[derive(Clone, Debug)]
+pub(crate) enum Over {
+    Values(CExpr),
+    /// `*`: the solutions, which are different if one of these variables is.
+    Solutions(Vec<Slot>),
 }
 
 /// An algebra operator.
@@ -224,8 +232,11 @@ impl Partial {
 /// A query level after its pattern: the names its clauses may use (sections 11.4 and 18.2.4).
 struct Level {
     grouped: bool,
-    /// The variables in scope in the pattern. `GROUP BY` and `SELECT` may not assign to them,
-    /// even where grouping hides them.
+    /// The variables in scope in the pattern, in order of appearance: what `*` stands for,
+    /// without the hidden variables of blank nodes and paths.
+    input: Vec<Var>,
+    /// The same as a set. `GROUP BY` and `SELECT` may not assign to them, even where grouping
+    /// hides them.
     pattern: HashSet<Var>,
     /// After grouping, the only variables that expressions may name outside aggregates: the
     /// grouped ones, then those of `VALUES` and the names `SELECT` assigns.
@@ -600,6 +611,7 @@ impl<'s> Translator<'s> {
         let outermost = self.scopes.len() == 1;
         let op = self.group(&q.pattern)?;
         let mut input = scope_vars_group(&q.pattern);
+        input.retain(|v| !v.starts_with("_:"));
         if outermost {
             extend_new(&mut input, self.params.iter());
         }
@@ -629,6 +641,7 @@ impl<'s> Translator<'s> {
         let mut level = Level {
             grouped,
             pattern: input.iter().cloned().collect(),
+            input,
             visible: HashSet::new(),
             aggs: Vec::new(),
         };
@@ -643,10 +656,8 @@ impl<'s> Translator<'s> {
         let values = q.values.iter().flat_map(|v| &v.vars);
         level.visible.extend(values.clone().cloned());
         let (assigned, columns) = if star {
-            // The visible variables of the pattern (and VALUES), in order of appearance.
-            let mut vars = input;
+            let mut vars = std::mem::take(&mut level.input);
             extend_new(&mut vars, values);
-            vars.retain(|v| !v.starts_with("_:"));
             let columns = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
             (Vec::new(), columns.collect())
         } else {
@@ -792,9 +803,9 @@ impl<'s> Translator<'s> {
 
     /// Adds an aggregate to those of the query level and returns the slot of its value.
     fn aggregate(&mut self, a: &ast::Aggregate, level: &mut Level) -> Result<Slot> {
-        let expr = match &a.expr {
-            Some(e) => Some(self.expr(e)?),
-            None => None,
+        let over = match &a.expr {
+            Some(e) => Over::Values(self.expr(e)?),
+            None => Over::Solutions(level.input.iter().map(|v| self.slot(v)).collect()),
         };
         let s = self.fresh();
         level.aggs.push((
@@ -802,7 +813,7 @@ impl<'s> Translator<'s> {
             Agg {
                 func: a.func,
                 distinct: a.distinct,
-                expr,
+                over,
                 separator: a.separator.clone().unwrap_or_else(|| " ".into()),
             },
         ));
