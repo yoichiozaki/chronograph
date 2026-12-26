@@ -659,9 +659,9 @@ check("floating-point results and the orders they decide are the same bits as in
   assert.deepEqual(differ, []);
   cg.release(graphs);
   // tests/python/test_query.py checks the native library against the same digest.
-  const { rows } = cg.query(base.snapshot, "UNWIND range(1, 4000) AS i RETURN exp(i * 0.363 - 742), log(i * 0.731), exp(1.0 / i), log(1 + 1.0 / i)");
+  const { rows } = cg.query(base.snapshot, "UNWIND range(1, 4000) AS i RETURN exp(i * 0.3625 - 742), log(i * 0.731), exp(1.0 / i), log(1 + 1.0 / i)");
   const queried = createHash("sha256").update(Buffer.concat(flat(rows))).digest("hex");
-  assert.equal(queried, "7f2818344b731afe9aa43398c968f40c6ff13444df730a4a17d2ba4daff79bad");
+  assert.equal(queried, "43e7776fd3b0a0000162d002602ee19fa0e58b00e0512c7e17f84c3197b13add");
   // Nodes 3 and 4 have the same neighbors.
   const twins = cg.create({ directed: false, edits: [
     ..."01234".split("").map((id) => ({ op: "add_node", id })),

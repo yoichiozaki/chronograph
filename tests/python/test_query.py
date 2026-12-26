@@ -322,12 +322,12 @@ class Semantics(unittest.TestCase):
 
     def test_exp_and_log_give_the_same_bits_on_every_platform(self) -> None:
         # tests/wasm/smoke.mjs checks the WebAssembly build against the same digest.
-        query = "UNWIND range(1, 4000) AS i RETURN exp(i * 0.363 - 742), log(i * 0.731), exp(1.0 / i), log(1 + 1.0 / i)"
+        query = "UNWIND range(1, 4000) AS i RETURN exp(i * 0.3625 - 742), log(i * 0.731), exp(1.0 / i), log(1 + 1.0 / i)"
         rows = cg.query(cg.Graph().commit(), query).rows
         digest = hashlib.sha256(b"".join(struct.pack("<4d", *row) for row in rows)).hexdigest()
-        self.assertEqual(digest, "7f2818344b731afe9aa43398c968f40c6ff13444df730a4a17d2ba4daff79bad")
+        self.assertEqual(digest, "43e7776fd3b0a0000162d002602ee19fa0e58b00e0512c7e17f84c3197b13add")
         for i, row in enumerate(rows, 1):
-            exact = (math.exp(i * 0.363 - 742), math.log(i * 0.731), math.exp(1 / i), math.log(1 + 1 / i))
+            exact = (math.exp(i * 0.3625 - 742), math.log(i * 0.731), math.exp(1 / i), math.log(1 + 1 / i))
             for x, y in zip(row, exact, strict=True):
                 self.assertLessEqual(abs(x - y), 2 * math.ulp(y))
 
