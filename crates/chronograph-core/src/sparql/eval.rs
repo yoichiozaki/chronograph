@@ -325,22 +325,26 @@ impl<'a> Eval<'a> {
     }
 
     /// `left − right`: the left solutions with no compatible right solution that shares a
-    /// bound variable.
+    /// bound variable. An index narrows the candidates as in [`join`](Self::join).
     fn minus(&self, left: Vec<Row>, right: &[Row]) -> Vec<Row> {
-        left.into_iter()
-            .filter(|l| {
-                !right.iter().any(|r| {
-                    let mut shared = false;
-                    for (a, b) in l.iter().zip(r) {
-                        if a.is_bound() && b.is_bound() {
-                            if a != b {
-                                return false;
-                            }
-                            shared = true;
-                        }
+        let keys = common_certain(&left, right, self.slots);
+        let index = build_index(right, &keys);
+        let removes = |l: &Row, r: &Row| {
+            let mut shared = false;
+            for (a, b) in l.iter().zip(r) {
+                if a.is_bound() && b.is_bound() {
+                    if a != b {
+                        return false;
                     }
-                    shared
-                })
+                    shared = true;
+                }
+            }
+            shared
+        };
+        left.into_iter()
+            .filter(|l| match probe(&index, right.len(), l, &keys) {
+                Candidates::All(_) => !right.iter().any(|r| removes(l, r)),
+                Candidates::Some(list) => !list.iter().any(|&i| removes(l, &right[i])),
             })
             .collect()
     }
@@ -646,12 +650,10 @@ impl<'a> Eval<'a> {
             PathOp::ZeroOrMore(p) => self.closure(start, p, forward, true, None),
             PathOp::OneOrMore(p) => self.closure(start, p, forward, false, None),
             PathOp::ZeroOrOne(p) => {
+                // The ends of a step are distinct.
                 let mut out = vec![start];
-                for e in self.step(start, p, forward)? {
-                    if !out.contains(&e) {
-                        out.push(e);
-                    }
-                }
+                let ends = self.step(start, p, forward)?;
+                out.extend(ends.into_iter().filter(|&e| e != start));
                 Ok(out)
             }
             PathOp::Negated(..) => {

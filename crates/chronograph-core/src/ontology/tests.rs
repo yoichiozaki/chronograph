@@ -1,6 +1,8 @@
 //! Unit tests of the ontology toolkit: every rule on a minimal example, class-level reasoning,
 //! explanations, materialization and incremental reasoning against fresh reasoning.
 
+use std::time::{Duration, Instant};
+
 use super::*;
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
@@ -1751,6 +1753,40 @@ fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
     }
     let after = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     after.iter().all(|c| before.contains(c))
+}
+
+#[test]
+fn unions_add_each_new_triple_once_in_linear_time() {
+    // `a` has every third triple of `b`, with an annotation that the union keeps.
+    let plain = |i: usize| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n");
+    let noted = |i: usize| format!("<urn:s{i}> <urn:p> <urn:o{i}> {{| <urn:by> \"a\" |}} .\n");
+    let parse = |doc: String| {
+        let options = crate::rdf::ParseOptions::default();
+        crate::rdf::parse(&doc, crate::rdf::Format::Turtle, &options, "").unwrap()
+    };
+    let run = |n: usize| {
+        let a = parse((0..n).step_by(3).map(noted).collect());
+        let b = parse((0..n).map(plain).collect());
+        let both = |i: usize| match i.is_multiple_of(3) {
+            true => noted(i),
+            false => plain(i),
+        };
+        let expected = parse((0..n).map(both).collect());
+        let start = Instant::now();
+        let union = integrate::union(&a, &b, "").unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(union.content_digest(), expected.content_digest());
+        elapsed
+    };
+    // Eight times the triples take 8 times as long, or 64 times if every new triple is compared
+    // with all before it. Other processes can only slow a run down, so the fastest runs count.
+    let (mut small, mut large) = (Duration::MAX, Duration::MAX);
+    let linear = (0..8).any(|_| {
+        small = small.min(run(4_000));
+        large = large.min(run(32_000));
+        large < small * 20
+    });
+    assert!(linear, "{small:?} for 4,000 triples, {large:?} for 32,000");
 }
 
 #[test]

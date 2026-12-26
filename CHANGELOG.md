@@ -291,6 +291,10 @@ Versioned knowledge graphs, live queries and exact optimization
   an unrelated SPARQL update. Generated blank nodes (the reifiers of annotations, `BNODE()`, SPARQL
   templates and SHACL reports) never take the label of a blank node that occurs only inside a triple
   term or as the name of a graph, which made two nodes one.
+- **Bulk work on RDF.** Ground SPARQL insertions, paths with `?`, `DESCRIBE`, `MINUS` and the union of
+  two ontologies (`ontology.integrate` and `ontology.repair`) compared every item with all those
+  before it. Their time now grows in proportion: 32,000 inserted triples take 0.27 s instead of 5.8 s,
+  and a path with `?` from a node with 32,000 neighbors 23 ms instead of 185 ms.
 
 ## 0.4.0 — unreleased
 
