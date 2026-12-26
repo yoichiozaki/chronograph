@@ -1685,7 +1685,9 @@ fn queries_nest_as_deep_as_sparql_allows() {
             1,
         ),
     ];
-    let thread = std::thread::Builder::new().stack_size(1 << 20);
+    // The stack of WebAssembly, 1 MiB. A build without optimizations needs up to three times as much.
+    let mib = if cfg!(debug_assertions) { 3 } else { 1 };
+    let thread = std::thread::Builder::new().stack_size(mib << 20);
     let test = move || {
         let mut g = Graph::new_multi(true);
         load(&mut g, "ex:a ex:p 1 .");
