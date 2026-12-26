@@ -275,7 +275,9 @@ Versioned knowledge graphs, live queries and exact optimization
   name is a prefix of nested refs, instead of a file-system error (#290). A `publish` that loses
   a race replays only the commits that the writer added to its base, compared by commit ID: it no
   longer brings back what others removed from that base (#275), and it no longer creates a ref
-  again that was deleted meanwhile, but raises `RefConflictError` (#296).
+  again that was deleted meanwhile, but raises `RefConflictError` (#296). Ref names that differ
+  only in letter case no longer overwrite or delete each other on Windows and macOS: names are
+  compared exactly, and on every platform a ref cannot be created beside such a name (#447).
 
 ## 0.4.0 — unreleased
 

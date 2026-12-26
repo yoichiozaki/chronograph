@@ -41,6 +41,7 @@
 //! Reading needs no lock.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -549,6 +550,33 @@ fn create_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The names in directory `dir`; none if there is no such directory. Retries briefly while the
+/// platform reports a transient sharing violation.
+fn names_in(dir: &Path) -> io::Result<Vec<OsString>> {
+    let mut attempts = 0;
+    loop {
+        let names = fs::read_dir(dir).and_then(|entries| {
+            let names = entries.map(|entry| Ok(entry?.file_name()));
+            names.collect()
+        });
+        match names {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(e) if transient(&e) && attempts < 200 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise fails,
 /// keeping every directory that holds one.
 fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
@@ -1005,14 +1033,22 @@ impl Repository {
         Ok(path)
     }
 
-    /// The commit a ref points to, `None` if there is no such ref.
+    /// The commit a ref points to, `None` if there is no such ref. Names are compared exactly, also
+    /// where the file system ignores case: `MAIN` is not `main`.
     pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
+        self.read_ref(name, true)
+    }
+
+    /// The commit in the file of ref `name`. Where the file system ignores case, the file opens
+    /// under other spellings of its name, too; with `exact` those are no refs.
+    fn read_ref(&self, name: &str, exact: bool) -> Result<Option<CommitId>> {
         let path = self.ref_path(name)?;
         // A directory holds the refs nested below `name`, which is not a ref itself.
         if path.is_dir() {
             return Ok(None);
         }
         match read_retrying(&path) {
+            Ok(_) if exact && !self.is_spelled(name)? => Ok(None),
             Ok(bytes) => std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|text| text.trim_end().parse().ok())
@@ -1030,6 +1066,76 @@ impl Repository {
             Err(_) if path.is_dir() => Ok(None),
             Err(e) => Err(io_error(&path, e)),
         }
+    }
+
+    /// Whether ref `name`, whose file exists under some spelling, has exactly this one.
+    fn is_spelled(&self, name: &str) -> Result<bool> {
+        let refs = self.root.join("refs");
+        // Windows knows the real name of an open file; asking for it saves reading directories.
+        if cfg!(windows)
+            && let Ok(real) = fs::canonicalize(refs.join(name))
+            && real.ends_with(name)
+        {
+            return Ok(true);
+        }
+        let swap = |c: char| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        };
+        let other: String = name.chars().map(swap).collect();
+        if other == name || !refs.join(other).exists() {
+            return Ok(true); // No letters, or a file system that tells the two apart.
+        }
+        let mut dir = refs;
+        for part in name.split('/') {
+            let names = names_in(&dir).map_err(|e| io_error(&dir, e))?;
+            if !names.iter().any(|n| *n == part) {
+                return Ok(false);
+            }
+            dir.push(part);
+        }
+        Ok(true)
+    }
+
+    /// Checks that ref `name` can be created: no ref, and no directory of refs, may have the same
+    /// name in other letters' case, because many file systems take the two for one file. The rule
+    /// is the same on every file system, so that a repository can be copied to any other. An empty
+    /// directory left behind is no obstacle and is removed.
+    fn check_new_ref(&self, name: &str) -> Result<()> {
+        let refuse = |why: String| {
+            Err(Error::InvalidArgument(format!(
+                "ref {name:?} cannot be created: {why}"
+            )))
+        };
+        if name
+            .split('/')
+            .any(|p| p.to_ascii_lowercase().ends_with(".lock"))
+        {
+            return refuse("names ending with \".lock\" are lock files".into());
+        }
+        let mut dir = self.root.join("refs");
+        let mut above = String::new();
+        for part in name.split('/') {
+            for found in names_in(&dir).map_err(|e| io_error(&dir, e))? {
+                if found != part
+                    && found.eq_ignore_ascii_case(part)
+                    && remove_empty_dirs(&dir.join(&found)).is_err()
+                {
+                    return refuse(format!(
+                        "\"{above}{}\" exists, and names that differ only in letter case are the \
+                         same file on many systems",
+                        found.to_string_lossy()
+                    ));
+                }
+            }
+            dir.push(part);
+            above.push_str(part);
+            above.push('/');
+        }
+        Ok(())
     }
 
     /// Every ref and the commit it points to, sorted by name.
@@ -1071,7 +1177,8 @@ impl Repository {
             if check_ref_name(&name).is_err() {
                 continue;
             }
-            if let Some(id) = self.get_ref(&name)? {
+            // The directories say how the names are spelled.
+            if let Some(id) = self.read_ref(&name, false)? {
                 out.push((name, id));
             }
         }
@@ -1085,6 +1192,10 @@ impl Repository {
     /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
     /// Deleting a ref that does not exist (`None`, `None`) changes nothing, also for the name of
     /// a directory of nested refs.
+    ///
+    /// Many file systems ignore the case of names, so on every one of them a ref cannot be
+    /// created beside a ref or a directory of refs whose name differs from its own only in case
+    /// (`InvalidArgument`).
     pub fn update_ref(
         &self,
         name: &str,
@@ -1097,9 +1208,13 @@ impl Repository {
         {
             return Err(Error::CommitNotFound(id.to_string()));
         }
+        if new.is_some() && expected.is_none() && self.get_ref(name)?.is_none() {
+            // Before a directory is created for it; the check that counts is under the lock.
+            self.check_new_ref(name)?;
+        }
         let dir = path.parent().expect("refs live in a directory");
-        if new.is_none() && !dir.is_dir() {
-            // Without its directory the ref does not exist: nothing to lock or delete.
+        if (new.is_none() || expected.is_some()) && !dir.is_dir() {
+            // Without its directory the ref does not exist: nothing to lock, move or delete.
             return match expected {
                 None => Ok(()),
                 Some(e) => Err(Error::RefConflict {
@@ -1129,11 +1244,18 @@ impl Repository {
                 actual: actual.map(|c| c.to_string()),
             });
         }
-        if new.is_none() && actual.is_none() {
-            // Nothing to delete: `path` may be the directory of other refs, which stay.
-            drop(held);
-            self.prune_ref_dirs(dir);
-            return Ok(());
+        if actual.is_none() {
+            // Nothing to delete (`path` may be the directory of other refs, which stay), or a
+            // name that cannot be created.
+            let refused = match new {
+                Some(_) => self.check_new_ref(name).err(),
+                None => None,
+            };
+            if new.is_none() || refused.is_some() {
+                drop(held);
+                self.prune_ref_dirs(dir);
+                return refused.map_or(Ok(()), Err);
+            }
         }
         match new {
             Some(id) => {

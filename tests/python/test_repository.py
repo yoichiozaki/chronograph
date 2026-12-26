@@ -358,6 +358,31 @@ class Refs(RepoTest):
         self.assertEqual((caught.exception.expected, caught.exception.actual), (tip, None))
         self.assertEqual(repo.refs(), {"crew": tip, "ops/x": tip})
 
+    def test_names_that_differ_only_in_case_never_share_a_ref(self) -> None:
+        repo = self.repo()
+        g = cg.Graph()
+        g.add_node("a")
+        v1 = repo.publish("main", g.commit("v1"), base=None)
+        g.add_node("b")
+        v2 = g.commit("v2")
+        self.assertIsNone(repo.get_ref("MAIN"))
+        with self.assertRaisesRegex(cg.InvalidValueError, '"MAIN" cannot be created: "main" exists'):
+            repo.publish("MAIN", v2, base=None)
+        with self.assertRaises(cg.RefConflictError):
+            repo.update_ref("MAIN", None, expected=v1.commit_id)
+        with self.assertRaises(cg.RefNotFoundError):
+            repo.checkout("MAIN")
+        self.assertEqual(repo.refs(), {"main": v1.commit_id})
+        # A client sees the same rule and the same error.
+        with repo.serve() as server:
+            remote = cg.RemoteRepository(server.url)
+            local = self.repo("local")
+            local.publish("Main", v2, base=None)
+            self.assertIsNone(remote.get_ref("Main"))
+            with self.assertRaisesRegex(cg.InvalidValueError, '"Main" cannot be created: "main" exists'):
+                local.push(remote, "Main")
+        self.assertEqual(repo.refs(), {"main": v1.commit_id})
+
     def test_invalid_names_and_ids(self) -> None:
         repo = self.repo()
         for bad in ["", "a//b", ".hidden", "x.lock", "con", "a b", "..", "a/./b", "x" * 201, "ü"]:

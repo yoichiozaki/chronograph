@@ -247,7 +247,8 @@ impl PyRepository {
     }
 
     /// The commit ID ref ``name`` points to, None if there is no such ref. Ref names are
-    /// ``/``-separated parts of letters, digits, ``-``, ``_`` and ``.``.
+    /// ``/``-separated parts of letters, digits, ``-``, ``_`` and ``.``, compared exactly on every
+    /// file system (``MAIN`` is not ``main``).
     fn get_ref(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
         let repo = &self.inner;
         Ok(py
@@ -258,7 +259,9 @@ impl PyRepository {
 
     /// Compare-and-swap: points ref ``name`` at ``commit_id`` (None deletes the ref) if it
     /// currently points at ``expected`` (None: the ref must not exist); RefConflictError
-    /// otherwise, and nothing changes. CommitNotFoundError if ``commit_id`` is not stored.
+    /// otherwise, and nothing changes. CommitNotFoundError if ``commit_id`` is not stored. A ref
+    /// cannot be created beside one whose name differs only in letter case, which many file
+    /// systems would keep in the same file (InvalidValueError).
     #[pyo3(signature = (name, commit_id, *, expected))]
     fn update_ref(
         &self,

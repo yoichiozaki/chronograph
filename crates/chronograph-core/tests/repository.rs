@@ -977,6 +977,131 @@ fn nested_ref_directories_do_not_outlive_their_refs() {
 }
 
 #[test]
+fn names_that_differ_only_in_case_never_share_a_ref() {
+    let tmp = TempDir::new("case");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let refs = tmp.path("r").join("refs");
+    let versions = history(13, 3);
+    let ids: Vec<CommitId> = versions.iter().map(|s| repo.store(s).unwrap()).collect();
+    repo.update_ref("main", Some(ids[0]), None).unwrap();
+    repo.update_ref("Team/Alpha", Some(ids[1]), None).unwrap();
+    let before = repo.refs().unwrap();
+    assert_eq!(
+        before,
+        [
+            ("Team/Alpha".to_string(), ids[1]),
+            ("main".to_string(), ids[0])
+        ]
+    );
+    for (name, beside, held) in [
+        ("MAIN", "\"main\"", ids[0]),
+        ("Main", "\"main\"", ids[0]),
+        ("MAIN/x", "\"main\"", ids[0]),
+        ("Team/ALPHA", "\"Team/Alpha\"", ids[1]),
+        ("team/Alpha", "\"Team\"", ids[1]),
+        ("team/beta", "\"Team\"", ids[1]),
+        ("TEAM", "\"Team\"", ids[1]),
+    ] {
+        // It is no ref, although the file of the other may open under this name.
+        assert_eq!(repo.get_ref(name).unwrap(), None, "{name}");
+        assert!(matches!(repo.checkout(name), Err(Error::RefNotFound(_))));
+        for new in [None, Some(ids[2])] {
+            let stale = repo.update_ref(name, new, Some(held));
+            assert!(
+                matches!(stale, Err(Error::RefConflict { actual: None, .. })),
+                "{name}: {stale:?}"
+            );
+        }
+        repo.update_ref(name, None, None).unwrap();
+        // It cannot be created on any file system.
+        let created = [
+            repo.update_ref(name, Some(ids[2]), None),
+            repo.publish(name, &versions[2], None).map(|_| ()),
+            repo.update(name, |_| Ok::<_, Error>(versions[2].clone()))
+                .map(|_| ()),
+        ];
+        for result in created {
+            match result {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains(beside), "{name}: {m}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        assert_eq!(repo.refs().unwrap(), before, "{name}");
+    }
+    // The refused names left no directory and no lock.
+    let mut left: Vec<_> = std::fs::read_dir(&refs)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["Team", "main"]);
+    // Names that differ in more than case are other names, and a deleted ref frees its own.
+    repo.update_ref("Team/Alphabet", Some(ids[2]), None)
+        .unwrap();
+    repo.update_ref("main", None, Some(ids[0])).unwrap();
+    repo.update_ref("MAIN", Some(ids[1]), None).unwrap();
+    assert_eq!(repo.get_ref("main").unwrap(), None);
+    // So does an empty directory left behind.
+    std::fs::create_dir_all(refs.join("Crew").join("Deep")).unwrap();
+    repo.update_ref("crew/x", Some(ids[0]), None).unwrap();
+    let names: Vec<String> = repo.refs().unwrap().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["MAIN", "Team/Alpha", "Team/Alphabet", "crew/x"]);
+    // The lock file of ref `x` cannot become a ref in another spelling.
+    assert!(matches!(
+        repo.update_ref("x.LOCK", Some(ids[0]), None),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// Where a file system tells case apart, earlier versions could create refs whose names differ only in
+/// case: they stay separate refs that can be read, moved and deleted.
+#[test]
+fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
+    let tmp = TempDir::new("both-cases");
+    let refs = tmp.path("r").join("refs");
+    if cfg!(windows) {
+        // An empty directory of NTFS can be told to tell case apart.
+        std::fs::create_dir_all(&refs).unwrap();
+        let _ = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&refs)
+            .arg("enable")
+            .output();
+    }
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(14, 3);
+    let ids: Vec<CommitId> = versions.iter().map(|s| repo.store(s).unwrap()).collect();
+    std::fs::write(refs.join("main"), format!("{}\n", ids[0])).unwrap();
+    std::fs::write(refs.join("MAIN"), format!("{}\n", ids[1])).unwrap();
+    if std::fs::read_dir(&refs).unwrap().count() == 1 {
+        return; // This file system ignores case: the two cannot both exist.
+    }
+    let both = |upper, lower| [("MAIN".to_string(), upper), ("main".to_string(), lower)];
+    assert_eq!(repo.refs().unwrap(), both(ids[1], ids[0]));
+    assert_eq!(repo.get_ref("main").unwrap(), Some(ids[0]));
+    assert_eq!(
+        repo.checkout("MAIN").unwrap().commit_id(),
+        versions[1].commit_id()
+    );
+    repo.update_ref("main", Some(ids[2]), Some(ids[0])).unwrap();
+    assert_eq!(repo.refs().unwrap(), both(ids[1], ids[2]));
+    assert!(matches!(
+        repo.update_ref("main", Some(ids[0]), None),
+        Err(Error::RefConflict {
+            actual: Some(_),
+            ..
+        })
+    ));
+    repo.update_ref("main", None, Some(ids[2])).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("MAIN".to_string(), ids[1])]);
+    // Once it is gone, it cannot come back beside the other.
+    assert!(matches!(
+        repo.update_ref("main", Some(ids[0]), None),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
 fn parent_and_nested_refs_race_without_spurious_failures() {
     let tmp = TempDir::new("nested-race");
     let path = tmp.path("r");

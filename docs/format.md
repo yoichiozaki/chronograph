@@ -161,7 +161,9 @@ objects/ab/cdef…            one commit object per file, named by its commit ID
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
                             subdirectories, for example refs/feature/x; a directory is
                             removed with the last ref nested in it, and an empty one left
-                            behind is not a ref)
+                            behind is not a ref; writers create no file or directory whose
+                            name differs from an existing one only in case, and readers
+                            compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
 ```
 
