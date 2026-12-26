@@ -109,7 +109,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 | `all_pairs_shortest_path_length`, `all_pairs_shortest_path` | One search per source; the path form builds every path | `O(n (n + m) log n)`; paths add their total length (`Θ(n^3)` on a path graph) |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
 | `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
-| `k_shortest_paths` | Yen's algorithm (loopless) | `O(k n (n + m) log n)` |
+| `k_shortest_paths` | Yen's algorithm (loopless): one search per node of each path but the last | `O(k n (n + m) log n)`, plus `O(k^2 n)` to compare the paths; a search through cycles of zero-weight arcs can take `O(n (n + m))` |
 | `voronoi_cells` | Multi-source Dijkstra, ties to the smaller center | `O((n + m) log n)` |
 | `path_weight` | Total weight of a given path | `O(len · log Δ)` |
 

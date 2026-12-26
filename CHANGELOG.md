@@ -278,6 +278,8 @@ Versioned knowledge graphs, live queries and exact optimization
     only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
     other measures that divide by a product of two counts are right beyond 65,536 nodes or
     neighbors (#313).
+- A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
+  (#289).
 - Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
   exponential time (#283).
 
