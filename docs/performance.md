@@ -2499,31 +2499,31 @@ ratio is the fresh time divided by the update time; *changed* is the number of f
 lost; *overdeleted* (facts deleted before rederivation) and *copied* (tree nodes copied or
 allocated) describe the updates that stayed incremental; *work* is the update's work units,
 including the rebuild when it fell back to one. Windows 11, Intel Core i7-12700K, release build,
-2026-12-22; other builds were running on the machine, so the times are indicative.
+2026-12-27; other builds were running on the machine, so the times are indicative.
 
-Transitive closure, 2,000 nodes, 3,817 arcs, 1,622,240 facts; fresh build 1,471.5 ms, 4,710,579
+Transitive closure, 2,000 nodes, 3,817 arcs, 1,622,240 facts; fresh build 1,767.6 ms, 4,710,579
 work units:
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Overdeleted | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 1,512.7 | 0.052 | 28,979× | 5/5 | 6 | 0 | 26 | 18 |
-| insert 10 | 1,506.3 | 9.886 | 152× | 5/5 | 2,188 | 0 | 4,231 | 14,440 |
-| insert 100 | 1,635.1 | 91.788 | 17.8× | 5/5 | 26,889 | 0 | 23,929 | 157,184 |
-| delete 1 | 1,484.3 | 5.152 | 288× | 5/5 | 11 | 558 | 941 | 10,481 |
-| delete 10 | 1,662.5 | 63.490 | 26.2× | 4/5 | 2,219 | 9,789 | 10,701 | 143,410 |
-| delete 100 | 1,484.9 | 2,712.5 | 0.5× | 1/5 | 35,015 | 156,415 | 61,699 | 6,878,580 |
+| insert 1 | 1,677.6 | 0.080 | 20,891× | 5/5 | 6 | 0 | 31 | 18 |
+| insert 10 | 2,103.2 | 12.981 | 162× | 5/5 | 2,188 | 0 | 4,463 | 14,440 |
+| insert 100 | 2,125.2 | 118.6 | 17.9× | 5/5 | 26,889 | 0 | 24,188 | 157,184 |
+| delete 1 | 1,805.2 | 5.681 | 318× | 5/5 | 11 | 558 | 947 | 10,481 |
+| delete 10 | 1,770.8 | 94.121 | 18.8× | 4/5 | 2,219 | 9,789 | 10,967 | 143,410 |
+| delete 100 | 1,955.6 | 2,919.6 | 0.7× | 2/5 | 35,015 | 257,971 | 72,292 | 5,643,036 |
 
-Same generation, 6,000 nodes, 5,999 arcs, 125,582 facts; fresh build 83.6 ms, 398,010 work
+Same generation, 6,000 nodes, 5,999 arcs, 125,582 facts; fresh build 96.2 ms, 398,010 work
 units:
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Overdeleted | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 82.6 | 0.354 | 234× | 5/5 | 286 | 0 | 141 | 864 |
-| insert 10 | 84.9 | 3.821 | 22.2× | 5/5 | 3,952 | 0 | 1,407 | 12,168 |
-| insert 100 | 942.0 | 1,000.2 | 0.9× | 0/5 | 1,135,872 | – | – | 4,065,762 |
-| delete 1 | 100.2 | 0.161 | 624× | 5/5 | 46 | 46 | 60 | 266 |
-| delete 10 | 77.5 | 35.508 | 2.2× | 4/5 | 14,114 | 14,114 | 2,335 | 125,752 |
-| delete 100 | 46.2 | 115.2 | 0.4× | 0/5 | 56,074 | – | – | 428,350 |
+| insert 1 | 96.7 | 0.371 | 261× | 5/5 | 286 | 0 | 166 | 864 |
+| insert 10 | 100.6 | 5.522 | 18.2× | 5/5 | 3,952 | 0 | 1,631 | 12,168 |
+| insert 100 | 1,127.5 | 1,201.2 | 0.9× | 5/5 | 1,135,872 | 0 | 62,695 | 3,470,769 |
+| delete 1 | 134.9 | 0.262 | 514× | 5/5 | 46 | 46 | 84 | 266 |
+| delete 10 | 118.5 | 57.513 | 2.1× | 4/5 | 14,114 | 14,114 | 2,689 | 125,752 |
+| delete 100 | 75.3 | 131.6 | 0.6× | 0/5 | 56,074 | – | – | 325,869 |
 
 - Small batches are two to four orders of magnitude cheaper than a fresh evaluation, deletions
   included: a deleted fact is rechecked in rank order and kept when a derivation from lower
@@ -2535,17 +2535,13 @@ units:
   `build/datalog-bench-quick.txt`, from `cargo run --release -p chronograph-core --example
   datalog_updates -- --quick`).
 - The adverse cases are batches that change a large part of the result. Inserting 100 arcs into
-  the tree multiplies the same-generation relation by ten, so the update exhausts its budget
-  and rebuilds a result much larger than the base (0.9×). Deleting 100 arcs of the closure makes
-  most facts lose their shortest derivations, which deletes and rederives far more facts than
-  change (the one scenario that stayed incremental overdeleted 156,415 facts; the median net
-  change was 35,015), and
-  deleting 100 arcs of the tree removes 45% of the same-generation facts. These updates stop
-  when their work reaches the budget, half the work of the base's evaluation, and rebuild: they
-  run at 0.4–0.5 times the speed of a fresh evaluation of their target. In the quick run, a
-  budget of the full work of the base's evaluation made the two deletion cases 0.3 and 0.1 times
-  as fast as a fresh evaluation, against 0.5 and 0.3 with half of it
-  (`build/datalog-bench-quick-full-budget.txt`).
+  the tree multiplies the same-generation relation by ten. The update goes on, since a fresh
+  evaluation derives the new facts as well, and takes about as long (0.9×). Deleting 100 arcs of the
+  closure makes most facts lose their shortest derivations, which deletes and rederives far more
+  facts than change, and deleting 100 arcs of the tree removes 45% of the same-generation facts.
+  Most of these updates [give up](#when-an-update-gives-up-05) after a part of that and rebuild; they
+  run at 0.7 and 0.6 times the speed of a fresh evaluation of their target. While they had half the work
+  of the base's evaluation as a budget, it was 0.5 and 0.4 times (measured in turn with these).
 - Updates copy the tree nodes on the paths of the facts they write (changed, overdeleted and
   rederived facts), from 26 nodes for one inserted arc of the closure to 61,699 when deleting 100
   arcs rewrote much of it; every other node stays shared with the base version, and sibling
@@ -2561,8 +2557,8 @@ machine, so the times are indicative.
 
 **Reasoning.** A random ontology of 2,000 named classes (each under a random earlier class), a
 disjointness axiom for every tenth class, 200 object properties with domains and ranges, and
-10,000 individuals with one type and one link each: 24,798 asserted triples. For batches of 1,
-10 and 100 random edits (insertions of type assertions and subclass links, half each, or
+10,000 individuals with one type and one link each: 24,798 asserted triples. For batches of 1 to
+1,000 random edits (insertions of type assertions and subclass links, half each, or
 deletions of asserted ones), each on 5 sibling branches of the base version, the example times
 `Reasoner::at` from the base reasoner (dynamic policy) and a fresh `Reasoner::build_with` on the
 same target, and checks outside the timed sections that both give the same triples,
@@ -2570,38 +2566,44 @@ unsatisfiable classes and inconsistencies. Medians over the 5 scenarios; the rat
 time divided by the update time; *changed* is the number of entailed triples gained or lost;
 *work* is the update's work units, including the rebuild when it fell back to one.
 
-RDFS: a fresh reasoner took 811.1 ms (median of 3) for 251,574 triples (226,776 inferred) and
-2,187,406 work units; `materialize` took 794.5 ms.
+RDFS (2026-12-27, like the next table): a fresh reasoner took 1,364.9 ms (median of 3) for 251,574
+triples (226,776 inferred) and 2,187,406 work units; `materialize` took 1,304.3 ms.
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Work |
 |---|---:|---:|---:|---:|---:|---:|
-| insert 1 | 776.9 | 0.103 | 7,565× | 5/5 | 4 | 43 |
-| insert 10 | 781.3 | 5.486 | 142× | 5/5 | 1,210 | 11,088 |
-| insert 100 | 937.1 | 66.354 | 14.1× | 5/5 | 13,618 | 169,399 |
-| delete 1 | 806.2 | 0.614 | 1,314× | 5/5 | 8 | 3,019 |
-| delete 10 | 821.7 | 17.713 | 46.4× | 5/5 | 153 | 123,692 |
-| delete 100 | 791.2 | 986.4 | 0.8× | 0/5 | 7,489 | 3,157,149 |
+| insert 1 | 1,342.5 | 0.115 | 11,653× | 5/5 | 4 | 43 |
+| insert 10 | 1,344.4 | 9.243 | 146× | 5/5 | 1,210 | 11,088 |
+| insert 100 | 1,467.4 | 107.5 | 13.6× | 5/5 | 13,618 | 169,399 |
+| insert 1,000 | 2,963.4 | 1,453.6 | 2.0× | 5/5 | 171,460 | 2,709,750 |
+| delete 1 | 1,352.1 | 0.742 | 1,823× | 5/5 | 6 | 1,885 |
+| delete 10 | 1,336.2 | 48.882 | 27.3× | 5/5 | 377 | 233,755 |
+| delete 100 | 1,299.5 | 626.9 | 2.1× | 5/5 | 4,933 | 3,006,260 |
+| delete 1,000 | 887.0 | 922.9 | 1.0× | 0/5 | 58,269 | 1,359,201 |
 
-OWL 2 RL: a fresh reasoner took 2,229.9 ms for 273,192 triples (248,394 inferred), 298
+OWL 2 RL: a fresh reasoner took 4,404.8 ms for 273,192 triples (248,394 inferred), 298
 unsatisfiable classes and 5,322 inconsistencies (random disjointness axioms against a random
-taxonomy and random types) and 4,382,244 work units; `materialize` took 905.2 ms.
+taxonomy and random types) and 4,382,244 work units; `materialize` took 1,566.2 ms.
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Work |
 |---|---:|---:|---:|---:|---:|---:|
-| insert 1 | 2,256.5 | 0.240 | 9,410× | 5/5 | 4 | 68 |
-| insert 10 | 2,443.9 | 18.856 | 130× | 5/5 | 1,232 | 20,654 |
-| insert 100 | 2,566.7 | 207.230 | 12.4× | 5/5 | 13,863 | 282,502 |
-| delete 1 | 2,434.8 | 2.034 | 1,197× | 5/5 | 8 | 6,784 |
-| delete 10 | 2,241.3 | 30.334 | 73.9× | 5/5 | 153 | 196,107 |
-| delete 100 | 2,152.2 | 2,507.5 | 0.9× | 0/5 | 7,653 | 6,388,042 |
+| insert 1 | 4,296.1 | 0.322 | 13,321× | 5/5 | 4 | 68 |
+| insert 10 | 4,423.3 | 31.222 | 142× | 5/5 | 1,232 | 20,654 |
+| insert 100 | 4,679.3 | 374.9 | 12.5× | 5/5 | 13,863 | 282,502 |
+| insert 1,000 | 7,680.5 | 5,068.9 | 1.5× | 5/5 | 174,575 | 4,121,240 |
+| delete 1 | 4,196.0 | 1.936 | 2,167× | 5/5 | 6 | 4,260 |
+| delete 10 | 4,121.7 | 125.3 | 32.9× | 5/5 | 385 | 445,274 |
+| delete 100 | 4,110.1 | 1,586.0 | 2.6× | 5/5 | 5,029 | 5,507,682 |
+| delete 1,000 | 3,112.2 | 3,413.2 | 0.9× | 0/5 | 59,339 | 3,433,889 |
 
 - Single edits are three to four orders of magnitude cheaper than a fresh reasoner, deletions
   included. Inserted subclass links change the most: a link under a class high in the
   taxonomy types every individual below it again, hence 1,210 changed triples for 10 edits.
-- The adverse case is 100 deletions, which removes subclass links that hold up much of the
-  closure: the updates stop when their work reaches the budget (half the work of the base's
-  evaluation, as for [Datalog](#incremental-datalog-05)) and rebuild, at 0.8–0.9 times the
-  speed of a fresh reasoner.
+- Large batches pay off unless they undo most of the closure. 1,000 insertions change 171,460 and
+  174,575 triples and still run at 2.0 and 1.5 times the speed of a fresh reasoner; 100 deletions, among them
+  subclass links that hold up much of the closure, run at 2.1 and 2.6 times. 1,000 deletions [give
+  up](#when-an-update-gives-up-05) and rebuild, at 1.0 and 0.9 times. While updates had half the work of the
+  last full evaluation as a budget, all of these rebuilt after they had spent it, at 0.8, 0.8–0.9 and
+  0.6–0.7 times the speed (measured on the same day).
 
 **Alignment.** `generate_pair` pairs of 60 classes for the 20 seeds 100–119 (the matchers were
 tuned on seeds 0–4), at four levels of label noise with the other options at their defaults,
@@ -2675,8 +2677,8 @@ age in range and acquaintances that are people with an email (`sh:class`, `sh:no
 work for exactly one organization that has a name (a sequence path); organizations need a name
 and an employee (an inverse path). Every fortieth email is malformed, every fiftieth person has
 no name and every fourth person knows person 0, so the base version has 1,107 results over 26,717
-focus nodes; a fresh validation takes 176.4 ms (median of 3) and 1,119,497 work units. For
-batches of 1, 10 and 100 random triple insertions (acquaintances, second emails, names and ages,
+focus nodes; a fresh validation takes 222.1 ms (median of 3) and 1,119,497 work units. For
+batches of 1 to 10,000 random triple insertions (acquaintances, second emails, names and ages,
 new people) or deletions (any triple but the subclass axiom), each applied to 5 sibling branches
 of the base version, and for three single-triple deletions that reach further, the example times
 `Validator::at` from the base validator under the dynamic and the conservative policy and a fresh
@@ -2685,36 +2687,136 @@ updates give the fresh validation's results. Medians over the scenarios; the rat
 time divided by the dynamic update's time; *affected* counts the (shape, focus node) pairs
 validated again, *results* the results gained or lost, *copied* the result-tree nodes the update
 wrote and *work* the dynamic update's work units. Windows 11, Intel Core i7-12700K, release
-build, 2026-12-23, raw output in `build/shacl-bench.txt`; other builds were running on the
-machine, so the times are indicative. (The *results* of the rebuild were counted again after
-issue #356: a rebuild used to count the results that stay as well.)
+build, 2026-12-27; other builds were running on the machine, so the times are indicative.
 
 | Change | Fresh ms | Update ms (dynamic) | Ratio | Incremental | Conservative ms | Affected | Results | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 187.7 | 0.034 | 5,571× | 5/5 | 0.010 (5/5 incremental) | 1 | 0 | 0 | 88 |
-| insert 10 | 197.0 | 0.204 | 968× | 5/5 | 0.106 (5/5) | 20 | 4 | 5 | 1,030 |
-| insert 100 | 202.8 | 1.745 | 116× | 5/5 | 1.340 (5/5) | 196 | 48 | 30 | 10,071 |
-| delete 1 | 183.6 | 0.049 | 3,716× | 5/5 | 188.6 (rebuilds) | 2 | 2 | 2 | 171 |
-| delete 10 | 182.4 | 0.243 | 752× | 5/5 | 171.5 (rebuilds) | 21 | 10 | 9 | 1,191 |
-| delete 100 | 167.7 | 1.643 | 102× | 5/5 | 169.1 (rebuilds) | 205 | 89 | 45 | 10,305 |
-| an organization's name | 175.7 | 0.508 | 346× | 5/5 | 164.9 (rebuilds) | 137 | 136 | 7 | 4,758 |
-| person 0's email | 169.9 | 49.533 | 3.4× | 1/1 | 171.3 (rebuilds) | 5,003 | 5,002 | 229 | 380,982 |
-| the subclass axiom | 125.6 | 121.904 (rebuild) | 1.0× | 0/1 | 120.5 (rebuilds) | – | 12,535 | – | 844,454 |
+| insert 1 | 220.4 | 0.052 | 4,263× | 5/5 | 0.016 (5/5) | 1 | 0 | 0 | 88 |
+| insert 10 | 213.4 | 0.274 | 778× | 5/5 | 0.194 (5/5) | 20 | 4 | 5 | 1,030 |
+| insert 100 | 216.5 | 2.155 | 100× | 5/5 | 2.107 (5/5) | 196 | 48 | 30 | 10,071 |
+| insert 1,000 | 219.7 | 20.470 | 10.7× | 5/5 | 20.823 (5/5) | 1,956 | 451 | 63 | 94,275 |
+| insert 10,000 | 248.4 | 171.397 | 1.4× | 5/5 | 169.838 (5/5) | 16,956 | 4,595 | 207 | 726,534 |
+| delete 1 | 220.7 | 0.044 | 5,016× | 5/5 | 232.4 (rebuilds) | 1 | 0 | 0 | 72 |
+| delete 10 | 214.0 | 0.394 | 543× | 5/5 | 216.7 (rebuilds) | 23 | 12 | 11 | 1,346 |
+| delete 100 | 221.8 | 2.530 | 87.7× | 5/5 | 219.8 (rebuilds) | 230 | 104 | 47 | 11,169 |
+| delete 1,000 | 212.3 | 21.711 | 9.8× | 5/5 | 215.4 (rebuilds) | 2,061 | 860 | 61 | 98,299 |
+| delete 10,000 | 194.8 | 153.924 | 1.3× | 5/5 | 213.7 (rebuilds) | 17,082 | 8,650 | 301 | 681,953 |
+| an organization's name | 232.9 | 0.758 | 307× | 5/5 | 232.5 (rebuilds) | 137 | 136 | 7 | 4,758 |
+| person 0's email | 241.6 | 69.915 | 3.5× | 1/1 | 233.7 (rebuilds) | 5,003 | 5,002 | 229 | 380,982 |
+| the subclass axiom | 176.5 | 190.071 (rebuild) | 0.9× | 0/1 | 182.1 (rebuilds) | – | 12,535 | – | 844,454 |
 
 - Small changes cost what they touch: one triple is validated again from the one or two focus
   nodes that read it, three to four orders of magnitude faster than a fresh validation, and a
   batch of 100 validates about two hundred (shape, focus node) pairs again, a hundred times
-  faster.
+  faster. Batches of 10,000 changes, one for every 13 triples, reach two thirds of the focus nodes and are
+  still 1.3 to 1.4 times as fast. They ran at 0.6 times the speed (measured in turn with these) while
+  validating the affected focus nodes [had a budget](#when-an-update-gives-up-05).
 - The conservative policy rebuilds on every deletion of a triple the shapes read, which here is
   any triple, so its deletions cost a fresh validation; insertions are incremental under both
   policies.
 - Removing an organization's name reaches its employees through the sequence path
   `( ex:worksFor ex:name )`: the organization and its employees make 137 pairs. Removing the
   email of person 0, whom about 5,000 people know, makes each of them fail
-  `sh:node ex:ContactShape`: 5,003 pairs validated again, 3.4 times faster than a fresh
-  validation and within the budget (half the work of the last full validation). Removing the
-  axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of every employee, so
-  the update rebuilds at once with the reason; the attempt costs nothing measurable (1.0×).
+  `sh:node ex:ContactShape`: 5,003 pairs validated again, 3.5 times faster than a fresh
+  validation. Removing the axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of
+  every employee, so the update rebuilds at once with the reason; finding the difference and
+  replacing the results cost 8% more than a fresh validation.
+
+## When an update gives up (0.5)
+
+An update of a Datalog index, and so of a reasoner, stopped when its work reached half the work of the
+last full evaluation. It now [estimates what the losses of the new version will still
+cost](datalog.md#when-an-update-gives-up), and stops when that is more than a full evaluation
+([decision 100](decisions.md), #269). Both rules ran on a grid: ten programs, batches of 1 to 10,000
+random insertions, deletions or half of each (at most two thirds of the arcs), and three versions for
+each batch. The base index followed every version (dynamic policy), with the rule and once more with an
+update that never stops, and a fresh evaluation gave the time to beat. Each is the best of three runs,
+and all of them gave the same facts. Intel Core i7-12700K, Windows 11, release builds without LTO,
+2026-12-27. Five programs ran at the same time, on a machine that others used as well. The harness,
+which patches a switch into the engine that keeps updates from stopping, and its raw output are under
+the ignored `build/grid/`.
+
+| Program | On | Facts | Fresh evaluation |
+|---|---|---:|---:|
+| tc/dag | transitive closure; 1,000 nodes with 2 arcs each to one of the next 12 | 405,154 | 522 ms |
+| tc/tree | transitive closure; a tree of 12,000 nodes, each below a random earlier one | 101,608 | 116 ms |
+| tc/cyclic | transitive closure; 300 nodes, 900 random arcs | 78,357 | 98 ms |
+| sg/tree | same generation; a tree of 4,000 nodes, each below one of the 40 before it | 79,650 | 91 ms |
+| reach | the nodes reachable from one; 40,000 nodes, 80,000 random arcs | 31,868 | 87 ms |
+| rdfs | the reasoner's RDFS rules; 500 classes, 4,000 individuals | 84,083 | 334 ms |
+| owl-rl | the reasoner's OWL 2 RL rules; the same ontology | 93,447 | 1,103 ms |
+| hops | paths of two arcs; 12,000 nodes, 48,000 random arcs | 191,797 | 77 ms |
+| triangles | triangles; 900 nodes, 22,500 random arcs | 14,733 | 120 ms |
+| aggregates | degrees, hubs by degree, and their neighbors that are none; 12,000 nodes, 72,000 random arcs | 60,310 | 72 ms |
+
+How many times as fast as a fresh evaluation `at` was, with the old rule → with the new one, and in
+brackets the update that never stops (medians of the three versions; – where it had taken more than five
+times as long as a fresh evaluation on a smaller batch):
+
+| Program | Batch | 30 | 100 | 300 | 1,000 | 3,000 | 10,000 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| tc/dag | insert | 32 → 30 (31) | 14 → 13 (14) | 5.6 → 5.8 (5.8) | 0.74 → 2.6 (2.7) |  |  |
+| tc/dag | delete | 1.8 → 1.8 (1.7) | 0.53 → 0.95 (0.56) | 0.45 → 0.93 (0.17) | 0.01 → 0.13 (–) |  |  |
+| tc/dag | mixed | 2.9 → 2.5 (2.7) | 0.57 → 0.96 (0.98) | 0.55 → 0.97 (0.26) | 0.48 → 0.96 (0.19) |  |  |
+| tc/tree | insert | 59 → 57 (59) | 12 → 12 (13) | 6.3 → 7.1 (7.2) | 2.4 → 2.6 (2.4) | 0.75 → 1.2 (1.2) |  |
+| tc/tree | delete | 25 → 25 (25) | 5.6 → 5.0 (5.3) | 1.9 → 2.0 (1.9) | 0.32 → 0.89 (0.45) | 0.20 → 0.73 (0.11) |  |
+| tc/tree | mixed | 37 → 32 (39) | 8.3 → 8.2 (8.2) | 2.4 → 3.1 (2.6) | 0.92 → 0.75 (0.86) | 0.41 → 0.83 (0.37) |  |
+| tc/cyclic | insert | 22 → 21 (21) | 7.1 → 7.5 (7.4) | 4.1 → 3.6 (3.6) |  |  |  |
+| tc/cyclic | delete | 0.56 → 1.1 (1.1) | 0.55 → 0.95 (0.43) | 0.36 → 0.92 (0.14) |  |  |  |
+| tc/cyclic | mixed | 2.1 → 2.6 (2.2) | 0.61 → 0.95 (0.79) | 0.57 → 0.96 (0.36) |  |  |  |
+| sg/tree | insert | 0.81 → 1.5 (1.4) | 0.93 → 1.1 (1.0) | 0.97 → 0.86 (0.88) | 1.0 → 0.88 (0.83) |  |  |
+| sg/tree | delete | 0.44 → 0.58 (0.80) | 0.35 → 0.63 (0.18) | 0.17 → 0.75 (0.05) | 0.09 → 0.59 (–) |  |  |
+| sg/tree | mixed | 0.76 → 1.0 (1.0) | 0.50 → 0.61 (0.45) | 0.54 → 0.76 (0.27) | 0.42 → 0.88 (0.13) |  |  |
+| reach | insert | 331 → 416 (425) | 100 → 99 (110) | 34 → 35 (37) | 12 → 13 (12) | 5.1 → 5.0 (4.9) | 2.0 → 2.0 (2.0) |
+| reach | delete | 107 → 141 (146) | 22 → 17 (20) | 9.1 → 10 (10) | 2.4 → 2.5 (2.6) | 1.0 → 1.0 (1.1) | 0.39 → 0.90 (0.41) |
+| reach | mixed | 103 → 98 (105) | 31 → 25 (30) | 21 → 22 (21) | 5.0 → 5.0 (4.9) | 1.5 → 1.5 (1.5) | 0.45 → 0.63 (0.65) |
+| rdfs | insert | 16 → 17 (17) | 5.5 → 5.8 (6.1) | 0.74 → 2.1 (2.1) | 0.89 → 1.2 (1.2) |  |  |
+| rdfs | delete | 8.2 → 10 (11) | 0.75 → 1.4 (1.3) | 0.73 → 0.94 (0.45) | 0.47 → 0.95 (0.13) |  |  |
+| rdfs | mixed | 4.9 → 4.8 (4.5) | 0.82 → 1.9 (1.7) | 0.73 → 1.0 (0.70) | 0.85 → 1.0 (0.52) |  |  |
+| owl-rl | insert | 15 → 14 (14) | 4.5 → 4.3 (4.4) | 0.93 → 1.4 (1.5) |  |  |  |
+| owl-rl | delete | 12 → 12 (11) | 0.78 → 1.6 (1.9) | 0.79 → 0.97 (0.52) |  |  |  |
+| owl-rl | mixed | 4.6 → 5.2 (5.3) | 0.77 → 2.1 (2.2) | 0.93 → 0.97 (0.95) |  |  |  |
+| hops | insert | 119 → 116 (128) | 36 → 38 (39) | 12 → 15 (14) | 5.7 → 5.8 (5.6) | 2.3 → 2.4 (2.5) | 0.91 → 0.89 (0.92) |
+| hops | delete | 148 → 191 (181) | 50 → 45 (46) | 19 → 19 (19) | 6.2 → 6.2 (6.2) | 2.2 → 2.4 (2.3) | 0.52 → 0.89 (0.54) |
+| hops | mixed | 114 → 129 (139) | 43 → 40 (43) | 15 → 16 (15) | 5.3 → 5.7 (5.7) | 2.1 → 2.2 (2.2) | 0.55 → 0.72 (0.61) |
+| triangles | insert | 180 → 154 (166) | 54 → 48 (46) | 16 → 18 (17) | 6.1 → 6.4 (6.7) | 2.4 → 2.4 (2.4) | 0.68 → 1.0 (0.98) |
+| triangles | delete | 198 → 194 (202) | 54 → 55 (58) | 19 → 18 (18) | 5.8 → 5.7 (5.7) | 1.8 → 1.7 (1.7) | 0.32 → 0.51 (0.25) |
+| triangles | mixed | 147 → 160 (163) | 48 → 49 (51) | 18 → 17 (17) | 6.0 → 5.8 (5.8) | 2.0 → 2.1 (2.0) | 0.54 → 0.74 (0.61) |
+| aggregates | insert | 118 → 142 (161) | 42 → 42 (44) | 15 → 16 (17) | 6.0 → 6.0 (6.4) | 2.4 → 2.3 (2.4) | 1.0 → 0.93 (0.96) |
+| aggregates | delete | 168 → 146 (174) | 51 → 48 (54) | 17 → 17 (18) | 5.4 → 6.4 (6.3) | 2.1 → 2.3 (2.2) | 0.79 → 0.89 (0.77) |
+| aggregates | mixed | 169 → 151 (164) | 46 → 45 (46) | 14 → 17 (15) | 6.0 → 5.9 (5.9) | 2.5 → 2.3 (2.3) | 0.86 → 0.87 (0.92) |
+
+- **What a version gains stops no update any more.** The old rule stopped 40 of the 663 updates although
+  they would have been faster than a fresh evaluation, 34 of them by more than a tenth, and half of them
+  insertions, whose work a fresh evaluation has as well. The new one stopped 2, which would have been
+  7% and 11% faster.
+- **An update that loses gives up earlier.** Against the better of the two ways, the 299 updates that
+  cost at least a tenth of a fresh evaluation took 1.40 times as long with the old rule and 1.07 times as
+  long with the new one (geometric means). The worst took 6.4 times and 2.0 times as long.
+- **Where it still loses.** An update has to see some of its losses before it knows. Deleting a hundred
+  arcs of the tree takes half of the same-generation facts, and `at` takes 1.6 times as long as a fresh
+  evaluation. Deleting half of the arcs of the DAG leaves so little that a fresh evaluation takes 4 ms; the
+  attempt takes 31 ms, a seventeenth of the last full evaluation. In programs without
+  recursion the changes themselves are most of the work, and batches that change a fifth of the facts
+  run at 0.7 to 0.9 times the speed.
+- **Small batches cost what they did.** In 8 runs of either build in turn, batches of 1 and 3 changes took
+  0.999 times as long as before on reach, hops, triangles and aggregates. In 5 runs in turn, 1 to 10 deletions took
+  0.91 times as long on the others (best times, geometric means).
+
+A [validator](shacl.md) had the same budget: when validating the affected focus nodes had taken half the
+work of a full validation, it stopped and validated all of them. Now only the search for them has a
+budget. How many times as fast as a fresh validation `at` was on 8,000 people, generated as in the
+[section above](#shacl-validation-05) (52,567 triples, 10,697 focus nodes, and a fresh validation of the
+base in 75 and 51 ms in the two runs):
+
+| Batch | 1,000 | 3,000 | 10,000 | 30,000 |
+|---|---:|---:|---:|---:|
+| insert | 4.8 → 4.5 | 0.66 → 1.8 | 0.60 → 0.82 | 0.56 → 0.60 |
+| delete | 4.6 → 4.3 | 0.67 → 1.4 | 0.49 → 0.58 | 0.19 → 0.20 |
+| mixed | 4.4 → 4.3 | 0.63 → 1.7 | 0.57 → 0.76 | 0.41 → 0.42 |
+
+What is left of the loss is the price of the difference: an update has to find the changed triples, and the
+focus nodes that they reach, before it can validate those.
 
 ## Query engine (0.5)
 
@@ -3124,7 +3226,7 @@ cargo test --release --locked -p chronograph-core --test remote -- --ignored --n
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
-# SHACL: fresh validation vs at() on 131,364 generated triples (both policies):
+# SHACL: fresh validation vs at() for batches of 1 to 10,000 changes on 131,364 generated triples:
 cargo run --release --locked -p chronograph-core --example shacl_updates             # add -- --quick for 13,148 triples
 # Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes
