@@ -10,7 +10,7 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Added
 
-- **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decision 64](docs/decisions.md)): parsers for
+- **RDF 1.2 interchange** ([RDF](docs/rdf.md); [decisions 64, 80](docs/decisions.md)): parsers for
   N-Triples, N-Quads, Turtle and TriG with triple terms, reifiers, annotations and directional
   language tags (errors with line, column and byte offset); canonical N-Triples / N-Quads and
   readable Turtle / TriG writers; RDFC-1.0 canonicalization with a work limit. A document maps
@@ -277,7 +277,7 @@ Versioned knowledge graphs, live queries and exact optimization
   with patterns from untrusted sources. Groups or class subtractions nested thousands of levels deep
   overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
   nothing in the engine recurses. Repeating an empty group (`(?:(?:){1000}){1000}`) took time for
-  every repetition. `REPLACE` requested gigabytes for a pattern of 8 KB with many groups, for every
+  every repetition. `REPLACE` requested 37 GB for a pattern of 48 KB with 12,000 groups, for every
   match; it now keeps the positions of the groups that the replacement uses, and finds all matches
   in one pass (`a.*b|a` read the rest of the text again after each). `(\w{1000}){99}` took 700 MB for
   copies of one character class. Errors in a pattern with the `x` flag name the right character: the
