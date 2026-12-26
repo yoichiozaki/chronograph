@@ -198,13 +198,13 @@ fn a_cancelled_statement_leaves_the_workspace_as_it_was() {
     let before = (g.node_count(), g.edge_count(), g.parent_id());
     let params = Default::default();
     // It creates nodes with new IDs before it joins all triples of nodes.
-    let text = "UNWIND range(1, 1000) AS i CREATE (:New {id: 'new' + toString(i)}) \
+    let text = "UNWIND range(1, 1000) AS i CREATE (:New {number: i}) \
                 WITH count(*) AS made MATCH (a), (b), (c) WHERE a <> b RETURN count(*), made";
     let token = CancelToken::with_timeout(millis(200));
     let out = cancel::run(&token, || execute(&mut g, text, &params));
     assert_eq!(out.unwrap_err(), TIMED_OUT);
     assert_eq!((g.node_count(), g.edge_count(), g.parent_id()), before);
-    assert!(g.has_node("pending") && !g.has_node("new1"));
+    assert!(g.has_node("pending"));
     // The workspace goes on from there.
     execute(&mut g, "MATCH (n) SET n.seen = true", &params).unwrap();
     let s = g.commit("after");

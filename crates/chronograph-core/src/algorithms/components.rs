@@ -34,11 +34,13 @@ pub(crate) fn weak_components(g: &Rows) -> Vec<Vec<usize>> {
             let x = queue[head];
             head += 1;
             let ins: &[u32] = if g.directed { g.inc(x) } else { &[] };
-            for &y in g.out(x).iter().chain(ins) {
-                let y = y as usize;
-                if !seen[y] {
-                    seen[y] = true;
-                    queue.push(y);
+            for ends in [g.out(x), ins] {
+                for &y in ends {
+                    let y = y as usize;
+                    if !seen[y] {
+                        seen[y] = true;
+                        queue.push(y);
+                    }
                 }
             }
         }

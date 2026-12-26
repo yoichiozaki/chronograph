@@ -476,6 +476,7 @@ mod tests {
     use super::super::encode_object;
     use super::super::tests::{Event, TempDir, interleaved, traced};
     use super::*;
+    use crate::cancel::run_until;
     use crate::error::Error;
     use crate::graph::{Graph, Snapshot};
 
@@ -1181,6 +1182,78 @@ mod tests {
         assert!(synced < at(Event::Removed(copy)), "{events:?}");
     }
 
+    /// A cancellation ([`crate::cancel`]) comes between the files: it leaves no temporary file and no
+    /// lock, every ref is where it was or where it was to go, and another attempt succeeds.
+    #[test]
+    fn a_cancelled_operation_leaves_a_whole_repository() {
+        type Operation = fn(&Repository, &Scene) -> Result<()>;
+        let mut scene = Scene::new("gc-cancel");
+        let operations: [(&str, Operation); 7] = [
+            ("publish", |repo, scene| {
+                repo.publish("again", &scene.next, None).map(drop)
+            }),
+            ("replay", |repo, _| {
+                // Somebody else has moved `main` since.
+                let root = repo.checkout("main")?.parent().expect("a root");
+                let mut g = root.branch();
+                g.add_node("late")?;
+                let late = g.commit("late");
+                repo.publish("main", &late, Some(root.commit_id()))
+                    .map(drop)
+            }),
+            ("pull", |repo, scene| {
+                repo.pull(&scene.other, "joined").map(drop)
+            }),
+            ("copy", |repo, scene| {
+                repo.update_ref("main", None, repo.get_ref("main")?)?;
+                repo.copy_refs_from(&scene.other)
+            }),
+            ("push", |repo, scene| {
+                scene.other.push(repo, "trial").map(drop)
+            }),
+            ("compact", |repo, _| repo.compact_ref("main", 0).map(drop)),
+            ("collect", |repo, _| {
+                repo.gc(&GcOptions::new().with_min_age(Duration::ZERO))
+                    .map(drop)
+            }),
+        ];
+        for (name, run) in operations {
+            let refs = |repo: &Repository| repo.refs().unwrap();
+            let before = refs(&scene.repository());
+            let after = {
+                let repo = scene.repository();
+                run(&repo, &scene).unwrap();
+                refs(&repo)
+            };
+            let (mut at, mut stopped) = (0, 0);
+            loop {
+                let repo = scene.repository();
+                let handle = open(&repo);
+                let done = run_until(at, || run(&handle, &scene).unwrap()).is_some();
+                let context = format!("{name}, stopped at poll {at}");
+                let files = repo.temporary_files().unwrap();
+                assert!(files.is_empty(), "{context}: {files:?}");
+                assert!(!repo.path().join("gc.lock").exists(), "{context}");
+                for (what, id) in refs(&repo) {
+                    let there = |refs: &[(String, CommitId)]| refs.contains(&(what.clone(), id));
+                    assert!(there(&before) || there(&after), "{context}: {what}");
+                    repo.log(id)
+                        .unwrap_or_else(|e| panic!("{context}: {what}: {e}"));
+                }
+                if done {
+                    assert_eq!(refs(&repo), after, "{context}");
+                    break;
+                }
+                // The same handle goes on, with what it remembers.
+                run(&handle, &scene).unwrap_or_else(|e| panic!("{context}: {e}"));
+                collect(&handle, Duration::ZERO);
+                check(&repo, &context);
+                stopped += 1;
+                at += 1 + at / 8;
+            }
+            assert!(stopped > 9, "{name}: {stopped}");
+        }
+    }
     #[test]
     fn what_an_interrupted_writer_leaves_behind_is_deleted() {
         let mut scene = Scene::new("gc-leftovers");

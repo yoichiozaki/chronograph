@@ -64,6 +64,8 @@ mod watch;
 #[path = "cancel/abort.rs"]
 mod watch;
 
+#[cfg(test)]
+pub(crate) use watch::fuse::run_until;
 pub(crate) use watch::{Aside, Ticker, check, inherit, poll_by};
 
 /// `items.sort_unstable()` with polls.
@@ -256,3 +258,6 @@ pub fn shield<T>(f: impl FnOnce() -> T) -> T {
 pub fn poll() {
     watch::poll();
 }
+
+#[cfg(test)]
+mod tests;

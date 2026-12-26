@@ -29,6 +29,8 @@ struct Pace {
 
 impl Pace {
     fn restart(&self, polls: u32) {
+        #[cfg(test)]
+        let polls = fuse::pace(polls);
         self.left.set(polls);
         self.stride.set(polls);
     }
@@ -242,6 +244,10 @@ fn look() -> u32 {
         PACE.with(|pace| pace.stride.set(IDLE));
         return IDLE;
     }
+    #[cfg(test)]
+    if fuse::burn() {
+        return 0;
+    }
     let mut now = Instant::now();
     if stop_or_ask(now) {
         ask(now);
@@ -304,5 +310,49 @@ fn ask(now: Instant) {
         // The answers may take a twentieth of the time, unless that makes them too rare.
         let rest = (20 * (end - begin)).min(pause.saturating_mul(4));
         scope.due = end.checked_add(rest.max(*pause));
+    }
+}
+
+/// A way to stop a computation at a certain poll, for tests.
+#[cfg(test)]
+pub(super) mod fuse {
+    use std::cell::Cell;
+
+    use super::{CancelToken, IDLE, PACE, SCOPES};
+
+    thread_local! {
+        /// How many polls are left. While there is a fuse, every poll is a look.
+        static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// The result of `f`, unless its poll with the number `n` (from 0) comes first and stops it.
+    pub(crate) fn run_until<T>(n: usize, f: impl FnOnce() -> T) -> Option<T> {
+        LEFT.set(Some(n));
+        let out = super::run(&CancelToken::new(), None, f);
+        LEFT.set(None);
+        out.ok()
+    }
+
+    pub(super) fn pace(polls: u32) -> u32 {
+        if polls != IDLE && LEFT.get().is_some() {
+            0
+        } else {
+            polls
+        }
+    }
+
+    /// Counts a look: `false` without a fuse, and once it has cancelled the outermost scope.
+    pub(super) fn burn() -> bool {
+        match LEFT.get() {
+            None => return false,
+            Some(0) => {
+                LEFT.set(None);
+                SCOPES.with_borrow(|scopes| scopes.open[0].token.cancel());
+                return false;
+            }
+            Some(n) => LEFT.set(Some(n - 1)),
+        }
+        PACE.with(|pace| pace.stride.set(0));
+        true
     }
 }
