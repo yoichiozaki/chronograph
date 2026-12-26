@@ -58,7 +58,8 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
   Home and End go to the ends, and Space plays and pauses. A click on an entry of the list goes to
   its day. The 2,000 rows of the *Events* view are one stop for Tab, the selected event; ↑ and ↓,
   Page Up and Page Down, Home and End select another one, and its replay, its details and the address
-  of the page go with it.
+  of the page go with it. A filter keeps the focus while the list below it changes, a link to another
+  view leads to its heading, and the box of a lane gives the focus back when it is closed.
 - **Less motion.** Nothing moves while the replay is paused. If the system asks for reduced
   motion, no replay starts by itself and the dots stand still. On a small screen a replay waits
   until the map is in view.

@@ -219,8 +219,12 @@ a labelled tab panel. Every control is a native button, link, select or input wi
 explanations open with buttons that report their state (`aria-expanded`); the class trees are
 `details` elements; tables have headers. Status messages go to a polite live region and errors to
 an alert. The page keeps the site's colours in light and dark mode, and focus is visible on every
-control. The headless check walks the tabs with the keyboard and audits every view for unnamed
-buttons, unlabelled fields, duplicate IDs and unnamed images.
+control. An action draws its view anew, and the focus stays with the control that was used, or goes to
+what takes its place: the next row of a list, the next step of a curator, or else the heading of
+the view. Every control has an ID for that. The fields above a long list only fill the list, so
+the caret and an unfinished input method stay too. The headless check walks the tabs with the
+keyboard, uses the controls of every view and looks where the focus is, and audits every view for
+unnamed buttons, unlabelled fields, duplicate IDs and unnamed images.
 
 ## Tests
 

@@ -22,6 +22,7 @@ const S = {
   explained: new Map(), // key -> steps shown below an item
   check: null,
   repair: null,
+  method: "auto",
   merge: null,
   query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null, exact: false },
   exported: null,
@@ -78,7 +79,10 @@ function term(id) {
 
 const chip = (text, cls = "") => h("span", { class: `chip ${cls}` }, text);
 const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, value), h("span", {}, label));
-const button = (label, onclick, props = {}) => h("button", { type: "button", class: "act", onclick, ...props }, label);
+/** A button. Every control has an ID of its own, by which render() finds it again in a new panel; those
+ * of a list also name the list (`data-list`). Not every browser gives a clicked button the focus. */
+const button = (label, onclick, props = {}) =>
+  h("button", { type: "button", class: "act", onclick: (e) => (e.currentTarget.focus(), onclick(e)), ...props }, label);
 
 function table(caption, head, rows, numericCols = []) {
   return h(
@@ -159,7 +163,7 @@ const curatorOf = (branch) => (branch === MAIN ? "curator" : branch);
 const viewed = () => studio.record(S.version);
 
 /** A button that saves `text` as a file (a blob URL made on demand and released at once). */
-function download(name, text, type = "text/plain") {
+function download(id, name, text, type = "text/plain") {
   return button(`Download ${name}`, () => {
     const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
     const a = h("a", { href: url, download: name });
@@ -167,7 +171,7 @@ function download(name, text, type = "text/plain") {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 0);
-  });
+  }, { id });
 }
 
 // ---------------------------------------------------------------- explanations
@@ -377,18 +381,42 @@ function renderAlignment(panel) {
   const e1 = studio.evaluate(rec.version);
   const rows = studio.candidateTable(rec.version);
   const f = S.alignment;
-  const text = f.text.trim().toLowerCase();
-  const visible = rows.filter((r) => {
+  const passes = (r) => {
     if (f.filter === "held" && !r.held) return false;
     if (f.filter === "absent" && (r.held || r.origin === "missed")) return false;
     if (f.filter === "wrong" && r.reference) return false;
     if (f.filter === "missed" && r.origin !== "missed") return false;
     if (f.filter === "curated" && !(r.held && r.held.provenance !== "aligner")) return false;
-    if (!text) return true;
-    return [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
-  });
+    const text = f.text.trim().toLowerCase();
+    return !text || [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
+  };
   const head = studio.head(S.branch);
   const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
+  const source = (provenance) => (provenance === null ? "held" : typeof provenance === "string" ? provenance : annotation(provenance));
+  const row = (r) => {
+    const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
+    const [verb, method] = r.held ? ["Reject", "reject"] : ["Accept", "accept"];
+    const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
+    return {
+      class: r.held ? "held" : null,
+      cells: [
+        term(r.source),
+        term(r.target),
+        confidence,
+        r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
+        r.reference ? chip("yes", "yes") : chip("no", "no"),
+        r.held ? source(r.held.provenance) : "–",
+        button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
+          id: `pair-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${label} on ${S.branch}`,
+        }),
+      ],
+    };
+  };
+  const list = longList(rows, passes, (visible) => table(
+    `Commits go to ${where} as ${curatorOf(S.branch)}`,
+    ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
+    visible.map(row),
+  ));
   const thresholdId = "align-threshold";
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "Alignment"),
@@ -410,49 +438,35 @@ function renderAlignment(panel) {
           const threshold = Number($(thresholdId).value);
           const found = studio.align({ threshold, structural: $("align-structural").checked });
           return `The aligner proposed ${plural(found.length, "candidate")} in ${ms(studio.timings.at(-1).ms)}; the curated versions are unchanged.`;
-        })),
+        }), { id: "run-align" }),
       ),
       h("div", { class: "row" },
         h("label", { for: "align-filter" }, "Show "),
-        h("select", { id: "align-filter", onchange: (e) => { S.alignment.filter = e.target.value; render(); } },
+        h("select", { id: "align-filter", onchange: (e) => { f.filter = e.target.value; list.fill(); } },
           [["all", "all"], ["held", "held by this version"], ["absent", "candidates not held"], ["wrong", "not in the reference"], ["missed", "reference pairs the aligner missed"], ["curated", "written by a curator"]]
             .map(([v, l]) => h("option", { value: v, selected: f.filter === v }, l))),
         h("label", { for: "align-text" }, "Search "),
-        h("input", { type: "search", id: "align-text", value: f.text, oninput: (e) => { S.alignment.text = e.target.value; render(); } }),
-        h("span", { class: "muted small" }, `${fmt(visible.length)} of ${fmt(rows.length)} rows`),
+        h("input", { type: "search", id: "align-text", value: f.text, oninput: (e) => { f.text = e.target.value; list.fill(); } }),
+        list.count,
       ),
-      h(
-        "div",
-        { class: "scroll" },
-        table(
-          `Commits go to ${where} as ${curatorOf(S.branch)}`,
-          ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
-          visible.map((r, i) => {
-            const source = (provenance) => (provenance === null ? "held" : typeof provenance === "string" ? provenance : annotation(provenance));
-            const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
-            const action = r.held
-              ? button("Reject", () => act(() => committed(studio.reject(r, S.branch, curatorOf(S.branch)))), { id: `rej-${i}`, "aria-label": `Reject ${label} on ${S.branch}` })
-              : button("Accept", () => act(() => committed(studio.accept(r, S.branch, curatorOf(S.branch)))), { id: `acc-${i}`, "aria-label": `Accept ${label} on ${S.branch}` });
-            const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
-            return {
-              class: r.held ? "held" : null,
-              cells: [
-                term(r.source),
-                term(r.target),
-                confidence,
-                r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
-                r.reference ? chip("yes", "yes") : chip("no", "no"),
-                r.held ? source(r.held.provenance) : "–",
-                action,
-              ],
-            };
-          }),
-        ),
-      ),
+      list.frame,
     ),
   );
 }
 
+/** The rows of a long table that pass its filters, and how many they are. The fields above the table
+ * only `fill` it anew and stay themselves, with the focus, the caret and what an input method is
+ * still composing. */
+function longList(rows, passes, draw, noun = "rows") {
+  const list = { count: h("span", { class: "muted small", role: "status" }), frame: h("div", { class: "scroll" }) };
+  list.fill = () => {
+    const visible = rows.filter(passes);
+    list.count.textContent = `${fmt(visible.length)} of ${fmt(rows.length)} ${noun}`;
+    list.frame.replaceChildren(draw(visible));
+  };
+  list.fill();
+  return list;
+}
 // ---------------------------------------------------------------- reasoning
 
 function statsTable(stats, keys) {
@@ -529,9 +543,9 @@ function renderRepair(panel) {
       "div",
       { class: "box row" },
       h("label", { for: "repair-method" }, "Method "),
-      h("select", { id: "repair-method" }, ["auto", "exact", "greedy"].map((m) => h("option", { value: m, selected: (result?.method ?? "auto") === m }, m))),
+      h("select", { id: "repair-method", onchange: (e) => { S.method = e.target.value; } }, ["auto", "exact", "greedy"].map((m) => h("option", { value: m, selected: S.method === m }, m))),
       button(`Compute the repair of version ${rec.version}`, () => act(() => {
-        S.repair = studio.computeRepair(rec.version, $("repair-method").value);
+        S.repair = studio.computeRepair(rec.version, S.method);
         return `Repair computed in ${ms(S.repair.ms)}: ${plural(S.repair.removed.length, "correspondence")} to remove.`;
       }), { class: "act primary", id: "compute-repair" }),
     ),
@@ -593,12 +607,19 @@ function renderValidation(panel) {
   const v = studio.validation(rec.version);
   const s = v.summary;
   const f = S.validation;
-  const text = f.text.trim().toLowerCase();
-  const rows = v.results.filter((r) => {
+  const passes = (r) => {
     if (f.severity !== "all" && r.severity !== `${SH}${f.severity}`) return false;
-    if (!text) return true;
-    return [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node), r.value ? studio.name(r.value) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
-  });
+    const text = f.text.trim().toLowerCase();
+    return !text || [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node), r.value ? studio.name(r.value) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
+  };
+  const list = longList(v.results, passes, (visible) => table(null, ["Focus node", "Path", "Value", "Constraint", "Severity", "Message"], visible.map((r) => [
+    term(r.focus_node),
+    r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
+    r.value ? term(r.value) : "–",
+    r.constraint_component.replace(SH, "sh:"),
+    r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
+    r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
+  ])), "results");
   const report = S.report && S.report.version === rec.version ? S.report : null;
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "Validation"),
@@ -623,7 +644,7 @@ function renderValidation(panel) {
           S.report = { version: rec.version, text: studio.reportTurtle(rec.version) };
           return `Report of version ${rec.version}: ${fmt(S.report.text.length)} characters.`;
         }), { id: "write-report" }),
-        report ? download(`report-${rec.version.replace(":", "-")}.ttl`, report.text, "text/turtle") : null,
+        report ? download("save-report", `report-${rec.version.replace(":", "-")}.ttl`, report.text, "text/turtle") : null,
       ),
     ),
     h(
@@ -631,20 +652,13 @@ function renderValidation(panel) {
       { class: "box" },
       h("div", { class: "row" },
         h("label", { for: "val-severity" }, "Severity "),
-        h("select", { id: "val-severity", onchange: (e) => { S.validation.severity = e.target.value; render(); } },
+        h("select", { id: "val-severity", onchange: (e) => { f.severity = e.target.value; list.fill(); } },
           [["all", "all"], ["Violation", "violations"], ["Warning", "warnings"]].map(([x, l]) => h("option", { value: x, selected: f.severity === x }, l))),
         h("label", { for: "val-text" }, "Search "),
-        h("input", { type: "search", id: "val-text", value: f.text, oninput: (e) => { S.validation.text = e.target.value; render(); } }),
-        h("span", { class: "muted small" }, `${fmt(rows.length)} of ${fmt(v.results.length)} results`),
+        h("input", { type: "search", id: "val-text", value: f.text, oninput: (e) => { f.text = e.target.value; list.fill(); } }),
+        list.count,
       ),
-      h("div", { class: "scroll" }, table(null, ["Focus node", "Path", "Value", "Constraint", "Severity", "Message"], rows.map((r) => [
-        term(r.focus_node),
-        r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
-        r.value ? term(r.value) : "–",
-        r.constraint_component.replace(SH, "sh:"),
-        r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
-        r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
-      ]))),
+      list.frame,
     ),
   );
 }
@@ -655,7 +669,7 @@ function branchRows() {
   return [...studio.branches.entries()].map(([b, v]) => {
     const rec = studio.record(v);
     const val = studio.validation(v);
-    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.rows), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { "aria-label": `View the head of ${b}` })] };
+    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.rows), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { id: `view-branch-${b}`, "aria-label": `View the head of ${b}` })] };
   });
 }
 
@@ -673,7 +687,7 @@ function renderCurators(panel) {
           const rec = studio.record(v);
           return h("li", { class: "done" }, `${studio.m.scenario[who][rec.scenario.index].message} — ${v}, reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` ${plural(rec.reasoner.unsatisfiable, "unsatisfiable class", "unsatisfiable classes")}`);
         }),
-        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(() => committed(studio.applyStep(who, step.index))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "aria-label": `Commit ${step.message} on ${who}` }))),
+        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(() => committed(studio.applyStep(who, step.index))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "data-list": `steps-of-${who}`, "aria-label": `Commit ${step.message} on ${who}` }))),
       ),
       pending.length > 1 ? button("Commit all remaining steps", () => act(() => {
         let rec;
@@ -744,7 +758,7 @@ function conflictView(merge) {
         h("td", {}, record(c.ours ?? null)),
         h("td", {}, record(c.theirs ?? null)),
         h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
-          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
+          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
       ))),
     ),
     button("Resolve and merge", () => act(() => {
@@ -822,7 +836,7 @@ function renderQuery(panel) {
       "div",
       { class: "box" },
       h("fieldset", { class: "row" }, h("legend", {}, "Language"),
-        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: "" }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
+        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", id: `language-${b.id}`, value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: "" }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
       h("div", { class: "row" },
         h("label", { for: "query-example" }, "Example "),
         h("select", { id: "query-example", onchange: (e) => {
@@ -851,7 +865,7 @@ function renderQuery(panel) {
           }), { class: "act primary", id: "run-query" }),
         backend.id === "cypher"
           ? watch
-            ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "unwatch" })
+            ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "watch" })
             : button(`Watch on ${S.branch}`, () => act(() => {
               const { text, params } = typed();
               const w = studio.startWatch(S.branch, text, params);
@@ -943,7 +957,7 @@ function renderExport(panel) {
         { class: "box" },
         h("h3", {}, `Version ${out.version} as ${out.format}${out.inferred ? " with entailments" : ""}`),
         h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
-        download(`studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
+        download("save-export", `studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
         h("label", { for: "export-text", class: "sr" }, "Exported text"),
         h("textarea", { id: "export-text", rows: "18", readonly: true, spellcheck: "false" }, out.data.length > 400000 ? `${out.data.slice(0, 400000)}\n… (download for the rest)` : out.data),
       )
@@ -992,7 +1006,7 @@ function renderHistory(panel) {
         [chip(t.reasoner.mode, t.reasoner.mode), " ", ms(t.reasoner.ms)],
         [chip(t.validator.mode, t.validator.mode), " ", ms(t.validator.ms)],
         [chip(t.alignment.mode, t.alignment.mode), " ", ms(t.alignment.ms)],
-        button("View", () => act(() => { S.version = t.version; return `Viewing version ${t.version}.`; }), { "aria-label": `View version ${t.version}` }),
+        button("View", () => act(() => { S.version = t.version; return `Viewing version ${t.version}.`; }), { id: `view-version-${t.version}`, "aria-label": `View version ${t.version}` }),
       ],
     })), [0, 4, 5, 7, 8, 9])),
     h(
@@ -1035,25 +1049,47 @@ const RENDER = {
   history: renderHistory,
 };
 
+/** The control of a panel that has the focus, as far as a new panel can have it too: its ID, its place
+ * in its list, what is marked in it, and how far the frame around it is scrolled. */
+function focusIn(panel) {
+  const e = document.activeElement;
+  if (e === panel || !panel.contains(e)) return null;
+  const { list } = e.dataset;
+  return {
+    id: e.id,
+    list,
+    place: list ? [...panel.querySelectorAll(`[data-list="${list}"]`)].indexOf(e) : -1,
+    marked: e.matches("textarea, input[type=search]") ? [e.selectionStart, e.selectionEnd] : null,
+    scrolled: e.closest(".scroll")?.scrollTop,
+  };
+}
+
+/** Gives the focus back: to the same control, to the one that took its place in its list, or else to
+ * the heading of the panel. */
+function refocus(panel, { id, list, place, marked, scrolled }) {
+  const usable = (e) => (e && !e.disabled ? e : null);
+  const same = id ? usable(panel.querySelector(`#${CSS.escape(id)}`)) : null;
+  const others = list ? [...panel.querySelectorAll(`[data-list="${list}"]`)].filter(usable) : [];
+  const next = same ?? others[Math.min(place, others.length - 1)] ?? panel.querySelector("h2");
+  const frame = next.closest(".scroll");
+  if (frame && scrolled !== undefined) frame.scrollTop = scrolled;
+  next.focus();
+  if (same && marked) same.setSelectionRange(...marked);
+}
+
 function render() {
   if (!studio) return;
   if (!studio.versions.has(S.version)) S.version = studio.branches.get(S.branch);
-  const focused = document.activeElement?.id;
   renderBar();
   renderKpis();
   const panel = $(S.view);
+  const focused = focusIn(panel);
   RENDER[S.view](panel);
-  const again = focused ? document.getElementById(focused) : null;
-  if (again && panel.contains(again)) {
-    again.focus();
-    if ((again.tagName === "INPUT" && again.type === "search") || again.tagName === "TEXTAREA") {
-      again.setSelectionRange(again.value.length, again.value.length);
-    }
-  }
-  else if (focused && panel.querySelector(`#${CSS.escape(focused)}`) === null && document.activeElement === document.body) panel.querySelector("h2")?.focus();
+  if (focused) refocus(panel, focused);
 }
 
 function show(view, focusTab = false) {
+  const inside = $(S.view).contains(document.activeElement);
   S.view = view;
   for (const tab of document.querySelectorAll("#views [role=tab]")) {
     const on = tab.dataset.view === view;
@@ -1064,6 +1100,7 @@ function show(view, focusTab = false) {
   for (const v of VIEWS) $(v).hidden = v !== view;
   if (location.hash !== `#${view}`) history.replaceState(null, "", `#${view}`);
   render();
+  if (inside && !focusTab) $(view).querySelector("h2").focus();
 }
 
 function setupTabs() {

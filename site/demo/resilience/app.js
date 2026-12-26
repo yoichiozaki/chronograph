@@ -55,7 +55,7 @@ import * as T from "./timeline.js";
   const TIMED = new Set(["replay", "events", "history", "plan"]);
   const YEAR_NAME = { typical: "Typical year", bad: "Bad year", disaster: "Disaster year" };
 
-  const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false };
+  const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false, opener: null };
   let D, sites, siteIndex, lanes, laneIndex, events, eventById, quarterByVid, panel, map, player;
   let scenarios, planLanes, chapters;
   // What the player calls when the scene of the current view changes, and on every frame.
@@ -161,8 +161,20 @@ import * as T from "./timeline.js";
     panel.setAttribute("aria-labelledby", `tab-${tab}`);
     if (!TIMED.has(tab)) player.unload();
     if (tab !== "events" && tab !== "replay") map.home();
-    ({ replay: renderReplay, risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, families: renderFamilies, engine: renderEngine })[tab]();
+    renew({ replay: renderReplay, risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, families: renderFamilies, engine: renderEngine }[tab]);
     if (S.lane != null) map.inspect(lanes[S.lane]);
+  }
+
+  // Replaces the content of the panel. If the focus was on a control in it, it goes to the same control
+  // of the new content (by its ID or its data-* attributes) or, if there is none, to the heading.
+  function renew(render, options) {
+    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    render();
+    if (!focused || panel.contains(focused)) return;
+    const address = focused.id ? `#${CSS.escape(focused.id)}` : Object.entries(focused.dataset).map(([k, v]) => `[data-${k}="${CSS.escape(v)}"]`).join("");
+    const next = (address && panel.querySelector(address)) || panel.querySelector("h2");
+    if (next.tagName === "H2") next.tabIndex = -1;
+    next.focus(options);
   }
 
   // ------------------------------------------------------------------ header and footer
@@ -549,6 +561,7 @@ import * as T from "./timeline.js";
   function selectLane(i) {
     if (S.lane != null) lanes[S.lane].el.classList.remove("selected");
     S.lane = i;
+    S.opener = document.activeElement;
     lanes[i].el.classList.add("selected");
     inspectLane(lanes[i]);
   }
@@ -578,6 +591,10 @@ import * as T from "./timeline.js";
       l.el.classList.remove("selected");
       S.lane = null;
       box.hidden = true;
+      // Back to where the box was opened; in the meantime the panel may have been drawn anew.
+      const { opener } = S, lane = opener?.dataset?.lane;
+      const back = opener?.isConnected ? opener : lane != null && panel.querySelector(`a[data-lane="${lane}"]`);
+      (back || $("zoom-reset")).focus();
     });
   }
 
@@ -811,10 +828,7 @@ import * as T from "./timeline.js";
           The flow and path indexes followed ${fmt(D.replay.work.states)} such states with <code>at()</code>. The goods are a second computation, from scratch: the quickest way to deliver as much as possible (<code>min_cost_flow</code>).
           On every state both leave exactly the same demand undelivered. The page only plays the result back; within a strike it draws the order in which lanes break from the event's path, while the model applies the event at once.</p>
       </div>`;
-    for (const b of panel.querySelectorAll("[data-scenario]")) b.addEventListener("click", () => {
-      go("replay", b.dataset.scenario);
-      panel.querySelector(`[data-scenario="${b.dataset.scenario}"]`).focus();
-    });
+    for (const b of panel.querySelectorAll("[data-scenario]")) b.addEventListener("click", () => go("replay", b.dataset.scenario));
     player.load(timeline, { play: true });
     map.fly(year ? null : sceneOf(e));
   }
@@ -1216,7 +1230,7 @@ import * as T from "./timeline.js";
   painters.history = (scene) => {
     S.quarter = scene.index;
     history.replaceState(null, "", `#history/${S.quarter}`);
-    drawQuarter();
+    renew(drawQuarter, { preventScroll: true });
     paintGoods(scene.goods);
   };
 

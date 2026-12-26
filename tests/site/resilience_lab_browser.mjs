@@ -176,6 +176,37 @@ await browserChecks(page, async (t) => {
   const losing = await events();
   check("a filter that keeps the event leaves its replay alone", losing.listed < all && losing.count === losing.listed && losing.stops === 1 && losing.id === chosen && losing.visible && (await player("clock")) === 1, JSON.stringify(losing));
 
+  // Filters stay where they are, and so does the focus.
+  await evaluate(`document.querySelector("#panel button[data-kind=typhoon]").focus()`);
+  await key(" ");
+  const typhoons = await events();
+  const kinds = await evaluate(`[...document.querySelectorAll("#panel [data-kind]")].filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.kind)`);
+  const some = report.events.rows.filter((r) => r[column.kind] === "typhoon" && r[column.unserved] > 0).length;
+  check("a filter keeps the focus while the list changes", typhoons.on === "typhoon" && kinds.join() === "typhoon" && typhoons.count === some && typhoons.listed === some && typhoons.stops === 1, JSON.stringify([typhoons, kinds, some]));
+  await evaluate(`(() => { const s = document.getElementById("sort"); s.focus(); s.value = "id"; s.dispatchEvent(new Event("change")); })()`);
+  const sorted = await evaluate(`[...document.getElementById("event-list").children].map((r) => Number(r.dataset.event))`);
+  check("so does the order", (await events()).on === "sort" && sorted.length === some && sorted.every((id, i) => !i || id > sorted[i - 1]), String(sorted.slice(0, 5)));
+  // The box of a lane gives the focus back to the link that opened it.
+  await press(`[data-kind="all"]`);
+  await press(`[data-event="${typhoon}"]`);
+  await evaluate(`document.querySelector("#event-detail a[data-lane]").focus()`);
+  await key("Enter");
+  const link = await evaluate(`document.activeElement.dataset.lane`);
+  await evaluate(`document.getElementById("lane-close").focus()`);
+  await key(" ");
+  check("closing a lane's box goes back to its link", Boolean(link) && (await evaluate(`document.activeElement.dataset.lane`)) === link && (await evaluate(`document.getElementById("lane-box").hidden`)), String(link));
+  // A link from one view to another leads to that view.
+  await press("#tab-replay");
+  await evaluate(`document.querySelector('#panel a[href="#plan"]').focus()`);
+  await key("Enter");
+  await until(`document.querySelector("#tabs [aria-selected=true]").dataset.tab === "plan"`, "the plan");
+  check("a link to another view leads to its heading", (await evaluate(`document.activeElement === document.querySelector("#panel h2")`)) && (await text("#panel h2")).startsWith("Where should"), await text("#panel h2"));
+  // While the history plays, its panel is drawn anew with every quarter.
+  await load("history/2");
+  await evaluate(`document.querySelector("#panel a[data-lane]").focus()`);
+  await evaluate(`window.lab.player.step(1)`);
+  check("a quarter that is drawn anew has the focus too", (await text("#clock")) === report.quarters[3].label && (await evaluate(`document.getElementById("panel").contains(document.activeElement)`)));
+
   // The network's history and the plan, step by step.
   await load("history/0");
   await evaluate(`document.getElementById("strip").focus()`);

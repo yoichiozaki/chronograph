@@ -280,9 +280,11 @@ Versioned knowledge graphs, live queries and exact optimization
   annotations in the graph that is written; for N-Triples and N-Quads they were zero (#403). Literals
   keep their language, direction and datatype on display and numbers all their digits, where
   `"test"@en` and `"test"@ja` looked the same and 0.0001 like zero; *Exact values* shows an answer in
-  full (#414).
+  full (#414). A control that is used keeps the focus when its view is drawn anew, or hands it to
+  what takes its place, so every task can be done from the keyboard (#418).
 - **Resilience Lab.** The 2,000 rows of the Events view are one stop for Tab instead of 2,000, and the
-  arrow keys start from the row that has the focus (#399).
+  arrow keys start from the row that has the focus (#399). Filters, links between views and the box
+  of a lane no longer drop the focus (#418).
 
 ## 0.4.0 — unreleased
 

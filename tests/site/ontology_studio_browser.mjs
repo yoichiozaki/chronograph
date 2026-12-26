@@ -11,10 +11,17 @@ import { browserChecks } from "./browser.mjs";
 const page = { name: "studio", site: process.argv[2] ?? "build/site", needs: ["demo/ontology/index.html", "playground/chronograph.wasm"] };
 await browserChecks(page, async (t) => {
   const { evaluate, until, key, check } = t;
+  /** Controls that lost the focus: a control that is still there must have it after its action, and if
+   * it is gone, something else must. */
+  const lost = [];
   const click = async (id) => {
-    await evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+    await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.focus(); e.click(); })()`);
     await until(`document.getElementById("studio").getAttribute("aria-busy") === "false"`, `the action of #${id}`);
+    const at = await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}), at = document.activeElement; return (e && !e.disabled ? at === e : at !== document.body) || (at.id || at.tagName); })()`);
+    if (at !== true) lost.push(`${id} (${at})`);
   };
+  /** The control that has the focus: its ID, or its element and text. */
+  const focus = () => evaluate(`(() => { const e = document.activeElement; return e.id || e.tagName + " " + e.textContent.slice(0, 30); })()`);
   const status = () => evaluate(`document.getElementById("status").textContent`);
   const alert = () => evaluate(`document.getElementById("alert").hidden ? "" : document.getElementById("alert").textContent`);
   const show = async (view) => {
@@ -68,6 +75,55 @@ await browserChecks(page, async (t) => {
   }
   check("no view shows stray text", strays.length === 0, strays.join(", "));
 
+  // The focus stays with a control that is drawn anew, or goes to what takes its place.
+  const on = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).focus()`);
+  const choose = (id, value) => evaluate(`(() => { const e = document.getElementById("${id}"); e.focus(); e.value = "${value}"; e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  await show("query");
+  await on("language-cypher");
+  const languages = [];
+  for (let i = 0; i < 3; i++) {
+    await key("ArrowRight");
+    languages.push(await evaluate(`[document.activeElement.value, document.querySelector("#query [name=backend]:checked").value]`));
+  }
+  check("the arrow keys walk through the languages", JSON.stringify(languages) === '[["datalog","datalog"],["sparql","sparql"],["cypher","cypher"]]', JSON.stringify(languages));
+  await choose("query-example", "2");
+  check("an example keeps the focus on the list", (await focus()) === "query-example", await focus());
+  await show("alignment");
+  await on("align-text");
+  await t.text("lun");
+  await key("ArrowLeft");
+  await key("ArrowLeft");
+  await t.text("ung l");
+  const typed = await evaluate(`({ text: document.getElementById("align-text").value, caret: document.getElementById("align-text").selectionStart, rows: document.querySelectorAll("#alignment .scroll tbody tr").length, count: document.querySelector("#alignment [role=status]").textContent })`);
+  check("typing in a search field moves neither focus nor caret", (await focus()) === "align-text" && typed.text === "lung lun" && typed.caret === 6 && typed.rows === 0 && typed.count.startsWith("0 of"), JSON.stringify(typed));
+  await fill("align-text", "");
+  const pairs = `[...document.querySelectorAll("#alignment [data-list=pairs]")]`;
+  const at = () => evaluate(`({ place: ${pairs}.indexOf(document.activeElement), label: document.activeElement.getAttribute("aria-label"), id: document.activeElement.id, scrolled: document.querySelector("#alignment .scroll").scrollTop })`);
+  await evaluate(`${pairs}[120].focus()`);
+  const row = await at();
+  await key(" ");
+  const rejected = await at();
+  check("rejecting a correspondence leaves the focus on its row", row.label.startsWith("Reject") && rejected.label.startsWith("Accept") && rejected.id === row.id && rejected.place === 120 && rejected.scrolled === row.scrolled, JSON.stringify([row, rejected]));
+  await key(" ");
+  await choose("align-filter", "held");
+  await evaluate(`${pairs}[120].focus()`);
+  const [held, below] = [await at(), await evaluate(`${pairs}[121].id`)];
+  await key(" ");
+  const next = await at();
+  check("when the row goes, the next one takes its place", next.id === below && next.place === 120 && next.id !== held.id && next.scrolled === held.scrolled, JSON.stringify([held, next, below]));
+  await choose("align-filter", "all");
+  await click(held.id);
+  for (const [view, ids] of [["alignment", ["run-align"]], ["reasoning", ["check-reasoner"]], ["validation", ["write-report"]], ["history", ["view-version-1:0", "diff"]]]) {
+    await show(view);
+    for (const id of ids) await click(id);
+  }
+  await choose("branch", "main");
+  check("the choice of a branch keeps the focus", (await focus()) === "branch", await focus());
+  await show("validation");
+  await choose("val-severity", "Warning");
+  check("so does a filter of the report", (await focus()) === "val-severity" && (await evaluate(`document.querySelectorAll("#validation .scroll tbody tr").length`)) === 7, await focus());
+  await choose("val-severity", "all");
+
   // Parameters keep every digit on their way from the form to the engine.
   await show("query");
   await fill("query-text", "RETURN $x = 9007199254740993 AS same, $deep[0].n = -9223372036854775808 AS low");
@@ -76,7 +132,7 @@ await browserChecks(page, async (t) => {
   check("a query compares a large parameter exactly", JSON.stringify(await cells("#query")) === '[["true","true"]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
   await click("watch");
   check("so does a watched query", (await evaluate(`JSON.stringify(studio.cg.call("index_read", { index: studio.watch.index.index }).rows)`)) === "[[true,true]]", await alert());
-  await click("unwatch");
+  await click("watch");
   await fill("query-params", "[9007199254740993]");
   await click("run-query");
   check("parameters that are no object are refused", (await alert()).startsWith("the parameters must be a JSON object"), await alert());
@@ -106,9 +162,11 @@ await browserChecks(page, async (t) => {
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
   await click("apply-repair");
   check("applying the repair commits, and the reasoner follows incrementally", /reasoner incremental/.test(await status()), await status());
+  check("when the last control of a task is done with, the heading has the focus", (await focus()) === "H2 Repair", await focus());
   await show("curators");
   for (const who of ["alice", "bob"]) {
     await click(`step-${who}-0`);
+    check(`after a step of ${who}, the next one has the focus`, (await focus()) === `step-${who}-1`, await focus());
     await click(`steps-${who}`);
   }
   check("both curators' scenarios commit", (await evaluate(`document.querySelectorAll("#curators .steps li.done").length`)) > 0 && !(await alert()), await alert());
@@ -199,9 +257,12 @@ await browserChecks(page, async (t) => {
   const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
 
+  check("no control loses the focus", lost.length === 0, lost.join(", "));
   for (const view of views) {
     await show(view);
     await t.audit(`accessible names in ${view}`);
+    const nameless = await evaluate(`[...document.querySelectorAll("#${view} :is(button, input, select, textarea)")].filter((e) => !e.id).map((e) => e.textContent || e.name)`);
+    check(`every control of ${view} can be found again`, nameless.length === 0, nameless.join(", "));
   }
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
 });
