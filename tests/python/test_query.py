@@ -329,6 +329,7 @@ class Semantics(unittest.TestCase):
         for i, row in enumerate(rows, 1):
             exact = (math.exp(i * 0.3625 - 742), math.log(i * 0.731), math.exp(1 / i), math.log(1 + 1 / i))
             for x, y in zip(row, exact, strict=True):
+                assert isinstance(x, float)
                 self.assertLessEqual(abs(x - y), 2 * math.ulp(y))
 
     def test_averages_are_exact(self) -> None:
