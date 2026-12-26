@@ -629,6 +629,12 @@ disagree. Recall falls with label noise because a perturbed label can share no t
 trigrams with the original; such pairs are found only when the structure around them is
 anchored.
 
+On ontologies that people wrote the task is harder. At the default options `align` reaches F1 0.857
+(precision 0.971, recall 0.766) on the anatomy track of the Ontology Alignment Evaluation Initiative
+and 0.657 (0.751, 0.584) on the 21 pairs of its conference track; systems of the 2023 campaign reach
+0.76–0.94 on the former, the best of them with background knowledge that `align` does not use. See the
+[measurements](performance.md#ontology-reasoning-alignment-and-repair-05).
+
 ## Repair
 
 `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40,

@@ -2602,6 +2602,34 @@ time of `align`:
 Larger pairs (seed 100, label noise 0.3): 250 classes per ontology (495 in both) aligned in
 14.0 ms with F1 0.924, and 1,000 (1,989 in both) in 81.6 ms with F1 0.918.
 
+**Alignment on public data.** Generated pairs show whether the matchers do what they are meant to, not
+how they fare on ontologies that people wrote. `scripts/alignment_eval.py` downloads two tracks of the
+[Ontology Alignment Evaluation Initiative](https://oaei.ontologymatching.org/) (the data have no license
+to redistribute them, so they are not in the repository) and scores `align` at its default threshold,
+which was not tuned on them. *Anatomy* aligns 2,744 classes of the mouse anatomy with 3,304 classes of
+the human anatomy; *Conference* is 21 pairs of small ontologies about conferences, with the public
+reference `ra1`. 2026-12-26, on the machine above:
+
+| Track | Matchers | Precision | Recall | F1 | Found | Right | Reference | Seconds |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Anatomy | names | 0.753 | 0.888 | 0.815 | 1,788 | 1,346 | 1,516 | 3.43 |
+| Anatomy | names and structure | 0.971 | 0.766 | 0.857 | 1,197 | 1,162 | 1,516 | 3.73 |
+| Anatomy | … repaired, exact where it can be | 0.972 | 0.766 | 0.857 | 1,195 | 1,162 | 1,516 | +23.96 |
+| Conference | names | 0.481 | 0.675 | 0.562 | 428 | 206 | 305 | 0.09 |
+| Conference | names and structure | 0.751 | 0.584 | 0.657 | 237 | 178 | 305 | 0.10 |
+| Conference | … repaired, exact where it can be | 0.761 | 0.584 | 0.660 | 234 | 178 | 305 | +2.04 |
+
+- For comparison, the [2023 campaign](https://oaei.ontologymatching.org/2023/results/anatomy/index.html)
+  reports F1 values from 0.76 to 0.94 on Anatomy: 0.766 for equal strings, 0.828 for LogMapLite, 0.881
+  for LogMap and 0.941 for Matcha. Those above 0.88 use background knowledge (other ontologies, or
+  language models), which `align` does not. The campaign's figures for Conference use another reference
+  (`rar2-M3`), so they are not comparable one to one; there equal strings reach 0.53 and LogMap 0.64.
+- The structural matchers trade recall for precision. On Anatomy a threshold of 0.5 would have given
+  F1 0.893; the default stays, because a wrong correspondence costs a curator more than a missing one.
+- Reading synonyms that are nodes (5,264 in the human anatomy) is worth 0.045 of F1 on Anatomy.
+- The alignments make 188 and 22 classes unsatisfiable. The repair removes 2 and 3 correspondences,
+  and none of them is right by the reference.
+
 **Repair.** The same 60-class pairs at label noise 0.4: the alignment found plus three wrong
 correspondences between random classes (confidence 0.6–0.9), repaired greedily and exactly. In
 all, the 20 alignments made 127 classes unsatisfiable through 60 conflicts (a median of 0 per
@@ -3079,6 +3107,7 @@ cargo run --release --locked -p chronograph-core --example standing_queries     
 cargo run --release --locked -p chronograph-core --example shacl_updates             # add -- --quick for 13,148 triples
 # Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes
+python scripts/alignment_eval.py              # OAEI tracks; needs the installed package and rdflib, downloads 0.4 MB
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:

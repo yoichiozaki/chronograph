@@ -235,6 +235,10 @@ Versioned knowledge graphs, live queries and exact optimization
   calls of `add_parallel_edge` for one pair copy its parallel edges `k` times. `from_edges(...,
   multigraph=True)`, `from_networkx` of a multigraph, `CREATE` in Cypher and runs of
   `add_parallel_edge` edits in WebAssembly use it (#302, #390).
+- **Alignment on public data**: `scripts/alignment_eval.py` scores `ontology.align` on the anatomy and
+  conference tracks of the Ontology Alignment Evaluation Initiative
+  ([results](docs/performance.md#ontology-reasoning-alignment-and-repair-05)): F1 0.857 and 0.657 at the
+  default options.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
