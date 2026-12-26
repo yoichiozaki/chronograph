@@ -460,14 +460,17 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --events 300 --plan-floor
 python scripts/resilience_data.py   # the site's copy, with provenance: build/site/demo/resilience/data.json
 ```
 
-Options: `--seed`, `--density` (delivery points), `--events`, `--quarter-events`,
+Options: `--seed`, `--density` (delivery points: a positive finite scale, with 5 to 90 of them in
+every prefecture), `--events`, `--quarter-events`,
 `--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
 (events per stratum at least; 0 lets strata stay empty, and the report states the share of the
-generator they cover), `--budget` (billion yen), `--check-every` (recompute every k-th evaluation;
-1 checks all of them), `--exact-limit` (plans the branch-and-bound search may evaluate per
-budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a proof),
-`--replay-years` (simulated years from which the shown ones are picked) and `--replay-per-kind`
-(events of each hazard replayed with their goods, besides the 40 worst ones).
+generator they cover), `--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every
+k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound search may
+evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a
+proof), `--replay-years` (simulated years from which the shown ones are picked) and
+`--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst ones). A
+value out of range is a usage error that names the option, and nothing is run or written; `Params`
+refuses the same values with a `ValueError`.
 The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,
 `events` (one compact row per event, plus index statistics and the recovery
 of the worst events), `annual`, `plan`, `families` (the product families of the reference events),

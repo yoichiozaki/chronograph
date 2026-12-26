@@ -295,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     cities = load_cities()
     net = Constellation(cities)
     if args.fingerprint is not None:
+        if args.fingerprint < 1:
+            ap.error("--fingerprint must be at least 1")
         print(json.dumps(fingerprint(net, args.fingerprint), indent=2))
         return 0
     if args.seconds < 1 or all(c.name != args.source for c in cities):

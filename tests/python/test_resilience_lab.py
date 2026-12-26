@@ -19,6 +19,7 @@ import json
 import math
 import random
 import re
+import runpy
 import statistics
 import sys
 import tempfile
@@ -145,43 +146,71 @@ class ResilienceLab(unittest.TestCase):
     def test_runs_are_reproducible(self) -> None:
         self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))
 
-    def test_counts_must_be_positive(self) -> None:
+    def test_parameters_out_of_range_are_refused(self) -> None:
         from resilience_lab.__main__ import main
+
+        def refused(option: str, bad: str, message: str) -> None:
+            with self.subTest(option=option, value=bad), tempfile.TemporaryDirectory() as tmp:
+                out, err = Path(tmp) / "report.json", io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                    main(["--density", "0.1", "--events", "1", "--out", str(out), f"{option}={bad}"])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(f"argument {option}: {message}, got {bad}", err.getvalue())
+                self.assertFalse(out.exists())
 
         for option in ("--events", "--quarter-events", "--plan-events", "--check-every", "--replay-years"):
             name = option.removeprefix("--").replace("-", "_")
             for bad in ("0", "-3"):
-                with self.subTest(option=option, value=bad):
-                    err = io.StringIO()
-                    with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
-                        main(["--density", "0.1", "--events", "1", option, bad])
-                    self.assertEqual(stopped.exception.code, 2)
-                    self.assertIn(f"argument {option}: must be at least 1, got {bad}", err.getvalue())
-                    with self.assertRaisesRegex(ValueError, f"^{name} must be at least 1"):
-                        lab.Params(**{name: int(bad)})
-        for option in ("--plan-floor", "--exact-limit", "--replay-per-kind"):
+                refused(option, bad, "must be at least 1")
+                with self.assertRaisesRegex(ValueError, f"^{name} must be at least 1"):
+                    lab.Params(**{name: int(bad)})
+        for option in ("--plan-floor", "--exact-limit", "--budget", "--replay-per-kind"):
             name = option.removeprefix("--").replace("-", "_")
-            with self.subTest(option=option):
-                err = io.StringIO()
-                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
-                    main(["--density", "0.1", "--events", "1", option, "-1"])
-                self.assertEqual(stopped.exception.code, 2)
-                self.assertIn(f"argument {option}: must be at least 0, got -1", err.getvalue())
-                with self.assertRaisesRegex(ValueError, f"^{name} must be at least 0"):
-                    lab.Params(**{name: -1})
-        # The lower valid boundary runs (no stratum floor, no exact search).
+            refused(option, "-1", "must be at least 0")
+            with self.assertRaisesRegex(ValueError, f"^{name} must be at least 0"):
+                lab.Params(**{name: -1})
+        for bad in ("0", "-1", "nan", "inf", "-inf", "1e999"):
+            refused("--density", bad, "must be a positive finite number")
+            with self.assertRaisesRegex(ValueError, "^density must be a positive finite number"):
+                lab.Params(density=float(bad))
+            with self.assertRaisesRegex(ValueError, "^density must be a positive finite number"):
+                network.generate(density=float(bad))
+        with self.assertRaisesRegex(ValueError, "^top_events must be at least 0"):
+            lab.Params(top_events=-1)
+        for name in ("budget", "events"):
+            wrong: dict[str, Any] = {name: math.nan}
+            with self.assertRaisesRegex(ValueError, f"^{name} must be an integer"):
+                lab.Params(**wrong)
+        # The script of the site build has an option of its own.
+        site = runpy.run_path(str(Path(lab.__file__).parents[2] / "scripts" / "resilience_data.py"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+            site["main"](["--events", "0"])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("argument --events: must be at least 1, got 0", err.getvalue())
+
+    def test_the_smallest_parameters_run(self) -> None:
+        # No stratum floor, no exact search, no budget; and as many points as a prefecture can have.
+        from resilience_lab.__main__ import main
+
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "report.json"
             ones = ["--events", "1", "--quarter-events", "1", "--plan-events", "1", "--check-every", "1"]
             ones += ["--replay-years", "1"]
-            zeros = ["--plan-floor", "0", "--exact-limit", "0", "--replay-per-kind", "0"]
+            zeros = ["--plan-floor", "0", "--exact-limit", "0", "--replay-per-kind", "0", "--budget", "0"]
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["--density", "0.1", *ones, *zeros, "--out", str(out)]), 0)
+                self.assertEqual(main(["--density", "1e-300", *ones, *zeros, "--out", str(out)]), 0)
             report = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(report["meta"]["params"]["events"], 1)
-        self.assertEqual(report["plan"]["sample"]["events"], 1)
-        self.assertTrue(all(not row["proved"] and row["nodes"] == 0 for row in report["plan"]["exact"]))
+        plan = report["plan"]
+        self.assertEqual((plan["sample"]["events"], plan["budget"], plan["spent"], plan["portfolio"]), (1, 0, 0, []))
+        self.assertEqual(plan["risk_after"], plan["risk_before"])
+        self.assertTrue(all(row["best"]["spent"] <= row["budget"] for row in plan["exact"]))
+        self.assertTrue(all(not row["proved"] and row["nodes"] == 0 for row in plan["exact"]))
         self.assertEqual({y["year"] for y in report["replay"]["years"]}, {0})
+        self.assertEqual(report["network"]["delivery_points"], 5 * len(geography.PREFECTURES))
+        crowded, _ = network.generate(density=1e308)
+        self.assertEqual(len(crowded.points), 90 * len(geography.PREFECTURES))
 
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # The quarterly sample is capped at the whole sample for Python callers too, and the report

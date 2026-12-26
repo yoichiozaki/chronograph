@@ -27,7 +27,7 @@ from .families import FamilyFlow, FamilyModel
 from .families import lanes as family_lanes
 from .geography import OKINAWA_INSET, PREFECTURES
 from .hazards import MAGNITUDE_RATE, Event, Footprint, Hazards
-from .network import SINK, SRC, Counters, LinkKey, Version, arcs, generate, hub, key, merge, prefecture
+from .network import SINK, SRC, Counters, LinkKey, Version, arcs, check_density, generate, hub, key, merge, prefecture
 from .planning import Candidate, Plan, Planner, Stats, Trial, candidate
 from .plans import PROJECTS, Project, Quarter, history, project_version
 from .recovery import DAYS, SPANS
@@ -72,11 +72,12 @@ class Params:
     count actually used. The planner and the annual figures use two independent stratified samples
     of ``plan_events`` events in proportion to the probabilities of the generator's strata, plus as
     many as needed to give every stratum at least ``plan_floor`` events. ``exact_limit`` caps the
-    candidate evaluations of each branch-and-bound search. The event counts and ``check_every``
-    must be at least 1, ``plan_floor`` and ``exact_limit`` at least 0 (``ValueError``).
-    ``replay_years`` is the number of simulated years the replays pick theirs from, and
-    ``replay_per_kind`` the number of events of each hazard replayed with their goods besides the
-    ``top_events`` worst ones."""
+    candidate evaluations of each branch-and-bound search. ``replay_years`` is the number of
+    simulated years the replays pick theirs from, and ``replay_per_kind`` the number of events of
+    each hazard replayed with their goods besides the ``top_events`` worst ones. ``budget`` is in
+    billion yen; without one (0) nothing is built. ``density`` is a positive finite number, the
+    others are integers: those in :data:`POSITIVE` at least 1, those in :data:`NON_NEGATIVE` at
+    least 0 (``ValueError``)."""
 
     seed: int = 7
     density: float = 1.0
@@ -92,22 +93,23 @@ class Params:
     replay_per_kind: int = 15
 
     def __post_init__(self) -> None:
-        for name in POSITIVE:
-            value = getattr(self, name)
-            if value < 1:
-                raise ValueError(f"{name} must be at least 1, got {value}")
-        for name in NON_NEGATIVE:
-            value = getattr(self, name)
-            if value < 0:
-                raise ValueError(f"{name} must be at least 0, got {value}")
+        for least, names in ((1, POSITIVE), (0, NON_NEGATIVE)):
+            for name in names:
+                value = getattr(self, name)
+                if not isinstance(value, int):
+                    raise ValueError(f"{name} must be an integer, got {value}")
+                if value < least:
+                    raise ValueError(f"{name} must be at least {least}, got {value}")
+        check_density(self.density)
         object.__setattr__(self, "quarter_events", min(self.quarter_events, self.events))
 
 
 #: The parameters that must be at least 1: every assessment needs an event, and the
 #: recomputation interval divides the evaluation count.
 POSITIVE = ("events", "quarter_events", "plan_events", "check_every", "replay_years")
-#: The parameters that may be 0: no stratum floor (strata may stay empty), no exact search.
-NON_NEGATIVE = ("plan_floor", "exact_limit", "replay_per_kind")
+#: The parameters that may be 0: no stratum floor (strata may stay empty), no exact search, no
+#: investment, only the worst event of each hazard in detail.
+NON_NEGATIVE = ("plan_floor", "exact_limit", "budget", "top_events", "replay_per_kind")
 
 
 def _percentile(values: Sequence[float], q: float) -> float:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -27,12 +28,25 @@ def non_negative(text: str) -> int:
     return value
 
 
+def positive_finite(text: str) -> float:
+    """A ``float`` option that must be positive and finite."""
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"must be a positive finite number, got {text}")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     defaults = Params()
     ap = argparse.ArgumentParser(prog="resilience_lab", description=__doc__)
     ap.add_argument("--out", type=Path, default=Path("resilience.json"), help="report file (JSON)")
     ap.add_argument("--seed", type=int, default=defaults.seed)
-    ap.add_argument("--density", type=float, default=defaults.density, help="delivery points scale (1.0: about 1,300)")
+    ap.add_argument(
+        "--density",
+        type=positive_finite,
+        default=defaults.density,
+        help="delivery points scale (1.0: about 1,300)",
+    )
     ap.add_argument("--events", type=positive, default=defaults.events, help="hazard events of the main assessment")
     ap.add_argument("--quarter-events", type=positive, default=defaults.quarter_events)
     ap.add_argument(
@@ -47,7 +61,12 @@ def main(argv: list[str] | None = None) -> int:
         default=defaults.plan_floor,
         help="events per stratum at least (0: some strata may stay empty)",
     )
-    ap.add_argument("--budget", type=int, default=defaults.budget, help="investment budget (billion yen)")
+    ap.add_argument(
+        "--budget",
+        type=non_negative,
+        default=defaults.budget,
+        help="investment budget (billion yen; 0: nothing is built)",
+    )
     ap.add_argument("--check-every", type=positive, default=defaults.check_every, help="verify every k-th evaluation")
     ap.add_argument(
         "--exact-limit",

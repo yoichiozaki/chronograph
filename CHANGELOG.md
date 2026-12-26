@@ -284,7 +284,9 @@ Versioned knowledge graphs, live queries and exact optimization
   what takes its place, so every task can be done from the keyboard (#418).
 - **Resilience Lab.** The 2,000 rows of the Events view are one stop for Tab instead of 2,000, and the
   arrow keys start from the row that has the focus (#399). Filters, links between views and the box
-  of a lane no longer drop the focus (#418).
+  of a lane no longer drop the focus (#418). A negative `--budget` and a `--density` that is not a
+  positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
+  that nobody could build, or tracebacks (#393).
 
 ## 0.4.0 — unreleased
 
