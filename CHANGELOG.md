@@ -269,6 +269,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **SPARQL texts cannot overflow the stack** ([docs](docs/sparql.md#queries)): queries and updates
+  that nest more than 128 levels are a `QuerySyntaxError` with the position instead of the end of
+  the process, and long chains (`1 + 1 + ...`, thousands of `OPTIONAL` blocks) cost no stack.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

@@ -363,6 +363,45 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("SPARQL nests 128 levels on the module's stack and no deeper; length costs none", () => {
+  const { snapshot } = cg.call("rdf_parse", { format: "nt", data: "<http://ex/a> <http://ex/p> <http://ex/b> ." });
+  const run = (query) => cg.call("sparql_query", { snapshot, query });
+  // What comes before, what opens a level, the innermost part, what closes a level and what comes
+  // after; the levels before the repeated part and those that one repetition adds.
+  const nested = [
+    ["SELECT * ", "{", "", "}", "", 0, 1],
+    ["SELECT * { ", "OPTIONAL { ", "", " }", " }", 1, 1],
+    [
+      "SELECT * { ", "{ SELECT DISTINCT ?x { ", "VALUES ?x { 1 }",
+      " } GROUP BY ?x HAVING (COUNT(*) > 0) ORDER BY SUM(?x) LIMIT 1 }", " }", 1, 2,
+    ],
+    ["SELECT * { ", "FILTER(true && NOT EXISTS { ", "", " })", " }", 1, 2],
+    ["SELECT (", "true && 1 = 1 + (false || ", "1", ")", " AS ?x) {}", 0, 1],
+    ["SELECT (", "IF(true, ", "1", ", 0)", " AS ?x) {}", 0, 1],
+    ["ASK { ?x ", "^(<http://ex/q>?/", "<http://ex/p>", ")*", " ?y }", 1, 1],
+    ["ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1],
+  ];
+  for (const [before, open, inner, close, after, outside, levels] of nested) {
+    const text = (n) => before + open.repeat(n) + inner + close.repeat(n) + after;
+    const deepest = Math.floor((128 - outside) / levels);
+    run(text(deepest));
+    for (const n of [deepest + 1, 5000]) {
+      assert.throws(
+        () => run(text(n)),
+        (e) => e.name === "QuerySyntaxError" && e.message.includes("nested more than 128 levels deep"),
+        open,
+      );
+    }
+  }
+  const n = 100_000;
+  for (const [first, next, value] of [["1", " + 1", `${n + 1}`], ["false", " || false", "false"]]) {
+    const [row] = run(`SELECT (${first}${next.repeat(n)} AS ?x) {}`).results.bindings;
+    assert.equal(row.x.value, value);
+  }
+  assert.equal(run(`SELECT * { ${"OPTIONAL {} ".repeat(n)}}`).results.bindings.length, 1);
+  cg.release([snapshot]);
+});
+
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
     'ex:S sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ; sh:pattern "^\\\\p{Lu}" ; sh:maxCount 1 ] .';

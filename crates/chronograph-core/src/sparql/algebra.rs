@@ -1,14 +1,18 @@
 //! Translation of the abstract syntax into the SPARQL algebra (section 18.2), with variables
 //! numbered as slots of a solution and the syntactic checks of scope and grouping.
+//!
+//! The functions that recurse along the nesting of a query (at most `parser::MAX_NESTING` levels)
+//! do little themselves, so that their stack frames stay small.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::Boxed as Result;
 use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
 use super::store::{Store, Tid, UNBOUND};
-use crate::error::{Error, Result};
+use crate::error::Error;
 use crate::rdf::{Term, xsd};
 
 /// A variable's position in a solution.
@@ -68,12 +72,13 @@ impl Atom {
 pub(crate) enum CExpr {
     Var(Slot),
     Const(Tid),
-    Or(Box<CExpr>, Box<CExpr>),
-    And(Box<CExpr>, Box<CExpr>),
+    Or(Vec<CExpr>),
+    And(Vec<CExpr>),
     Not(Box<CExpr>),
     Cmp(CmpOp, Box<CExpr>, Box<CExpr>),
     In(Box<CExpr>, Vec<CExpr>, bool),
-    Arith(ArithOp, Box<CExpr>, Box<CExpr>),
+    /// From left to right.
+    Arith(Box<CExpr>, Vec<(ArithOp, CExpr)>),
     Neg(Box<CExpr>),
     Plus(Box<CExpr>),
     Bound(Slot),
@@ -100,14 +105,12 @@ pub(crate) enum Op {
     /// One solution that binds nothing.
     Unit,
     Bgp(Vec<Atom>),
-    Join(Box<Op>, Box<Op>),
-    LeftJoin(Box<Op>, Box<Op>, Option<CExpr>),
+    /// An operator and the steps that change its solutions one after the other: a group graph
+    /// pattern is one list, however many elements it has.
+    Steps(Box<Op>, Vec<Step>),
     Filter(Vec<CExpr>, Box<Op>),
     Union(Vec<Op>),
-    Minus(Box<Op>, Box<Op>),
     Graph(PTerm, Box<Op>),
-    /// Assigns the expressions to their slots in order, in each solution.
-    Extend(Box<Op>, Vec<(Slot, CExpr)>),
     Table(Vec<Slot>, Vec<Vec<Tid>>),
     /// `SERVICE`: evaluation fails with this message unless `SILENT` (then it is `Unit`).
     Service(bool, String),
@@ -121,6 +124,17 @@ pub(crate) enum Op {
     Project(Box<Op>, Vec<(Slot, Slot)>),
     Distinct(Box<Op>),
     Slice(Box<Op>, u64, Option<u64>),
+}
+
+/// What one element of a group graph pattern does to the solutions of the elements before it.
+#[derive(Clone, Debug)]
+pub(crate) enum Step {
+    Join(Op),
+    /// `OPTIONAL`, with the filters of its group.
+    LeftJoin(Op, Option<CExpr>),
+    Minus(Op),
+    /// Assigns the expressions to their slots in order, in each solution.
+    Extend(Vec<(Slot, CExpr)>),
 }
 
 /// The graphs a query reads: `FROM` (the default graph is their merge) and `FROM NAMED`.
@@ -167,10 +181,32 @@ pub(crate) struct Plan {
 }
 
 fn err<T>(position: usize, message: impl Into<String>) -> Result<T> {
-    Err(Error::QuerySyntax {
+    Err(Box::new(Error::QuerySyntax {
         message: message.into(),
         position,
-    })
+    }))
+}
+
+/// Compiles an aggregate and returns the slot that will hold its value.
+type OnAggregate<'a, 's> = &'a mut dyn FnMut(&mut Translator<'s>, &ast::Aggregate) -> Result<Slot>;
+
+/// A group graph pattern on its way: the elements translated so far.
+struct Partial {
+    op: Op,
+    filters: Vec<CExpr>,
+    in_scope: HashSet<Var>,
+}
+
+impl Partial {
+    fn then(&mut self, step: Step) {
+        let op = std::mem::replace(&mut self.op, Op::Unit);
+        self.op = then(op, step);
+    }
+
+    fn join(&mut self, b: Op) {
+        let op = std::mem::replace(&mut self.op, Op::Unit);
+        self.op = join(op, b);
+    }
 }
 
 pub(crate) struct Translator<'s> {
@@ -255,116 +291,106 @@ impl<'s> Translator<'s> {
     }
 
     fn elems(&mut self, elems: &[Elem], start: Option<(Op, Vec<Var>)>) -> Result<Op> {
-        let mut filters = Vec::new();
-        let mut in_scope: HashSet<Var> = HashSet::new();
-        let mut g = match start {
-            Some((t, vars)) => {
-                in_scope.extend(vars);
-                t
-            }
-            None => Op::Unit,
+        let (op, vars) = start.unwrap_or((Op::Unit, Vec::new()));
+        let mut g = Partial {
+            op,
+            filters: Vec::new(),
+            in_scope: vars.into_iter().collect(),
         };
         for e in elems {
-            match e {
-                Elem::Triples(ts) => {
-                    for t in ts {
-                        for v in [&t.subject, &t.object].into_iter().filter_map(TermPat::var) {
-                            in_scope.insert(v.clone());
-                        }
-                        if let Pred::Var(v) = &t.predicate {
-                            in_scope.insert(v.clone());
-                        }
-                    }
-                    let (bgp, extra) = self.bgp(ts)?;
-                    g = join_bgp(g, bgp);
-                    for x in extra {
-                        g = join(g, x);
-                    }
-                }
-                Elem::Filter(f) => filters.push(self.expr(f)?),
-                Elem::Optional(p) => {
-                    in_scope.extend(scope_vars_group(p));
-                    let a = self.group(p)?;
-                    g = match a {
-                        Op::Filter(fs, inner) => {
-                            Op::LeftJoin(Box::new(g), inner, Some(conjunction(fs)))
-                        }
-                        a => Op::LeftJoin(Box::new(g), Box::new(a), None),
-                    };
-                }
-                Elem::Minus(p) => {
-                    let a = self.group(p)?;
-                    g = Op::Minus(Box::new(g), Box::new(a));
-                }
-                Elem::Union(groups) => {
-                    for p in groups {
-                        in_scope.extend(scope_vars_group(p));
-                    }
-                    let mut ops = groups
-                        .iter()
-                        .map(|p| self.group(p))
-                        .collect::<Result<Vec<_>>>()?;
-                    let u = if ops.len() == 1 {
-                        ops.pop().expect("one group")
-                    } else {
-                        Op::Union(ops)
-                    };
-                    g = join(g, u);
-                }
-                Elem::Graph(name, p) => {
-                    if let TermPat::Var(v) = name {
-                        in_scope.insert(v.clone());
-                    }
-                    in_scope.extend(scope_vars_group(p));
-                    let name = self.pterm(name);
-                    let inner = self.group(p)?;
-                    g = join(g, Op::Graph(name, Box::new(inner)));
-                }
-                Elem::Service { silent, name, .. } => {
-                    let what = match name {
-                        TermPat::Term(t) => t.to_string(),
-                        TermPat::Var(v) => format!("?{v}"),
-                        TermPat::Blank(b) => format!("_:{b}"),
-                    };
-                    g = join(
-                        g,
-                        Op::Service(
-                            *silent,
-                            format!(
-                                "SERVICE {what} is not supported (federated queries need a network)"
-                            ),
-                        ),
-                    );
-                }
-                Elem::Bind(expr, v, at) => {
-                    if in_scope.contains(v) {
-                        return err(
-                            *at,
-                            format!("BIND assigns ?{v}, which is already in scope in its group"),
-                        );
-                    }
-                    let e = self.expr(expr)?;
-                    let s = self.slot(v);
-                    in_scope.insert(v.clone());
-                    g = match g {
-                        Op::Extend(inner, mut items) => {
-                            items.push((s, e));
-                            Op::Extend(inner, items)
-                        }
-                        g => Op::Extend(Box::new(g), vec![(s, e)]),
-                    };
-                }
-                Elem::Values(values) => {
-                    in_scope.extend(values.vars.iter().cloned());
-                    let t = self.table(values);
-                    g = join(g, t);
-                }
+            self.element(e, &mut g)?;
+        }
+        Ok(if g.filters.is_empty() {
+            g.op
+        } else {
+            Op::Filter(g.filters, Box::new(g.op))
+        })
+    }
+
+    fn element(&mut self, e: &Elem, g: &mut Partial) -> Result<()> {
+        match e {
+            Elem::Triples(ts) => self.triples(ts, g),
+            Elem::Filter(f) => {
+                let f = self.expr(f)?;
+                g.filters.push(f);
+            }
+            Elem::Optional(p) => {
+                g.in_scope.extend(scope_vars_group(p));
+                let step = match self.group(p)? {
+                    Op::Filter(fs, inner) => Step::LeftJoin(*inner, Some(CExpr::And(fs))),
+                    a => Step::LeftJoin(a, None),
+                };
+                g.then(step);
+            }
+            Elem::Minus(p) => {
+                let a = self.group(p)?;
+                g.then(Step::Minus(a));
+            }
+            Elem::Union(groups) => {
+                let u = self.union(groups, &mut g.in_scope)?;
+                g.join(u);
+            }
+            Elem::Graph(name, p) => {
+                g.in_scope.extend(name.var().cloned());
+                g.in_scope.extend(scope_vars_group(p));
+                let name = self.pterm(name);
+                let inner = Box::new(self.group(p)?);
+                g.join(Op::Graph(name, inner));
+            }
+            Elem::Service { silent, name, .. } => g.join(service(*silent, name)),
+            Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
+            Elem::Values(values) => {
+                g.in_scope.extend(values.vars.iter().cloned());
+                let t = self.table(values);
+                g.join(t);
             }
         }
-        if !filters.is_empty() {
-            g = Op::Filter(filters, Box::new(g));
+        Ok(())
+    }
+
+    fn triples(&mut self, ts: &[ast::TriplePattern], g: &mut Partial) {
+        for t in ts {
+            for v in [&t.subject, &t.object].into_iter().filter_map(TermPat::var) {
+                g.in_scope.insert(v.clone());
+            }
+            if let Pred::Var(v) = &t.predicate {
+                g.in_scope.insert(v.clone());
+            }
         }
-        Ok(g)
+        let (bgp, extra) = self.bgp(ts);
+        g.op = join_bgp(std::mem::replace(&mut g.op, Op::Unit), bgp);
+        for x in extra {
+            g.join(x);
+        }
+    }
+
+    fn union(&mut self, groups: &[Group], in_scope: &mut HashSet<Var>) -> Result<Op> {
+        for p in groups {
+            in_scope.extend(scope_vars_group(p));
+        }
+        let mut ops = Vec::with_capacity(groups.len());
+        for p in groups {
+            ops.push(self.group(p)?);
+        }
+        Ok(if ops.len() == 1 {
+            ops.pop().expect("one group")
+        } else {
+            Op::Union(ops)
+        })
+    }
+
+    fn bind(&mut self, expr: &Expr, v: &Var, at: usize, g: &mut Partial) -> Result<()> {
+        if g.in_scope.contains(v) {
+            return err(
+                at,
+                format!("BIND assigns ?{v}, which is already in scope in its group"),
+            );
+        }
+        let e = self.expr(expr)?;
+        let s = self.slot(v);
+        g.in_scope.insert(v.clone());
+        g.then(Step::Extend(vec![(s, e)]));
+        Ok(())
     }
 
     pub(crate) fn table(&mut self, values: &ast::Values) -> Op {
@@ -383,7 +409,7 @@ impl<'s> Translator<'s> {
 
     /// A basic graph pattern with paths: triples and native paths, plus the unions that
     /// alternatives translate to (to be joined).
-    fn bgp(&mut self, ts: &[ast::TriplePattern]) -> Result<(Vec<Atom>, Vec<Op>)> {
+    fn bgp(&mut self, ts: &[ast::TriplePattern]) -> (Vec<Atom>, Vec<Op>) {
         let mut atoms = Vec::new();
         let mut extra = Vec::new();
         for t in ts {
@@ -394,10 +420,10 @@ impl<'s> Translator<'s> {
                     let p = PTerm::Var(self.slot(v));
                     atoms.push(Atom::Triple(TriplePat { s, p, o }));
                 }
-                Pred::Path(path) => self.path_atoms(s, path, o, &mut atoms, &mut extra)?,
+                Pred::Path(path) => self.path_atoms(s, path, o, &mut atoms, &mut extra),
             }
         }
-        Ok((atoms, extra))
+        (atoms, extra)
     }
 
     /// Section 18.2.2.4: links and inverse links are triples, sequences are joins over hidden
@@ -409,13 +435,13 @@ impl<'s> Translator<'s> {
         o: PTerm,
         atoms: &mut Vec<Atom>,
         extra: &mut Vec<Op>,
-    ) -> Result<()> {
+    ) {
         match path {
             Path::Iri(i) => {
                 let p = PTerm::Const(self.store.intern(&Term::Iri(i.clone())));
                 atoms.push(Atom::Triple(TriplePat { s, p, o }));
             }
-            Path::Inverse(inner) => self.path_atoms(o, inner, s, atoms, extra)?,
+            Path::Inverse(inner) => self.path_atoms(o, inner, s, atoms, extra),
             Path::Sequence(items) => {
                 let mut from = s;
                 for (k, item) in items.iter().enumerate() {
@@ -424,20 +450,16 @@ impl<'s> Translator<'s> {
                     } else {
                         PTerm::Var(self.fresh())
                     };
-                    self.path_atoms(from, item, to, atoms, extra)?;
+                    self.path_atoms(from, item, to, atoms, extra);
                     from = to;
                 }
             }
             Path::Alternative(items) => {
-                let mut branches = Vec::new();
+                let mut branches = Vec::with_capacity(items.len());
                 for item in items {
                     let (mut a, mut x) = (Vec::new(), Vec::new());
-                    self.path_atoms(s, item, o, &mut a, &mut x)?;
-                    let mut op = Op::Bgp(a);
-                    for e in x {
-                        op = join(op, e);
-                    }
-                    branches.push(op);
+                    self.path_atoms(s, item, o, &mut a, &mut x);
+                    branches.push(x.into_iter().fold(Op::Bgp(a), join));
                 }
                 extra.push(Op::Union(branches));
             }
@@ -446,7 +468,6 @@ impl<'s> Translator<'s> {
                 atoms.push(Atom::Path(s, p, o));
             }
         }
-        Ok(())
     }
 
     fn path_op(&mut self, path: &Path) -> PathOp {
@@ -474,55 +495,70 @@ impl<'s> Translator<'s> {
 
     pub(crate) fn expr(&mut self, e: &Expr) -> Result<CExpr> {
         self.expr_with(e, &mut |_, _| {
-            Err(Error::QuerySyntax {
-                message: "aggregates are only allowed in SELECT, HAVING and ORDER BY".into(),
-                position: 0,
-            })
+            err(
+                0,
+                "aggregates are only allowed in SELECT, HAVING and ORDER BY",
+            )
         })
     }
 
     /// Compiles `e`; `agg` compiles an aggregate (in order of appearance) and returns the
     /// slot that holds its value.
-    fn expr_with(
-        &mut self,
-        e: &Expr,
-        agg: &mut dyn FnMut(&mut Translator<'s>, &ast::Aggregate) -> Result<Slot>,
-    ) -> Result<CExpr> {
-        let mut rec = |t: &mut Translator<'s>, x: &Expr| t.expr_with(x, agg);
-        Ok(match e {
-            Expr::Var(v) => CExpr::Var(self.slot(v)),
-            Expr::Term(t) => CExpr::Const(self.store.intern(t)),
-            Expr::Or(a, b) => CExpr::Or(Box::new(rec(self, a)?), Box::new(rec(self, b)?)),
-            Expr::And(a, b) => CExpr::And(Box::new(rec(self, a)?), Box::new(rec(self, b)?)),
-            Expr::Not(a) => CExpr::Not(Box::new(rec(self, a)?)),
+    fn expr_with(&mut self, e: &Expr, agg: OnAggregate<'_, 's>) -> Result<CExpr> {
+        match e {
+            Expr::Var(v) => Ok(CExpr::Var(self.slot(v))),
+            Expr::Term(t) => Ok(CExpr::Const(self.store.intern(t))),
+            Expr::Bound(v) => Ok(CExpr::Bound(self.slot(v))),
+            Expr::Not(a) => self.boxed(a, agg).map(CExpr::Not),
+            Expr::Neg(a) => self.boxed(a, agg).map(CExpr::Neg),
+            Expr::Plus(a) => self.boxed(a, agg).map(CExpr::Plus),
+            Expr::Or(args) => self.exprs(args, agg).map(CExpr::Or),
+            Expr::And(args) => self.exprs(args, agg).map(CExpr::And),
+            Expr::Builtin(b, args) => self.exprs(args, agg).map(|args| CExpr::Builtin(*b, args)),
             Expr::Cmp(op, a, b) => {
-                CExpr::Cmp(*op, Box::new(rec(self, a)?), Box::new(rec(self, b)?))
+                let a = self.boxed(a, agg)?;
+                self.boxed(b, agg).map(|b| CExpr::Cmp(*op, a, b))
             }
-            Expr::In(a, list, neg) => {
-                let a = rec(self, a)?;
-                let list = list.iter().map(|x| rec(self, x)).collect::<Result<_>>()?;
-                CExpr::In(Box::new(a), list, *neg)
+            Expr::In(a, list, not) => {
+                let a = self.boxed(a, agg)?;
+                self.exprs(list, agg).map(|list| CExpr::In(a, list, *not))
             }
-            Expr::Arith(op, a, b) => {
-                CExpr::Arith(*op, Box::new(rec(self, a)?), Box::new(rec(self, b)?))
+            Expr::Arith(a, rest) => {
+                let a = self.boxed(a, agg)?;
+                self.terms(rest, agg).map(|rest| CExpr::Arith(a, rest))
             }
-            Expr::Neg(a) => CExpr::Neg(Box::new(rec(self, a)?)),
-            Expr::Plus(a) => CExpr::Plus(Box::new(rec(self, a)?)),
-            Expr::Bound(v) => CExpr::Bound(self.slot(v)),
-            Expr::Builtin(b, args) => {
-                let args = args.iter().map(|x| rec(self, x)).collect::<Result<_>>()?;
-                CExpr::Builtin(*b, args)
-            }
-            Expr::Function(iri, args) => {
-                let cast = cast_target(iri.as_str());
-                match cast {
-                    Some(dt) if args.len() == 1 => CExpr::Cast(dt, Box::new(rec(self, &args[0])?)),
-                    _ => CExpr::Unknown,
-                }
-            }
-            Expr::Exists(g, not) => CExpr::Exists(Box::new(self.group(g)?), *not),
-            Expr::Aggregate(a) => CExpr::Var(agg(self, a)?),
-        })
+            Expr::Function(iri, args) => match (cast_target(iri.as_str()), &args[..]) {
+                (Some(dt), [a]) => self.boxed(a, agg).map(|a| CExpr::Cast(dt, a)),
+                _ => Ok(CExpr::Unknown),
+            },
+            Expr::Exists(g, not) => self.group(g).map(|op| CExpr::Exists(Box::new(op), *not)),
+            Expr::Aggregate(a) => agg(self, a).map(CExpr::Var),
+        }
+    }
+
+    fn boxed(&mut self, e: &Expr, agg: OnAggregate<'_, 's>) -> Result<Box<CExpr>> {
+        self.expr_with(e, agg).map(Box::new)
+    }
+
+    fn exprs(&mut self, es: &[Expr], agg: OnAggregate<'_, 's>) -> Result<Vec<CExpr>> {
+        let mut out = Vec::with_capacity(es.len());
+        for e in es {
+            out.push(self.expr_with(e, agg)?);
+        }
+        Ok(out)
+    }
+
+    /// The operands of a chain of arithmetic operators after the first one.
+    fn terms(
+        &mut self,
+        rest: &[(ArithOp, Expr)],
+        agg: OnAggregate<'_, 's>,
+    ) -> Result<Vec<(ArithOp, CExpr)>> {
+        let mut out = Vec::with_capacity(rest.len());
+        for (op, e) in rest {
+            out.push((*op, self.expr_with(e, agg)?));
+        }
+        Ok(out)
     }
 
     // ----- queries -----
@@ -681,10 +717,8 @@ impl<'s> Translator<'s> {
             op = join(op, t);
         }
         if !select_exprs.is_empty() {
-            op = Op::Extend(
-                Box::new(op),
-                select_exprs.into_iter().map(|(s, e, _)| (s, e)).collect(),
-            );
+            let items = select_exprs.into_iter().map(|(s, e, _)| (s, e)).collect();
+            op = then(op, Step::Extend(items));
         }
         if !order.is_empty() {
             op = Op::OrderBy(Box::new(op), order);
@@ -762,12 +796,39 @@ impl<'s> Translator<'s> {
     }
 }
 
+/// `SERVICE`, which this engine refuses.
+fn service(silent: bool, name: &TermPat) -> Op {
+    let what = match name {
+        TermPat::Term(t) => t.to_string(),
+        TermPat::Var(v) => format!("?{v}"),
+        TermPat::Blank(b) => format!("_:{b}"),
+    };
+    Op::Service(
+        silent,
+        format!("SERVICE {what} is not supported (federated queries need a network)"),
+    )
+}
+
+/// `op`, then `step`.
+fn then(op: Op, step: Step) -> Op {
+    match (op, step) {
+        (Op::Steps(first, mut steps), step) => {
+            match (steps.last_mut(), step) {
+                (Some(Step::Extend(items)), Step::Extend(more)) => items.extend(more),
+                (_, step) => steps.push(step),
+            }
+            Op::Steps(first, steps)
+        }
+        (op, step) => Op::Steps(Box::new(op), vec![step]),
+    }
+}
+
 /// `a ⋈ b` with the identity removed.
-pub(crate) fn join(a: Op, b: Op) -> Op {
+fn join(a: Op, b: Op) -> Op {
     match (a, b) {
         (Op::Unit, b) => b,
         (a, Op::Unit) => a,
-        (a, b) => Op::Join(Box::new(a), Box::new(b)),
+        (a, b) => then(a, Step::Join(b)),
     }
 }
 
@@ -781,14 +842,6 @@ fn join_bgp(g: Op, atoms: Vec<Atom>) -> Op {
         }
         g => join(g, Op::Bgp(atoms)),
     }
-}
-
-fn conjunction(mut fs: Vec<CExpr>) -> CExpr {
-    let mut e = fs.remove(0);
-    for f in fs {
-        e = CExpr::And(Box::new(e), Box::new(f));
-    }
-    e
 }
 
 /// The XSD datatype a function IRI casts to.

@@ -336,6 +336,260 @@ fn errors_name_their_cause() {
     );
 }
 
+/// Runs `f` on a thread with the stack of a WebAssembly instance, 1 MiB. A build without
+/// optimizations, whose stack frames are several times larger, must do with it too.
+fn on_a_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Texts that nest one construct: what comes before, what opens a level, the innermost part,
+/// what closes a level and what comes after; the levels before the repeated part, and those
+/// that one repetition adds.
+const NESTED: &[(&str, &str, &str, &str, &str, usize, usize)] = &[
+    ("SELECT * ", "{", "", "}", "", 0, 1),
+    ("SELECT * { ", "{ ", "", " } UNION {}", " }", 1, 1),
+    ("SELECT * { ", "OPTIONAL { ", "", " }", " }", 1, 1),
+    ("SELECT * { ", "MINUS { ", "", " }", " }", 1, 1),
+    ("SELECT * { ", "GRAPH ?g { ", "", " }", " }", 1, 1),
+    (
+        "SELECT * { ",
+        "{ SELECT ?x { ",
+        "VALUES ?x { 1 }",
+        " } }",
+        " }",
+        1,
+        2,
+    ),
+    (
+        "SELECT * { ",
+        "{ SELECT DISTINCT ?x { ",
+        "VALUES ?x { 1 }",
+        " } GROUP BY ?x HAVING (COUNT(*) > 0) ORDER BY SUM(?x) LIMIT 1 }",
+        " }",
+        1,
+        2,
+    ),
+    ("SELECT * { ", "FILTER EXISTS { ", "", " }", " }", 1, 1),
+    (
+        "SELECT * { ",
+        "FILTER(true && NOT EXISTS { ",
+        "",
+        " })",
+        " }",
+        1,
+        2,
+    ),
+    ("SELECT (", "(", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "!(", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "1 - 2 * (", "1", ")", " AS ?x) {}", 0, 1),
+    (
+        "SELECT (",
+        "true && 1 = 1 + (false || ",
+        "1",
+        ")",
+        " AS ?x) {}",
+        0,
+        1,
+    ),
+    ("SELECT (", "STR(", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "COALESCE(?u, ", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "IF(true, ", "1", ", 0)", " AS ?x) {}", 0, 1),
+    ("SELECT (", "1 IN (", "1", ")", " AS ?x) {}", 0, 1),
+    (
+        "SELECT (",
+        "<http://www.w3.org/2001/XMLSchema#string>(",
+        "1",
+        ")",
+        " AS ?x) {}",
+        0,
+        1,
+    ),
+    (
+        "ASK { <http://ex/a> ",
+        "(",
+        "<http://ex/p>",
+        ")",
+        " ?x }",
+        1,
+        1,
+    ),
+    (
+        "ASK { ?x ",
+        "^(<http://ex/q>?/",
+        "<http://ex/p>",
+        ")*",
+        " ?y }",
+        1,
+        1,
+    ),
+    (
+        "ASK { ?x ",
+        "(!<http://ex/q>|",
+        "<http://ex/p>",
+        ")+",
+        " ?y }",
+        1,
+        1,
+    ),
+    ("ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1),
+    ("ASK { ", "( ", "1", " )", " }", 1, 1),
+    (
+        "CONSTRUCT { ",
+        "[ <http://ex/p> ",
+        "1",
+        " ]",
+        " } WHERE {}",
+        0,
+        1,
+    ),
+];
+
+#[test]
+fn nesting_is_limited_to_128_levels() {
+    fn nested(t: &(&str, &str, &str, &str, &str, usize, usize), n: usize) -> String {
+        [t.0, &t.1.repeat(n), t.2, &t.3.repeat(n), t.4].concat()
+    }
+    on_a_small_stack(|| {
+        let s = parse(
+            "<http://ex/a> <http://ex/p> <http://ex/b> .",
+            Format::Turtle,
+        );
+        for t in NESTED {
+            let deepest = (128 - t.5) / t.6;
+            let text = nested(t, deepest);
+            let result = sparql::query(&s, &text, &QueryOptions::default());
+            assert!(result.is_ok(), "{text}: {result:?}");
+            for n in [deepest + 1, 5_000] {
+                let text = nested(t, n);
+                // The first delimiter beyond the limit.
+                let at = text
+                    .char_indices()
+                    .filter(|&(i, c)| i >= t.0.len() && "({[".contains(c))
+                    .nth(128 - t.5)
+                    .unwrap()
+                    .0;
+                match sparql::query(&s, &text, &QueryOptions::default()) {
+                    Err(Error::QuerySyntax { message, position }) => {
+                        assert_eq!(message, "nested more than 128 levels deep", "{}", t.1);
+                        assert_eq!(position, at, "{}", t.1);
+                    }
+                    other => panic!("{}: {other:?}", t.1),
+                }
+            }
+        }
+        // The same parser reads updates.
+        let mut g = s.branch();
+        let update = |n: usize| {
+            format!(
+                "INSERT DATA {{ <http://ex/a> <http://ex/q> {}1{} }} ; INSERT {{}} WHERE {}{}",
+                "[ <http://ex/p> ".repeat(n),
+                " ]".repeat(n),
+                "{".repeat(n),
+                "}".repeat(n)
+            )
+        };
+        let stats = sparql::update(&mut g, &update(128), &UpdateOptions::default()).unwrap();
+        assert_eq!(stats.inserted, 129);
+        assert!(matches!(
+            sparql::update(&mut g, &update(129), &UpdateOptions::default()),
+            Err(Error::QuerySyntax { .. })
+        ));
+    });
+}
+
+#[test]
+fn long_texts_cost_no_stack() {
+    const N: usize = 100_000;
+    on_a_small_stack(|| {
+        let s = parse(
+            "<http://ex/a> <http://ex/p> <http://ex/b> .",
+            Format::Turtle,
+        );
+        let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let boolean = |b: bool| format!("\"{b}\"^^<http://www.w3.org/2001/XMLSchema#boolean>");
+        for (first, next, last, value) in [
+            ("1", " + 1", "", integer(N + 1)),
+            ("1", " +1", "", integer(N + 1)),
+            ("200000", " - 1", "", integer(N)),
+            ("1", " * 1", "", integer(1)),
+            ("true", " && true", "", boolean(true)),
+            ("false", " || false", "", boolean(false)),
+            ("1 IN (1", ", 0", ")", boolean(true)),
+            ("STRLEN(CONCAT('a'", ", 'a'", "))", integer(N + 1)),
+        ] {
+            let text = format!("SELECT ({first}{}{last} AS ?x) {{}}", next.repeat(N));
+            assert_eq!(select(&s, &text), [[value]], "{next}");
+        }
+        for (element, solutions) in [
+            ("{} ", 1),
+            ("OPTIONAL {} ", 1),
+            ("MINUS { <http://ex/a> ?p ?o } ", 1),
+            ("VALUES ?x { 1 } ", 1),
+            ("FILTER(true) ", 1),
+            ("{} UNION ", N + 1),
+        ] {
+            let text = format!("SELECT * {{ {} {{}} }}", element.repeat(N));
+            assert_eq!(select(&s, &text).len(), solutions, "{element}");
+        }
+        let filters = "FILTER(true) ".repeat(N);
+        let text = format!("SELECT * {{ OPTIONAL {{ ?s ?p ?o {filters} }} }}");
+        assert_eq!(select(&s, &text).len(), 1);
+        let path = "<http://ex/p>|".repeat(N);
+        for (path, solutions) in [
+            (format!("({path}<http://ex/p>)"), N + 1),
+            (format!("({path}<http://ex/p>)+"), 1),
+            (format!("!({path}<http://ex/p>)"), 0),
+        ] {
+            let text = format!("SELECT * {{ <http://ex/a> {path} ?x }}");
+            assert_eq!(select(&s, &text).len(), solutions);
+        }
+        let mut g = s.branch();
+        let text = "INSERT DATA { <http://ex/a> <http://ex/p> 1 } ; ".repeat(1_000);
+        let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+        assert_eq!((stats.operations, stats.inserted), (1_000, 1));
+    });
+}
+
+#[test]
+fn operators_bind_as_in_the_grammar() {
+    // tests/python/test_sparql.py compares generated expressions with Python.
+    let s = parse("", Format::Turtle);
+    let value = |e: &str| {
+        let rows = select(&s, &format!("SELECT ({e} AS ?x) {{}}"));
+        rows[0][0].split('"').nth(1).unwrap().to_string()
+    };
+    for (expression, expected) in [
+        ("1 - 2 - 3", "-4"),
+        ("1 - (2 - 3)", "2"),
+        ("2 + 3 * 4 - 1", "13"),
+        ("8 / 2 / 2", "2.0"),
+        ("8 / (4 / 2)", "4.0"),
+        ("(1 + 2) * 3 * 2", "18"),
+        ("1 -2 -3", "-4"),
+        ("1 +2 *3", "7"),
+        ("-(2) * -3", "6"),
+        ("1 + 2 = 3 && 4 > 3 || false && false", "true"),
+        ("(true || true) && false", "false"),
+        ("!false && 2 IN (1, 1 + 1) && 3 NOT IN (1)", "true"),
+    ] {
+        assert_eq!(value(expression), expected, "{expression}");
+    }
+    for bad in [
+        "1 = 1 = 1",
+        "1 IN (1) = true",
+        "1 IN (1) + 1",
+        "1 = 1 IN (1)",
+    ] {
+        let e = Query::parse(&format!("SELECT ({bad} AS ?x) {{}}"), None);
+        assert!(matches!(e, Err(Error::QuerySyntax { .. })), "{bad}");
+    }
+}
+
 #[test]
 fn regex_and_replace_are_xpath_functions() {
     let s = parse(

@@ -52,6 +52,7 @@ import collections
 import csv
 import datetime
 import decimal
+import fractions
 import io
 import itertools
 import json
@@ -368,6 +369,52 @@ class Queries(unittest.TestCase):
         g = cg.Graph(directed=True, multigraph=True)
         with self.assertRaises(cg.QuerySyntaxError):
             sparql.update(g, "SELECT * {}")
+
+    def test_operators_bind_as_in_the_grammar(self) -> None:
+        # Texts without a hint of their structure; Python, whose operators have the same
+        # precedence and associativity, is the oracle. Quotients terminate, so values are exact.
+        rng = random.Random(432)
+
+        def chain(part: Callable[[int], str], operators: str, depth: int, most: int = 3) -> str:
+            out = part(depth)
+            for _ in range(rng.randrange(most)):
+                out += rng.choice(operators.split()).join("  ") + part(depth)
+            return out
+
+        def product(depth: int) -> str:
+            return chain(factor, "*", depth) + rng.choice(["", "", " / 4", " / 2 / 5"])
+
+        def factor(depth: int) -> str:
+            if depth and rng.random() < 0.3:
+                return rng.choice(["", "", "-", "+"]) + f"({chain(product, '+ -', depth - 1)})"
+            return rng.choice(["", "", "", "-", "+", "- "]) + str(rng.randrange(1, 9))
+
+        def comparison(depth: int) -> str:
+            if depth and rng.random() < 0.4:
+                return rng.choice(["", "!"]) + f"({chain(conjunction, '||', depth - 1)})"
+            left, right = chain(product, "+ -", depth), chain(product, "+ -", depth)
+            return f"{left} {rng.choice(['=', '!=', '<', '<=', '>', '>='])} {right}"
+
+        def conjunction(depth: int) -> str:
+            return chain(comparison, "&&", depth)
+
+        s = _snapshot()
+        for _ in range(150):
+            number, truth = chain(product, "+ -", 3, 5), chain(conjunction, "||", 3, 4)
+            python = re.sub(r"(\d+)", r"Fraction(\1)", number), re.sub(r"(\d+)", r"Fraction(\1)", truth)
+            boolean = python[1].replace("||", "or").replace("&&", "and").replace("!(", "not (")
+            boolean = re.sub(r" = ", " == ", boolean)
+            want = eval(python[0], {"Fraction": fractions.Fraction}), eval(boolean, {"Fraction": fractions.Fraction})
+            rows = _solutions(sparql.query(s, f"SELECT ({number} AS ?n) ({truth} AS ?t) {{}}")).rows
+            n, t = (rdf.value(x or "") for x in rows[0])
+            assert isinstance(n, (int, decimal.Decimal))
+            self.assertEqual((fractions.Fraction(n), t), want, (number, truth))
+        # A sign continues a sum; comparisons do not chain, and nothing but && and || follows IN.
+        signed = sparql.query(s, "SELECT (1 -2 -3 AS ?a) (1 +2 *3 AS ?b) (2 IN (1 -2, 1 +1) AS ?c) {}")
+        self.assertEqual([rdf.value(x or "") for x in _solutions(signed).rows[0]], [-4, 7, True])
+        for bad in ("1 = 1 = 1", "1 < 2 < 3", "1 IN (1) = true", "1 = 1 IN (1)", "1 IN (1) + 1", "1 IN (1) -1"):
+            with self.assertRaises(cg.QuerySyntaxError, msg=bad):
+                sparql.query(s, f"SELECT ({bad} AS ?x) {{}}")
 
     def test_regex_and_replace(self) -> None:
         s = _snapshot()

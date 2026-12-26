@@ -21,6 +21,9 @@
 //! Without `ORDER BY` the order of solutions is still deterministic: it depends only on the
 //! query, its options and the content of the snapshot.
 //!
+//! Queries and updates may come from anywhere: a text that nests more than 128 levels is a
+//! syntax error, and what it repeats without nesting costs no stack, however long it is.
+//!
 //! ```
 //! use chronograph_core::rdf::{self, Format, ParseOptions};
 //! use chronograph_core::sparql::{self, QueryOptions};
@@ -77,6 +80,14 @@ use store::{GraphSel, Store, Tid};
 
 pub use results::{QueryResult, Solutions};
 pub use update::UpdateStats;
+
+/// The result of the functions that recurse along the nesting of a query: the error is behind a
+/// pointer, which keeps their stack frames small.
+type Boxed<T> = Result<T, Box<Error>>;
+
+fn unbox(e: Box<Error>) -> Error {
+    *e
+}
 
 /// Options of [`query`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -183,7 +194,7 @@ impl Query {
     pub fn parse(text: &str, base: Option<&str>) -> Result<Query> {
         let ast = parser::parse_query(text, base)?;
         let mut store = Store::of_snapshot(&empty_snapshot());
-        algebra::compile_with(algebra::Translator::new(&mut store), &ast)?;
+        algebra::compile_with(algebra::Translator::new(&mut store), &ast).map_err(unbox)?;
         Ok(Query { ast })
     }
 
@@ -208,7 +219,9 @@ impl Update {
         let mut store = Store::of_snapshot(&empty_snapshot());
         for op in &ops {
             if let ast::UpdateOp::Modify { pattern, .. } = op {
-                algebra::Translator::new(&mut store).group(pattern)?;
+                algebra::Translator::new(&mut store)
+                    .group(pattern)
+                    .map_err(unbox)?;
             }
         }
         Ok(Update { ops, base })
@@ -254,11 +267,11 @@ fn run_query(
     let plan = {
         let mut t = algebra::Translator::new(store);
         t.set_initial(bindings);
-        algebra::compile_with(t, q)?
+        algebra::compile_with(t, q).map_err(unbox)?
     };
     let dataset = dataset_of(plan.dataset.as_ref());
     let mut ev = Eval::new(store, plan.slots, dataset, settings);
-    let rows = ev.eval(&plan.op)?;
+    let rows = ev.eval(&plan.op).map_err(unbox)?;
     match &plan.output {
         Output::Select(columns) => {
             let mut out = Vec::with_capacity(rows.len());

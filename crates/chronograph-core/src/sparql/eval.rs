@@ -7,16 +7,21 @@
 //! reading adjacency (sorted by node ID) and edge keys (sorted); joins keep the order of their
 //! left side and, within one left solution, of their right side; groups appear in the order of
 //! their first solution.
+//!
+//! [`Eval::eval`] and the evaluation of expressions recurse along the nesting of the query (at
+//! most `parser::MAX_NESTING` levels), so what one operator does is in a function of its own:
+//! the frames on the way down stay small.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::algebra::{Agg, Atom, CExpr, Op, PTerm, PathOp, Slot};
+use super::Boxed as Result;
+use super::algebra::{Agg, Atom, CExpr, Op, PTerm, PathOp, Slot, Step};
 use super::ast::AggFunc;
 use super::expr::{Fail, Val};
 use super::store::{GraphSel, Store, Tid, UNBOUND};
-use crate::error::{Error, Result};
+use crate::error::Error;
 use crate::rdf::Literal;
 
 /// A solution: one term (or [`UNBOUND`]) per slot.
@@ -60,10 +65,10 @@ pub(crate) struct Eval<'a> {
     pub(crate) patterns: super::regex::Patterns,
 }
 
-fn limit_error(n: u64) -> Error {
-    Error::LimitExceeded(format!(
+fn limit_error(n: u64) -> Box<Error> {
+    Box::new(Error::LimitExceeded(format!(
         "the query produced more than {n} intermediate solutions (max_solutions)"
-    ))
+    )))
 }
 
 impl<'a> Eval<'a> {
@@ -122,64 +127,111 @@ impl<'a> Eval<'a> {
 
     pub(crate) fn eval(&mut self, op: &Op) -> Result<Vec<Row>> {
         let rows = match op {
-            Op::Unit => vec![self.unit()],
-            Op::Bgp(atoms) => {
-                let seed = self.unit();
-                self.bgp(atoms, seed)?
+            Op::Unit => Ok(vec![self.unit()]),
+            Op::Bgp(atoms) => self.bgp(atoms, self.unit()),
+            Op::Steps(first, steps) => self.steps(first, steps),
+            Op::Filter(fs, a) => self.filter(fs, a),
+            Op::Union(ops) => self.union(ops),
+            Op::Graph(name, inner) => self.graph(*name, inner),
+            Op::Table(slots, data) => Ok(self.table(slots, data)),
+            Op::Service(true, _) => Ok(vec![self.unit()]),
+            Op::Service(false, message) => Err(Error::InvalidArgument(message.clone()).into()),
+            Op::Group { input, keys, aggs } => {
+                self.eval(input).and_then(|r| self.group(r, keys, aggs))
             }
-            Op::Join(a, b) => {
-                let left = self.eval(a)?;
-                if let Op::Bgp(atoms) = &**b
-                    && shares_vars(&left, atoms)
-                {
-                    let mut out = Vec::new();
-                    for row in left {
-                        out.extend(self.bgp(atoms, row)?);
-                        self.check_size(out.len())?;
-                    }
-                    out
-                } else {
-                    let right = self.eval(b)?;
-                    self.join(left, &right)?
+            Op::OrderBy(a, conds) => self.eval(a).and_then(|r| self.order(r, conds)),
+            Op::Project(a, map) => self.eval(a).map(|r| self.project(&r, map)),
+            Op::Distinct(a) => self.eval(a).map(distinct),
+            Op::Slice(a, offset, limit) => self.eval(a).map(|r| slice(&r, *offset, *limit)),
+        }?;
+        self.check_size(rows.len())?;
+        Ok(rows)
+    }
+
+    fn steps(&mut self, first: &Op, steps: &[Step]) -> Result<Vec<Row>> {
+        let mut rows = self.eval(first)?;
+        for step in steps {
+            rows = self.follow(rows, step)?;
+            self.check_size(rows.len())?;
+        }
+        Ok(rows)
+    }
+
+    fn filter(&mut self, fs: &[CExpr], a: &Op) -> Result<Vec<Row>> {
+        let rows = self.eval(a)?;
+        let mut out = Vec::with_capacity(rows.len());
+        'rows: for row in rows {
+            for f in fs {
+                if !self.ebv_of(f, &row)? {
+                    continue 'rows;
                 }
             }
-            Op::LeftJoin(a, b, f) => {
-                let left = self.eval(a)?;
-                self.left_join(left, b, f.as_ref())?
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    fn union(&mut self, ops: &[Op]) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        for o in ops {
+            out.extend(self.eval(o)?);
+            self.check_size(out.len())?;
+        }
+        Ok(out)
+    }
+
+    fn table(&self, slots: &[Slot], data: &[Vec<Tid>]) -> Vec<Row> {
+        let mut out = Vec::with_capacity(data.len());
+        'rows: for d in data {
+            let mut row = self.unit();
+            for (&s, &t) in slots.iter().zip(d) {
+                // Under an EXISTS substitution, rows must agree with it.
+                let outer = self.subst.get(s).copied().unwrap_or(UNBOUND);
+                if outer.is_bound() && t.is_bound() && outer != t {
+                    continue 'rows;
+                }
+                if !outer.is_bound() {
+                    row[s] = t;
+                }
             }
-            Op::Filter(fs, a) => {
-                let rows = self.eval(a)?;
-                let mut out = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let mut keep = true;
-                    for f in fs {
-                        if !self.ebv_of(f, &row)? {
-                            keep = false;
-                            break;
-                        }
-                    }
-                    if keep {
-                        out.push(row);
-                    }
+            out.push(row);
+        }
+        out
+    }
+
+    fn project(&self, rows: &[Row], map: &[(Slot, Slot)]) -> Vec<Row> {
+        rows.iter()
+            .map(|r| {
+                let mut out = self.unit();
+                for &(from, to) in map {
+                    out[to] = r[from];
                 }
                 out
-            }
-            Op::Union(ops) => {
+            })
+            .collect()
+    }
+
+    /// The solutions `rows` after one more element of their group.
+    fn follow(&mut self, mut rows: Vec<Row>, step: &Step) -> Result<Vec<Row>> {
+        match step {
+            Step::Join(Op::Bgp(atoms)) if shares_vars(&rows, atoms) => {
                 let mut out = Vec::new();
-                for o in ops {
-                    out.extend(self.eval(o)?);
+                for row in rows {
+                    out.extend(self.bgp(atoms, row)?);
                     self.check_size(out.len())?;
                 }
-                out
+                Ok(out)
             }
-            Op::Minus(a, b) => {
-                let left = self.eval(a)?;
+            Step::Join(b) => {
                 let right = self.eval(b)?;
-                self.minus(left, &right)
+                self.join(rows, &right)
             }
-            Op::Graph(name, inner) => self.graph(*name, inner)?,
-            Op::Extend(a, items) => {
-                let mut rows = self.eval(a)?;
+            Step::LeftJoin(b, f) => self.left_join(rows, b, f.as_ref()),
+            Step::Minus(b) => {
+                let right = self.eval(b)?;
+                Ok(self.minus(rows, &right))
+            }
+            Step::Extend(items) => {
                 for row in &mut rows {
                     // BNODE(string) gives one blank node per string and solution.
                     self.bnode_labels.clear();
@@ -189,74 +241,9 @@ impl<'a> Eval<'a> {
                         }
                     }
                 }
-                rows
+                Ok(rows)
             }
-            Op::Table(slots, data) => {
-                let mut out = Vec::with_capacity(data.len());
-                'rows: for d in data {
-                    let mut row = self.unit();
-                    for (&s, &t) in slots.iter().zip(d) {
-                        // Under an EXISTS substitution, rows must agree with it.
-                        let outer = self.subst.get(s).copied().unwrap_or(UNBOUND);
-                        if outer.is_bound() && t.is_bound() && outer != t {
-                            continue 'rows;
-                        }
-                        if !outer.is_bound() {
-                            row[s] = t;
-                        }
-                    }
-                    out.push(row);
-                }
-                out
-            }
-            Op::Service(silent, message) => {
-                if *silent {
-                    vec![self.unit()]
-                } else {
-                    return Err(Error::InvalidArgument(message.clone()));
-                }
-            }
-            Op::Group { input, keys, aggs } => {
-                let rows = self.eval(input)?;
-                self.group(rows, keys, aggs)?
-            }
-            Op::OrderBy(a, conds) => {
-                let rows = self.eval(a)?;
-                self.order(rows, conds)?
-            }
-            Op::Project(a, map) => {
-                let rows = self.eval(a)?;
-                rows.into_iter()
-                    .map(|r| {
-                        let mut out = vec![UNBOUND; self.slots];
-                        for &(from, to) in map {
-                            out[to] = r[from];
-                        }
-                        out
-                    })
-                    .collect()
-            }
-            Op::Distinct(a) => {
-                let rows = self.eval(a)?;
-                let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
-                rows.into_iter()
-                    .filter(|r| seen.insert(r.clone()))
-                    .collect()
-            }
-            Op::Slice(a, offset, limit) => {
-                let rows = self.eval(a)?;
-                let start = (*offset).min(rows.len() as u64) as usize;
-                let end = match limit {
-                    Some(l) => start
-                        .saturating_add((*l).min(usize::MAX as u64) as usize)
-                        .min(rows.len()),
-                    None => rows.len(),
-                };
-                rows[start..end].to_vec()
-            }
-        };
-        self.check_size(rows.len())?;
-        Ok(rows)
+        }
     }
 
     // ----- joins -----
@@ -643,116 +630,70 @@ impl<'a> Eval<'a> {
     /// one result per triple.
     fn path_from(&mut self, start: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
         match path {
+            PathOp::Link(p) => self.link(start, *p, forward),
+            PathOp::Inverse(p) => self.path_from(start, p, !forward).map(unique),
+            PathOp::Seq(items) => self.sequence(start, items, forward),
+            PathOp::Alt(items) => self.alternatives(start, items, forward),
             PathOp::ZeroOrMore(p) => self.closure(start, p, forward, true, None),
             PathOp::OneOrMore(p) => self.closure(start, p, forward, false, None),
-            PathOp::ZeroOrOne(p) => {
+            PathOp::ZeroOrOne(p) => self.path_from(start, p, forward).map(|ends| {
                 let mut out = vec![start];
-                for e in self.step(start, p, forward)? {
-                    if !out.contains(&e) {
-                        out.push(e);
-                    }
-                }
-                Ok(out)
-            }
-            PathOp::Negated(..) => {
-                let mut pairs = Vec::new();
-                if forward {
-                    self.negated_pairs(path, Some(start), None, &mut pairs)?;
-                    Ok(pairs.into_iter().map(|(_, e)| e).collect())
-                } else {
-                    self.negated_pairs(path, None, Some(start), &mut pairs)?;
-                    Ok(pairs.into_iter().map(|(b, _)| b).collect())
-                }
-            }
-            _ => self.step(start, path, forward),
+                out.extend(ends);
+                unique(out)
+            }),
+            PathOp::Negated(..) => self.negated(start, path, forward),
         }
     }
 
-    /// One application of a path (set semantics), forward or backward.
-    fn step(&mut self, node: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
-        let graph = self.graph.clone();
-        let mut out: Vec<Tid> = Vec::new();
-        let mut seen: HashSet<Tid> = HashSet::new();
-        let mut push = |t: Tid, out: &mut Vec<Tid>| {
-            if seen.insert(t) {
-                out.push(t);
-            }
-        };
-        match path {
-            PathOp::Link(p) => {
-                let mut found = Vec::new();
-                if forward {
-                    self.store.match_quads(
-                        Some(node),
-                        Some(*p),
-                        None,
-                        &graph,
-                        &mut |_, _, _, o| {
-                            found.push(o);
-                            Ok(())
-                        },
-                    )?;
-                } else {
-                    self.store.match_quads(
-                        None,
-                        Some(*p),
-                        Some(node),
-                        &graph,
-                        &mut |_, s, _, _| {
-                            found.push(s);
-                            Ok(())
-                        },
-                    )?;
-                }
-                for t in found {
-                    push(t, &mut out);
-                }
-            }
-            PathOp::Inverse(p) => {
-                for t in self.step(node, p, !forward)? {
-                    push(t, &mut out);
-                }
-            }
-            PathOp::Seq(items) => {
-                let mut frontier = vec![node];
-                let order: Vec<&PathOp> = if forward {
-                    items.iter().collect()
-                } else {
-                    items.iter().rev().collect()
-                };
-                for item in order {
-                    let mut next = Vec::new();
-                    let mut seen_next = HashSet::new();
-                    for f in frontier {
-                        for t in self.path_from(f, item, forward)? {
-                            if seen_next.insert(t) {
-                                next.push(t);
-                            }
-                        }
-                    }
-                    frontier = next;
-                }
-                for t in frontier {
-                    push(t, &mut out);
-                }
-            }
-            PathOp::Alt(items) => {
-                for item in items {
-                    for t in self.path_from(node, item, forward)? {
-                        push(t, &mut out);
-                    }
-                }
-            }
-            PathOp::ZeroOrMore(_)
-            | PathOp::OneOrMore(_)
-            | PathOp::ZeroOrOne(_)
-            | PathOp::Negated(..) => {
-                for t in self.path_from(node, path, forward)? {
-                    push(t, &mut out);
-                }
-            }
+    fn negated(&mut self, start: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
+        let mut pairs = Vec::new();
+        if forward {
+            self.negated_pairs(path, Some(start), None, &mut pairs)?;
+            Ok(pairs.into_iter().map(|(_, e)| e).collect())
+        } else {
+            self.negated_pairs(path, None, Some(start), &mut pairs)?;
+            Ok(pairs.into_iter().map(|(b, _)| b).collect())
         }
-        Ok(out)
+    }
+
+    /// The other ends of the triples of `node` with predicate `p`.
+    fn link(&mut self, node: Tid, p: Tid, forward: bool) -> Result<Vec<Tid>> {
+        let graph = self.graph.clone();
+        let (s, o) = if forward {
+            (Some(node), None)
+        } else {
+            (None, Some(node))
+        };
+        let mut found = Vec::new();
+        self.store
+            .match_quads(s, Some(p), o, &graph, &mut |_, s, _, o| {
+                found.push(if forward { o } else { s });
+                Ok(())
+            })?;
+        Ok(unique(found))
+    }
+
+    /// A sequence inside a closure (set semantics).
+    fn sequence(&mut self, node: Tid, items: &[PathOp], forward: bool) -> Result<Vec<Tid>> {
+        let mut frontier = vec![node];
+        for k in 0..items.len() {
+            let item = &items[if forward { k } else { items.len() - 1 - k }];
+            let mut next = Vec::new();
+            for f in frontier {
+                next.extend(self.path_from(f, item, forward)?);
+            }
+            frontier = unique(next);
+        }
+        Ok(frontier)
+    }
+
+    /// An alternative inside a closure (set semantics).
+    fn alternatives(&mut self, node: Tid, items: &[PathOp], forward: bool) -> Result<Vec<Tid>> {
+        let mut out = Vec::new();
+        for item in items {
+            out.extend(self.path_from(node, item, forward)?);
+        }
+        Ok(unique(out))
     }
 
     /// The nodes reachable by one or more applications of `p` (and `start` itself when
@@ -782,7 +723,7 @@ impl<'a> Eval<'a> {
                 if !visited_from.insert(f) {
                     continue;
                 }
-                for t in self.step(f, p, forward)? {
+                for t in self.path_from(f, p, forward)? {
                     if target == Some(t) {
                         return Ok(vec![t]);
                     }
@@ -991,6 +932,30 @@ impl<'a> Eval<'a> {
         });
         Ok(keyed.into_iter().map(|(_, r)| r).collect())
     }
+}
+
+/// The items without repetitions, in the order of their first occurrence.
+fn unique(items: Vec<Tid>) -> Vec<Tid> {
+    let mut seen = HashSet::with_capacity(items.len());
+    items.into_iter().filter(|t| seen.insert(*t)).collect()
+}
+
+fn distinct(rows: Vec<Row>) -> Vec<Row> {
+    let mut seen: HashSet<Row> = HashSet::with_capacity(rows.len());
+    rows.into_iter()
+        .filter(|r| seen.insert(r.clone()))
+        .collect()
+}
+
+fn slice(rows: &[Row], offset: u64, limit: Option<u64>) -> Vec<Row> {
+    let start = offset.min(rows.len() as u64) as usize;
+    let end = match limit {
+        Some(l) => start
+            .saturating_add(l.min(usize::MAX as u64) as usize)
+            .min(rows.len()),
+        None => rows.len(),
+    };
+    rows[start..end].to_vec()
 }
 
 /// Whether some solution in `rows` binds a variable of `atoms` (so that matching them per

@@ -94,6 +94,11 @@ nor aggregates, a blank node label used in two basic graph patterns, ...); `Grap
 a snapshot that is not a directed multigraph; `InvalidValueError` for unsupported features
 (below) and for data that is not RDF.
 
+No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
+lists, collections and blank node property lists nest at most 128 levels, all counted together;
+the first delimiter beyond that is a `QuerySyntaxError`. What a text repeats side by side (the
+operands of `||` or `+`, the elements of a group, the branches of a `UNION`) has no limit.
+
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
 the snapshot's edge keys, which is kept with the snapshot for the next queries.

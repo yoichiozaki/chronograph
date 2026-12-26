@@ -17,6 +17,7 @@ use super::ast::{
 };
 use super::eval::{Dataset, Eval, Row, Settings};
 use super::store::{GraphSel, Store, Tid};
+use super::unbox;
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::graph::Graph;
@@ -250,7 +251,7 @@ fn modify(
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
     let mut store = Store::of_graph(g);
     let mut t = Translator::new(&mut store);
-    let op: Op = t.group(pattern)?;
+    let op: Op = t.group(pattern).map_err(unbox)?;
     let compile = |qs: &[QuadPattern], t: &mut Translator<'_>| -> Vec<TTriple> {
         qs.iter()
             .map(|q| TTriple {
@@ -278,7 +279,7 @@ fn modify(
         },
     };
     let mut ev = Eval::new(&mut store, slots, dataset, settings.clone());
-    let rows = ev.eval(&op)?;
+    let rows = ev.eval(&op).map_err(unbox)?;
     let deleted = instantiate(&mut ev, &rows, &del, with, fresh, false)?;
     let inserted = instantiate(&mut ev, &rows, &ins, with, fresh, true)?;
     Ok((deleted, inserted))
