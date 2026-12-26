@@ -9,6 +9,9 @@ comparisons, checked against the specification and pinned by
 
 - its eager join keeps the solutions of its right operand in a set, losing their multiplicity;
   a join with that multiplicity is registered in ``CUSTOM_EVALS``, rdflib's extension point;
+- ``?x p* ?y`` and ``?x p? ?y`` match a term that an earlier pattern binds to itself, also if the
+  active graph does not have it (18.4: such a path ranges over the nodes of the graph); another
+  entry of ``CUSTOM_EVALS`` drops these solutions;
 - zero-or-more and zero-or-one paths (``p*``, ``p?``) yield a node twice when the empty path
   and a cycle or loop both reach it (18.5 reaches each node once): queries with such paths are
   compared as sets of solutions, without them in aggregates, and ``CONSTRUCT`` (whose blank
@@ -693,7 +696,7 @@ def gen_group(rng: random.Random, depth: int = 0, variables: list[str] | None = 
         elif depth < 1 and k < 0.8:
             parts.append(f"{{ SELECT DISTINCT {gen_var(rng)} WHERE {{ {gen_group(rng, depth + 1)} }} }}")
         else:
-            parts.append(gen_triple(rng))
+            parts.append(gen_triple(rng, variables))
     return " ".join(parts + values)
 
 
@@ -920,6 +923,25 @@ def _multiset_join(ctx: Any, part: Any) -> Any:
     return _join(evalPart(ctx, part.p1), list(evalPart(ctx, part.p2)))
 
 
+def _paths_over_nodes(ctx: Any, part: Any) -> Any:
+    """rdflib's basic graph patterns without the zero-length matches of ``?x p* ?y`` and
+    ``?x p? ?y`` outside the active graph; registered like :func:`_multiset_join`."""
+    ends = [
+        (s, o)
+        for s, p, o in (part.triples if part.name == "BGP" else ())
+        if isinstance(p, rdflib.paths.MulPath)
+        and p.zero
+        and isinstance(s, rdflib.Variable)
+        and isinstance(o, rdflib.Variable)
+    ]
+    if not ends:
+        raise NotImplementedError
+    from rdflib.plugins.sparql.evaluate import evalBGP
+
+    nodes = ctx.graph.all_nodes()
+    return (c for c in evalBGP(ctx, part.triples) if all(c[s] != c[o] or c[s] in nodes for s, o in ends))
+
+
 DELETE_WHERE = re.compile(r"DELETE WHERE \{([^{}]*)\}")
 
 
@@ -930,6 +952,7 @@ class AgainstRdflib(unittest.TestCase):
     QUERIES = 700
     UPDATES = 250
     JOIN = "chronograph-multiset-join"
+    PATHS = "chronograph-paths-over-nodes"
     normalize: bool
     log_level: int
     union: bool
@@ -949,6 +972,7 @@ class AgainstRdflib(unittest.TestCase):
         cls.load_graphs = rdflib.plugins.sparql.SPARQL_LOAD_GRAPHS
         rdflib.plugins.sparql.SPARQL_LOAD_GRAPHS = False
         rdflib.plugins.sparql.CUSTOM_EVALS[cls.JOIN] = _multiset_join
+        rdflib.plugins.sparql.CUSTOM_EVALS[cls.PATHS] = _paths_over_nodes
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -956,6 +980,7 @@ class AgainstRdflib(unittest.TestCase):
         rdflib.plugins.sparql.SPARQL_DEFAULT_GRAPH_UNION = cls.union
         rdflib.plugins.sparql.SPARQL_LOAD_GRAPHS = cls.load_graphs
         rdflib.plugins.sparql.CUSTOM_EVALS.pop(cls.JOIN, None)
+        rdflib.plugins.sparql.CUSTOM_EVALS.pop(cls.PATHS, None)
         logging.getLogger("rdflib").setLevel(cls.log_level)
 
     def _dataset(self, data: str) -> Any:
@@ -1120,8 +1145,10 @@ class AgainstRdflib(unittest.TestCase):
                 ((10, 7), (7, 4)),
             ),
         ]
-        rdflib.plugins.sparql.CUSTOM_EVALS.pop(self.JOIN)
+        joined = f"SELECT * {{ VALUES ?x {{ <urn:none> }} {{ ?x <{EX}p>* ?y }} }}"
+        join, paths = (rdflib.plugins.sparql.CUSTOM_EVALS.pop(name) for name in (self.JOIN, self.PATHS))
         try:
+            self.assertEqual((len(sparql.query(s, joined)), len(self._dataset(data).query(joined))), (0, 1))  # type: ignore[arg-type]
             for text, before, expected in updates:
                 g = cg.Graph(directed=True, multigraph=True)
                 rdf.load_into(g, before, "nquads")
@@ -1136,7 +1163,7 @@ class AgainstRdflib(unittest.TestCase):
                 )
                 self.assertEqual(counts, expected, text)
         finally:
-            rdflib.plugins.sparql.CUSTOM_EVALS[self.JOIN] = _multiset_join
+            rdflib.plugins.sparql.CUSTOM_EVALS.update({self.JOIN: join, self.PATHS: paths})
 
 
 @unittest.skipIf(rdflib is None, "rdflib is not installed")

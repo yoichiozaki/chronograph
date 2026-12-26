@@ -585,14 +585,17 @@ impl<'a> Eval<'a> {
             Atom::Path(s, path, o) => {
                 let (bs, bo) = (self.resolve(row, *s), self.resolve(row, *o));
                 let pairs = self.path_pairs(bs, path, bo)?;
-                // An end bound by an earlier solution (not by the pattern or an EXISTS
-                // substitution) stands for the variable of a separately evaluated path: a
-                // zero-length match needs it to be a node of the graph.
-                let row_bound =
-                    |pos: &PTerm| matches!(pos, PTerm::Var(slot) if row[*slot].is_bound());
-                let check_zero = row_bound(s) || row_bound(o);
+                // A path from a term or to one matches the term to itself, whether it is in the
+                // graph or not; a path between two variables does so for the nodes of the graph
+                // (section 18.4), also when an earlier solution already binds one of them. An
+                // enclosing EXISTS puts terms in place of its variables.
+                let variable = |pos: &PTerm| match pos {
+                    PTerm::Var(slot) => !self.substituted(*slot).is_bound(),
+                    PTerm::Const(_) => false,
+                };
+                let of_nodes = variable(s) && variable(o) && (bs.is_some() || bo.is_some());
                 for (x, y) in pairs {
-                    if check_zero && x == y && !self.in_graph(x)? {
+                    if of_nodes && x == y && !self.in_graph(x)? {
                         continue;
                     }
                     let mut new = row.renewed();
@@ -629,20 +632,7 @@ impl<'a> Eval<'a> {
     /// Whether `t` is a subject or an object of the active graph.
     fn in_graph(&mut self, t: Tid) -> Result<bool> {
         let graph = self.graph.clone();
-        let mut found = false;
-        self.store
-            .match_quads(Some(t), None, None, &graph, &mut |_, _, _, _| {
-                found = true;
-                Ok(())
-            })?;
-        if !found {
-            self.store
-                .match_quads(None, None, Some(t), &graph, &mut |_, _, _, _| {
-                    found = true;
-                    Ok(())
-                })?;
-        }
-        Ok(found)
+        Ok(self.store.in_graph(t, &graph)?)
     }
 
     /// The `(start, end)` pairs of a path with optionally bound ends. Closures are sets: each
@@ -744,6 +734,11 @@ impl<'a> Eval<'a> {
         let mut frontier = vec![node];
         for k in 0..items.len() {
             let item = &items[if forward { k } else { items.len() - 1 - k }];
+            // The steps of a sequence meet in variables, and the next step matches only the nodes
+            // of the graph to themselves: a term outside it has taken no step so far.
+            if k == 1 && frontier.contains(&node) && !self.in_graph(node)? {
+                return Ok(Vec::new());
+            }
             let mut next = Vec::new();
             for f in frontier {
                 next.extend(self.path_from(f, item, forward)?);

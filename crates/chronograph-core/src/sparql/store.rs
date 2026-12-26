@@ -719,6 +719,35 @@ impl Store {
         Ok(ids.into_iter().map(|(_, t)| t).collect())
     }
 
+    /// Whether `t` is a subject or an object of a triple of the graphs `sel`.
+    pub(crate) fn in_graph(&mut self, t: Tid, sel: &GraphSel) -> Result<bool> {
+        if let Some(h) = t.handle() {
+            let state = &self.src.state;
+            let in_sel = |edge: (Handle, Handle)| {
+                let records = state.edge_attr_map(edge);
+                records.is_some_and(|r| r.keys().any(|key| sel.admits(split_key(key).1)))
+            };
+            for a in state.out(h) {
+                if in_sel((h, a.node)) {
+                    return Ok(true);
+                }
+            }
+            for a in state.inc(h) {
+                if in_sel((a.node, h)) {
+                    return Ok(true);
+                }
+            }
+        }
+        let mut found = false;
+        for (s, o) in [(Some(t), None), (None, Some(t))] {
+            self.match_annotations(s, None, o, sel, &mut |_, _, _, _| {
+                found = true;
+                Ok(())
+            })?;
+        }
+        Ok(found)
+    }
+
     /// The ID of a term if the store or the query already knows it, without adding it.
     pub(crate) fn find_term(&self, id: &str) -> Option<Tid> {
         self.src

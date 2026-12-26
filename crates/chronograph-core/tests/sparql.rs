@@ -205,6 +205,38 @@ fn solutions_are_multisets_and_paths_follow_the_spec() {
         ),
         [["<http://nowhere/>"]]
     );
+    // Whatever else binds the other end, or if EXISTS puts the constant there. A path between
+    // two variables matches only nodes of the graph to themselves.
+    let kept = |pattern: &str| {
+        let q = format!("PREFIX : <http://example.org/> SELECT * {{ {pattern} }}");
+        select(&s, &q).len()
+    };
+    for (path, values, solutions) in [
+        ("<urn:z> :p* ?x", "<urn:z>", 1),
+        ("<urn:z> :p? ?x", "<urn:z>", 1),
+        ("?x :p* <urn:z>", "<urn:z>", 1),
+        ("?x :p? <urn:z>", "<urn:z>", 1),
+        ("<urn:z> (:p|:q)* ?x", "<urn:z> :a UNDEF", 2),
+        ("7 (:p/:q)* ?x", "7", 1),
+        ("?x :p* ?x", "<urn:z> :a", 1),
+        ("?x :p* ?y", "<urn:z>", 0),
+        ("?y :p? ?x", "<urn:z> :a", 2),
+        // One step at least: the sequence meets in a variable, which <urn:z> is not a value of.
+        ("<urn:z> (:p?/:q?)+ ?x", "<urn:z>", 0),
+        ("?x (:p?/:q?/:r?)+ <urn:z>", "<urn:z>", 0),
+        ("<urn:z> (:p?/:q?)* ?x", "<urn:z>", 1),
+        (":a (:p?/:q?)+ ?x", ":a :d", 2),
+    ] {
+        let values = format!("VALUES ?x {{ {values} }}");
+        assert_eq!(kept(&format!("{values} {path}")), solutions, "{path}");
+        assert_eq!(kept(&format!("{path} {values}")), solutions, "{path}");
+        assert_eq!(kept(&format!("{{ {path} }} {values}")), solutions, "{path}");
+    }
+    let missing = "VALUES ?x { <urn:z> } FILTER EXISTS";
+    assert_eq!(kept(&format!("{missing} {{ ?x :p* ?y }}")), 1);
+    assert_eq!(kept(&format!("{missing} {{ ?y :p? ?x }}")), 1);
+    assert_eq!(kept(&format!("{missing} {{ ?x :p+ ?y }}")), 0);
+    assert_eq!(kept(&format!("{missing} {{ ?x (:p?/:q?)+ ?y }}")), 0);
     // Negated property sets, forward and inverse.
     assert_eq!(
         select(
