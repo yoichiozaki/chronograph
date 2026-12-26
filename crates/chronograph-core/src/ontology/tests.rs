@@ -4,8 +4,12 @@
 use std::time::{Duration, Instant};
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
+use crate::rdf::mapping::edge_key;
+use crate::rdf::{Graphs, RdfView};
 
 pub(crate) const EX: &str = "http://ex/";
 const NNI: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
@@ -1180,6 +1184,37 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
 }
 
 #[test]
+fn unsatisfiable_classes_are_those_with_a_derivation() {
+    let bottom = id("owl:Nothing");
+    let s = snapshot(
+        &[
+            (":X", "owl:equivalentClass", "owl:Nothing"),
+            (":Y", "rdfs:subClassOf", ":X"),
+            (":Z", "rdfs:subClassOf", ":W"),
+        ],
+        &[],
+    );
+    for profile in [Profile::OwlRl, Profile::Rdfs] {
+        let r = reason(&s, profile);
+        let owl = profile == Profile::OwlRl;
+        for (class, empty) in [
+            (bottom.clone(), owl),
+            (id(":X"), owl),
+            (id(":Y"), owl),
+            (id(":Z"), false),
+            (id(":unknown"), false),
+        ] {
+            assert_eq!(r.is_unsatisfiable(&class), empty, "{class}");
+            let proof = r.explain_unsatisfiable(&class).unwrap();
+            assert_eq!(proof.is_some(), empty, "{class}");
+        }
+        // The list leaves out owl:Nothing, which is empty by definition.
+        let listed: &[String] = if owl { &[id(":X"), id(":Y")] } else { &[] };
+        assert_eq!(r.unsatisfiable_classes(), listed);
+    }
+}
+
+#[test]
 fn equivalent_classes_group_mutual_subclasses() {
     let s = snapshot(
         &[
@@ -1402,6 +1437,10 @@ fn put(g: &mut Graph, s: &str, p: &str, o: &str) -> bool {
 /// Every relation of the reasoners' Datalog indexes is equal.
 fn assert_same(x: &Reasoner, y: &Reasoner, what: &str) {
     assert_eq!(x.version_id(), y.version_id(), "{what}");
+    assert_same_facts(x, y, what);
+}
+
+fn assert_same_facts(x: &Reasoner, y: &Reasoner, what: &str) {
     for (name, _) in y.datalog().relations() {
         assert_eq!(
             x.datalog().relation(&name).unwrap(),
@@ -1473,6 +1512,140 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
 }
 
+/// The names of the graphs in the tests of selections (`None` is the default graph).
+fn graph_name(i: usize) -> Option<String> {
+    [None, Some(id(":g1")), Some(id(":g2")), Some("_:g3".into())][i].clone()
+}
+
+fn selection(graphs: &[usize]) -> Graphs {
+    let names: Vec<_> = graphs.iter().map(|&i| graph_name(i)).collect();
+    Graphs::union(names.iter().map(Option::as_deref)).unwrap()
+}
+
+#[test]
+fn selected_graphs_are_reasoned_over_as_one_graph() {
+    let selections: [&[usize]; 6] = [&[0], &[1], &[3], &[2, 0], &[1, 2, 3], &[0, 1, 2, 3]];
+    let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+    let key = |i: usize, p: &str| edge_key(p, graph_name(i).as_deref());
+    let mut modes = [[0u32; 2]; 2];
+    for seed in 0..8u64 {
+        let profile = [Profile::OwlRl, Profile::Rdfs][usize::from(seed % 4 == 3)];
+        let mut rng = Rng::new(451 + seed);
+        let mut model: Vec<(usize, String, String, String)> = Vec::new();
+        let mut tip = Graph::new_multi(true).commit("root");
+        let mut reasoners = selections.map(|graphs| {
+            policies.map(|policy| {
+                let options = DatalogOptions::new().with_policy(policy);
+                Reasoner::build_on(&tip, &selection(graphs), profile, options).unwrap()
+            })
+        });
+        for step in 0..8 {
+            let mut g = tip.branch();
+            for _ in 0..if step == 0 { 60 } else { 1 + rng.below(4) } {
+                if step == 0 || rng.below(10) < 6 {
+                    let (s, p, o) = random_triple(&mut rng);
+                    let i = rng.below(4) as usize;
+                    if put(&mut g, &s, &key(i, &p), &o) {
+                        model.push((i, s, p, o));
+                    }
+                } else if !model.is_empty() {
+                    let at = rng.below(model.len() as u64) as usize;
+                    let (i, s, p, o) = model.swap_remove(at);
+                    g.remove_parallel_edge(&s, &o, &key(i, &p)).unwrap();
+                }
+            }
+            tip = g.commit("step");
+            for (graphs, reasoners) in selections.iter().zip(&mut reasoners) {
+                // The same triples as the default graph of another snapshot.
+                let mut one = Graph::new_multi(true);
+                for (_, s, p, o) in model.iter().filter(|t| graphs.contains(&t.0)) {
+                    put(&mut one, s, p, o);
+                }
+                let one = reason(&one.commit(""), profile);
+                for (r, modes) in reasoners.iter_mut().zip(&mut modes) {
+                    *r = r.at(&tip).unwrap();
+                    let what = format!("seed {seed} step {step} {:?} {:?}", r.graphs(), r.policy());
+                    assert_same_facts(r, &one, &what);
+                    assert_eq!(r.inferred(), one.inferred(), "{what}");
+                    modes[usize::from(r.mode() == UpdateMode::Rebuild)] += 1;
+                }
+            }
+        }
+        // What is inferred goes to the graph that is read, or to the one that is given.
+        for (graphs, [r, _]) in selections.iter().zip(&reasoners) {
+            let one = graphs.len() == 1;
+            assert_eq!(r.materialize("").is_ok(), one, "{graphs:?}");
+            for target in 0..4 {
+                let name = graph_name(target);
+                let m = r.materialize_into(name.as_deref(), "inferred").unwrap();
+                if one && graphs.contains(&target) {
+                    let same = r.materialize("inferred").unwrap();
+                    assert_eq!(same.content_digest(), m.content_digest());
+                }
+                let (before, after) = (RdfView::new(&tip).unwrap(), RdfView::new(&m).unwrap());
+                let mut expected = before.quads().len();
+                for (s, p, o) in r.inferred() {
+                    let given = before.annotations(&s, &p, &o, name.as_deref());
+                    expected += usize::from(given.is_none());
+                    let now = after.annotations(&s, &p, &o, name.as_deref()).unwrap();
+                    assert_eq!(now.is_empty(), given.is_some());
+                }
+                assert_eq!(after.quads().len(), expected);
+                if graphs.contains(&target) {
+                    assert!(r.at(&m).unwrap().inferred().is_empty());
+                }
+            }
+        }
+    }
+    let [dynamic, conservative] = modes;
+    assert!(
+        dynamic[0] > 200 && conservative[0] > 50 && conservative[1] > 50,
+        "{modes:?}"
+    );
+}
+
+#[test]
+fn commits_to_other_graphs_change_nothing() {
+    let mut g = Graph::new_multi(true);
+    put(
+        &mut g,
+        &id(":A"),
+        &edge_key(&id("rdfs:subClassOf"), Some("urn:onto")),
+        &id(":B"),
+    );
+    put(&mut g, &id(":x"), &id("rdf:type"), &id(":A"));
+    let v1 = g.commit("v1");
+    let onto = Graphs::named("urn:onto").unwrap();
+    let r = Reasoner::build_on(&v1, &onto, Profile::OwlRl, DatalogOptions::new()).unwrap();
+    assert!(r.is_subclass(&id(":A"), &id(":B")));
+    assert!(!holds(&r, (":x", "rdf:type", ":A")));
+    // Not even a removal, under the conservative policy.
+    g.remove_parallel_edge(&id(":x"), &id(":A"), &id("rdf:type"))
+        .unwrap();
+    put(&mut g, &id(":B"), &id("rdfs:subClassOf"), &id(":C"));
+    let r = r.at(&g.commit("v2")).unwrap();
+    assert_eq!(
+        (r.mode(), r.stats().changed_facts),
+        (UpdateMode::Incremental, 0)
+    );
+    assert!(!r.is_subclass(&id(":A"), &id(":C")));
+    // A graph that no version had so far.
+    let later = Graphs::union([Some("urn:onto"), Some("urn:later")]).unwrap();
+    let r = Reasoner::build_on(r.snapshot(), &later, Profile::OwlRl, DatalogOptions::new());
+    let mut g = r.as_ref().unwrap().snapshot().branch();
+    put(
+        &mut g,
+        &id(":B"),
+        &edge_key(&id("rdfs:subClassOf"), Some("urn:later")),
+        &id(":C"),
+    );
+    let r = r.unwrap().at(&g.commit("v3")).unwrap();
+    assert!(r.mode() == UpdateMode::Incremental && r.is_subclass(&id(":A"), &id(":C")));
+    let e = r.materialize("").unwrap_err();
+    assert!(e.to_string().contains("several graphs"), "{e}");
+    assert!(r.materialize_into(Some("no graph"), "").is_err());
+}
+
 #[test]
 fn moves_are_checked_and_leave_the_reasoner_unchanged() {
     let s = snapshot(&[(":A", "rdfs:subClassOf", ":B")], &[]);
@@ -1534,6 +1707,50 @@ fn labelled(classes: &[(&str, &str)], edges: &[(&str, &str)], props: &[(&str, &s
         add(&mut g, p, "rdfs:label", &format!("\"{label}\""));
     }
     g.commit("")
+}
+
+#[test]
+fn lexical_scores_follow_their_definition() {
+    let score = |x: &str, y: &str| {
+        let (a, b) = (
+            labelled(&[(":a", x)], &[], &[]),
+            labelled(&[(":b", y)], &[], &[]),
+        );
+        let options = AlignOptions::new()
+            .with_threshold(0.0)
+            .with_structural(false);
+        let found = align(&a, &b, &options).unwrap();
+        (found[0].confidence, found[0].matcher.clone())
+    };
+    // A token of both names weighs 1/√2, a token of one name 1.
+    let half = 0.5f64.sqrt();
+    for (x, y, expected, matcher) in [
+        ("Red Car", "blue car", half / (1.0 + half), "lexical"),
+        // One direction is 1, the other the weight of the shared tokens.
+        (
+            "Red Car",
+            "Car",
+            (1.0 + half / (1.0 + half)) / 2.0,
+            "lexical",
+        ),
+        // A typo matches with its ISUB similarity, weighted like a token of one name.
+        (
+            "Debezi Car",
+            "Debeiz Car",
+            (isub("debezi", "debeiz") + half) / (1.0 + half),
+            "lexical",
+        ),
+        // Stop words are no tokens; whole names are compared only if nothing else is left.
+        ("The Car of the Year", "Car, Year", 1.0, "lexical"),
+        ("Of the", "Of them", isub("of the", "of them"), "lexical"),
+        ("Red Car", "redCar", 1.0, "label"),
+    ] {
+        let (confidence, found) = score(x, y);
+        assert!(
+            (confidence - expected).abs() < 1e-12 && found == matcher,
+            "{x} / {y}: {confidence} ({found}), not {expected}"
+        );
+    }
 }
 
 #[test]
@@ -1626,6 +1843,67 @@ fn alignment_uses_synonyms_structure_and_properties() {
     assert!(lexical.iter().all(|c| c.matcher != "structural"));
     let none = align(&a, &b, &AlignOptions::new().with_properties(false)).unwrap();
     assert!(none.iter().all(|c| c.kind == EntityKind::Class));
+}
+
+#[test]
+fn names_that_are_nodes_count_like_literals() {
+    use crate::rdf::{Format, ParseOptions, load_into};
+    let load = |g: &mut Graph, doc: &str| {
+        let doc = format!(
+            "PREFIX a: <http://a/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+             PREFIX xl: <http://www.w3.org/2008/05/skos-xl#>
+             PREFIX obo: <http://www.geneontology.org/formats/oboInOwl#> {doc}"
+        );
+        load_into(g, &doc, Format::Turtle, &ParseOptions::default()).unwrap();
+    };
+    let nodes = [
+        "a:1 a owl:Class ; obo:hasRelatedSynonym a:g . a:g rdfs:label \"myocardium\" .",
+        "a:2 a owl:Class ; obo:hasExactSynonym [ rdfs:label \"femur\" ] .",
+        "a:3 a owl:Class ; xl:prefLabel a:l . a:l a xl:Label ; xl:literalForm \"skull\"@en .",
+        "a:4 a owl:Class ; xl:altLabel [ xl:literalForm \"thorax\"@en ] .",
+        "a:5 a owl:Class ; xl:hiddenLabel [ xl:literalForm \"kidney\"@en ] .",
+        // No names: a node without a text, and the text of another property's node.
+        "a:1 obo:hasSynonym a:silent ; obo:hasDefinition [ rdfs:label \"Femur\" ] .",
+    ];
+    let literals = "a:1 a owl:Class ; obo:hasRelatedSynonym \"myocardium\" .
+         a:2 a owl:Class ; obo:hasExactSynonym \"femur\" .
+         a:3 a owl:Class ; skos:prefLabel \"skull\"@en .
+         a:4 a owl:Class ; skos:altLabel \"thorax\"@en .
+         a:5 a owl:Class ; skos:altLabel \"kidney\"@en .";
+    let of = |docs: &[&str]| {
+        // Each document adds to the ones before, so their order is that of the insertions.
+        let mut g = Graph::new_multi(true);
+        for n in 1..=docs.len() {
+            load(&mut g, &docs[..n].join("\n"));
+        }
+        g.commit("")
+    };
+    let reversed: Vec<&str> = nodes.iter().rev().copied().collect();
+    let b = labelled(
+        &[
+            (":1", "Myocardium"),
+            (":2", "Femur"),
+            (":3", "Skull"),
+            (":4", "Thorax"),
+            (":5", "Kidney"),
+        ],
+        &[],
+        &[],
+    );
+    for structural in [true, false] {
+        let options = AlignOptions::new().with_structural(structural);
+        let expected = align(&of(&[literals]), &b, &options).unwrap();
+        let matchers: Vec<&str> = expected.iter().map(|c| c.matcher.as_str()).collect();
+        assert_eq!(
+            matchers,
+            ["synonym", "synonym", "label", "synonym", "synonym"]
+        );
+        for docs in [&nodes[..], &reversed] {
+            assert_eq!(align(&of(docs), &b, &options).unwrap(), expected);
+        }
+    }
 }
 
 #[test]
@@ -2146,6 +2424,321 @@ fn integration_records_provenance_and_builds_a_taxonomy() {
         &id(":b/Kitty"),
         None
     ));
+}
+
+/// Unions and intersections, a list in an anonymous class, and lists that name no class.
+fn set_axioms(ns: &str) -> Snapshot {
+    let doc = format!(
+        "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         PREFIX : <{EX}{ns}/>
+         :Animal owl:unionOf ( :Cat :Dog ) .
+         :Pet owl:intersectionOf ( :Animal :Tame ) .
+         :Bird rdfs:subClassOf [ owl:unionOf ( :Flying [ owl:intersectionOf ( :Running :Big ) ] ) ] .
+         :Season owl:oneOf ( :Winter :Summer ) .
+         [] a owl:AllDifferent ; owl:distinctMembers ( :Ann :Bob ) .
+         [] a owl:AllDisjointClasses ; owl:members ( :Fish :Fowl ) .
+         :uncle owl:propertyChainAxiom ( :parent :brother ) .
+         :Empty owl:unionOf () .
+         :Open owl:unionOf [ rdf:first :Lost ] .
+         :Loop owl:intersectionOf _:l . _:l rdf:first :Round ; rdf:rest _:l .
+         :Mixed owl:unionOf ( owl:Thing \"text\" ) ."
+    );
+    let options = crate::rdf::ParseOptions::default();
+    crate::rdf::parse(&doc, crate::rdf::Format::Turtle, &options, "").unwrap()
+}
+
+#[test]
+fn union_and_intersection_axioms_name_classes() {
+    let (a, b) = (set_axioms("a"), set_axioms("b"));
+    let named = [
+        "Animal", "Big", "Bird", "Cat", "Dog", "Flying", "Mixed", "Pet", "Running", "Tame",
+    ];
+    let of =
+        |ns: &str| -> Vec<String> { named.iter().map(|c| id(&format!(":{ns}/{c}"))).collect() };
+    // The reasoner finds the same classes, owl:Thing and owl:Nothing aside.
+    let mut classes = reason(&a, Profile::OwlRl).classes();
+    classes.retain(|c| !c.starts_with(OWL));
+    assert_eq!(classes, of("a"));
+    let found = align(&a, &b, &AlignOptions::new()).unwrap();
+    let pairs: Vec<_> = found
+        .iter()
+        .map(|c| (c.source.clone(), c.target.clone(), c.confidence))
+        .collect();
+    let expected = of("a").into_iter().zip(of("b")).map(|(x, y)| (x, y, 1.0));
+    assert_eq!(pairs, expected.collect::<Vec<_>>());
+    // Every class counts for the ontology it comes from, and every merged group for both.
+    let sources = |i: &Integration| -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for n in i.taxonomy.nodes() {
+            let sides = i.taxonomy.node_attr(&n, "ontologies").unwrap().unwrap();
+            *out.entry(format!("{sides:?}")).or_default() += 1;
+        }
+        out
+    };
+    let apart = integrate(&a, &b, &[], &IntegrateOptions::new()).unwrap();
+    assert_eq!(apart.report.classes, 20);
+    assert_eq!(
+        sources(&apart).into_values().collect::<Vec<_>>(),
+        vec![10, 10]
+    );
+    let merged = integrate(&a, &b, &found, &IntegrateOptions::new()).unwrap();
+    assert_eq!(
+        (merged.report.groups, merged.report.merged_groups),
+        (10, 10)
+    );
+    assert_eq!(sources(&merged).into_values().collect::<Vec<_>>(), vec![10]);
+}
+
+#[test]
+fn classes_that_only_the_reasoner_finds_have_a_source() {
+    // A property under rdfs:subClassOf makes classes of the terms it relates.
+    let a = snapshot(
+        &[
+            (":isA", "rdfs:subPropertyOf", "rdfs:subClassOf"),
+            (":Cat", ":isA", ":Animal"),
+        ],
+        &[],
+    );
+    let b = classes(&[":Beast"], &[], &[]);
+    let mut under = eq(":Animal", ":Beast", 1.0);
+    under.relation = Relation::Subsumed;
+    let out = integrate(&a, &b, &[under], &IntegrateOptions::new()).unwrap();
+    let side = |c: &str| {
+        let list = out.taxonomy.node_attr(&id(c), "ontologies").unwrap();
+        format!("{:?}", list.unwrap())
+    };
+    let one = |x: &str| format!("{:?}", Value::List(vec![Value::Str(x.into())].into()));
+    assert_eq!(side(":Cat"), one("a"));
+    assert_eq!(side(":Animal"), one("a"));
+    assert_eq!(side(":Beast"), one("b"));
+    // Cat and Animal are below Beast.
+    assert_eq!(out.report.cross_subsumptions, 2);
+}
+
+#[test]
+fn correspondences_that_share_a_triple_keep_their_evidence() {
+    // The same IRIs are a class and a property, so a pair has two correspondences, which are one
+    // SKOS triple but two OWL axioms.
+    let punned = |c: &str| snapshot(&[(c, "rdf:type", "owl:Class"), (c, "rdfs:domain", c)], &[]);
+    let (a, b) = (punned(":X"), punned(":Y"));
+    let class = eq(":X", ":Y", 0.9);
+    for relation in [Relation::Equivalent, Relation::Subsumed, Relation::Subsumes] {
+        for (confidence, matcher) in [(0.9, "test"), (0.8, "test"), (0.9, "other")] {
+            let mut class = class.clone();
+            class.relation = relation;
+            let mut property = class.clone();
+            property.kind = EntityKind::Property;
+            (property.confidence, property.matcher) = (confidence, matcher.into());
+            let given = [class.clone(), property.clone()];
+            for vocabulary in [Vocabulary::Owl, Vocabulary::Skos] {
+                let options = IntegrateOptions::new().with_vocabulary(vocabulary);
+                let out = integrate(&a, &b, &given, &options);
+                let same = (class.confidence, &class.matcher) == (confidence, &property.matcher);
+                if vocabulary == Vocabulary::Skos && !same {
+                    let e = out.unwrap_err().to_string();
+                    let both = format!("({class} and {property})");
+                    assert!(e.contains("different evidence") && e.contains(&both), "{e}");
+                    continue;
+                }
+                // Every correspondence finds its evidence on its triple, and the report counts
+                // the triples.
+                let out = out.unwrap();
+                let view = crate::rdf::RdfView::new(&out.snapshot).unwrap();
+                for c in &given {
+                    let (s, p, o) = c.triple(vocabulary);
+                    let attrs = view.annotations(&s, &p, &o, None).expect("written");
+                    assert_eq!(attrs.get("confidence"), Some(&Value::Float(c.confidence)));
+                    assert_eq!(
+                        attrs.get("matcher"),
+                        Some(&Value::Str(c.matcher.as_str().into()))
+                    );
+                }
+                let annotated = view
+                    .quads()
+                    .iter()
+                    .filter(|q| !q.annotations().is_empty())
+                    .count();
+                assert_eq!(out.report.written, annotated);
+                assert_eq!(annotated, if vocabulary == Vocabulary::Owl { 2 } else { 1 });
+                // What an ontology asserts already is not written, whatever its evidence.
+                let mut other = property.clone();
+                other.confidence = 0.1;
+                let again = [class.clone(), other];
+                let again = integrate(&out.snapshot, &b, &again, &options).unwrap();
+                assert_eq!(
+                    (again.report.written, again.report.already_asserted),
+                    (0, 2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn integration_reasons_within_the_limits_of_its_options() {
+    let a = classes(&[":A", ":B"], &[], &[(":A", ":B")]);
+    let b = classes(&[":Z"], &[], &[]);
+    let limits = |o: RepairOptions| {
+        let options = IntegrateOptions::new()
+            .with_repair_options(o)
+            .with_repair(false);
+        integrate(&a, &b, &[eq(":A", ":Z", 1.0)], &options)
+    };
+    assert!(limits(RepairOptions::new()).is_ok());
+    for tight in [
+        RepairOptions::new().with_max_facts(10),
+        RepairOptions::new().with_max_work(10),
+    ] {
+        assert!(matches!(limits(tight), Err(crate::Error::LimitExceeded(_))));
+    }
+}
+
+fn blank_nodes(s: &Snapshot) -> usize {
+    crate::rdf::to_dataset(s).unwrap().blank_node_count()
+}
+
+#[test]
+fn blank_nodes_of_two_ontologies_stay_apart() {
+    let turtle = |doc: &str| {
+        let doc = format!("PREFIX : <{EX}> PREFIX owl: <{OWL}> {doc}");
+        let options = crate::rdf::ParseOptions::default();
+        crate::rdf::parse(&doc, crate::rdf::Format::Turtle, &options, "").unwrap()
+    };
+    // Two documents about somebody: two persons.
+    let a = turtle("[ a :Person ] . :Cat a owl:Class .");
+    let b = turtle("[ a :Person ] . :Dog a owl:Class .");
+    let out = integrate(&a, &b, &[], &IntegrateOptions::new()).unwrap();
+    assert_eq!((out.report.triples, blank_nodes(&out.snapshot)), (4, 2));
+    // The same label for a cat and a dog.
+    let a = snapshot(
+        &[
+            (":Cat", "owl:disjointWith", ":Dog"),
+            ("_:x", "rdf:type", ":Cat"),
+        ],
+        &[],
+    );
+    let b = snapshot(&[("_:x", "rdf:type", ":Dog")], &[]);
+    let out = integrate(&a, &b, &[], &IntegrateOptions::new()).unwrap();
+    assert_eq!(out.report.inconsistencies, 0);
+    assert!(holds(
+        &reason(&out.snapshot, Profile::OwlRl),
+        ("_:xx1", "rdf:type", ":Dog")
+    ));
+    // The same label for two anonymous superclasses: they conflict only through the alignment,
+    // and the conflict names the nodes of the integrated snapshot.
+    let a = snapshot(
+        &[
+            (":A", "rdfs:subClassOf", "_:x"),
+            ("_:x", "rdfs:subClassOf", ":P"),
+        ],
+        &[],
+    );
+    let b = snapshot(
+        &[
+            (":B", "rdfs:subClassOf", "_:x"),
+            ("_:x", "rdfs:subClassOf", ":Q"),
+            (":P", "owl:disjointWith", ":Q"),
+        ],
+        &[],
+    );
+    let same = [eq(":A", ":B", 1.0)];
+    let fix = repair(&a, &b, &same, &RepairOptions::new()).unwrap();
+    assert!(fix.preexisting.is_empty());
+    assert_eq!(fix.unsatisfiable, [id(":A"), id(":B")]);
+    let options = IntegrateOptions::new().with_repair(false);
+    let integrated = integrate(&a, &b, &same, &options).unwrap().snapshot;
+    let view = crate::rdf::RdfView::new(&integrated).unwrap();
+    let mut blank = BTreeSet::new();
+    for step in &fix.conflicts[0].explanation {
+        if step.kind == ExplanationKind::Asserted {
+            let [s, p, o] = &step.fact[..] else {
+                panic!("{step:?}")
+            };
+            assert!(view.contains(s, p, o, None), "{step:?}");
+            blank.extend([s, o].into_iter().filter(|n| n.starts_with("_:")).cloned());
+        }
+    }
+    assert_eq!(blank, BTreeSet::from(["_:x".into(), "_:xx1".into()]));
+    // Labels that look like those of new nodes stay apart as well.
+    let hash = format!("_:b{}", "0123456789abcdef".repeat(2));
+    let labels = ["", "x0", "x1", "x01", "x1_1", "_1", "_01", "x", "_"].map(|l| hash.clone() + l);
+    let labels = [
+        labels.to_vec(),
+        ["_:x", "_:xx1", "_:xx2"].map(String::from).into(),
+    ]
+    .concat();
+    let types: Vec<_> = labels.iter().map(|l| (&**l, "rdf:type", ":P")).collect();
+    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]), "");
+    assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
+}
+
+/// Statements that share few forms, so that documents of them have many isomorphic parts; every
+/// blank node label starts with `scope`.
+fn random_document(rng: &mut Rng, scope: &str, statements: usize) -> String {
+    let forms = [
+        "_:N a :Person .",
+        "_:N a :Person ; :knows _:Nb . _:Nb :knows _:N .",
+        "_:N a :Person {| :since 1 |} .",
+        ":Cat :eats ( :Fish _:N ) .",
+        ":Cat :says <<( _:N :is :Tame )>> .",
+        "_:N { :Cat :eats :Fish }",
+        "_:N { _:N :knows :Cat }",
+        ":Cat :eats :Fish .",
+        "_:N :knows <<( :Cat :says <<( _:Nb :is _:N )>> )>> .",
+    ];
+    let mut out = format!("PREFIX : <{EX}>\n");
+    for i in 0..statements {
+        let form = forms[rng.below(forms.len() as u64) as usize];
+        out += &form.replace("_:N", &format!("_:{scope}{i}"));
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn unions_are_rdf_merges() {
+    use crate::rdf::{Format, ParseOptions, load_into, parse_dataset, to_dataset};
+    let mut rng = Rng::new(436);
+    let options = ParseOptions::default();
+    let mut relabelled = 0;
+    for round in 0..100 {
+        let [core, x, y] = ["c", "a", "b"].map(|scope| {
+            let n = rng.below(12) as usize;
+            random_document(&mut rng, scope, n)
+        });
+        // In a lineage of their own, or on branches of a version with a common part.
+        let common = round % 2 == 0;
+        let core = if common { core } else { String::new() };
+        let mut root = Graph::new_multi(true);
+        load_into(&mut root, &core, Format::TriG, &options).unwrap();
+        let root = root.commit("core");
+        let version = |doc: &str| {
+            let mut g = if common {
+                root.branch()
+            } else {
+                Graph::new_multi(true)
+            };
+            load_into(&mut g, &format!("{core}{doc}"), Format::TriG, &options).unwrap();
+            g.commit("")
+        };
+        let (a, b) = (version(&x), version(&y));
+        let merged = super::integrate::union(&a, &b, "").unwrap();
+        // The documents have no label in common, so together they are their RDF merge.
+        let expected = parse_dataset(&format!("{core}{x}{y}"), Format::TriG, None).unwrap();
+        let actual = to_dataset(&merged).unwrap();
+        let same = actual.is_isomorphic(&expected, &Default::default());
+        assert!(same.unwrap(), "{core}\n{x}\n{y}\n{}", actual.to_nquads());
+        assert_eq!(actual.blank_node_count(), expected.blank_node_count());
+        // The labels are those of a parsed snapshot, and nothing of `a` changed.
+        let again = crate::rdf::from_dataset(&actual, None, "").unwrap();
+        assert_eq!(again.content_digest(), merged.content_digest());
+        let change = crate::diff(&a, &merged).unwrap();
+        assert!(change.removed_nodes.is_empty() && change.removed_edges.is_empty());
+        relabelled += crate::rdf::mapping::standardize_apart(&a, &b).len();
+    }
+    assert!(relabelled > 100, "{relabelled}");
 }
 
 #[test]

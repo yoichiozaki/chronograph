@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::datalog::DatalogOptions;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::rdf::RdfView;
 use crate::sssp::UpdatePolicy;
 
 use super::Profile;
@@ -109,6 +110,25 @@ impl RepairOptions {
         self.profile = profile;
         self
     }
+
+    /// Sets the limit of facts of each reasoning.
+    pub fn with_max_facts(mut self, facts: u64) -> Self {
+        self.max_facts = facts;
+        self
+    }
+
+    /// Sets the limit of work units of each reasoning.
+    pub fn with_max_work(mut self, work: u64) -> Self {
+        self.max_work = work;
+        self
+    }
+
+    /// The limits of a reasoner.
+    pub(crate) fn datalog(&self) -> DatalogOptions {
+        DatalogOptions::new()
+            .with_max_facts(self.max_facts)
+            .with_max_work(self.max_work)
+    }
 }
 
 /// A set of correspondences that makes a class unsatisfiable, and the derivation.
@@ -182,7 +202,8 @@ impl Repair {
     }
 }
 
-type TripleIds = (String, String, String);
+/// The node IDs of a triple.
+pub(crate) type TripleIds = (String, String, String);
 
 /// Reasoning over the ontologies plus a subset of the alignment's triples.
 struct Session {
@@ -417,12 +438,12 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
 /// (`owl:equivalentClass`, `rdfs:subClassOf`, their property counterparts); a correspondence
 /// whose axiom the ontologies already assert is never removed.
 ///
-/// The two ontologies and the alignment's triples are reasoned over together (the class-level
-/// rules of the [`Reasoner`] decide unsatisfiability). A class that the ontologies alone leave
-/// satisfiable but the alignment makes unsatisfiable has a derivation of `unsat` whose asserted
-/// premises include some correspondences: a **conflict**, minimized by dropping its
-/// correspondences one at a time while the class stays unsatisfiable. Every repair must remove
-/// at least one correspondence of every conflict.
+/// The two ontologies, merged as by [`super::integrate`], and the alignment's triples are
+/// reasoned over together (the class-level rules of the [`Reasoner`] decide unsatisfiability). A
+/// class that the ontologies alone leave satisfiable but the alignment makes unsatisfiable has a
+/// derivation of `unsat` whose asserted premises include some correspondences: a **conflict**,
+/// minimized by dropping its correspondences one at a time while the class stays unsatisfiable.
+/// Every repair must remove at least one correspondence of every conflict.
 ///
 /// * **Greedy** (in the style of ALCOMO and LogMap): correspondences are added in order of
 ///   decreasing confidence (ties by their order), each kept only if it makes no new class
@@ -446,10 +467,7 @@ pub fn repair(
 ) -> Result<Repair> {
     let alignment = check_alignment(alignment)?;
     let base = union(a, b, "ontologies")?;
-    let datalog = DatalogOptions::new()
-        .with_policy(UpdatePolicy::Conservative)
-        .with_max_facts(options.max_facts)
-        .with_max_work(options.max_work);
+    let datalog = options.datalog().with_policy(UpdatePolicy::Conservative);
     let r0 = Reasoner::build_with(&base, options.profile, datalog)?;
     let preexisting: BTreeSet<String> = r0.unsatisfiable_classes().into_iter().collect();
     let triples: Vec<TripleIds> = alignment
@@ -458,8 +476,9 @@ pub fn repair(
         .collect();
     let mut owner = HashMap::new();
     let mut removable = Vec::new();
+    let view = RdfView::new(&base)?;
     for (i, t) in triples.iter().enumerate() {
-        if !r0.snapshot_asserts(t) {
+        if !r0.asserts(&view, t) {
             owner.insert(t.clone(), i);
             removable.push(i);
         }
@@ -650,13 +669,4 @@ fn greedy(s: &mut Session, weight: &[u64]) -> Result<(Vec<usize>, Vec<Conflict>)
         });
     }
     Ok((removed, conflicts))
-}
-
-impl Reasoner {
-    /// Whether the snapshot asserts the triple in its default graph.
-    pub(crate) fn snapshot_asserts(&self, (s, p, o): &TripleIds) -> bool {
-        crate::rdf::RdfView::new(self.snapshot())
-            .map(|v| v.contains(s, p, o, None))
-            .unwrap_or(false)
-    }
 }

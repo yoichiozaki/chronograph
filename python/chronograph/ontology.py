@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from types import EllipsisType
 from typing import Literal, NamedTuple, TypeAlias
 
 from chronograph._native import (
@@ -45,7 +46,7 @@ from chronograph._native import (
     _Reasoner,
 )
 from chronograph._types import DatalogStats
-from chronograph.rdf import OWL, RDFS, Triple
+from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 
 __all__ = [
     "Conflict",
@@ -156,6 +157,12 @@ class Reasoner:
         return self._native.snapshot
 
     @property
+    def graph(self) -> str | tuple[str | None, ...] | None:
+        """What it reads: ``None`` for the default graph, the node ID of a named graph, or a tuple
+        of them for a union (the default graph first, then the names in order)."""
+        return _selection(self._native.graphs)
+
+    @property
     def version_id(self) -> str:
         """Its version."""
         return self._native.version_id
@@ -188,7 +195,7 @@ class Reasoner:
         return [Triple(*t) for t in self._native.triples()]
 
     def inferred(self) -> list[Triple]:
-        """The entailed RDF triples that the snapshot's default graph does not assert, sorted."""
+        """The entailed RDF triples that no graph it reads asserts, sorted."""
         return [Triple(*t) for t in self._native.inferred()]
 
     def contains(self, triple: tuple[str, str, str] | Triple) -> bool:
@@ -224,12 +231,14 @@ class Reasoner:
         return self._native.equivalent_classes()
 
     def unsatisfiable_classes(self) -> list[str]:
-        """The named classes that can have no instance (``owl:Nothing`` excluded), sorted. Always
-        empty for the RDFS profile."""
+        """The named classes that can have no instance, sorted, without ``owl:Nothing``, which is
+        empty by definition. Always empty for the RDFS profile."""
         return self._native.unsatisfiable_classes()
 
     def is_unsatisfiable(self, cls: str) -> bool:
-        """Whether a named class is unsatisfiable (see :meth:`unsatisfiable_classes`)."""
+        """Whether a named class is unsatisfiable: whether :meth:`explain_unsatisfiable` has a
+        derivation for it. That holds for ``owl:Nothing`` too, which only the list
+        :meth:`unsatisfiable_classes` leaves out."""
         return self._native.is_unsatisfiable(cls)
 
     def inconsistencies(self) -> list[Inconsistency]:
@@ -256,12 +265,18 @@ class Reasoner:
         rule, terms = inconsistency
         return _explanation(self._native.explain_inconsistency(rule, list(terms)))
 
-    def materialize(self, message: str = "") -> Snapshot:
-        """The snapshot with every inferred triple added as a parallel edge keyed by its
-        predicate and marked with the attribute ``inferred: True`` (written as the annotation
-        ``attr:inferred true``), committed as a child of :attr:`snapshot`: its diff from
-        :attr:`snapshot` is exactly :meth:`inferred`."""
-        return self._native.materialize(message)
+    def materialize(self, message: str = "", *, graph: str | EllipsisType | None = ...) -> Snapshot:
+        """The snapshot with every inferred triple added to the graph the reasoner reads, marked
+        with the attribute ``inferred: True`` (written as the annotation ``attr:inferred true``),
+        and committed as a child of :attr:`snapshot`: its diff from :attr:`snapshot` is exactly
+        :meth:`inferred`.
+
+        ``graph`` names another graph to write to (``None`` for the default graph), which keeps
+        the triples it has. A reasoner that reads several graphs needs it
+        (:class:`~chronograph.InvalidValueError` otherwise)."""
+        if graph is ...:
+            return self._native.materialize(message)
+        return self._native.materialize_into(graph, message)
 
     def at(self, target: Snapshot) -> Reasoner:
         """The reasoner of ``target``, a descendant of this version (or this version): updated
@@ -285,19 +300,24 @@ def reasoner(
     snapshot: Snapshot,
     profile: Profile = "owl-rl",
     *,
+    graph: GraphSelection = None,
     policy: Literal["conservative", "dynamic"] = "conservative",
     max_facts: int = 10_000_000,
     max_work: int = 1_000_000_000,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
     RL/RDF rules without the datatype rules) or ``"rdfs"`` (RDFS entailment without datatype
-    entailment and axiomatic triples). Only the default graph is read. ``policy``,
-    ``max_facts`` and ``max_work`` are those of :func:`chronograph.datalog`.
+    entailment and axiomatic triples). It reads the default graph, the named graph whose node ID
+    is ``graph``, or several graphs as one (``None`` for the default graph), for example an
+    ontology together with the data of another graph. ``policy``, ``max_facts`` and ``max_work``
+    are those of :func:`chronograph.datalog`.
 
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
-    :class:`~chronograph.InvalidValueError` for an unknown profile or policy,
+    :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
+    neither an IRI nor a blank node, or no graph at all,
     :class:`~chronograph.LimitExceededError` past the limits."""
-    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work))
+    graphs = _graph_names(graph)
+    return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs))
 
 
 def rules(profile: Profile = "owl-rl") -> list[RuleInfo]:
@@ -398,18 +418,23 @@ def align(
     subsumptions: bool = False,
 ) -> list[Correspondence]:
     """Aligns the classes and properties of ontology ``a`` (the source) with those of ``b``.
+    Classes are IRIs typed as classes or used in class axioms (subclasses, equivalent and disjoint
+    classes, unions and intersections).
 
-    Names are labels (``rdfs:label``, ``skos:prefLabel``), synonyms (``skos:altLabel``,
-    ``oboInOwl:has*Synonym``) or the local name of an IRI without a label, normalized (camel case
-    split, lower case, punctuation removed). Equal names score 1 (0.9 with a synonym); other names
-    a soft token similarity whose tokens match exactly or by ISUB. With ``structural``, similarity
-    flooding and neighbourhood agreement around mutually best lexical anchors contribute
-    ``0.4 * (flooding + agreement) / 2`` to ``0.6 *`` the name similarity. Selection is
-    one-to-one by decreasing confidence, ties broken by the source and then the target IRI,
-    keeping confidences of at least ``threshold``. ``subsumptions`` adds ``"<"`` / ``">"``
-    correspondences for classes left without an equivalent whose labels contain each other with
-    the same head word. The result depends only on the two snapshots' triples and the options,
-    sorted by kind, source and target."""
+    Names are labels (``rdfs:label``, ``skos:prefLabel``, ``skosxl:prefLabel``), synonyms
+    (``skos:altLabel``, ``skosxl:altLabel``, ``skosxl:hiddenLabel``, ``oboInOwl:has*Synonym``) or
+    the local name of an IRI without a label, normalized (camel case split, lower case,
+    punctuation removed). A name that is a node counts with the node's ``rdfs:label`` or
+    ``skosxl:literalForm``. Equal names score 1 (0.9 with a synonym). The similarity of names is
+    a soft token similarity whose tokens match exactly or by ISUB (1 for equal names). With
+    ``structural``, the confidence is the larger of the equal-name score and
+    ``0.6 * similarity + 0.4 * (flooding + agreement) / 2``, from similarity flooding and
+    neighbourhood agreement around mutually best lexical anchors; without it, the larger of the
+    equal-name score and the similarity. Selection is one-to-one by decreasing confidence, ties
+    broken by the source and then the target IRI, keeping confidences of at least ``threshold``.
+    ``subsumptions`` adds ``"<"`` / ``">"`` correspondences for classes left without an equivalent
+    whose labels contain each other with the same head word. The result depends only on the two
+    snapshots' triples and the options, sorted by kind, source and target."""
     return [_correspondence(c) for c in _ontology_align(a, b, float(threshold), structural, properties, subsumptions)]
 
 
@@ -556,8 +581,9 @@ class Integration:
     """The repair, unless disabled."""
     report: dict[str, int | list[str]]
     """Counts: ``triples``, ``classes``, ``groups``, ``merged_groups``, ``taxonomy_edges``,
-    ``correspondences``, ``removed``, ``written``, ``already_asserted``,
-    ``cross_subsumptions``, ``inconsistencies``, and the list ``unsatisfiable``."""
+    ``correspondences``, ``removed``, ``written`` (new triples of correspondences),
+    ``already_asserted``, ``cross_subsumptions``, ``inconsistencies``, and the list
+    ``unsatisfiable``."""
 
 
 def integrate(
@@ -577,11 +603,16 @@ def integrate(
     """Integrates ``b`` into ``a`` through ``alignment``: repairs the alignment first (unless
     ``repair=False``; the other repair options as for :func:`repair`), then adds the triples of
     ``b`` and of the kept correspondences to a branch of ``a`` (IRIs and namespaces stay as they
-    are) and commits it with ``message``. Each correspondence's triple carries the attributes
-    ``confidence``, ``matcher`` and ``provenance``, written as RDF 1.2 annotations by
-    :func:`chronograph.rdf.serialize`. ``vocabulary`` writes the correspondences as OWL axioms
-    or as SKOS mapping properties. The taxonomy and the report come from a reasoner (``profile``)
-    over the result."""
+    are; blank nodes stay apart, as in an RDF merge, except those that two versions of one lineage
+    have from their last common version) and commits it with ``message``. Each correspondence's
+    triple carries the attributes ``confidence``, ``matcher`` and ``provenance``, written as RDF
+    1.2 annotations by :func:`chronograph.rdf.serialize`. ``vocabulary`` writes the
+    correspondences as OWL axioms or as SKOS mapping properties. The taxonomy and the report come
+    from a reasoner (``profile``) over the result.
+
+    :class:`~chronograph.InvalidValueError` for the alignments that :func:`repair` rejects, and
+    for a class and a property correspondence of the same two IRIs that would be one SKOS triple
+    with different evidence."""
     snapshot, taxonomy, kept, repaired, report = _ontology_integrate(
         a,
         b,

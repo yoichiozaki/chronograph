@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{RdfView, TermRef};
+use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST, RdfView, TermRef};
 
 use super::{
     OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF,
@@ -22,6 +22,7 @@ const RDFS_SUBPROPERTY_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subPrope
 const RDFS_DOMAIN: &str = "http://www.w3.org/2000/01/rdf-schema#domain";
 const RDFS_RANGE: &str = "http://www.w3.org/2000/01/rdf-schema#range";
 const OBO: &str = "http://www.geneontology.org/formats/oboInOwl#";
+const SKOS_XL: &str = "http://www.w3.org/2008/05/skos-xl#";
 
 /// How the source of a correspondence relates to its target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -474,7 +475,48 @@ fn lexical(id: &str) -> Option<String> {
     }
 }
 
+/// The `rdf:first` and `rdf:rest` values of a list cell.
+type Cell<'q> = (Vec<&'q str>, Vec<&'q str>);
+
+/// The members of the list at `head`, as the rules of the reasoner read lists (`lmember`): those
+/// of the cells between the head and `rdf:nil`. None for an empty or an ill-formed list.
+fn list_members<'q>(cells: &HashMap<&'q str, Cell<'q>>, head: &'q str) -> Vec<&'q str> {
+    let mut before: HashMap<&str, Vec<&'q str>> = HashMap::new();
+    let mut seen = BTreeSet::from([head]);
+    let mut stack = vec![head];
+    while let Some(c) = stack.pop() {
+        let Some((first, rest)) = cells.get(c) else {
+            continue;
+        };
+        if first.is_empty() {
+            continue;
+        }
+        for &next in rest {
+            before.entry(next).or_default().push(c);
+            if seen.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    let mut ending: BTreeSet<&'q str> = BTreeSet::new();
+    let mut stack: Vec<&str> = vec![RDF_NIL];
+    while let Some(c) = stack.pop() {
+        for &previous in before.get(c).into_iter().flatten() {
+            if ending.insert(previous) {
+                stack.push(previous);
+            }
+        }
+    }
+    ending.iter().flat_map(|c| &cells[c].0).copied().collect()
+}
+
 /// The classes and the properties of an ontology (asserted triples of the default graph).
+///
+/// The classes are those of [`super::Reasoner::classes`] as far as single axioms make them so:
+/// IRIs typed as classes, the terms of `rdfs:subClassOf`, `owl:equivalentClass` and
+/// `owl:disjointWith`, and the subject and the members of a non-empty `owl:unionOf` or
+/// `owl:intersectionOf` list, which are subclasses of each other in one direction. Terms of RDF,
+/// RDFS, OWL, XSD and SKOS are left out.
 pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     let view = RdfView::new(snapshot)?;
     let quads: Vec<_> = view.graph(None);
@@ -518,13 +560,49 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
             props.add(&sa);
         }
     }
-    let label_props = [RDFS_LABEL.to_string(), format!("{SKOS}prefLabel")];
+    let set_axioms = [format!("{OWL}unionOf"), format!("{OWL}intersectionOf")];
+    let mut cells: HashMap<&str, Cell<'_>> = HashMap::new();
+    for q in &quads {
+        if q.predicate() == RDF_FIRST {
+            cells.entry(q.subject()).or_default().0.push(q.object());
+        } else if q.predicate() == RDF_REST {
+            cells.entry(q.subject()).or_default().1.push(q.object());
+        }
+    }
+    for q in &quads {
+        if set_axioms.iter().any(|a| a == q.predicate()) {
+            let members = list_members(&cells, q.object());
+            if !members.is_empty() {
+                for x in std::iter::once(q.subject()).chain(members) {
+                    if usable(x) {
+                        classes.add(&x.into());
+                    }
+                }
+            }
+        }
+    }
+    let label_props = [
+        RDFS_LABEL.to_string(),
+        format!("{SKOS}prefLabel"),
+        format!("{SKOS_XL}prefLabel"),
+    ];
     let synonym_props = [
         format!("{SKOS}altLabel"),
+        format!("{SKOS_XL}altLabel"),
+        format!("{SKOS_XL}hiddenLabel"),
         format!("{OBO}hasExactSynonym"),
         format!("{OBO}hasRelatedSynonym"),
         format!("{OBO}hasSynonym"),
     ];
+    // The text of names that are nodes: OBO's first OWL form and SKOS-XL give a name a node of
+    // its own, which holds its text.
+    let literal_form = format!("{SKOS_XL}literalForm");
+    let mut texts: HashMap<&str, Vec<&str>> = HashMap::new();
+    for q in &quads {
+        if q.predicate() == RDFS_LABEL || q.predicate() == literal_form {
+            texts.entry(q.subject()).or_default().push(q.object());
+        }
+    }
     for q in &quads {
         let (s, p, o) = (q.subject(), q.predicate(), q.object());
         let synonym = if label_props.iter().any(|x| x == p) {
@@ -534,12 +612,14 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
         } else {
             continue;
         };
-        let Some(text) = lexical(o) else { continue };
-        for side in [&mut classes, &mut props] {
-            if let Some(&i) = side.index.get(s)
-                && let Some(name) = Name::new(&text, synonym)
-            {
-                side.names[i].push(name);
+        let of_node = texts.get(o).into_iter().flatten().copied();
+        for text in std::iter::once(o).chain(of_node).filter_map(lexical) {
+            for side in [&mut classes, &mut props] {
+                if let Some(&i) = side.index.get(s)
+                    && let Some(name) = Name::new(&text, synonym)
+                {
+                    side.names[i].push(name);
+                }
             }
         }
     }
@@ -590,7 +670,7 @@ fn token_weights(a: &Entities, b: &Entities) -> HashMap<String, f64> {
         .collect()
 }
 
-/// The weighted Jaccard similarity of two token sets.
+/// The weighted Jaccard similarity of two token sets, for [`containment`].
 fn token_similarity(x: &[String], y: &[String], w: &HashMap<String, f64>) -> f64 {
     let xs: BTreeSet<&String> = x.iter().collect();
     let ys: BTreeSet<&String> = y.iter().collect();
@@ -610,7 +690,7 @@ fn trigrams(s: &str) -> BTreeSet<String> {
 struct Lexical {
     /// 1 for equal labels, 0.9 for an equal label and synonym (or two synonyms), else 0.
     exact: f64,
-    /// The mean of the token similarity and ISUB of the best pair of names.
+    /// The similarity of the best pair of names (see [`compare`]): 1 for equal names.
     similarity: f64,
 }
 
@@ -650,6 +730,8 @@ fn soft_similarity(x: &[String], y: &[String], w: &HashMap<String, f64>) -> f64 
     (one_way(x, y) + one_way(y, x)) / 2.0
 }
 
+/// Compares the names of two entities pair by pair: whether they are equal, and their
+/// [`soft_similarity`], or the ISUB of the whole names when one consists of stop words.
 fn compare(x: &[Name], y: &[Name], w: &HashMap<String, f64>) -> Lexical {
     let mut out = Lexical::default();
     for a in x {
@@ -1029,22 +1111,30 @@ fn containment(
 }
 
 /// Aligns ontology `a` (the source) with `b` (the target): scored correspondences between their
-/// classes (IRIs typed `owl:Class` or `rdfs:Class` or used in class axioms) and properties,
-/// sorted by kind, source and target.
+/// classes (IRIs typed `owl:Class` or `rdfs:Class`, or used in `rdfs:subClassOf`,
+/// `owl:equivalentClass`, `owl:disjointWith`, `owl:unionOf` or `owl:intersectionOf` axioms) and
+/// properties, sorted by kind, source and target.
 ///
-/// * **Lexical**: names are labels (`rdfs:label`, `skos:prefLabel`), synonyms
-///   (`skos:altLabel`, `oboInOwl:has*Synonym`) or, without a label, the IRI's local name,
-///   [normalized](normalize). Equal names score 1 (labels) or 0.9 (a synonym); otherwise the
-///   similarity of two names is the mean of a weighted token Jaccard similarity (tokens weighted
-///   `1/sqrt(df)`) and [`isub`]. Candidate pairs share a token or enough character trigrams.
+/// * **Lexical**: names are labels (`rdfs:label`, `skos:prefLabel`, `skosxl:prefLabel`), synonyms
+///   (`skos:altLabel`, `skosxl:altLabel`, `skosxl:hiddenLabel`, `oboInOwl:has*Synonym`) or,
+///   without a label, the IRI's local name, [normalized](normalize). A name that is a node
+///   counts with the node's `rdfs:label` or `skosxl:literalForm`. Equal names score 1 (labels)
+///   or 0.9 (a synonym). The similarity of two names is a symmetric Monge–Elkan measure of their
+///   tokens (words without stop words): the mean, weighted `1/sqrt(df)`, of each token's best
+///   match in the other name (1 for an equal token, the [`isub`] of a token if at least 0.75,
+///   else 0), averaged over both directions. Whole names are compared by [`isub`] only when one
+///   consists of stop words. The lexical score is the larger of the two. Candidate pairs share a
+///   token or enough character trigrams.
 /// * **Structural**: anchors are mutually best pairs with a lexical score of at least 0.8;
 ///   the neighbours of anchored classes become candidates too. Similarity flooding propagates
-///   the lexical scores along superclass and subclass links, and neighbourhood agreement counts
-///   the anchored neighbours. A pair's confidence is the larger of its exact-name score and
-///   `0.6 × similarity + 0.4 × (flooding + agreement) / 2`. Properties use the class anchors of
-///   their domains and ranges.
+///   the lexical scores along superclass and subclass links, and neighbourhood agreement is the
+///   fraction of neighbours that anchors pair up. A pair's confidence is the larger of its
+///   equal-name score and `0.6 × similarity + 0.4 × (flooding + agreement) / 2`; for properties,
+///   both terms are the fraction of their domains and ranges that the class correspondences pair
+///   up. Without the structural matchers it is the lexical score.
 /// * **Selection**: one-to-one and greedy, by decreasing confidence, ties broken by the source
-///   and then the target IRI, keeping confidences of at least `threshold`.
+///   and then the target IRI, keeping confidences of at least `threshold`. Subsumptions score
+///   `0.5 + 0.5 × J`, where `J` is the weight of the shared tokens divided by that of all tokens.
 ///
 /// Everything is deterministic: the result depends only on the two snapshots' triples and the
 /// options. `RequiresDirected` / `RequiresMultigraph` unless both hold RDF.

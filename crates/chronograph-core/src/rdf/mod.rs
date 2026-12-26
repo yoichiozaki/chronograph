@@ -64,6 +64,7 @@
 
 mod canon;
 pub(crate) mod dataset;
+mod graphs;
 pub mod iri;
 mod lex;
 pub(crate) mod mapping;
@@ -82,6 +83,7 @@ pub use canon::{
     DEFAULT_WORK_BASE, DEFAULT_WORK_PER_BLANK_NODE, HashAlgorithm, default_work_limit,
 };
 pub use dataset::{Canonical, CanonicalOptions, Dataset};
+pub use graphs::Graphs;
 pub use iri::Prefixes;
 pub use term::{
     BaseDirection, BlankNode, Iri, Literal, LiteralRef, MAX_NESTING, Quad, RDF,

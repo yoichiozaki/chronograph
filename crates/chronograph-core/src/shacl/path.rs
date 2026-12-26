@@ -10,7 +10,6 @@ use super::shapes::Triples;
 use super::vocab::{
     ALTERNATIVE_PATH, INVERSE_PATH, ONE_OR_MORE_PATH, ZERO_OR_MORE_PATH, ZERO_OR_ONE_PATH,
 };
-use crate::error::Result;
 use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST};
 
 /// A SHACL property path (section 2.3.1 of the Recommendation).
@@ -20,9 +19,9 @@ pub enum Path {
     Predicate(Arc<str>),
     /// `sh:inversePath`: the path followed backwards.
     Inverse(Box<Path>),
-    /// An RDF list of paths followed one after the other.
+    /// An RDF list of at least two paths, followed one after the other.
     Sequence(Vec<Path>),
-    /// `sh:alternativePath`: the union of the paths of a list.
+    /// `sh:alternativePath`: the union of the paths of a list of at least two.
     Alternative(Vec<Path>),
     /// `sh:zeroOrMorePath`.
     ZeroOrMore(Box<Path>),
@@ -98,13 +97,8 @@ impl fmt::Display for Path {
     }
 }
 
-fn ill_formed(node: &str, why: &str) -> crate::Error {
-    crate::Error::InvalidArgument(format!(
-        "the shapes graph is not well-formed: {node} is not a SHACL property path: {why}"
-    ))
-}
-
-/// The members of the well-formed RDF list starting at `head`.
+/// The members of the well-formed RDF list starting at `head` (a SHACL list, section 1.1 of the
+/// Recommendation).
 pub(crate) fn read_list(
     g: &Triples,
     head: &Arc<str>,
@@ -127,76 +121,100 @@ pub(crate) fn read_list(
         out.push(first[0].clone());
         cur = rest[0].clone();
     }
+    if !g.objects(&cur, RDF_FIRST).is_empty() || !g.objects(&cur, RDF_REST).is_empty() {
+        return Err("rdf:nil has an rdf:first or rdf:rest, so no RDF list is well-formed".into());
+    }
     Ok(out)
 }
 
-/// Reads the path at `node` of the shapes graph.
-pub(crate) fn parse(g: &Triples, node: &Arc<str>, depth: usize) -> Result<Path> {
-    if depth > 64 {
-        return Err(ill_formed(
-            node,
-            "it nests more than 64 levels (or refers to itself)",
-        ));
+/// Deepest nesting of a path (a path that refers to itself is deeper than any limit).
+const MAX_DEPTH: usize = 64;
+/// Most steps of a path: nodes that several steps share are expanded once per step, so a few
+/// triples can describe a path of astronomical size.
+const MAX_STEPS: usize = 10_000;
+
+/// The path at `node` of the shapes graph, or why it is not a well-formed SHACL property path
+/// (section 2.3.1 of the Recommendation).
+pub(crate) fn parse(g: &Triples, node: &Arc<str>) -> std::result::Result<Path, String> {
+    parse_at(g, node, 0, &mut 0)
+}
+
+fn parse_at(
+    g: &Triples,
+    node: &Arc<str>,
+    depth: usize,
+    steps: &mut usize,
+) -> std::result::Result<Path, String> {
+    let ill_formed = |why: &str| format!("{node} is not a SHACL property path: {why}");
+    if depth > MAX_DEPTH {
+        return Err(ill_formed(&format!(
+            "it nests more than {MAX_DEPTH} levels (or refers to itself)"
+        )));
+    }
+    *steps += 1;
+    if *steps > MAX_STEPS {
+        return Err(ill_formed(&format!("it has more than {MAX_STEPS} steps")));
     }
     if !node.starts_with("_:") {
         if node.starts_with('"') || node.starts_with("<<(") {
-            return Err(ill_formed(node, "a literal or triple term"));
+            return Err(ill_formed("a literal or triple term"));
         }
         return Ok(Path::Predicate(node.clone()));
     }
+    let mut members = |list: &Arc<str>, what: &str| {
+        let items = read_list(g, list).map_err(|e| ill_formed(&e))?;
+        if items.len() < 2 {
+            return Err(ill_formed(&format!(
+                "{what} needs at least two members, not {}",
+                items.len()
+            )));
+        }
+        items
+            .iter()
+            .map(|i| parse_at(g, i, depth + 1, steps))
+            .collect::<std::result::Result<Vec<Path>, String>>()
+    };
     // A list is a sequence path, whatever else the node has (W3C tests path-strange-001/002).
     if !g.objects(node, RDF_FIRST).is_empty() {
-        let items = read_list(g, node).map_err(|e| ill_formed(node, &e))?;
-        if items.is_empty() {
-            return Err(ill_formed(node, "an empty sequence"));
-        }
-        let paths = items
-            .iter()
-            .map(|i| parse(g, i, depth + 1))
-            .collect::<Result<Vec<Path>>>()?;
-        return Ok(if paths.len() == 1 {
-            paths.into_iter().next().expect("one path")
-        } else {
-            Path::Sequence(paths)
-        });
+        return Ok(Path::Sequence(members(node, "a sequence")?));
     }
-    let one = |p: &str| -> Result<Option<Arc<str>>> {
-        let values = g.objects(node, p);
-        match values.len() {
-            0 => Ok(None),
-            1 => Ok(Some(values[0].clone())),
-            _ => Err(ill_formed(
-                node,
-                &format!("it has several values for <{p}>"),
-            )),
-        }
+    // Every other path is a blank node with a single triple, whose predicate is the operator.
+    let triples = g.triples_of(node);
+    let operator = |p: &str| {
+        [
+            ALTERNATIVE_PATH,
+            INVERSE_PATH,
+            ZERO_OR_MORE_PATH,
+            ONE_OR_MORE_PATH,
+            ZERO_OR_ONE_PATH,
+        ]
+        .contains(&p)
     };
-    if let Some(list) = one(ALTERNATIVE_PATH)? {
-        let items = read_list(g, &list).map_err(|e| ill_formed(node, &e))?;
-        if items.is_empty() {
-            return Err(ill_formed(node, "an empty sh:alternativePath list"));
-        }
-        let paths = items
-            .iter()
-            .map(|i| parse(g, i, depth + 1))
-            .collect::<Result<Vec<Path>>>()?;
-        return Ok(Path::Alternative(paths));
+    if !triples.iter().any(|(p, _)| operator(p)) {
+        return Err(ill_formed(
+            "a blank node that is neither a list nor has sh:alternativePath, sh:inversePath, \
+             sh:zeroOrMorePath, sh:oneOrMorePath or sh:zeroOrOnePath",
+        ));
     }
-    for (p, make) in [
-        (INVERSE_PATH, Path::Inverse as fn(Box<Path>) -> Path),
-        (ZERO_OR_MORE_PATH, Path::ZeroOrMore),
-        (ONE_OR_MORE_PATH, Path::OneOrMore),
-        (ZERO_OR_ONE_PATH, Path::ZeroOrOne),
-    ] {
-        if let Some(inner) = one(p)? {
-            return Ok(make(Box::new(parse(g, &inner, depth + 1)?)));
-        }
+    let [(p, inner)] = triples else {
+        let predicates: Vec<String> = triples.iter().map(|(p, _)| format!("<{p}>")).collect();
+        return Err(ill_formed(&format!(
+            "the triple with the path operator must be the only one of its blank node, which has \
+             {} ({})",
+            triples.len(),
+            predicates.join(", ")
+        )));
+    };
+    if &**p == ALTERNATIVE_PATH {
+        return Ok(Path::Alternative(members(inner, "sh:alternativePath")?));
     }
-    Err(ill_formed(
-        node,
-        "a blank node that is neither a list nor has sh:alternativePath, sh:inversePath, \
-         sh:zeroOrMorePath, sh:oneOrMorePath or sh:zeroOrOnePath",
-    ))
+    let inner = Box::new(parse_at(g, inner, depth + 1, steps)?);
+    Ok(match &**p {
+        INVERSE_PATH => Path::Inverse(inner),
+        ZERO_OR_MORE_PATH => Path::ZeroOrMore(inner),
+        ONE_OR_MORE_PATH => Path::OneOrMore(inner),
+        _ => Path::ZeroOrOne(inner),
+    })
 }
 
 /// A transition of an automaton over the data graph.

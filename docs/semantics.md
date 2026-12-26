@@ -658,7 +658,8 @@ fresh build's and are not exposed.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
-  SHACL Core validation of the data graph (the default graph or a named graph), with `conforms`,
+  SHACL Core validation of the data graph (the default graph, a named graph or a union of
+  graphs), with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
   `focus_node_count` and `report()`, and the members and `at(target)` rules above. The results
   always equal a fresh validation of the version. An update validates again the (shape, focus

@@ -7,6 +7,7 @@ use crate::attrs::{Attrs, Value};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
+use crate::rdf::Graphs;
 use crate::rdf::mapping::split_key;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{EdgeAttrChange, VersionMeta};
@@ -24,25 +25,43 @@ pub(crate) enum Cell {
 /// A snapshot fact under construction.
 pub(crate) type Fact = (Builtin, Vec<Cell>);
 
-/// Which snapshot relations a program reads.
+/// Which snapshot relations a program reads, and of which graphs `triple/3` holds the triples
+/// (see [`Program::graphs`](super::compile::Program::graphs)).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Used(u16);
+pub(crate) struct Used<'g> {
+    bits: u16,
+    graphs: Option<&'g Graphs>,
+}
 
-impl Used {
-    pub(crate) fn new(builtins: impl IntoIterator<Item = Builtin>) -> Self {
+impl<'g> Used<'g> {
+    pub(crate) fn new(
+        builtins: impl IntoIterator<Item = Builtin>,
+        graphs: Option<&'g Graphs>,
+    ) -> Self {
         let mut bits = 0u16;
         for b in builtins {
             bits |= 1 << b as u16;
         }
-        Used(bits)
+        Used { bits, graphs }
     }
 
     pub(crate) fn has(self, b: Builtin) -> bool {
-        self.0 & (1 << b as u16) != 0
+        self.bits & (1 << b as u16) != 0
     }
 
     fn any(self, bs: &[Builtin]) -> bool {
         bs.iter().any(|b| self.has(*b))
+    }
+
+    /// The predicate that `triple/3` gives the parallel edge with this key, if it holds it.
+    fn predicate(self, key: &Arc<str>) -> Option<Arc<str>> {
+        match self.graphs {
+            None => Some(key.clone()),
+            Some(graphs) => match graphs.predicate_of(key)? {
+                p if p.len() == key.len() => Some(key.clone()),
+                p => Some(p.into()),
+            },
+        }
     }
 }
 
@@ -191,8 +210,11 @@ pub(crate) fn edge_facts(
                     ],
                 ));
             }
-            if used.has(Builtin::Triple) {
-                out.push((Builtin::Triple, vec![na.clone(), k.clone(), nb.clone()]));
+            if used.has(Builtin::Triple)
+                && let Some(p) = used.predicate(key)
+            {
+                let p = Cell::Term(Term::Str(p));
+                out.push((Builtin::Triple, vec![na.clone(), p, nb.clone()]));
             }
             if used.has(Builtin::Quad) {
                 // No graph has an empty name, so `""` is the default graph. A key without a graph name
@@ -332,20 +354,16 @@ fn quoted(names: &NamesView, h: Handle) -> String {
     format!("{:?}", names.get(h))
 }
 
-/// Whether turning the parallel-edge record `before` into `after` deletes a fact.
-fn record_loses(before: &Value, after: Option<&Value>, used: Used) -> bool {
+/// Whether turning the record `before` of the parallel edge `key` into `after` deletes a fact.
+fn record_loses(key: &Arc<str>, before: &Value, after: Option<&Value>, used: Used) -> bool {
     let Some((weight, attrs)) = decode_record(before) else {
         return false;
     };
     match after.and_then(decode_record) {
         None => {
-            const WHOLE: [Builtin; 4] = [
-                Builtin::PEdge,
-                Builtin::WPEdge,
-                Builtin::Triple,
-                Builtin::Quad,
-            ];
-            used.any(&WHOLE) || (used.has(Builtin::PAttr) && !attrs.is_empty())
+            used.any(&[Builtin::PEdge, Builtin::WPEdge, Builtin::Quad])
+                || (used.has(Builtin::Triple) && used.predicate(key).is_some())
+                || (used.has(Builtin::PAttr) && !attrs.is_empty())
         }
         Some((w, kept)) => {
             (used.has(Builtin::WPEdge) && w != weight)
@@ -462,7 +480,8 @@ fn deletion(
     }
     let loses = |c: &&EdgeAttrChange| {
         c.before.as_ref().is_some_and(|before| {
-            used.has(Builtin::EAttr) || (multi && record_loses(before, c.after.as_ref(), used))
+            used.has(Builtin::EAttr)
+                || (multi && record_loses(&c.key, before, c.after.as_ref(), used))
         })
     };
     delta.edge_attrs().iter().find(loses).map(|c| {

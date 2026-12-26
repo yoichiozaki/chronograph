@@ -1,7 +1,7 @@
 //! Datasets (sets of quads), canonical N-Quads, RDFC-1.0 canonicalization and the stable blank
 //! node labels of parsed snapshots.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::canon::{self, Budget, HashAlgorithm, default_work_limit};
@@ -428,6 +428,97 @@ pub(crate) fn stable_labels(
         }
     }
     Ok(out)
+}
+
+/// The parts of a label that [`stable_labels`] gives: `b` with the digits of the hash, the copy
+/// number (0 without one) and the rest, which tells the blank nodes of a component apart. Any
+/// other label is a base of its own.
+fn split_label(label: &str) -> (&str, u64, &str) {
+    let hash = label.strip_prefix('b').map_or(0, |digits| {
+        let hex = |c: &u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+        digits.bytes().take_while(hex).count()
+    });
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if hash == 32 || hash == 64 {
+        let (base, tail) = label.split_at(1 + hash);
+        let (copy, rest) = tail.split_at(tail.find('_').unwrap_or(tail.len()));
+        let copy = match copy.strip_prefix('x') {
+            Some(n) if number(n) && !n.starts_with('0') => n.parse().ok(),
+            None if copy.is_empty() => Some(0),
+            _ => None,
+        };
+        if let Some(copy) = copy
+            && (rest.is_empty() || number(&rest[1..]))
+        {
+            return (base, copy, rest);
+        }
+    }
+    (label, 0, "")
+}
+
+/// The labels of the blank nodes of a component, each with its part that the others lack.
+type ComponentLabels<'l> = Vec<(&'l Arc<str>, &'l str)>;
+
+/// New labels for those of the blank nodes `labels` whose label is in `taken`, so that they can
+/// join a dataset that has the labels `taken`. The blank nodes of a component get the next free
+/// copy number together, so a union of datasets with stable labels has stable labels again. (A
+/// label of another form counts as a component.)
+pub(crate) fn labels_apart(
+    labels: &BTreeSet<Arc<str>>,
+    taken: &BTreeSet<Arc<str>>,
+) -> HashMap<Arc<str>, Arc<str>> {
+    let mut components: BTreeMap<(&str, u64), ComponentLabels<'_>> = BTreeMap::new();
+    for label in labels {
+        let (base, copy, rest) = split_label(label);
+        let nodes = components.entry((base, copy)).or_default();
+        nodes.push((label, rest));
+    }
+    let mut last: HashMap<&str, u64> = HashMap::new();
+    let mut out = HashMap::new();
+    for ((base, _), nodes) in &components {
+        if !nodes.iter().any(|(label, _)| taken.contains(*label)) {
+            continue;
+        }
+        let copy = last.entry(base).or_insert(0);
+        loop {
+            *copy += 1;
+            let new: Vec<Arc<str>> = nodes
+                .iter()
+                .map(|(_, rest)| format!("{base}x{copy}{rest}").into())
+                .collect();
+            if new
+                .iter()
+                .all(|n| !taken.contains(n) && !labels.contains(n))
+            {
+                out.extend(nodes.iter().map(|(label, _)| (*label).clone()).zip(new));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Calls `f` with the label of every blank node in a node ID: itself, or inside a triple term.
+pub(crate) fn for_each_blank_in_id(id: &str, f: &mut dyn FnMut(&Arc<str>)) {
+    if (id.starts_with("_:") || id.starts_with("<<("))
+        && let Ok(term) = Term::from_node_id(id)
+    {
+        for_each_blank_in_term(&term, f);
+    }
+}
+
+/// The node ID `id` with new labels for the blank nodes that `new` has, `None` if it has none of
+/// them.
+pub(crate) fn relabel_id(id: &str, new: &HashMap<Arc<str>, Arc<str>>) -> Option<String> {
+    let mut names: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    let mut changed = false;
+    for_each_blank_in_id(id, &mut |label| {
+        let name = new.get(label);
+        changed |= name.is_some();
+        names.insert(label.clone(), name.unwrap_or(label).clone());
+    });
+    let term = changed.then(|| Term::from_node_id(id).ok()).flatten()?;
+    Some(relabel_term(&term, &names).to_node_id())
 }
 
 fn find(parent: &mut [usize], mut x: usize) -> usize {

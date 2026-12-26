@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
-use crate::rdf::RdfView;
+use crate::rdf::dataset::relabel_id;
+use crate::rdf::mapping::{edge_key, standardize_apart};
+use crate::rdf::{RdfQuad, RdfView};
 
-use super::align::{Correspondence, Vocabulary, entities};
+use super::align::{Correspondence, Entities, Vocabulary, entities};
 use super::reasoner::Reasoner;
-use super::repair::{Repair, RepairOptions, check_alignment, repair};
-use super::{OWL_NOTHING, OWL_THING, Profile};
+use super::repair::{Repair, RepairOptions, TripleIds, check_alignment, repair};
+use super::{OWL_NOTHING, OWL_THING};
 
 /// The attribute keys of a correspondence's triple in an integrated snapshot: its confidence,
 /// its matcher and the provenance given to [`integrate`]. Written as the annotations
@@ -68,26 +70,32 @@ fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
     Ok(added)
 }
 
-/// The union of two snapshots that hold RDF: a branch of `a` with every quad of `b` added (a
-/// quad in both keeps the annotations of `a`), committed with `message`. Blank nodes with the
-/// same stable label have the same content, so the union is equivalent to the RDF merge.
-pub(crate) fn union(a: &Snapshot, b: &Snapshot, message: &str) -> Result<Snapshot> {
+/// The quads of `b` for the RDF merge with `a`, with new labels for the blank nodes of `b` that
+/// have the label of another blank node of `a` (see [`standardize_apart`]).
+fn quads_to_add(a: &Snapshot, b: &Snapshot) -> Result<Records> {
     RdfView::new(a)?;
-    let view = RdfView::new(b)?;
-    let mut g = a.branch();
-    let items = view
-        .quads()
+    let quads = RdfView::new(b)?.quads();
+    let labels = standardize_apart(a, b);
+    let new = |id: &str| -> Arc<str> {
+        let relabelled = (!labels.is_empty()).then(|| relabel_id(id, &labels));
+        relabelled.flatten().map_or_else(|| id.into(), Arc::from)
+    };
+    Ok(quads
         .into_iter()
         .map(|q| {
-            (
-                Arc::<str>::from(q.subject()),
-                Arc::<str>::from(q.object()),
-                Arc::<str>::from(q.key()),
-                record(1, q.annotations().clone()),
-            )
+            let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
+            let rec = record(1, q.annotations().clone());
+            (new(q.subject()), new(q.object()), key.into(), rec)
         })
-        .collect();
-    add_records(&mut g, items)?;
+        .collect())
+}
+
+/// The RDF merge of two snapshots that hold RDF: a branch of `a` with every quad of `b` added (a
+/// quad in both keeps the annotations of `a`), committed with `message`. Blank nodes stay apart
+/// as [`integrate`] keeps them.
+pub(crate) fn union(a: &Snapshot, b: &Snapshot, message: &str) -> Result<Snapshot> {
+    let mut g = a.branch();
+    add_records(&mut g, quads_to_add(a, b)?)?;
     Ok(g.commit(message))
 }
 
@@ -98,7 +106,8 @@ pub struct IntegrateOptions {
     /// Whether to [repair](super::repair) the alignment first (its OWL reading), so that it
     /// makes no class unsatisfiable.
     pub repair: bool,
-    /// Options of the repair; its profile is also the rule set of the taxonomy and the report.
+    /// Options of the repair; its profile and its limits of reasoning are also those of the
+    /// taxonomy and the report.
     pub repair_options: RepairOptions,
     /// How the correspondences are written.
     pub vocabulary: Vocabulary,
@@ -176,7 +185,8 @@ pub struct IntegrationReport {
     pub correspondences: usize,
     /// Correspondences removed by the repair.
     pub removed: usize,
-    /// Correspondences written as new triples.
+    /// New triples written for correspondences: one each, except that a class and a property
+    /// correspondence with the same evidence share a SKOS triple.
     pub written: usize,
     /// Correspondences whose triple an ontology already asserted.
     pub already_asserted: usize,
@@ -199,8 +209,9 @@ pub struct Integration {
     pub snapshot: Snapshot,
     /// The taxonomy view: a simple directed graph (a new lineage) with one node per group of
     /// equivalent named classes (its smallest IRI; node attribute `members`, the sorted list of
-    /// its classes, and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an edge of weight 1
-    /// from each group to each of its direct superclass groups (the transitive reduction).
+    /// its classes, and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`: whose classes they are)
+    /// and an edge of weight 1 from each group to each of its direct superclass groups (the
+    /// transitive reduction).
     pub taxonomy: Snapshot,
     /// The repair, when one was requested.
     pub repair: Option<Repair>,
@@ -215,6 +226,16 @@ pub struct Integration {
 /// are kept as they are), and records each correspondence's confidence, matcher and
 /// provenance as attributes of its triple, which RDF serialization writes as RDF 1.2
 /// annotations. The taxonomy and the report come from a reasoner over the result.
+///
+/// The ontologies are merged as RDF 1.1 Semantics defines it: a blank node of `b` is never one
+/// of `a`, so its label gets a copy number if `a` uses it. Only the blank nodes that two
+/// versions of one lineage have from their last common version are the same.
+///
+/// A triple holds the evidence of one correspondence. SKOS does not tell classes from
+/// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
+/// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ. Also
+/// `InvalidArgument` for the alignments that [`repair`] rejects, and `LimitExceeded` when
+/// reasoning exceeds the limits of the repair options.
 pub fn integrate(
     a: &Snapshot,
     b: &Snapshot,
@@ -222,6 +243,28 @@ pub fn integrate(
     options: &IntegrateOptions,
 ) -> Result<Integration> {
     let alignment = check_alignment(alignment)?;
+    let view_a = RdfView::new(a)?;
+    let view_b = RdfView::new(b)?;
+    let asserted =
+        |(s, p, o): &TripleIds| view_a.contains(s, p, o, None) || view_b.contains(s, p, o, None);
+    // A triple records the evidence of one correspondence, so two may share it only if they
+    // have the same evidence.
+    let mut evidence: BTreeMap<TripleIds, &Correspondence> = BTreeMap::new();
+    for c in &alignment {
+        let t = c.triple(options.vocabulary);
+        if asserted(&t) {
+            continue;
+        }
+        let first = evidence.entry(t).or_insert(c);
+        if (first.confidence, &first.matcher) != (c.confidence, &c.matcher) {
+            return Err(Error::InvalidArgument(format!(
+                "a class and a property correspondence with different evidence are the same \
+                 triple in the vocabulary {:?} ({first} and {c}): keep one of them, or write \
+                 them as OWL axioms",
+                options.vocabulary.as_str()
+            )));
+        }
+    }
     let repaired = if options.repair {
         Some(repair(a, b, &alignment, &options.repair_options)?)
     } else {
@@ -231,27 +274,19 @@ pub fn integrate(
         Some(r) => r.kept_correspondences(),
         None => alignment.clone(),
     };
-    let view_a = RdfView::new(a)?;
-    let view_b = RdfView::new(b)?;
-    let mut items: Records = view_b
-        .quads()
-        .into_iter()
-        .map(|q| {
-            (
-                Arc::<str>::from(q.subject()),
-                Arc::<str>::from(q.object()),
-                Arc::<str>::from(q.key()),
-                record(1, q.annotations().clone()),
-            )
-        })
-        .collect();
+    let mut items = quads_to_add(a, b)?;
     let mut already = 0usize;
+    let mut written: BTreeSet<TripleIds> = BTreeSet::new();
     for c in &kept {
-        let (s, p, o) = c.triple(options.vocabulary);
-        if view_a.contains(&s, &p, &o, None) || view_b.contains(&s, &p, &o, None) {
+        let t = c.triple(options.vocabulary);
+        if asserted(&t) {
             already += 1;
             continue;
         }
+        if !written.insert(t.clone()) {
+            continue;
+        }
+        let (s, p, o) = t;
         let attrs: Attrs = [
             (Arc::<str>::from("confidence"), Value::Float(c.confidence)),
             (Arc::from("matcher"), Value::Str(c.matcher.as_str().into())),
@@ -267,14 +302,14 @@ pub fn integrate(
     let mut g = a.branch();
     add_records(&mut g, items)?;
     let snapshot = g.commit(&options.message);
-    let profile: Profile = options.repair_options.profile;
-    let reasoner = Reasoner::build(&snapshot, profile)?;
+    let reasoning = &options.repair_options;
+    let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
     let (taxonomy, mut report) = taxonomy(&reasoner, a, b)?;
     report.triples = snapshot.parallel_edge_count()?;
     report.correspondences = alignment.len();
     report.removed = repaired.as_ref().map_or(0, |r| r.removed.len());
     report.already_asserted = already;
-    report.written = kept.len() - already;
+    report.written = written.len();
     report.unsatisfiable = reasoner.unsatisfiable_classes();
     report.inconsistencies = reasoner.inconsistencies().len();
     Ok(Integration {
@@ -286,16 +321,44 @@ pub fn integrate(
     })
 }
 
+/// Which of the two ontologies a class comes from: those that have it as a class, or, for a
+/// class that only the reasoner recognizes as one, those whose default graph mentions it.
+struct Sources {
+    classes: [Entities; 2],
+    views: [RdfView; 2],
+}
+
+impl Sources {
+    fn new(a: &Snapshot, b: &Snapshot) -> Result<Sources> {
+        Ok(Sources {
+            classes: [entities(a)?.0, entities(b)?.0],
+            views: [RdfView::new(a)?, RdfView::new(b)?],
+        })
+    }
+
+    fn of(&self, class: &str) -> [bool; 2] {
+        let listed = [0, 1].map(|i| self.classes[i].contains(class));
+        if listed != [false; 2] {
+            return listed;
+        }
+        [0, 1].map(|i| {
+            let v = &self.views[i];
+            let mentioned = |quads: Vec<RdfQuad>| quads.iter().any(|q| q.graph().is_none());
+            mentioned(v.quads_with_subject(class)) || mentioned(v.quads_with_object(class))
+        })
+    }
+}
+
 /// The taxonomy view of a reasoner's classes and the counts that come with it.
 fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, IntegrationReport)> {
-    let (classes_a, _) = entities(a)?;
-    let (classes_b, _) = entities(b)?;
+    let sources = Sources::new(a, b)?;
     let classes: Vec<String> = r
         .classes()
         .into_iter()
         .filter(|c| c != OWL_THING && c != OWL_NOTHING)
         .collect();
     let known: BTreeSet<&str> = classes.iter().map(String::as_str).collect();
+    let source: BTreeMap<&str, [bool; 2]> = known.iter().map(|&c| (c, sources.of(c))).collect();
     // Groups of equivalent classes, by their smallest member.
     let mut group: BTreeMap<String, String> =
         classes.iter().map(|c| (c.clone(), c.clone())).collect();
@@ -320,11 +383,8 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
             continue;
         }
         supers.entry(gx.clone()).or_default().insert(gy.clone());
-        let side = |c: &str| (classes_a.contains(c), classes_b.contains(c));
-        let (sx, sy) = (side(&x), side(&y));
-        if (sx == (true, false) && sy == (false, true))
-            || (sx == (false, true) && sy == (true, false))
-        {
+        let pair = [source[x.as_str()], source[y.as_str()]];
+        if pair == [[true, false], [false, true]] || pair == [[false, true], [true, false]] {
             cross += 1;
         }
     }
@@ -335,8 +395,7 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
     let mut t = Graph::directed();
     let mut merged = 0usize;
     for (root, list) in &members {
-        let in_a = list.iter().any(|c| classes_a.contains(c));
-        let in_b = list.iter().any(|c| classes_b.contains(c));
+        let [in_a, in_b] = [0, 1].map(|i| list.iter().any(|c| source[c.as_str()][i]));
         merged += usize::from(in_a && in_b);
         let mut sides = Vec::new();
         if in_a {

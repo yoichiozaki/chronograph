@@ -2,9 +2,9 @@
 //! fresh validation of every version, and targeted cases for paths, targets, the class
 //! hierarchy, policies, budgets, statistics, sharing, named graphs, reports and errors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use chronograph_core::rdf::{self, Format, ParseOptions};
+use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value};
 
@@ -57,7 +57,7 @@ fn summary(v: &Validator) -> Vec<(String, String, Option<String>)> {
 }
 
 fn check_equal_to_fresh(v: &Validator, what: &str) {
-    let fresh = Validator::build_with(v.snapshot(), v.shapes(), v.policy(), v.graph())
+    let fresh = Validator::build_on(v.snapshot(), v.graphs(), v.shapes(), v.policy())
         .expect("fresh validation");
     assert_eq!(
         v.results(),
@@ -68,6 +68,25 @@ fn check_equal_to_fresh(v: &Validator, what: &str) {
     assert_eq!(v.focus_node_count(), fresh.focus_node_count(), "{what}");
     assert_eq!(v.conforms(), fresh.conforms(), "{what}");
     assert_eq!(v.result_count(), fresh.result_count(), "{what}");
+}
+
+/// The counters of an update against a count of the results of both versions.
+fn check_counters(before: &Validator, after: &Validator, what: &str) {
+    let mut change: BTreeMap<ValidationResult, i64> = BTreeMap::new();
+    for r in after.results().iter() {
+        *change.entry(r.clone()).or_default() += 1;
+    }
+    for r in before.results().iter() {
+        *change.entry(r.clone()).or_default() -= 1;
+    }
+    let gained: i64 = change.values().filter(|n| **n > 0).sum();
+    let lost: i64 = change.values().filter(|n| **n < 0).sum();
+    let st = after.stats();
+    assert_eq!(
+        (st.inserted_results as i64, st.removed_results as i64),
+        (gained, -lost),
+        "{what}: {st:?}"
+    );
 }
 
 const RICH: &str = r#"
@@ -289,7 +308,9 @@ fn random_histories_match_fresh_validation() {
             let mut next = Vec::new();
             for v in &validators[parent] {
                 let moved = v.at(&snap).expect("at");
-                check_equal_to_fresh(&moved, &format!("history {history} step {step}"));
+                let what = format!("history {history} step {step}");
+                check_equal_to_fresh(&moved, &what);
+                check_counters(v, &moved, &what);
                 assert_eq!(moved.stats().changed_triples, changed(&models[parent]));
                 match moved.mode() {
                     UpdateMode::Incremental => incremental += 1,
@@ -595,6 +616,69 @@ fn statistics_count_the_work_of_an_update() {
 }
 
 #[test]
+fn counters_report_only_the_results_that_changed() {
+    let s = shapes(
+        "ex:Many sh:targetNode ex:a ; sh:path ex:p ; sh:minCount 3 .
+         ex:Before sh:targetNode ex:a ; sh:path ex:start ; sh:lessThan ex:end .
+         ex:Typed sh:targetNode ex:a ; sh:class ex:C .
+         ex:One sh:targetClass ex:T1 ; sh:property ex:Shared .
+         ex:Two sh:targetClass ex:T2 ; sh:property ex:Shared .
+         ex:Shared sh:path ex:name ; sh:minCount 1 .",
+    );
+    // The value 9 of ex:start is not less than two values of ex:end: two equal results.
+    let first = "ex:a ex:p 1 , 2 ; ex:start 9 ; ex:end 3 , 4 . ex:x a ex:T1 .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, first);
+    let v1 = Validator::build(&g.commit("v1"), &s).unwrap();
+    assert_eq!(summary(&v1).len(), 5);
+    // What changes, the results gained and lost, and which policies rebuild (the conservative one
+    // after removals, both when the subclasses of ex:C change).
+    let changes = [
+        // Too few values before and after.
+        ("ex:p 1 , 2", "ex:p 1", (0, 0), [true, false]),
+        // No instance of ex:C before and after.
+        (
+            "ex:x a ex:T1 .",
+            "ex:x a ex:T1 . ex:D rdfs:subClassOf ex:C .",
+            (0, 0),
+            [true, true],
+        ),
+        // One of the two equal results goes, or both.
+        ("ex:end 3 , 4", "ex:end 3 , 10", (0, 1), [true, false]),
+        ("ex:end 3 , 4", "ex:end 10 , 11", (0, 2), [true, false]),
+        // The result of the shared property shape passes from ex:One to ex:Two.
+        ("a ex:T1", "a ex:T2", (0, 0), [true, false]),
+        // One result for another one.
+        (
+            "ex:p 1 , 2",
+            "ex:p 1 , 2 , 3 ; a ex:T1",
+            (1, 1),
+            [false, false],
+        ),
+    ];
+    for (old, new, counters, rebuilds) in changes {
+        let mut b = v1.snapshot().branch();
+        load(&mut b, &first.replace(old, new));
+        let target = b.commit(new);
+        for (policy, rebuilds) in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic]
+            .into_iter()
+            .zip(rebuilds)
+        {
+            let v2 = v1.with_policy(policy).at(&target).unwrap();
+            let st = v2.stats();
+            assert_eq!(
+                (st.inserted_results, st.removed_results),
+                counters,
+                "{new}: {st:?}"
+            );
+            assert_eq!(st.mode == UpdateMode::Rebuild, rebuilds, "{new}: {st:?}");
+            check_equal_to_fresh(&v2, new);
+            check_counters(&v1, &v2, new);
+        }
+    }
+}
+
+#[test]
 fn versions_share_the_results_they_do_not_change() {
     let s = shapes(
         "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
@@ -637,7 +721,7 @@ fn named_graphs_are_validated_on_their_own() {
     assert!(default.conforms());
     assert_eq!(default.focus_node_count(), 1);
     let named = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&ex("g"))).unwrap();
-    assert_eq!(named.graph(), Some(ex("g").as_str()));
+    assert_eq!(named.graphs(), &Graphs::named(&ex("g")).unwrap());
     assert_eq!(
         summary(&named),
         vec![(ex("a"), "MinCountConstraintComponent".into(), None)]
@@ -652,6 +736,148 @@ fn named_graphs_are_validated_on_their_own() {
         default.at(v2.snapshot()).unwrap().stats().changed_triples,
         0
     );
+    // A graph the snapshot does not hold (yet) is empty, and updates follow what it gets.
+    for absent in [ex("later"), "_:later".into()] {
+        let v = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&absent)).unwrap();
+        assert_eq!(v.focus_node_count(), 0);
+        assert_eq!(v.at(v2.snapshot()).unwrap().focus_node_count(), 0);
+    }
+    let v = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(&ex("later"))).unwrap();
+    let mut b = v1.branch();
+    let first = doc.lines().next().unwrap().replace("/g>", "/later>");
+    let more = format!("{doc}\n{first}");
+    rdf::load_into(&mut b, &more, Format::NQuads, &ParseOptions::default()).unwrap();
+    let v = v.at(&b.commit("later")).unwrap();
+    assert_eq!(v.mode(), UpdateMode::Incremental);
+    assert_eq!(summary(&v), summary(&named));
+    // What cannot name a graph is an error, not an empty graph.
+    for wrong in [
+        "",
+        "g",
+        "http://example.org/g ",
+        "\"http://example.org/g\"",
+        "_:bad?",
+        "<<( http://example.org/a http://example.org/p http://example.org/b )>>",
+        "<<( <http://example.org/a> <http://example.org/p> <http://example.org/b> )>>",
+    ] {
+        let e = Validator::build_with(&v1, &s, UpdatePolicy::Dynamic, Some(wrong)).unwrap_err();
+        assert!(
+            matches!(&e, Error::InvalidArgument(m) if m.contains("a graph name must be")),
+            "{wrong}: {e}"
+        );
+    }
+}
+
+#[test]
+fn selected_graphs_are_validated_as_one_graph() {
+    let shapes = shapes(RICH);
+    let pool = pool();
+    let names = [None, Some(ex("g1")), Some(ex("g2"))];
+    let selections: [&[usize]; 5] = [&[0], &[1], &[1, 0], &[1, 2], &[0, 1, 2]];
+    let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
+    let mut rng = Rng(0x0451_0451_0451_0451);
+    let mut modes = [[0; 2]; 2];
+    for history in 0..8 {
+        let mut tip = Graph::new_multi(true).commit("empty");
+        let mut validators = selections.map(|graphs| {
+            let graphs = graphs.iter().map(|&i| names[i].as_deref());
+            let graphs = Graphs::union(graphs).unwrap();
+            policies.map(|p| Validator::build_on(&tip, &graphs, &shapes, p).unwrap())
+        });
+        // The triples of each graph.
+        let mut model: [BTreeSet<Triple>; 3] = Default::default();
+        for step in 0..12 {
+            for _ in 0..1 + rng.below(if step < 4 { 25 } else { 4 }) {
+                let (i, t) = (rng.below(3), &pool[rng.below(pool.len())]);
+                if !model[i].remove(t) {
+                    model[i].insert(t.clone());
+                }
+            }
+            let quads: String = model
+                .iter()
+                .zip(&names)
+                .map(|(triples, name)| match name {
+                    None => ntriples(triples),
+                    Some(g) => ntriples(triples).replace(" .\n", &format!(" <{g}> .\n")),
+                })
+                .collect();
+            let mut g = tip.branch();
+            rdf::load_into(&mut g, &quads, Format::NQuads, &ParseOptions::default()).unwrap();
+            tip = g.commit("step");
+            for (graphs, validators) in selections.iter().zip(&mut validators) {
+                // The same triples as the default graph of another snapshot.
+                let union = graphs.iter().flat_map(|&i| model[i].clone()).collect();
+                let one = commit(&Graph::new_multi(true).commit(""), &union, "");
+                let one = Validator::build(&one, &shapes).unwrap();
+                for (v, modes) in validators.iter_mut().zip(&mut modes) {
+                    let what = format!("history {history} step {step} {:?}", v.graphs());
+                    let moved = v.at(&tip).unwrap();
+                    assert_eq!(moved.results(), one.results(), "{what}");
+                    assert_eq!(moved.focus_node_count(), one.focus_node_count(), "{what}");
+                    check_equal_to_fresh(&moved, &what);
+                    check_counters(v, &moved, &what);
+                    modes[usize::from(moved.mode() == UpdateMode::Rebuild)] += 1;
+                    *v = moved;
+                }
+            }
+        }
+    }
+    let [dynamic, conservative] = modes;
+    assert!(
+        dynamic[0] > 300 && conservative[0] > 300 && conservative[1] > 30,
+        "{modes:?}"
+    );
+}
+
+#[test]
+fn shapes_graphs_are_selected_in_datasets_and_snapshots() {
+    // The triples of a shapes graph in two named graphs, some of them in both, and another
+    // shapes graph in the default graph.
+    let all = rdf::parse_dataset(&format!("{PREFIXES}{RICH}"), Format::Turtle, None).unwrap();
+    let names = ["urn:s1", "urn:s2"].map(|g| rdf::Term::iri(g).unwrap());
+    let split = all.quads().iter().enumerate().flat_map(|(i, q)| {
+        let graphs = [&names[..1], &names[1..], &names[..]][i % 3];
+        let (s, p, o) = (q.subject(), q.predicate(), q.object());
+        let quad = |g: &rdf::Term| Quad::new(s.clone(), p.clone(), o.clone(), Some(g.clone()));
+        graphs.iter().map(move |g| quad(g).unwrap())
+    });
+    let other = format!("{PREFIXES} ex:Other sh:targetNode ex:x ; sh:nodeKind sh:Literal .");
+    let other = rdf::parse_dataset(&other, Format::Turtle, None).unwrap();
+    let dataset = Dataset::from_quads(split.chain(other.into_quads()));
+    let snapshot = rdf::from_dataset(&dataset, None, "").unwrap();
+    let both = Graphs::union([Some("urn:s1"), Some("urn:s2")]).unwrap();
+
+    let model: BTreeSet<Triple> = pool().into_iter().step_by(3).collect();
+    let data = commit(&Graph::new_multi(true).commit(""), &model, "");
+    let whole = Validator::build(&data, &shapes(RICH)).unwrap();
+    assert!(whole.result_count() > 20);
+    let selected = Shapes::from_dataset_graphs(&dataset, &both).unwrap();
+    let v = Validator::build(&data, &selected).unwrap();
+    assert_eq!(v.results(), whole.results());
+    // A snapshot labels its blank nodes anew, which reorders the results.
+    let selected = Shapes::from_snapshot_graphs(&snapshot, &both).unwrap();
+    let v = Validator::build(&data, &selected).unwrap();
+    let [mut found, mut expected] = [summary(&v), summary(&whole)];
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+    assert_eq!(selected.targeted_shapes().len(), 5);
+
+    let default = [
+        Shapes::from_dataset(&dataset),
+        Shapes::from_snapshot(&snapshot),
+        Shapes::from_dataset_graphs(&dataset, &Graphs::default()),
+        Shapes::from_snapshot_graphs(&snapshot, &Graphs::default()),
+    ];
+    for shapes in default {
+        assert_eq!(shapes.unwrap().targeted_shapes(), [ex("Other").into()]);
+    }
+    // One of the two graphs has half of every shape, and an absent one has none.
+    let half = Graphs::named("urn:s1").unwrap();
+    assert!(Shapes::from_snapshot_graphs(&snapshot, &half).is_err());
+    let absent = Graphs::named("urn:s3").unwrap();
+    let none = Shapes::from_snapshot_graphs(&snapshot, &absent).unwrap();
+    assert_eq!(none.shape_count(), 0);
 }
 
 #[test]
@@ -716,6 +942,176 @@ fn results_carry_paths_severities_and_messages() {
     );
 }
 
+/// The named graphs of `tests/data/shapes_graphs.trig` by their names (`"ok/..."`, `"ill/..."`
+/// or `"beyond/..."`, see the file), each as the default graph of a dataset of its own.
+fn syntax_cases() -> Vec<(String, Dataset)> {
+    let text = include_str!("data/shapes_graphs.trig");
+    let all = rdf::parse_dataset(text, Format::TriG, None).expect("the cases");
+    all.graph_names()
+        .into_iter()
+        .map(|name| {
+            let local = name.as_iri().and_then(|i| i.strip_prefix(EX)).unwrap();
+            let local = local
+                .replace("well-formed/", "ok/")
+                .replace("ill-formed/", "ill/");
+            let quads = all.quads().iter().filter(|q| q.graph() == Some(name));
+            let graph = quads.map(|q| {
+                let (s, p, o) = (q.subject(), q.predicate(), q.object());
+                Quad::new(s.clone(), p.clone(), o.clone(), None).unwrap()
+            });
+            (local, Dataset::from_quads(graph))
+        })
+        .collect()
+}
+
+#[test]
+fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
+    // The W3C's shapes graph for shapes graphs states most of the rules independently.
+    let w3c = include_str!("data/shacl/core/complex/shacl-shacl-data-shapes.ttl");
+    let w3c = Shapes::parse(w3c, Format::Turtle, None).unwrap();
+    let cases = syntax_cases();
+    let mut wrong: Vec<String> = Vec::new();
+    for (name, case) in &cases {
+        let snapshot = rdf::from_dataset(case, None, name).unwrap();
+        if Validator::build(&snapshot, &w3c).unwrap().conforms() == name.starts_with("ill/") {
+            wrong.push(format!("{name}: the W3C's shapes graph disagrees"));
+        }
+        // The same shapes as definitions that nothing targets, alone and beside a targeted shape.
+        let target = |p: &str| p.strip_prefix(SH).is_some_and(|p| p.starts_with("target"));
+        let untargeted: Vec<Quad> = (case.quads().iter())
+            .filter(|q| !target(q.predicate().as_str()))
+            .cloned()
+            .collect();
+        let used = "@prefix sh: <http://www.w3.org/ns/shacl#> .
+            <urn:used> sh:targetNode <urn:x> ; sh:nodeKind sh:IRI .";
+        let used = rdf::parse_dataset(used, Format::Turtle, None).unwrap();
+        let elsewhere = Dataset::from_quads(untargeted.iter().chain(used.quads()).cloned());
+        let mut compiled = vec![Shapes::from_dataset(case), Shapes::from_snapshot(&snapshot)];
+        if !name.contains("/target") {
+            compiled.push(Shapes::from_dataset(&Dataset::from_quads(untargeted)));
+            compiled.push(Shapes::from_dataset(&elsewhere));
+        }
+        for (k, compiled) in compiled.into_iter().enumerate() {
+            match compiled {
+                Ok(shapes) if name.starts_with("ok/") => {
+                    let s = Some(ex("S"));
+                    let root = [s.clone(), s, None, Some("urn:used".into())][k].clone();
+                    let found = shapes.targeted_shapes();
+                    if !found.iter().map(|s| s.to_string()).eq(root) {
+                        wrong.push(format!("{name} ({k}) has the targets {found:?}"));
+                    }
+                }
+                Ok(_) => wrong.push(format!("{name} ({k}) is accepted")),
+                Err(Error::InvalidArgument(why))
+                    if !name.starts_with("ok/") && why.contains("not well-formed: shape ") => {}
+                Err(e) => wrong.push(format!("{name} ({k}): {e}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
+    assert_eq!((count("ok/"), count("ill/"), count("beyond/")), (9, 93, 12));
+}
+
+#[test]
+fn a_path_that_grows_without_bound_is_refused() {
+    // Every level refers to the next one twice: 30 levels describe a path of 2^30 steps.
+    let levels: String = (0..30)
+        .map(|i| format!("_:p{i} sh:inversePath ( _:p{0} _:p{0} ) .\n", i + 1))
+        .collect();
+    let ttl = format!(
+        "{PREFIXES}{levels} _:p30 sh:inversePath ex:p .
+         ex:S sh:targetNode ex:x ; sh:path _:p0 ; sh:minCount 1 ."
+    );
+    let e = Shapes::parse(&ttl, Format::Turtle, None).unwrap_err();
+    assert!(e.to_string().contains("more than 10000 steps"), "{e}");
+}
+
+#[test]
+fn unused_definitions_are_checked_but_change_no_validation() {
+    let used = "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .";
+    let unused = "ex:Library a sh:NodeShape ; sh:closed true ; sh:class ex:C ; sh:node ex:Part .
+         ex:Part sh:property [ sh:path [ sh:inversePath ex:other ] ; sh:maxCount 1 ] .";
+    let with = shapes(&format!("{used} {unused}"));
+    assert_eq!(with.shape_count(), 2);
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:a ex:name \"A\" ; ex:other 1 . ex:D rdfs:subClassOf ex:C .",
+    );
+    let v1 = Validator::build(&g.commit("v1"), &with).unwrap();
+    assert_eq!((v1.focus_node_count(), v1.conforms()), (1, true));
+    // Nothing the definitions read decides about an update: neither the removal of a triple nor
+    // a change of the class hierarchy.
+    load(&mut g, "ex:a ex:name \"A\" . ex:E rdfs:subClassOf ex:C .");
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental, "{:?}", v2.stats());
+    assert_eq!(v2.stats().affected_focus_nodes, 0);
+    // A deactivated shape ends a recursion, because every node conforms to it, but its parameters
+    // are checked like any others.
+    let ended = shapes(
+        "ex:A sh:targetNode ex:x ; sh:node ex:B ; sh:nodeKind sh:Literal .
+         ex:B sh:deactivated true ; sh:node ex:A ; sh:not ex:B .",
+    );
+    load(&mut g, "ex:x ex:p 1 .");
+    let v = Validator::build(&g.commit("v3"), &ended).unwrap();
+    assert_eq!(
+        summary(&v),
+        vec![(ex("x"), "NodeKindConstraintComponent".into(), Some(ex("x")))]
+    );
+    for (ttl, needle) in [
+        ("ex:A sh:node ex:A .", "recursive (http://example.org/A -> "),
+        (
+            "ex:A sh:property [ sh:path ex:p ; sh:or ( ex:B ) ] . ex:B sh:not ex:A .",
+            " -> http://example.org/B -> http://example.org/A",
+        ),
+        (
+            "ex:A sh:deactivated true ; sh:minCount 1 .",
+            "not well-formed: shape http://example.org/A: only property shapes",
+        ),
+        (
+            "ex:A sh:deactivated true ; sh:node ex:B . ex:B sh:class \"C\" .",
+            "not well-formed: shape http://example.org/B: ",
+        ),
+        (
+            "ex:A sh:deactivated true ; sh:or ( \"no shape\" ) .",
+            "not well-formed: shape http://example.org/A: \"no shape\"",
+        ),
+    ] {
+        for target in ["", "ex:A sh:targetNode ex:x .", used] {
+            let e = Shapes::parse(&format!("{PREFIXES}{target}{ttl}"), Format::Turtle, None);
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(needle), "{target} {ttl}: {e}");
+        }
+    }
+}
+
+#[test]
+fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
+    // A chain of shapes, each with a target; the names sort with or against the chain.
+    let chain = |n: usize, forwards: bool| {
+        let name = |i: usize| format!("ex:s{:03}", if forwards { i } else { 999 - i });
+        let links: String = (0..n - 1)
+            .map(|i| {
+                let (s, t) = (name(i), name(i + 1));
+                format!("{s} sh:targetNode ex:x ; sh:node {t} .\n")
+            })
+            .collect();
+        let last = name(n - 1);
+        let text = format!("{PREFIXES}{links}{last} sh:nodeKind sh:Literal .");
+        Shapes::parse(&text, Format::Turtle, None)
+    };
+    let data = Graph::new_multi(true).commit("empty");
+    for forwards in [true, false] {
+        let deepest = chain(256, forwards).unwrap();
+        assert_eq!(deepest.shape_count(), 256);
+        let v = Validator::build(&data, &deepest).unwrap();
+        assert_eq!(v.result_count(), 255);
+        let e = chain(257, forwards).unwrap_err();
+        assert!(e.to_string().contains("more than 256 levels"), "{e}");
+    }
+}
+
 #[test]
 fn ill_formed_shapes_graphs_are_rejected() {
     for (ttl, needle) in [
@@ -729,16 +1125,16 @@ fn ill_formed_shapes_graphs_are_rejected() {
             "recursive",
         ),
         (
-            "ex:A sh:targetNode ex:x ; sh:minCount \"x\" .",
+            "ex:A sh:targetNode ex:x ; sh:path ex:p ; sh:minCount \"x\" .",
             "not a non-negative integer",
         ),
         (
-            "ex:A sh:targetNode ex:x ; sh:minCount -1 .",
-            "not a non-negative integer",
+            "ex:A sh:targetNode ex:x ; sh:minCount 1 .",
+            "only property shapes have",
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:pattern \"(a\" .",
-            "invalid regular expression",
+            "shape http://example.org/A: invalid regular expression",
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:pattern \"a\" ; sh:flags \"g\" .",
@@ -753,7 +1149,7 @@ fn ill_formed_shapes_graphs_are_rejected() {
             "not a node kind",
         ),
         (
-            "ex:A sh:targetNode ex:x ; sh:in ( ex:a ex:b ) ; sh:in ex:notAList .",
+            "ex:A sh:targetNode ex:x ; sh:in ex:notAList .",
             "well-formed RDF list",
         ),
         ("ex:A sh:targetClass \"C\" .", "not an IRI"),

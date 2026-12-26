@@ -15,6 +15,7 @@ use chronograph_core::{Snapshot, UpdatePolicy};
 use crate::args::Args;
 use crate::convert::{ApiError, float, uint, value_json};
 use crate::json::{Json, obj};
+use crate::rdf::graphs_json;
 
 /// What an ontology operation produced.
 pub(crate) enum Output {
@@ -54,15 +55,16 @@ fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
     }
 }
 
-/// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `policy`
-/// ("conservative"), `max_facts`, `max_work`.
+/// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `graph` (what it reads, see
+/// [`Args::graphs`]), `policy` ("conservative"), `max_facts`, `max_work`.
 pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
     let d = DatalogOptions::new();
     let options = DatalogOptions::new()
         .with_policy(policy(a)?)
         .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
         .with_max_work(a.u64_or("max_work", d.max_work)?);
-    Ok(Reasoner::build_with(s, profile(a)?, options)?)
+    let graphs = a.graphs("graph")?;
+    Ok(Reasoner::build_on(s, &graphs, profile(a)?, options)?)
 }
 
 /// The index summary of a reasoner.
@@ -77,6 +79,7 @@ pub(crate) fn summary(handle: u64, r: &Reasoner) -> Json {
         ("mode", Json::Str(r.mode().as_str().into())),
         ("policy", Json::Str(r.policy().as_str().into())),
         ("profile", Json::Str(r.profile().as_str().into())),
+        ("graph", graphs_json(r.graphs())),
         ("facts", n(r.fact_count())),
         ("triples", u(r.triples().len())),
         ("inferred", u(r.inferred().len())),
@@ -372,7 +375,11 @@ pub(crate) fn run(
     Ok(match op {
         "ontology_materialize" => {
             let r = reasoner("index")?;
-            Output::Snapshot(r.materialize(a.str_or("message", "materialize")?)?)
+            let message = a.str_or("message", "materialize")?;
+            Output::Snapshot(match a.nullable_str("graph")? {
+                None => r.materialize(message)?,
+                Some(graph) => r.materialize_into(graph, message)?,
+            })
         }
         "ontology_rules" => Output::Value(Json::Arr(
             rule_table(profile(a)?)
@@ -611,6 +618,53 @@ mod tests {
         assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
         let e = err(&mut s, r#"{"op":"ontology_materialize","index":1}"#);
         assert_eq!(e.at("name"), &Json::Str("HandleError".into()));
+    }
+
+    #[test]
+    fn reasoners_read_and_write_the_graphs_they_are_given() {
+        let mut s = Session::new();
+        let doc = r#"PREFIX : <http://ex/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n<urn:onto> { :Cat rdfs:subClassOf :Animal . }\n<urn:data> { :tom a :Cat . }"#;
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"rdf_parse","data":"{doc}","format":"trig"}}"#),
+        );
+        let mut animal = |graph: &str| {
+            let request = format!(
+                r#"{{"op":"index","snapshot":1,"kind":"reasoner","profile":"rdfs","graph":{graph}}}"#
+            );
+            let index = ok(&mut s, &request);
+            let request = format!(
+                r#"{{"op":"index_read","index":{},"query":"contains","triple":["http://ex/tom","http://www.w3.org/1999/02/22-rdf-syntax-ns#type","http://ex/Animal"]}}"#,
+                index.at("index").to_text()
+            );
+            let contains = ok(&mut s, &request).at("contains").to_text();
+            (contains, index.at("graph").to_text())
+        };
+        let answer = |contains: &str, graph: &str| (contains.to_string(), graph.to_string());
+        assert_eq!(animal("null"), answer("false", "null"));
+        assert_eq!(animal(r#""urn:data""#), answer("false", r#""urn:data""#));
+        let both = r#"["urn:data","urn:onto"]"#;
+        assert_eq!(animal(both), answer("true", both));
+        // The third index, handle 4, reads two graphs, so the target must be given.
+        let request = |graph: &str| format!(r#"{{"op":"ontology_materialize","index":4{graph}}}"#);
+        let e = err(&mut s, &request(""));
+        assert_eq!(e.at("name"), &Json::Str("InvalidValueError".into()));
+        let e = err(&mut s, &request(r#","graph":["urn:data"]"#));
+        assert_eq!(e.at("name"), &Json::Str("RequestError".into()));
+        for (graph, line) in [
+            (r#","graph":null"#, "<http://ex/Animal> ."),
+            (r#","graph":"urn:new""#, "<http://ex/Animal> <urn:new> ."),
+        ] {
+            let made = ok(&mut s, &request(graph)).at("snapshot").to_text();
+            let request = format!(r#"{{"op":"rdf_serialize","snapshot":{made},"format":"nq"}}"#);
+            let Json::Str(nquads) = ok(&mut s, &request).at("data").clone() else {
+                panic!("N-Quads")
+            };
+            let inferred = format!(
+                "<http://ex/tom> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> {line}\n"
+            );
+            assert!(nquads.contains(&inferred), "{nquads}");
+        }
     }
 
     #[test]

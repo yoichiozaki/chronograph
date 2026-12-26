@@ -92,7 +92,8 @@ assert [round(c.confidence, 2) for c in found] == [1.0, 0.62, 0.9, 1.0, 1.0]
 ```
 
 Equal labels score 1 and a label equal to a synonym 0.9. "Bat" and "Bats" differ, so their
-score is a string similarity. Each correspondence reads as an OWL axiom
+score combines the similarity of the names with the agreement of their neighbours
+([below](#alignment)). Each correspondence reads as an OWL axiom
 (`c.triple()`: here `owl:equivalentClass` or `owl:equivalentProperty`).
 
 ### Repairing the alignment
@@ -204,26 +205,28 @@ assert [message for _, message in fixed.history()] == [
 
 ## Reasoning
 
-`ontology.reasoner(snapshot, profile="owl-rl", *, policy="conservative", max_facts=10_000_000,
-max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over the **default graph**
-of a snapshot that holds RDF (a directed multigraph, as [`rdf.parse`](rdf.md#the-mapping) makes
-it; named graphs are ignored). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
+`ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative",
+max_facts=10_000_000, max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over
+the default graph of a snapshot that holds RDF (a directed multigraph, as
+[`rdf.parse`](rdf.md#the-mapping) makes it), or over the graphs that `graph`
+[selects](#named-graphs). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
 `max_work` are those of [`cg.datalog`](datalog.md). The rule sets are Datalog programs over the
-`triple(S, P, O)` relation of the snapshot, and the reasoner is a [Datalog](datalog.md) index:
+triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 
 | Member | Result |
 |---|---|
-| `triples()`, `inferred()` | every entailed RDF triple, or those the snapshot does not assert, sorted |
+| `triples()`, `inferred()` | every entailed RDF triple, or those that no graph it reads asserts, sorted |
 | `contains(triple)`, `triple in r` | whether a triple `(subject, predicate, object)` of node IDs is entailed |
 | `classes()` | the named classes: IRIs typed as classes or used in class axioms |
 | `is_subclass(a, b)`, `superclasses(c)`, `subsumptions()` | entailed subsumptions between named classes (below) |
 | `equivalent_classes()` | groups of named classes that are subclasses of each other |
-| `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance |
+| `unsatisfiable_classes()`, `is_unsatisfiable(c)` | named classes that can have no instance; the list leaves out `owl:Nothing`, which is empty by definition |
 | `inconsistencies()` | violations of the rules that conclude `false`, as `Inconsistency(rule, terms)` |
 | `explain(triple)`, `explain_unsatisfiable(c)`, `explain_inconsistency(i)` | a derivation (below), or `None` |
-| `materialize(message="")` | a child snapshot with every inferred triple added (below) |
+| `materialize(message="", *, graph=...)` | a child snapshot with every inferred triple added (below) |
 | `at(target)`, `with_policy(policy)` | the reasoner of a descendant version; another update policy |
-| `profile`, `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
+| `profile`, `graph` | the rule set; what it reads: `None`, a node ID, or a tuple of them |
+| `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
 
 `ontology.rules(profile)` lists the rules of a profile with their coverage (the tables
 [below](#rule-coverage)).
@@ -286,15 +289,53 @@ of other relations show how list and class-level rules got there:
 | `inconsistent` | `(rule, terms...)` | an inconsistency, padded with `""` to five values |
 
 **Materialization.** `materialize(message)` commits, as a child of the reasoner's version, the
-snapshot plus every inferred triple as a parallel edge with the attribute `inferred: True`
-(`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the annotation
-`{| attr:inferred true |}`. Its diff from the reasoner's version is exactly `inferred()`.
+snapshot plus every inferred triple, in the graph the reasoner reads, as a parallel edge with the
+attribute `inferred: True` (`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the
+annotation `{| attr:inferred true |}`. Its diff from the reasoner's version is exactly
+`inferred()`. `graph=` names another graph to write to (`None` for the default graph), whose
+triples stay as they are.
 
 **Versions.** `at(target)` moves the reasoner to a descendant version through
 [incremental Datalog maintenance](datalog.md#incremental-maintenance): the `"conservative"`
 policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the
 `"dynamic"` policy maintains both. The result always equals a fresh reasoner on the target;
 [performance](performance.md#ontology-reasoning-alignment-and-repair-05) has measurements.
+
+### Named graphs
+
+A dataset (TriG, N-Quads) keeps the ontology and the data of every source in graphs of their own,
+in one snapshot. `graph=` tells the reasoner what to read: the node ID of a named graph, `None` for
+the default graph, or an iterable of them, whose union is reasoned over as one RDF graph (a triple
+of several graphs counts once, and a blank node of several graphs is one node):
+
+```python
+kb = """
+PREFIX : <http://ex/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+<urn:onto> { :Cat rdfs:subClassOf :Animal . }
+<urn:data> { :tom a :Cat . }
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, kb, "trig")
+schema = ontology.reasoner(g.commit("first"), graph="urn:onto")
+assert schema.is_subclass("http://ex/Cat", "http://ex/Animal")
+assert ("http://ex/tom", TYPE, "http://ex/Cat") not in schema  # the data is another graph
+
+both = ontology.reasoner(schema.snapshot, graph=["urn:onto", "urn:data"])
+assert ("http://ex/tom", TYPE, "http://ex/Animal") in both
+rdf.load_into(g, kb.replace(":tom a :Cat .", ":tom a :Cat . :kitty a :Cat ."), "trig")
+both = both.at(g.commit("another cat"))
+assert both.mode == "incremental" and ("http://ex/kitty", TYPE, "http://ex/Animal") in both
+assert schema.at(both.snapshot).stats["changed_facts"] == 0  # the ontology did not change
+
+closure = both.materialize("closure", graph="urn:inferred")
+assert set(rdf.triples(closure, "urn:inferred")) == set(both.inferred())
+```
+
+Updates read only the changes to these graphs; a graph that the snapshot does not hold is empty
+until a version adds triples to it. A reasoner over several graphs cannot tell where inferred
+triples belong, so `materialize` needs `graph=` there (`InvalidValueError` otherwise). A string
+that cannot name a graph and a selection without any graph raise `InvalidValueError` too.
 
 ## Rule coverage
 
@@ -485,30 +526,68 @@ subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
 `c.triple("skos")` the SKOS mapping property (`skos:exactMatch`, `skos:broadMatch`,
 `skos:narrowMatch`).
 
-- **Names.** Labels (`rdfs:label`, `skos:prefLabel`), synonyms (`skos:altLabel`,
-  `oboInOwl:hasExactSynonym`, `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an
-  entity without a label, the local name of its IRI. Names are normalized: camel case and
-  letter–digit boundaries split, lower case, everything that is not a letter or a digit a space.
-- **Lexical matchers.** Equal names score 1 (two labels) or 0.9 (a label and a synonym, or two
-  synonyms); matcher `"label"` or `"synonym"`. Other pairs of names score the mean of a soft
-  token similarity (a symmetric Monge–Elkan measure whose tokens, weighted `1/√df` by their
-  document frequency, match when equal or when their ISUB similarity is at least 0.75, a typo)
-  and the ISUB string similarity of Stoilos, Stamou and Kollias (ISWC 2005). Candidates are the
-  pairs of entities whose names share a token or enough character trigrams (Dice ≥ 0.4).
+- **Entities.** A class is an IRI typed `owl:Class` or `rdfs:Class`, a term of an
+  `rdfs:subClassOf`, `owl:equivalentClass` or `owl:disjointWith` triple, or the subject or a
+  member of an `owl:unionOf` or `owl:intersectionOf` list, declared or not: the classes the
+  [reasoner](#reasoning) finds in the asserted triples. A property is an IRI typed
+  `owl:ObjectProperty`, `owl:DatatypeProperty` or `rdf:Property`, a term of an
+  `rdfs:subPropertyOf` triple, or the subject of an `rdfs:domain` or `rdfs:range` triple. The
+  terms of RDF, RDFS, OWL, XSD and SKOS are left out.
+- **Names.** Labels (`rdfs:label`, `skos:prefLabel`, `skosxl:prefLabel`), synonyms
+  (`skos:altLabel`, `skosxl:altLabel`, `skosxl:hiddenLabel`, `oboInOwl:hasExactSynonym`,
+  `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an entity without a label, the
+  local name of its IRI. When the value of such a property is a node, as in SKOS-XL and in OBO's
+  first OWL form, the name is the node's `rdfs:label` or `skosxl:literalForm`. Names are
+  normalized: camel case and letter–digit boundaries split, lower case, everything that is not a
+  letter or a digit a space.
+- **Lexical matchers.** Two entities have an equal-name score and a similarity, each that of
+  their best pair of names, and their lexical score is the larger one:
+  - The *equal-name score* is 1 for two equal labels (matcher `"label"`), 0.9 for a label equal to
+    a synonym or two equal synonyms (`"synonym"`), and 0 without equal names.
+  - The *similarity* compares the tokens of two names, which are their words without stop words
+    ("of", "the"), by a symmetric Monge–Elkan measure: every token contributes its best match in
+    the other name, 1 for an equal token, the ISUB similarity of Stoilos, Stamou and Kollias
+    (ISWC 2005) for one that is at least 0.75 similar (a typo) and else 0. The mean is weighted by
+    `1/√df`, where `df` counts the classes (or properties) of both ontologies that have the token
+    in a name, and the means of the two directions are averaged. Only when a name consists of stop
+    words are the two whole names compared, by ISUB. Equal names have a similarity of 1.
+
+  Candidates are the pairs of entities whose names share a token or enough character trigrams
+  (Dice ≥ 0.4).
 - **Structural matchers.** Anchors are mutually best pairs with a lexical score of at least 0.8;
   the neighbours (superclasses and subclasses) of anchored classes become candidates too.
   Similarity flooding (Melnik, Garcia-Molina and Rahm, ICDE 2002; inverse-product propagation,
   fixpoint formula C, at most 10 rounds) propagates lexical scores along subclass links, and
   neighbourhood agreement, after LogMap's locality principle, is the fraction of neighbours that
   anchors pair up. A pair's confidence is the larger of its equal-name score and
-  `0.6 × lexical + 0.4 × (flooding + agreement) / 2`; matcher `"structural"` when the structure
-  contributes more than the names, `"lexical"` otherwise. Properties use the anchors of their
-  domains and ranges. With `structural=False`, the confidence is the lexical score.
+  `0.6 × similarity + 0.4 × (flooding + agreement) / 2`; without equal names, the matcher is
+  `"structural"` when `(flooding + agreement) / 2` is larger than the similarity and `"lexical"`
+  otherwise. For properties, both terms are the fraction of their domains and ranges that the
+  class correspondences pair up. With `structural=False`, the confidence is the lexical score, so
+  equal names score 1 with a synonym too.
 - **Selection.** One-to-one and greedy by decreasing confidence, ties broken by the source and
   then the target IRI, keeping confidences of at least `threshold`. With `subsumptions=True`,
   classes left without an equivalent get `"<"` / `">"` correspondences (matcher
-  `"containment"`) when the tokens of one label are a proper subset of the other's and both end
-  with the same head word ("Flying animal" < "Animal").
+  `"containment"`) when the tokens of one name are a proper subset of the other's and both end
+  with the same head word ("Flying animal" < "Animal"). Their confidence is `0.5 + 0.5 × J`, where
+  `J` is the weight of the shared tokens divided by that of all tokens.
+
+"Red Car" and "Blue Car" share one of their two tokens. As the only names, "car" occurs twice and
+the others once, so their similarity is `(1/√2) / (1 + 1/√2) = √2 − 1` in either direction:
+
+```python
+import math
+
+cars = [
+    rdf.parse(f"""
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    <http://ex/{color}/car> a owl:Class ; rdfs:label "{color} Car" .""", "turtle")
+    for color in ("Red", "Blue")
+]
+(match,) = ontology.align(*cars, threshold=0.4, structural=False)
+assert match.matcher == "lexical" and math.isclose(match.confidence, math.sqrt(2) - 1)
+```
 
 The result depends only on the two snapshots' triples and the options: no hash order, threads
 or clocks. `evaluate(found, reference)` compares two alignments by source, target, relation and
@@ -553,10 +632,10 @@ anchored.
 
 `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40,
 max_nodes=1_000_000)` reads every correspondence as its OWL axiom and reasons over the two
-ontologies with the alignment's axioms (class-level rules of the profile). The classes the
-alignment makes unsatisfiable, but the ontologies alone leave satisfiable, are `unsatisfiable`;
-the classes the ontologies alone make unsatisfiable are `preexisting`, and no repair changes
-them.
+ontologies, merged as by [`integrate`](#integration), with the alignment's axioms (class-level
+rules of the profile). The classes the alignment makes unsatisfiable, but the ontologies alone
+leave satisfiable, are `unsatisfiable`; the classes the ontologies alone make unsatisfiable are
+`preexisting`, and no repair changes them.
 
 **Conflicts.** For every new unsatisfiable class, the asserted premises of its derivation
 include some correspondences. They are minimized by dropping one at a time while the class stays
@@ -601,7 +680,11 @@ confidence and `updates` the reasoner updates performed.
 exact_limit=40, max_nodes=1_000_000, vocabulary="owl", provenance="chronograph.ontology",
 message="integrate")` repairs the alignment (unless `repair=False`), then commits on a branch of
 `a` the triples of `b` and of the kept correspondences. IRIs, and so namespaces, stay as they
-are; a triple of both ontologies keeps the annotations of `a`. The result:
+are; a triple of both ontologies keeps the annotations of `a`. Blank nodes stay apart, as in an
+RDF merge: `[ a :Person ]` in both ontologies is two persons. A blank node of `b` with the label
+of one of `a` gets the next [copy number](rdf.md#the-mapping), so the labels of the result are
+stable as well. Only the blank nodes that two versions of one lineage have from their last common
+version are the same nodes. The result:
 
 - `snapshot`: the integrated ontology, a child of `a`, so `cg.diff(a, snapshot)` is what
   integration added. Each correspondence's triple has the edge attributes `confidence`,
@@ -609,16 +692,21 @@ are; a triple of both ontologies keeps the annotations of `a`. The result:
   annotations (`attr:confidence`, `attr:matcher`, `attr:provenance`). A correspondence whose
   triple an ontology already asserts is not written again (`already_asserted`).
   `vocabulary="skos"` writes SKOS mapping properties instead of OWL axioms; they carry no OWL
-  semantics, so the taxonomy keeps the two ontologies apart.
+  semantics, so the taxonomy keeps the two ontologies apart. SKOS does not tell classes from
+  properties either: when two IRIs denote both a class and a property, their two correspondences
+  are one SKOS triple. It is written once if both have the same confidence and matcher; otherwise
+  `integrate` raises `InvalidValueError` rather than drop the evidence of one.
 - `taxonomy`: a simple directed graph with a node per group of equivalent named classes (its
   smallest IRI; attributes `members` and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an
   edge to each direct superclass group: the transitive reduction of the entailed subsumptions
-  between groups.
+  between groups. `ontologies` names those that have a member of the group as a class, in the
+  sense of [`align`](#alignment); a class that only the reasoner finds, for example through a
+  subproperty of `rdfs:subClassOf`, comes from the ontologies whose triples mention it.
 - `correspondences`, `repair` and `report`: the correspondences kept, the repair, and the
   counts `triples`, `classes`, `groups`, `merged_groups`, `taxonomy_edges`, `correspondences`,
-  `removed`, `written`, `already_asserted`, `cross_subsumptions` (entailed subsumptions between
-  classes of different ontologies that are not equivalences), `inconsistencies`, and the list
-  `unsatisfiable`.
+  `removed`, `written` (new triples of correspondences), `already_asserted`,
+  `cross_subsumptions` (entailed subsumptions between classes of different ontologies that are
+  not equivalences), `inconsistencies`, and the list `unsatisfiable`.
 
 ## WebAssembly
 
@@ -629,11 +717,11 @@ The [WebAssembly protocol](wasm.md) has an index kind and seven operations. Snap
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
+| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `graph` (what it reads: a node ID, `null` for the default graph, or an array of them), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, graph, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
 | `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
 | `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
 | `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
-| `ontology_materialize` | `index`, `message` ("materialize") | the summary of the materialized snapshot |
+| `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
@@ -657,10 +745,11 @@ export, all on one versioned knowledge graph.
 ## Rust
 
 ```rust
+use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
     align, integrate, repair, AlignOptions, IntegrateOptions, Profile, Reasoner, RepairOptions,
 };
-use chronograph_core::rdf::{self, Format, ParseOptions};
+use chronograph_core::rdf::{self, Format, Graphs, ParseOptions};
 
 let zoo = rdf::parse(zoo_turtle, Format::Turtle, &ParseOptions::default(), "zoo 1.0")?;
 let vet = rdf::parse(vet_turtle, Format::Turtle, &ParseOptions::default(), "vet 1.0")?;
@@ -670,6 +759,10 @@ let found = align(&zoo, &vet, &AlignOptions::new())?;
 let fixed = repair(&zoo, &vet, &found, &RepairOptions::new())?;
 let merged = integrate(&zoo, &vet, &found, &IntegrateOptions::new())?;
 let moved = r.at(&later)?;                                 // incremental, like Datalog::at
+
+let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
+let of_graphs = Reasoner::build_on(&dataset, &graphs, Profile::OwlRl, DatalogOptions::new())?;
+let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
 ```
 
 ## Verification
@@ -691,9 +784,14 @@ let moved = r.at(&later)?;                                 // incremental, like 
   Python tests and the [benchmark](performance.md#ontology-reasoning-alignment-and-repair-05).
 - **Repair.** Exact repairs are checked against an enumeration of every subset of small
   alignments: they leave no new unsatisfiable class and no lighter subset does.
+- **Graphs.** Random histories over four graphs compare reasoners of six selections, moved under both
+  policies, with reasoners of the same triples in one default graph.
+- **Merges.** Random datasets with isomorphic blank nodes, triple terms and named graphs are merged
+  and compared by RDFC-1.0 with one document that has the statements of both, and in Python with
+  rdflib reading both documents into one graph.
 - **Mutation controls.** [Verification](verification.md#mutation-controls) lists the deliberate
   bugs in the rule sets, the incremental path, the repair search, the alignment's tie-breaking and
-  the integration's provenance that these tests must catch.
+  the integration's provenance and blank nodes that these tests must catch.
 
 [owlrl]: https://github.com/RDFLib/OWL-RL
 
@@ -704,7 +802,8 @@ let moved = r.at(&later)?;                                 // incremental, like 
   per class without following its interactions with other individuals (above).
 - The datatype rules are excluded, so literals with equal values and different lexical forms are
   different individuals, and cardinalities must be written in canonical form.
-- The reasoner reads the default graph only.
+- `align`, `repair` and `integrate` read the classes, names and axioms of the default graphs.
+  `integrate` copies the named graphs of `b` as well, but does not reason over them.
 - Alignment compares names and the subclass structure; it does not use instances,
   definitions written as restrictions, or external background knowledge.
 - The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get

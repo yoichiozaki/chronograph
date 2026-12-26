@@ -63,7 +63,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
   (tables 4–7 and 9; the datatype rules are excluded), shipped as built-in Datalog programs.
-  `reasoner(snapshot, profile, *, policy=…)` returns a `Reasoner` with the entailed triples,
+  `reasoner(snapshot, profile, *, graph=…, policy=…)` returns a `Reasoner` over the default graph,
+  a named graph or a union of graphs, with the entailed triples,
   `is_subclass`, `subsumptions`, `equivalent_classes`, `unsatisfiable_classes` (a fresh
   instance per class), `inconsistencies`, derivations that name the specifications' rules
   (`explain`, `explain_unsatisfiable`, `explain_inconsistency`), `materialize` (inferred
@@ -77,7 +78,7 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies on a branch, with each correspondence's confidence, matcher and provenance as
   edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
   `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
-  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; ten
+  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; twelve
   mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
@@ -87,6 +88,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Core constraint component, severities, messages and `sh:deactivated`.
   `shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns a `Validator`
   (`conforms`, `results`, `results_for`, `report()`, `at`, `with_policy`, `mode`, `stats`).
+  `graph` selects the data graph, and that of `shacl.Shapes` the shapes graph: the default graph, a
+  named graph or a union, so ontology, shapes and data can share one versioned dataset.
   `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
   whose targets or reads the commits' changes touch, found by a backward search along the
   shapes' paths; class-hierarchy changes that matter and updates over their work budget rebuild
@@ -99,7 +102,7 @@ Versioned knowledge graphs, live queries and exact optimization
   operations. The 98 SHACL Core tests of the W3C test suite are vendored with their license and
   all pass; pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
-  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Nine
+  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Eleven
   mutation controls.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
@@ -381,6 +384,36 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies (`ontology.integrate` and `ontology.repair`) compared every item with all those
   before it. Their time now grows in proportion: 32,000 inserted triples take 0.27 s instead of 5.8 s,
   and a path with `?` from a node with 32,000 neighbors 23 ms instead of 185 ms.
+
+### Fixed
+
+- **SHACL refuses a shapes graph that breaks a syntax rule of the Recommendation**
+  ([SHACL](docs/shacl.md)), with the shape and the reason, instead of validating something else:
+  shapes of the wrong kind (`sh:minCount` without a path, a `sh:NodeShape` with one), second values
+  of parameters that have only one, values of the wrong type (`sh:class "Person"`,
+  `sh:message 1`), property paths with a list of one member or several operators. Shapes that no
+  target leads to and deactivated shapes are checked like the others, for recursion as well.
+- **`inserted_results` and `removed_results` count the results that changed** also when a SHACL
+  validator rebuilds: a rebuild reported every old result as removed and every new one as
+  inserted.
+- **A SHACL validator refuses a `graph` that cannot name a graph** (a literal, an IRI with a
+  space) instead of finding nothing to validate.
+- `Reasoner.is_unsatisfiable` is true for `owl:Nothing` in the OWL 2 RL profile, as
+  `explain_unsatisfiable` proves; only the list `unsatisfiable_classes` leaves it out.
+- `ontology.align` reads names that are nodes: the synonyms of OBO's first OWL form
+  (`oboInOwl:hasRelatedSynonym` to a node with an `rdfs:label`) and SKOS-XL labels
+  (`skosxl:prefLabel`, `altLabel` and `hiddenLabel` to a node with a `skosxl:literalForm`).
+- **`integrate` and `repair` keep the blank nodes of the two ontologies apart**, as an RDF merge
+  does. Blank nodes with the same label were taken for one node: `[ a :Person ]` in both ontologies
+  became one person, and unrelated nodes named `_:x` could make the result inconsistent.
+- **`integrate(vocabulary="skos")` no longer drops the confidence and the matcher of a
+  correspondence** when a class and a property correspondence of the same IRIs are one SKOS triple:
+  it refuses them if their evidence differs, and `written` counts the triples written.
+- **Classes that only an `owl:unionOf` or `owl:intersectionOf` axiom names** are aligned, and the
+  taxonomy of `integrate` tells which ontology they come from: `ontologies` was empty for them, and
+  `merged_groups` and `cross_subsumptions` missed them.
+- The [description of `ontology.align`](docs/ontology.md#alignment) states how names are scored; it
+  averaged two measures that the matcher never averages.
 
 ## 0.4.0 — unreleased
 

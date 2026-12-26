@@ -4,8 +4,8 @@
 
 use chronograph_core as core;
 use core::rdf::{
-    self, BaseDirection, CanonicalOptions, Format, HashAlgorithm, Literal, ParseOptions, Prefixes,
-    RdfView, Term, TermRef, Triple,
+    self, BaseDirection, CanonicalOptions, Format, Graphs, HashAlgorithm, Literal, ParseOptions,
+    Prefixes, RdfView, Term, TermRef, Triple,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyString;
@@ -40,6 +40,17 @@ fn format_arg(name: &str) -> PyResult<Format> {
             "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\" or \"trig\")"
         ))
     })
+}
+
+/// The node IDs of the graphs that are read as one, with `None` for the default graph.
+pub(crate) type GraphNames = Vec<Option<String>>;
+
+pub(crate) fn graphs_arg(names: &GraphNames) -> PyResult<Graphs> {
+    Graphs::union(names.iter().map(Option::as_deref)).map_err(to_py_err)
+}
+
+pub(crate) fn graph_names(graphs: &Graphs) -> GraphNames {
+    graphs.iter().map(|g| g.map(str::to_owned)).collect()
 }
 
 /// The document: a `str`, or bytes-like data decoded as UTF-8.

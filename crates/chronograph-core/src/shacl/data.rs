@@ -1,41 +1,26 @@
-//! Triple access to the data graph of a snapshot: one graph of the dataset it holds (the
-//! default graph or a named graph), read straight from the persistent adjacency, so every
-//! version is read without an index of its own.
+//! Triple access to the data graph of a snapshot, a selection of the graphs of the dataset it
+//! holds, read straight from the persistent adjacency, so every version is read without an index
+//! of its own.
 
 use std::sync::Arc;
 
 use crate::graph::Snapshot;
+use crate::rdf::Graphs;
 use crate::symbols::{Handle, NamesView};
 
 /// The data graph of a snapshot. `work` counters count the adjacency entries examined.
 pub(crate) struct Data<'a> {
     snapshot: &'a Snapshot,
     names: NamesView,
-    graph: Option<&'a str>,
+    graphs: &'a Graphs,
 }
 
 impl<'a> Data<'a> {
-    pub(crate) fn new(snapshot: &'a Snapshot, graph: Option<&'a str>) -> Data<'a> {
+    pub(crate) fn new(snapshot: &'a Snapshot, graphs: &'a Graphs) -> Data<'a> {
         Data {
             snapshot,
             names: snapshot.names(),
-            graph,
-        }
-    }
-
-    /// The predicate of a parallel-edge key if the triple belongs to the data graph.
-    pub(crate) fn predicate_of<'k>(&self, key: &'k str) -> Option<&'k str> {
-        match (key.split_once(' '), self.graph) {
-            (None, None) => Some(key),
-            (Some((p, g)), Some(want)) if g == want => Some(p),
-            _ => None,
-        }
-    }
-
-    fn has_key(&self, records: &crate::attrs::Attrs, p: &str) -> bool {
-        match self.graph {
-            None => records.contains_key(p),
-            Some(g) => records.keys().any(|k| k.split_once(' ') == Some((p, g))),
+            graphs,
         }
     }
 
@@ -49,7 +34,7 @@ impl<'a> Data<'a> {
         for a in state.out(h) {
             *work += 1;
             if let Some(records) = state.edge_attr_map((h, a.node))
-                && self.has_key(records, p)
+                && self.graphs.hold(records, p)
             {
                 out.push(self.names.arc(a.node));
             }
@@ -67,7 +52,7 @@ impl<'a> Data<'a> {
         for a in state.inc(h) {
             *work += 1;
             if let Some(records) = state.edge_attr_map((a.node, h))
-                && self.has_key(records, p)
+                && self.graphs.hold(records, p)
             {
                 out.push(self.names.arc(a.node));
             }
@@ -96,13 +81,14 @@ impl<'a> Data<'a> {
             *work += 1;
             if let Some(records) = state.edge_attr_map((h, a.node)) {
                 for key in records.keys() {
-                    if let Some(p) = self.predicate_of(key) {
+                    if let Some(p) = self.graphs.predicate_of(key) {
                         out.push((Arc::from(p), self.names.arc(a.node)));
                     }
                 }
             }
         }
         out.sort();
+        out.dedup();
         out
     }
 
@@ -115,7 +101,7 @@ impl<'a> Data<'a> {
             for a in state.out(h) {
                 *work += 1;
                 if let Some(records) = state.edge_attr_map((h, a.node))
-                    && self.has_key(records, p)
+                    && self.graphs.hold(records, p)
                 {
                     out.push((self.names.arc(h), self.names.arc(a.node)));
                 }
@@ -125,7 +111,7 @@ impl<'a> Data<'a> {
         out
     }
 
-    /// The predicates of the data graph's triples stored on the edge `(u, v)`.
+    /// The predicates of the data graph's triples stored on the edge `(u, v)`, sorted.
     pub(crate) fn predicates_between(&self, u: Handle, v: Handle) -> Vec<Arc<str>> {
         let state = self.snapshot.state();
         if !state.contains(u) || !state.contains(v) {
@@ -134,9 +120,12 @@ impl<'a> Data<'a> {
         let Some(records) = state.edge_attr_map((u, v)) else {
             return Vec::new();
         };
-        records
+        let mut out: Vec<Arc<str>> = records
             .keys()
-            .filter_map(|k| self.predicate_of(k).map(Arc::from))
-            .collect()
+            .filter_map(|k| self.graphs.predicate_of(k).map(Arc::from))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 }

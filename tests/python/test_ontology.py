@@ -604,6 +604,48 @@ PREFIX rdfs: <{RDFS}>
         with self.assertRaises(cg.LimitExceededError):
             ontology.reasoner(self.s, max_facts=10)
 
+    def test_ontology_and_data_in_the_graphs_of_a_dataset(self) -> None:
+        def kb(data: str) -> str:
+            prefixes, axioms = self.doc.split(":Cat", 1)
+            onto, _ = axioms.split(":tom")
+            return f"{prefixes} <urn:onto> {{ :Cat{onto} }} <urn:data> {{ {data} }} :rex a :Dog ."
+
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, kb(":tom a :Cat ."), "trig")
+        v1 = g.commit("v1")
+        rdf.load_into(g, kb(":tom a :Cat . :kitty a :Cat ."), "trig")
+        v2 = g.commit("v2")
+        animal = EX + "Animal"
+        onto = ontology.reasoner(v1, graph="urn:onto")
+        self.assertEqual(onto.graph, "urn:onto")
+        self.assertTrue(onto.is_subclass(EX + "Cat", animal))
+        self.assertNotIn((EX + "tom", TYPE, EX + "Cat"), onto)
+        self.assertEqual(onto.at(v2).stats["changed_facts"], 0)
+        both = ontology.reasoner(v1, graph=["urn:onto", "urn:data"])
+        self.assertEqual(both.graph, ("urn:data", "urn:onto"))
+        self.assertIn((EX + "tom", TYPE, animal), both)
+        self.assertNotIn((EX + "rex", TYPE, EX + "Dog"), both)
+        moved = both.at(v2)
+        self.assertEqual((moved.mode, moved.graph), ("incremental", both.graph))
+        self.assertIn((EX + "kitty", TYPE, animal), moved)
+        self.assertEqual(moved.triples(), ontology.reasoner(v2, graph=both.graph).triples())
+        self.assertIsNone(ontology.reasoner(v1).graph)
+        # Inferred triples go to the graph that is read, or to a given one.
+        made = onto.materialize("closure")
+        self.assertEqual({q.graph for q in rdf.quads(made)}, {None, "urn:onto", "urn:data"})
+        self.assertEqual(rdf.triples(made, "urn:data"), rdf.triples(v1, "urn:data"))
+        self.assertEqual(len(rdf.triples(made, "urn:onto")), len(onto.triples()))
+        with self.assertRaisesRegex(cg.InvalidValueError, "several graphs"):
+            both.materialize()
+        for graph in ("urn:closure", None):
+            made = both.materialize("closure", graph=graph)
+            self.assertEqual({*rdf.triples(v1, graph), *both.inferred()}, {*rdf.triples(made, graph)})
+            self.assertEqual(made.message, "closure")
+        with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+            ontology.reasoner(v1, graph=["urn:onto", '"urn:data"'])
+        with self.assertRaisesRegex(cg.InvalidValueError, "at least one graph"):
+            ontology.reasoner(v1, graph=())
+
     def test_incremental_reasoning_equals_fresh_reasoning(self) -> None:
         rnd = random.Random(5)
         pool = sorted(generate(3, "owl-rl") | generate(4, "owl-rl"))
@@ -845,6 +887,55 @@ class Integrations(unittest.TestCase):
         self.assertEqual(skos.report["merged_groups"], 0)
         with self.assertRaises(cg.InvalidValueError):
             ontology.integrate(pair.a, pair.b, found, vocabulary="rdf")  # type: ignore[arg-type]
+
+    @unittest.skipIf(rdflib is None, "rdflib is not installed")
+    def test_ontologies_are_merged_as_rdflib_merges_documents(self) -> None:
+        from rdflib.compare import isomorphic
+
+        forms = [
+            "[] a :Person .",
+            "[] a :Person ; :knows [ a :Person ] .",
+            ":Cat rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :eats ; owl:someValuesFrom :Fish ] .",
+            ":Pet owl:unionOf ( :Cat [ owl:complementOf :Wild ] ) .",
+            "_:x :knows _:x .",
+            ":Cat :eats :Fish .",
+        ]
+        prefixes = f"PREFIX : <{EX}> PREFIX owl: <{OWL}> PREFIX rdfs: <{RDFS}> "
+        rnd = random.Random(436)
+        shared = 0
+        for _ in range(20):
+            docs = [prefixes + "\n".join(rnd.choices(forms, k=rnd.randrange(1, 6))) for _ in range(2)]
+            merged = rdflib.Graph()  # every document has blank nodes of its own
+            for doc in docs:
+                merged.parse(data=doc, format="turtle")
+            a, b = (rdf.parse(doc, "turtle") for doc in docs)
+            out = ontology.integrate(a, b, [])
+            ours = rdflib.Graph().parse(data=rdf.serialize(out.snapshot, "ntriples"), format="nt")
+            self.assertTrue(isomorphic(ours, merged), docs)
+            self.assertEqual(out.report["triples"], len(merged))
+            labels = [{n for n in s.nodes() if n.startswith("_:")} for s in (a, b)]
+            shared += len(labels[0] & labels[1])
+        self.assertGreater(shared, 20)
+
+    def test_a_class_and_a_property_correspondence_never_lose_evidence(self) -> None:
+        # The IRIs are classes and properties at once, which SKOS does not tell apart.
+        a, b = (
+            rdf.parse(
+                f'<http://ex/{x}> a <{rdf.OWL}Class>, <{rdf.OWL}ObjectProperty> ; <{rdf.RDFS}label> "Unit" .',
+                "turtle",
+            )
+            for x in "AB"
+        )
+        cls, prop = ontology.align(a, b)
+        self.assertEqual((cls.kind, prop.kind), ("class", "property"))
+        for vocabulary, written in (("owl", 2), ("skos", 1)):
+            out = ontology.integrate(a, b, [cls, prop], vocabulary=vocabulary)  # type: ignore[arg-type]
+            self.assertEqual(out.report["written"], written)
+            self.assertEqual(len(out.snapshot.edge_attrs("http://ex/A", "http://ex/B")), written)
+        reviewed = prop._replace(confidence=0.7, matcher="manual")
+        self.assertEqual(ontology.integrate(a, b, [cls, reviewed]).report["written"], 2)
+        with self.assertRaisesRegex(cg.InvalidValueError, "different evidence.*0.700, manual"):
+            ontology.integrate(a, b, [cls, reviewed], vocabulary="skos")
 
 
 if __name__ == "__main__":

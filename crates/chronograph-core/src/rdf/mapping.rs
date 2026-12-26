@@ -6,20 +6,23 @@
 //! space and the graph name's node ID (named graphs), with weight 1. Literal-valued annotations
 //! on a blank reifier become the parallel edge's attributes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use super::ATTRIBUTE_NAMESPACE;
+use super::dataset::{for_each_blank_in_id, labels_apart};
 use super::iri;
 use super::lex::Interner;
 use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use super::xsd;
 use crate::attrs::{Attrs, Value};
+use crate::diff::{Composed, compose_all};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::{decode_record, record};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Handle, NamesView};
+use crate::version::path_from_lca;
 
 fn invalid(msg: String) -> Error {
     Error::InvalidArgument(msg)
@@ -40,6 +43,19 @@ pub(crate) fn split_key(key: &str) -> (&str, Option<&str>) {
         Some(i) => (&key[..i], Some(&key[i + 1..])),
         None => (key, None),
     }
+}
+
+/// The graph name a node ID denotes: `InvalidArgument` unless it is an IRI or a blank node, since
+/// no other term names a graph.
+pub(crate) fn graph_name(id: &str) -> Result<Term> {
+    Term::from_node_id(id)
+        .ok()
+        .filter(Term::is_resource)
+        .ok_or_else(|| {
+            invalid(format!(
+                "a graph name must be an IRI or a blank node, not {id:?}"
+            ))
+        })
 }
 
 /// The attribute key of an annotation property.
@@ -298,6 +314,65 @@ pub(crate) fn mark_blanks(t: &Term, out: &mut HashSet<Arc<str>>) {
         }
         _ => {}
     }
+}
+
+/// The labels of the blank nodes of a snapshot that holds RDF: nodes, parts of triple terms and
+/// graph names. Given the changes since an earlier version, those that the earlier version has
+/// too come second, apart from the others.
+fn blank_labels(
+    snapshot: &Snapshot,
+    since: Option<&Composed>,
+) -> (BTreeSet<Arc<str>>, BTreeSet<Arc<str>>) {
+    let names = snapshot.names();
+    let state = snapshot.state();
+    let (mut labels, mut older) = (BTreeSet::new(), BTreeSet::new());
+    let mut add = |id: &str, old: &dyn Fn(&Composed) -> bool| {
+        for_each_blank_in_id(id, &mut |label| {
+            if since.is_some_and(old) {
+                older.insert(label.clone());
+            }
+            labels.insert(label.clone());
+        });
+    };
+    state.nodes.for_each(|h, _| {
+        let h = h as Handle;
+        add(names.get(h), &|c| c.nodes.get(&h).is_none_or(|(b, _)| *b));
+        for a in state.out(h) {
+            for key in state
+                .edge_attr_map((h, a.node))
+                .into_iter()
+                .flat_map(|r| r.keys())
+            {
+                if let (_, Some(graph)) = split_key(key) {
+                    let edge = ((h, a.node), key.clone());
+                    add(graph, &|c| {
+                        c.edge_attrs.get(&edge).is_none_or(|(b, _)| b.is_some())
+                    });
+                }
+            }
+        }
+    });
+    labels.retain(|l| !older.contains(l));
+    (labels, older)
+}
+
+/// New labels for the blank nodes of `b` that must not become blank nodes of `a` when the
+/// quads of `b` are added to `a` (the RDF merge): those that have the label of one of `a`, unless
+/// both snapshots have it from their last common version.
+pub(crate) fn standardize_apart(a: &Snapshot, b: &Snapshot) -> HashMap<Arc<str>, Arc<str>> {
+    let since = if a.same_lineage(b) {
+        let path = path_from_lca(a.meta(), b.meta());
+        path.ok().map(|path| compose_all(&path))
+    } else {
+        None
+    };
+    let (labels, shared) = blank_labels(b, since.as_ref());
+    if labels.is_empty() {
+        return HashMap::new();
+    }
+    let mut taken = blank_labels(a, None).0;
+    taken.extend(shared);
+    labels_apart(&labels, &taken)
 }
 
 /// The parallel edges from one subject to one object: `(subject, object, [(key, record)])`.
@@ -578,15 +653,12 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
                     Some(g) => Some(match graphs.get(g) {
                         Some(t) => t.clone(),
                         None => {
-                            let t = Term::from_node_id(g)
-                                .ok()
-                                .filter(Term::is_resource)
-                                .ok_or_else(|| {
-                                    invalid(format!(
-                                        "parallel edge ({u:?}, {v:?}) has key {key:?}, whose \
-                                         graph name {g:?} is not an IRI or a blank node"
-                                    ))
-                                })?;
+                            let t = graph_name(g).map_err(|_| {
+                                invalid(format!(
+                                    "parallel edge ({u:?}, {v:?}) has key {key:?}, whose graph \
+                                     name {g:?} is not an IRI or a blank node"
+                                ))
+                            })?;
                             mark_blanks(&t, &mut labels);
                             graphs.insert(g.to_string(), t.clone());
                             t

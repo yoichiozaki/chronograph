@@ -389,11 +389,13 @@ mutant and requires its named test to fail:
 | the conservative SHACL policy maintains removals without reporting a rebuild | `shacl_conservative_policy_rebuilds_after_a_removal` |
 | SHACL validations cached by version depth (shared sibling state) | `shacl_sibling_results_are_independent` |
 | `sh:qualifiedValueShapesDisjoint` counts values that conform to a sibling shape | `shacl_qualified_disjoint_values_exclude_sibling_shapes` |
+| SHACL shapes that no target leads to are not checked | `unused_definitions_are_checked_but_change_no_validation` (`tests/shacl.rs`) |
+| a rebuilt SHACL validator reports every result as removed and inserted | `counters_report_only_the_results_that_changed` (`tests/shacl.rs`) |
 | regular expressions let `$` match before a final newline (Perl rather than XPath) | `regex::tests::multi_line_anchors_follow_xpath` (core unit) |
 | case-insensitive character ranges miss the case variants of their characters | `regex::tests::case_insensitivity_follows_case_variants` (core unit) |
 | regular expressions nest without a limit | `regex::tests::nesting_is_limited_and_needs_no_stack` (core unit) |
 | a replacement keeps the matches that a better one voids | `regex::tests::replacing_in_one_pass_equals_a_search_after_every_match` (core unit) |
-| the reasoner reads the triples of named graphs | `ontology::tests::named_graphs_are_not_reasoned_over` (core unit) |
+| the reasoner reads the triples of graphs that were not selected | `ontology::tests::named_graphs_are_not_reasoned_over` (core unit) |
 | list rules read lists that do not end in `rdf:nil` | `ontology::tests::rules_without_their_premises_derive_nothing` (core unit) |
 | a class under one of two disjoint classes is reported unsatisfiable | `ontology::tests::class_level_rules_decide_subsumption_and_satisfiability` (core unit) |
 | generalized triples with literal subjects are reported as RDF triples | `ontology::tests::datatype_rules_and_axiomatic_triples_are_excluded` (core unit) |
@@ -403,6 +405,8 @@ mutant and requires its named test to fail:
 | the hitting-set bound adds up conflicts that share correspondences (prunes the optimum) | `ontology::tests::exact_repairs_are_minimal_against_brute_force` (core unit) |
 | alignment ties go to the larger source IRI | `ontology::tests::alignment_breaks_ties_by_iri_and_is_deterministic` (core unit) |
 | integration records the matcher as the provenance | `ontology::tests::integration_records_provenance_and_builds_a_taxonomy` (core unit) |
+| integration drops the evidence of a correspondence whose SKOS triple another one has | `ontology::tests::correspondences_that_share_a_triple_keep_their_evidence` (core unit) |
+| blank nodes of two ontologies with the same label become one node | `ontology::tests::unions_are_rdf_merges` (core unit) |
 | `revert` undoes a merged-in commit against the merge base (its branch's earlier commits too) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge does not record the version it merged (merged-in commits cannot be reverted) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | an index of any version moves to a history started from another one | `only_an_index_of_the_cut_version_moves_on` (`tests/without_history.rs`) |

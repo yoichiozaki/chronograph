@@ -64,11 +64,13 @@ assert "sh:conforms false" in report and "sh:focusNode ex:bob" in report
 
 ## Shapes graphs
 
-`shacl.Shapes(source, format=None, *, base=None)` compiles a shapes graph: a document (text,
-UTF-8 bytes or a path, read like [`rdf.parse`](rdf.md); Turtle unless `format` or a path's
-extension says otherwise) or a snapshot that holds RDF, whose default graph is the shapes graph.
-`validator` also takes such a snapshot directly. Compiled shapes are immutable and shared by
-every validator built from them; `owl:imports` is not followed.
+`shacl.Shapes(source, format=None, *, base=None, graph=None)` compiles a shapes graph: a document
+(text, UTF-8 bytes or a path, read like [`rdf.parse`](rdf.md); Turtle unless `format` or a path's
+extension says otherwise) or a snapshot that holds RDF. The shapes graph is the default graph of
+either, or [what `graph` selects](#the-data-graph). `validator` also takes a snapshot whose
+default graph is the shapes graph directly. Compiled shapes are immutable and shared by every
+validator built from them, and they do not follow versions: compile again after a commit that
+changes the shapes. `owl:imports` is not followed.
 
 SHACL Core is implemented in full:
 
@@ -78,11 +80,14 @@ SHACL Core is implemented in full:
   a SHACL instance of `rdfs:Class` in the shapes graph targets the instances of itself).
 - **Shapes.** Node shapes and property shapes, recognized as section 2.1 of the Recommendation
   says (SHACL instances of `sh:NodeShape` or `sh:PropertyShape`, subjects of targets and of
-  constraint parameters, and the shapes other shapes refer to). Shapes without targets are
-  validated only when another shape refers to them.
-- **Paths.** Predicate, inverse (`sh:inversePath`), sequence (an RDF list), alternative
-  (`sh:alternativePath`), `sh:zeroOrMorePath`, `sh:oneOrMorePath` and `sh:zeroOrOnePath`, nested
-  in any way.
+  constraint parameters, and the shapes other shapes refer to). A shape that no target leads to
+  validates nothing, and nothing it reads makes an update look at a node; it must be well-formed
+  all the same, so a library of definitions can be checked before anything uses it.
+- **Paths.** Predicate, inverse (`sh:inversePath`), sequence (an RDF list of at least two paths),
+  alternative (`sh:alternativePath` with a list of at least two), `sh:zeroOrMorePath`,
+  `sh:oneOrMorePath` and `sh:zeroOrOnePath`, nested in any way. The blank node of an operator has
+  that triple and no other, so a path never reads in two ways; the blank node of a sequence may
+  have more, which are ignored.
 - **Every Core constraint component**, with severities (`sh:severity`, `sh:Violation` by default),
   messages (`sh:message`, copied into every result of the shape) and `sh:deactivated`:
 
@@ -98,13 +103,32 @@ SHACL Core is implemented in full:
 | Other | `sh:closed` with `sh:ignoredProperties`, `sh:hasValue`, `sh:in` |
 
 A shapes graph that is not well-formed raises `InvalidValueError` (Rust
-`Error::InvalidArgument`) naming the shape and the reason: a parameter with the wrong kind of
-value (`sh:minCount "x"`, a `sh:class` that is not an IRI), an ill-formed list or path, a
-`sh:property` without `sh:path`, an invalid `sh:pattern` or flag. **Recursive shapes** — a shape
-that refers to itself through `sh:node`, `sh:property`, `sh:not`, `sh:and`, `sh:or`, `sh:xone` or
-`sh:qualifiedValueShape` — are rejected the same way, because SHACL leaves their meaning
-undefined. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL Advanced Features are not
-implemented: their triples are ignored.
+`Error::InvalidArgument`) naming the shape and the reason. The
+[syntax rules](https://www.w3.org/TR/shacl/#syntax-rules) of the Recommendation for SHACL Core
+decide:
+
+- **Kinds.** A shape with `sh:path` is a property shape, any other one a node shape, declared or
+  not. An instance of `sh:NodeShape` has no path and an instance of `sh:PropertyShape` has one;
+  `sh:node` refers to node shapes and `sh:property` to property shapes. Only property shapes have
+  `sh:minCount`, `sh:maxCount`, `sh:uniqueLang`, `sh:lessThan`, `sh:lessThanOrEquals` and
+  `sh:qualifiedValueShape`.
+- **Numbers of values.** The targets, `sh:message`, `sh:class`, `sh:hasValue`, the property pairs,
+  `sh:node`, `sh:property`, `sh:not`, `sh:and`, `sh:or` and `sh:xone` may repeat; each value of a
+  parameter is a constraint of its own. Every other property has at most one value: two
+  `sh:minCount`, or two `sh:pattern` in one shape, are an error.
+- **Types.** Counts and lengths are `xsd:integer` literals (and not negative), bounds are literals,
+  `sh:pattern` and `sh:flags` are strings and valid; messages are strings, with or without a
+  language tag; classes, datatypes, the predicates of property pairs, ignored properties and
+  severities are IRIs; a target node is an IRI or a literal; `sh:deactivated` is `true` or `false`;
+  lists and paths are well-formed.
+
+These rules hold for every shape: also for one that no target leads to, and for a deactivated one.
+
+**Recursive shapes** — a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
+`sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape` — are rejected the same way, targeted or
+not, because SHACL leaves their meaning undefined. A deactivated shape ends such a cycle: every
+node conforms to it, whatever it refers to. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL
+Advanced Features are not implemented: their triples are ignored.
 
 Points where the Recommendation leaves room, or where implementations differ:
 
@@ -116,10 +140,9 @@ Points where the Recommendation leaves room, or where implementations differ:
 - **`sh:datatype`** accepts a literal of that datatype whose lexical form is valid, for the XSD
   datatypes the [RDF module](rdf.md#terms-and-values) knows (`xsd:integer`, `xsd:dateTime`,
   `xsd:byte`, ...); literals of other datatypes are taken as well-formed.
-- **Boolean parameters** (`sh:closed`, `sh:uniqueLang`, `sh:deactivated`,
-  `sh:qualifiedValueShapesDisjoint`) are on only for the lexical form `true`: `"1"^^xsd:boolean`
-  is off, as the W3C test `uniqueLang-002` expects, and a value that is not an `xsd:boolean` is
-  an error.
+- **Boolean parameters** (`sh:closed`, `sh:uniqueLang`, `sh:qualifiedValueShapesDisjoint`) are on
+  only for the lexical form `true`: `"1"^^xsd:boolean` is off, as the W3C test `uniqueLang-002`
+  expects, and a value that is not an `xsd:boolean` is an error.
 - **Results are a multiset**, not deduplicated: a value that fails `sh:lessThan` against two
   values of the other property gives two results, as do the results of a property shape that two
   node shapes share for the same focus node.
@@ -131,12 +154,42 @@ Points where the Recommendation leaves room, or where implementations differ:
 
 ## The data graph
 
-The data graph is the set of triples of one graph of the snapshot (see [the mapping](rdf.md#the-mapping)):
-the default graph, or with `graph=` the named graph whose node ID is given. Annotations that the
-mapping folds into edge attributes are not triples of the data graph, and neither are the
-triples of other graphs. Validators read the snapshot's persistent adjacency directly, so no
-version needs an index of its own. Validating a snapshot that is not a directed multigraph raises
-`GraphKindError`.
+The data graph is the default graph of the snapshot (see [the mapping](rdf.md#the-mapping)), or
+what `graph=` selects: the named graph whose node ID is given, or the union of several graphs,
+given as an iterable of node IDs in which `None` is the default graph. In a union a triple counts
+once, however many of its graphs hold it, and a blank node that occurs in several of them is one
+node. So the ontology, the shapes and the data can live in graphs of one versioned dataset:
+
+```python
+kb = """
+PREFIX ex: <http://example.org/>
+PREFIX sh: <http://www.w3.org/ns/shacl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+<urn:onto> { ex:Employee rdfs:subClassOf ex:Person . }
+<urn:shapes> { ex:Named sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] . }
+<urn:data> { ex:carol a ex:Employee . }
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, kb, "trig")
+first = g.commit("ontology, shapes and data")
+
+named = shacl.Shapes(first, graph="urn:shapes")
+# Only the ontology says that employees are persons.
+assert shacl.validator(first, named, graph="urn:data").conforms
+check = shacl.validator(first, named, graph=["urn:onto", "urn:data"], policy="dynamic")
+assert [r.focus_node for r in check.results] == [EX + "carol"]
+
+rdf.load_into(g, kb.replace("ex:carol a ex:Employee", 'ex:carol a ex:Employee ; ex:name "Carol"'), "trig")
+check = check.at(g.commit("Carol has a name"))
+assert check.conforms and check.mode == "incremental"
+```
+
+Commits that change other graphs do not touch the validation. A graph that the snapshot does not
+hold is empty, and `at` follows what later versions put into it; a string that cannot name a graph
+(a literal, an IRI with a space) and a selection without any graph raise `InvalidValueError`.
+Annotations that the mapping folds into edge attributes are not triples of the data graph.
+Validators read the snapshot's persistent adjacency directly, so no version needs an index of its
+own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`.
 
 Results are `ValidationResult` named tuples whose terms are node IDs (an IRI, `_:label`, or a
 literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
@@ -188,8 +241,8 @@ change can reach an unbounded number of focus nodes:
 - the update's work exceeds half the work of the last full validation in the validator's
   history, and at least 4,096 units ([work budgets](semantics.md#work-budgets));
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
-  predicate the shapes read (any triple if a shape is closed). `"dynamic"` maintains insertions
-  and removals alike.
+  predicate the shapes read (any triple if a shape is closed) from a graph of the data graph.
+  `"dynamic"` maintains insertions and removals alike.
 
 ```python
 c = shacl.validator(v1, shapes)                 # conservative
@@ -210,7 +263,7 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 | `changed_triples` | triples of the data graph added or removed between the two versions (net), also when the validator rebuilds |
 | `affected_focus_nodes` | candidates: (shape, focus node) pairs whose targets or reads the change touches |
 | `validated_focus_nodes` | (shape, focus node) pairs validated: the candidates that are focus nodes in the target, or every pair for a build |
-| `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse (every result for a build) |
+| `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse, as multisets: a result that stays counts in neither, whether the version was updated or rebuilt (every result for a build) |
 | `search_steps` | (node, state) pairs the dependency searches visited |
 | `work` | work units: adjacency entries the validation and the searches examined, plus search steps |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
@@ -258,13 +311,18 @@ are not a claim of conformance.
 [pyshacl](https://github.com/RDFLib/pySHACL) 0.40.2, a pinned test dependency
 (`requirements-test.txt`), is an independent oracle: on 60 random data graphs validated against a
 shapes graph that uses every Core component, the 2,553 results agree as multisets of (focus node,
-path, value, source shape, component, severity), and so does `conforms`. The test is skipped
-without pyshacl; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
+path, value, source shape, component, severity), and so does `conforms`. The syntax rules have a
+file of shapes graphs of their own, 9 well-formed and 105 not, at least one per rule
+(`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for shapes graphs and
+pyshacl must agree on each, except on the listed rules that the other two do not check. The
+comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
 from the root of its history, and 72 versions in Python — are checked against a fresh validation
-of every version, and nine [mutation controls](verification.md#mutation-controls) cover the
+of every version, and eleven [mutation controls](verification.md#mutation-controls) cover the
 dependency search (inverse steps, nested shapes), target and class-hierarchy changes, the
-conservative policy, sibling versions, qualified value shapes and the regular-expression engine.
+conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified value
+shapes and the regular-expression engine. Selections of graphs are checked against snapshots that
+hold the same triples in their default graph, version by version under both policies.
 The regular-expression engine is also checked against a backtracking reference matcher on random
 patterns and texts.
 
@@ -275,8 +333,9 @@ patterns and texts.
   the validation of the candidates: tiny for a change that few focus nodes depend on, and as
   large as the number of focus nodes that read the changed triples — a node that thousands of
   others refer to, or a class whose hierarchy changes.
-- Recursive shapes are rejected, and so are shapes nested more than 256 levels deep;
-  SHACL-SPARQL is not implemented, and `sh:datatype` checks the lexical forms of the XSD
+- Recursive shapes are rejected, and so are shapes nested more than 256 levels deep and paths
+  nested more than 64 levels deep or of more than 10,000 steps (nodes that a path uses twice count
+  twice); SHACL-SPARQL is not implemented, and `sh:datatype` checks the lexical forms of the XSD
   datatypes the RDF module knows (see above).
 - On 131,364 triples (20,000 people and 50 organizations against four shapes with classes,
   patterns, ranges, a sequence and an inverse path), a fresh validation took 176 ms; inserting or
@@ -291,27 +350,31 @@ The [WebAssembly protocol](wasm.md) has an index kind and two operations:
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "shacl"` | `snapshot`, `shapes` (a snapshot whose default graph is the shapes graph) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`, `policy` ("conservative"), `graph` | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, stats}` (`results` is the number of results) |
+| `index` with `kind: "shacl"` | `snapshot`, `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy` ("conservative"), `graph` | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, stats}` (`results` is the number of results) |
 | `index_at`, `index_read` | `index_read`: `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages}]}`, sorted; the results of the focus node `node` only if given |
-| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `graph` | `{conforms, results}`: a one-shot validation |
+| `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
 
-Errors in `shapes_data` are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is
-an `InvalidValueError`.
+`graph` selects the data graph and `shapes_graph` the shapes graph: the node ID of a named graph,
+`null` (the default) for the default graph, or an array of them for a union. Errors in
+`shapes_data` are `RdfSyntaxError`s with UTF-16 positions; an ill-formed shapes graph is an
+`InvalidValueError`.
 
 ## Rust
 
 ```rust
-use chronograph_core::rdf::Format;
+use chronograph_core::rdf::{Format, Graphs};
 use chronograph_core::regex::Regex;
 use chronograph_core::shacl::{self, Shapes, Validator};
 use chronograph_core::UpdatePolicy;
 
-let shapes = Shapes::parse(turtle, Format::Turtle, None)?;          // or Shapes::from_snapshot
+let shapes = Shapes::parse(turtle, Format::Turtle, None)?;          // or from_snapshot, from_snapshot_graphs
 let v = Validator::build_with(&snapshot, &shapes, UpdatePolicy::Dynamic, None)?;
 for r in v.results().iter() {
     println!("{} {:?} {}", r.focus_node(), r.path(), r.constraint_component());
 }
+let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
+let of_graphs = Validator::build_on(&dataset, &graphs, &shapes, UpdatePolicy::Dynamic)?;
 let moved = v.at(&later)?;                                           // stats(), mode(), results_for()
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport

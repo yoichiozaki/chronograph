@@ -101,11 +101,11 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::rdf::Graphs;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::{VersionId, descendant_path};
 
 use compile::{Program, RelId};
-use edb::Used;
 use eval::{Counters, Env, Limits, RawKind, Stop, Store};
 
 pub use term::Term;
@@ -293,10 +293,6 @@ impl fmt::Debug for Datalog {
 /// Updates rebuild once their work exceeds half the work of the last full evaluation, or this much.
 const MIN_BUDGET: u64 = 4096;
 
-fn used(prog: &Program) -> Used {
-    Used::new(prog.builtins.iter().map(|(b, _)| *b))
-}
-
 fn fresh(
     prog: &Program,
     snapshot: &Snapshot,
@@ -330,7 +326,28 @@ impl Datalog {
 
     /// [`Datalog::build`] with explicit options.
     pub fn build_with(snapshot: &Snapshot, program: &str, options: DatalogOptions) -> Result<Self> {
-        let program = Arc::new(compile::compile(program)?);
+        Self::build_compiled(snapshot, compile::compile(program)?, options)
+    }
+
+    /// [`Datalog::build_with`] for a program whose `triple/3` is one RDF graph, the union of the
+    /// selected graphs: their triples alone, with predicates instead of edge keys.
+    pub(crate) fn build_on(
+        snapshot: &Snapshot,
+        graphs: &Graphs,
+        program: &str,
+        options: DatalogOptions,
+    ) -> Result<Self> {
+        let mut program = compile::compile(program)?;
+        program.graphs = Some(graphs.clone());
+        Self::build_compiled(snapshot, program, options)
+    }
+
+    fn build_compiled(
+        snapshot: &Snapshot,
+        program: Program,
+        options: DatalogOptions,
+    ) -> Result<Self> {
+        let program = Arc::new(program);
         let (store, c) = fresh(&program, snapshot, options)?;
         let mut stats = DatalogStats::new(UpdateMode::Build);
         stats.add(&c);
@@ -396,7 +413,7 @@ impl Datalog {
         let prog = &inner.program;
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
-        let used = used(prog);
+        let used = prog.used();
         let (deleted, inserted) = edb::changes(me, target, &path, used);
         stats.changed_facts = (deleted.len() + inserted.len()) as u64;
         if inner.options.policy == UpdatePolicy::Conservative {

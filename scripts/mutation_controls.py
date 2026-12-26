@@ -81,6 +81,7 @@ DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
+RDF_GRAPHS = "crates/chronograph-core/src/rdf/graphs.rs"
 RDF_MAPPING = "crates/chronograph-core/src/rdf/mapping.rs"
 RDF_TERM = "crates/chronograph-core/src/rdf/term.rs"
 RDF_LEX = "crates/chronograph-core/src/rdf/lex.rs"
@@ -92,6 +93,7 @@ STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
 SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
+SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
@@ -994,8 +996,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, target, &path, graph)",
-        "first_removal(c, target, &path, graph).filter(|_| false)",
+        "first_removal(c, target, &path, graphs)",
+        "first_removal(c, target, &path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -1020,6 +1022,22 @@ MUTATIONS = [
         "siblings.iter().all(|s| !self.conforms(*s, v))",
         "siblings.iter().all(|s| s == s || !self.conforms(*s, v))",
         "shacl_qualified_disjoint_values_exclude_sibling_shapes",
+    ),
+    Mutation(
+        "SHACL shapes that no target leads to are not checked",
+        SHACL_SHAPES,
+        "    Compiler::run(g, &kinds, &in_order(g, &shapes)?, true)?;\n",
+        "",
+        "unused_definitions_are_checked_but_change_no_validation",
+        target="shacl",
+    ),
+    Mutation(
+        "a rebuilt SHACL validator reports every result as removed and inserted",
+        SHACL_API,
+        "= store.churn(&self.inner.store).counts();",
+        "= (store.result_count, self.inner.store.result_count);",
+        "counters_report_only_the_results_that_changed",
+        target="shacl",
     ),
     Mutation(
         "regular expressions let $ match before a final newline (Perl rather than XPath)",
@@ -1054,10 +1072,10 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
-        "the reasoner reads the triples of named graphs (keyed by predicate and graph)",
-        ONTOLOGY_RULES,
-        '&["t(S, P, O) :- triple(S, P, O), !contains(P, \\" \\")."],',
-        '&["t(S, P, O) :- triple(S, P, O)."],',
+        "the reasoner reads the triples of graphs that were not selected",
+        RDF_GRAPHS,
+        "        self.contains(graph).then_some(predicate)",
+        "        (self.contains(graph) || true).then_some(predicate)",
         "ontology::tests::named_graphs_are_not_reasoned_over",
         target="lib",
     ),
@@ -1134,6 +1152,22 @@ MUTATIONS = [
         "Value::Str(options.provenance.as_str().into()),",
         "Value::Str(c.matcher.as_str().into()),",
         "ontology::tests::integration_records_provenance_and_builds_a_taxonomy",
+        target="lib",
+    ),
+    Mutation(
+        "integration drops the evidence of a correspondence whose SKOS triple another one has",
+        ONTOLOGY_INTEGRATE,
+        "if (first.confidence, &first.matcher) != (c.confidence, &c.matcher) {",
+        "if false && (first.confidence, &first.matcher) != (c.confidence, &c.matcher) {",
+        "ontology::tests::correspondences_that_share_a_triple_keep_their_evidence",
+        target="lib",
+    ),
+    Mutation(
+        "blank nodes of two ontologies with the same label become one node",
+        RDF_MAPPING,
+        "    labels_apart(&labels, &taken)\n",
+        "    labels_apart(&labels, &taken).into_iter().take(0).collect()\n",
+        "ontology::tests::unions_are_rdf_merges",
         target="lib",
     ),
     Mutation(
@@ -1249,6 +1283,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         env=env,
         parse=verify.cargo_test_counts,
     )
+    base_shacl = runner.run(
+        "baseline: SHACL tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "shacl"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
     base_lib = runner.run(
         "baseline: core unit tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
@@ -1315,6 +1356,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline_remote"] = base_remote.status
     runner.extra["baseline_history"] = base_history.status
     runner.extra["baseline_datalog"] = base_datalog.status
+    runner.extra["baseline_shacl"] = base_shacl.status
     runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 

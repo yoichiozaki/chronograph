@@ -2637,7 +2637,8 @@ time divided by the dynamic update's time; *affected* counts the (shape, focus n
 validated again, *results* the results gained or lost, *copied* the result-tree nodes the update
 wrote and *work* the dynamic update's work units. Windows 11, Intel Core i7-12700K, release
 build, 2026-12-23, raw output in `build/shacl-bench.txt`; other builds were running on the
-machine, so the times are indicative.
+machine, so the times are indicative. (The *results* of the rebuild were counted again after
+issue #356: a rebuild used to count the results that stay as well.)
 
 | Change | Fresh ms | Update ms (dynamic) | Ratio | Incremental | Conservative ms | Affected | Results | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -2649,7 +2650,7 @@ machine, so the times are indicative.
 | delete 100 | 167.7 | 1.643 | 102× | 5/5 | 169.1 (rebuilds) | 205 | 89 | 45 | 10,305 |
 | an organization's name | 175.7 | 0.508 | 346× | 5/5 | 164.9 (rebuilds) | 137 | 136 | 7 | 4,758 |
 | person 0's email | 169.9 | 49.533 | 3.4× | 1/1 | 171.3 (rebuilds) | 5,003 | 5,002 | 229 | 380,982 |
-| the subclass axiom | 125.6 | 121.904 (rebuild) | 1.0× | 0/1 | 120.5 (rebuilds) | – | 14,011 | – | 844,454 |
+| the subclass axiom | 125.6 | 121.904 (rebuild) | 1.0× | 0/1 | 120.5 (rebuilds) | – | 12,535 | – | 844,454 |
 
 - Small changes cost what they touch: one triple is validated again from the one or two focus
   nodes that read it, three to four orders of magnitude faster than a fresh validation, and a

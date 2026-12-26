@@ -2,7 +2,7 @@
 //! `rdf_append`, `rdf_serialize` and `rdf_canonicalize`.
 
 use chronograph_core::rdf::{
-    self, CanonicalOptions, Format, HashAlgorithm, ParseOptions, Prefixes,
+    self, CanonicalOptions, Format, Graphs, HashAlgorithm, ParseOptions, Prefixes,
 };
 use chronograph_core::{Error, Graph, Snapshot};
 
@@ -10,6 +10,16 @@ use crate::args::Args;
 use crate::convert::{ApiError, uint};
 use crate::json::{Json, obj};
 use crate::library::Output;
+
+/// The graphs an index reads as one, as [`Args::graphs`] takes them.
+pub(crate) fn graphs_json(graphs: &Graphs) -> Json {
+    let name = |g: Option<&str>| g.map_or(Json::Null, |g| Json::Str(g.to_owned()));
+    let mut names: Vec<Json> = graphs.iter().map(name).collect();
+    match names.len() {
+        1 => names.remove(0),
+        _ => Json::Arr(names),
+    }
+}
 
 /// An error of reading `text`; syntax errors become `RdfSyntaxError` with JavaScript positions:
 /// `line` (1-based), `column` (1-based, UTF-16 code units) and `offset` (UTF-16 code units from

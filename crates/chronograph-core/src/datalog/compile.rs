@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::rdf::Graphs;
 
+use super::edb::Used;
 use super::syntax::{
     self, AggFn, ArgAst, AtomAst, BinOp, CmpOp, ExprAst, Func, LitAst, TestFn, syntax_error,
 };
@@ -318,9 +320,17 @@ pub(crate) struct Program {
     pub(crate) strata: Vec<Stratum>,
     /// No negation and no aggregate: insertions only ever add facts.
     pub(crate) monotone: bool,
+    /// The graphs that `triple/3` reads as one RDF graph, its predicates without graph names
+    /// (`None`: it holds every parallel edge with its key).
+    pub(crate) graphs: Option<Graphs>,
 }
 
 impl Program {
+    /// What the program reads of a snapshot.
+    pub(crate) fn used(&self) -> Used<'_> {
+        Used::new(self.builtins.iter().map(|(b, _)| *b), self.graphs.as_ref())
+    }
+
     pub(crate) fn clause_text(&self, clause: usize) -> &str {
         let (a, b) = self.clauses[clause];
         &self.text[a..b]
@@ -424,6 +434,7 @@ pub(crate) fn compile(text: &str) -> Result<Program> {
         aggs: c.aggs,
         strata,
         monotone: c.monotone,
+        graphs: None,
     })
 }
 

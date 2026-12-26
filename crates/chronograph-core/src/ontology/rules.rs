@@ -4,9 +4,9 @@
 //!
 //! Every triple, asserted or entailed, is a fact `t(S, P, O)` (a generalized triple: literals
 //! may be subjects inside the reasoning; only RDF triples are reported). The asserted triples
-//! are the snapshot's default graph. Each rule of the specifications is one or more clauses;
-//! [`program`] concatenates them and remembers which rule each clause implements, so that
-//! explanations name the rules of the specifications.
+//! are the facts of `triple/3`, those of the graphs the reasoner reads. Each rule of the
+//! specifications is one or more clauses; [`program`] concatenates them and remembers which rule
+//! each clause implements, so that explanations name the rules of the specifications.
 
 use super::Profile;
 
@@ -96,13 +96,12 @@ pub(crate) const ASSERTED: &str = "asserted";
 /// The name of the list helper clauses.
 pub(crate) const LIST: &str = "list";
 
-/// The snapshot's default graph: triples whose edge key has no graph name (keys of named
-/// graphs contain a space, which no IRI does).
+/// The triples of the graphs that the reasoner reads (see `Datalog::build_on`).
 const ASSERT: Rule = rule(
     ASSERTED,
     Rdfs,
-    &["t(S, P, O) :- triple(S, P, O), !contains(P, \" \")."],
-    "the triples of the snapshot's default graph",
+    &["t(S, P, O) :- triple(S, P, O)."],
+    "the triples of the graphs read",
 );
 
 const RDFS_RULES: &[Rule] = &[

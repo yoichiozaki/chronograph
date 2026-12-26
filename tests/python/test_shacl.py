@@ -17,6 +17,7 @@ import random
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from typing import cast
 
 import chronograph as cg
@@ -92,6 +93,19 @@ ex:Off a sh:NodeShape ; sh:targetClass ex:Person ; sh:deactivated true ;
 )
 
 INTEGER = "<http://www.w3.org/2001/XMLSchema#integer>"
+
+# Shapes graphs that are well-formed or not, one named graph each (the Rust tests compare them with
+# the W3C's shapes graph for shapes graphs).
+SYNTAX_CASES = pathlib.Path(__file__).resolve().parents[2] / "crates/chronograph-core/tests/data/shapes_graphs.trig"
+# Those that pyshacl accepts although they break a rule.
+PYSHACL_ACCEPTS = {
+    "beyond/not-node",  # a literal is no shape
+    "beyond/and-members-node",
+    "beyond/node-node-literal",
+    "beyond/flags-unknown",  # not a flag of SPARQL's REGEX
+    "beyond/NodeShape-path-maxCount-subclass",  # an instance of a subclass of sh:NodeShape
+    "beyond/path-non-recursive-in-a-list",
+}
 
 
 def random_triples(rnd: random.Random) -> list[str]:
@@ -264,14 +278,19 @@ class ShaclApiTests(unittest.TestCase):
             shacl.validator(cg.Graph().commit(""), self.shapes)
         with self.assertRaises(cg.InvalidValueError):
             shacl.validator(base, self.shapes, policy="eager")  # type: ignore[arg-type]
-        with self.assertRaisesRegex(cg.InvalidValueError, "recursive"):
-            shacl.Shapes(PREFIXES + "ex:A sh:targetNode ex:x ; sh:node ex:B . ex:B sh:node ex:A .")
-        with self.assertRaisesRegex(cg.InvalidValueError, "invalid regular expression"):
-            shacl.Shapes(PREFIXES + 'ex:A sh:targetNode ex:x ; sh:pattern "a{2" .')
+        # With or without a target, and beside a shape that has one.
+        for target in ("", "ex:A sh:targetNode ex:x .", "ex:B sh:targetNode ex:x ; sh:nodeKind sh:IRI ."):
+            for wrong, message in [
+                ("ex:A sh:node ex:A .", "recursive .http://example.org/A -> "),
+                ('ex:A sh:pattern "a{2" .', "shape http://example.org/A: invalid regular expression"),
+                ('ex:A sh:path ex:p ; sh:minCount "wrong" .', "shape http://example.org/A: .* integer"),
+            ]:
+                with self.assertRaisesRegex(cg.InvalidValueError, message):
+                    shacl.Shapes(PREFIXES + target + wrong)
         with self.assertRaises(cg.RdfSyntaxError):
             shacl.Shapes("ex:A sh:targetNode ex:x .")
         # Shapes from a snapshot, bytes or a path compile alike.
-        text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:minCount 1 ."
+        text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:nodeKind sh:IRI ."
         from_snapshot = shacl.Shapes(rdf.parse(text, "turtle"))
         self.assertEqual(from_snapshot.targeted_shapes, [EX + "A"])
         self.assertEqual(shacl.Shapes(text.encode()).targeted_shapes, [EX + "A"])
@@ -293,6 +312,58 @@ class ShaclApiTests(unittest.TestCase):
         named = shacl.validator(data, self.shapes, graph=EX + "g")
         self.assertEqual(named.graph, EX + "g")
         self.assertEqual([r.focus_node for r in named.results], [EX + "a"])
+        self.assertEqual(shacl.validator(data, self.shapes, graph=EX + "absent").focus_node_count, 0)
+        for wrong in (EX + "g ", f'"{EX}g"', "_:bad?", rdf.triple_term(EX + "a", EX + "p", EX + "b")):
+            with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+                shacl.validator(data, self.shapes, graph=wrong)
+
+    def test_ontology_shapes_and_data_in_the_graphs_of_a_dataset(self) -> None:
+        kb = (
+            PREFIXES
+            + """
+            <urn:onto> { ex:Employee rdfs:subClassOf ex:Person . }
+            <urn:shapes> { ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] . }
+            <urn:data> { ex:a a ex:Employee . }
+            ex:b a ex:Person ."""
+        )
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, kb, "trig")
+        v1 = g.commit("v1")
+        rdf.load_into(g, kb.replace("ex:a a ex:Employee .", 'ex:a a ex:Employee ; ex:name "A" .'), "trig")
+        v2 = g.commit("a has a name")
+        both = ("urn:data", "urn:onto")
+        selections: list[tuple[rdf.GraphSelection, object, list[str]]] = [
+            ("urn:data", "urn:data", []),  # no triple there says that employees are persons
+            (both[::-1], both, ["a"]),
+            (["urn:onto", None], (None, "urn:onto"), ["b"]),
+            ({None, *both}, (None, *both), ["a", "b"]),
+        ]
+        for shapes in (shacl.Shapes(v1, graph="urn:shapes"), shacl.Shapes(kb, "trig", graph=["urn:shapes"])):
+            self.assertEqual(shapes.targeted_shapes, [EX + "S"])
+            for graph, read, unnamed in selections:
+                v = shacl.validator(v1, shapes, graph=graph, policy="dynamic")
+                self.assertEqual(v.graph, read)
+                self.assertEqual([r.focus_node for r in v.results], [EX + n for n in unnamed])
+                moved = v.at(v2)
+                self.assertEqual(moved.mode, "incremental")
+                self.assertEqual(moved.stats["changed_triples"], "urn:data" in (graph or ()))
+                self.assertEqual([r.focus_node for r in moved.results], [EX + n for n in unnamed if n != "a"])
+                assert_fresh(self, moved, str(read))
+        self.assertEqual(shacl.Shapes(v1).shape_count, 0)
+
+        def shapes_of(graph: rdf.GraphSelection) -> object:
+            return shacl.Shapes(v1, graph=graph)
+
+        def validator_of(graph: rdf.GraphSelection) -> object:
+            return shacl.validator(v1, shapes, graph=graph)
+
+        for call in (shapes_of, validator_of):
+            with self.assertRaisesRegex(cg.InvalidValueError, "at least one graph"):
+                call([])
+            with self.assertRaisesRegex(cg.InvalidValueError, "a graph name must be"):
+                call([None, "no graph"])
+            with self.assertRaises(TypeError):
+                call([1])  # type: ignore[list-item]
 
     def test_validators_are_shared_by_threads(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
@@ -426,6 +497,37 @@ class PyshaclOracleTests(unittest.TestCase):
                 )
             ] += 1
         return bool(conforms), rows
+
+    def test_pyshacl_agrees_on_the_syntax_rules(self) -> None:
+        assert rdflib is not None and pyshacl is not None
+        logging.disable(logging.CRITICAL)  # pyshacl logs a report for every ill-formed one
+        self.addCleanup(logging.disable, logging.NOTSET)
+        cases = rdflib.Dataset()
+        with unittest.mock.patch.object(rdflib, "NORMALIZE_LITERALS", False):  # "1" is not true
+            cases.parse(SYNTAX_CASES, format="trig")
+        counts: collections.Counter[tuple[str, bool]] = collections.Counter()
+        for case in cases.graphs():
+            if not str(case.identifier).startswith(EX):
+                continue  # the default graph, which is empty
+            name = str(case.identifier).removeprefix(EX)
+            graph = rdflib.Graph()
+            for triple in case:
+                graph.add(triple)
+            try:
+                shacl.Shapes(SYNTAX_CASES, graph=str(case.identifier))
+                accepted = True
+            except cg.InvalidValueError:
+                accepted = False
+            self.assertEqual(accepted, name.startswith("well-formed/"), name)
+            try:
+                outcome = pyshacl.validate(rdflib.Graph(), shacl_graph=graph, meta_shacl=True)[1]
+                theirs = not isinstance(outcome, Exception)
+            except Exception:
+                theirs = False
+            self.assertEqual(theirs, accepted or name in PYSHACL_ACCEPTS, name)
+            counts[name.split("/")[0], theirs] += 1
+        self.assertEqual(sum(counts.values()), 114)
+        self.assertEqual((counts["ill-formed", True], counts["beyond", True]), (0, len(PYSHACL_ACCEPTS)))
 
     def test_pyshacl_agrees_on_random_data(self) -> None:
         assert rdflib is not None

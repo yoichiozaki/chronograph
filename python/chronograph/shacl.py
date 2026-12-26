@@ -28,7 +28,7 @@ import os
 from typing import Literal, NamedTuple, TypedDict
 
 from chronograph._native import Snapshot, _shacl_shapes, _shacl_validator, _ShaclShapes, _ShaclValidator
-from chronograph.rdf import Format, Source, _read
+from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _read, _selection
 
 __all__ = [
     "INFO",
@@ -75,7 +75,8 @@ class ValidationResult(NamedTuple):
 
 
 class ShaclStats(TypedDict):
-    """The counters of :attr:`Validator.stats`."""
+    """The counters of :attr:`Validator.stats`. ``inserted_results`` and ``removed_results`` are the
+    results that the version and the previous one do not have in common, as multisets."""
 
     mode: Literal["build", "incremental", "rebuild"]
     reason: str | None
@@ -93,9 +94,11 @@ class ShaclStats(TypedDict):
 class Shapes:
     """A compiled shapes graph: the default graph of a snapshot that holds RDF, or of a document
     (text, UTF-8 bytes or a path, read like :func:`chronograph.rdf.parse`; ``format`` defaults
-    to Turtle except for paths, whose extension names it). Shapes are immutable and can be shared
-    by any number of validators.
+    to Turtle except for paths, whose extension names it). ``graph`` selects a named graph by its
+    node ID, or several graphs that are read as one (``None`` for the default graph). Shapes are
+    immutable and can be shared by any number of validators.
 
+    Every shape of the graph is checked, whether or not a target leads to it:
     :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the
     reason: an ill-formed parameter, list or path, recursive shapes, an invalid ``sh:pattern``),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
@@ -110,18 +113,20 @@ class Shapes:
         format: Format | str | None = None,
         *,
         base: str | None = None,
+        graph: GraphSelection = None,
     ) -> None:
+        graphs = _graph_names(graph)
         if isinstance(source, Snapshot):
-            self._native = _shacl_shapes(source)
+            self._native = _shacl_shapes(source, None, None, graphs)
             return
         if format is None and not isinstance(source, os.PathLike):
             format = "turtle"
         data, fmt = _read(source, format)
-        self._native = _shacl_shapes(data, fmt, base)
+        self._native = _shacl_shapes(data, fmt, base, graphs)
 
     @property
     def shape_count(self) -> int:
-        """Number of shapes compiled: the shapes with targets and the shapes they refer to."""
+        """Number of shapes that take part in a validation: those with targets and those they refer to."""
         return self._native.shape_count
 
     @property
@@ -235,9 +240,10 @@ class Validator:
         return shapes
 
     @property
-    def graph(self) -> str | None:
-        """The node ID of the named graph validated, ``None`` for the default graph."""
-        return self._native.graph
+    def graph(self) -> str | tuple[str | None, ...] | None:
+        """The data graph: ``None`` for the default graph, the node ID of a named graph, or a tuple
+        of them for a union (the default graph first, then the names in order)."""
+        return _selection(self._native.graphs)
 
     def __copy__(self) -> Validator:
         return self
@@ -257,15 +263,17 @@ def validator(
     shapes: Shapes | Snapshot,
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
-    graph: str | None = None,
+    graph: GraphSelection = None,
 ) -> Validator:
     """Validates ``data`` (a snapshot that holds RDF) against ``shapes`` (:class:`Shapes`, or a
     snapshot whose default graph is the shapes graph) and returns a :class:`Validator` that
     follows versions with :meth:`Validator.at`. The data graph is the default graph of ``data``,
-    or the named graph whose node ID is ``graph``.
+    the named graph whose node ID is ``graph``, or the union of several graphs (``None`` for the
+    default graph); a graph that ``data`` does not hold is empty.
 
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
-    :class:`~chronograph.InvalidValueError` for an unknown policy or an ill-formed shapes graph."""
+    :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
+    IRI nor a blank node, no graph at all, or an ill-formed shapes graph."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
-    return Validator(_shacl_validator(data, shapes._native, policy, graph))
+    return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph)))
