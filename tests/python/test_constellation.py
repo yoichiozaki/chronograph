@@ -149,7 +149,7 @@ class ConstellationExample(unittest.TestCase):
         self.assertEqual(sorted(lines), ["1", "10", "30", "5", "50", "70", "90"])
         self.assertEqual(lines["10"][2], "0")
         self.assertGreater(int(lines["90"][2]), 50)
-        for bad in (["--source", "Atlantis"], ["--seconds", "0"]):
+        for bad in (["--source", "Atlantis"], ["--seconds", "0"], ["--fingerprint", "0"], ["--fingerprint", "-2"]):
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
                 model.main(bad)
             self.assertEqual(e.exception.code, 2)

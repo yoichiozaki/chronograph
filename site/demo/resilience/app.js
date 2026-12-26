@@ -1,6 +1,7 @@
 // Resilience Lab viewer: renders data.json (written by examples/resilience_lab) as an interactive
 // map and panels, and plays its replays (timeline.js, player.js). No dependencies; every number
 // shown comes from the report.
+import { watchFrames } from "../frames.js";
 import { Player } from "./player.js";
 import * as T from "./timeline.js";
 
@@ -55,7 +56,7 @@ import * as T from "./timeline.js";
   const TIMED = new Set(["replay", "events", "history", "plan"]);
   const YEAR_NAME = { typical: "Typical year", bad: "Bad year", disaster: "Disaster year" };
 
-  const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false };
+  const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false, opener: null };
   let D, sites, siteIndex, lanes, laneIndex, events, eventById, quarterByVid, panel, map, player;
   let scenarios, planLanes, chapters;
   // What the player calls when the scene of the current view changes, and on every frame.
@@ -161,8 +162,21 @@ import * as T from "./timeline.js";
     panel.setAttribute("aria-labelledby", `tab-${tab}`);
     if (!TIMED.has(tab)) player.unload();
     if (tab !== "events" && tab !== "replay") map.home();
-    ({ replay: renderReplay, risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, families: renderFamilies, engine: renderEngine })[tab]();
+    renew({ replay: renderReplay, risk: renderRisk, annual: renderAnnual, events: renderEvents, history: renderHistory, plan: renderPlan, families: renderFamilies, engine: renderEngine }[tab]);
     if (S.lane != null) map.inspect(lanes[S.lane]);
+  }
+
+  // Replaces the content of the panel. If the focus was on a control in it, it goes to the same control
+  // of the new content (by its ID or its data-* attributes) or, if there is none, to the heading.
+  function renew(render, options) {
+    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    render();
+    watchFrames(panel);
+    if (!focused || panel.contains(focused)) return;
+    const address = focused.id ? `#${CSS.escape(focused.id)}` : Object.entries(focused.dataset).map(([k, v]) => `[data-${k}="${CSS.escape(v)}"]`).join("");
+    const next = (address && panel.querySelector(address)) || panel.querySelector("h2");
+    if (next.tagName === "H2") next.tabIndex = -1;
+    next.focus(options);
   }
 
   // ------------------------------------------------------------------ header and footer
@@ -535,7 +549,7 @@ import * as T from "./timeline.js";
   }
 
   function laneTip(l) {
-    const crit = l.critical[0] ? `<br>in every minimum cut of ${fmt(l.critical[0])} events` : "";
+    const crit = l.critical[0] ? `<br>in every minimum cut of ${T.plural(l.critical[0], "event")}` : "";
     const cap = l.present ? `${fmt(l.capacity)} pallets/day · ${fmt(l.minutes)} min` : "not in the current network";
     return `<b>${esc(laneName(l.u, l.v))}</b><br>${esc(kindLabel(l.kind))} · ${cap}${crit}<br><span style="opacity:.75">click for history</span>`;
   }
@@ -549,6 +563,7 @@ import * as T from "./timeline.js";
   function selectLane(i) {
     if (S.lane != null) lanes[S.lane].el.classList.remove("selected");
     S.lane = i;
+    S.opener = document.activeElement;
     lanes[i].el.classList.add("selected");
     inspectLane(lanes[i]);
   }
@@ -573,11 +588,16 @@ import * as T from "./timeline.js";
         <div class="stat"><b>${fmt(l.critical[1], 2)}</b><span>expected shortfall attributed</span></div>
       </div>
       <p class="muted small">Capacity history from <code>Snapshot.edge_history</code> along the main line:</p>
-      <table><thead><tr><th>Version</th><th>ID</th><th class="num">Capacity</th></tr></thead><tbody>${hist || '<tr><td colspan="3" class="muted">never changed</td></tr>'}</tbody></table></div>`;
+      <div class="wide"><table><thead><tr><th>Version</th><th>ID</th><th class="num">Capacity</th></tr></thead><tbody>${hist || '<tr><td colspan="3" class="muted">never changed</td></tr>'}</tbody></table></div></div>`;
+    watchFrames(box);
     $("lane-close").addEventListener("click", () => {
       l.el.classList.remove("selected");
       S.lane = null;
       box.hidden = true;
+      // Back to where the box was opened; in the meantime the panel may have been drawn anew.
+      const { opener } = S, lane = opener?.dataset?.lane;
+      const back = opener?.isConnected ? opener : lane != null && panel.querySelector(`a[data-lane="${lane}"]`);
+      (back || $("zoom-reset")).focus();
     });
   }
 
@@ -597,7 +617,7 @@ import * as T from "./timeline.js";
         const v = s.values[i];
         const h = v ? Math.max(1.5, Math.sqrt(v / max) * H) : 0;
         const x = 8 + i * bw + j * w;
-        out += `<rect class="bar ${s.cls || ""}" x="${x}" y="${H + top - h}" width="${w - 1}" height="${h}"><title>${esc(s.name)}: ${fmt(v)} events (${labels[i]})</title></rect>`;
+        out += `<rect class="bar ${s.cls || ""}" x="${x}" y="${H + top - h}" width="${w - 1}" height="${h}"><title>${esc(s.name)}: ${T.plural(v, "event")} (${labels[i]})</title></rect>`;
         out += `<text class="val" x="${x + w / 2}" y="${H + top - h - 3}" text-anchor="middle">${v ? fmt(v) : ""}</text>`;
       });
       out += `<text x="${8 + i * bw + (bw - 8) / 2}" y="${H + top + 14}" text-anchor="middle">${esc(labels[i])}</text>`;
@@ -704,8 +724,8 @@ import * as T from "./timeline.js";
 
   // The figures that change while time passes, on both networks.
   function liveTable(rows) {
-    return `<table class="live"><thead><tr><th></th><th class="num" data-column="now">Today's network</th><th class="num" data-column="plan">With the plan</th></tr></thead><tbody>
-      ${rows.map(([key, label, unit]) => `<tr><th scope="row">${label} <span class="muted">${unit}</span></th><td class="num" data-live="now.${key}"></td><td class="num" data-live="plan.${key}"></td></tr>`).join("")}</tbody></table>`;
+    return `<div class="wide"><table class="live"><thead><tr><th></th><th class="num" data-column="now">Today's network</th><th class="num" data-column="plan">With the plan</th></tr></thead><tbody>
+      ${rows.map(([key, label, unit]) => `<tr><th scope="row">${label} <span class="muted">${unit}</span></th><td class="num" data-live="now.${key}"></td><td class="num" data-live="plan.${key}"></td></tr>`).join("")}</tbody></table></div>`;
   }
 
   function showLive(where) {
@@ -811,10 +831,7 @@ import * as T from "./timeline.js";
           The flow and path indexes followed ${fmt(D.replay.work.states)} such states with <code>at()</code>. The goods are a second computation, from scratch: the quickest way to deliver as much as possible (<code>min_cost_flow</code>).
           On every state both leave exactly the same demand undelivered. The page only plays the result back; within a strike it draws the order in which lanes break from the event's path, while the model applies the event at once.</p>
       </div>`;
-    for (const b of panel.querySelectorAll("[data-scenario]")) b.addEventListener("click", () => {
-      go("replay", b.dataset.scenario);
-      panel.querySelector(`[data-scenario="${b.dataset.scenario}"]`).focus();
-    });
+    for (const b of panel.querySelectorAll("[data-scenario]")) b.addEventListener("click", () => go("replay", b.dataset.scenario));
     player.load(timeline, { play: true });
     map.fly(year ? null : sceneOf(e));
   }
@@ -875,16 +892,16 @@ import * as T from "./timeline.js";
         <p class="muted small">Lanes in <em>every</em> minimum cut when an event leaves capacity short (cut-off demand excluded): the minimal cut (closest to the plants) and the maximal one (closest to the customers, found on a reversed copy of the capacity layer) both contain them, so more capacity on any of them delivers more.
           The shortfall is split evenly over them. ${cutInfo.shortfall_events === cutInfo.unique ? `The minimum cut was unique in all ${fmt(cutInfo.shortfall_events)} events with a shortfall.` : `The minimum cut was unique in ${fmt(cutInfo.unique)} of ${fmt(cutInfo.shortfall_events)} events with a shortfall.`}
           ${cutInfo.unattributed ? `${fmt(cutInfo.unattributed, 2)} pallets/day per event stay unattributed: no lane lies in every minimum cut of those events (production rather than lane capacity was short, or bottlenecks lay in series).` : ""} Click a lane for its history.</p>
-        <table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
-        ${top.map((l) => `<tr class="clickable" data-lane="${l.i}"><td>${esc(laneName(l.u, l.v))} <span class="muted small">${esc(kindLabel(l.kind))}</span></td>
+        <div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
+        ${top.map((l) => `<tr class="clickable" data-lane="${l.i}"><td>${laneLinks([[l.u, l.v]])} <span class="muted small">${esc(kindLabel(l.kind))}</span></td>
           <td class="num">${fmt(l.capacity)}</td><td class="num">${fmt(l.critical[0])}</td>
           <td class="bar-cell"><i style="width:${(l.critical[1] / maxC) * 100}%"></i><span>${fmt(l.critical[1], 2)}</span></td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>Where customers get cut off</h3>
         <p class="muted small">Expected demand per event with no route from any plant, by prefecture (the map's bubbles).</p>
-        <table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table>
+        <div class="wide"><table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table></div>
       </div>
       <div class="box">
         <h3>Single points of failure</h3>
@@ -896,7 +913,6 @@ import * as T from "./timeline.js";
           ${fmt(st.articulation_points.length - depots.length)} regional hubs${depots.length ? ` and the ${depots.length === 1 ? "depot" : "depots"} ${depots.map((d) => esc(siteName(d))).join(", ")}` : ""}.</p>
         <p class="small"><b>Densest core</b> (<code>core_numbers</code>): degeneracy ${fmt(st.degeneracy)}; hubs in the ${st.degeneracy}-core: ${esc(cores.join(", ") || "none")}.</p>
       </div>`;
-    for (const tr of panel.querySelectorAll("tr[data-lane]")) tr.addEventListener("click", () => selectLane(Number(tr.dataset.lane)));
     wireLaneLinks(panel);
 
     map.reset();
@@ -946,10 +962,10 @@ import * as T from "./timeline.js";
   // Rows of two bars (before and after) with a label; values share one scale.
   function pairBars(rows, unit) {
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.before, r.after]));
-    return `<table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
+    return `<div class="wide"><table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
       ${rows.map((r) => `<tr><td>${r.label}</td><td class="num">${fmt(r.before)}</td><td class="num">${fmt(r.after)}</td>
         <td class="pair" aria-hidden="true"><i style="width:${(r.before / max) * 100}%"></i><i class="after" style="width:${(r.after / max) * 100}%"></i></td></tr>`).join("")}
-    </tbody></table>`;
+    </tbody></table></div>`;
   }
 
   function renderAnnual() {
@@ -991,9 +1007,9 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Return levels</h3>
         <p class="muted small">Lost pallet-days of one event exceeded on average once in the given number of years. Beyond the rarest sampled events the levels stop growing (the largest sampled loss is ${fmt(maxSampled)}): the sample cannot show rarer losses.</p>
-        <table><thead><tr><th>Return period</th><th class="num">now</th><th class="num">with the plan</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Return period</th><th class="num">now</th><th class="num">with the plan</th></tr></thead><tbody>
           ${periods.map((t) => `<tr><td>${fmt(t)} years</td><td class="num">${fmt(B.return_levels[t])}</td><td class="num">${fmt(F.return_levels[t])}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>Where the annual loss comes from</h3>
@@ -1009,9 +1025,9 @@ import * as T from "./timeline.js";
         <h3>Illustrative annual rates</h3>
         <p class="muted small">Events per year of each kind and area. The sampler draws magnitudes with a flat Gutenberg–Richter slope (b ≈ ${fmt(A.b_value.sampler, 2)}) to see strong earthquakes often; the annual model weights each earthquake back to b = ${fmt(A.b_value.annual, 1)}.
           “Share” is the area's probability among the sampler's events.</p>
-        <table><thead><tr><th>Hazard</th><th>Area</th><th class="num">per year</th><th class="num">share</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Hazard</th><th>Area</th><th class="num">per year</th><th class="num">share</th></tr></thead><tbody>
           ${rateRows.map((r) => `<tr><td>${KIND_LABEL[r.kind]}</td><td>${esc(r.area === "Japan" ? "all of Japan (sampled tracks)" : r.area)}</td><td class="num">${fmt(r.rate, 2)}</td><td class="num">${pct(r.generator_share, 2)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>`;
 
     map.reset();
@@ -1062,13 +1078,8 @@ import * as T from "./timeline.js";
   }
 
   function renderEvents() {
-    const list = filteredEvents();
-    // The details, the map and the URL show a listed event: keep the selection while the filters
-    // keep it, otherwise select the first listed event, or none when no event passes the filters.
-    if (!list.some((e) => e.id === S.event)) S.event = list.length ? list[0].id : null;
-    const maxLoss = Math.max(1, ...list.map((e) => e.unserved));
     const kindButtons = ["all", ...KINDS]
-      .map((k) => `<button data-kind="${k}" aria-pressed="${S.kind === k}">${k === "all" ? "All" : KIND_LABEL[k]}</button>`)
+      .map((k) => `<button type="button" data-kind="${k}">${k === "all" ? "All" : KIND_LABEL[k]}</button>`)
       .join("");
     panel.innerHTML = `
       <div class="box">
@@ -1079,40 +1090,65 @@ import * as T from "./timeline.js";
             <option value="loss">largest loss on the day</option><option value="lost">most lost pallet-days</option>
             <option value="gain">largest gain from the plan</option>
             <option value="severity">severity</option><option value="id">event number</option></select>
-          <button id="loss-only" aria-pressed="${S.lossOnly}">with loss only</button></div>
-        <div class="event-list" id="event-list" role="listbox" aria-label="Events">
-          ${list
-            .map(
-              (e) => `<button class="event-row ${e.kind}${e.id === S.event ? " active" : ""}" data-event="${e.id}" role="option" aria-selected="${e.id === S.event}" title="${esc(e.label)}">
-              <span class="muted">#${e.id}</span>
-              <span class="label">${esc(e.label)}</span><span class="loss bar-cell"><i style="width:${(e.unserved / maxLoss) * 100}%"></i><span>${fmt(e.unserved)}</span></span></button>`,
-            )
-            .join("")}
-        </div>
-        <p class="muted small">${fmt(list.length)} events · loss in unserved pallets/day · ↑/↓ to step through</p>
+          <button type="button" id="loss-only">with loss only</button></div>
+        <div class="event-list" id="event-list" role="listbox" aria-label="Events"></div>
+        <p class="muted small"><span id="event-count"></span> events · loss in unserved pallets/day · ↑/↓, Page Up/Down, Home and End to step through</p>
       </div>
       <div id="event-detail"></div>`;
     $("sort").value = S.sort;
-    $("sort").addEventListener("change", (e) => ((S.sort = e.target.value), renderEvents()));
-    $("loss-only").addEventListener("click", () => ((S.lossOnly = !S.lossOnly), renderEvents()));
-    for (const b of panel.querySelectorAll("[data-kind]")) b.addEventListener("click", () => ((S.kind = b.dataset.kind), renderEvents()));
+    $("sort").addEventListener("change", (e) => ((S.sort = e.target.value), listEvents()));
+    $("loss-only").addEventListener("click", () => ((S.lossOnly = !S.lossOnly), listEvents()));
+    for (const b of panel.querySelectorAll("[data-kind]")) b.addEventListener("click", () => ((S.kind = b.dataset.kind), listEvents()));
     const box = $("event-list");
     box.addEventListener("click", (e) => {
       const row = e.target.closest("[data-event]");
       if (row) selectEvent(Number(row.dataset.event));
     });
     box.addEventListener("keydown", (e) => {
-      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      const rows = [...box.children], i = rows.indexOf(e.target.closest("[data-event]"));
+      const next = { ArrowDown: i + 1, ArrowUp: i - 1, PageDown: i + 10, PageUp: i - 10, Home: 0, End: rows.length - 1 }[e.key];
+      if (next === undefined || i < 0) return;
       e.preventDefault();
-      const rows = [...box.querySelectorAll("[data-event]")];
-      const i = rows.findIndex((r) => Number(r.dataset.event) === S.event);
-      const next = rows[Math.min(rows.length - 1, Math.max(0, i + (e.key === "ArrowDown" ? 1 : -1)))];
-      if (next) next.focus(), selectEvent(Number(next.dataset.event));
+      const row = rows[Math.min(rows.length - 1, Math.max(0, next))];
+      selectEvent(Number(row.dataset.event));
+      row.focus();
     });
-    const active = box.querySelector(".active");
-    if (active) active.scrollIntoView({ block: "nearest" });
-    if (S.event == null) showNoEvent();
+    listEvents();
+  }
+
+  // Fills the list with the events that pass the filters; the controls around it stay as they are.
+  function listEvents() {
+    const list = filteredEvents();
+    // The details, the map and the URL show a listed event: keep the selection while the filters
+    // keep it, otherwise select the first listed event, or none when no event passes the filters.
+    const kept = list.some((e) => e.id === S.event);
+    if (!kept) S.event = list.length ? list[0].id : null;
+    for (const b of panel.querySelectorAll("[data-kind]")) b.setAttribute("aria-pressed", String(b.dataset.kind === S.kind));
+    $("loss-only").setAttribute("aria-pressed", String(S.lossOnly));
+    const maxLoss = Math.max(1, ...list.map((e) => e.unserved));
+    $("event-list").innerHTML = list
+      .map(
+        (e) => `<button type="button" class="event-row ${e.kind}" data-event="${e.id}" role="option" tabindex="-1" title="${esc(e.label)}">
+          <span class="muted">#${e.id}</span>
+          <span class="label">${esc(e.label)}</span><span class="loss bar-cell"><i style="width:${(e.unserved / maxLoss) * 100}%"></i><span>${fmt(e.unserved)}</span></span></button>`,
+      )
+      .join("");
+    $("event-count").textContent = fmt(list.length);
+    if (S.event == null) return showNoEvent();
+    // An event that stays goes on with its replay.
+    if (kept && $("event-detail").firstChild) markEvent(S.event);
     else selectEvent(S.event);
+    $("event-list").querySelector(".active").scrollIntoView({ block: "nearest" });
+  }
+
+  // Marks the selected event. It is the one stop of the list on the way through the page with Tab.
+  function markEvent(id) {
+    for (const r of $("event-list").children) {
+      const on = Number(r.dataset.event) === id;
+      r.classList.toggle("active", on);
+      r.setAttribute("aria-selected", String(on));
+      r.tabIndex = on ? 0 : -1;
+    }
   }
 
   // No event passes the filters: nothing is selected, so no details or overlay are shown.
@@ -1128,11 +1164,7 @@ import * as T from "./timeline.js";
 
   function selectEvent(id) {
     S.event = id;
-    for (const r of document.querySelectorAll("#event-list [data-event]")) {
-      const on = Number(r.dataset.event) === id;
-      r.classList.toggle("active", on);
-      r.setAttribute("aria-selected", String(on));
-    }
+    markEvent(id);
     history.replaceState(null, "", `#events/${id}`);
     const e = eventById.get(id);
     const det = D.events.details[String(id)];
@@ -1156,14 +1188,14 @@ import * as T from "./timeline.js";
       under = `<h3>Under the hood</h3>
         <p class="small">Branch <code>${esc(det.version_id)}</code> of version <code>${esc(det.parent_version_id)}</code>
           (time layer <code>${esc(det.time_version_id)}</code>), content digest <code>${esc(det.content_digest)}…</code>.
-          <code>Paths.diff</code> reported ${fmt(det.changed_distances)} changed distances, ${fmt(det.slower_points)} of them delivery points
+          <code>Paths.diff</code> reported ${T.plural(det.changed_distances, "changed distance")}, ${fmt(det.slower_points)} of them delivery points
           that became slower; the time layer split into ${fmt(det.fragments)} fragment${det.fragments === 1 ? "" : "s"}.</p>
-        ${det.bottlenecks.length || det.bottleneck_local ? `<p class="small"><b>Lanes in every minimum cut</b> (trunk and depot lanes): ${names(det.bottlenecks) || "none"}${det.bottleneck_local ? ` and ${fmt(det.bottleneck_local)} last-mile lanes` : ""}.
+        ${det.bottlenecks.length || det.bottleneck_local ? `<p class="small"><b>Lanes in every minimum cut</b> (trunk and depot lanes): ${names(det.bottlenecks) || "none"}${det.bottleneck_local ? ` and ${T.plural(det.bottleneck_local, "last-mile lane")}` : ""}.
           ${det.cut_unique ? "The minimum cut is unique." : `The minimum cut is not unique${det.other_cut_lanes.length ? `; these lanes lie in some minimum cut but not in all: ${names(det.other_cut_lanes)}` : ""}.`}</p>` : ""}
         <h3>Recovery</h3>
         <p class="muted small">Each checkpoint is a branch of the one before with the repairs completed since; the flow and path indexes follow the chain with <code>at()</code>. Fully repaired on day ${fmt(det.recovery.at(-1)[0])}.</p>
         ${recoveryChart(det.recovery)}
-        <table><thead><tr><th>Index</th><th>Update</th><th>Work</th></tr></thead><tbody>${rows}</tbody></table>`;
+        <div class="wide"><table><thead><tr><th>Index</th><th>Update</th><th>Work</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     $("event-detail").innerHTML = `<div class="box">
       <h2><span class="chip ${e.kind}">${KIND_LABEL[e.kind]}</span> ${esc(e.label)}</h2>
@@ -1180,11 +1212,12 @@ import * as T from "./timeline.js";
         ${stat(fmt(e.lost), "lost pallet-days", e.shortDays ? `short for ${fmt(e.shortDays)} day${e.shortDays === 1 ? "" : "s"}` : "")}
         ${stat(fmt(e.lostAfter), "lost after the plan", signed(e.lostAfter - e.lost))}
       </div>
-      <p class="small"><b>${fmt(failedTrunk.length)} trunk lanes failed</b>${failedTrunk.length ? `: ${names(failedTrunk)}` : ""}${degradedTrunk.length ? `; <b>${fmt(degradedTrunk.length)} degraded</b>: ${names(degradedTrunk)}` : ""}.
-        Local network: ${fmt(failedLocal)} lanes failed, ${fmt(degradedLocal)} degraded${e.outages.length ? `; <b>${fmt(e.outages.length)} sites down</b>: ${e.outages.map((i) => esc(siteName(sites[i].id))).join(", ")}` : ""}.</p>
-      ${e.isoPoints.length ? `<p class="small"><b>${fmt(e.isoPoints.length)} delivery points cut off</b>: ${Object.entries(isoByPref).sort((a, b) => b[1] - a[1]).map(([p, d]) => `${esc(p)} ${fmt(d)}`).join(", ")} pallets/day.</p>` : ""}
+      <p class="small"><b>${T.plural(failedTrunk.length, "trunk lane")} failed</b>${failedTrunk.length ? `: ${names(failedTrunk)}` : ""}${degradedTrunk.length ? `; <b>${fmt(degradedTrunk.length)} degraded</b>: ${names(degradedTrunk)}` : ""}.
+        Local network: ${T.plural(failedLocal, "lane")} failed, ${fmt(degradedLocal)} degraded${e.outages.length ? `; <b>${T.plural(e.outages.length, "site")} down</b>: ${e.outages.map((i) => esc(siteName(sites[i].id))).join(", ")}` : ""}.</p>
+      ${e.isoPoints.length ? `<p class="small"><b>${T.plural(e.isoPoints.length, "delivery point")} cut off</b>: ${Object.entries(isoByPref).sort((a, b) => b[1] - a[1]).map(([p, d]) => `${esc(p)} ${fmt(d)}`).join(", ")} pallets/day.</p>` : ""}
       ${under}</div>`;
     wireLaneLinks($("event-detail"));
+    watchFrames($("event-detail"));
     $("zoom-event").addEventListener("click", () => map.fly(sceneOf(e)));
     player.load(eventTimeline(id), { play: true });
     map.fly(sceneOf(e));
@@ -1200,7 +1233,7 @@ import * as T from "./timeline.js";
   painters.history = (scene) => {
     S.quarter = scene.index;
     history.replaceState(null, "", `#history/${S.quarter}`);
-    drawQuarter();
+    renew(drawQuarter, { preventScroll: true });
     paintGoods(scene.goods);
   };
 
@@ -1228,7 +1261,7 @@ import * as T from "./timeline.js";
       }
       if (demandRows.length) {
         const a = demandRows.reduce((s, r) => s + (r[3] || 0), 0), b = demandRows.reduce((s, r) => s + (r[4] || 0), 0);
-        rows.push(`<tr><td>demand of ${fmt(demandRows.length)} delivery points</td><td>${fmt(a)} → ${fmt(b)} pallets/day</td></tr>`);
+        rows.push(`<tr><td>demand of ${T.plural(demandRows.length, "delivery point")}</td><td>${fmt(a)} → ${fmt(b)} pallets/day</td></tr>`);
       }
       const sitesChanged = [
         ...q.changes.added_sites.map((s) => `<tr><td>${esc(siteName(s))}</td><td>+ site</td></tr>`),
@@ -1236,7 +1269,7 @@ import * as T from "./timeline.js";
       ];
       const shown = [...sitesChanged, ...rows];
       changes = `<h3>Change set <span class="muted small">(<code>diff</code> of both layers, ${fmt(q.changes.rows.length)} ${q.changes.rows.length === 1 ? "row" : "rows"})</span></h3>
-        <table><tbody>${shown.slice(0, 14).join("")}${shown.length > 14 ? `<tr><td colspan="2" class="muted">… and ${fmt(shown.length - 14)} more</td></tr>` : ""}</tbody></table>`;
+        <div class="wide"><table><tbody>${shown.slice(0, 14).join("")}${shown.length > 14 ? `<tr><td colspan="2" class="muted">… and ${fmt(shown.length - 14)} more</td></tr>` : ""}</tbody></table></div>`;
     }
     panel.innerHTML = `
       <div class="box">
@@ -1246,7 +1279,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h2>${esc(q.label)} — ${esc(q.note)}</h2>
         <p class="muted small">Version <code>${esc(q.version_id)}</code> (capacity) · <code>${esc(q.time_version_id)}</code> (time)</p>
-        <table><thead><tr><th>Measure</th><th class="num">${prev ? esc(prev.label) : ""}</th><th class="num">${esc(q.label)}</th><th class="num">Δ</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Measure</th><th class="num">${prev ? esc(prev.label) : ""}</th><th class="num">${esc(q.label)}</th><th class="num">Δ</th></tr></thead><tbody>
           ${metric("Expected unserved", r0?.expected_unserved, r1.expected_unserved, 1)}
           ${metric("95th percentile", r0?.p95_unserved, r1.p95_unserved)}
           ${metric("Worst event", r0?.max_unserved, r1.max_unserved)}
@@ -1255,7 +1288,7 @@ import * as T from "./timeline.js";
           ${metric("Mean lead time, intact (min)", k0?.lead_mean, k1.lead_mean, 1)}
           ${metric("Served within a day, intact", k0 ? k0.within_day * 100 : null, k1.within_day * 100, 2, "higher", "%")}
           ${metric("Demand (pallets/day)", k0?.demand, k1.demand, 0, "none")}
-        </tbody></table>
+        </tbody></table></div>
         ${changes || `<p class="small">The generated network: ${fmt(D.network.sites)} sites in the current version.</p>`}
       </div>`;
     wireLaneLinks(panel);
@@ -1319,7 +1352,7 @@ import * as T from "./timeline.js";
             .map((c) => `<tr><td>${c.lane[0] === "SRC" ? `production at ${esc(siteName(c.lane[1]))}` : esc(laneName(c.lane[0], c.lane[1]))}</td><td class="num">${c.base == null ? "none" : fmt(c.base)}</td><td class="num">${fmt(c.ours)}</td><td class="num">${fmt(c.theirs)}</td></tr>`)
             .join("");
           return `<li class="conflict"><span class="chip conflict">round ${s.round} · conflict</span> <b>${esc(p.name)}</b> cannot be merged: the plan already changed the same ${s.conflicts.length === 1 ? "value" : "values"} differently.
-            <table><thead><tr><th>Lane</th><th class="num">base</th><th class="num">plan</th><th class="num">project</th></tr></thead><tbody>${rows}</tbody></table></li>`;
+            <div class="wide"><table><thead><tr><th>Lane</th><th class="num">base</th><th class="num">plan</th><th class="num">project</th></tr></thead><tbody>${rows}</tbody></table></div></li>`;
         }
         return `<li class="over"><span class="chip over">round ${s.round} · over budget</span> <b>${esc(p.name)}</b> needs ¥${p.cost}B, ¥${s.budget_left}B left</li>`;
       })
@@ -1358,7 +1391,7 @@ import * as T from "./timeline.js";
         <h3>How good is the greedy portfolio?</h3>
         <p class="muted small">A branch-and-bound search over every portfolio within the budget (conflicting pairs excluded by their merges) finds the lowest EAL on the planning sample.
           Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.</p>
-        <table><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Best EAL</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th></th></tr></thead><tbody>${exactRows}</tbody></table>
+        <div class="wide"><table><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Best EAL</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th></th></tr></thead><tbody>${exactRows}</tbody></table></div>
         ${sameSet(full.best.portfolio, full.greedy.portfolio) ? `<p class="small">At ¥${fmt(full.budget)}B the greedy portfolio is the best one.</p>` : `<p class="small">At ¥${fmt(full.budget)}B the best portfolio (¥${fmt(full.best.spent)}B) is <b>${names(full.best.portfolio)}</b>, against the greedy <b>${names(full.greedy.portfolio)}</b> (¥${fmt(full.greedy.spent)}B).</p>`}
         <p class="small">The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${fmt(P.lazy.trials)} merged plans after the standalone ones instead of ${fmt(P.greedy_trials)}, and ${P.lazy.same ? "chose the same portfolio" : `chose ${names(P.lazy.portfolio)} (EAL ${fmt(P.lazy.eal)})`}.
           Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.</p>
@@ -1369,18 +1402,21 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Candidate projects on their own</h3>
         <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps (rare ones included);
-          states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map.</p>
-        <table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
-          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td>${esc(p.name)}</td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
-        </tbody></table>
+          states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map, or click it to keep it there.</p>
+        <div class="wide"><table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
+          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
+        </tbody></table></div>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-project]")) {
-      tr.addEventListener("mouseenter", () => highlightProject(tr.dataset.project));
-      tr.addEventListener("mouseleave", () => highlightProject(S.project));
+      for (const type of ["mouseenter", "focusin"]) tr.addEventListener(type, () => highlightProject(tr.dataset.project));
+      for (const type of ["mouseleave", "focusout"]) tr.addEventListener(type, () => highlightProject(S.project));
       tr.addEventListener("click", () => {
         S.project = S.project === tr.dataset.project ? null : tr.dataset.project;
         history.replaceState(null, "", S.project ? `#plan/${S.project}` : "#plan");
-        for (const r of panel.querySelectorAll("tr[data-project]")) r.classList.toggle("active", r.dataset.project === S.project);
+        for (const r of panel.querySelectorAll("tr[data-project]")) {
+          r.classList.toggle("active", r.dataset.project === S.project);
+          r.querySelector("button").setAttribute("aria-pressed", String(r.dataset.project === S.project));
+        }
         highlightProject(S.project);
       });
     }
@@ -1452,11 +1488,11 @@ import * as T from "./timeline.js";
   // Rows of two bars (one commodity, product families) on one scale, with the gap.
   function familyBars(rows) {
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.single, r.multi]));
-    return `<table><thead><tr><th>Event</th><th class="num">one commodity</th><th class="num">families</th><th class="num">gap</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td>${r.label}</td><td class="num">${fmt(r.single)}</td><td class="num">${fmt(r.multi, r.multi % 1 ? 1 : 0)}</td>
+    return `<div class="wide"><table><thead><tr><th>Event</th><th class="num">one commodity</th><th class="num">families</th><th class="num">gap</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${r.label}</a></td><td class="num">${fmt(r.single)}</td><td class="num">${fmt(r.multi, r.multi % 1 ? 1 : 0)}</td>
         <td class="num">${r.multi > r.single ? signed(r.multi - r.single, (r.multi - r.single) % 1 ? 1 : 0) : "="}</td>
         <td class="pair" aria-hidden="true"><i style="width:${(r.single / max) * 100}%"></i><i class="multi" style="width:${(r.multi / max) * 100}%"></i></td></tr>`).join("")}
-    </tbody></table>`;
+    </tbody></table></div>`;
   }
 
   function renderFamilies() {
@@ -1483,15 +1519,15 @@ import * as T from "./timeline.js";
         <p class="muted small">The other tabs use one commodity: any plant can serve any customer. Here each plant makes one of three product families, every delivery point needs each family in proportion to its national share,
           and the families share the lanes' capacity. The largest deliverable demand is then a maximum multicommodity flow — a linear program, solved exactly (rational arithmetic) by
           <code>multicommodity_flow</code> with column generation and a certificate checked before it is returned. Merging the families gives exactly the single-commodity network, so they can never deliver more; the gap is what one commodity misses. ${intact}</p>
-        <table><thead><tr><th>Family</th><th>Plants</th><th class="num">Share</th><th class="num">Demand</th><th class="num">Production</th></tr></thead><tbody>
+        <div class="wide"><table><thead><tr><th>Family</th><th>Plants</th><th class="num">Share</th><th class="num">Demand</th><th class="num">Production</th></tr></thead><tbody>
         ${F.families.map((f) => `<tr><td>${esc(f.name)}</td><td>${f.plants.map(esc).join(", ")}</td><td class="num">${pct(f.share, 0)}</td><td class="num">${fmt(f.demand)}</td><td class="num">${fmt(f.production)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
         <p class="muted small">Shares are the plants' shares of production, so each family has about the network's production headroom. ${F.mixed_nodes.length ? `Production outside these plants (${F.mixed_nodes.map((n) => esc(siteName(n))).join(", ")}) holds every family in proportion to its share.` : ""}</p>
         <div class="stats">
           ${stat(fmt(s.events), "reference events", "the worst ones and the worst of each kind")}
           ${stat(`${fmt(s.mean_single, 1)} → ${fmt(s.mean_multi, 1)}`, "mean unserved", "one commodity → families, pallets/day")}
           ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt(s.max_gap, s.max_gap % 1 ? 1 : 0)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
-          ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${fmt(s.worse_after)} events still worse`)}
+          ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${T.plural(s.worse_after, "event")} still worse`)}
         </div>
       </div>
       <div class="box">
@@ -1502,19 +1538,19 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Which family falls short</h3>
         <p class="muted small">The events with the largest gaps, by family (unserved pallets/day under families).</p>
-        <table><thead><tr><th>Event</th>${F.families.map((f) => `<th class="num">${esc(f.name)}</th>`).join("")}<th class="num">one commodity</th></tr></thead><tbody>
-        ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td>${label(r.id)}</td>${F.families.map((f) => `<td class="num">${fmt(r.families[f.id], r.families[f.id] % 1 ? 1 : 0)}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
-        </tbody></table>
+        <div class="wide"><table><thead><tr><th>Event</th>${F.families.map((f) => `<th class="num">${esc(f.name)}</th>`).join("")}<th class="num">one commodity</th></tr></thead><tbody>
+        ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${label(r.id)}</a></td>${F.families.map((f) => `<td class="num">${fmt(r.families[f.id], r.families[f.id] % 1 ? 1 : 0)}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>Lanes the families make critical</h3>
         <p class="muted small">Lanes with a positive price in a family flow's certificate are saturated in <em>every</em> maximum flow of the families, and one more pallet per day of capacity there can raise the total by at most its price.
           ${onlyFamilies.length ? `${fmt(onlyFamilies.length)} of them are priced in more reference events than the single-commodity model finds them in every minimum cut.` : ""}
           ${F.priced_local ? `${fmt(F.priced_local)} last-mile links were priced too (not listed).` : ""}</p>
-        <table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Families: priced in</th><th class="num">One commodity: in every minimum cut</th></tr></thead><tbody>
-        ${priced.slice(0, 14).map((p) => `<tr class="clickable" data-lane="${p.l.i}"><td>${esc(laneName(p.l.u, p.l.v))} <span class="muted small">${esc(kindLabel(p.l.kind))}</span></td>
+        <div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Families: priced in</th><th class="num">One commodity: in every minimum cut</th></tr></thead><tbody>
+        ${priced.slice(0, 14).map((p) => `<tr class="clickable" data-lane="${p.l.i}"><td>${laneLinks([[p.l.u, p.l.v]])} <span class="muted small">${esc(kindLabel(p.l.kind))}</span></td>
           <td class="num">${fmt(p.l.capacity)}</td><td class="num">${fmt(p.n)}</td><td class="num">${fmt(p.single)}</td></tr>`).join("")}
-        </tbody></table>
+        </tbody></table></div>
       </div>
       <div class="box">
         <h3>With the investment plan</h3>
@@ -1527,7 +1563,7 @@ import * as T from "./timeline.js";
           The floating-point simplex found an exactly optimal basis in ${fmt(sol.float_basis_exact)} of ${fmt(sol.solves)} solves (${fmt(sol.exact_pivots)} exact pivots in all); every result's value equals the bound its certificate proves.</p>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-event]")) tr.addEventListener("click", () => go("events", Number(tr.dataset.event)));
-    for (const tr of panel.querySelectorAll("tr[data-lane]")) tr.addEventListener("click", () => selectLane(Number(tr.dataset.lane)));
+    wireLaneLinks(panel);
 
     map.reset();
     const maxN = Math.max(1, ...priced.map((p) => p.n));
@@ -1583,7 +1619,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Incremental update vs recomputation</h3>
         <p class="muted small">Median microseconds. “All” covers every incremental evaluation; the paired columns are the ${fmt(E.checked)} evaluations that were also recomputed from scratch on the same snapshots — every recomputation matched (the run aborts otherwise).</p>
-        <table><thead><tr><th>Part</th><th class="num">All</th><th class="num">Paired</th><th class="num">Scratch</th><th class="num">Speed-up</th></tr></thead><tbody>${partRows}</tbody></table>
+        <div class="wide"><table><thead><tr><th>Part</th><th class="num">All</th><th class="num">Paired</th><th class="num">Scratch</th><th class="num">Speed-up</th></tr></thead><tbody>${partRows}</tbody></table></div>
         <p class="small muted">Applying an event (branch, edits, commit of both layers): ${fmt(E.apply_us_median, 1)} µs median. 95th percentile of an incremental evaluation: ${fmt(E.incremental_us_p95, 1)} µs. Flow repairs reused the previous minimum cut ${fmt(E.reused_cut)} times; shortest paths relabelled ${fmt(E.changed_labels)} nodes in total.</p>
       </div>
       <div class="box"><h3>How the indexes updated</h3>${modes}
@@ -1610,7 +1646,7 @@ import * as T from "./timeline.js";
         <p class="small">The network of every day is found again with <code>as_of(day)</code>, the next one is reached with <code>apply_diff</code>, and both indexes follow with <code>at()</code>: ${fmt(played.modes.incremental || 0)} incremental, ${fmt(played.modes.rebuild || 0)} rebuilt.
           The goods come from <code>min_cost_flow</code> on every state, which leaves exactly the demand undelivered that <code>max_flow</code> reports.</p></div>
       <div class="box"><h3>Where the time went</h3>
-        <table><tbody>${stages.map(([n, s]) => `<tr><td>${esc(n)}</td><td class="bar-cell" style="width:45%"><i style="width:${(s / smax) * 100}%;background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span>${fmt(s, 2)} s</span></td></tr>`).join("")}</tbody></table>
+        <div class="wide"><table><tbody>${stages.map(([n, s]) => `<tr><td>${esc(n)}</td><td class="bar-cell" style="width:45%"><i style="width:${(s / smax) * 100}%;background:color-mix(in srgb, var(--accent) 45%, transparent)"></i><span>${fmt(s, 2)} s</span></td></tr>`).join("")}</tbody></table></div>
       </div>
       <div class="box"><h3>Run it yourself</h3>
         <pre><code>git clone https://github.com/yoichiozaki/chronograph &amp;&amp; cd chronograph

@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { browserChecks } from "./browser.mjs";
+import { OVERFLOW } from "./overflow.mjs";
 
 const site = process.argv[2] ?? "build/site";
 const page = { name: "lab", site, needs: ["demo/resilience/index.html", "demo/resilience/data.json"], size: [1440, 900] };
@@ -42,6 +43,8 @@ await browserChecks(page, async (t) => {
   await load("");
   const [typhoon] = report.replay.featured, storm = byId.get(typhoon);
   check("the lab opens on the replay of a typhoon", (await text("#panel h2")) === storm[column.label] && (await text("#tabs [aria-selected=true]")) === "Replay");
+  const places = await evaluate(`[".map-wrap", "#transport", "#panel"].map((s) => { const e = document.querySelector(s), r = e.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), frame: getComputedStyle(e.parentElement).overflowY }; })`);
+  check("the map is on the left, the playback and the panel beside it", places[0].right < places[1].left && places[0].top === places[1].top && places[1].left === places[2].left && places[1].top < places[2].top && places.every((p) => p.frame === "visible"), JSON.stringify(places));
   await until("window.lab.player.clock > 0.3", "the playback to start");
   const first = await canvas();
   await t.sleep(300);
@@ -95,8 +98,7 @@ await browserChecks(page, async (t) => {
   check("playback goes on after a drag", await player("playing"));
 
   // The same storm on the network with the plan.
-  await press(`[data-chapter="0"]`);
-  await press("#play");
+  await evaluate(`document.querySelector('[data-chapter="0"]').click(); document.getElementById("play").click()`);
   await press(`[data-network="plan"]`);
   const plan = await evaluate(`({
     built: document.querySelectorAll("#map .lane.built:not(.hit)").length,
@@ -118,14 +120,17 @@ await browserChecks(page, async (t) => {
   check("the map closes in on an earthquake and back out for a year", zoomed < 0.7 * (await evaluate(`document.getElementById("map").viewBox.baseVal.width`)), String(zoomed));
   const year = report.replay.years.find((y) => y.id === "disaster");
   check("a year lists its events", (await evaluate(`document.querySelectorAll("#chapters li").length`)) === new Set(year.events.map((e) => e[0])).size);
+  // Read in the step that clicks: the year plays on, and at this speed the day is over after 24 ms.
   const worst = await evaluate(`(() => {
     const list = [...document.querySelectorAll("#chapters .pair")].map((p) => Number(p.title.match(/[\\d,]+/)[0].replace(/,/g, "")));
-    const i = list.indexOf(Math.max(...list));
-    document.querySelector('[data-chapter="' + i + '"]').click();
-    return { i, value: list[i], date: document.querySelector('[data-chapter="' + i + '"] b').textContent };
+    const i = list.indexOf(Math.max(...list)), entry = document.querySelector('[data-chapter="' + i + '"]');
+    entry.click();
+    const text = (selector) => document.querySelector(selector).textContent;
+    const marked = [...document.querySelectorAll("#chapters li")].findIndex((li) => li.classList.contains("current"));
+    return { i, marked, value: list[i], unserved: text('[data-live="now.unserved"]'), date: entry.querySelector("b").textContent, clock: text("#clock") };
   })()`);
-  check("a click on an event goes to its day", (await text("#clock")) === worst.date && (await live("now.unserved")) === fmt(worst.value), JSON.stringify(worst));
-  check("the list marks the event", (await evaluate(`[...document.querySelectorAll("#chapters li")].findIndex((li) => li.classList.contains("current"))`)) === worst.i);
+  check("a click on an event goes to its day", worst.clock === worst.date && worst.unserved === fmt(worst.value), JSON.stringify(worst));
+  check("the list marks the event", worst.marked === worst.i, JSON.stringify(worst));
   await evaluate(`window.lab.player.seek(1e9)`);
   check("the year loses what the report says", (await live("now.lost")) === fmt(year.lost[0]) && (await live("plan.lost")) === fmt(year.lost[1]));
 
@@ -139,6 +144,103 @@ await browserChecks(page, async (t) => {
   await press(`[data-event="${typhoon}"]`);
   await until(`window.lab.player.playing && window.lab.player.timeline.id === ${typhoon}`, "the chosen event to play");
   check("choosing an event plays it", (await evaluate(`location.hash`)) === `#events/${typhoon}`);
+
+  // The list of events is one stop for Tab; within it the arrow keys move, and the focus, the
+  // selection, the details and the address stay together.
+  await load("events");
+  const events = () => evaluate(`(() => {
+    const list = document.getElementById("event-list"), rows = [...list.children], at = document.activeElement;
+    const selected = rows.filter((r) => r.getAttribute("aria-selected") === "true");
+    const [frame, row] = [list, selected[0]].map((e) => e?.getBoundingClientRect());
+    return {
+      count: rows.length, stops: rows.filter((r) => r.tabIndex === 0).length, index: rows.indexOf(selected[0]), selected: selected.length,
+      focused: rows.indexOf(at), on: at.id || at.dataset.kind || at.tagName, detail: document.querySelector("#event-detail .muted")?.textContent.match(/#(\\d+)/)?.[1], id: selected[0]?.dataset.event,
+      hash: location.hash, listed: Number(document.getElementById("event-count")?.textContent.replace(",", "")), visible: Boolean(row) && row.top >= frame.top - 1 && row.bottom <= frame.bottom + 1,
+    };
+  })()`);
+  const together = (s, index = s.index) => s.selected === 1 && s.stops === 1 && s.index === index && s.focused === index && s.detail === s.id && s.hash === `#events/${s.id}`;
+  const all = report.events.rows.length;
+  await evaluate(`document.getElementById("loss-only").focus()`);
+  await key("Tab");
+  const entered = await events();
+  check("Tab enters the list at the selected event", entered.count === all && together(entered, 0), JSON.stringify(entered));
+  await key("Tab");
+  const left = await events();
+  check("and leaves it with the next step", left.focused === -1 && left.on === "zoom-event", JSON.stringify(left));
+  await evaluate(`document.querySelector("#event-list [tabindex='0']").focus()`);
+  const path = [];
+  for (const [name, index] of [["ArrowDown", 1], ["ArrowDown", 2], ["ArrowUp", 1], ["End", all - 1], ["ArrowDown", all - 1], ["PageUp", all - 11], ["Home", 0], ["ArrowUp", 0], ["PageDown", 10]]) {
+    await key(name);
+    const s = await events();
+    path.push([name, together(s, index) && s.visible, s.index, s.focused, s.detail === s.id, s.visible]);
+  }
+  check("the keys move focus, selection and details together", path.every(([, ok]) => ok), JSON.stringify(path));
+  const chosen = (await events()).id;
+  await evaluate(`window.lab.player.pause(); window.lab.player.seek(1)`);
+  await press("#loss-only");
+  const losing = await events();
+  check("a filter that keeps the event leaves its replay alone", losing.listed < all && losing.count === losing.listed && losing.stops === 1 && losing.id === chosen && losing.visible && (await player("clock")) === 1, JSON.stringify(losing));
+
+  // Filters stay where they are, and so does the focus.
+  await evaluate(`document.querySelector("#panel button[data-kind=typhoon]").focus()`);
+  await key(" ");
+  const typhoons = await events();
+  const kinds = await evaluate(`[...document.querySelectorAll("#panel [data-kind]")].filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.kind)`);
+  const some = report.events.rows.filter((r) => r[column.kind] === "typhoon" && r[column.unserved] > 0).length;
+  check("a filter keeps the focus while the list changes", typhoons.on === "typhoon" && kinds.join() === "typhoon" && typhoons.count === some && typhoons.listed === some && typhoons.stops === 1, JSON.stringify([typhoons, kinds, some]));
+  await evaluate(`(() => { const s = document.getElementById("sort"); s.focus(); s.value = "id"; s.dispatchEvent(new Event("change")); })()`);
+  const sorted = await evaluate(`[...document.getElementById("event-list").children].map((r) => Number(r.dataset.event))`);
+  check("so does the order", (await events()).on === "sort" && sorted.length === some && sorted.every((id, i) => !i || id > sorted[i - 1]), String(sorted.slice(0, 5)));
+  // The box of a lane gives the focus back to the link that opened it.
+  await press(`[data-kind="all"]`);
+  await press(`[data-event="${typhoon}"]`);
+  await evaluate(`document.querySelector("#event-detail a[data-lane]").focus()`);
+  await key("Enter");
+  const link = await evaluate(`document.activeElement.dataset.lane`);
+  await evaluate(`document.getElementById("lane-close").focus()`);
+  await key(" ");
+  check("closing a lane's box goes back to its link", Boolean(link) && (await evaluate(`document.activeElement.dataset.lane`)) === link && (await evaluate(`document.getElementById("lane-box").hidden`)), String(link));
+  // A link from one view to another leads to that view.
+  await press("#tab-replay");
+  await evaluate(`document.querySelector('#panel a[href="#plan"]').focus()`);
+  await key("Enter");
+  await until(`document.querySelector("#tabs [aria-selected=true]").dataset.tab === "plan"`, "the plan");
+  check("a link to another view leads to its heading", (await evaluate(`document.activeElement === document.querySelector("#panel h2")`)) && (await text("#panel h2")).startsWith("Where should"), await text("#panel h2"));
+  // What a click on a row does, the keyboard does with the link or button in it.
+  const mute = [];
+  for (const tab of ["replay", "events", "risk", "annual", "history", "plan", "families", "engine"]) {
+    await press(`#tab-${tab}`);
+    const rows = await evaluate(`[...document.querySelectorAll("#panel tr.clickable")].map((r) => Boolean(r.querySelector("a[href], button")))`);
+    if (!rows.every(Boolean)) mute.push(`${rows.filter((r) => !r).length} of ${rows.length} in ${tab}`);
+    if (["risk", "plan", "families"].includes(tab) && !rows.length) mute.push(`none in ${tab}`);
+  }
+  check("every row that can be clicked has a control", mute.length === 0, mute.join(", "));
+  await press("#tab-risk");
+  await evaluate(`document.querySelector("#panel tr.clickable a").focus()`);
+  const lane = await evaluate(`document.activeElement.dataset.lane`);
+  await key("Enter");
+  check("a lane of the table opens its box", !(await evaluate(`document.getElementById("lane-box").hidden`)) && (await text("#lane-box h3")).startsWith(await text(`#panel tr[data-lane="${lane}"] a`)), await text("#lane-box h3"));
+  await evaluate(`document.getElementById("lane-close").focus()`);
+  await key("Enter");
+  check("and has the focus again afterwards", (await evaluate(`document.activeElement.dataset.lane`)) === lane);
+  await press("#tab-plan");
+  const project = await evaluate(`(() => { const b = document.querySelector("#panel tr.clickable button"); b.focus(); return b.closest("tr").dataset.project; })()`);
+  await key(" ");
+  const shown = await evaluate(`({ hash: location.hash, pressed: document.activeElement.getAttribute("aria-pressed"), row: document.activeElement.closest("tr")?.dataset.project })`);
+  await key(" ");
+  const free = await evaluate(`({ hash: location.hash, pressed: document.activeElement.getAttribute("aria-pressed"), row: document.activeElement.closest("tr")?.dataset.project })`);
+  check("a project of the table goes on the map and off again", JSON.stringify([shown, free]) === JSON.stringify([{ hash: `#plan/${project}`, pressed: "true", row: project }, { hash: "#plan", pressed: "false", row: project }]), JSON.stringify([shown, free]));
+  await press("#tab-families");
+  const linked = await evaluate(`(() => { const a = document.querySelector("#panel tr.clickable a[href^='#events/']"); a.focus(); return a.getAttribute("href"); })()`);
+  await key("Enter");
+  await until(`document.querySelector("#tabs [aria-selected=true]").dataset.tab === "events"`, "the event");
+  const reached = await evaluate(`({ hash: location.hash, focus: document.activeElement.tagName, event: document.querySelector("#event-list .active")?.dataset.event })`);
+  check("an event of the table is replayed", reached.hash === linked && `#events/${reached.event}` === linked && reached.focus === "H2", JSON.stringify([linked, reached]));
+  // While the history plays, its panel is drawn anew with every quarter.
+  await load("history/2");
+  await evaluate(`document.querySelector("#panel a[data-lane]").focus()`);
+  await evaluate(`window.lab.player.step(1)`);
+  check("a quarter that is drawn anew has the focus too", (await text("#clock")) === report.quarters[3].label && (await evaluate(`document.getElementById("panel").contains(document.activeElement)`)));
 
   // The network's history and the plan, step by step.
   await load("history/0");
@@ -156,6 +258,13 @@ await browserChecks(page, async (t) => {
   await key("Home");
   await key("ArrowRight");
   check("its rounds build one project at a time", (await text("#clock")) === "Round 1" && (await built()) === 1 && (await evaluate(`document.querySelectorAll("#map .lane.chosen:not(.hit)").length`)) > 0);
+
+  // One of something is not called several.
+  const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);
+  const single = report.events.rows.find((row) => row[column.failed].filter(trunk).length === 1);
+  await press("#tab-events");
+  await press(`[data-event="${single[column.id]}"]`);
+  check("a single lane that fails is one lane", /\b1 trunk lane failed: /.test(await text("#event-detail")), (await text("#event-detail")).match(/\S+ trunk lanes? failed/)?.[0]);
 
   // Views without a time axis have no transport and an empty canvas.
   for (const tab of ["risk", "annual", "families", "engine"]) {
@@ -181,12 +290,37 @@ await browserChecks(page, async (t) => {
   await t.sleep(200);
   check("and the goods stand still even while time passes", (await player("playing")) && (await canvas()).hash === still);
 
-  // A small screen: nothing overflows, and the replay waits until the map is in view.
+  // A small screen: whatever a view shows, the page does not scroll sideways, but wide tables do; the
+  // labels of the time axis have room.
+  const wide = [], crowded = [];
+  for (const hash of [`replay/${report.replay.years.at(-1).id}`, `events/${typhoon}`, "risk", "annual", "history", "plan", `plan/${report.plan.projects[0].id}`, "families", "engine"]) {
+    await load(hash, { size: [360, 740], features: { "prefers-reduced-motion": "reduce" } });
+    if (hash === "risk") await press("#panel a[data-lane]");
+    for (const width of [320, 360, 390]) {
+      await t.emulate({ size: [width, 740], features: { "prefers-reduced-motion": "reduce" } });
+      await t.sleep(100);
+      const { page, out } = await evaluate(OVERFLOW);
+      if (page > 0 || out.length) wide.push(`${hash} at ${width}: ${page} pixels, ${out.join(", ")}`);
+      const touching = await evaluate(`(() => { const boxes = [...document.querySelectorAll("#strip text")].map((e) => [e.textContent, e.getBoundingClientRect()]).filter(([, r]) => r.width); return boxes.flatMap(([a, p], i) => boxes.slice(i + 1).filter(([, q]) => p.left < q.right && q.left < p.right && p.top < q.bottom && q.top < p.bottom).map(([b]) => a + " and " + b)); })()`);
+      if (touching.length) crowded.push(`${hash} at ${width}: ${touching.join(", ")}`);
+    }
+  }
+  check("no view is wider than a phone", wide.length === 0, wide.join("; "));
+  check("the labels of the time axis do not touch", crowded.length === 0, crowded.join("; "));
+  await t.emulate({ size: [360, 740], features: { "prefers-reduced-motion": "reduce" } });
+  await press("#tab-families");
+  await t.sleep(100);
+  await evaluate(`document.querySelector("#panel .wide[tabindex]")?.focus()`);
+  const stop = await evaluate(`({ role: document.activeElement.getAttribute("role"), name: document.activeElement.getAttribute("aria-label") })`);
+  await key("ArrowRight");
+  await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
+  check("a table wider than the screen is a stop for Tab that the arrow keys scroll", stop.role === "region" && stop.name.length > 5, JSON.stringify(stop));
+
+  // The replay waits until the map is in view.
   await load("replay/typhoon", { size: [390, 600] });
   await evaluate("scrollTo(0, 0)");
   await t.sleep(400);
-  const waiting = { clock: await player("clock"), playing: await player("playing"), overflow: await evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") };
-  check("a small screen has no sideways scrolling", waiting.overflow <= 0, String(waiting.overflow));
+  const waiting = { clock: await player("clock"), playing: await player("playing") };
   check("the replay waits for the map to be seen", !waiting.playing && waiting.clock === 0, JSON.stringify(waiting));
   await evaluate(`document.getElementById("stage").scrollIntoView({ block: "center" })`);
   await until("window.lab.player.playing", "the replay to start in view", 5000);

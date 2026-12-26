@@ -2969,12 +2969,17 @@ below it compared fewer: those of the `advance` rows and the network's newest on
 | `advance` with 8 route tables | 18.2 µs per version | 16.8–19.6 |
 | 1 route table with requests of its own for `commit`, `index_at` and `release` | 17.8 µs per version | 16.4–18.4 |
 | the route table computed anew at every version | 526 µs per version | 515–585 |
-| memory with five minutes of history (515,308 versions) | 121 MB | 121–121 |
+| memory with five minutes of history (515,309 versions) | 125 MB | 125–125 |
 | open a version of the past (`as_of`, median of 60) | 2.27 ms | 2.20–2.34 |
 | the slowest of the 60 | 8.00 ms | 4.60–10.3 |
 | open it and compute its routes (median of 60) | 2.86 ms | 2.79–2.99 |
 
 - A table that follows costs a hundredth of one that is computed anew.
+- Since 2026-12-26 a stretch of the history that is kept lasts 7.5 s instead of 10, and a log says what
+  made each version. The memory in the table is measured with that, the times are older: the machine
+  was busy with other builds, which allows comparisons only. In three runs, each with both programs
+  in turn in one process (30 times 10 s of network time and 240 moments of the past for each), the
+  medians per version were 1 to 4% higher and those of opening a version 22 to 28% lower.
 - One request for a list of commits takes a quarter of the time that three requests per commit take.
 - In Python, `examples/constellation.py --seconds 60` took 5.3 µs per version, and the same loop in
   Rust 3.1 µs, of which the edit takes 1.2, the commit 0.3 and the index 1.6 (346 µs from scratch).

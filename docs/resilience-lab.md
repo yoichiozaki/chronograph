@@ -56,10 +56,16 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
 - **Control.** Play and pause, half to four times the speed, and a time axis to drag. With the
   keyboard, on the axis: ← and → step from change to change, Page Up and Page Down move by a tenth,
   Home and End go to the ends, and Space plays and pauses. A click on an entry of the list goes to
-  its day.
+  its day. The 2,000 rows of the *Events* view are one stop for Tab, the selected event; ↑ and ↓,
+  Page Up and Page Down, Home and End select another one, and its replay, its details and the address
+  of the page go with it. A filter keeps the focus while the list below it changes, a link to another
+  view leads to its heading, and the box of a lane gives the focus back when it is closed. A row of a
+  table that a click can choose has a link or a button that does the same.
 - **Less motion.** Nothing moves while the replay is paused. If the system asks for reduced
-  motion, no replay starts by itself and the dots stand still. On a small screen a replay waits
-  until the map is in view.
+  motion, no replay starts by itself and the dots stand still.
+- **Small screens.** On a phone the playback and the panel follow below the map, and a replay waits
+  until the map is in view. The page never scrolls sideways; a wide table does, in a frame of its own
+  that Tab reaches and the arrow keys scroll.
 
 The page only plays back what the report contains. The choreography within a strike is its own:
 the model applies an event as one commit, while the page breaks the lanes in the order in which
@@ -457,14 +463,17 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --events 300 --plan-floor
 python scripts/resilience_data.py   # the site's copy, with provenance: build/site/demo/resilience/data.json
 ```
 
-Options: `--seed`, `--density` (delivery points), `--events`, `--quarter-events`,
+Options: `--seed`, `--density` (delivery points: a positive finite scale, with 5 to 90 of them in
+every prefecture), `--events`, `--quarter-events`,
 `--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
 (events per stratum at least; 0 lets strata stay empty, and the report states the share of the
-generator they cover), `--budget` (billion yen), `--check-every` (recompute every k-th evaluation;
-1 checks all of them), `--exact-limit` (plans the branch-and-bound search may evaluate per
-budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a proof),
-`--replay-years` (simulated years from which the shown ones are picked) and `--replay-per-kind`
-(events of each hazard replayed with their goods, besides the 40 worst ones).
+generator they cover), `--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every
+k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound search may
+evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a
+proof), `--replay-years` (simulated years from which the shown ones are picked) and
+`--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst ones). A
+value out of range is a usage error that names the option, and nothing is run or written; `Params`
+refuses the same values with a `ValueError`.
 The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,
 `events` (one compact row per event, plus index statistics and the recovery
 of the worst events), `annual`, `plan`, `families` (the product families of the reference events),
@@ -475,8 +484,9 @@ replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `timeline.js` turns the report into timelines, states and captions, `player.js` moves the time, the
-goods and the hazards, and `app.js` draws the map and the panels. To look at a report of your own,
-put it next to the page as `data.json` and serve the site. The tests:
+goods and the hazards, `app.js` draws the map and the panels, and `../frames.js` keeps wide tables in
+frames. To look at a report of your own, put it next to the page as `data.json` and serve the site.
+The tests:
 
 ```bash
 node tests/site/resilience_lab.mjs                                             # the playback logic

@@ -499,6 +499,38 @@ Versioned knowledge graphs, live queries and exact optimization
 - Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
   table of errors (#458).
 
+### Fixed
+
+- **Ontology Studio.** The parameters of a query reach the engine with every digit, as the literals
+  in its text do; integers beyond 2^53 were rounded (#400). A commit is recorded whole or not at
+  all, and what is recorded is shown: when a watched query failed on new data, the page reported an
+  error and kept the old version on display although the branch had moved. The watch now ends there
+  and says why, and the commit stands (#402). Datalog answers that make way for others and exports
+  that fail release their indexes and graphs (#401). The figures beside an export count the
+  annotations in the graph that is written; for N-Triples and N-Quads they were zero (#403). Literals
+  keep their language, direction and datatype on display and numbers all their digits, where
+  `"test"@en` and `"test"@ja` looked the same and 0.0001 like zero; *Exact values* shows an answer in
+  full (#414). A control that is used keeps the focus when its view is drawn anew, or hands it to
+  what takes its place, so every task can be done from the keyboard (#418). On a phone every view fits
+  the screen: the pickers are no wider than their line, explanations wrap, and wide tables scroll in
+  frames of their own instead of taking the page along (#383).
+- **Resilience Lab.** The 2,000 rows of the Events view are one stop for Tab instead of 2,000, and the
+  arrow keys start from the row that has the focus (#399). Filters, links between views and the box
+  of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
+  link or a button. A negative `--budget` and a `--density` that is not a
+  positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
+  that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
+  where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
+  run into each other there (#383).
+- **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
+  into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
+  first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with
+  buttons, keys and a cell for each neighbor; the page says what made the version on display, and a
+  branch starts from exactly that one (#416). In the mode that refreshes the route table every 15
+  seconds, the past shows the table that was in use then, on every part of the page; the routes were
+  exact there while the counter still told of the present: 31 cities cut off at a moment without any.
+  The tables are due at multiples of 15 seconds, so choosing the mode later tells the same story (#413).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

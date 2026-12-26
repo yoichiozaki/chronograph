@@ -26,7 +26,7 @@ engine when you open it.
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
-| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred` | `rdf_serialize`, `ontology_materialize` |
+| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query` |
 | History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
@@ -120,7 +120,7 @@ seeds 1–3 too), never against numbers copied from a run.
 
 ## How it works
 
-The application is three files next to its data:
+The application is a few files next to its data:
 
 - [`studio.js`](../site/demo/ontology/studio.js) holds the logic and no DOM code, so that
   `tests/wasm/ontology_studio.mjs` runs it under Node.js against the real module. It talks to the
@@ -129,7 +129,8 @@ The application is three files next to its data:
   from timing an engine call.
 - [`app.js`](../site/demo/ontology/app.js) renders the views and wires the controls;
   [`index.html`](../site/demo/ontology/index.html) and `app.css` give the page its structure and
-  the site's look.
+  the site's look. The frames of wide tables come from [`frames.js`](../site/demo/frames.js), which
+  the Resilience Lab uses too.
 
 **One lineage, three indexes.** The clinic's ontology is the root of the curated lineage, the case
 reports are its first commit (`rdf_commit` replaces the content with a document and records only
@@ -142,6 +143,8 @@ exceed its work budget (the case reports do for the validator, and the integrati
 registry for all three). Every later commit of the bundled scenario — the repair, curation, merges,
 resolutions, undo and SPARQL updates — is an incremental update of all three. The standing
 query's change feed (`standing_changes`) gives each commit's added and removed correspondences.
+A version enters the history, and becomes the head of its branch, when all three have followed it;
+if one of them fails, the version is released with everything made for it, and nothing has changed.
 
 **Repair on the current version.** `ontology_repair` takes two ontologies and an alignment. The
 studio passes the viewed version without its correspondences (a scratch commit that removes their
@@ -159,11 +162,30 @@ commits, found by following the recorded parents and merged versions from the br
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query`;
-Datalog builds a `datalog` index and keeps it for `explain`; SPARQL is enabled when the engine
-has the `sparql_query` operation, reads its JSON results back into node IDs, and commits
-`sparql_update` requests on the selected branch (the update examples repair the malformed case
-IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A new language
-is one more entry.
+Datalog builds a `datalog` index and keeps it for `explain` while its answer is on display; SPARQL
+is enabled when the engine has the `sparql_query` operation, reads its JSON results back into node
+IDs, and commits `sparql_update` requests on the selected branch (the update examples repair the
+malformed case IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A
+new language is one more entry. The parameters of a query are a JSON object that is read as exactly
+as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53, `1.0` is a
+float, and a repeated name is an error.
+
+The table of an answer shows resources by their labels and literals as RDF tells them apart: the text
+in quotes with its language and direction (`"Leber"@de`) or its datatype (`"2.50"^^xsd:decimal`), as in
+the reports, derivations and differences of the other views. Numbers keep all their digits. Every
+string of a SPARQL answer is an RDF term; a string of Cypher or Datalog is read as a literal only if the
+version has that node, because `'"quoted" text'` is a text like any other. *Exact values* shows the
+same rows in full: N-Triples terms for SPARQL, JSON for the others.
+
+A watched Cypher query is one more standing query, which every later commit on the branch moves. It
+can fail on new data, for example by a division by zero. A reader does not hold up the writers:
+the commit stands and is shown, the watch ends at the last version it could follow, and the page
+says where and why.
+
+**Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
+live as long as the page. Everything else is released when it is done with, after an error too: the
+index of a Datalog answer that makes way for another one, a watched query, the scratch version of a
+repair, the closure that an export writes.
 
 The pipeline that runs when the page opens (load, align, integrate) runs on the page's thread in
 three steps, with the page updated between them, and takes about a second.
@@ -198,7 +220,15 @@ a labelled tab panel. Every control is a native button, link, select or input wi
 explanations open with buttons that report their state (`aria-expanded`); the class trees are
 `details` elements; tables have headers. Status messages go to a polite live region and errors to
 an alert. The page keeps the site's colours in light and dark mode, and focus is visible on every
-control. The headless check walks the tabs with the keyboard and audits every view for unnamed
+control. An action draws its view anew, and the focus stays with the control that was used, or goes to
+what takes its place: the next row of a list, the next step of a curator, or else the heading of
+the view. Every control has an ID for that. The fields above a long list only fill the list, so
+the caret and an unfinished input method stay too. On a phone every view fits the screen: the pickers
+are no wider than their line, explanations wrap, and a wide table scrolls sideways in a frame of its
+own instead of taking the page along. Such a frame is a stop for Tab, named after its table, where
+the arrow keys scroll it, unless the table has controls that Tab reaches anyway. The headless check
+walks the tabs with the keyboard, uses the controls of every view and looks where the focus is, looks
+for anything wider than a screen of 320, 360 and 390 pixels, and audits every view for unnamed
 buttons, unlabelled fields, duplicate IDs and unnamed images.
 
 ## Tests
@@ -207,9 +237,9 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, a watched query, lossless exports (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, query parameters as exact as literals, literals with one text that stay apart, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
-| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls; no request leaves the local server, none fails, no script error; accessible names (by hand, when a browser is installed) |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls, what the page shows when an action fails, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 
 ## Run it
 

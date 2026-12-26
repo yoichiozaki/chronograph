@@ -264,7 +264,10 @@ export class Player {
     const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, "aria-hidden": "true" });
     if (timeline.steps) {
       this.bars = T.profile(timeline).map(([a, b, v]) => el("rect", { class: "area now", x: x(a) + 2, width: Math.max(1, x(b) - x(a) - 4), y: y(v), height: base - y(v), rx: 2 }, svg));
+      // Labels are up to 40 pixels wide: on a phone only every second or third step has one.
+      const each = Math.ceil(44 / (x(1 / timeline.steps.length) - x(0)));
       timeline.steps.forEach((s, i) => {
+        if (i % each) return;
         const middle = { x: x((i + 0.5) / timeline.steps.length), "text-anchor": "middle" };
         el("text", { ...middle, y: H - 4 }, svg).textContent = s.label.replace(/^20/, "’");
         el("text", { ...middle, y: y(s.value) - 4, class: "value" }, svg).textContent = Math.round(s.value).toLocaleString("en-US");

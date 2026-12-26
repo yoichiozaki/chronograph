@@ -15,11 +15,13 @@ Nothing is precomputed and nothing is sent anywhere. The page loads the
 - **Follow**: a shortest-path index moves to every version, in a few microseconds. Computing the
   routes of one version from scratch takes eighty to a hundred times as long; a switch makes the
   engine do that instead, and the network slows down in front of you.
-- **Look back**: the last five minutes stay open, about half a million versions. Dragging the
-  timeline opens any of them in a few milliseconds, routes included, and the network can be played
-  from there again.
+- **Look back**: the last five minutes stay open, about half a million versions, and each of them can
+  be opened. Dragging the timeline goes to a moment; from there, the buttons below it and the keys
+  `,` and `.` go from one version to the next, a cell stands for each of its neighbors, and a number
+  opens the version it names. The page says what made that version. All of this takes a few
+  milliseconds, routes included, and the network can be played from there again.
 - **What if**: a solar storm takes out one satellite after the other, or you take out the ones you
-  click. That happens on a branch, from now or from any moment you went back to. The network as it
+  click. That happens on a branch, from now or from any version you went back to. The network as it
   is goes on beside it, on the same orbital events.
 - **Check**: once a second, every route table is compared with one computed from scratch.
 
@@ -53,6 +55,14 @@ A city is cut off when a link on its route has disappeared since the table was c
 This is what staleness costs when the changes are not known in advance. The orbits are: an operator
 can compute tomorrow's tables today and switch to them in time. Failures, weather and load are not,
 and they are the reason to follow a graph change by change.
+
+In its third mode the page computes a table from scratch at every multiple of 15 seconds of the network's
+time and uses it until the next one. What it is worth in between follows from its routes and the
+changes since: which links of them are gone, and how long the others take now. That is a matter of the
+version alone. So the counter, the routes, the globe and the timeline say the same about a moment,
+whether one watched it, goes back to it, or chooses the mode only then, and a branch goes on with the
+table that is in use where it begins. The exact table follows underneath all the while; back in the
+first mode, nothing is missing.
 
 ## How many satellites can fail
 
@@ -143,13 +153,21 @@ storm.remove_node("s2")
 assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_600 + 3_100
 ```
 
-- **Bounded memory.** A snapshot keeps the changes of all commits before it. Every ten seconds of
-  network time the worker starts a new history from the same content
-  ([`without_history`](semantics.md#endless-histories-without_history)) and keeps the last
-  version of each of the last thirty stretches. From those, every version in between can be opened;
-  older ones are freed. Memory stops growing after five minutes of network time.
+- **Bounded memory.** A snapshot keeps the changes of all commits before it. Every seven and a half
+  seconds of network time the worker starts a new history from the same content
+  ([`without_history`](semantics.md#endless-histories-without_history)) and keeps the last version of
+  the finished stretch. From those, every version in between can be opened. What is older than the
+  table that was in use five minutes ago is freed, and memory stops growing.
 - **Rewinding** is [`as_of`](semantics.md#timestamps-and-time-travel) on the stretch that contains
   the moment, and a new index for the version it returns.
+- **Single versions.** The model computes times to the microsecond, and changes share one now and then:
+  the 102,568 versions of the first minute have 99,687 different times. A moment stands for the last
+  version of its microsecond. So the versions are numbered, from the launch, version 0, on, and the
+  worker writes down in 11 bytes what made each of them: when, which link, and its latency since then.
+  To open version *n*, it asks for the moment of that version and goes back from there with
+  [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
+  version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
+  others follow in its microsecond, the branch makes their changes next.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
@@ -159,9 +177,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
 
 ## Measurements
 
-Windows 11, Intel Core i7-12700K, one thread, 2026-12-25. This processor has performance cores and
-efficiency cores, and which of the two a background program gets decides about a factor of two. The
-figures are for performance cores.
+Windows 11, Intel Core i7-12700K, one thread, 2026-12-25; the memory on 2026-12-26. This processor has
+performance cores and efficiency cores, and which of the two a background program gets decides about a
+factor of two. The figures are for performance cores.
 
 | | per version, exact routes included | versions per second | routes of one version from scratch |
 |---|---|---|---|
@@ -181,9 +199,9 @@ figures are for performance cores.
 - An event changes the table's entries of 4 nodes on average (of 4,528), and none of the 102,568
   events needed a rebuild.
 - Two tables that follow the same events take 6.9 µs per version, eight take 18.
-- A version costs about 220 bytes. Five minutes of history, 515,000 versions, make 121 MB in all,
-  and it stays at that: after four hours of network time, 24.5 million versions, the engine had
-  not grown, and it was as fast as at the start.
+- A version costs about 220 bytes. Five minutes of history, 515,000 versions, make 125 MB in all, and
+  what the worker writes down about them another 6 MB. It stays at that: after four hours of network
+  time, 24.5 million versions, the engine held 128 MB, as after half an hour.
 - Opening a version of the past takes 2.3 ms (median of 60 moments; the slowest took 8), and
   2.9 ms with its routes.
 
@@ -193,20 +211,23 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 
 - [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the network
   on the WebAssembly engine without a browser. It compares the visible satellites with the definition
-  of 25 degrees, the events with the closed form of the network, every link of many versions (new,
-  old, on branches and on branches of branches) with a replay of the events, the routes with a
-  separate Dijkstra, the recorded latencies with that Dijkstra version by version, the cities cut
-  off by an old table with a walk through the current links, the memory after 400,000 versions
-  with its bound, and the measured time of a table from scratch with that of a simulated machine.
+  of 25 degrees; the events with the closed form of the network; every link of many versions (new,
+  old, on branches and on branches of branches) with a replay of the events; every version of the
+  first second, and those that share a microsecond, with the event of their number; the routes with a
+  separate Dijkstra; the recorded latencies with that Dijkstra, version by version; a table that is
+  refreshed now and then, watched and looked up later, with one from scratch for the links of its
+  refresh whose ways are followed through the links of the moment; the memory after 400,000 versions
+  with its bound; and the measured time of a table from scratch with that of a simulated machine.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
   3,407 events, and the content digests of the graphs before and after them.
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
-  versions per second, the three modes, rewinding, the storm, the keyboard, a small screen,
-  reduced motion, a machine without a graphics card, a browser without WebGL, and that it asks no
-  other server for anything.
+  versions per second, the three modes, rewinding, in the third mode too, single versions with the
+  field, the buttons, the keys and the cells, the storm, the keyboard, small screens, reduced motion, a
+  machine without a graphics card, a browser without WebGL, and that it asks no other server for
+  anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

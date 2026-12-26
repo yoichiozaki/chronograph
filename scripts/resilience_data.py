@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
 
+from resilience_lab.__main__ import positive  # noqa: E402
 from resilience_lab.lab import Params, run  # noqa: E402
 
 
@@ -33,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
         default=ROOT / "build" / "site" / "demo" / "resilience" / "data.json",
         help="output JSON file (default: build/site/demo/resilience/data.json)",
     )
-    ap.add_argument("--events", type=int, default=defaults.events)
+    ap.add_argument("--events", type=positive, default=defaults.events)
     ap.add_argument("--seed", type=int, default=defaults.seed)
     args = ap.parse_args(argv)
     params = Params(

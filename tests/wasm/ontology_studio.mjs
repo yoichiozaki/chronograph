@@ -16,8 +16,11 @@ import {
   curie,
   EQUIVALENT_CLASS,
   engineSupports,
+  exactText,
+  literalTag,
   numeric,
   parseLiteral,
+  parseParams,
   QUERY_BACKENDS,
   Studio,
   SUBCLASS,
@@ -59,11 +62,19 @@ check("literals, compact IRIs and numbers decode exactly", () => {
   assert.deepEqual(parseLiteral('"Viral infection"@en-gb'), {
     value: "Viral infection",
     language: "en-gb",
+    direction: null,
     datatype: "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString",
+  });
+  assert.deepEqual(parseLiteral('"كبد"@ar--rtl'), {
+    value: "كبد",
+    language: "ar",
+    direction: "rtl",
+    datatype: "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString",
   });
   assert.deepEqual(parseLiteral('"a\\"b\\\\c\\u00E9\\U0001F600\\n"'), {
     value: 'a"b\\cé😀\n',
     language: null,
+    direction: null,
     datatype: "http://www.w3.org/2001/XMLSchema#string",
   });
   assert.equal(parseLiteral('"2026-02-30"^^<http://www.w3.org/2001/XMLSchema#date>').datatype, "http://www.w3.org/2001/XMLSchema#date");
@@ -347,6 +358,43 @@ check("query backends: Cypher examples run, SPARQL is enabled exactly when the e
   assert.throws(() => studio.query("cypher", v, "MATCH (n RETURN n"), (e) => e.name === "QuerySyntaxError");
 });
 
+check("parameters typed as JSON are as exact as the literals of a query, watched or not", () => {
+  const v = main().version;
+  for (const [n, next] of [["9007199254740993", "9007199254740992"], ["-9007199254740993", "-9007199254740992"], ["9223372036854775807", "9223372036854775806"], ["-9223372036854775808", "-9223372036854775807"]]) {
+    const params = parseParams(`{"x": ${n}, "nested": {"list": [0, ${n}]}}`);
+    const text = `RETURN $x = ${n} AS same, $nested.list[1] = ${n} AS deep, $x = ${next} AS other`;
+    assert.deepEqual(studio.query("cypher", v, text, params).rows, [[true, true, false]], n);
+    const watch = studio.startWatch("main", text, params);
+    assert.deepEqual(cg.call("index_read", { index: watch.index.index }).rows, [[true, true, false]], `${n}, watched`);
+    studio.stopWatch();
+  }
+  assert.deepEqual(studio.query("cypher", v, "RETURN toString($a), toString($b)", parseParams('{"a": 1.0, "b": 1}')).rows, [["1.0", "1"]]);
+  assert.deepEqual(parseParams(" \n"), {});
+  for (const bad of ["[1]", "3", "1.0", "null", '"x"']) assert.throws(() => parseParams(bad), /must be a JSON object/, bad);
+  for (const bad of ["{", "{} x", '{"x": 1, "x": 2}', "{x: 1}"]) assert.throws(() => parseParams(bad), /not valid JSON/, bad);
+});
+
+check("literals with one text stay apart, and only literals are read as such", () => {
+  const v = main().version;
+  const tag = (id) => literalTag(parseLiteral(id), studio.prefixes);
+  const terms = ['"test"@en', '"test"@ja', '"test"@ar', '"test"@ar--rtl', '"test"@ar--ltr', '"test"', '"test"^^<urn:code>', '"test"^^<http://www.w3.org/2001/XMLSchema#token>'];
+  assert.deepEqual(terms.map(tag), ["@en", "@ja", "@ar", "@ar--rtl", "@ar--ltr", "", "^^<urn:code>", "^^xsd:token"]);
+  const answer = studio.ask("sparql", v, `SELECT ?v WHERE { VALUES ?v { ${terms.filter((x) => !x.includes("--")).join(" ")} UNDEF <urn:test> } }`);
+  assert.ok(answer.rdf);
+  assert.deepEqual([...answer.literals], answer.rows.flat().filter((x) => x?.startsWith('"')));
+  assert.deepEqual(answer.rows.map(([x]) => exactText(x, true)), [...terms.filter((x) => !x.includes("--")), "UNDEF", "<urn:test>"]);
+  // The clinic's label "Lung" is a node of the version; a text of the query that looks like a
+  // literal, or only begins like one, is not.
+  const label = "MATCH (c)-[r]->(l) WHERE id(c) = $c AND r[$p] IS NOT NULL RETURN id(l) AS label, '\"no such node\"@en' AS text, '\"quoted\" text' AS quoted";
+  const cypher = studio.ask("cypher", v, label, { c: `${m.ontologies.clinic.namespace}Lung`, p: "http://www.w3.org/2000/01/rdf-schema#label" });
+  assert.deepEqual([cypher.rdf, [...cypher.literals]], [false, [cypher.rows[0][0]]]);
+  assert.equal(parseLiteral(cypher.rows[0][0]).value, "Lung");
+  // In full, with every digit, and a text in quotes unlike the literal.
+  const [numbers] = studio.ask("cypher", v, `RETURN 0.0001 AS rate, 0.1 + 0.2 AS sum, 9007199254740993 AS big, [1, 'x'] AS list, '"test"@en' AS text, null AS none`).rows;
+  assert.deepEqual(numbers.map((x) => exactText(x)), ["0.0001", "0.30000000000000004", "9007199254740993", '[1, "x"]', '"\\"test\\"@en"', "null"]);
+  studio.forget();
+});
+
 check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {
   assert.equal(termOfBinding({ type: "uri", value: "http://ex/a" }), "http://ex/a");
   assert.equal(termOfBinding({ type: "bnode", value: "b0" }), "_:b0");
@@ -403,10 +451,137 @@ check("a watched query reports the rows each later commit adds and removes", () 
   const rec = studio.accept(c, "main", "dora", 0.8);
   const [entry] = studio.watch.feed;
   assert.equal(entry.version, rec.version);
+  assert.equal(entry.literals.size, 0);
   assert.equal(entry.mode, "incremental");
   assert.deepEqual(entry.added.map((r) => r.slice(0, 3)), [[c.source, c.target, "dora"]]);
   assert.deepEqual(entry.removed, []);
   studio.stopWatch();
+});
+
+/** Everything that says where the studio is: its history, branches, watched query and live handles. */
+const standing = () => ({
+  order: [...studio.order],
+  versions: [...studio.versions.keys()],
+  branches: [...studio.branches],
+  watch: studio.watch && [studio.watch.version, studio.watch.index.index, studio.watch.feed.length],
+  handles: cg.call("handles"),
+});
+
+/** Runs `action` while the engine fails the `nth` call after its commit, or after another operation. */
+function broken(nth, action, after = ["commit", "sparql_update"]) {
+  let left = null;
+  const call = (op, fields) => {
+    if (left !== null && --left === 0) throw new Error(`no ${op}`);
+    const result = cg.call(op, fields);
+    if (after.includes(op)) left = nth;
+    return result;
+  };
+  studio.cg = { call, query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }), content: (s) => cg.content(s), release: (...handles) => cg.release(...handles) };
+  try {
+    return action();
+  } finally {
+    studio.cg = cg;
+    assert.equal(left, 0, "the call that was to fail was made");
+  }
+}
+
+check("a commit that an index cannot follow leaves nothing behind", () => {
+  m.scenario.carol = [{ message: "a first step", add: [["urn:s", "urn:p", "urn:o"]] }];
+  studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+  const actions = [
+    () => studio.update("sparql", "main", "INSERT DATA { <urn:s> <urn:p> <urn:a> . }"),
+    () => studio.reject(studio.candidates[0]),
+    () => studio.applyStep("carol", 0), // starts a branch
+  ];
+  for (const action of actions) {
+    const before = standing();
+    for (const [i, op] of ["index_at", "index_at", "index_at", "standing_changes", "query"].entries()) {
+      assert.throws(() => broken(i + 1, action), { message: `no ${op}` });
+      assert.deepEqual(standing(), before, `call ${i + 1}`);
+    }
+    const rec = action();
+    assert.deepEqual([studio.order.length, studio.head(rec.branch).version], [before.order.length + 1, rec.version], "nothing is in the way of the next try");
+  }
+  // The moves of the watched query come last: they end the watch, not the commit.
+  for (const nth of [6, 7]) {
+    studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+    const { handles } = standing();
+    const rec = broken(nth, () => studio.reject(studio.candidates[nth]));
+    assert.deepEqual([main().version, studio.watch, studio.stopped.at], [rec.version, null, rec.version]);
+    assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 1, indexes: handles.indexes + 2 });
+  }
+});
+
+check("a watched query that fails on new data ends, and the commit stands", () => {
+  const before = standing();
+  studio.startWatch("main", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");
+  const quiet = studio.accept(studio.candidates[0], "main", "dora");
+  assert.equal(studio.watch.version, quiet.version);
+  const rec = studio.update("sparql", "main", "INSERT DATA { <urn:new> <urn:p> <urn:y> . }");
+  assert.equal(main().version, rec.version);
+  assert.deepEqual(cg.call("sparql_query", { snapshot: main().snapshot, query: "ASK { <urn:new> <urn:p> <urn:y> }" }).boolean, true);
+  assert.equal(studio.watch, null);
+  const { stopped } = studio;
+  assert.deepEqual([stopped.version, stopped.at, stopped.feed.length, stopped.error.name], [quiet.version, rec.version, 1, "InvalidValueError"]);
+  assert.match(stopped.error.message, /division by zero/);
+  // Two versions with three indexes each, and no index of the watched query.
+  const { handles } = before;
+  assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 2, indexes: handles.indexes + 6 });
+  // The next edits are as good as any, and another query can be watched.
+  const next = studio.update("sparql", "main", "DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
+  assert.deepEqual([next.parentVersion, next.triples, studio.stopped], [rec.version, rec.triples - 1, stopped]);
+  assert.ok(studio.checkReasoner(next.version).equal);
+  studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+  assert.equal(studio.stopped, null);
+  // Literals in its feed are found in the version that has them, also when they are gone.
+  studio.startWatch("main", "MATCH (s)-[r]->(o) WHERE id(s) = 'urn:new' RETURN id(o) AS value");
+  studio.undo(studio.update("sparql", "main", 'INSERT DATA { <urn:new> <urn:p> "here"@en , "gone"^^<urn:code> . }').version);
+  const [came, went] = studio.watch.feed;
+  assert.deepEqual([came.added, came.removed, went.added, went.removed], [went.removed, [], [], came.added]);
+  for (const { literals } of [came, went]) assert.deepEqual(sorted(literals), ['"gone"^^<urn:code>', '"here"@en']);
+  // A second watch takes the place of the first.
+  studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+  studio.stopWatch();
+  assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 5, indexes: handles.indexes + 15 });
+});
+
+check("answers and exports that are done with leave no handle behind", () => {
+  const v = main().version;
+  const [example, other] = studio.backends().find((b) => b.id === "datalog").examples;
+  const before = cg.call("handles");
+  const held = (indexes) => assert.deepEqual(cg.call("handles"), { snapshots: before.snapshots, indexes: before.indexes + indexes });
+  const explained = () => assert.equal(studio.explainFact(studio.result, studio.result.rows[0])[0].kind, "rule");
+  for (let i = 0; i < 3; i++) {
+    studio.ask("datalog", v, example.text, {}, example.show);
+    held(1);
+    explained();
+    studio.ask("datalog", v, other.text, {}, other.show);
+    held(1);
+    explained();
+    // A query that fails leaves the answer on display, and its explanations, as they are.
+    assert.throws(() => studio.ask("datalog", v, "a(X) :- b(X"), (e) => e.name === "QuerySyntaxError");
+    assert.throws(() => broken(1, () => studio.ask("datalog", v, example.text), ["index"]), { message: "no index_read" });
+    held(1);
+    explained();
+    studio.ask("cypher", v, "RETURN 1 AS one");
+    held(0);
+  }
+  studio.ask("datalog", v, example.text, {}, example.show);
+  studio.forget();
+  studio.forget();
+  held(0);
+  // A comparison and exports that fail half way.
+  assert.throws(() => broken(1, () => studio.checkReasoner(v), ["index"]), { message: "no index_read" });
+  assert.throws(() => broken(1, () => studio.exportText(v, "turtle", true), ["ontology_materialize"]), { message: "no rdf_serialize" });
+  held(0);
+  const named = studio.update("sparql", "main", "INSERT DATA { GRAPH <urn:example> { <urn:s> <urn:p> <urn:o> . } }");
+  const after = cg.call("handles");
+  for (const format of ["turtle", "ntriples"]) {
+    for (const inferred of [true, false]) assert.throws(() => studio.exportText(named.version, format, inferred), /named graphs/);
+  }
+  assert.ok(studio.exportText(named.version, "trig", true).triples > named.triples);
+  assert.deepEqual(cg.call("handles"), after);
+  studio.undo(named.version);
 });
 
 check("exports keep the provenance and read back to the same content", () => {
@@ -426,6 +601,33 @@ check("exports keep the provenance and read back to the same content", () => {
   assert.equal(closed.triples, head.triples + head.reasoner.inferred);
   assert.match(closed.data, /attr:inferred true/);
   assert.match(studio.reportTurtle(head.version), /sh:conforms false/);
+});
+
+check("an export counts its annotations alike in every format, as reading it back does", () => {
+  // Annotations that no edge can hold as attributes: two values, a reifier with a name, another graph.
+  const version = studio.update("sparql", "main", `PREFIX attr: <${ATTR}>
+    INSERT DATA { <urn:r> attr:provenance "x", "y" ; attr:inferred true, false . <urn:s> <urn:p> attr:provenance .
+      GRAPH <urn:g> { <urn:r> attr:provenance "z" ; attr:inferred true } }`).version;
+  // The oracle reads the second column of the canonical N-Quads: subjects have no spaces.
+  const count = (data, format) => {
+    const back = cg.call("rdf_parse", { data, format });
+    const lines = cg.call("rdf_serialize", { snapshot: back.snapshot, format: "nquads" }).data.split("\n").map((l) => l.split(" "));
+    cg.release([back.snapshot]);
+    const having = (name, object = "") => lines.filter((l) => l[1] === `<${ATTR}${name}>` && l[2].startsWith(object)).length;
+    return [having("provenance"), having("inferred", '"true"')];
+  };
+  const held = studio.alignmentOf(integrated).length;
+  for (const [v, formats] of [[integrated, ["turtle", "trig", "ntriples", "nquads"]], [version, ["trig", "nquads"]]]) {
+    for (const inferred of [false, true]) {
+      const outs = formats.map((format) => studio.exportText(v, format, inferred));
+      for (const out of outs) assert.deepEqual([out.provenance, out.marked], count(out.data, out.format), `${v} as ${out.format}`);
+      const [{ provenance, marked }] = outs;
+      if (v === integrated) assert.deepEqual([provenance, marked], [held, inferred ? studio.record(v).reasoner.inferred : 0]);
+      else assert.ok(provenance === studio.alignmentOf(v).length + 3 && marked === (inferred ? studio.record(v).reasoner.inferred : 0) + 2, `${provenance} and ${marked}`);
+      assert.ok(outs.every((out) => out.triples === outs[0].triples));
+    }
+  }
+  studio.undo(version);
 });
 
 check("the figures of the sources agree with independent counts", () => {

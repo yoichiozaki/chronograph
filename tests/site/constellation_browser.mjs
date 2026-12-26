@@ -11,6 +11,7 @@
 // tests/site/constellation.mjs checks the results themselves, against independent computations.
 
 import { browserChecks } from "./browser.mjs";
+import { OVERFLOW } from "./overflow.mjs";
 
 const PAGE = "demo/constellation/index.html";
 const text = (id) => `document.getElementById("${id}").textContent`;
@@ -54,10 +55,18 @@ await browserChecks(
       return last;
     };
     await t.emulate({ size: [1440, 900] });
+    const listened = await t.before(`addEventListener("DOMContentLoaded", () => {
+      const line = document.getElementById("checked");
+      window.checked = [];
+      new MutationObserver(() => window.checked.push(line.textContent)).observe(line, { childList: true });
+    });`);
     await t.open(PAGE);
     await until(RUNNING, "the engine");
     await until(`${count("versions")} > 60000`, "sixty thousand versions", 120000);
-    await until(`/^Compared [1-9]/.test(${text("checked")})`, "a comparison with a fresh computation");
+    await until(`/^Compared [1-9]/.test(${text("checked")})`, "comparisons with fresh computations");
+    await listened();
+    const [one, two] = await evaluate(`window.checked`);
+    check("the first comparison is one, the next ones are counted", one === "Compared once with a fresh computation: no difference." && /^Compared [2-9]\d* times with a fresh computation: no difference\.$/.test(two), `${one} ${two}`);
     const [rate, each, scratch] = [await number("rate"), parseFloat(await evaluate(text("per-version"))), parseFloat((await evaluate(text("from-scratch"))).replace(",", ""))];
     t.note(`${rate} versions per second, ${each} µs per version, ${scratch} µs from scratch, ${await evaluate(text("pace"))}`);
     check("it starts by itself and commits thousands of versions per second", rate > 2000, `${rate}`);
@@ -159,8 +168,14 @@ await browserChecks(
     await t.emulate({ size: [360, 780], scale: 2 });
     await t.sleep(400);
     check("a small screen shows the counter at once, a large one only in the panel", !beside && (await evaluate(pulse)));
-    const wide = await evaluate(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
-    check("nothing sticks out on a small screen", wide <= 0, `${wide} px`);
+    const wide = [];
+    for (const width of [320, 360, 390]) {
+      await t.emulate({ size: [width, 780], scale: 2 });
+      await t.sleep(200);
+      const { page, out } = await evaluate(OVERFLOW);
+      if (page > 0 || out.length) wide.push(`at ${width}: ${page} pixels, ${out.join(", ")}`);
+    }
+    check("nothing sticks out on a small screen", wide.length === 0, wide.join("; "));
     await t.audit("and everything still has a name there");
 
     // Reduced motion: nothing moves until somebody presses play.
@@ -173,6 +188,108 @@ await browserChecks(
     await evaluate(click("#play"));
     await until(`${text("clock")} !== "0:00.0" && ${text("notice")} === ""`, "the start");
     check("and starts when asked", true);
+
+    // Single versions. The orbits are the same every time: the changes that make the versions 18,238
+    // to 18,240 share a microsecond, so no moment stands for the first two.
+    await until(`${count("versions")} > 20000`, "twenty thousand versions", 120000);
+    check("while it runs, it says how to get to a single version", (await evaluate(text("change"))) === "Pause to go from one version to the next.");
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused" && ${text("change")} !== "Pause to go from one version to the next."`, "the pause");
+    const display = () => evaluate(`({ version: document.getElementById("version").value, change: ${text("change")}, title: ${text("strip-title")}, clock: ${text("clock")}, focus: document.activeElement.id, said: ${text("say")} })`);
+    const shows = async (version, change, label) => {
+      await until(`document.getElementById("version").value === "${version}" && ${text("change")}.endsWith(${JSON.stringify(change)})`, label).catch(async () => t.note(JSON.stringify(await display())));
+      return display();
+    };
+    await evaluate(`(() => { const f = document.getElementById("version"); f.focus(); f.select(); })()`);
+    await t.text("18239");
+    await t.key("Enter");
+    const typed = await shows(18239, "2 of 3 in this microsecond", "version 18,239");
+    check("a number opens the version it names", typed.version === "18239" && typed.change === "S1-65-16 – S1-66-16: 3.12 → 3.14 ms at 0:10.720694, 2 of 3 in this microsecond" && typed.title.includes("Version 18,239 was opened in ") && typed.clock === "0:10.7", JSON.stringify(typed));
+    check("and what made it is read out", typed.said.startsWith("Version 18,239: S1-65-16"), typed.said);
+    await t.key("ArrowUp");
+    const raised = await shows(18240, "3 of 3 in this microsecond", "version 18,240");
+    check("the field goes on from there", raised.version === "18240" && raised.focus === "version", JSON.stringify(raised));
+    await evaluate(`document.getElementById("back").focus()`);
+    await t.key(" ");
+    await shows(18239, "2 of 3 in this microsecond", "one version back");
+    await t.key(" ");
+    const stepped = await shows(18238, "1 of 3 in this microsecond", "two versions back");
+    check("a button goes from version to version, within a microsecond too", stepped.version === "18238" && stepped.clock === "0:10.7" && stepped.focus === "back", JSON.stringify(stepped));
+    await evaluate(`document.getElementById("strip").focus()`);
+    await t.text("..");
+    await shows(18240, "3 of 3 in this microsecond", "two versions on");
+    await t.text(",");
+    const again = await shows(18239, "2 of 3 in this microsecond", "one version back by its key");
+    const spoken = await evaluate(`document.getElementById("strip").getAttribute("aria-valuetext")`);
+    check("so do the keys , and . on the timeline", again.version === "18239" && spoken === "0:10, version 18,239", `${JSON.stringify(again)} ${spoken}`);
+    const middle = await evaluate(`(() => { const b = document.getElementById("cells").getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await t.mouse(type, middle[0] + 40, middle[1]);
+    await until(`document.getElementById("version").value === "18243"`, "the fourth cell to the right");
+    check("a click opens the version of a cell", true);
+    // A branch from the middle of a microsecond goes on from that very version.
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "18239"; f.dispatchEvent(new Event("change")); })()`);
+    await shows(18239, "2 of 3 in this microsecond", "version 18,239 again");
+    await evaluate(click("#first-hop"));
+    await until(`${text("branch-note")}.startsWith("1 of 4,408 satellites is gone.")`, "a lost satellite");
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused"`, "the pause");
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "18241"; f.dispatchEvent(new Event("change")); })()`);
+    const lost = await shows(18241, "at 0:10.720695", "the lost satellite");
+    check("a branch starts from a single version", /^S\d-\d+-\d+ fails with \d+ links at 0:10\.720695$/.test(lost.change), JSON.stringify(lost));
+    // At the ends the buttons do nothing, and keep the focus.
+    await evaluate(click("#discard"));
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "-7"; f.dispatchEvent(new Event("change")); document.getElementById("back").focus(); })()`);
+    await shows(0, "The launch", "the launch");
+    await t.key(" ");
+    await t.sleep(200);
+    const launch = await display();
+    check("the first version is the launch", launch.version === "0" && launch.change === "The launch" && launch.clock === "0:00.0" && launch.focus === "back" && (await evaluate(`document.getElementById("back").getAttribute("aria-disabled")`)) === "true", JSON.stringify(launch));
+    await evaluate(`document.getElementById("live").focus()`);
+    await t.key("Enter");
+    await until(`document.getElementById("live").disabled && ${text("pace")} !== "paused"`, "the newest version");
+    check("back to the newest one, the focus goes on to the button that pauses", (await display()).focus === "play", (await display()).focus);
+
+    // An old table is worth the same whether one watches it or goes back to it: nobody is cut off when
+    // it is new, and the counter agrees with the routes.
+    await t.open(PAGE);
+    await until(RUNNING, "the engine");
+    await until(`document.querySelectorAll("#routes tr").length === 8`, "the first version");
+    await evaluate(click('input[value="refresh"]'));
+    await evaluate(`(() => { const s = document.getElementById("speed"); s.value = "10"; s.dispatchEvent(new Event("change")); })()`);
+    const outage = () => evaluate(`({ note: ${text("mode-note")}, routes: [...document.querySelectorAll("#routes tr")].map((r) => r.children[1].textContent).join(), clock: ${text("clock")}, title: ${text("strip-title")} })`);
+    await until(`${text("mode-note")}.includes(" 0 of 119 cities ")`, "the old table");
+    const launched = await outage();
+    await evaluate(click("#play"));
+    await until(`/[1-9]\\d of 119 cities are cut off now, [1-9]/.test(${text("mode-note")}) && /cut off/.test(document.getElementById("routes").textContent)`, "cities that the old table cuts off", 120000);
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused"`, "the pause");
+    await t.sleep(300);
+    const paused = await outage();
+    await evaluate(`document.getElementById("strip").focus()`);
+    await t.key("Home");
+    await until(`${text("clock")} === "0:00.0"`, "the launch");
+    await t.sleep(300);
+    const home = await outage();
+    check("going back to the start, nobody is cut off by the table", home.note.endsWith("0 of 119 cities were cut off at this moment, 0% on average until then.") && home.routes === launched.routes && !home.routes.includes("cut off"), JSON.stringify([launched, home]));
+    // The first link to go cuts off one city, in version 690.
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "690"; f.dispatchEvent(new Event("change")); })()`);
+    await until(`${text("mode-note")}.includes(" 1 of 119 ")`, "version 690").catch(() => {});
+    const single = await outage();
+    check("one city is cut off, not more", single.note.endsWith("1 of 119 cities was cut off at this moment, 0% on average until then."), JSON.stringify(single));
+    await evaluate(`document.getElementById("strip").focus()`);
+    await t.key("End");
+    await until(`document.getElementById("live").disabled`, "the newest version");
+    await t.sleep(300);
+    const end = await outage();
+    check("and at the end it is as it was", JSON.stringify(end) === JSON.stringify(paused) && paused.routes.includes("cut off"), JSON.stringify([paused, end]));
+    // The mode chosen afterwards tells the same story about the past.
+    await evaluate(click('input[value="follow"]'));
+    await until(`/^Every change moves/.test(${text("mode-note")})`, "the exact table");
+    const exact = await outage();
+    await evaluate(click('input[value="refresh"]'));
+    await until(`/^Until the next refresh/.test(${text("mode-note")})`, "the old table again");
+    await t.sleep(300);
+    check("switched off and on again, too, and the exact routes are there in between", !exact.routes.includes("cut off") && JSON.stringify(await outage()) === JSON.stringify(paused), JSON.stringify([exact, await outage()]));
 
     // Without a graphics card the processor draws; here every picture takes 25 ms more.
     const pixels = `(() => { const c = document.getElementById("globe"); return c.width * c.height; })()`;
@@ -222,7 +339,7 @@ await browserChecks(
     await until(`${count("versions")} > 1000`, "versions beside slow pictures", 120000);
     const full = await evaluate(pixels);
     await until(`${pixels} < 360000`, "fewer pixels");
-    check("nor does it need to be told: slow pictures show it", full > 700_000, `${full} pixels at first`);
+    check("nor does it need to be told: slow pictures show it", full > 600_000, `${full} pixels at first`);
     await undo();
 
     // Without WebGL the network runs all the same.

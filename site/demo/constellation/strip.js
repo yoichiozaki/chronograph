@@ -1,7 +1,10 @@
 // The timeline of the Constellation demo: the latency of one route at every version, as a step
-// function, and how many links came and went in every second.
+// function, and how many links came and went in every second; and single versions, a cell each.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { FAILS } from "./history.js";
+import { APPEARS, CHANGES, DISAPPEARS } from "./orbits.js";
 
 const SECOND = 1_000_000;
 const PAD = { left: 46, right: 14, top: 10, bottom: 18 };
@@ -46,10 +49,10 @@ export class Strip {
     const floor = bottom - BARS;
 
     // Links that came or went, per second of network time.
-    const most = Math.max(20, ...activity.map(([, [links]]) => links));
+    const most = Math.max(20, ...activity.map(([, links]) => links));
     draw.fillStyle = colors.bars;
     const wide = Math.max(1, this.x(from + SECOND) - this.x(from) - 0.6);
-    for (const [second, [links]] of activity) {
+    for (const [second, links] of activity) {
       const x = this.x(second * SECOND);
       if (x + wide < PAD.left || x > width - PAD.right) continue;
       const tall = (links / most) * (BARS - 4);
@@ -139,5 +142,63 @@ export class Strip {
     draw.beginPath();
     draw.arc(x, 6, 4.5, 0, 2 * Math.PI);
     draw.fill();
+  }
+}
+/** The versions around the one on display, a cell each: tall for a link that appears, tall and hollow
+ * for one that disappears, short for a new latency. A line joins those of one microsecond. */
+export class Cells {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.context = canvas.getContext("2d");
+    this.around = null;
+  }
+
+  resize(width, height, ratio, cell) {
+    [this.width, this.height, this.ratio, this.cell] = [width, height, ratio, cell];
+    [this.canvas.width, this.canvas.height] = [Math.round(width * ratio), Math.round(height * ratio)];
+  }
+
+  /** The left end of a version's cell; the one on display is in the middle. */
+  x(version) {
+    return Math.round((this.width - this.cell) / 2) + (version - this.version) * this.cell;
+  }
+
+  /** The version under a point, `null` where there is none. */
+  at(x) {
+    if (this.around === null) return null;
+    const version = this.version + Math.floor((x - this.x(this.version)) / this.cell);
+    const { first, times } = this.around;
+    return version >= first && version < first + times.length ? version : null;
+  }
+
+  /** `around`: `{ first, times, kinds }` of the versions to show, or `null` for none. */
+  draw(around, version, colors) {
+    const { context: draw, width, height, cell } = this;
+    [this.around, this.version] = [around, version];
+    draw.setTransform(this.ratio, 0, 0, this.ratio, 0, 0);
+    draw.clearRect(0, 0, width, height);
+    if (around === null) return;
+    const { first, times, kinds } = around;
+    const [top, floor] = [3, height - 6];
+    const color = { [APPEARS]: colors.appear, [DISAPPEARS]: colors.vanish, [CHANGES]: colors.change, [FAILS]: colors.branch };
+    for (let i = 0; i < times.length; i++) {
+      const x = this.x(first + i);
+      if (x < 0 || x + cell > width) continue;
+      const tall = kinds[i] === CHANGES ? (floor - top) / 2 : floor - top;
+      draw.fillStyle = draw.strokeStyle = color[kinds[i]] ?? colors.text;
+      if (kinds[i] === DISAPPEARS) {
+        draw.lineWidth = 1.5;
+        draw.strokeRect(x + 2.25, floor - tall + 0.75, cell - 4.5, tall - 1.5);
+      } else {
+        draw.fillRect(x + 1.5, floor - tall, cell - 3, tall);
+      }
+      if (i && times[i] === times[i - 1] && x >= cell) {
+        draw.fillStyle = colors.text;
+        draw.fillRect(x - cell / 2, floor + 3, cell, 1.5);
+      }
+    }
+    draw.strokeStyle = colors.live;
+    draw.lineWidth = 1.5;
+    draw.strokeRect(this.x(version) - 0.75, 0.75, cell + 1.5, height - 1.5);
   }
 }

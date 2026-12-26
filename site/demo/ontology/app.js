@@ -5,7 +5,8 @@
 
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
-import { curie, EQUIVALENT_CLASS, MAIN, numeric, parseLiteral, SH, Studio } from "./studio.js";
+import { FRAMES, watchFrames } from "../frames.js";
+import { curie, EQUIVALENT_CLASS, exactText, literalTag, MAIN, numeric, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -22,8 +23,9 @@ const S = {
   explained: new Map(), // key -> steps shown below an item
   check: null,
   repair: null,
+  method: "auto",
   merge: null,
-  query: { backend: "cypher", example: 0, text: "", params: "{}", result: null, error: null, explained: null },
+  query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null, exact: false },
   exported: null,
   diff: null,
 };
@@ -43,6 +45,11 @@ function h(tag, props = {}, ...children) {
   return e;
 }
 
+/** Gives a panel its new content; as in h(), null stands for nothing (replaceChildren would write it). */
+function fill(panel, ...children) {
+  panel.replaceChildren(...children.filter((c) => c !== null));
+}
+
 function fmt(n, digits = 0) {
   if (n === null || n === undefined) return "–";
   if (typeof n === "bigint") return n.toLocaleString("en-US");
@@ -52,7 +59,18 @@ const ms = (x) => (x === undefined || x === null ? "–" : `${fmt(x, x < 10 ? 2 
 const ratio = (x) => (x === null || x === undefined || Number.isNaN(x) ? "–" : fmt(x, 3));
 const plural = (n, one, many = `${one}s`) => `${fmt(n)} ${n === 1 ? one : many}`;
 
+/** An RDF literal: its text in quotes, then the language or datatype that tells it from others with
+ * the same text. */
+function literal(parts, title) {
+  const tag = literalTag(parts, studio.prefixes);
+  const quote = () => h("span", { class: "muted" }, '"');
+  return h("span", { class: "literal", title }, quote(), parts.value, quote(), tag ? h("span", { class: "tag" }, tag) : null);
+}
+
+/** An RDF term by its node ID: a literal, or the name of a resource and the ontology it belongs to. */
 function term(id) {
+  const parts = parseLiteral(id);
+  if (parts) return literal(parts, id);
   const name = studio.name(id);
   const which = studio.ontologyName(id);
   const title = id;
@@ -62,7 +80,13 @@ function term(id) {
 
 const chip = (text, cls = "") => h("span", { class: `chip ${cls}` }, text);
 const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, value), h("span", {}, label));
-const button = (label, onclick, props = {}) => h("button", { type: "button", class: "act", onclick, ...props }, label);
+/** A button. Every control has an ID of its own, by which render() finds it again in a new panel; those
+ * of a list also name the list (`data-list`). Not every browser gives a clicked button the focus. */
+const button = (label, onclick, props = {}) =>
+  h("button", { type: "button", class: "act", onclick: (e) => (e.currentTarget.focus(), onclick(e)), ...props }, label);
+
+/** A table or a derivation in a frame of its own (frames.js); long tables have a `.scroll` frame. */
+const wide = (content) => h("div", { class: "wide" }, content);
 
 function table(caption, head, rows, numericCols = []) {
   return h(
@@ -95,26 +119,33 @@ function describeError(e) {
   return text;
 }
 
-function showError(e) {
+function showProblems(problems) {
   const box = $("alert");
-  box.hidden = !e;
-  box.textContent = e ? describeError(e) : "";
+  box.hidden = !problems.length;
+  box.textContent = problems.join("\n");
 }
+
+/** What to say about a watched query that ended with an error (studio.stopped). */
+const watchEnded = (w) => `The query watched on ${w.branch} failed on version ${w.at} and is no longer watched: ${describeError(w.error)}. The commit itself went through.`;
 
 /** Runs an action that may commit, then shows its result; keeps the focus where it was. */
 function act(fn) {
-  showError(null);
   const main = $("studio");
   main.setAttribute("aria-busy", "true");
+  const [known, ended] = [studio.order.length, studio.stopped];
+  const problems = [];
   try {
     const message = fn();
     if (message) setStatus(message);
   } catch (e) {
-    showError(e);
-  } finally {
-    main.setAttribute("aria-busy", "false");
-    render();
+    problems.push(describeError(e));
+    // An action of several commits can fail after the first one: what is committed stands.
+    if (studio.order.length > known) setStatus(committed(studio.record(studio.order.at(-1))));
   }
+  if (studio.stopped && studio.stopped !== ended) problems.push(watchEnded(studio.stopped));
+  showProblems(problems);
+  main.setAttribute("aria-busy", "false");
+  render();
 }
 
 /** The status line for a new version: what moved and how. */
@@ -136,7 +167,7 @@ const curatorOf = (branch) => (branch === MAIN ? "curator" : branch);
 const viewed = () => studio.record(S.version);
 
 /** A button that saves `text` as a file (a blob URL made on demand and released at once). */
-function download(name, text, type = "text/plain") {
+function download(id, name, text, type = "text/plain") {
   return button(`Download ${name}`, () => {
     const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
     const a = h("a", { href: url, download: name });
@@ -144,7 +175,7 @@ function download(name, text, type = "text/plain") {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 0);
-  });
+  }, { id });
 }
 
 // ---------------------------------------------------------------- explanations
@@ -196,7 +227,7 @@ function derivation(steps, datalog = false) {
       s.premises?.length ? h("ol", { class: "why" }, s.premises.map(item)) : null,
     );
   };
-  return h("ol", { class: "why", "aria-label": "Derivation" }, item(0));
+  return wide(h("ol", { class: "why", "aria-label": "Derivation" }, item(0)));
 }
 
 function explainToggle(key, label, fn) {
@@ -332,7 +363,7 @@ function renderSources(panel) {
         "div",
         { class: "box" },
         h("h3", {}, "SHACL shapes"),
-        table(null, ["Shape", "Targets", "Property shapes", "Severity"], shapes.map((s) => [curie(s.shape, studio.prefixes), s.targets.map((t) => curie(t, studio.prefixes)).join(", ") || "referenced", fmt(s.properties), s.severity ? curie(s.severity, studio.prefixes) : "sh:Violation"]), [2]),
+        wide(table(null, ["Shape", "Targets", "Property shapes", "Severity"], shapes.map((s) => [curie(s.shape, studio.prefixes), s.targets.map((t) => curie(t, studio.prefixes)).join(", ") || "referenced", fmt(s.properties), s.severity ? curie(s.severity, studio.prefixes) : "sh:Violation"]), [2])),
         h("p", { class: "small" }, "A diagnosis must lead to the clinic's Disease or Injury, and a site to its Anatomical entity, through subclass links and the alignment's equivalences in either direction. ", h("a", { href: `data/${studio.m.files.shapes}` }, studio.m.files.shapes)),
       ),
     ),
@@ -340,7 +371,7 @@ function renderSources(panel) {
       "div",
       { class: "box" },
       h("h3", {}, "Engine timings in this tab"),
-      table(null, ["Step", "Time"], studio.timings.map((t) => [t.step, ms(t.ms)]), [1]),
+      wide(table(null, ["Step", "Time"], studio.timings.map((t) => [t.step, ms(t.ms)]), [1])),
       h("p", { class: "small muted" }, "Measured around each engine call with performance.now(). The manifest of the data, with the reference alignment and the injected errors: ", h("a", { href: "data/bundle.json" }, "bundle.json"), "."),
     ),
   );
@@ -354,18 +385,42 @@ function renderAlignment(panel) {
   const e1 = studio.evaluate(rec.version);
   const rows = studio.candidateTable(rec.version);
   const f = S.alignment;
-  const text = f.text.trim().toLowerCase();
-  const visible = rows.filter((r) => {
+  const passes = (r) => {
     if (f.filter === "held" && !r.held) return false;
     if (f.filter === "absent" && (r.held || r.origin === "missed")) return false;
     if (f.filter === "wrong" && r.reference) return false;
     if (f.filter === "missed" && r.origin !== "missed") return false;
     if (f.filter === "curated" && !(r.held && r.held.provenance !== "aligner")) return false;
-    if (!text) return true;
-    return [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
-  });
+    const text = f.text.trim().toLowerCase();
+    return !text || [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
+  };
   const head = studio.head(S.branch);
   const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
+  const source = (provenance) => (provenance === null ? "held" : typeof provenance === "string" ? provenance : annotation(provenance));
+  const row = (r) => {
+    const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
+    const [verb, method] = r.held ? ["Reject", "reject"] : ["Accept", "accept"];
+    const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
+    return {
+      class: r.held ? "held" : null,
+      cells: [
+        term(r.source),
+        term(r.target),
+        confidence,
+        r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
+        r.reference ? chip("yes", "yes") : chip("no", "no"),
+        r.held ? source(r.held.provenance) : "–",
+        button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
+          id: `pair-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${label} on ${S.branch}`,
+        }),
+      ],
+    };
+  };
+  const list = longList(rows, passes, (visible) => table(
+    `Commits go to ${where} as ${curatorOf(S.branch)}`,
+    ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
+    visible.map(row),
+  ));
   const thresholdId = "align-threshold";
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "Alignment"),
@@ -387,52 +442,40 @@ function renderAlignment(panel) {
           const threshold = Number($(thresholdId).value);
           const found = studio.align({ threshold, structural: $("align-structural").checked });
           return `The aligner proposed ${plural(found.length, "candidate")} in ${ms(studio.timings.at(-1).ms)}; the curated versions are unchanged.`;
-        })),
+        }), { id: "run-align" }),
       ),
       h("div", { class: "row" },
         h("label", { for: "align-filter" }, "Show "),
-        h("select", { id: "align-filter", onchange: (e) => { S.alignment.filter = e.target.value; render(); } },
+        h("select", { id: "align-filter", onchange: (e) => { f.filter = e.target.value; list.fill(); } },
           [["all", "all"], ["held", "held by this version"], ["absent", "candidates not held"], ["wrong", "not in the reference"], ["missed", "reference pairs the aligner missed"], ["curated", "written by a curator"]]
             .map(([v, l]) => h("option", { value: v, selected: f.filter === v }, l))),
         h("label", { for: "align-text" }, "Search "),
-        h("input", { type: "search", id: "align-text", value: f.text, oninput: (e) => { S.alignment.text = e.target.value; render(); } }),
-        h("span", { class: "muted small" }, `${fmt(visible.length)} of ${fmt(rows.length)} rows`),
+        h("input", { type: "search", id: "align-text", value: f.text, oninput: (e) => { f.text = e.target.value; list.fill(); } }),
+        list.count,
       ),
-      h(
-        "div",
-        { class: "scroll" },
-        table(
-          `Commits go to ${where} as ${curatorOf(S.branch)}`,
-          ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
-          visible.map((r, i) => {
-            const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
-            const action = r.held
-              ? button("Reject", () => act(() => committed(studio.reject(r, S.branch, curatorOf(S.branch)))), { id: `rej-${i}`, "aria-label": `Reject ${label} on ${S.branch}` })
-              : button("Accept", () => act(() => committed(studio.accept(r, S.branch, curatorOf(S.branch)))), { id: `acc-${i}`, "aria-label": `Accept ${label} on ${S.branch}` });
-            const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
-            return {
-              class: r.held ? "held" : null,
-              cells: [
-                term(r.source),
-                term(r.target),
-                confidence,
-                r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
-                r.reference ? chip("yes", "yes") : chip("no", "no"),
-                r.held ? (r.held.provenance ?? "held") : "–",
-                action,
-              ],
-            };
-          }),
-        ),
-      ),
+      list.frame,
     ),
   );
 }
 
+/** The rows of a long table that pass its filters, and how many they are. The fields above the table
+ * only `fill` it anew and stay themselves, with the focus, the caret and what an input method is
+ * still composing. */
+function longList(rows, passes, draw, noun = "rows") {
+  const list = { count: h("span", { class: "muted small", role: "status" }), frame: h("div", { class: "scroll" }) };
+  list.fill = () => {
+    const visible = rows.filter(passes);
+    list.count.textContent = `${fmt(visible.length)} of ${fmt(rows.length)} ${noun}`;
+    list.frame.replaceChildren(draw(visible));
+    watchFrames(list.frame);
+  };
+  list.fill();
+  return list;
+}
 // ---------------------------------------------------------------- reasoning
 
 function statsTable(stats, keys) {
-  return table(null, ["Counter", "Value"], keys.filter((k) => k in stats).map((k) => [k.replaceAll("_", " "), stats[k] === null ? "–" : fmt(stats[k])]), [1]);
+  return wide(table(null, ["Counter", "Value"], keys.filter((k) => k in stats).map((k) => [k.replaceAll("_", " "), stats[k] === null ? "–" : fmt(stats[k])]), [1]));
 }
 
 function modeLine(index, time) {
@@ -505,9 +548,9 @@ function renderRepair(panel) {
       "div",
       { class: "box row" },
       h("label", { for: "repair-method" }, "Method "),
-      h("select", { id: "repair-method" }, ["auto", "exact", "greedy"].map((m) => h("option", { value: m, selected: (result?.method ?? "auto") === m }, m))),
+      h("select", { id: "repair-method", onchange: (e) => { S.method = e.target.value; } }, ["auto", "exact", "greedy"].map((m) => h("option", { value: m, selected: S.method === m }, m))),
       button(`Compute the repair of version ${rec.version}`, () => act(() => {
-        S.repair = studio.computeRepair(rec.version, $("repair-method").value);
+        S.repair = studio.computeRepair(rec.version, S.method);
         return `Repair computed in ${ms(S.repair.ms)}: ${plural(S.repair.removed.length, "correspondence")} to remove.`;
       }), { class: "act primary", id: "compute-repair" }),
     ),
@@ -522,7 +565,7 @@ function renderRepair(panel) {
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
-          ? table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2])
+          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2]))
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
         removed.length
           ? button(`Apply: commit the removals on ${S.branch}`, () => act(() => {
@@ -569,12 +612,19 @@ function renderValidation(panel) {
   const v = studio.validation(rec.version);
   const s = v.summary;
   const f = S.validation;
-  const text = f.text.trim().toLowerCase();
-  const rows = v.results.filter((r) => {
+  const passes = (r) => {
     if (f.severity !== "all" && r.severity !== `${SH}${f.severity}`) return false;
-    if (!text) return true;
-    return [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node), r.value ? studio.name(r.value) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
-  });
+    const text = f.text.trim().toLowerCase();
+    return !text || [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node), r.value ? studio.name(r.value) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
+  };
+  const list = longList(v.results, passes, (visible) => table(null, ["Focus node", "Path", "Value", "Constraint", "Severity", "Message"], visible.map((r) => [
+    term(r.focus_node),
+    r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
+    r.value ? term(r.value) : "–",
+    r.constraint_component.replace(SH, "sh:"),
+    r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
+    r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
+  ])), "results");
   const report = S.report && S.report.version === rec.version ? S.report : null;
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "Validation"),
@@ -599,7 +649,7 @@ function renderValidation(panel) {
           S.report = { version: rec.version, text: studio.reportTurtle(rec.version) };
           return `Report of version ${rec.version}: ${fmt(S.report.text.length)} characters.`;
         }), { id: "write-report" }),
-        report ? download(`report-${rec.version.replace(":", "-")}.ttl`, report.text, "text/turtle") : null,
+        report ? download("save-report", `report-${rec.version.replace(":", "-")}.ttl`, report.text, "text/turtle") : null,
       ),
     ),
     h(
@@ -607,20 +657,13 @@ function renderValidation(panel) {
       { class: "box" },
       h("div", { class: "row" },
         h("label", { for: "val-severity" }, "Severity "),
-        h("select", { id: "val-severity", onchange: (e) => { S.validation.severity = e.target.value; render(); } },
+        h("select", { id: "val-severity", onchange: (e) => { f.severity = e.target.value; list.fill(); } },
           [["all", "all"], ["Violation", "violations"], ["Warning", "warnings"]].map(([x, l]) => h("option", { value: x, selected: f.severity === x }, l))),
         h("label", { for: "val-text" }, "Search "),
-        h("input", { type: "search", id: "val-text", value: f.text, oninput: (e) => { S.validation.text = e.target.value; render(); } }),
-        h("span", { class: "muted small" }, `${fmt(rows.length)} of ${fmt(v.results.length)} results`),
+        h("input", { type: "search", id: "val-text", value: f.text, oninput: (e) => { f.text = e.target.value; list.fill(); } }),
+        list.count,
       ),
-      h("div", { class: "scroll" }, table(null, ["Focus node", "Path", "Value", "Constraint", "Severity", "Message"], rows.map((r) => [
-        term(r.focus_node),
-        r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
-        r.value ? term(r.value) : "–",
-        r.constraint_component.replace(SH, "sh:"),
-        r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
-        r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
-      ]))),
+      list.frame,
     ),
   );
 }
@@ -631,7 +674,7 @@ function branchRows() {
   return [...studio.branches.entries()].map(([b, v]) => {
     const rec = studio.record(v);
     const val = studio.validation(v);
-    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.rows), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { "aria-label": `View the head of ${b}` })] };
+    return { class: b === S.branch ? "current" : null, cells: [b, v, rec.message, fmt(rec.alignment.rows), fmt(rec.reasoner.unsatisfiable), fmt(val.violations), button("View", () => act(() => { S.branch = b; S.version = v; return `Viewing ${b} at ${v}.`; }), { id: `view-branch-${b}`, "aria-label": `View the head of ${b}` })] };
   });
 }
 
@@ -649,7 +692,7 @@ function renderCurators(panel) {
           const rec = studio.record(v);
           return h("li", { class: "done" }, `${studio.m.scenario[who][rec.scenario.index].message} — ${v}, reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` ${plural(rec.reasoner.unsatisfiable, "unsatisfiable class", "unsatisfiable classes")}`);
         }),
-        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(() => committed(studio.applyStep(who, step.index))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "aria-label": `Commit ${step.message} on ${who}` }))),
+        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(() => committed(studio.applyStep(who, step.index))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "data-list": `steps-of-${who}`, "aria-label": `Commit ${step.message} on ${who}` }))),
       ),
       pending.length > 1 ? button("Commit all remaining steps", () => act(() => {
         let rec;
@@ -687,23 +730,23 @@ function renderCurators(panel) {
       merge?.conflicts ? conflictView(merge) : null,
       merge?.record ? mergeResult(merge.record) : null,
     ),
-    h("div", { class: "box" }, h("h3", {}, "Branches"), table(null, ["Branch", "Head", "Last commit", "Correspondences", "Unsatisfiable", "Violations", ""], branchRows(), [3, 4, 5])),
+    h("div", { class: "box" }, h("h3", {}, "Branches"), wide(table(null, ["Branch", "Head", "Last commit", "Correspondences", "Unsatisfiable", "Violations", ""], branchRows(), [3, 4, 5]))),
     undoBox(),
   ];
   panel.replaceChildren(...children);
 }
 
-/** An annotation value as text: floats keep their decimal point, value objects show their literal. */
-function attrText(x) {
-  if (x instanceof Float64) return Number.isInteger(x.value) ? `${x.value}.0` : String(x.value);
-  if (x !== null && typeof x === "object" && "@value" in x) return x["@value"];
-  return typeof x === "object" ? JSON.stringify(x) : String(x);
+/** The value of an annotation: strings in quotes, floats with a decimal point, other literals (value
+ * objects) with their language or datatype. */
+function annotation(x) {
+  if (x === null || typeof x !== "object" || !("@value" in x)) return formatValue(x);
+  return literal({ value: x["@value"], language: x["@language"], direction: x["@direction"], datatype: x["@type"] });
 }
 
 function record(value) {
   if (value === null) return h("span", { class: "muted" }, "absent");
   const attrs = value.attrs ?? {};
-  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} ${attrText(x)}`]) : "no annotations");
+  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x)]) : "no annotations");
 }
 
 function conflictView(merge) {
@@ -711,7 +754,7 @@ function conflictView(merge) {
     "div",
     {},
     h("p", {}, `The three-way merge of ${merge.from} (${merge.theirs.version}) into ${merge.into} (${merge.ours.version}) found ${plural(merge.conflicts.length, "conflict")}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
-    h("table", {},
+    wide(h("table", {},
       h("caption", {}, "Conflicts"),
       h("thead", {}, h("tr", {}, ["Element", "Base", merge.into, merge.from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
       h("tbody", {}, merge.conflicts.map((c, i) => h("tr", {},
@@ -720,9 +763,9 @@ function conflictView(merge) {
         h("td", {}, record(c.ours ?? null)),
         h("td", {}, record(c.theirs ?? null)),
         h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
-          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
+          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
       ))),
-    ),
+    )),
     button("Resolve and merge", () => act(() => {
       const out = studio.resolve(merge.into, merge.from, merge.conflicts, merge.choices);
       S.merge = { into: merge.into, from: merge.from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
@@ -775,83 +818,99 @@ function renderQuery(panel) {
     q.params = JSON.stringify(examples[q.example].params ?? {}, null, 1);
   }
   const rec = viewed();
-  const result = q.result;
+  const { result } = studio;
+  /** Another language or example: the answer on display is not its answer. */
+  const choose = (chosen) => {
+    studio.forget();
+    S.query = { ...S.query, ...chosen, explained: null };
+    render();
+  };
   const updateMode = backend.id === "sparql" && examples[q.example]?.update;
   const watch = studio.watch;
-  panel.replaceChildren(
+  /** The query and its parameters as they stand in the form. */
+  const typed = () => {
+    S.query.text = $("query-text").value;
+    if ($("query-params")) S.query.params = $("query-params").value;
+    return { text: S.query.text, params: $("query-params") ? parseParams(S.query.params) : {} };
+  };
+  fill(
+    panel,
     h("h2", { tabindex: "-1" }, "Query"),
     h("p", {}, "Query the viewed version with SPARQL, Cypher or Datalog. SPARQL updates commit on the selected branch, a Cypher query can be watched as a standing query that follows the branch, and Datalog explains every fact it derives."),
     h(
       "div",
       { class: "box" },
       h("fieldset", { class: "row" }, h("legend", {}, "Language"),
-        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => {
-          S.query = { ...S.query, backend: b.id, example: 0, text: "", result: null, error: null, explained: null };
-          render();
-        } }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
+        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", id: `language-${b.id}`, value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: "" }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
       h("div", { class: "row" },
         h("label", { for: "query-example" }, "Example "),
         h("select", { id: "query-example", onchange: (e) => {
           const i = Number(e.target.value);
-          S.query = { ...S.query, example: i, text: examples[i].text, params: JSON.stringify(examples[i].params ?? {}, null, 1), result: null, error: null, explained: null };
-          render();
+          choose({ example: i, text: examples[i].text, params: JSON.stringify(examples[i].params ?? {}, null, 1) });
         } }, examples.map((x, i) => h("option", { value: String(i), selected: i === q.example }, x.title))),
       ),
       h("label", { for: "query-text" }, "Text"),
       h("textarea", { id: "query-text", rows: "12", spellcheck: "false", oninput: (e) => { S.query.text = e.target.value; } }, q.text),
-      backend.id !== "datalog" ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
+      // An update request takes no parameters.
+      backend.id !== "datalog" && !updateMode ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
       h("div", { class: "row" },
         updateMode
           ? button(`Commit the update on ${S.branch}`, () => act(() => {
-            const out = studio.update("sparql", S.branch, $("query-text").value, examples[q.example]?.title?.replace(/^Update: /, "") ?? "SPARQL update");
-            S.query.result = null;
-            return `${committed(out)} · ${out.update.operations} operation(s), ${out.update.deleted} quads deleted, ${out.update.inserted} inserted in ${ms(out.update.ms)}`;
+            const { text } = typed();
+            const example = examples[q.example];
+            const out = studio.update("sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
+            studio.forget();
+            return `${committed(out)} · ${plural(out.update.operations, "operation")}, ${plural(out.update.deleted, "quad")} deleted, ${fmt(out.update.inserted)} inserted in ${ms(out.update.ms)}`;
           }), { class: "act primary", id: "run-update" })
           : button(`Run on version ${rec.version}`, () => act(() => {
-            S.query.text = $("query-text").value;
-            const params = backend.id === "datalog" ? {} : JSON.parse($("query-params").value || "{}");
-            const out = studio.query(backend.id, rec.version, S.query.text, params, examples[q.example]?.show ?? null);
-            if (S.query.result?.index !== undefined) studio.cg.release([], [S.query.result.index]);
-            S.query.result = { ...out, version: rec.version, backend: backend.id };
+            const { text, params } = typed();
+            const out = studio.ask(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
             S.query.explained = null;
             return `${plural(out.rows.length, "row")} in ${ms(out.ms)}.`;
           }), { class: "act primary", id: "run-query" }),
         backend.id === "cypher"
           ? watch
-            ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "unwatch" })
+            ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "watch" })
             : button(`Watch on ${S.branch}`, () => act(() => {
-              const w = studio.startWatch(S.branch, $("query-text").value, JSON.parse($("query-params").value || "{}"));
-              return `Watching ${w.index.rows} rows on ${S.branch}: every later commit there moves the standing query.`;
+              const { text, params } = typed();
+              const w = studio.startWatch(S.branch, text, params);
+              return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
             }), { id: "watch" })
           : null,
       ),
     ),
     result ? queryResult(result) : null,
-    watch ? watchFeed(watch) : null,
+    watch || studio.stopped ? watchFeed(watch ?? studio.stopped) : null,
   );
 }
 
-function cell(x) {
+const IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
+
+/** A value of an answer: RDF terms by name, numbers with all their digits, text as it is. `literals`
+ * are the strings that are RDF literals; if the answer is `rdf`, every other string is a resource. */
+function cell(x, { literals, rdf = false }) {
   if (x === null || x === undefined) return h("span", { class: "muted" }, "–");
   if (typeof x === "string") {
-    if (x.startsWith('"')) return parseLiteral(x)?.value ?? x;
-    if (x.startsWith("http") || x.startsWith("_:")) return term(x);
-    return x;
+    if (rdf || literals.has(x) || IRI.test(x)) return term(x);
+    return x === "" ? h("span", { class: "muted" }, "(no text)") : h("span", { class: "literal" }, x);
   }
-  if (typeof x === "number" || typeof x === "bigint") return fmt(x, Number.isInteger(Number(x)) ? 0 : 3);
-  if (typeof x === "boolean") return String(x);
-  return x instanceof Float64 ? formatValue(x) : h("span", { class: "mono small" }, formatValue(x));
+  if (typeof x === "bigint" || Number.isSafeInteger(x)) return Object.is(x, -0) ? "-0.0" : fmt(x);
+  if (typeof x === "object" && !(x instanceof Float64)) return h("span", { class: "mono small" }, formatValue(x));
+  return formatValue(x);
 }
 
 function queryResult(result) {
   const datalog = result.backend === "datalog";
-  const rows = result.rows.slice(0, 500);
+  const rows = result.rows.slice(0, SHOWN);
+  const { exact } = S.query;
+  const show = (x) => (exact ? h("span", { class: "literal mono" }, exactText(x, result.rdf)) : cell(x, result));
   return h(
     "div",
     { class: "box" },
     h("h3", {}, `Result on version ${result.version}`),
     h("p", { class: "small muted" }, `${plural(result.rows.length, "row")} in ${ms(result.ms)}`, result.rows.length > rows.length ? ` (the first ${rows.length} shown)` : "", datalog ? ` · relation ${result.relation}; every relation: ${Object.entries(result.relations).map(([k, n]) => `${k} ${n}`).join(", ")}` : ""),
-    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(cell), ...(datalog ? [button("Explain", () => act(() => {
+    h("p", { class: "small" }, h("label", { title: "RDF terms as in N-Triples, other values as JSON, without names and with every digit" }, h("input", { type: "checkbox", id: "query-exact", checked: exact, onchange: (e) => { S.query.exact = e.target.checked; render(); } }), " exact values")),
+    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(show), ...(datalog ? [button("Explain", () => act(() => {
       S.query.explained = { row: i, steps: studio.explainFact(result, r) };
       return null;
     }), { id: `explain-${i}`, "aria-label": `Explain row ${i + 1}` })] : [])]))),
@@ -860,14 +919,16 @@ function queryResult(result) {
 }
 
 function watchFeed(w) {
-  const rows = (list) => list.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : formatValue(x))).join(" · ")).join("\n") || "–";
+  const rows = (list, feed) => (list.length ? list.map((r) => h("div", {}, r.map((x, i) => [i ? " · " : "", cell(x, feed)]))) : "–");
   return h(
     "div",
     { class: "box" },
-    h("h3", {}, `Watched query on ${w.branch}`),
-    h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
+    h("h3", {}, w.error ? `The query watched on ${w.branch} until version ${w.version}` : `Watched query on ${w.branch}`),
+    w.error
+      ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
+      : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
-      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added), rows(f.removed), ms(f.ms)]), [5])
+      ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, f), ms(f.ms)]), [5]))
       : null,
   );
 }
@@ -878,8 +939,9 @@ function renderExport(panel) {
   const rec = viewed();
   const out = S.exported;
   const ext = { turtle: "ttl", trig: "trig", ntriples: "nt", nquads: "nq" };
-  const lines = out ? out.data.split("\n") : [];
-  panel.replaceChildren(
+
+  fill(
+    panel,
     h("h2", { tabindex: "-1" }, "Export"),
     h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
     h(
@@ -899,8 +961,8 @@ function renderExport(panel) {
         "div",
         { class: "box" },
         h("h3", {}, `Version ${out.version} as ${out.format}${out.inferred ? " with entailments" : ""}`),
-        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(lines.filter((l) => l.includes("attr:provenance")).length), "provenance annotations"), stat(fmt(lines.filter((l) => l.includes("attr:inferred")).length), "lines marked inferred"), stat(ms(out.ms), "time")),
-        download(`studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
+        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
+        download("save-export", `studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
         h("label", { for: "export-text", class: "sr" }, "Exported text"),
         h("textarea", { id: "export-text", rows: "18", readonly: true, spellcheck: "false" }, out.data.length > 400000 ? `${out.data.slice(0, 400000)}\n… (download for the rest)` : out.data),
       )
@@ -949,7 +1011,7 @@ function renderHistory(panel) {
         [chip(t.reasoner.mode, t.reasoner.mode), " ", ms(t.reasoner.ms)],
         [chip(t.validator.mode, t.validator.mode), " ", ms(t.validator.ms)],
         [chip(t.alignment.mode, t.alignment.mode), " ", ms(t.alignment.ms)],
-        button("View", () => act(() => { S.version = t.version; return `Viewing version ${t.version}.`; }), { "aria-label": `View version ${t.version}` }),
+        button("View", () => act(() => { S.version = t.version; return `Viewing version ${t.version}.`; }), { id: `view-version-${t.version}`, "aria-label": `View version ${t.version}` }),
       ],
     })), [0, 4, 5, 7, 8, 9])),
     h(
@@ -992,25 +1054,48 @@ const RENDER = {
   history: renderHistory,
 };
 
+/** The control of a panel that has the focus, as far as a new panel can have it too: its ID, its place
+ * in its list, what is marked in it, and how far the frame around it is scrolled. */
+function focusIn(panel) {
+  const e = document.activeElement;
+  if (e === panel || !panel.contains(e)) return null;
+  const { list } = e.dataset;
+  const frame = e.closest(FRAMES);
+  return {
+    id: e.id,
+    list,
+    place: list ? [...panel.querySelectorAll(`[data-list="${list}"]`)].indexOf(e) : -1,
+    marked: e.matches("textarea, input[type=search]") ? [e.selectionStart, e.selectionEnd] : null,
+    scrolled: frame ? [frame.scrollLeft, frame.scrollTop] : null,
+  };
+}
+
+/** Gives the focus back: to the same control, to the one that took its place in its list, or else to
+ * the heading of the panel. */
+function refocus(panel, { id, list, place, marked, scrolled }) {
+  const usable = (e) => (e && !e.disabled ? e : null);
+  const same = id ? usable(panel.querySelector(`#${CSS.escape(id)}`)) : null;
+  const others = list ? [...panel.querySelectorAll(`[data-list="${list}"]`)].filter(usable) : [];
+  const next = same ?? others[Math.min(place, others.length - 1)] ?? panel.querySelector("h2");
+  if (scrolled) next.closest(FRAMES)?.scrollTo(...scrolled);
+  next.focus();
+  if (same && marked) same.setSelectionRange(...marked);
+}
+
 function render() {
   if (!studio) return;
   if (!studio.versions.has(S.version)) S.version = studio.branches.get(S.branch);
-  const focused = document.activeElement?.id;
   renderBar();
   renderKpis();
   const panel = $(S.view);
+  const focused = focusIn(panel);
   RENDER[S.view](panel);
-  const again = focused ? document.getElementById(focused) : null;
-  if (again && panel.contains(again)) {
-    again.focus();
-    if ((again.tagName === "INPUT" && again.type === "search") || again.tagName === "TEXTAREA") {
-      again.setSelectionRange(again.value.length, again.value.length);
-    }
-  }
-  else if (focused && panel.querySelector(`#${CSS.escape(focused)}`) === null && document.activeElement === document.body) panel.querySelector("h2")?.focus();
+  watchFrames(panel);
+  if (focused) refocus(panel, focused);
 }
 
 function show(view, focusTab = false) {
+  const inside = $(S.view).contains(document.activeElement);
   S.view = view;
   for (const tab of document.querySelectorAll("#views [role=tab]")) {
     const on = tab.dataset.view === view;
@@ -1021,6 +1106,7 @@ function show(view, focusTab = false) {
   for (const v of VIEWS) $(v).hidden = v !== view;
   if (location.hash !== `#${view}`) history.replaceState(null, "", `#${view}`);
   render();
+  if (inside && !focusTab) $(view).querySelector("h2").focus();
 }
 
 function setupTabs() {
@@ -1086,7 +1172,7 @@ async function main() {
     engine.textContent = `the engine failed: ${e.message}`;
     engine.classList.add("failed");
     $("studio").setAttribute("aria-busy", "false");
-    showError(e);
+    showProblems([describeError(e)]);
     setStatus("The Ontology Studio needs a browser with WebAssembly and BigInt support, and its data files next to the page.");
   }
 }

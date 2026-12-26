@@ -241,12 +241,20 @@ def _jitter(rng: random.Random, lat: float, lon: float, sigma: float) -> tuple[f
     return lat + rng.gauss(0.0, sigma), lon + rng.gauss(0.0, sigma / math.cos(math.radians(lat)))
 
 
+def check_density(density: float) -> None:
+    """``ValueError`` unless ``density`` is a positive finite number."""
+    if not (math.isfinite(density) and density > 0):
+        raise ValueError(f"density must be a positive finite number, got {density}")
+
+
 def generate(seed: int = 7, *, density: float = 1.0) -> tuple[Network, Counters]:
     """Builds the root version: hubs, depots, delivery points, trunk and local lanes, plants.
 
-    ``density`` scales the number of delivery points (1.0: about 1,300). Trunk capacities are
-    calibrated so that the intact network serves all demand with 25% headroom.
+    ``density`` scales the number of delivery points (1.0: about 1,300), a positive finite number
+    (``ValueError``); every prefecture has between 5 and 90. Trunk capacities are calibrated so that
+    the intact network serves all demand with 25% headroom.
     """
+    check_density(density)
     rng = random.Random(seed)
     reg = Registry()
     counters = Counters()
@@ -260,7 +268,7 @@ def generate(seed: int = 7, *, density: float = 1.0) -> tuple[Network, Counters]
             reg.add_site(depot)
             depots.append(depot)
         anchors = [(p.lat, p.lon, 2.5)] + [(t[1], t[2], 1.0) for t in p.towns]
-        count = max(5, min(90, round((4 + 9 * p.population) * density)))
+        count = max(5, round(min(90.0, (4 + 9 * p.population) * density)))
         demand_total = round(p.population * 500)
         sigma = 0.05 + 0.02 * math.sqrt(p.population)
         weights = [a[2] for a in anchors]

@@ -25,7 +25,9 @@ main.studio { max-width: 1320px; padding-top: 1rem; }
 /* version bar */
 .bar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; margin: 1rem 0 0; padding: .5rem .75rem;
   background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: .9rem; }
-.bar select { max-width: 30rem; }
+/* a select is as wide as its longest option: on a small screen, no wider than the line */
+.bar label { min-width: 0; max-width: 100%; }
+.bar select { max-width: min(30rem, 100%); }
 .engine { margin-left: auto; color: var(--muted); font-size: .82rem; }
 .engine.ready::before { content: "● "; color: var(--add); }
 .engine.failed { color: var(--remove); }
@@ -60,6 +62,7 @@ main.studio { max-width: 1320px; padding-top: 1rem; }
 .view input[type="search"], .view input[type="text"], .view input[type="number"], .view select, .bar select, .view textarea {
   font: inherit; font-size: .88rem; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
   padding: .25rem .45rem; }
+.view input, .view select { max-width: 100%; }
 .view textarea { width: 100%; font-family: var(--mono); font-size: .82rem; line-height: 1.45; }
 button.act, a.act { font: inherit; font-size: .84rem; padding: .25rem .7rem; border-radius: 8px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); cursor: pointer; text-decoration: none; display: inline-block; }
@@ -74,18 +77,20 @@ button.link { background: none; border: 0; padding: 0; font: inherit; color: var
 .view caption { text-align: left; font-weight: 600; padding: .2rem 0 .4rem; color: var(--muted); font-size: .8rem; }
 .view td, .view th { padding: .28rem .45rem; }
 .view td.num, .view th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.scroll { max-height: 34rem; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+/* frames of tables (frames.js); positioned, so that they also hold the hidden labels (.sr) in the cells */
+.wide, .scroll { position: relative; overflow: auto; }
+.scroll { max-height: 34rem; border: 1px solid var(--line); border-radius: 10px; }
 .scroll table { margin: 0; }
 .scroll thead th { position: sticky; top: 0; z-index: 1; }
 tr.held td { background: color-mix(in srgb, var(--add) 7%, transparent); }
 tr.current td { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 
 /* terms, chips and badges */
-.term { white-space: nowrap; }
-.view td .term { white-space: normal; }
-.term .ns { font-size: .7rem; font-weight: 600; padding: 0 .3rem; border-radius: 4px; margin-left: .3rem; vertical-align: .08rem; }
+.term .ns { white-space: nowrap; font-size: .7rem; font-weight: 600; padding: 0 .3rem; border-radius: 4px; margin-left: .3rem; vertical-align: .08rem; }
 .term .ns.clinic { color: var(--clinic); background: color-mix(in srgb, var(--clinic) 14%, transparent); }
 .term .ns.registry { color: var(--registry); background: color-mix(in srgb, var(--registry) 16%, transparent); }
+.literal { white-space: pre-wrap; }
+.literal .tag { margin-left: .15rem; color: var(--muted); font-size: .9em; }
 .mono { font-family: var(--mono); font-size: .8rem; }
 .chip { display: inline-block; padding: .02rem .5rem; border-radius: 999px; font-size: .74rem; font-weight: 600; background: var(--soft);
   white-space: nowrap; }
@@ -105,9 +110,10 @@ tr.current td { background: color-mix(in srgb, var(--accent) 12%, transparent); 
 .tree .leaf { margin-left: 1.85rem; padding: .05rem 0; }
 .tree .syn { color: var(--muted); font-size: .78rem; }
 .tree mark { background: color-mix(in srgb, var(--warn) 35%, transparent); color: inherit; }
-.why { list-style: none; padding-left: 1rem; margin: .2rem 0; border-left: 2px solid var(--line); font-size: .84rem; }
-.why > li { margin: .25rem 0; }
-.why .rule { font-family: var(--mono); font-size: .76rem; }
+.why { list-style: none; padding-left: 1rem; margin: .2rem 0; border-left: 2px solid var(--line); font-size: .84rem; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .why { padding-left: .6rem; } }
+.why > li { margin: .25rem 0; min-width: 9rem; }
+.why .rule { font-family: var(--mono); font-size: .76rem; white-space: normal; border-radius: 8px; }
 .why .corr { background: color-mix(in srgb, var(--registry) 14%, transparent); border-radius: 4px; padding: 0 .2rem; }
 .steps { padding-left: 1.2rem; }
 .steps li { margin: .35rem 0; }

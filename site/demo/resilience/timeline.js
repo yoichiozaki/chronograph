@@ -21,7 +21,7 @@ const NEWS_SECONDS = 1.6;
 
 const named = (columns, row) => Object.fromEntries(columns.map((name, i) => [name, row[i]]));
 const number = (n) => Math.round(n).toLocaleString("en-US");
-const plural = (n, one, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
+export const plural = (n, one, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
 
 // ------------------------------------------------------------------ states
 

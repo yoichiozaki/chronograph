@@ -11,6 +11,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ChronographError, Float64, float } from "../../playground/chronograph.js";
+import { formatValue, parseJson } from "../../playground/values.js";
 
 export const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 export const RDFS = "http://www.w3.org/2000/01/rdf-schema#";
@@ -25,6 +26,7 @@ export const PREF_LABEL = `${SKOS}prefLabel`;
 export const EQUIVALENT_CLASS = `${OWL}equivalentClass`;
 export const EQUIVALENT_PROPERTY = `${OWL}equivalentProperty`;
 export const CASE = "http://cases.example/ns#";
+const XSD_STRING = "http://www.w3.org/2001/XMLSchema#string";
 const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"]);
 
 /** The standing query that lists the alignment a version holds: every equivalence from a clinic
@@ -41,6 +43,17 @@ ORDER BY source, target`;
 
 /** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
+
+/** Counts the annotations of a snapshot that tell where a triple comes from: its provenance, and that
+ * it was inferred. An annotation is an attribute of its triple's edge or, where that cannot hold
+ * it, a triple of its own, in any graph (a key is the predicate, then a space and the graph if it
+ * is a named one). */
+export const ANNOTATION_COUNT = `MATCH ()-[r]->(o) UNWIND keys(r) AS key
+WITH key + ' ' AS key, id(o) AS object, r[key].attrs AS attrs
+RETURN count(attrs.provenance) + count(CASE WHEN key STARTS WITH $provenance THEN 1 END) AS provenance,
+  count(CASE WHEN attrs.inferred = true THEN 1 END)
+    + count(CASE WHEN key STARTS WITH $inferred AND object = $true THEN 1 END) AS inferred`;
+const ANNOTATIONS = { provenance: `${ATTR}provenance `, inferred: `${ATTR}inferred `, true: '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>' };
 
 const clock = () => globalThis.performance.now();
 
@@ -63,8 +76,9 @@ export function numeric(x) {
 
 // ---------------------------------------------------------------- terms
 
-/** Decodes a literal node ID (canonical N-Triples: `"text"`, `"text"@lang`, `"text"^^<datatype>`)
- * into `{value, language, datatype}`, or null for IRIs, blank nodes and triple terms. */
+/** Decodes a literal node ID (canonical N-Triples: `"text"`, `"text"@lang`, `"text"@lang--dir`,
+ * `"text"^^<datatype>`) into `{value, language, direction, datatype}`, or null for IRIs, blank nodes
+ * and triple terms. */
 export function parseLiteral(id) {
   if (typeof id !== "string" || !id.startsWith('"')) return null;
   let value = "";
@@ -87,10 +101,28 @@ export function parseLiteral(id) {
   }
   if (i >= id.length) return null;
   const rest = id.slice(i + 1);
-  if (rest.startsWith("@")) return { value, language: rest.slice(1), datatype: `${RDF}langString` };
-  if (rest.startsWith("^^<") && rest.endsWith(">")) return { value, language: null, datatype: rest.slice(3, -1) };
-  if (rest !== "") return null;
-  return { value, language: null, datatype: "http://www.w3.org/2001/XMLSchema#string" };
+  if (rest.startsWith("@")) {
+    const [language, direction = null] = rest.slice(1).split("--");
+    return { value, language, direction, datatype: `${RDF}${direction ? "dirLangString" : "langString"}` };
+  }
+  const plain = { value, language: null, direction: null };
+  if (rest.startsWith("^^<") && rest.endsWith(">")) return { ...plain, datatype: rest.slice(3, -1) };
+  return rest === "" ? { ...plain, datatype: XSD_STRING } : null;
+}
+
+/** What tells a literal from others with the same text, as RDF writes it: `@en`, `@ar--rtl`,
+ * `^^xsd:date`; nothing for a string. */
+export function literalTag({ language, direction, datatype }, prefixes) {
+  if (language) return `@${language}${direction ? `--${direction}` : ""}`;
+  return datatype === XSD_STRING ? "" : `^^${curie(datatype, prefixes)}`;
+}
+
+/** A value of an answer in full: an RDF term as in N-Triples (`UNDEF` where SPARQL binds none),
+ * anything else as JSON with every digit. */
+export function exactText(value, rdf = false) {
+  if (!rdf || typeof value === "boolean") return formatValue(value);
+  if (value === null) return "UNDEF";
+  return /^(?:"|_:|<<)/.test(value) ? value : `<${value}>`;
 }
 
 /** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
@@ -298,6 +330,23 @@ export function termOfBinding(b) {
   return `"${text}"`;
 }
 
+/** The parameters of a query from the text of a form, as exact as the literals of a query: integers
+ * keep every digit (`JSON.parse` would round beyond 2^53), `1.0` stays a float, and a repeated name
+ * is an error. No text means no parameters. */
+export function parseParams(text) {
+  if (!text.trim()) return {};
+  let params;
+  try {
+    params = parseJson(text);
+  } catch (e) {
+    throw new Error(`the parameters are not valid JSON: ${e.message}`);
+  }
+  if (params === null || typeof params !== "object" || Array.isArray(params) || params instanceof Float64) {
+    throw new Error('the parameters must be a JSON object, for example {"name": 1}');
+  }
+  return params;
+}
+
 /** Whether the engine knows operation `op` (an unknown operation is a RequestError that says so;
  * any other answer, such as a missing field, means the operation exists). */
 export function engineSupports(cg, op) {
@@ -332,7 +381,13 @@ export const QUERY_BACKENDS = [
       const index = cg.call("index", { snapshot, kind: "datalog", program: text, policy: "dynamic" });
       const names = Object.keys(index.relations).sort();
       const relation = show && names.includes(show) ? show : names.at(-1);
-      const facts = relation === undefined ? [] : cg.call("index_read", { index: index.index, relation }).facts;
+      let facts = [];
+      try {
+        if (relation !== undefined) ({ facts } = cg.call("index_read", { index: index.index, relation }));
+      } catch (e) {
+        cg.release([], [index.index]);
+        throw e;
+      }
       const width = facts[0]?.length ?? 0;
       return {
         columns: Array.from({ length: width }, (_, i) => `${relation}[${i}]`),
@@ -347,6 +402,7 @@ export const QUERY_BACKENDS = [
   {
     id: "sparql",
     label: "SPARQL",
+    rdf: true, // its answers are RDF terms, as node IDs
     available: (cg) => engineSupports(cg, "sparql_query"),
     unavailable: "This build of the engine has no sparql_query operation.",
     examples: sparqlExamples,
@@ -366,6 +422,8 @@ export const QUERY_BACKENDS = [
 // ---------------------------------------------------------------- the studio
 
 export const MAIN = "main";
+/** The page shows this many rows of an answer. */
+export const SHOWN = 500;
 
 /** A correspondence as the engine takes it (`ontology_evaluate`, `ontology_repair`). */
 function correspondence(row) {
@@ -400,7 +458,11 @@ export class Studio {
     this.candidates = [];
     this.reference = this.m.reference.map((r) => ({ ...r, confidence: 1, matcher: "reference" }));
     this.referenceKeys = new Set(this.reference.map(keyOf));
+    /** The answer on display in the Query view (`ask`). */
+    this.result = null;
+    /** The watched query, and the last one if it ended with an error. */
     this.watch = null;
+    this.stopped = null;
     this.rules = null;
   }
 
@@ -458,7 +520,7 @@ export class Studio {
     for (const [iri, label] of caseLabels(cg.content(this.sources.cases.snapshot))) this.labels.set(iri, label);
     // The curated lineage starts at the clinic's ontology: the indexes are built there once and
     // then follow every version with index_at.
-    const root = this.remember(this.sources.clinic, { branch: MAIN, kind: "load" });
+    const root = this.draft(this.sources.clinic, { branch: MAIN, kind: "load" });
     [root.reasoner, root.timing.reasoner] = this.time("reason (clinic)", () =>
       cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" }),
     );
@@ -477,6 +539,7 @@ export class Studio {
       this.now,
     );
     this.measure(root);
+    this.install(root);
     this.adopt(this.sources.cases, root, { kind: "load" });
     return this;
   }
@@ -516,25 +579,39 @@ export class Studio {
 
   // ------------------------------------------------------------ versions and branches
 
-  remember(summary, extra) {
-    const rec = { ...summary, branch: MAIN, parentVersion: summary.parent, order: this.order.length, timing: {}, ...extra };
+  /** The record of a version, before the studio knows it. */
+  draft(summary, extra) {
+    return { ...summary, branch: MAIN, parentVersion: summary.parent, timing: {}, ...extra };
+  }
+
+  /** Makes a finished record part of the history, and the head of its branch. */
+  install(rec) {
     this.versions.set(rec.version, rec);
     this.order.push(rec.version);
     this.branches.set(rec.branch, rec.version);
     return rec;
   }
 
-  /** Records a new version (a child of `parent`) and moves the three indexes to it. */
+  /** Moves the three indexes to a new version (a child of `parent`) and records it. If one of them
+   * cannot follow, nothing is recorded: the version is released with what was made for it, and
+   * the branch, the history and the watched query stay where they were. */
   adopt(summary, parent, extra = {}) {
-    const rec = this.remember(summary, { branch: parent.branch, ...extra });
     const { cg } = this;
-    const move = (index) => cg.call("index_at", { index: index.index, snapshot: rec.snapshot });
-    [rec.reasoner, rec.timing.reasoner] = timed(() => move(parent.reasoner), this.now);
-    [rec.validator, rec.timing.validator] = timed(() => move(parent.validator), this.now);
-    [rec.alignment, rec.timing.alignment] = timed(() => move(parent.alignment), this.now);
-    rec.feed = cg.call("standing_changes", { index: parent.alignment.index, other: rec.alignment.index });
-    this.measure(rec);
-    if (this.watch && this.watch.branch === rec.branch) this.follow(rec);
+    const rec = this.draft(summary, { branch: parent.branch, ...extra });
+    const made = [];
+    try {
+      for (const name of ["reasoner", "validator", "alignment"]) {
+        [rec[name], rec.timing[name]] = timed(() => cg.call("index_at", { index: parent[name].index, snapshot: rec.snapshot }), this.now);
+        made.push(rec[name].index);
+      }
+      rec.feed = cg.call("standing_changes", { index: parent.alignment.index, other: rec.alignment.index });
+      this.measure(rec);
+    } catch (e) {
+      cg.release([rec.snapshot], made);
+      throw e;
+    }
+    this.install(rec);
+    if (this.watch?.branch === rec.branch) this.follow(rec);
     return rec;
   }
 
@@ -659,11 +736,14 @@ export class Studio {
     );
     const read = (index, query) => JSON.stringify(this.cg.call("index_read", { index, query }));
     const counts = ["facts", "triples", "inferred", "classes", "unsatisfiable", "inconsistencies"];
-    const equal =
-      counts.every((k) => fresh[k] === rec.reasoner[k]) &&
-      ["triples", "unsatisfiable", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
-    this.cg.release([], [fresh.index]);
-    return { equal, fresh, freshMs: ms, incremental: rec.reasoner, incrementalMs: rec.timing.reasoner };
+    try {
+      const equal =
+        counts.every((k) => fresh[k] === rec.reasoner[k]) &&
+        ["triples", "unsatisfiable", "inconsistencies"].every((q) => read(fresh.index, q) === read(rec.reasoner.index, q));
+      return { equal, fresh, freshMs: ms, incremental: rec.reasoner, incrementalMs: rec.timing.reasoner };
+    } finally {
+      this.cg.release([], [fresh.index]);
+    }
   }
 
   /** The OWL 2 RL rules with their tables and notes, by name. */
@@ -756,11 +836,17 @@ export class Studio {
   /** Commits step `index` of a curator's scenario on their branch (started at main's head). */
   applyStep(curator, index) {
     const step = this.m.scenario[curator][index];
-    if (!this.branches.has(curator)) this.branch(curator);
-    return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
-      curator,
-      scenario: { curator, index },
-    });
+    const starts = !this.branches.has(curator);
+    if (starts) this.branch(curator);
+    try {
+      return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
+        curator,
+        scenario: { curator, index },
+      });
+    } catch (e) {
+      if (starts) this.branches.delete(curator);
+      throw e;
+    }
   }
 
   /** The steps of a curator's scenario not committed yet. */
@@ -879,6 +965,33 @@ export class Studio {
     return { ...result, ms };
   }
 
+  /** Runs a query for the page and keeps its answer as `result`, with the RDF literals among the rows
+   * that the page shows. A Datalog answer comes with an index, which `explainFact` reads: it lives
+   * until another answer, or none, takes its place. A query that fails leaves the last answer as it
+   * is. */
+  ask(backendId, version, ...query) {
+    const result = this.query(backendId, version, ...query);
+    this.forget();
+    const rdf = Boolean(QUERY_BACKENDS.find((b) => b.id === backendId).rdf);
+    this.result = { ...result, version, backend: backendId, rdf, literals: new Set() };
+    this.result.literals = this.literalsIn(result.rows.slice(0, SHOWN), this.record(version).snapshot, rdf);
+    return this.result;
+  }
+
+  /** The strings among the values of `rows` that are RDF literals. A string of Cypher or Datalog can be
+   * any text, also one in quotes: it is a literal if the version has that node. */
+  literalsIn(rows, snapshot, rdf = false) {
+    const found = new Set(rows.flat().filter((x) => parseLiteral(x) !== null));
+    if (rdf || !found.size) return found;
+    return new Set(this.cg.query(snapshot, "MATCH (n) WHERE id(n) IN $ids RETURN id(n)", { ids: [...found] }).rows.flat());
+  }
+
+  /** Lets go of the answer that `ask` kept. */
+  forget() {
+    if (this.result?.index !== undefined) this.cg.release([], [this.result.index]);
+    this.result = null;
+  }
+
   /** Applies an update request (SPARQL Update) to the head of `branch` as one commit: the new
    * version with the request's `operations`, `deleted` and `inserted` quads. Nothing changes when
    * the request fails. */
@@ -892,25 +1005,41 @@ export class Studio {
     return rec;
   }
 
-  /** Explains a fact of a Datalog result (the index kept by `query("datalog", ...)`). */
+  /** Explains a fact of a Datalog result, with the index that came with it. */
   explainFact(result, fact) {
     return this.cg.call("explain", { index: result.index, relation: result.relation, fact });
   }
 
   /** Watches a Cypher query: a standing query on the head of `branch` that every later commit on
-   * the branch moves with index_at, recording the rows each commit adds and removes. */
+   * the branch moves with index_at, recording the rows each commit adds and removes. It takes the
+   * place of the query watched before. */
   startWatch(branch, text, params = {}) {
     const head = this.head(branch);
     const index = this.cg.call("index", { snapshot: head.snapshot, kind: "standing_query", query: text, params, policy: "dynamic" });
+    this.stopWatch();
     this.watch = { branch, text, params, index, version: head.version, feed: [] };
     return this.watch;
   }
 
+  /** Moves the watched query to a version just recorded on its branch. The query can fail on the new
+   * data, by a division by zero, for example. A reader must not keep others from writing, so the
+   * version stays, the watch ends, and `stopped` keeps what it saw, where it ended and why. */
   follow(rec) {
     const w = this.watch;
-    const [moved, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
-    const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
-    w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes });
+    let moved = null;
+    try {
+      const [index, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
+      moved = index;
+      const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
+      // A row that is gone may name a node that is gone too.
+      const literals = new Set([...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)]);
+      w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals });
+    } catch (error) {
+      if (moved) this.cg.release([], [moved.index]);
+      this.stopWatch();
+      this.stopped = { ...w, at: rec.version, error };
+      return;
+    }
     this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
@@ -919,25 +1048,28 @@ export class Studio {
   stopWatch() {
     if (this.watch) this.cg.release([], [this.watch.index.index]);
     this.watch = null;
+    this.stopped = null;
   }
 
   // ------------------------------------------------------------ export
 
-  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. */
+  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The
+   * counts are those of the graph that is written, whatever the format calls things: its `triples`,
+   * those with a `provenance` annotation, and those `marked` as inferred. */
   exportText(version, format = "turtle", inferred = false) {
     const rec = this.record(version);
     let made = null;
-    const [data, ms] = timed(() => {
-      if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
-      const snapshot = made ? made.snapshot : rec.snapshot;
-      return this.cg.call("rdf_serialize", { snapshot, format, prefixes: this.prefixes }).data;
-    }, this.now);
-    let triples = rec.triples;
-    if (made) {
-      triples = numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]);
-      this.cg.release([made.snapshot]);
+    try {
+      const [data, ms] = timed(() => {
+        if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
+        return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
+      }, this.now);
+      const triples = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
+      const [provenance, marked] = this.cg.query((made ?? rec).snapshot, ANNOTATION_COUNT, ANNOTATIONS).rows[0].map(numeric);
+      return { data, ms, triples, provenance, marked, format, inferred };
+    } finally {
+      if (made) this.cg.release([made.snapshot]);
     }
-    return { data, ms, triples, format, inferred };
   }
 
   // ------------------------------------------------------------ history

@@ -8,7 +8,7 @@
 .sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 main.sky { display: grid; grid-template-columns: minmax(0, 1fr) 24.5rem; grid-template-rows: minmax(0, 1fr) auto;
-  max-width: none; height: calc(100vh - 3.05rem); min-height: 41rem; margin: 0; padding: 0; }
+  max-width: none; height: calc(100vh - 3.5rem); min-height: 42rem; margin: 0; padding: 0; }
 
 /* the globe */
 .stage { position: relative; grid-area: 1 / 1; min-width: 0; overflow: hidden; background: #000; }
@@ -120,7 +120,15 @@ fieldset.mode { min-width: 0; margin-inline: 0; margin-bottom: 0; padding: 0; bo
 .strip-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1.5rem; min-height: 1.35em; margin: 0 0 .1rem; color: #c3cddd; font-size: .8rem; line-height: 1.35; }
 .strip-title b { font-weight: 600; }
 .strip-title small { color: var(--muted); font-size: .74rem; }
-#strip { display: block; width: 100%; height: 112px; border-radius: 6px; cursor: ew-resize; touch-action: pan-y; }
+#strip { display: block; width: 100%; height: 100px; border-radius: 6px; cursor: ew-resize; touch-action: pan-y; }
+.versions { display: flex; align-items: center; gap: .3rem .5rem; margin-top: .2rem; color: var(--muted); font-size: .8rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.versions button { flex: none; width: 1.7rem; height: 1.7rem; padding: 0 0 .15rem; border: 1px solid #2b3a55; border-radius: 7px; background: #131d30; color: var(--text); font: inherit; font-size: 1.1rem; line-height: 1; cursor: pointer; }
+.versions button:hover:not([aria-disabled="true"]) { border-color: var(--accent); }
+.versions button[aria-disabled="true"] { opacity: .45; cursor: default; }
+.versions input { width: 6.4rem; padding: .12rem .3rem; border: 1px solid #2b3a55; border-radius: 6px; background: #111a2b; color: var(--text); font: inherit; text-align: right; }
+#change { flex: 1 1 15rem; min-width: 0; min-height: 2.5em; margin: 0 0 0 .5rem; font-size: .76rem; line-height: 1.25; white-space: normal; align-content: center; }
+#change b { display: block; color: #c3cddd; font-weight: 600; }
+#cells { flex: 1 1 17rem; min-width: 0; height: 28px; }
 .foot { max-width: 78rem; margin-top: 1.2rem; }
 .foot p { margin: 0; }
 
@@ -145,6 +153,9 @@ fieldset.mode { min-width: 0; margin-inline: 0; margin-bottom: 0; padding: 0; bo
   .what-if { padding-inline: 1rem; }
   .transport { flex-wrap: wrap; gap: .5rem .9rem; padding: .6rem 1rem; }
   .strip-wrap { flex-basis: 100%; }
+  .versions { flex-wrap: wrap; }
+  .versions button { width: 2.2rem; height: 2.2rem; }
+  #change, #cells { flex-basis: 100%; margin: 0; }
   .panel { padding: 1rem; grid-template-columns: minmax(0, 1fr); }
   .big { font-size: 2.5rem; }
 }

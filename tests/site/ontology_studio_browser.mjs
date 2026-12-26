@@ -7,16 +7,48 @@
 // and the semantic conflict, SPARQL, the export and the history. It audits accessible names.
 
 import { browserChecks } from "./browser.mjs";
+import { OVERFLOW } from "./overflow.mjs";
 
 const page = { name: "studio", site: process.argv[2] ?? "build/site", needs: ["demo/ontology/index.html", "playground/chronograph.wasm"] };
 await browserChecks(page, async (t) => {
   const { evaluate, until, key, check } = t;
+  /** Controls that lost the focus: a control that is still there must have it after its action, and if
+   * it is gone, something else must. */
+  const lost = [];
   const click = async (id) => {
-    await evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+    await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.focus(); e.click(); })()`);
     await until(`document.getElementById("studio").getAttribute("aria-busy") === "false"`, `the action of #${id}`);
+    const at = await evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}), at = document.activeElement; return (e && !e.disabled ? at === e : at !== document.body) || (at.id || at.tagName); })()`);
+    if (at !== true) lost.push(`${id} (${at})`);
   };
+  /** The control that has the focus: its ID, or its element and text. */
+  const focus = () => evaluate(`(() => { const e = document.activeElement; return e.id || e.tagName + " " + e.textContent.slice(0, 30); })()`);
   const status = () => evaluate(`document.getElementById("status").textContent`);
   const alert = () => evaluate(`document.getElementById("alert").hidden ? "" : document.getElementById("alert").textContent`);
+  const show = async (view) => {
+    await evaluate(`location.hash = "#${view}"`);
+    await until(`!document.getElementById(${JSON.stringify(view)}).hidden`, `the ${view} view`);
+  };
+  /** Replaces what a field holds, as somebody who types would. */
+  const fill = (id, text) => evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)}); e.value = ${JSON.stringify(text)}; e.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  const language = (id) => evaluate(`document.querySelector("#query input[value=${id}]").click()`);
+  const update = async (text) => {
+    await language("sparql");
+    await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = [...s.options].findIndex((o) => o.text.startsWith("Update")); s.dispatchEvent(new Event("change")); })()`);
+    await fill("query-text", text);
+    await click("run-update");
+  };
+  /** What is wider than the screen of a phone, collected from the views as they are worked through. */
+  const wide = [];
+  const narrow = async (what) => {
+    for (const width of [320, 360, 390]) {
+      await t.emulate({ size: [width, 740] });
+      const { page, out } = await evaluate(OVERFLOW);
+      if (page > 0 || out.length) wide.push(`${what} at ${width}: ${page} pixels, ${out.join(", ")}`);
+    }
+    await t.emulate({});
+  };
+  const cells = (table) => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${table} tbody tr`)})].map((row) => [...row.children].map((cell) => cell.textContent))`);
 
   const t0 = Date.now();
   await t.open("demo/ontology/index.html");
@@ -46,18 +78,109 @@ await browserChecks(page, async (t) => {
   check("End selects the last view", (await evaluate(`document.activeElement.dataset.view`)) === views.at(-1));
   await key("Home");
   check("Home selects the first view", (await evaluate(`document.activeElement.dataset.view`)) === views[0]);
+  // A missing part leaves no trace, not the word "null".
+  const strays = [];
+  for (const view of views) {
+    await show(view);
+    strays.push(...(await evaluate(`[...document.getElementById(${JSON.stringify(view)}).childNodes].filter((n) => n.nodeType !== Node.ELEMENT_NODE).map((n) => "${view}: " + n.textContent)`)));
+  }
+  check("no view shows stray text", strays.length === 0, strays.join(", "));
+
+  // The focus stays with a control that is drawn anew, or goes to what takes its place.
+  const on = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).focus()`);
+  const choose = (id, value) => evaluate(`(() => { const e = document.getElementById("${id}"); e.focus(); e.value = "${value}"; e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  await show("query");
+  await on("language-cypher");
+  const languages = [];
+  for (let i = 0; i < 3; i++) {
+    await key("ArrowRight");
+    languages.push(await evaluate(`[document.activeElement.value, document.querySelector("#query [name=backend]:checked").value]`));
+  }
+  check("the arrow keys walk through the languages", JSON.stringify(languages) === '[["datalog","datalog"],["sparql","sparql"],["cypher","cypher"]]', JSON.stringify(languages));
+  await choose("query-example", "2");
+  check("an example keeps the focus on the list", (await focus()) === "query-example", await focus());
+  await show("alignment");
+  await on("align-text");
+  await t.text("lun");
+  await key("ArrowLeft");
+  await key("ArrowLeft");
+  await t.text("ung l");
+  const typed = await evaluate(`({ text: document.getElementById("align-text").value, caret: document.getElementById("align-text").selectionStart, rows: document.querySelectorAll("#alignment .scroll tbody tr").length, count: document.querySelector("#alignment [role=status]").textContent })`);
+  check("typing in a search field moves neither focus nor caret", (await focus()) === "align-text" && typed.text === "lung lun" && typed.caret === 6 && typed.rows === 0 && typed.count.startsWith("0 of"), JSON.stringify(typed));
+  await fill("align-text", "");
+  const pairs = `[...document.querySelectorAll("#alignment [data-list=pairs]")]`;
+  const at = () => evaluate(`({ place: ${pairs}.indexOf(document.activeElement), label: document.activeElement.getAttribute("aria-label"), id: document.activeElement.id, scrolled: document.querySelector("#alignment .scroll").scrollTop })`);
+  await evaluate(`${pairs}[120].focus()`);
+  const row = await at();
+  await key(" ");
+  const rejected = await at();
+  check("rejecting a correspondence leaves the focus on its row", row.label.startsWith("Reject") && rejected.label.startsWith("Accept") && rejected.id === row.id && rejected.place === 120 && rejected.scrolled === row.scrolled, JSON.stringify([row, rejected]));
+  await key(" ");
+  await choose("align-filter", "held");
+  await evaluate(`${pairs}[120].focus()`);
+  const [held, below] = [await at(), await evaluate(`${pairs}[121].id`)];
+  await key(" ");
+  const next = await at();
+  check("when the row goes, the next one takes its place", next.id === below && next.place === 120 && next.id !== held.id && next.scrolled === held.scrolled, JSON.stringify([held, next, below]));
+  await choose("align-filter", "all");
+  await click(held.id);
+  for (const [view, ids] of [["alignment", ["run-align"]], ["reasoning", ["check-reasoner"]], ["validation", ["write-report"]], ["history", ["view-version-1:0", "diff"]]]) {
+    await show(view);
+    for (const id of ids) await click(id);
+  }
+  await choose("branch", "main");
+  check("the choice of a branch keeps the focus", (await focus()) === "branch", await focus());
+  await show("validation");
+  await choose("val-severity", "Warning");
+  check("so does a filter of the report", (await focus()) === "val-severity" && (await evaluate(`document.querySelectorAll("#validation .scroll tbody tr").length`)) === 7, await focus());
+  await choose("val-severity", "all");
+
+  // Parameters keep every digit on their way from the form to the engine.
+  await show("query");
+  await fill("query-text", "RETURN $x = 9007199254740993 AS same, $deep[0].n = -9223372036854775808 AS low");
+  await fill("query-params", '{"x": 9007199254740993, "deep": [{"n": -9223372036854775808}]}');
+  await click("run-query");
+  check("a query compares a large parameter exactly", JSON.stringify(await cells("#query")) === '[["true","true"]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
+  await click("watch");
+  check("a watched query of one row has one row", (await status()).startsWith("Watching 1 row on main: "), await status());
+  check("so does a watched query", (await evaluate(`JSON.stringify(studio.cg.call("index_read", { index: studio.watch.index.index }).rows)`)) === "[[true,true]]", await alert());
+  await click("watch");
+  await fill("query-params", "[9007199254740993]");
+  await click("run-query");
+  check("parameters that are no object are refused", (await alert()).startsWith("the parameters must be a JSON object"), await alert());
+
+  // Answers that differ look different, as they are and in full.
+  const answer = async (id, text) => {
+    await language(id);
+    await fill("query-text", text);
+    await fill("query-params", "{}");
+    await click("run-query");
+    const named = await cells("#query");
+    await click("query-exact");
+    const exact = await cells("#query");
+    await click("query-exact");
+    return [named, exact].map((rows) => JSON.stringify(rows));
+  };
+  const literals = await answer("sparql", `SELECT ?value WHERE { VALUES ?value { "test"@en "test"@ja "test" "test"^^<urn:code> "0.50"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://clinic.example/onto#Lung> UNDEF } }`);
+  check("literals keep their language and datatype", literals[0] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^xsd:decimal'], ["Lung (Clinic)"], ["–"]]), literals[0]);
+  check("exact values are RDF terms in full", literals[1] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^<http://www.w3.org/2001/XMLSchema#decimal>'], ["<http://clinic.example/onto#Lung>"], ["UNDEF"]]), literals[1]);
+  const values = await answer("cypher", `RETURN 0.0001 AS rate, 0.0 AS zero, 9007199254740993 AS big, '"quoted" text' AS quoted, '"no node"@en' AS like, '' AS none, [9007199254740993, 0.25] AS list, null AS missing`);
+  check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
+  check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
 
   // The workflow through the page's own controls.
-  await evaluate(`location.hash = "#repair"`);
-  await until(`!document.getElementById("repair").hidden`, "the repair view");
+  await show("repair");
   await click("compute-repair");
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
+  await evaluate(`document.querySelectorAll("#repair details").forEach((d) => { d.open = true; })`);
+  await narrow("the repair with its derivations");
   await click("apply-repair");
   check("applying the repair commits, and the reasoner follows incrementally", /reasoner incremental/.test(await status()), await status());
-  await evaluate(`location.hash = "#curators"`);
-  await until(`!document.getElementById("curators").hidden`, "the curators view");
+  check("when the last control of a task is done with, the heading has the focus", (await focus()) === "H2 Repair", await focus());
+  await show("curators");
   for (const who of ["alice", "bob"]) {
     await click(`step-${who}-0`);
+    check(`after a step of ${who}, the next one has the focus`, (await focus()) === `step-${who}-1`, await focus());
     await click(`steps-${who}`);
   }
   check("both curators' scenarios commit", (await evaluate(`document.querySelectorAll("#curators .steps li.done").length`)) > 0 && !(await alert()), await alert());
@@ -67,6 +190,7 @@ await browserChecks(page, async (t) => {
   await evaluate(`document.getElementById("merge-from").value = "bob"; document.getElementById("merge-into").value = "main"`);
   await click("merge");
   check("bob's merge reports a conflict", /conflict/.test(await status()) && (await evaluate(`document.querySelectorAll("#curators tbody input[type=radio]").length`)) >= 2, await status());
+  await narrow("a merge conflict");
   await click("resolve");
   check("resolving merges", /Merge bob into main/.test(await status()), await status());
   check("the reasoner shows the semantic conflict of the merge", (await evaluate(`document.querySelector("#curators").textContent.includes("unsatisfiable")`)) === true);
@@ -74,26 +198,110 @@ await browserChecks(page, async (t) => {
   await evaluate(`document.getElementById("undo-version").value = ${JSON.stringify(undo)}`);
   await click("undo");
   check("undoing the axiom restores coherence", /^Undo: /.test(await status()) && (await evaluate(`document.querySelector("#kpis div:nth-child(4) dd").textContent.startsWith("0 ")`)), await status());
-  await evaluate(`location.hash = "#query"`);
-  await until(`!document.getElementById("query").hidden`, "the query view");
+  await show("query");
   check("SPARQL is available", (await evaluate(`!document.querySelector("#query input[value=sparql]").disabled`)) === true);
   await evaluate(`document.querySelector("#query input[value=sparql]").click()`);
   await until(`document.getElementById("run-query") !== null`, "the SPARQL view");
   await click("run-query");
   check("a SPARQL query runs on the viewed version", /rows? in/.test(await status()), await status());
-  await evaluate(`location.hash = "#export"`);
-  await until(`!document.getElementById("export").hidden`, "the export view");
+
+  // A watched query that fails on new data: the commit is shown, and the failure beside it.
+
+  const place = () => evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("main").version, watch: studio.watch?.version ?? null, commits: studio.order.length })`);
+  await language("cypher");
+  await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");
+  await fill("query-params", "{}");
+  await click("watch");
+  const before = await place();
+  await update("INSERT DATA { <urn:new> <urn:p> <urn:y> . }");
+  const after = await place();
+  check("the page shows an update that a watched query cannot follow", after.commits === before.commits + 1 && after.viewed === after.head && after.head !== before.head && after.watch === null && (await status()).startsWith(`SPARQL update → version ${after.head} on main`), `${JSON.stringify([before, after])} ${await status()}`);
+  check("and says that the watch ended there, and why", (await alert()).includes(`failed on version ${after.head}`) && /division by zero/.test(await alert()) && (await evaluate(`document.getElementById("watch-ended").textContent.includes("division by zero")`)), await alert());
+  await update("DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
+  check("the next edit goes through", (await place()).commits === after.commits + 1 && (await alert()) === "", await alert());
+  // Of several commits in one go, those before a failure stand and are shown.
+  await show("curators");
+  await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", remove: [["urn:no", "urn:p", "urn:no"]] }); location.hash = "#sources"`);
+  await show("curators");
+  const steps = await place();
+  await click("steps-alice");
+  const stands = await evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("alice").version, branch: document.getElementById("branch").value, commits: studio.order.length })`);
+  check("of several commits, those before a failure stand and are shown", stands.commits === steps.commits + 2 && stands.viewed === stands.head && stands.branch === "alice" && (await alert()) !== "", `${JSON.stringify([steps, stands])} ${await alert()}`);
+  await evaluate(`(() => { studio.m.scenario.alice.pop(); const s = document.getElementById("branch"); s.value = "main"; s.dispatchEvent(new Event("change")); })()`);
+  // Changing the language or the example lets go of the answer and its index; so does a failed export
+  // of the graph that it was to write.
+  await show("query");
+  const handles = () => evaluate(`JSON.stringify(studio.cg.call("handles"))`);
+  await language("cypher");
+  const idle = await handles();
+  for (let i = 0; i < 2; i++) {
+    await language("datalog");
+    await click("run-query");
+    await click("explain-0");
+    check("a Datalog answer explains its facts", (await evaluate(`document.querySelectorAll("#query .why li").length`)) > 1 && (await handles()) !== idle, await alert());
+    if (!i) await narrow("an explained Datalog answer");
+    if (i) await language("cypher");
+    else await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = 1; s.dispatchEvent(new Event("change")); })()`);
+    check(`${i ? "another language" : "another example"} lets go of it`, (await handles()) === idle, await handles());
+  }
+  await update("INSERT DATA { GRAPH <urn:example> { <urn:s> <urn:p> <urn:o> . } }");
+  await show("export");
+  const whole = await handles();
+  await evaluate(`document.getElementById("export-inferred").checked = true`);
+  await click("run-export");
+  check("a failed export leaves nothing behind", /named graphs/.test(await alert()) && (await handles()) === whole, `${await alert()} ${await handles()}`);
+  await evaluate(`document.getElementById("export-inferred").checked = false`);
+
+  await show("query");
+  await update("DELETE DATA { GRAPH <urn:example> { <urn:s> <urn:p> <urn:o> . } }");
+  await show("export");
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());
-  await evaluate(`location.hash = "#history"`);
-  await until(`!document.getElementById("history").hidden`, "the history view");
+  const figure = (label) => evaluate(`[...document.querySelectorAll("#export .stat")].find((s) => s.textContent.endsWith(${JSON.stringify(label)}))?.firstChild.textContent ?? ""`);
+  const figures = {};
+  for (const inferred of [false, true]) {
+    await evaluate(`document.getElementById("export-inferred").checked = ${inferred}`);
+    for (const format of ["turtle", "trig", "ntriples", "nquads"]) {
+      await evaluate(`document.getElementById("export-format").value = "${format}"`);
+      await click("run-export");
+      (figures[inferred] ??= new Set()).add(`${await figure("provenance annotations")} ${await figure("triples marked inferred")}`);
+    }
+  }
+  const expected = await evaluate(`(() => { const { version, reasoner } = studio.record(document.getElementById("version").value); const n = studio.alignmentOf(version).length.toLocaleString("en-US"); return [n + " 0", n + " " + reasoner.inferred.toLocaleString("en-US")]; })()`);
+  check("every format shows the same annotations", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
+  await show("history");
   const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
 
+  check("no control loses the focus", lost.length === 0, lost.join(", "));
   for (const view of views) {
-    await evaluate(`location.hash = "#${view}"`);
-    await until(`!document.getElementById(${JSON.stringify(view)}).hidden`, view);
+    await show(view);
     await t.audit(`accessible names in ${view}`);
+    const nameless = await evaluate(`[...document.querySelectorAll("#${view} :is(button, input, select, textarea)")].filter((e) => !e.id).map((e) => e.textContent || e.name)`);
+    check(`every control of ${view} can be found again`, nameless.length === 0, nameless.join(", "));
   }
+
+  // The width of a phone: whatever a view shows, the page does not scroll sideways, but wide tables do.
+  await click("diff");
+  await choose("version", await evaluate(`studio.order.find((v) => studio.record(v).reasoner.unsatisfiable > 0)`));
+  await show("reasoning");
+  while (await evaluate(`(() => { const b = document.querySelector("#reasoning button[aria-expanded=false]"); b?.click(); return Boolean(b); })()`));
+  check("the reasoner explains everything it finds wrong", (await evaluate(`document.querySelectorAll("#reasoning .wide > .why").length`)) > 2);
+  for (const view of views) {
+    await show(view);
+    await narrow(view);
+  }
+  check("no view is wider than a phone", wide.length === 0, wide.join("; "));
+  await show("sources");
+  const frame = () => evaluate(`(() => { const f = [...document.querySelectorAll("#sources .wide")].find((e) => e.textContent.startsWith("ShapeTargets")); return { stop: f?.tabIndex, role: f?.getAttribute("role") ?? null, name: f?.getAttribute("aria-label") ?? null, left: f?.scrollLeft }; })()`);
+  await t.sleep(100);
+  const roomy = await frame();
+  await t.emulate({ size: [360, 740] });
+  await t.sleep(100);
+  await evaluate(`document.querySelector("#sources [role=region]")?.focus()`);
+  const cramped = await frame();
+  await key("ArrowRight");
+  await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
+  check("a table wider than the screen is a stop for Tab that the arrow keys scroll", JSON.stringify([roomy, cramped]) === JSON.stringify([{ stop: -1, role: null, name: null, left: 0 }, { stop: 0, role: "region", name: "SHACL shapes", left: 0 }]), JSON.stringify([roomy, cramped]));
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
 });
