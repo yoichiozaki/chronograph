@@ -698,6 +698,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Opposite edges and loops are drawn apart, each with its weight beside it (#422).
   `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
   with its amounts (#389).
+  A cycle is drawn with the edge that closes it, which is all there is of a loop (#517).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

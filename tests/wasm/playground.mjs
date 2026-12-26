@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { template, visualize } from "../../site/playground/algorithms.js";
+import { pathEdges, template, visualize } from "../../site/playground/algorithms.js";
 import { float, Float64, load } from "../../site/playground/chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "../../site/playground/values.js";
@@ -311,6 +311,35 @@ check("every algorithm runs with the arguments that the page proposes, and its r
     assert.ok(runs, `${name} runs on none of the samples`);
   }
   cg.release([...new Set(samples.map((s) => s.snapshot))]);
+});
+check("a cycle is drawn with the edge that closes it, a path without one", () => {
+  const ring = [["a", "b", 1], ["b", "c", 1], ["c", "a", 1]];
+  const all = ['["a","b"]', '["b","c"]', '["c","a"]'];
+  for (const [directed, ids, edges, name, args, marked] of [
+    [true, "abc", ring, "simple_cycles", {}, all],
+    [false, "abc", ring, "simple_cycles", {}, ['["a","b"]', '["a","c"]', '["b","c"]']],
+    [false, "abcd", [...ring, ["c", "d", 1]], "cycle_basis", {}, ['["a","b"]', '["a","c"]', '["b","c"]']],
+    [false, "abcd", [...ring, ["c", "d", 1]], "minimum_cycle_basis", {}, ['["a","b"]', '["a","c"]', '["b","c"]']],
+    [true, "ab", [["a", "b", 1], ["b", "a", 1]], "simple_cycles", {}, ['["a","b"]', '["b","a"]']],
+    [true, "ab", [["a", "a", 1], ["a", "b", 1]], "simple_cycles", {}, ['["a","a"]']],
+    [false, "ab", [["a", "a", 1], ["a", "b", 1]], "simple_cycles", {}, ['["a","a"]']],
+    // These end where they begin already, or do not come back.
+    [false, "abc", ring, "traveling_salesman_problem", {}, ['["a","b"]', '["a","c"]', '["b","c"]']],
+    [false, "abc", ring, "christofides", {}, ['["a","b"]', '["a","c"]', '["b","c"]']],
+    [true, "abc", ring, "shortest_path", { source: "a", target: "c" }, all.slice(0, 2)],
+    [true, "abc", ring, "all_shortest_paths", { source: "b", target: "a" }, all.slice(1)],
+    [true, "abc", ring, "shortest_path", { source: "a", target: "a" }, []],
+    [true, "abc", ring, "hamiltonian_path", {}, null],
+  ]) {
+    const made = graph(directed, [...ids], edges);
+    const path = pathEdges(drawn(made, name, args).path, directed);
+    const label = `${name} ${JSON.stringify([args, edges])}`;
+    if (marked) assert.deepEqual([...path].sort(), marked, label);
+    else assert.equal(path.size, 2, label);
+    const present = new Set(edges.map(([u, v]) => edgeKey(u, v, directed)));
+    assert.ok([...path].every((key) => present.has(key)), label);
+    cg.release([made.snapshot]);
+  }
 });
 check("flows mark the edges they use, their direction and the amounts of every commodity", () => {
   const line = graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 5]]);

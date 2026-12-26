@@ -1,7 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, nodeValues, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
@@ -910,8 +910,7 @@ function render() {
   };
   const groupOf = new Map();
   if (marks.groups) marks.groups.forEach((g, i) => g.forEach((id) => groupOf.set(id, i)));
-  const pathEdges = new Set();
-  for (let i = 0; i + 1 < marks.path.length; i++) pathEdges.add(edgeKey(marks.path[i], marks.path[i + 1], m.directed));
+  const onPath = pathEdges(marks.path, m.directed);
   const radius = (id) => (values && values.has(id) ? 5 + 9 * Math.sqrt(norm(values.get(id))) : 8);
   if (!m.nodes.has(S.cursor)) S.cursor = S.selected.find((id) => m.nodes.has(id)) ?? m.nodes.keys().next().value ?? null;
   // Drawing anew must not take the focus from the node that has it.
@@ -942,7 +941,7 @@ function render() {
   for (const [key, e] of m.edges) {
     const classes = ["edge"];
     if (e.state) classes.push(e.state);
-    if (pathEdges.has(key) || (!m.directed && pathEdges.has(edgeKey(e.v, e.u, false)))) classes.push("path");
+    if (onPath.has(key)) classes.push("path");
     if (marks.edges.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
     const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);

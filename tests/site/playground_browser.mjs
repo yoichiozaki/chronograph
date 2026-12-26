@@ -472,6 +472,17 @@ await browserChecks(page, async (t) => {
   const table = await evaluate(`[all("#inspector tbody tr").map((r) => [...r.cells].map((c) => c.textContent).join("|")), all("#inspector ol li").map((e) => e.textContent.replace(/ in .*/, "")).join(), $("#inspector h4").textContent]`);
   check("the inspector lists them, with the history of the smallest weight", same(table, [['""|8|{"fare": 1}', 'air|40|{"ratio": 1.0}', 'rail|10|{"fare": 5}'], "absent → 1,1 → 10,10 → 7,7 → 8", "History of the smallest weight"]), JSON.stringify(table));
 
+  // --- A cycle is marked with the edge that closes it.
+  const cycle = (edges) => evaluate(`(async () => {
+    await act.open("cycle.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat(${JSON.stringify(edges)}.map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))));
+    $("#algorithm").value = "simple_cycles";
+    $("#algorithm-args").value = "{}";
+    $("#run-algorithm").click();
+    return [$("#algorithm-result").textContent, all("#canvas .edge.path").map((g) => g.dataset.edge).join(" "), all("#canvas .node.path").length];
+  })()`);
+  const [triangle, single] = [await cycle([["a", "b"], ["b", "c"], ["c", "a"]]), await cycle([["a", "a"], ["a", "b"]])];
+  check("a cycle is drawn closed, and a loop as the edge that it is", same(triangle, ['[["a", "b", "c"]]', '["a","b"] ["b","c"] ["c","a"]', 3]) && same(single, ['[["a"]]', '["a","a"]', 1]), JSON.stringify([triangle, single]));
+
   // --- Flows: complete arguments, and marks for what every commodity uses.
   const flow = (args) => evaluate(`(() => {
     const args = ${JSON.stringify(args ?? null)};
