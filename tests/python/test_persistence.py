@@ -13,6 +13,7 @@ import pkgutil
 import tempfile
 import typing
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -210,7 +211,7 @@ class Pickling(unittest.TestCase):
         x, y = (ontology.Correspondence(f"http://ex/{name}", "http://ex/Z", "=", 0.5) for name in "XY")
         repair = ontology.repair(a, b, [x, y])
         [removal] = repair.removed
-        natives = [getattr(obj, "_native") for obj in (*indexes[-3:], validator.shapes)]  # noqa: B009
+        natives = [obj._native for obj in (*indexes[-3:], validator.shapes)]
         native_module: Any = importlib.import_module("chronograph._native")
         return [
             *(s, cg.Graph(), cg.diff(s, edited.commit()), *indexes, validator.shapes),
@@ -231,15 +232,18 @@ class Pickling(unittest.TestCase):
             *(c("detail", 1) for c in classes() if issubclass(c, BaseException)),
         ]
 
-    def test_every_class_pickles_with_every_protocol_or_with_none(self) -> None:
-        """``dumps`` is the last chance to say that an object cannot be loaded again."""
-        objects = self.objects()
-        self.assertEqual({type(obj) for obj in objects}, classes() - ({cg.ArrowTables} if pa is None else set()))
-        refused = {type(index) for index in self.indexes()} | {
+    def unpicklable(self) -> set[type]:
+        """The classes whose objects nothing can make again."""
+        return {type(index) for index in self.indexes()} | {
             *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.GcReport, cg.RepositoryServer, cg.Transaction),
             *(algorithms.LinearProgramResult, algorithms.MulticommodityFlowResult, shacl.Shapes),
             *(c for c in classes() if c.__module__ == "chronograph._native"),
         }
+
+    def test_every_class_pickles_with_every_protocol_or_with_none(self) -> None:
+        """``dumps`` is the last chance to say that an object cannot be loaded again."""
+        objects, refused = self.objects(), self.unpicklable()
+        self.assertEqual({type(obj) for obj in objects}, classes() - ({cg.ArrowTables} if pa is None else set()))
         for obj in objects:
             name = type(obj).__name__
             for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
@@ -253,22 +257,55 @@ class Pickling(unittest.TestCase):
                         [back] = pickle.loads(pickle.dumps([obj], protocol))
                         self.assertEqual(content(back), content(obj))
 
-    def test_immutable_objects_copy_to_themselves(self) -> None:
-        s = sample()
+    def test_every_class_can_be_copied_unless_it_is_a_handle(self) -> None:
+        """An immutable object is its own copy, and plain data has equal ones, also in a container."""
+
+        def contained(obj: Any) -> Any:
+            return copy.deepcopy({"scenario": [obj]})["scenario"][0]
+
+        copiers: list[Callable[[Any], Any]] = [copy.copy, copy.deepcopy, contained]
+        handles = {cg.Graph, cg.RepositoryServer, cg.Transaction}
+        themselves = self.unpicklable() - handles | {cg.Snapshot, cg.Diff}
+        for obj in self.objects():
+            name = type(obj).__name__
+            if name.startswith("_"):  # a part of a wrapper, which does not copy it
+                continue
+            for copier in copiers:
+                with self.subTest(kind=name, copier=copier.__name__):
+                    if type(obj) in handles:
+                        self.assertRaises(TypeError, copier, obj)
+                    elif type(obj) in themselves:
+                        self.assertIs(copier(obj), obj)
+                    else:
+                        self.assertEqual(content(copier(obj)), content(obj))
+
+    def test_a_history_of_changes_can_be_copied(self) -> None:
+        """The four kinds of records of what changed between two versions are interchangeable."""
+        history = {type(new).__name__: [empty, new] for empty, new in self.feeds()}
+        self.assertEqual(len(history), 4)
+        for name, (empty, new) in history.items():
+            with self.subTest(name):
+                self.assertNotEqual(empty, new)
+        for copied in (copy.copy(history), copy.deepcopy(history)):
+            self.assertEqual(copied, history)
+        facts = {"r": [("http://ex/a",), ("http://ex/b",)]}
+        change, twin = history["DatalogChanges"][1], copy.deepcopy(history)["DatalogChanges"][1]
+        twin.added["r"].append(("http://ex/c",))
+        twin.removed.clear()
+        for record in (change, twin):
+            self.assertEqual((record.added, record.removed), (facts, {"r": []}))
+
+    def test_an_index_of_any_mode_and_policy_is_its_own_copy(self) -> None:
         built = self.indexes()
         # Every exported class that follows versions is an index.
         exported = {getattr(m, name) for m in (cg, ontology, shacl) for name in m.__all__}
         self.assertEqual({type(i) for i in built}, {c for c in exported if inspect.isclass(c) and hasattr(c, "at")})
         moved = [i.at(i.snapshot.branch().commit("next")) for i in built]
         dynamic = [i.with_policy("dynamic") for i in moved if hasattr(i, "with_policy")]
-        objects = [*built, *moved, *dynamic, s, cg.diff(s, s), shacl.validator(built[-2].snapshot, built[-1].shapes)]
-        objects += [built[-1].shapes, algorithms.linear_program([1], [([1], ">=", 1)])]
-        objects += [algorithms.multicommodity_flow(s, [("a", "b")])]
-        for obj in objects:
+        for obj in [*built, *moved, *dynamic]:
             with self.subTest(kind=type(obj).__name__, mode=getattr(obj, "mode", None)):
                 self.assertIs(copy.copy(obj), obj)
                 self.assertIs(copy.deepcopy(obj), obj)
-                self.assertIs(copy.deepcopy({"scenario": [obj]})["scenario"][0], obj)
 
 
 class Files(unittest.TestCase):

@@ -863,8 +863,9 @@ they did not fit in its work budget are not counted.
   such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol.
-- `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes and exact optimization
-  results return the same object (they are immutable), also inside a container.
+- `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
+  results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
+  are immutable), also inside a container.
 
 ## Repositories
 

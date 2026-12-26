@@ -331,6 +331,14 @@ impl PyDatalogChanges {
         Err(cannot_pickle(slf))
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self) -> String {
         let [added, removed] = [&self.inner.added, &self.inner.removed]
             .map(|m| m.values().map(Vec::len).sum::<usize>());

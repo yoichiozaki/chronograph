@@ -567,7 +567,8 @@ Versioned knowledge graphs, live queries and exact optimization
   name the public class, and `ontology.SKOS` is exported (#350).
 - **Python: pickles that nobody can read.** `pickle.dumps` of an index, a `CommitInfo`, a server or a
   transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
-  `TypeError` with every protocol now (#504).
+  `TypeError` with every protocol now (#504). `copy.copy` and `copy.deepcopy` take a `CommitInfo`,
+  which is immutable and its own copy (#524).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain

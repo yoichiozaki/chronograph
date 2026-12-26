@@ -90,6 +90,14 @@ impl PyCommitInfo {
         Err(cannot_pickle(slf))
     }
 
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let message = PyString::new(py, &self.message).repr()?;
         let id = |id: &Option<String>| match id {
@@ -153,6 +161,14 @@ impl PyGcReport {
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
         Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
     }
 
     fn __repr__(&self) -> String {
