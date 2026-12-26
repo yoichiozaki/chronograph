@@ -1208,7 +1208,9 @@ An `int` parameter such as a size, a limit, a seed or a timestamp also takes an 
 takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. A
 `float` parameter takes one whose type has `__float__` or else `__index__`. An attribute of the object
 with such a name does not count. The numbers in a graph, a query or a program (weights, attribute
-values, parameters, facts) must be `int` or `float` objects themselves.
+values, parameters, facts) must be `int` or `float` objects themselves. An instance of a subclass of
+`int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
+overrides are not asked.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|

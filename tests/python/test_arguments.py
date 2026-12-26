@@ -637,10 +637,12 @@ class Arguments(unittest.TestCase):
         int where Python asks for it, too."""
         called: list[str] = []
         own_int, own_float = overriding(int, called, "__float__"), overriding(float, called)
+        own_decimal = overriding(decimal.Decimal, called)
+        any_numbers = [own_int(1), own_int(-(10**700)), own_float(0.5), own_decimal("0.5")]
         numbers: dict[str, list[object]] = {
             "int": [own_int(1), own_int(2**64), own_int(-1), own_int(2**200)],
             "float": [own_float(0.5), own_int(1), own_int(10**400)],
-            **{union: [own_int(1), own_int(2**200), own_float(0.5)] for union in VALUES - {"NativeValue", "Param"}},
+            **{union: any_numbers for union in VALUES},
         }
         found: dict[str, int] = dict.fromkeys(numbers, 0)
         for call in calls():

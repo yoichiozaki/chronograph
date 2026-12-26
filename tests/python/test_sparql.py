@@ -75,6 +75,7 @@ from xml.etree import ElementTree
 
 import chronograph as cg
 from chronograph import rdf, sparql
+from test_arguments import overriding
 
 try:
     import rdflib
@@ -215,7 +216,8 @@ class Queries(unittest.TestCase):
     def test_a_parameter_may_have_any_number_of_digits(self) -> None:
         n = 10**5000  # more digits than Python converts by default
         s = rdf.parse(f"<{EX}a> <{EX}size> 1{'0' * 5000} . <{EX}b> <{EX}size> -1{'0' * 5000} .", "turtle")
-        for value, who in ((n, "a"), (-n, "b")):
+        own = overriding(int, [])
+        for value, who in ((n, "a"), (-n, "b"), (own(n), "a"), (own(-n), "b")):
             for text in (f"SELECT * {{ ?who <{EX}size> ?n }}", f"SELECT * {{ ?who <{EX}size> ?m FILTER(?m = ?n) }}"):
                 with self.subTest(who=who, text=text):
                     found = sparql.query(s, text, {"n": value})
