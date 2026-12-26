@@ -65,6 +65,7 @@ QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
 QUERY_STORE = "crates/chronograph-core/src/query/store.rs"
 QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
+QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
@@ -403,6 +404,13 @@ MUTATIONS = [
         "            if !self.id_taken(&id) {",
         "            if true || !self.id_taken(&id) {",
         "execute_generated_ids_skip_taken_ones",
+    ),
+    Mutation(
+        "an aggregate in ORDER BY reads the column that hides its variable",
+        QUERY_EVAL,
+        "                aliases: None,\n                ..*scope\n",
+        "                ..*scope\n",
+        "query_columns_do_not_hide_variables_from_aggregates",
     ),
     Mutation(
         "a statement may nest deeper than the stack is sure to hold",

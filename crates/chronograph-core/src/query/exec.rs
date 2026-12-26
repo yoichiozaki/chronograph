@@ -13,8 +13,8 @@ use std::ops::Range;
 
 use super::QueryResult;
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, mentioned, missing_param, no_aggregates, parts,
-    to_columns, ungrouped,
+    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
+    no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Scope};
 use super::matcher::{ClausePlan, Condition, Matcher, Step};
@@ -26,7 +26,7 @@ use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, SnapshotView};
 use crate::attrs::{Attrs, Value};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 pub(crate) type Row = Vec<Option<V>>;
@@ -73,16 +73,44 @@ impl Layout {
 pub(crate) struct Names<'n> {
     pub(crate) rows: &'n Layout,
     pub(crate) columns: &'n [(Expr, String)],
+    /// Whether the expression is an argument of an aggregate: that goes through the rows before
+    /// the projection, which have no columns.
+    aggregated: bool,
 }
 
 impl<'n> Names<'n> {
     /// The variables of `rows` alone.
     pub(crate) fn of(rows: &'n Layout) -> Self {
-        Names { rows, columns: &[] }
+        Names::after(rows, &[])
+    }
+
+    /// The columns of a projection of `rows`, and the variables of `rows`.
+    fn after(rows: &'n Layout, columns: &'n [(Expr, String)]) -> Self {
+        Names {
+            rows,
+            columns,
+            aggregated: false,
+        }
+    }
+
+    fn is_column(&self, name: &str) -> bool {
+        self.columns.iter().any(|(_, c)| c == name)
     }
 
     fn has(&self, name: &str) -> bool {
-        self.rows.has(name) || self.columns.iter().any(|(_, c)| c == name)
+        self.rows.has(name) || !self.aggregated && self.is_column(name)
+    }
+
+    /// The error for `name`, which is not among them.
+    fn unknown(&self, name: &str) -> Error {
+        if self.is_column(name) {
+            err(format!(
+                "unknown variable `{name}`: an aggregate in ORDER BY reads the rows before the \
+                 projection, which have no column `{name}`; aggregate the column's expression"
+            ))
+        } else {
+            err(format!("unknown variable `{name}`"))
+        }
     }
 }
 
@@ -526,9 +554,14 @@ impl<'q> Planner<'q, '_> {
     ) -> Result<()> {
         let known = |v: &str| locals.contains(&v) || visible.has(v);
         match e {
-            Expr::Var(v) if !known(v) => Err(err(format!("unknown variable `{v}`"))),
+            Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
             Expr::Exists(k) => self.note_subquery(*k, &known),
             _ => {
+                let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
+                let visible = Names {
+                    aggregated: visible.aggregated || aggregate,
+                    ..visible
+                };
                 for (var, x) in parts(e) {
                     locals.extend(var);
                     self.check_within(x, visible, locals)?;
@@ -564,7 +597,7 @@ impl<'q> Planner<'q, '_> {
             return Err(err("aggregates are not allowed in WHERE"));
         }
         if let Expr::Var(v) = e
-            && !visible.columns.iter().any(|(_, c)| c == v)
+            && !visible.is_column(v)
             && let Some(Some(kind)) = seg.kinds.get(v)
         {
             return Err(err(format!("WHERE needs a boolean, and `{v}` is a {kind}")));
@@ -711,10 +744,7 @@ impl<'q> Planner<'q, '_> {
             }
         }
         // What `ORDER BY` and `WHERE` read: the columns, and the variables before the projection.
-        let visible = Names {
-            rows: layout,
-            columns: &items,
-        };
+        let visible = Names::after(layout, &items);
         let projected = aggregating || p.distinct;
         let after = || {
             if aggregating {

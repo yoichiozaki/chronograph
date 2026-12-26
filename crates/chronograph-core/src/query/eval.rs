@@ -868,7 +868,13 @@ impl<'a, G: GraphView> Cx<'a, G> {
         }
         let mut values = Vec::with_capacity(rows.len());
         for row in rows {
-            let inner = Scope { row, ..*scope };
+            // The rows before the projection, without its columns: one of the same name does not
+            // hide a variable here, as it does in the rest of an ORDER BY.
+            let inner = Scope {
+                row,
+                aliases: None,
+                ..*scope
+            };
             let v = self.eval(&args[0], &inner, None)?;
             if !matches!(v, V::Null) {
                 values.push(v);

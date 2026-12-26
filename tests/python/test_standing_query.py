@@ -30,6 +30,7 @@ QUERIES = [
     "MATCH (a)--(b) WHERE a.k > 0 RETURN count(*) AS n, min(b.k) AS low, avg(a.k) AS mean",
     "MATCH (a) MATCH (a)-->(b) WHERE degree(b) > 1 RETURN a, labels(a) AS l, b",
     "MATCH (a) OPTIONAL MATCH (a)-->(b:A) RETURN a, b",
+    "MATCH (a)-->(b) RETURN b AS a, count(*) AS n ORDER BY sum(a.k), id(a) LIMIT 2",
 ]
 
 

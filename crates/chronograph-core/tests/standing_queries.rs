@@ -227,7 +227,19 @@ impl QueryGen {
                 items.push(self.plain_item());
             }
         }
-        let columns: Vec<String> = (0..items.len()).map(|i| format!("c{i}")).collect();
+        // Some columns take the name of a variable, which they hide from ORDER BY.
+        let mut columns: Vec<String> = Vec::new();
+        for i in 0..items.len() {
+            let hidden = if self.rng.chance(if aggregating { 50 } else { 75 }) {
+                None
+            } else if self.rng.chance(70) {
+                self.node_var()
+            } else {
+                self.rel_var()
+            };
+            let name = hidden.filter(|v| !columns.contains(v));
+            columns.push(name.unwrap_or_else(|| format!("c{i}")));
+        }
         let body: Vec<String> = items
             .iter()
             .zip(&columns)
@@ -238,12 +250,21 @@ impl QueryGen {
             if distinct { "DISTINCT " } else { "" },
             body.join(", ")
         );
-        if self.rng.chance(45) {
+        if self.rng.chance(if aggregating { 70 } else { 45 }) {
             let keys: Vec<String> = (0..1 + self.rng.below(2))
                 .map(|_| {
                     let c = &columns[self.rng.below(columns.len() as u64) as usize];
+                    let key = match self.rng.below(10) {
+                        // Aggregates read the rows of the group, everything else the columns
+                        // first and then, without groups, the row.
+                        0..=3 if aggregating => self.aggregate(),
+                        0..=2 if !distinct => self.plain_item(),
+                        4 => format!("{c} = {c}"),
+                        5 => format!("{c}.k"),
+                        _ => c.clone(),
+                    };
                     let dir = if self.rng.chance(40) { " DESC" } else { "" };
-                    format!("{c}{dir}")
+                    format!("{key}{dir}")
                 })
                 .collect();
             write!(text, " ORDER BY {}", keys.join(", ")).unwrap();
@@ -666,7 +687,7 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
     let cases = std::env::var("CHRONOGRAPH_STANDING_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(120);
+        .unwrap_or(300);
     let seed = std::env::var("CHRONOGRAPH_PROPTEST_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -877,6 +898,48 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
         assert!(why.contains(construct), "{text}: {why}");
         assert_fresh(&next);
     }
+}
+
+/// A page ordered by an aggregate, with a column that has the name of the variable it reads.
+#[test]
+fn a_column_does_not_hide_a_variable_from_an_aggregate() {
+    let mut g = Graph::directed();
+    for (id, v) in [("a", 1), ("b", 2)] {
+        g.add_node_with_attrs(id, [("v", Value::from(v))]).unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "a", 1)]).unwrap();
+    let base = g.commit("");
+    g.set_node_attr("a", "v", 3).unwrap();
+    let next = g.commit("");
+    // Each node with the value of the other one: b has 1 and later 3, a has 2.
+    for key in ["sum(n.v)", "min(n.v)", "avg(n.v)", "collect(n.v)"] {
+        for column in ["n", "x"] {
+            let text = format!(
+                "MATCH (n)-->(m) RETURN m AS {column}, count(*) AS c ORDER BY {key} LIMIT 1"
+            );
+            for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+                let sq = standing(&base, &text, policy);
+                assert!(sq.is_maintained());
+                assert_eq!(rows(&sq), [[Value::from("b"), Value::Int(1)]], "{text}");
+                assert_fresh(&sq);
+                let moved = sq.at(&next).unwrap();
+                assert_eq!(rows(&moved), [[Value::from("a"), Value::Int(1)]], "{text}");
+                assert_fresh(&moved);
+                let changes = sq.changes(&moved).unwrap();
+                assert_eq!((changes.added, changes.removed), (rows(&moved), rows(&sq)));
+            }
+        }
+    }
+    // The column is a number: that is no error for the aggregate, in either evaluation.
+    let text = "MATCH (n) RETURN n.v AS n, count(*) AS c ORDER BY count(n.v), n";
+    let sq = standing(&base, text, UpdatePolicy::Dynamic);
+    assert_fresh(&sq);
+    assert_fresh(&sq.at(&next).unwrap());
+    // Outside the aggregate it is one, in both.
+    let text = "MATCH (n) RETURN n.v AS n, count(*) AS c ORDER BY n.w";
+    let fresh = query(&base, text, &no_params()).unwrap_err();
+    let built = StandingQuery::build(&base, text, &no_params()).unwrap_err();
+    assert!(same_error(&fresh, &built), "{built}");
 }
 
 /// The standing matcher recurses once per step of the patterns, so longer ones are evaluated like

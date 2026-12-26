@@ -279,6 +279,10 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - An aggregate in `ORDER BY` reads the rows before the projection, in `query` as in standing
+    queries: `RETURN m AS n, count(*) ORDER BY sum(n.v)` read the column `n` in `query` and the
+    variable `n` in a standing query, so that pages differed. A name that only a column has is an
+    unknown variable there.
   - `EXISTS { ... }` and pattern predicates inside a list comprehension or a quantifier read its
     variable: `[x IN ns WHERE EXISTS { MATCH (x)-->() }]` tested whether any node of the graph has
     a successor instead of `x`. A bare pattern is allowed in the `WHERE` of both, too.

@@ -68,7 +68,10 @@ rows of the clauses before it, starting from one empty row.
   removes duplicate rows. `ORDER BY` may use the column names and the variables of the row;
   after aggregation or `DISTINCT` only the columns are left, so it may use the column names,
   expressions equal to `RETURN` items (`RETURN DISTINCT n ORDER BY n.pop`) and, after
-  aggregation, aggregates. `SKIP` and `LIMIT` take nonnegative integers (literals or parameters;
+  aggregation, aggregates. A column hides a variable of the same name, except inside an
+  aggregate: that goes through the rows of the group as they were before the projection, so in
+  `RETURN m AS n, count(*) ORDER BY sum(n.pop)` it reads the variable `n`, and it cannot read
+  columns. `SKIP` and `LIMIT` take nonnegative integers (literals or parameters;
   like variable-length bounds they are 64-bit on every platform, WebAssembly included). Without
   `MATCH`, `RETURN` evaluates once (`RETURN 1 + 2`).
 - `UNION` concatenates the rows of queries that return the same columns in the same order and

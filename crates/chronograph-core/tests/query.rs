@@ -1434,6 +1434,79 @@ fn multigraph_relationships_are_projected_edges() {
     );
 }
 
+/// An aggregate in ORDER BY goes through the rows of its group, so that what the columns are
+/// called does not matter: brute force, and the same queries with other names.
+#[test]
+fn aggregates_in_order_by_read_the_rows_before_the_projection() {
+    for seed in 0..60 {
+        let base = random_graph(2_000 + seed);
+        let mut g = base.branch();
+        let mut rng = Rng::new(seed);
+        let mut values = BTreeMap::new();
+        for id in base.nodes() {
+            let v = rng.below(5) as i64;
+            g.set_node_attr(&id, "v", v).unwrap();
+            values.insert(id.to_string(), v);
+        }
+        let snap = g.commit("");
+        // The sum of the predecessors' values, for each node that has any.
+        let mut sums: BTreeMap<String, i64> = BTreeMap::new();
+        for (a, b, _) in arcs(&snap) {
+            *sums.entry(b).or_default() += values[&a];
+        }
+        let mut order: Vec<(i64, String)> = sums.into_iter().map(|(b, x)| (x, b)).collect();
+        order.sort();
+        let expected: Vec<Vec<Value>> = order.iter().map(|(_, b)| vec![s(b)]).collect();
+        for text in [
+            "MATCH (n)-->(m) WITH m AS n, count(*) AS c ORDER BY sum(n.v), id(n) RETURN n",
+            "MATCH (n)-->(m) WITH m AS x, count(*) AS c ORDER BY sum(n.v), id(x) RETURN x",
+            "MATCH (n)-->(m) WITH m AS n, sum(n.v) AS c ORDER BY sum(n.v), id(n) RETURN n",
+        ] {
+            assert_eq!(run(&snap, text).rows, expected, "seed {seed}: {text}");
+        }
+        // Every aggregate; a column of the same name with values of another type.
+        for key in [
+            "count(n.v)",
+            "sum(n.v)",
+            "avg(n.v)",
+            "min(n.v)",
+            "max(n)",
+            "collect(n.v)",
+            "count(DISTINCT n.v)",
+            "sum(CASE WHEN EXISTS { MATCH (n)-->() } THEN 1 ELSE 0 END)",
+            "sum(size([m IN [1, 2, 3] WHERE m > n.v]))",
+            "count(*) * 10 + sum(n.v)",
+        ] {
+            let ask = |column: &str| {
+                let text = format!(
+                    "MATCH (n)-->(m) RETURN id(m) AS {column}, count(*) AS c \
+                     ORDER BY {key} DESC, {column} SKIP 1 LIMIT 3"
+                );
+                run(&snap, &text).rows
+            };
+            assert_eq!(ask("n"), ask("other"), "seed {seed}: {key}");
+        }
+    }
+    // Outside aggregates, a column hides the variable.
+    let mut g = Graph::directed();
+    for (id, v) in [("a", 1), ("b", 2)] {
+        g.add_node_with_attrs(id, [("v", Value::Int(v))]).unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "a", 1)]).unwrap();
+    let snap = g.commit("");
+    let first = |key: &str| {
+        let text = format!("MATCH (n)-->(m) RETURN m AS n, count(*) AS c ORDER BY {key} LIMIT 1");
+        run(&snap, &text).rows[0][0].clone()
+    };
+    assert_eq!((first("n.v"), first("sum(n.v)")), (s("a"), s("b")));
+    // A column that is no variable of the rows is unknown to an aggregate, with or without rows.
+    for snap in [&snap, &Graph::directed().commit("")] {
+        let text = "MATCH (n) RETURN n.v AS k, count(*) AS c ORDER BY sum(k)";
+        let e = query(snap, text, &BTreeMap::new()).unwrap_err().to_string();
+        assert!(e.contains("which have no column `k`"), "{e}");
+    }
+}
+
 /// A subquery inside a comprehension or quantifier reads its variable: the same tests as for the
 /// variable of a row, and as brute force on the arcs.
 #[test]

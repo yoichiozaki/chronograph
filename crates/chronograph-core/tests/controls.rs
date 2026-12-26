@@ -877,6 +877,25 @@ fn query_variable_length_reaches_the_maximum() {
     assert_eq!(r.rows, [vec![chronograph_core::Value::Int(3)]]);
 }
 
+/// An aggregate in ORDER BY goes through the rows before the projection: a column with the name
+/// of a variable does not hide it there.
+#[test]
+fn query_columns_do_not_hide_variables_from_aggregates() {
+    let mut g = Graph::directed();
+    for (id, v) in [("a", 1), ("b", 2)] {
+        g.add_node_with_attrs(id, [("v", chronograph_core::Value::Int(v))])
+            .unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "a", 1)]).unwrap();
+    let r = chronograph_core::query(
+        &g.commit(""),
+        "MATCH (n)-->(m) RETURN m AS n, count(*) AS c ORDER BY sum(n.v) LIMIT 1",
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(r.rows[0][0], "b".into());
+}
+
 /// Text that nests deeper than 128 levels is refused before anything recurses into it.
 #[test]
 fn query_nesting_is_limited() {
