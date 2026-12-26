@@ -71,6 +71,13 @@ pub(crate) enum Bucket {
 // The chunked layout fits beside the array pointer's niche, so node entries keep their size.
 const _: () = assert!(std::mem::size_of::<Bucket>() == std::mem::size_of::<Arc<[Adj]>>());
 
+/// A place in a bucket to go on from, for readers that cannot keep a borrow (see [`Bucket::next`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Place {
+    block: usize,
+    entry: usize,
+}
+
 /// One change to a bucket entry (see [`Bucket::apply`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BucketOp {
@@ -166,6 +173,23 @@ impl Bucket {
                 rest: b.get(1..).unwrap_or_default(),
                 len: self.len(),
             },
+        }
+    }
+
+    /// The entry at `place`, which then is behind it; `None` at the end.
+    pub(crate) fn next(&self, place: &mut Place) -> Option<Adj> {
+        loop {
+            let entries = match self {
+                Bucket::Flat(a) if place.block == 0 => a,
+                Bucket::Flat(_) => return None,
+                Bucket::Chunked(blocks) => &blocks.get(place.block)?.entries,
+            };
+            if let Some(a) = entries.get(place.entry) {
+                place.entry += 1;
+                return Some(*a);
+            }
+            place.block += 1;
+            place.entry = 0;
         }
     }
 

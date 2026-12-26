@@ -88,15 +88,7 @@ EX = "http://example.org/"
 XSD = rdf.XSD
 RESULTS = "{http://www.w3.org/2005/sparql-results#}"
 UTC = datetime.UTC
-W3C = (
-    pathlib.Path(__file__).resolve().parents[2]
-    / "crates"
-    / "chronograph-core"
-    / "tests"
-    / "data"
-    / "w3c-sparql"
-    / "sparql11"
-)
+W3C = pathlib.Path(__file__).resolve().parents[2] / "crates" / "chronograph-core" / "tests" / "data" / "w3c-sparql"
 
 DATA = f"""
 @prefix : <{EX}> .
@@ -363,6 +355,52 @@ class Queries(unittest.TestCase):
             control.to_xml()
         self.assertEqual(control.to_csv(), "x\r\nbell\x07\r\n")
 
+    def test_formats_hold_triple_terms(self) -> None:
+        inner = rdf.triple_term("_:b", EX + "a,b", rdf.literal('say "hi"', language="en", direction="ltr"))
+        terms = [
+            rdf.triple_term(EX + "s", EX + "p", EX + "o"),
+            rdf.triple_term(EX + "s", EX + "p", rdf.literal(7)),
+            inner,
+            rdf.triple_term(EX + "s", EX + "p", inner),
+        ]
+        rows = sparql.Solutions(("t",), tuple((t,) for t in terms))
+
+        def of_json(t: dict[str, Any]) -> str:
+            v = t["value"]
+            if t["type"] == "triple":
+                self.assertEqual(set(v), {"subject", "predicate", "object"})
+                return rdf.triple_term(of_json(v["subject"]), of_json(v["predicate"]), of_json(v["object"]))
+            if t["type"] == "literal":
+                return rdf.literal(
+                    v, language=t.get("xml:lang"), direction=t.get("its:dir"), datatype=t.get("datatype")
+                )
+            return {"uri": "", "bnode": "_:"}[t["type"]] + str(v)
+
+        self.assertEqual([of_json(b["t"]) for b in json.loads(rows.to_json())["results"]["bindings"]], terms)
+
+        def of_xml(e: ElementTree.Element) -> str:
+            kind = e.tag.removeprefix(RESULTS)
+            if kind == "triple":
+                self.assertEqual([part.tag.removeprefix(RESULTS) for part in e], ["subject", "predicate", "object"])
+                return rdf.triple_term(*(of_xml(part[0]) for part in e))
+            if kind == "literal":
+                language = e.get("{http://www.w3.org/XML/1998/namespace}lang")
+                direction: Any = e.get("{http://www.w3.org/2005/11/its}dir")
+                return rdf.literal(e.text or "", language=language, direction=direction, datatype=e.get("datatype"))
+            return {"uri": "", "bnode": "_:"}[kind] + (e.text or "")
+
+        bindings = ElementTree.fromstring(rows.to_xml()).iter(RESULTS + "binding")
+        self.assertEqual([of_xml(b[0]) for b in bindings], terms)
+        self.assertEqual(rows.to_tsv(), "?t\n" + "".join(f"{t}\n" for t in terms))
+        # CSV: the parts are fields themselves, with the literal always in quotation marks.
+        fields = [
+            f"<<( {EX}s {EX}p {EX}o )>>",
+            f'<<( {EX}s {EX}p "7" )>>',
+            f'<<( _:b "{EX}a,b" "say ""hi""" )>>',
+            f'<<( {EX}s {EX}p <<( _:b "{EX}a,b" "say ""hi""" )>> )>>',
+        ]
+        self.assertEqual([row[0] for row in csv.reader(io.StringIO(rows.to_csv(), newline=""))], ["t", *fields])
+
     @unittest.skipIf(rdflib is None, "rdflib is not installed")
     def test_rdflib_reads_the_formats(self) -> None:
         s = _snapshot()
@@ -425,6 +463,54 @@ class Queries(unittest.TestCase):
         self.assertEqual(source, EX + "survey")
         self.assertEqual(rdf.term(triple or "").kind, "triple")
         self.assertIn(f"{reifier} <{rdf.RDF}reifies> {triple} .", rdf.serialize(s, "ntriples"))
+
+    def test_triple_terms_are_matched_built_and_taken_apart(self) -> None:
+        data = f"""PREFIX : <{EX}>
+            :a :p :b {{| :source :survey ; :confidence 0.5 |}} . :a :p :c .
+            :r :says <<( :a :p <<( :b :q "hi"@en--ltr )>> )>> ."""
+        s = rdf.parse(data, "turtle")
+        prologue = f"PREFIX : <{EX}> PREFIX rdf: <{rdf.RDF}> "
+        annotated = (EX + "a", EX + "p", EX + "b", EX + "survey")
+        for pattern in (
+            "?r rdf:reifies <<( ?s ?p ?o )>> ; :source ?source",
+            "<< ?s ?p ?o >> :source ?source",
+            "?s ?p ?o {| :source ?source |}",
+            "?s ?p ?o ~ ?r {| :confidence ?c |} . ?r :source ?source FILTER(?c < 1)",
+            "?r rdf:reifies ?t ; :source ?source "
+            "BIND(SUBJECT(?t) AS ?s) BIND(PREDICATE(?t) AS ?p) BIND(OBJECT(?t) AS ?o)",
+            "?s ?p ?o BIND(TRIPLE(?s, ?p, ?o) AS ?t) ?r rdf:reifies ?t ; :source ?source",
+        ):
+            with self.subTest(pattern):
+                rows = sparql.query(s, f"{prologue} SELECT ?s ?p ?o ?source {{ {pattern} }}")
+                self.assertEqual(_solutions(rows).rows, (annotated,))
+        # A triple term inside another one, and the language and direction of a string.
+        inner = rdf.triple_term(EX + "b", EX + "q", rdf.literal("hi", language="en", direction="ltr"))
+        nested = f"""{prologue}
+            SELECT ?o (LANG(?x) AS ?lang) (LANGDIR(?x) AS ?dir) (STRLANGDIR("a", "ar", "rtl") AS ?new)
+            {{ :r :says <<( :a ?p ?o )>> , <<( ?s ?p <<( ?b ?q ?x )>> )>> FILTER(isTRIPLE(?o) && hasLANGDIR(?x)) }}"""
+        new = rdf.literal("a", language="ar", direction="rtl")
+        self.assertEqual(
+            _solutions(sparql.query(s, nested)).rows, ((inner, rdf.literal("en"), rdf.literal("ltr"), new),)
+        )
+        # A triple term as the value of a parameter.
+        said = sparql.query(s, "SELECT ?who { ?who ?p <<( ?s ?q ?inner )>> }", {"inner": inner})
+        self.assertEqual(_solutions(said).column("who"), [EX + "r"])
+        # Templates: a graph of statements, and an update that adds to an annotation.
+        graph = sparql.query(s, f"{prologue} CONSTRUCT {{ << ?s ?p ?o >> :in :here }} WHERE {{ ?s :p ?o . ?s ?p ?o }}")
+        assert isinstance(graph, sparql.Triples)
+        expected = rdf.parse(f"{prologue} << :a :p :b >> :in :here . << :a :p :c >> :in :here .", "turtle")
+        self.assertEqual(graph.to_snapshot().content_digest(), expected.content_digest())
+        g = s.branch()
+        update = f"""{prologue} INSERT {{ ?s ?p ?o ~ ?r {{| :checked true |}} }}
+            WHERE {{ ?s ?p ?o ~ ?r {{| :source :survey |}} }}"""
+        self.assertEqual(sparql.update(g, update).inserted, 1)
+        expected = rdf.parse(data.replace("0.5", "0.5 ; :checked true"), "turtle")
+        self.assertEqual(g.commit("checked").content_digest(), expected.content_digest())
+        # An error inside one has a position.
+        text = f"SELECT ?s {{ ?r <{rdf.RDF}reifies> <<( ?s ?p )>> }}"
+        with self.assertRaises(cg.QuerySyntaxError) as caught:
+            sparql.query(s, text)
+        self.assertEqual(caught.exception.position, text.index(")>>"))
 
     def test_now_rand_and_uuid_are_options(self) -> None:
         s = _snapshot()
@@ -973,6 +1059,118 @@ def gen_update(rng: random.Random) -> str:
     return " ;\n".join(ops) or f"INSERT DATA {{ {gen_ground(rng, True)} }}"
 
 
+TERMS = "urn:triple-terms"
+
+
+def gen_statements(rng: random.Random) -> str:
+    """Triples about triples: reifiers of triples, asserted or not, with triples of their own, and
+    triple terms in triple terms."""
+
+    def node() -> str:
+        return rng.choice([f"<{EX}n0>", f"<{EX}n1>", "_:b0", "_:b1"])
+
+    def value(depth: int) -> str:
+        if depth and rng.random() < 0.3:
+            return f"<<( {triple(depth - 1)} )>>"
+        return rng.choice([node(), '"a"', "1", '"x"@en'])
+
+    def triple(depth: int) -> str:
+        return f"{node()} {rng.choice(P[:2])} {value(depth)}"
+
+    lines = []
+    for i in range(rng.randint(3, 9)):
+        t = triple(2)
+        if rng.random() < 0.7:
+            lines.append(f"{t} .\n")
+        if rng.random() < 0.6:
+            r = rng.choice([node(), f"_:r{i}"])
+            lines.append(f"{r} <{rdf.RDF}reifies> <<( {t} )>> .\n")
+            lines += [f"{r} {rng.choice(P)} {value(1)} .\n" for _ in range(rng.randint(0, 2))]
+    return "".join(lines) or f"<{EX}n0> {P[0]} <{EX}n1> .\n"
+
+
+Triples = list[tuple[str, str, str]]
+
+
+class Reifications:
+    """Queries with triple terms that ``triples`` match (most of them), and the same for rdflib: a variable
+    for every triple term, whose parts are in the graph ``urn:triple-terms``."""
+
+    def __init__(self, rng: random.Random, triples: Triples) -> None:
+        self.rng, self.triples = rng, triples
+        self.names: dict[str, str] = {}
+        self.new = itertools.count()
+
+    def value(self, node_id: str, parts: list[str]) -> tuple[str, str]:
+        """A term of the data, or what matches it."""
+        t = rdf.term(node_id)
+        if t.kind == "triple" and self.rng.random() < 0.8:
+            text, _, variable = self.reified((str(t.subject), str(t.predicate), str(t.object)), parts)
+            return f"<<( {text} )>>", variable
+        if t.kind in ("iri", "literal") and self.rng.random() < 0.3:
+            text = f"<{node_id}>" if t.kind == "iri" else node_id
+        elif self.rng.random() < 0.1:
+            text = self.rng.choice(VARS)
+        else:
+            text = self.names.setdefault(node_id, VARS[len(self.names) % len(VARS)])
+        return text, text
+
+    def predicate(self, iri: str) -> str:
+        return self.rng.choice([f"<{iri}>", f"<{iri}>", "?p", "?q"])
+
+    def reified(self, triple: tuple[str, str, str], parts: list[str]) -> tuple[str, str, str]:
+        """A triple in both forms, and the variable for its triple term."""
+        s, p, (o, v) = self.value(triple[0], parts)[0], self.predicate(triple[1]), self.value(triple[2], parts)
+        term = f"?t{next(self.new)}"
+        parts.append(f"{term} <urn:s> {s} ; <urn:p> {p} ; <urn:o> {v} .")
+        return f"{s} {p} {o}", f"{s} {p} {v}", term
+
+    def statement(self) -> tuple[str, str]:
+        """A statement of SPARQL 1.2, and the triple patterns that it stands for."""
+        parts: list[str] = []
+        k = self.rng.random()
+        reified = [t for t in self.triples if t[1] == rdf.RDF + "reifies"]
+        if k < 0.3 or not reified:
+            s, p, o = self.rng.choice(self.triples)
+            s, p, (o, v) = self.value(s, [])[0], self.predicate(p), self.value(o, parts)
+            ours, theirs = f"{s} {p} {o} .", f"{s} {p} {v} ."
+        else:
+            reifier, _, term_id = self.rng.choice(reified)
+            t = rdf.term(term_id)
+            text, triple, term = self.reified((str(t.subject), str(t.predicate), str(t.object)), parts)
+            name, r = "", f"?r{next(self.new)}"
+            if self.rng.random() < 0.5:
+                r = self.value(reifier, [])[0]
+                name = f"~ {r}"
+            _, p, o = self.rng.choice([t for t in self.triples if t[0] == reifier])
+            p, (o, v) = self.predicate(p), self.value(o, parts)
+            theirs = f"{r} <{rdf.RDF}reifies> {term} . {r} {p} {v} ."
+            if k < 0.65:
+                ours = f"<< {text} {name} >> {p} {o} ."
+            else:
+                ours, theirs = f"{text} {name} {{| {p} {o} |}} .", f"{triple} . {theirs}"
+        return ours, theirs + (f" GRAPH <{TERMS}> {{ {' '.join(parts)} }}" if parts else "")
+
+    def query(self) -> tuple[str, str]:
+        both = [self.statement() for _ in range(self.rng.randint(1, 2))]
+        k = self.rng.random()
+        if k < 0.6:
+            (a, x), (b, y) = self.statement(), self.statement()
+            forms = ["OPTIONAL {{ {0} }}", "MINUS {{ {0} }}", "FILTER EXISTS {{ {0} }}", "{{ {0} }} UNION {{ {1} }}"]
+            form = self.rng.choice(forms)
+            both.append((form.format(a, b), form.format(x, y)))
+        elif k < 0.75:
+            ours = "?a ?v ?w . FILTER(isTRIPLE(?w)) BIND(SUBJECT(?w) AS ?z)"
+            both.append((ours, f"?a ?v ?w . GRAPH <{TERMS}> {{ ?w <urn:s> ?z }}"))
+        elif k < 0.9:
+            parts = "?w <urn:s> ?a ; <urn:p> ?v ; <urn:o> ?b"
+            ours = "?a ?v ?b . BIND(TRIPLE(?a, ?v, ?b) AS ?w) ?z ?q ?w ."
+            both.append((ours, f"?a ?v ?b . GRAPH <{TERMS}> {{ {parts} }} ?z ?q ?w ."))
+        head = f"SELECT {' '.join([*VARS, '?p', '?q', '?v', '?w', '?z'])} WHERE "
+        ours, theirs = (f"{head}{{ {' '.join(texts)} }}" for texts in zip(*both, strict=True))
+        return ours, theirs
+
+
 def _value(t: Any) -> Any:
     """An rdflib term as a comparable value: numeric literals by value, lexical forms otherwise
     (rdflib keeps ``"x"^^xsd:string`` apart from ``"x"`` and language tags in their case)."""
@@ -1076,6 +1274,7 @@ class AgainstRdflib(unittest.TestCase):
     """Generated datasets, queries and updates compared with rdflib (see the module docstring)."""
 
     QUERIES = 700
+    TRIPLE_TERMS = 250
     UPDATES = 250
     JOIN = "chronograph-multiset-join"
     PATHS = "chronograph-paths-over-nodes"
@@ -1186,6 +1385,41 @@ class AgainstRdflib(unittest.TestCase):
         # The generator must exercise every form, and non-trivial results.
         self.assertEqual(set(forms), {"select", "ask", "construct"})
         self.assertGreater(nonempty, self.QUERIES // 4)
+
+    def test_generated_queries_with_triple_terms(self) -> None:
+        """rdflib has no triple terms. In its copy of the data each one is an IRI, whose parts are in a
+        graph of their own."""
+        rng = random.Random(450)
+        nonempty = 0
+        for _ in range(self.TRIPLE_TERMS):
+            s = rdf.parse(gen_statements(rng), "turtle")
+            ds: Any = rdflib.Dataset()
+            back: dict[Any, str | None] = {None: None}
+
+            def encoded(node_id: str) -> Any:
+                t = rdf.term(node_id)
+                if t.kind != "triple":
+                    out = _rdflib_term(node_id)
+                elif (out := rdflib.URIRef(f"urn:term:{node_id.encode().hex()}")) not in back:  # noqa: B023
+                    parts = ds.graph(rdflib.URIRef(TERMS))  # noqa: B023
+                    for name, part in (("s", t.subject), ("p", t.predicate), ("o", t.object)):
+                        parts.add((out, rdflib.URIRef(f"urn:{name}"), encoded(str(part))))
+                back[out] = node_id  # noqa: B023
+                return out
+
+            triples: Triples = []
+            for line in rdf.serialize(s, "ntriples").splitlines():
+                a, b, c = (x[1:-1] if re.match("<[^<]", x) else x for x in line.removesuffix(" .").split(" ", 2))
+                triples.append((a, b, c))
+                ds.add((encoded(a), encoded(b), encoded(c)))
+            ours, theirs = Reifications(rng, triples).query()
+            # rdflib gives no row for a solution that binds nothing.
+            got = [row for row in _solutions(sparql.query(s, ours)).rows if any(row)]
+            want = [tuple(back[x] for x in row) for row in ds.query(theirs)]
+            msg = f"\nquery: {ours}\nrdflib: {theirs}\ndata:\n{rdf.serialize(s, 'ntriples')}"
+            self.assertEqual(collections.Counter(got), collections.Counter(want), msg)
+            nonempty += len(want) > 0
+        self.assertGreater(nonempty, self.TRIPLE_TERMS // 4)
 
     def test_generated_updates(self) -> None:
         rng = random.Random(70)
@@ -1514,28 +1748,43 @@ class W3CSuite(unittest.TestCase):
     def test_rdflib_counts_the_vendored_tests_like_the_rust_harness(self) -> None:
         # crates/chronograph-core/tests/sparql_w3c.rs pins the same numbers.
         mf = rdflib.Namespace("http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#")
-        counts: collections.Counter[str] = collections.Counter()
-        for manifest in sorted(W3C.glob("*/manifest.ttl")):
-            g = rdflib.Graph()
-            g.parse(manifest, format="turtle")
-            for m in g.subjects(rdflib.RDF.type, mf.Manifest):
-                for entries in g.objects(m, mf.entries):
-                    for test in rdflib.collection.Collection(g, entries):
-                        for kind in g.objects(test, rdflib.RDF.type):
-                            counts[str(kind).rsplit("#", 1)[1]] += 1
-        self.assertEqual(
-            dict(counts),
-            {
-                "CSVResultFormatTest": 4,
-                "NegativeSyntaxTest11": 49,
-                "NegativeUpdateSyntaxTest11": 13,
-                "PositiveSyntaxTest11": 68,
-                "PositiveUpdateSyntaxTest11": 42,
-                "QueryEvaluationTest": 254,
-                "UpdateEvaluationTest": 94,
-            },
-        )
-        self.assertEqual(len(list(W3C.glob("*/manifest.ttl"))), 29)
+        pinned = {
+            "sparql11": (
+                29,
+                {
+                    "CSVResultFormatTest": 4,
+                    "NegativeSyntaxTest11": 49,
+                    "NegativeUpdateSyntaxTest11": 13,
+                    "PositiveSyntaxTest11": 68,
+                    "PositiveUpdateSyntaxTest11": 42,
+                    "QueryEvaluationTest": 254,
+                    "UpdateEvaluationTest": 94,
+                },
+            ),
+            "sparql12": (
+                10,
+                {
+                    "NegativeSyntaxTest": 81,
+                    "NegativeUpdateSyntaxTest": 2,
+                    "PositiveSyntaxTest": 102,
+                    "PositiveUpdateSyntaxTest": 18,
+                    "QueryEvaluationTest": 65,
+                    "UpdateEvaluationTest": 3,
+                },
+            ),
+        }
+        for suite, expected in pinned.items():
+            counts: collections.Counter[str] = collections.Counter()
+            manifests = sorted((W3C / suite).glob("*/manifest.ttl"))
+            for manifest in manifests:
+                g = rdflib.Graph()
+                g.parse(manifest, format="turtle")
+                for m in g.subjects(rdflib.RDF.type, mf.Manifest):
+                    for entries in g.objects(m, mf.entries):
+                        for test in rdflib.collection.Collection(g, entries):
+                            for kind in g.objects(test, rdflib.RDF.type):
+                                counts[str(kind).rsplit("#", 1)[1]] += 1
+            self.assertEqual((len(manifests), dict(counts)), expected, suite)
 
 
 if __name__ == "__main__":

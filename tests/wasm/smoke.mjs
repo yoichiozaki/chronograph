@@ -587,6 +587,7 @@ check("SPARQL nests 128 levels on the module's stack and no deeper; length costs
     ["SELECT (", "IF(true, ", "1", ", 0)", " AS ?x) {}", 0, 1],
     ["ASK { ?x ", "^(<http://ex/q>?/", "<http://ex/p>", ")*", " ?y }", 1, 1],
     ["ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1],
+    ["ASK { ", "<< ", "<http://ex/a>", " <http://ex/p> 1 >>", " }", 1, 1],
   ];
   for (const [before, open, inner, close, after, outside, levels] of nested) {
     const text = (n) => before + open.repeat(n) + inner + close.repeat(n) + after;
@@ -607,6 +608,26 @@ check("SPARQL nests 128 levels on the module's stack and no deeper; length costs
   }
   assert.equal(run(`SELECT * { ${"OPTIONAL {} ".repeat(n)}}`).results.bindings.length, 1);
   cg.release([snapshot]);
+});
+
+check("SPARQL matches inside triple terms and annotations", () => {
+  const data = 'PREFIX : <http://ex/> :flu :causedBy :virus {| :source :icd |} . :bob :says <<( :flu :isCalled "grippe"@fr--ltr )>> .';
+  const { snapshot } = cg.call("rdf_parse", { format: "turtle", data });
+  const rows = (query, version = snapshot) =>
+    cg.call("sparql_query", { snapshot: version, query: `PREFIX : <http://ex/> SELECT * { ${query} }` }).results.bindings;
+  const iri = (name) => ({ type: "uri", value: `http://ex/${name}` });
+  assert.deepEqual(rows("?what :causedBy ?cause {| :source ?source |}"), [{ what: iri("flu"), cause: iri("virus"), source: iri("icd") }]);
+  const [said] = rows(':bob :says ?t FILTER(?t = TRIPLE(:flu, :isCalled, STRLANGDIR("grippe", "fr", "ltr"))) BIND(LANGDIR(OBJECT(?t)) AS ?dir)');
+  const called = { type: "literal", value: "grippe", "xml:lang": "fr", "its:dir": "ltr" };
+  assert.deepEqual(said.t, { type: "triple", value: { subject: iri("flu"), predicate: iri("isCalled"), object: called } });
+  assert.equal(said.dir.value, "ltr");
+  const update = "PREFIX : <http://ex/> INSERT { ?s ?p ?o ~ ?r {| :checked true |} } WHERE { ?s ?p ?o ~ ?r {| :source :icd |} }";
+  const checked = cg.call("sparql_update", { parent: snapshot, update });
+  assert.equal(rows(":flu :causedBy ?cause {| :source :icd ; :checked true |}", checked.snapshot).length, 1);
+  const nested = (n) => `?s ?p ${"<<( :a :p ".repeat(n)}?x${" )>>".repeat(n)}`;
+  assert.deepEqual(rows(nested(64)), []);
+  assert.throws(() => rows(nested(65)), (e) => e.name === "QuerySyntaxError" && e.message.includes("64 levels"));
+  cg.release([snapshot, checked.snapshot]);
 });
 
 check("SHACL indexes follow RDF versions", () => {

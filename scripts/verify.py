@@ -152,7 +152,13 @@ class GpuTests(CargoTests):
 
 # The tests of the core crate that read vendored suites (tests/data). A package without these files, or
 # without these tests, still compiles.
-CONFORMANCE_TESTS = ("opencypher_tck", "w3c_rdf_test_suites", "w3c_shacl_core_tests", "w3c_sparql11_suite")
+CONFORMANCE_TESTS = (
+    "opencypher_tck",
+    "w3c_rdf_test_suites",
+    "w3c_shacl_core_tests",
+    "w3c_sparql11_suite",
+    "w3c_sparql12_suite",
+)
 
 
 @dataclass(frozen=True)

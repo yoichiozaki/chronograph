@@ -117,6 +117,7 @@ SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
+SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
@@ -1419,6 +1420,38 @@ MUTATIONS = [
         "        if !self.exists.is_empty() {\n            self.correlate(scope);",
         "        if false && !self.exists.is_empty() {\n            self.correlate(scope);",
         "exists_gives_its_solution_to_subqueries",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL query computes all solutions although LIMIT, ASK or EXISTS needs a part of them",
+        SPARQL_EVAL,
+        "        self.eager = stateful(op);",
+        "        self.eager = true || stateful(op);",
+        "sparql::pipeline::tests::nothing_is_read_that_the_answer_does_not_need",
+        target="lib",
+    ),
+    Mutation(
+        "the functions RAND, STRUUID and BNODE are called as solutions are asked for, not step by step",
+        SPARQL_EVAL,
+        "        self.eager = stateful(op);",
+        "        self.eager = false && stateful(op);",
+        "the_order_of_solutions_is_the_one_of_evaluating_step_by_step",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
+        SPARQL_STORE,
+        "        if !object {",
+        "        if false && !object {",
+        "patterns_match_triple_terms_like_a_search_through_all_triples",
+        target="sparql",
+    ),
+    Mutation(
+        "a triple term that a SPARQL query puts together misses the blank nodes that a merge has renamed",
+        SPARQL_STORE,
+        "            match self.restore_blanks(&term, i)? {",
+        "            match Some(term) {",
+        "from_equals_the_merge_written_out",
         target="sparql",
     ),
     Mutation(

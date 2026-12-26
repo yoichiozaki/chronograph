@@ -8,19 +8,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::algebra::{Op, TPos, TTriple, Translator};
+use super::algebra::{Op, TTriple, Translator};
 use super::ast::{
     DatasetClause, Elem, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind,
     UpdateOp,
 };
 use super::change::{change, new_label};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
-use super::store::{GraphSel, Store, Tid};
+use super::store::{GraphSel, Store};
 use super::unbox;
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::rdf::mapping::require_rdf_graph;
-use crate::rdf::{Iri, Quad, Term};
+use crate::rdf::{Iri, Quad, Term, Triple};
 
 /// What an update request changed: the quads (triples in a graph) that each operation removed
 /// from the dataset and added to it, summed over the operations. A quad that one operation
@@ -242,6 +242,9 @@ fn modify(
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
     let mut t = Translator::new(store);
     let op: Op = t.group(pattern).map_err(unbox)?;
+    if let Some(reason) = t.refused.take() {
+        return Err(Error::InvalidArgument(reason));
+    }
     let compile = |qs: &[QuadPattern], t: &mut Translator<'_>| -> Vec<TTriple> {
         qs.iter()
             .map(|q| TTriple {
@@ -267,7 +270,7 @@ fn modify(
     };
     let Names { blanks, random } = names;
     let mut ev = Eval::new(store, slots, dataset, settings.clone(), random);
-    let rows = ev.eval(&op).map_err(unbox)?;
+    let rows = ev.solutions(&op).rest(&mut ev).map_err(unbox)?;
     let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
     let inserted = instantiate(&mut ev, &rows, &ins, with, blanks, true)?;
     Ok((deleted, inserted))
@@ -276,13 +279,7 @@ fn modify(
 /// The quads of `INSERT DATA` or `DELETE DATA`, each once. Their blank nodes are new ones.
 fn ground_quads(quads: &[QuadPattern], fresh: &mut u64) -> Result<Vec<Quad>> {
     let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
-    let mut term = |p: &TermPat| -> Option<Term> {
-        match p {
-            TermPat::Term(t) => Some(t.clone()),
-            TermPat::Blank(b) => Some(blank(&mut blanks, b, fresh)),
-            TermPat::Var(_) => None,
-        }
-    };
+    let mut term = |p: &TermPat| ground_term(p, &mut |b| blank(&mut blanks, b, fresh));
     let mut out = Vec::with_capacity(quads.len());
     let mut seen: HashSet<Quad> = HashSet::with_capacity(quads.len());
     for q in quads {
@@ -304,6 +301,24 @@ fn ground_quads(quads: &[QuadPattern], fresh: &mut u64) -> Result<Vec<Quad>> {
         }
     }
     Ok(out)
+}
+
+/// The term of `INSERT DATA` or `DELETE DATA`, `None` if RDF has no such triple term.
+fn ground_term(p: &TermPat, blank: &mut dyn FnMut(&Arc<str>) -> Term) -> Option<Term> {
+    match p {
+        TermPat::Term(t) => Some(t.clone()),
+        TermPat::Blank(b) => Some(blank(b)),
+        TermPat::Var(_) => None,
+        TermPat::Triple(t) => {
+            let s = ground_term(&t.subject, blank)?;
+            let Term::Iri(p) = ground_term(&t.predicate, blank)? else {
+                return None;
+            };
+            let o = ground_term(&t.object, blank)?;
+            s.is_resource()
+                .then(|| Term::from(Triple::unchecked(s, p, o)))
+        }
+    }
 }
 
 /// The new blank node for the label `b` of a template.
@@ -338,29 +353,17 @@ fn instantiate(
     let mut seen: HashSet<Quad> = HashSet::new();
     for row in rows {
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
+        let mut blank = |_: &mut Eval<'_>, b: &Arc<str>| {
+            blanks_allowed.then(|| self::blank(&mut blanks, b, fresh))
+        };
         for t in templates {
-            let mut pos = |p: &TPos, ev: &mut Eval<'_>| -> Result<Option<Term>> {
-                Ok(match p {
-                    TPos::Const(c) => Some(c.clone()),
-                    TPos::Var(s) => {
-                        let v = row[*s];
-                        if v.is_bound() {
-                            Some(ev.store.term(v)?)
-                        } else {
-                            None
-                        }
-                    }
-                    TPos::Blank(b) if blanks_allowed => Some(blank(&mut blanks, b, fresh)),
-                    TPos::Blank(_) => None,
-                })
-            };
-            let (Some(s), Some(p), Some(o)) = (pos(&t.s, ev)?, pos(&t.p, ev)?, pos(&t.o, ev)?)
-            else {
+            let mut pos = |p| ev.instance(p, row, &mut blank);
+            let (Some(s), Some(p), Some(o)) = (pos(&t.s)?, pos(&t.p)?, pos(&t.o)?) else {
                 continue;
             };
             let graph = match &t.g {
-                Some(gp) => match pos(gp, ev)? {
-                    Some(x) => Some(x),
+                Some(g) => match pos(g)? {
+                    Some(g) => Some(g),
                     None => continue,
                 },
                 None => with.map(|w| Term::Iri(w.clone())),
@@ -384,12 +387,8 @@ fn quads_of(store: &mut Store, graphs: &[GraphSel]) -> Result<Vec<Quad>> {
             GraphSel::Named(name) => Some(Term::from_node_id(name)?),
             _ => None,
         };
-        let mut found: Vec<(Tid, Tid, Tid)> = Vec::new();
-        store.match_quads(None, None, None, sel, &mut |_, s, p, o| {
-            found.push((s, p, o));
-            Ok(())
-        })?;
-        for (s, p, o) in found {
+        let mut scan = store.scan([None; 3], sel);
+        while let Some([s, p, o]) = scan.next(store)? {
             let Term::Iri(p) = store.term(p)? else {
                 return Err(Error::InvalidArgument("a predicate is not an IRI".into()));
             };
