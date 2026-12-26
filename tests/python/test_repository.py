@@ -26,6 +26,7 @@ import unittest
 import urllib.error
 import urllib.request
 from collections.abc import Iterable
+from typing import Any
 from unittest import mock
 
 import chronograph as cg
@@ -1359,7 +1360,7 @@ class GarbageCollection(RepoTest):
         g.add_node("b")
         other = repo.store(g.commit("other"))
         unknown = "0" * 64
-        for arguments, error in [
+        cases: list[tuple[dict[str, Any], type[Exception]]] = [
             ({"keep_commits": ["abc"]}, cg.InvalidValueError),
             ({"keep_commits": [unknown]}, cg.CommitNotFoundError),
             ({"min_age_seconds": -1.0}, cg.InvalidValueError),
@@ -1367,9 +1368,10 @@ class GarbageCollection(RepoTest):
             ({"min_age_seconds": math.inf}, cg.InvalidValueError),
             ({"keep_commits": 1}, TypeError),
             ({"keep_commits": [1]}, TypeError),
-        ]:
+        ]
+        for arguments, error in cases:
             with self.subTest(arguments), self.assertRaises(error):
-                repo.gc(**{"min_age_seconds": 0, **arguments})  # type: ignore[arg-type]
+                repo.gc(**{"min_age_seconds": 0, **arguments})
         file = object_file(repo, main)
         whole = file.read_bytes()
         file.write_bytes(whole[:-1] + bytes([whole[-1] ^ 1]))
