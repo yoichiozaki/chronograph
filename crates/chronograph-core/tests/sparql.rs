@@ -1559,6 +1559,48 @@ fn describe_gives_concise_bounded_descriptions() {
 }
 
 #[test]
+fn graphs_of_results_keep_every_object() {
+    for depth in [1, rdf::MAX_NESTING - 1, rdf::MAX_NESTING] {
+        let object = format!(
+            "{}<urn:o>{}",
+            "<<( <urn:s> <urn:p> ".repeat(depth),
+            " )>>".repeat(depth)
+        );
+        let s = parse(&format!("<urn:a> <urn:b> {object} .\n"), Format::NTriples);
+        for q in [
+            "CONSTRUCT WHERE { ?s ?p ?o }",
+            "DESCRIBE <urn:a>",
+            "DESCRIBE * { ?s ?p ?o }",
+        ] {
+            let r = sparql::query(&s, q, &QueryOptions::default()).unwrap();
+            assert_eq!(r.triples().unwrap().len(), 1, "{depth}: {q}");
+            let back = r.to_snapshot("back").unwrap();
+            assert_eq!(back.content_digest(), s.content_digest(), "{depth}: {q}");
+        }
+        let insert = "INSERT { ?s <urn:c> ?o } WHERE { ?s ?p ?o }";
+        let stats = sparql::update(&mut s.branch(), insert, &UpdateOptions::default()).unwrap();
+        assert_eq!(stats.inserted, 1, "{depth}");
+    }
+    // "If any such instantiation produces a triple containing ... an illegal RDF construct, such
+    // as a literal in subject or predicate position, then that triple is not included in the
+    // output RDF graph" (section 16.2).
+    let s = parse(
+        "<urn:a> <urn:b> 'x' . <urn:a> <urn:b> _:c .",
+        Format::Turtle,
+    );
+    for (template, triples) in [
+        ("?o ?p ?s", 1),
+        ("?s ?o ?s", 0),
+        ("?s ?s ?o", 2),
+        ("?s ?p ?none", 0),
+    ] {
+        let q = format!("CONSTRUCT {{ {template} }} WHERE {{ ?s ?p ?o }}");
+        let r = sparql::query(&s, &q, &QueryOptions::default()).unwrap();
+        assert_eq!(r.triples().unwrap().len(), triples, "{template}");
+    }
+}
+
+#[test]
 fn describe_all_covers_every_visible_variable() {
     let s = parse(DOC, Format::Turtle);
     let describe = |q: &str, params: &[(&str, &str)]| {

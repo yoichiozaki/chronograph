@@ -302,6 +302,8 @@ Versioned knowledge graphs, live queries and exact optimization
   - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
     from it, is the same for the first query on a snapshot and for later ones. The estimates that
     order a join came from an index only if an earlier query had built it.
+  - `CONSTRUCT` and `DESCRIBE` keep triples whose object is a triple term nested 64 levels deep,
+    the deepest that RDF documents may have.
   - `AVG` over a group in which the variable is never bound is 0, as over an empty one; it was
     unbound.
   - `xsd:float("1.00000005960464478")` is the same number as the literal of that text; the cast

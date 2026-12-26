@@ -286,6 +286,16 @@ fn run_query(
     }
 }
 
+/// A triple of a result graph, `None` if its subject is not an IRI or a blank node or its
+/// predicate not an IRI. Any term can be its object: a triple is not a term, so it does not
+/// count as a level of nesting.
+fn asserted(s: Term, p: Term, o: Term) -> Option<Triple> {
+    match p {
+        Term::Iri(p) if s.is_resource() => Some(Triple::unchecked(s, p, o)),
+        _ => None,
+    }
+}
+
 /// The triples of a template for every solution, without duplicates.
 fn construct(
     ev: &mut Eval<'_>,
@@ -322,11 +332,9 @@ fn construct(
             else {
                 continue;
             };
-            let Term::Iri(p) = p else { continue };
-            let Ok(triple) = Triple::new(s, p, o) else {
-                continue;
-            };
-            if seen.insert(triple.clone()) {
+            if let Some(triple) = asserted(s, p, o)
+                && seen.insert(triple.clone())
+            {
                 out.push(triple);
             }
         }
@@ -374,12 +382,11 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
             })?;
         for (s, p, o) in found {
             let (s, p, o) = (ev.store.term(s)?, ev.store.term(p)?, ev.store.term(o)?);
-            let Term::Iri(p) = p else { continue };
             if let Term::BlankNode(_) = &o {
                 let id = ev.store.intern(&o);
                 queue.push(id);
             }
-            if let Ok(triple) = Triple::new(s, p, o)
+            if let Some(triple) = asserted(s, p, o)
                 && seen.insert(triple.clone())
             {
                 out.push(triple);
