@@ -186,9 +186,10 @@ document with the statements of both:
   annotate one triple, there are two reifiers, and both stay ordinary triples.
 
 It is all or nothing, like `load_into`: after an error the workspace and its uncommitted changes are
-as before. The workspace must hold RDF (see the rejected snapshots above). An append reads the
-whole workspace once, whatever the size of the document; to add ground triples to a large
-workspace, SPARQL's [`INSERT DATA`](sparql.md#updates) edits only what it names.
+as before. Like a SPARQL [update](sparql.md#updates), an append writes only what the document changes
+and leaves alone what RDF does not see (weights, attributes of nodes, isolated nodes). Its cost
+follows the document and the blank nodes connected to its own; the first one with a blank node also
+makes an index of the workspace's blank nodes, which the workspace keeps.
 
 ## Formats
 

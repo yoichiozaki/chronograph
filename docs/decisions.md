@@ -1394,14 +1394,16 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       gets its label. For the same reason `rdf:reifies` is no attribute key: the annotation would come
       back as something else. Rejected: a higher limit for the reader (documents that other programs
       write would still end somewhere, and the writer would have to know where).
-    - **An append is the RDF merge.** `append_into` gives the document's blank nodes new labels and
-      brings the merged dataset under the mapping as a whole, with the code of `load_into`: the result
-      depends on the statements, not on the way they came. Two annotations of one triple stay two
-      reifiers, because uniting their attributes would invent a statement and choosing one would lose
-      the other. The price is one pass over the workspace. Rejected: adding edges in place (whether
-      an annotation folds, and which copy a blank node is, depends on the rest of the dataset; ground
-      triples have SPARQL's `INSERT DATA`), and leaving out blank nodes that seem to say nothing new
-      (nobody can tell from outside whether two persons with one name are one).
+    - **An append is the RDF merge.** `append_into` gives the document's blank nodes new labels, and
+      the workspace then holds what `load_into` of the merged dataset gives: the result depends on the
+      statements, not on the way they came. Two annotations of one triple stay two reifiers, because
+      uniting their attributes would invent a statement and choosing one would lose the other. At
+      first every append read the whole workspace for this; the writer of SPARQL updates (decision 79)
+      looks only at the blank nodes and annotations that the document concerns, so appends use it.
+      A document that is much larger than the workspace takes about three times as long that way.
+      Rejected: choosing the way by size (a workspace with labels of its own would be relabelled or
+      not depending on the size of a document), and leaving out blank nodes that seem to say nothing
+      new (nobody can tell from outside whether two persons with one name are one).
     - **A new blank node has a label that occurs nowhere**: reifiers, `BNODE()`, templates and SHACL
       reports ask about nodes, the inside of triple terms and names of graphs. The first query that
       creates a blank node on a version therefore reads its edges once. Rejected: random labels

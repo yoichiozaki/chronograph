@@ -56,7 +56,9 @@ pub(crate) fn run(
             };
             let mut store = Store::of_graph(g);
             let (deleted, inserted) = effect(&mut store, op, &settings, &mut names)?;
-            change(g, &store, &deleted, &inserted, &mut stats)?;
+            let (deleted, inserted) = change(g, &store, &deleted, &inserted, None)?;
+            stats.deleted += deleted;
+            stats.inserted += inserted;
             stats.operations += 1;
         }
         Ok(())

@@ -658,12 +658,6 @@ pub(crate) fn snapshot_quads(snapshot: &Snapshot) -> Result<Vec<Quad>> {
     unfold_quads(snapshot.state(), &snapshot.names())
 }
 
-/// The quads of the dataset the working state of a workspace holds (see [`unfold_quads`]).
-pub(crate) fn workspace_quads(g: &Graph) -> Result<Vec<Quad>> {
-    require_rdf_graph(g.is_directed(), g.is_multigraph())?;
-    unfold_quads(&g.state, &g.names_view())
-}
-
 /// The quads of the dataset a directed multigraph holds, in no particular order (without
 /// duplicates): the inverse of parsing, with annotations unfolded into blank reifiers.
 fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {

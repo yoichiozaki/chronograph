@@ -841,12 +841,18 @@ fn failed_appends_change_nothing() {
     let s = g.commit("");
     assert!(s.has_edge("urn:a", "urn:b") && s.has_edge("urn:a", "urn:c"));
 
-    // Something that is not RDF cannot be merged with a document, and is not dropped.
+    // What RDF does not see stays as it is, beside new triples of the same nodes.
     let mut g = pending();
     g.add_node("urn:alone").unwrap();
-    let e = rdf::append_into(&mut g, "", Format::NTriples, &ParseOptions::default());
-    assert!(e.unwrap_err().to_string().contains("no triples"));
-    assert!(g.has_node("urn:alone"));
+    g.set_node_attr("urn:b", "level", 1).unwrap();
+    append(&mut g, "<urn:b> <urn:p> _:x .", Format::NTriples);
+    let s = g.commit("");
+    assert!(s.has_node("urn:alone"));
+    assert_eq!(
+        s.node_attrs("urn:b").unwrap().get("level"),
+        Some(&Value::Int(1))
+    );
+    assert_eq!(s.neighbors("urn:b").unwrap().len(), 1);
     let mut simple = Graph::directed();
     let e = rdf::append_into(&mut simple, "", Format::NTriples, &ParseOptions::default());
     assert_eq!(e, Err(Error::RequiresMultigraph));

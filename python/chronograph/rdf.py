@@ -279,10 +279,11 @@ def append_into(
     particular, a triple annotated by both keeps the two annotations as the triples of two
     reifiers, not as attributes.
 
-    All or nothing: on error ``graph`` and its uncommitted changes are as before. An append reads
-    the whole workspace once, and ``work_limit`` covers its blank nodes too. Arguments and
-    errors as for :func:`load_into`, and :class:`~chronograph.InvalidValueError` if ``graph``
-    holds something that is not RDF (see :func:`serialize`)."""
+    All or nothing: on error ``graph`` and its uncommitted changes are as before. Only what the
+    document changes is written, so what RDF does not see (weights, attributes of nodes) stays as it
+    is, and the cost does not follow the size of ``graph``. ``work_limit`` bounds the labelling of
+    the blank nodes that the document brings or concerns. Arguments and errors as for
+    :func:`load_into`."""
     data, fmt = _read(source, format)
     _rdf_append_into(graph, data, fmt, base, work_limit)
 

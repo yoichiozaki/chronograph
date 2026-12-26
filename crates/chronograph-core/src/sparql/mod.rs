@@ -80,6 +80,7 @@ use algebra::{Output, TPos};
 use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
+pub(crate) use change::append;
 pub use results::{QueryResult, Solutions};
 pub use update::UpdateStats;
 
