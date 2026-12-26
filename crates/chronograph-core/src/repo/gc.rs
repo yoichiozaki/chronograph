@@ -599,11 +599,12 @@ mod tests {
     /// A repository in which `main` holds a root and a commit, beside two more commits on the
     /// root, stored two hours ago, that no ref reaches (the older of the two has the smaller ID,
     /// so it is deleted first); and another repository whose `trial` holds one more commit on
-    /// those two.
+    /// those two, and whose `joined` holds a merge of the two into `main`.
     struct Scene {
         tmp: TempDir,
         old: Snapshot,
         next: Snapshot,
+        joined: Snapshot,
         other: Repository,
         runs: usize,
     }
@@ -625,15 +626,18 @@ mod tests {
             let mut pairs = (0..).map(pair);
             let (_, old) = pairs.find(|(id, old)| *id < old.commit_id()).unwrap();
             let next = add(&old, "next");
+            let joined = crate::merge(&main, &old, "joined").unwrap();
             let repo = Repository::init(tmp.0.join("template")).unwrap();
             repo.publish("main", &main, None).unwrap();
             repo.store(&old).unwrap();
             let other = Repository::init(tmp.0.join("other")).unwrap();
             other.publish("trial", &next, None).unwrap();
+            other.publish("joined", &joined, None).unwrap();
             Scene {
                 tmp,
                 old,
                 next,
+                joined,
                 other,
                 runs: 0,
             }
@@ -790,24 +794,64 @@ mod tests {
     }
 
     #[test]
+    fn unreachable_commits_can_be_merged_during_a_collection() {
+        let writers: [fn(&Repository, &Scene) -> Result<()>; 2] = [
+            |repo, scene| repo.publish("again", &scene.joined, None).map(drop),
+            |repo, scene| {
+                repo.fetch(&scene.other, "joined")?;
+                repo.pull(&scene.other, "joined")?;
+                let id = scene.joined.commit_id();
+                repo.update_ref("again", Some(id), None)
+            },
+        ];
+        for writer in writers {
+            in_every_order(
+                &mut Scene::new("gc-merge"),
+                Duration::ZERO,
+                |_, _| {},
+                writer,
+                |repo, scene, written, context| {
+                    written.unwrap_or_else(|e| panic!("{context}: {e}"));
+                    holds(repo, "again", scene.joined.commit_id(), context);
+                    let handle = open(repo);
+                    let tip = handle.checkout("again").unwrap();
+                    let old = handle.load(scene.old.commit_id()).unwrap();
+                    crate::revert(&tip, old.version_id(), "undo").unwrap();
+                },
+            );
+        }
+    }
+
+    #[test]
     fn an_object_is_never_stored_without_its_history_during_a_collection() {
-        in_every_order(
-            &mut Scene::new("gc-receive"),
-            Duration::ZERO,
-            |_, _| {},
+        let writers: [fn(&Repository, &Scene) -> Result<()>; 2] = [
             |repo, scene| {
                 let bytes = encode_object(&scene.next, &scene.next.inner.meta);
                 repo.receive_object(scene.next.commit_id(), &bytes)
             },
-            |repo, scene, written, context| match written {
-                Ok(()) => {}
-                Err(Error::CommitNotFound(id)) => {
-                    assert_eq!(id, scene.old.commit_id().to_string(), "{context}");
-                    assert!(!repo.contains(scene.next.commit_id()), "{context}");
-                }
-                Err(e) => panic!("{context}: {e}"),
+            |repo, scene| {
+                let bytes = encode_object(&scene.joined, &scene.joined.inner.meta);
+                repo.receive_object(scene.joined.commit_id(), &bytes)
             },
-        );
+        ];
+        for writer in writers {
+            in_every_order(
+                &mut Scene::new("gc-receive"),
+                Duration::ZERO,
+                |_, _| {},
+                writer,
+                |repo, scene, written, context| match written {
+                    Ok(()) => {}
+                    Err(Error::CommitNotFound(id)) => {
+                        assert_eq!(id, scene.old.commit_id().to_string(), "{context}");
+                        for version in [&scene.next, &scene.joined] {
+                            assert!(!repo.contains(version.commit_id()), "{context}");
+                        }
+                    }
+                    Err(e) => panic!("{context}: {e}"),
+                },
+            );
+        }
     }
 
     #[test]

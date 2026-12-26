@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chronograph_core::{
     CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, ServerOptions,
-    Snapshot, merge,
+    Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1458,5 +1458,281 @@ fn large_objects_travel_after_the_server_agrees() {
     assert_eq!(origin.push(&remote, "main").unwrap(), next);
     let copy = Repository::clone_from(&remote, tmp.join("copy")).unwrap();
     assert_eq!(copy.checkout("main").unwrap().node_count(), 120_000);
+    server.stop();
+}
+
+/// `main` of `repo` with two commits on it and their merge.
+fn merge_on_main(repo: &Repository) -> [Snapshot; 3] {
+    let base = repo.checkout("main").unwrap();
+    let [ours, theirs] = ["ours", "theirs"].map(|name| {
+        let mut w = base.branch();
+        w.add_node(name).unwrap();
+        w.commit(name)
+    });
+    let merged = merge(&ours, &theirs, "merge").unwrap();
+    repo.publish("main", &merged, Some(base.commit_id()))
+        .unwrap();
+    [ours, theirs, merged]
+}
+
+/// The replication half of issue #461: the merged branch travels with the merge, in both
+/// directions, and whoever gets it can undo its commits.
+#[test]
+fn what_a_merge_brought_in_can_be_reverted_on_another_machine() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, Some("t0ken"));
+    let a = Repository::clone_from(&remote, tmp.join("a")).unwrap();
+    let [_, theirs, merged] = merge_on_main(&a);
+    a.push(&remote, "main").unwrap();
+    let b = Repository::clone_from(&remote, tmp.join("b")).unwrap();
+    let tip = b.checkout("main").unwrap();
+    assert_eq!(tip.commit_id(), merged.commit_id());
+    let side = b.load(theirs.commit_id()).unwrap();
+    let undone = revert(&tip, side.version_id(), "undo").unwrap();
+    assert!(undone.has_node("ours") && !undone.has_node("theirs"));
+    b.publish("main", &undone, Some(tip.commit_id())).unwrap();
+    b.push(&remote, "main").unwrap();
+    // The same as without a repository.
+    let expected = revert(&merged, theirs.version_id(), "undo").unwrap();
+    assert_eq!(a.pull(&remote, "main").unwrap(), expected.commit_id());
+    server.stop();
+}
+
+/// The listings published in docs/format.md ("Replication protocol").
+#[test]
+fn listings_name_merged_versions_to_clients_that_know_them() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let root = origin.publish("main", &base(), None).unwrap().commit_id();
+    let [ours, theirs, merged] = merge_on_main(&origin).map(|s| s.commit_id());
+    let options = ServerOptions::new().with_token("w").with_read_token("r");
+    let server = RepositoryServer::start_with(origin, "127.0.0.1:0", options).unwrap();
+    let ask = |method: &str, path: &str, headers: &str, body: &str| {
+        let request = format!(
+            "{method} /chain/{path} HTTP/1.1\r\nAuthorization: Bearer r\r\n{headers}\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        raw(server.local_addr(), request.as_bytes())
+    };
+    let get = |limit: usize, headers: &str| ask("GET", &format!("{merged}/{limit}"), headers, "");
+    // Every commit on a line with its links, the nearest ones first.
+    let all = format!("{merged} {ours} {theirs}\n{ours} {root}\n{theirs} {root}\n{root}\n");
+    let new = "chronograph-object-format: 2\r\n";
+    for headers in [new, "Chronograph-Object-Format: 3\r\n"] {
+        assert_eq!(get(16, headers), (200, all.clone()));
+        let two = all.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        assert_eq!(get(2, headers), (200, two));
+    }
+    // Others get what they know: the line of parents.
+    let old = format!("{merged}\n{ours}\n{root}\n");
+    for headers in [
+        "",
+        "Chronograph-Object-Format: 1\r\n",
+        "Chronograph-Object-Format: x\r\n",
+    ] {
+        assert_eq!(get(16, headers), (200, old.clone()));
+        assert_eq!(
+            get(2, headers),
+            (200, format!("{merged}\n{ours}\nnext {root}\n"))
+        );
+    }
+    // Several histories together.
+    let ids = format!("{theirs}\n{ours}\n");
+    let both = format!("{theirs} {root}\n{ours} {root}\n{root}\n");
+    assert_eq!(ask("POST", "16", new, &ids), (200, both));
+    let kind = |(status, body): (u16, String)| (status, body.lines().next().unwrap().to_string());
+    let missing = format!("{}\n", "ab".repeat(32));
+    for (method, path, body, status, first) in [
+        ("POST", "1", ids.as_str(), 400, "InvalidArgument"),
+        ("POST", "16", "x\n", 400, "InvalidArgument"),
+        ("POST", "0", &ids, 400, "BadRequest"),
+        ("POST", "4097", &ids, 400, "BadRequest"),
+        ("POST", "16", &missing, 404, "CommitNotFound"),
+        ("POST", "4096", &missing.repeat(4097), 413, "TooLarge"),
+        ("GET", "16", "", 400, "BadRequest"),
+        ("POST", &format!("{merged}/16"), "", 405, "MethodNotAllowed"),
+        ("PUT", "16", "", 400, "BadRequest"),
+    ] {
+        let answer = kind(ask(method, path, new, body));
+        assert_eq!(answer, (status, first.into()), "{method} {path}");
+    }
+    server.stop();
+}
+
+#[test]
+fn listings_with_merges_are_checked() {
+    let tmp = TempDir::new();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    let id = |k: usize| format!("{k:064x}");
+    let page = |lines: &[&[usize]]| -> String {
+        let line = |ids: &&[usize]| ids.iter().map(|&k| id(k)).collect::<Vec<_>>().join(" ") + "\n";
+        lines.iter().map(line).collect()
+    };
+    let format_errors = [
+        (page(&[&[0, 1, 2], &[1, 3], &[2, 3]]), "ends early"),
+        (page(&[&[0, 1, 2], &[1, 3], &[3]]), "ends early"),
+        (page(&[&[0, 1, 2], &[1, 0], &[2, 1]]), "ends early"),
+        (page(&[&[0, 1, 2], &[1, 2], &[2], &[2]]), "comes twice"),
+        (page(&[&[0, 1, 2], &[1, 2], &[2], &[3]]), "nothing leads"),
+        (page(&[&[1, 2], &[2]]), "another page"),
+        // Closed and with a root, but going round in a circle.
+        (page(&[&[0, 1, 2], &[1, 0], &[2]]), "comes twice"),
+        (page(&[&[0, 1, 2], &[1, 2, 0], &[2]]), "comes twice"),
+        (page(&[&[0, 1, 0], &[1]]), "comes twice"),
+    ];
+    let malformed = [
+        page(&[&[0, 1, 2, 3], &[1], &[2], &[3]]),
+        page(&[&[0, 1], &[1]]).replace(' ', "  "),
+        page(&[&[0, 1], &[1]]).replace(' ', "\t"),
+        page(&[&[0, 1], &[1]]) + "\n",
+        page(&[&[0, 1], &[1]]) + "next " + &id(2) + "\n",
+        page(&[&[0, 1], &[1]]).replacen('0', "O", 1),
+        id(0) + "\nnext " + &id(1) + "\nnext " + &id(2) + "\n",
+        id(0) + "\nnext " + &id(1) + "\n" + &id(2) + "\n",
+    ];
+    let fetch = |answer: String| {
+        let tip = id(0);
+        let (url, done) = mock(2, move |i, s| {
+            let head = head_of(s);
+            reply(s, "200 OK", if i == 0 { &tip } else { &answer });
+            head
+        });
+        let result = local.fetch(&RemoteRepository::new(&url).unwrap(), "main");
+        let requests = done.join().unwrap();
+        // Every request says what the client reads.
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.contains("Chronograph-Object-Format: 2\r\n"))
+        );
+        result.unwrap_err()
+    };
+    for (answer, words) in format_errors {
+        let error = fetch(answer.clone());
+        assert!(
+            matches!(&error, Error::InvalidFormat(m) if m.contains(words)),
+            "{words}: {error:?}\n{answer}"
+        );
+    }
+    for answer in malformed {
+        let error = fetch(answer.clone());
+        assert!(
+            matches!(&error, Error::Io { message, .. } if message.contains("malformed history")),
+            "{error:?}\n{answer}"
+        );
+    }
+}
+
+/// A server that leaves out what was merged, or names something else, is found out by the object.
+#[test]
+fn a_dishonest_listing_of_a_merge_is_detected() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    origin.publish("main", &base(), None).unwrap();
+    let [ours, theirs, merged] = merge_on_main(&origin).map(|s| s.commit_id());
+    // The client has both sides, so that nothing else is missing.
+    let local = Repository::init(tmp.join("local")).unwrap();
+    for (name, id) in [("ours", ours), ("theirs", theirs)] {
+        origin.update_ref(name, Some(id), None).unwrap();
+        local.pull(&origin, name).unwrap();
+    }
+    let object = origin.remote_read(&[merged]).unwrap().remove(0);
+    let root = origin.log(ours).unwrap()[0].id;
+    let rest = format!("{ours} {root}\n{theirs} {root}\n{root}\n");
+    let without: String = rest
+        .lines()
+        .step_by(2)
+        .map(|l| l.to_string() + "\n")
+        .collect();
+    for (listing, honest) in [
+        (format!("{merged} {ours} {theirs}\n{rest}"), true),
+        (format!("{merged} {ours}\n{without}"), false),
+        (format!("{merged}\n{ours}\n{root}\n"), false),
+        (format!("{merged} {theirs} {ours}\n{rest}"), false),
+        (format!("{merged} {ours} {ours}\n{without}"), false),
+    ] {
+        let mut frame = (object.len() as u64).to_le_bytes().to_vec();
+        frame.extend_from_slice(&object);
+        let (url, done) = mock(3, move |i, s| {
+            let head = head_of(s);
+            drain_body(s, &head);
+            match i {
+                0 => reply(s, "200 OK", &format!("{merged}\n")),
+                1 => reply(s, "200 OK", &listing),
+                _ => {
+                    let head =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", frame.len());
+                    s.write_all(&[head.as_bytes(), &frame].concat()).unwrap();
+                }
+            }
+            head
+        });
+        let client = local.clone_to(tmp.join("client")).unwrap();
+        let result = client.fetch(&RemoteRepository::new(&url).unwrap(), "main");
+        done.join().unwrap();
+        if honest {
+            assert_eq!(result.unwrap(), merged);
+        } else {
+            assert!(
+                matches!(&result, Err(Error::InvalidFormat(m)) if m.contains("does not continue")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(client.contains(merged), honest);
+        std::fs::remove_dir_all(client.path()).unwrap();
+    }
+}
+
+/// Clients also take the listings of servers that do not know merges. Here the header by which a
+/// client says that it does gets lost on the way.
+#[test]
+fn servers_that_do_not_know_merges_can_be_read() {
+    let tmp = TempDir::new();
+    let (server, remote, _) = serve(&tmp, None);
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    // More than two pages.
+    let mut line = vec![origin.checkout("main").unwrap()];
+    for k in 0..60 {
+        line.push(line[k].branch().commit(&k.to_string()));
+    }
+    let tip = &line[60];
+    origin
+        .publish("main", tip, Some(line[0].commit_id()))
+        .unwrap();
+    let address = server.local_addr();
+    let through_proxy = |requests: usize| {
+        let (url, done) = mock(requests, move |_, client| {
+            let head = head_of(client);
+            let body = drain_body(client, &head);
+            let lines = head.split_inclusive("\r\n");
+            let kept: String = lines.filter(|l| !l.starts_with("Chronograph-")).collect();
+            let mut server = TcpStream::connect(address).unwrap();
+            server
+                .write_all(&[kept.as_bytes(), &body].concat())
+                .unwrap();
+            let mut answer = Vec::new();
+            server.read_to_end(&mut answer).unwrap();
+            client.write_all(&answer).unwrap();
+            head.lines().next().unwrap().to_string()
+        });
+        (RemoteRepository::new(&url).unwrap(), done)
+    };
+    // The ref, pages of 16, 32 and 13 commits, and one batch of objects.
+    let (proxy, done) = through_proxy(5);
+    let copy = Repository::init(tmp.join("copy")).unwrap();
+    assert_eq!(copy.fetch(&proxy, "main").unwrap(), tip.commit_id());
+    assert_eq!(copy.log(tip.commit_id()).unwrap().len(), 61);
+    let requests = done.join().unwrap();
+    assert_eq!(requests.iter().filter(|r| r.contains("/chain/")).count(), 3);
+    // A merge that such a server has cannot be there without its other side.
+    let [_, theirs, merged] = merge_on_main(&origin).map(|s| s.commit_id());
+    let (proxy, done) = through_proxy(3);
+    let error = copy.fetch(&proxy, "main").unwrap_err();
+    assert!(matches!(&error, Error::InvalidFormat(m) if m.contains("does not continue")));
+    done.join().unwrap();
+    assert!(!copy.contains(merged));
+    assert_eq!(copy.fetch(&remote, "main").unwrap(), merged);
+    assert!(copy.contains(theirs));
     server.stop();
 }

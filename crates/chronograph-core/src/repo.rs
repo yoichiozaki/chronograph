@@ -924,7 +924,8 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 pub struct Repository {
     root: PathBuf,
     lock_timeout: Duration,
-    /// Remembered versions. What the history of one holds is remembered, too.
+    /// Remembered versions, one per commit (see [`Repository::remember`]). With a commit, its
+    /// whole history is remembered.
     loaded: Mutex<HashMap<CommitId, Remembered>>,
 }
 
@@ -1162,39 +1163,45 @@ impl Repository {
         self.loaded.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Remembers the versions of `snapshot`'s history (all of them identified) that are not
-    /// remembered yet, and returns the remembered version of its tip. A handle keeps one lineage
-    /// per history: if `snapshot` reaches a remembered commit through another in-memory version
-    /// (a history built independently, with equal commits), its newer commits are not remembered,
-    /// so that `load` rebuilds them on the remembered lineage, and `None` is returned (unless its
-    /// tip itself is remembered).
+    /// Remembers what it can of `snapshot`'s history (all of it identified), and returns the
+    /// remembered version of its tip.
+    ///
+    /// A handle keeps one version per commit, and so one lineage per history. The versions that it
+    /// loads have to fit together: every commit that one contains loads as a version that it
+    /// contains. So a version is remembered only if its parent is, as itself, and the commit that it
+    /// merged is remembered as a version that it contains. If `snapshot` reaches a commit through
+    /// another version than the one remembered (a history built independently, with equal commits),
+    /// what follows on it is left out, `load` rebuilds it on the remembered one, and `None` is
+    /// returned (unless the tip's commit is remembered).
     fn remember(&self, snapshot: &Snapshot) -> Option<Remembered> {
         let tip = &snapshot.inner.meta;
         let mut loaded = self.loaded();
-        let mut other_lineage = false;
-        let new = contained_until(tip, |version| {
-            let Some((_, known)) = loaded.get(&known_id(version)) else {
-                return false;
+        let new = contained_until(tip, |v| loaded.contains_key(&known_id(v)));
+        // `snapshot` can contain two versions of one commit: then its own line comes first.
+        let mut line = HashMap::new();
+        let mut next = Some(tip);
+        while let Some(version) = next
+            && !loaded.contains_key(&known_id(version))
+        {
+            line.insert(known_id(version), version.seq);
+            next = version.parent.as_ref();
+        }
+        // Every version comes before those it links to.
+        for version in new.into_iter().rev() {
+            let id = known_id(version);
+            let as_itself = |link: &Arc<VersionMeta>| {
+                let known = loaded.get(&known_id(link));
+                known.is_some_and(|(_, known)| Arc::ptr_eq(known, link))
             };
-            // Another version of the commit will do if `snapshot` contains that one as well, as it
-            // does after a merge of two versions with equal commits.
-            other_lineage |=
-                !std::ptr::eq(&**known, version) && contained(tip, known.id()).is_none();
-            true
-        });
-        if !other_lineage {
-            let entry = |version: &Arc<VersionMeta>| (snapshot.clone(), version.clone());
-            // Of several versions of one commit, an ancestor of the tip comes first.
-            let mut next = Some(tip);
-            while let Some(version) = next
-                && let Entry::Vacant(free) = loaded.entry(known_id(version))
-            {
-                free.insert(entry(version));
-                next = version.parent.as_ref();
-            }
-            for version in new {
-                let place = loaded.entry(known_id(version));
-                place.or_insert_with(|| entry(version));
+            let within = |link: &Arc<VersionMeta>| {
+                let known = loaded.get(&known_id(link));
+                known.is_some_and(|(_, known)| contained(version, known.id()).is_some())
+            };
+            let fits = version.parent.as_ref().is_none_or(as_itself)
+                && version.merged.as_ref().is_none_or(within)
+                && line.get(&id).is_none_or(|&seq| seq == version.seq);
+            if fits && let Entry::Vacant(free) = loaded.entry(id) {
+                free.insert((snapshot.clone(), version.clone()));
             }
         }
         loaded.get(&known_id(tip)).cloned()
@@ -2409,6 +2416,39 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
     Ok(true)
 }
 
+/// A page of the histories of `ids` (see [`Remote::remote_chains`]). `links` reads the links of a
+/// commit.
+fn page_of(
+    ids: &[CommitId],
+    limit: usize,
+    links: impl Fn(CommitId) -> Result<Links>,
+) -> Result<Vec<(CommitId, Links)>> {
+    let mut page = Vec::new();
+    let mut linked = HashSet::new();
+    let mut next: VecDeque<CommitId> = ids.iter().copied().collect();
+    next.retain(|&c| linked.insert(c));
+    let mut twice = false;
+    while page.len() < limit
+        && let Some(c) = next.pop_front()
+    {
+        let links = links(c)?;
+        for link in links.iter() {
+            if linked.insert(link) {
+                next.push_back(link);
+            } else {
+                twice = true;
+            }
+        }
+        page.push((c, links));
+    }
+    if twice {
+        // After a merge, two ways may lead to one commit; round in circles they may not.
+        let links: HashMap<CommitId, Links> = page.iter().copied().collect();
+        oldest_first(ids, |c| Ok(links.get(&c).copied()), cyclic)?;
+    }
+    Ok(page)
+}
+
 /// The links of the commits on a page that begins with `starts` (see [`Remote::remote_chains`]), or
 /// what is wrong with it.
 fn check_page(
@@ -2504,30 +2544,7 @@ impl Repository {
 
 impl Remote for Repository {
     fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>> {
-        let mut page = Vec::new();
-        let mut linked = HashSet::new();
-        let mut next: VecDeque<CommitId> = ids.iter().copied().collect();
-        next.retain(|&c| linked.insert(c));
-        let mut twice = false;
-        while page.len() < limit
-            && let Some(c) = next.pop_front()
-        {
-            let links = self.links_of(c)?;
-            for link in links.iter() {
-                if linked.insert(link) {
-                    next.push_back(link);
-                } else {
-                    twice = true;
-                }
-            }
-            page.push((c, links));
-        }
-        if twice {
-            // After a merge, two ways may lead to one commit; round in circles they may not.
-            let links: HashMap<CommitId, Links> = page.iter().copied().collect();
-            oldest_first(ids, |c| Ok(links.get(&c).copied()), cyclic)?;
-        }
-        Ok(page)
+        page_of(ids, limit, |c| self.links_of(c))
     }
 
     fn remote_has(&self, ids: &[CommitId]) -> Result<Vec<bool>> {
@@ -2904,21 +2921,36 @@ mod tests {
         );
     }
 
-    /// A source whose history never ends: every page lists commits that were not listed before.
-    struct Endless(std::sync::atomic::AtomicUsize);
+    type Page = Vec<(CommitId, Links)>;
 
-    impl sealed::Sealed for Endless {}
+    /// A source that lists histories and has no objects.
+    struct Listing<F> {
+        page: F,
+        asked: std::sync::atomic::AtomicUsize,
+    }
 
-    impl Remote for Endless {
-        fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Vec<(CommitId, Links)>> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            let line = std::iter::successors(Some(ids[0]), |c| Some(CommitId(sha256(&c.0))));
-            let line: Vec<CommitId> = line.take(limit + 1).collect();
-            let parent = |c| Links {
-                parent: Some(c),
-                merged: None,
-            };
-            Ok(line.windows(2).map(|w| (w[0], parent(w[1]))).collect())
+    impl<F: Fn(&[CommitId], usize) -> Result<Page>> Listing<F> {
+        fn new(page: F) -> Self {
+            let asked = Default::default();
+            Listing { page, asked }
+        }
+
+        /// What comes of copying the history of `id` to an empty repository, and how many pages
+        /// were asked for.
+        fn copy(&self, limit: usize, id: CommitId) -> (Error, usize) {
+            let tmp = TempDir::new("listing");
+            let repo = Repository::init(tmp.0.join("r")).unwrap();
+            let error = transfer_at_most(limit, self, &repo, id).unwrap_err();
+            (error, self.asked.swap(0, Ordering::Relaxed))
+        }
+    }
+
+    impl<F> sealed::Sealed for Listing<F> {}
+
+    impl<F: Fn(&[CommitId], usize) -> Result<Page>> Remote for Listing<F> {
+        fn remote_chains(&self, ids: &[CommitId], limit: usize) -> Result<Page> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            (self.page)(ids, limit)
         }
 
         fn remote_has(&self, _: &[CommitId]) -> Result<Vec<bool>> {
@@ -2926,7 +2958,7 @@ mod tests {
         }
 
         fn remote_read(&self, _: &[CommitId]) -> Result<Vec<Vec<u8>>> {
-            unreachable!()
+            Err(invalid("listed"))
         }
 
         fn remote_write(&self, _: &[(CommitId, Vec<u8>)]) -> Result<()> {
@@ -2946,18 +2978,212 @@ mod tests {
         }
     }
 
+    /// A made-up commit ID.
+    fn commit(k: u64) -> CommitId {
+        CommitId(sha256(&k.to_le_bytes()))
+    }
+
+    fn links(parent: Option<CommitId>, merged: Option<CommitId>) -> Links {
+        Links { parent, merged }
+    }
+
+    /// With merges, too, a transfer takes about as many pages as there are commits for: a page
+    /// follows both links, and the next one goes on wherever it ended.
+    #[test]
+    fn a_history_with_merges_is_listed_in_few_pages() {
+        // Every third commit is a merge with the one before it, of a branch of two commits that
+        // began at one of the last ten merges. In the second history the branch is the parent.
+        let n = 30_000;
+        let history = |c: u64, swapped: bool| match c % 3 {
+            _ if c == 0 => links(None, None),
+            0 if swapped => links(Some(commit(c - 1)), Some(commit(c - 3))),
+            0 => links(Some(commit(c - 3)), Some(commit(c - 1))),
+            1 => links(Some(commit(3 * (c / 3).saturating_sub(c * 7 % 10))), None),
+            _ => links(Some(commit(c - 1)), None),
+        };
+        let numbers: HashMap<CommitId, u64> = (0..=n).map(|k| (commit(k), k)).collect();
+        for swapped in [false, true] {
+            let read = |c: CommitId| Ok(history(numbers[&c], swapped));
+            let source = Listing::new(|ids: &[CommitId], limit| page_of(ids, limit, read));
+            let (error, pages) = source.copy(MAX_TRANSFER, commit(n));
+            assert_eq!(error, invalid("listed"));
+            // A line of as many commits takes 9 pages for the first 8,176 and 6 for the rest.
+            assert!((15..=17).contains(&pages), "{pages}");
+        }
+    }
+
+    #[test]
+    fn a_listing_that_goes_on_repeating_itself_is_given_up() {
+        // Commits with even numbers are on a line, and every other one links to the first of them. A
+        // page begins with what was asked for, and is filled with that line from its beginning.
+        let next = |k: u64| links(Some(commit(k + 2)), (k % 2 == 1).then(|| commit(0)));
+        let numbers: HashMap<CommitId, u64> = (0..12_000).map(|k| (commit(k), k)).collect();
+        let source = Listing::new(|ids: &[CommitId], limit| {
+            let asked = ids.iter().map(|c| numbers[c]);
+            let line = (0..).step_by(2).filter(|&k| !ids.contains(&commit(k)));
+            let page = asked.chain(line).take(limit);
+            Ok(page.map(|k| (commit(k), next(k))).collect())
+        });
+        let (error, pages) = source.copy(10_000, commit(1));
+        assert!(
+            matches!(&error, Error::LimitExceeded(m) if m.contains("too often")),
+            "{error:?}"
+        );
+        // Nine pages of up to 4096 commits, and then as many of 4096 as make 40,000 in all.
+        assert_eq!(pages, 9 + 8);
+    }
+
+    /// Merges of merges of merges: the order is found without recursion.
+    #[test]
+    fn long_histories_are_ordered_on_a_small_stack() {
+        let n = 200_000u64;
+        let order = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let numbers: HashMap<CommitId, u64> = (0..=n).map(|k| (commit(k), k)).collect();
+                let read = |c: CommitId| {
+                    Ok(Some(match numbers[&c] {
+                        0 => links(None, None),
+                        k => links(Some(commit(0)), Some(commit(k - 1))),
+                    }))
+                };
+                oldest_first(&[commit(n)], read, cyclic).unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(order.into_iter().eq((0..=n).map(commit)));
+    }
+
+    /// The object of a commit without changes, and its ID.
+    fn object(format: u16, kind: u8, links: &[CommitId], message: &str) -> (CommitId, Vec<u8>) {
+        let mut bytes = OBJECT_MAGIC.to_vec();
+        bytes.extend(format.to_le_bytes());
+        bytes.push(kind);
+        for link in links {
+            bytes.extend(link.as_bytes());
+        }
+        put_bytes(&mut bytes, message.as_bytes());
+        bytes.push(0);
+        bytes.extend([0; 7]);
+        (CommitId(sha256(&bytes)), bytes)
+    }
+
+    #[test]
+    fn malformed_merges_are_rejected() {
+        let tmp = TempDir::new("malformed");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let open = || Repository::open(repo.path()).unwrap();
+        let root = Graph::directed().commit("root");
+        let [a, b] = ["a", "b"].map(|m| repo.store(&root.branch().commit(m)).unwrap());
+        // Without a mistake it is the merge that `merge` makes.
+        let (id, bytes) = object(MERGE_FORMAT, KIND_MERGE, &[a, b], "merge");
+        repo.receive_object(id, &bytes).unwrap();
+        let versions = [a, b].map(|c| repo.load(c).unwrap());
+        let merged = crate::merge(&versions[0], &versions[1], "merge").unwrap();
+        assert_eq!(merged.commit_id(), id);
+        assert_eq!(open().load(id).unwrap().commit_id(), id);
+        let truncated = bytes[..60].to_vec();
+        let cases = [
+            (object(2, 0, &[], "x"), "kind 0 for format 2"),
+            (object(2, 1, &[a], "x"), "kind 1 for format 2"),
+            (object(1, 2, &[a, b], "x"), "kind 2 for format 1"),
+            (object(1, 9, &[a, b], "x"), "kind 9 for format 1"),
+            (
+                object(3, 2, &[a, b], "x"),
+                "unsupported commit object format 3",
+            ),
+            (
+                (CommitId(sha256(&truncated)), truncated),
+                "truncated ID of the merged version",
+            ),
+        ];
+        for ((id, bytes), why) in cases {
+            let refused = |r: Result<()>| match r {
+                Err(Error::InvalidFormat(m)) => assert!(m.contains(why), "{m}"),
+                other => panic!("{why}: {other:?}"),
+            };
+            refused(repo.receive_object(id, &bytes));
+            assert!(!repo.contains(id));
+            // Whoever finds it all the same, in full or by its header, says the same.
+            let file = repo.object_path(id);
+            create_dirs(parent_dir(&file)).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            refused(open().load(id).map(drop));
+            refused(repo.is_ancestor(a, id).map(drop));
+            refused(repo.gc(&GcOptions::new().with_keep([id])).map(drop));
+            fs::remove_file(&file).unwrap();
+        }
+        // Both links have to lead to stored commits.
+        let missing = commit(0);
+        for links in [[a, missing], [missing, b]] {
+            let (id, bytes) = object(MERGE_FORMAT, KIND_MERGE, &links, "x");
+            match repo.receive_object(id, &bytes) {
+                Err(Error::CommitNotFound(c)) => assert_eq!(c, missing.to_string()),
+                other => panic!("{other:?}"),
+            }
+            assert!(!repo.contains(id));
+        }
+    }
+
+    /// No merge joins histories without a common ancestor, but an object can claim it.
+    #[test]
+    fn a_merge_of_unrelated_histories_does_not_load() {
+        let tmp = TempDir::new("two-roots");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let root = Graph::directed().commit("root");
+        let here = root.branch().commit("here");
+        // Another lineage, and another history in the same one.
+        let mut others = vec![Graph::directed().commit("other"), here.without_history()];
+        for other in others.clone() {
+            others.push(other.branch().commit("next"));
+        }
+        let here = repo.store(&here).unwrap();
+        for other in &others {
+            let other = repo.store(other).unwrap();
+            for links in [[here, other], [other, here]] {
+                let (id, bytes) = object(MERGE_FORMAT, KIND_MERGE, &links, "x");
+                repo.receive_object(id, &bytes).unwrap();
+                assert!(repo.is_ancestor(here, id).unwrap());
+                assert!(repo.is_ancestor(other, id).unwrap());
+                // Whatever the handle remembers.
+                let handles = [&[][..], &[here], &[other], &[here, other]].map(|known| {
+                    let handle = Repository::open(repo.path()).unwrap();
+                    for &c in known {
+                        handle.load(c).unwrap();
+                    }
+                    handle
+                });
+                for handle in handles.iter().chain([&repo]) {
+                    match handle.load(id) {
+                        Err(Error::InvalidFormat(m)) => {
+                            assert!(m.contains(&id.to_string()) && m.contains("one root"), "{m}");
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_listing_without_an_end_is_given_up() {
         let tmp = TempDir::new("endless");
         let repo = Repository::init(tmp.0.join("r")).unwrap();
-        let source = Endless(Default::default());
-        let start = CommitId([7; 32]);
-        match transfer_at_most(10_000, &source, &repo, start) {
-            Err(Error::LimitExceeded(m)) => assert!(m.contains("10000 commits"), "{m}"),
-            other => panic!("{other:?}"),
-        }
+        // Every page lists commits that were not listed before.
+        let source = Listing::new(|ids: &[CommitId], limit| {
+            let line = std::iter::successors(Some(ids[0]), |c| Some(CommitId(sha256(&c.0))));
+            let line: Vec<CommitId> = line.take(limit + 1).collect();
+            let page = line.windows(2).map(|w| (w[0], links(Some(w[1]), None)));
+            Ok(page.collect())
+        });
+        let (error, pages) = source.copy(10_000, CommitId([7; 32]));
+        assert!(
+            matches!(&error, Error::LimitExceeded(m) if m.contains("10000 commits")),
+            "{error:?}"
+        );
         // Pages of 16, 32, ... 4096 commits: ten of them hold 12,272.
-        assert_eq!(source.0.load(Ordering::Relaxed), 10);
+        assert_eq!(pages, 10);
         // A history of exactly the limit is copied.
         let mut tip = Graph::directed().commit("0");
         for k in 1..40 {
