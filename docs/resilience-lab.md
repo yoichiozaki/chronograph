@@ -502,7 +502,7 @@ node tests/site/resilience_lab_browser.mjs build/site                          #
   planner still move one commodity; the product families are evaluated exactly, but only for the
   intact network and the reference events, before and after the portfolio. Each customer needs
   the families in fixed proportions, no family substitutes for another, and contracted plant
-  regions are not modelled. Exact multicommodity flows cost about 0.3 s each on this network,
+  regions are not modelled. Exact multicommodity flows cost about 0.4 s each on this network,
   where an incremental single-commodity update costs about a millisecond, so planning with them
   would need far fewer events or an incremental multicommodity method.
 - **Steady states between repairs.** Within a checkpoint span the flow is a steady state: no
