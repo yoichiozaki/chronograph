@@ -59,8 +59,10 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 
+mod fixed;
 pub(crate) mod frozen;
 pub(crate) mod parallel;
+pub(crate) mod portable;
 pub(crate) mod rng;
 pub(crate) mod search;
 
@@ -78,12 +80,14 @@ mod covers;
 mod cuts;
 mod cycles;
 mod dag;
+mod determinant;
 mod distance;
 mod feedback;
 mod flows;
 pub mod generators;
 mod hashing;
 mod isomorphism;
+mod laplacian;
 mod layout;
 mod leiden;
 mod links;

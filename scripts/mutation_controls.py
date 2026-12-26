@@ -318,9 +318,8 @@ MUTATIONS = [
     Mutation(
         "an undirected edge's cost attribute applies in one direction only",
         REAL,
-        "            if !g.directed && u != v {\n                out[slot(g.out(v), g.out_start(v), u)] = cost;",
-        "            if false && !g.directed && u != v {\n"
-        "                out[slot(g.out(v), g.out_start(v), u)] = cost;",
+        "                if !g.directed && u != v {\n                    out.set(",
+        "                if false && !g.directed && u != v {\n                    out.set(",
         "undirected_costs_apply_in_both_directions",
     ),
     Mutation(

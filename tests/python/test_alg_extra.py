@@ -8,13 +8,17 @@ closed forms.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
 import math
 import random
+import struct
 import unittest
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from fractions import Fraction
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -22,6 +26,8 @@ import chronograph as cg
 from _oracle import OracleCase, connected_pair, groups, needs_networkx, nx, random_pair
 from chronograph import algorithms as alg
 from chronograph import generators as gen
+
+PARITY = Path(__file__).resolve().parents[1] / "wasm" / "parity.json"
 
 
 def nx_of(s: cg.Snapshot) -> Any:
@@ -505,6 +511,26 @@ class HashingTests(OracleCase):
         self.assertEqual(alg.weisfeiler_lehman_graph_hash(s), alg.weisfeiler_lehman_graph_hash(t))
 
 
+def hitting_time_constant(n: int, edges: list[tuple[int, int, int]]) -> Fraction:
+    """Kemeny's constant from the exact mean hitting times h_i = 1 + sum_k p_ik h_k of every
+    target, weighted by the stationary distribution, for a walk from node 0."""
+    a = [[Fraction(0)] * n for _ in range(n)]
+    for i, j, w in edges:
+        a[i][j] = a[j][i] = Fraction(w)
+    degree = [sum(row, Fraction(0)) for row in a]
+    total = Fraction(0)
+    for target in range(1, n):
+        others = [i for i in range(n) if i != target]
+        m = {i: [(degree[i] if i == j else 0) - a[i][j] for j in range(n)] + [degree[i]] for i in others}
+        for p in others:
+            for i in others:
+                if i != p:
+                    f = m[i][p] / m[p][p]
+                    m[i] = [x - f * y for x, y in zip(m[i], m[p], strict=True)]
+        total += degree[target] / sum(degree) * m[0][n] / m[0][0]
+    return total
+
+
 class SpectralTests(unittest.TestCase):
     def cases(self) -> list[cg.Snapshot]:
         out = [gen.petersen_graph(), gen.path_graph(7), gen.star_graph(5), gen.karate_club_graph(weighted=True)]
@@ -646,6 +672,78 @@ class SpectralTests(unittest.TestCase):
                 want = sum(1 / (1 - x) for x in vals[:-1])
                 self.assertAlmostEqual(alg.kemeny_constant(s, weighted=weighted), want, places=7)
 
+    def test_kemeny_constant_solves_the_hitting_time_equations(self) -> None:
+        # A walk that stays with probability w / (w + 1): the eigenvalue rounds to 1.
+        for k in range(64):
+            w = 2**k
+            s = cg.from_edges([("a", "a", w), ("b", "b", w), ("a", "b", 1)], directed=False)
+            self.assertEqual(alg.kemeny_constant(s, weighted=True), (w + 1) / 2)
+        rng = random.Random(285)
+        for _ in range(40):
+            # Two groups of heavy edges and loops, joined by a light edge.
+            n = rng.randint(3, 6)
+            heavy = [2 ** rng.randint(40, 63) + rng.randint(0, 9) for _ in range(20)]
+            edges = [(i, j, rng.choice(heavy)) for i in range(n) for j in range(i, n) if (i < n // 2) == (j < n // 2)]
+            edges.append((0, n - 1, rng.randint(1, 5)))
+            s = cg.from_edges([(f"v{i}", f"v{j}", w) for i, j, w in edges], directed=False)
+            want = hitting_time_constant(n, edges)
+            self.assertAlmostEqual(alg.kemeny_constant(s, weighted=True) / float(want), 1.0, places=12)
+
+    def test_light_edges_keep_their_effect_next_to_heavy_ones(self) -> None:
+        # a - b - c - d with weights w, 1, w: the second eigenvalue is 2w / (w + 1 + sqrt(w^2 + 1)),
+        # the normalized one 1 / (w + 1). The Laplacian's entries w + 1 round to w from 2^53 on.
+        for k in range(64):
+            w = 2**k
+            for order in itertools.permutations("abcd"):
+                a, b, c, d = order
+                s = cg.from_edges([(a, b, w), (b, c, 1), (c, d, w)], directed=False)
+                want = 2 * w / (w + 1 + math.sqrt(float(w) ** 2 + 1))
+                got = alg.algebraic_connectivity(s, weighted=True)
+                self.assertAlmostEqual(got / want, 1.0, places=13)
+                normalized = alg.algebraic_connectivity(s, weighted=True, normalized=True)
+                self.assertAlmostEqual(normalized * (w + 1), 1.0, places=13)
+                self.assertEqual(alg.laplacian_spectrum(s, weighted=True)[:2], [0.0, got])
+                x = alg.fiedler_vector(s, weighted=True)
+                self.assertAlmostEqual(math.sqrt(sum(t * t for t in x.values())), 1.0, places=14)
+                self.assertAlmostEqual(sum(x.values()), 0.0, places=14)
+                quotient = sum(weight * (x[u] - x[v]) ** 2 for u, v, weight in s.edges())
+                self.assertAlmostEqual(quotient / want, 1.0, places=11)
+                self.assertGreater(x["a"], 0)
+
+    def test_edges_without_weight_do_not_connect_a_weighted_graph(self) -> None:
+        bridge = cg.from_edges([("a", "b", 1), ("b", "c", 0), ("c", "d", 1)], directed=False)
+        triangle = cg.from_edges([("a", "b", 0), ("b", "c", 0), ("a", "c", 0)], directed=False)
+        for s in (bridge, triangle):
+            for normalized in (False, True):
+                with self.assertRaises(cg.NotConnectedError):
+                    alg.fiedler_vector(s, weighted=True, normalized=normalized)
+                self.assertEqual(alg.algebraic_connectivity(s, weighted=True, normalized=normalized), 0.0)
+                self.assertGreater(alg.algebraic_connectivity(s, normalized=normalized), 0.5)
+                self.assertAlmostEqual(sum(t * t for t in alg.fiedler_vector(s, normalized=normalized).values()), 1.0)
+        self.assertEqual(alg.laplacian_spectrum(bridge, weighted=True)[:2], [0.0, 0.0])
+        self.assertEqual(alg.spectral_ordering(bridge, weighted=True), ["a", "b", "c", "d"])
+
+    def test_closed_walk_counts_beyond_the_float_range(self) -> None:
+        # The largest eigenvalue of a clique is n - 1, and exp(711) exceeds the largest float,
+        # but the 712 centralities that share it do not.
+        def clique(n: int) -> cg.Snapshot:
+            g = cg.Graph(directed=False)
+            ids = [f"n{i:03}" for i in range(n)]
+            g.add_nodes([*ids, "alone"])
+            g.add_edges([(u, v, 1) for u, v in itertools.combinations(ids, 2)])
+            return g.commit("clique")
+
+        s = clique(712)
+        got = alg.subgraph_centrality(s)
+        self.assertEqual(got["alone"], 1.0)
+        want = math.exp(700) / 712 * math.exp(11)
+        for v in ("n000", "n711"):
+            self.assertAlmostEqual(got[v] / want, 1.0, places=9)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.estrada_index(s)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.subgraph_centrality(clique(720))
+
     def test_errors(self) -> None:
         disconnected = gen.empty_graph(3)
         with self.assertRaises(cg.NotConnectedError):
@@ -665,6 +763,90 @@ class SpectralTests(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             alg.resistance_distance(g.commit("zero"), "a", "b", weighted=True)
         self.assertEqual(alg.laplacian_spectrum(gen.empty_graph(0)), [])
+
+
+class TiedNodes(unittest.TestCase):
+    """Nodes with the same coordinate in the Fiedler vector follow each other in ID order."""
+
+    def test_ties_keep_the_id_order_under_every_labeling(self) -> None:
+        edges = [(0, 1), (1, 3), (1, 4), (2, 3), (2, 4)]
+        s = cg.from_edges([(str(u), str(v)) for u, v in edges], directed=False)
+        self.assertEqual(alg.spectral_ordering(s), ["0", "1", "3", "4", "2"])
+        x = [0.8115, 0.1380, -0.4375, -0.2560, -0.2560]  # by numpy.linalg.eigh; 3 and 4 are twins
+        for at in itertools.permutations("vwxyz"):
+            s = cg.from_edges([(at[u], at[v]) for u, v in edges], directed=False)
+            sign = 1 if x[at.index("v")] > 0 else -1
+            want = sorted(range(5), key=lambda i: (-sign * x[i], at[i]))
+            self.assertEqual(alg.spectral_ordering(s), [at[i] for i in want])
+
+    def test_relabeling_a_graph_relabels_its_ordering(self) -> None:
+        compared = 0
+        for s in portable_graphs():
+            first, *rest = sorted(s.nodes())
+            x = alg.fiedler_vector(s, weighted=True)
+            if abs(x[first]) < 1e-9:
+                continue  # another node chooses the sign
+            compared += 1
+            new = {first: first} | dict(zip(rest, reversed(rest), strict=True))
+            r = alg.relabel_nodes(s, new)
+            y = alg.fiedler_vector(r, weighted=True)
+            for v in s.nodes():
+                self.assertAlmostEqual(x[v], y[new[v]], places=12)
+            want = sorted(r.nodes(), key=lambda v: (-round(y[v], 9), v))
+            self.assertEqual(alg.spectral_ordering(r, weighted=True), want)
+        self.assertGreater(compared, 30)
+
+
+def portable_graphs() -> list[cg.Snapshot]:
+    """The graphs of tests/wasm/parity.json, which tests/wasm/smoke.mjs builds as well: random
+    trees, whose leaves often have twins, with a few more edges."""
+    state = 415
+
+    def below(n: int) -> int:
+        nonlocal state
+        state = (state + 0x9E3779B97F4A7C15) % 2**64
+        z = state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9 % 2**64
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB % 2**64
+        return (z ^ (z >> 31)) % n
+
+    out = []
+    for _ in range(40):
+        n = 4 + below(9)
+        edges = {}
+        for k in range(1, n + below(n)):
+            v = k if k < n else 1 + below(n - 1)
+            u = below(v)
+            edges[u, v] = 1 + below(9)
+        out.append(cg.from_edges([(f"v{u:02}", f"v{v:02}", w) for (u, v), w in edges.items()], directed=False))
+    return out
+
+
+class SameBitsEverywhere(unittest.TestCase):
+    """Floating-point results do not depend on the platform's mathematics library. The WebAssembly
+    module, which has another one, is checked against the same digests by tests/wasm/smoke.mjs.
+    A deliberate change of a method changes its digest: record the one that a failure shows, and
+    check that the module agrees."""
+
+    def test_results_have_the_recorded_digests(self) -> None:
+        def flat(x: object) -> bytes:
+            if isinstance(x, str):
+                return x.encode() + b"\0"
+            if isinstance(x, (int, float)):
+                return struct.pack("<d", x)
+            if isinstance(x, dict):
+                x = x.items()
+            assert isinstance(x, Iterable)
+            return b"".join(map(flat, x))
+
+        graphs = portable_graphs()
+        for case in json.loads(PARITY.read_text(encoding="utf-8")):
+            with self.subTest(case["function"], **case["args"]):
+                f = getattr(alg, case["function"])
+                digest = hashlib.sha256()
+                for s in graphs:
+                    digest.update(flat(f(s, **case["args"])))
+                self.assertEqual(digest.hexdigest(), case["digest"])
 
 
 @needs_networkx

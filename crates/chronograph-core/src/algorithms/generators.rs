@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::new_snapshot;
+use super::portable::{ln, ln_1p};
 use super::rng::Rng;
 use crate::error::{Error, Result};
 use crate::graph::{MAX_LIVE_NODES, Snapshot};
@@ -859,12 +860,12 @@ fn bernoulli_indexes(count: u128, p: f64, rng: &mut Rng, mut f: impl FnMut(u128)
         (0..count).for_each(f);
         return;
     }
-    let lp = (-p).ln_1p();
+    let lp = ln_1p(-p);
     let mut i: u128 = 0;
     loop {
         // 1 - unit() is in (0, 1], so the logarithm is finite and the skip nonnegative (or
         // +inf when p is subnormal, which ends the walk).
-        let skip = ((1.0 - rng.unit()).ln() / lp).floor();
+        let skip = (ln(1.0 - rng.unit()) / lp).floor();
         if skip >= (count - i) as f64 {
             return;
         }

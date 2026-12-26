@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::portable::exp;
 use super::rng::Rng;
 use super::{check_positive, require_undirected, to_groups};
 use crate::error::{Error, Result};
@@ -165,7 +166,7 @@ fn refine(level: &Level, comm: &[usize], gamma: f64, theta: f64, rng: &mut Rng) 
             let top = options.iter().map(|&(_, x)| x).fold(f64::MIN, f64::max);
             let weights: Vec<f64> = options
                 .iter()
-                .map(|&(_, x)| ((x - top) / theta).exp())
+                .map(|&(_, x)| exp((x - top) / theta))
                 .collect();
             let mut pick = rng.unit() * weights.iter().sum::<f64>();
             let mut chosen = options[options.len() - 1].0;

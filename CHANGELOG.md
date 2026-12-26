@@ -457,6 +457,48 @@ Versioned knowledge graphs, live queries and exact optimization
 - The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they
   give their child processes the encoding they read (#423).
 
+### Fixed
+
+- **Algorithm library: rounding no longer decides** ([decision 86](docs/decisions.md)). Weights
+  and costs of very different sizes gave wrong answers where an algorithm compared or
+  subtracted rounded numbers:
+  - `linear_sum_assignment` compares total costs exactly; it scaled large costs down, which could
+    round the small ones that decide to 0 (#281).
+  - `time_window` compares ints and floats by value, as Python does; a contact at `2.0**53` was in the
+    window that starts at `2**53 + 1`, apart from one at `2**53` (#282).
+  - `number_of_spanning_trees` is the exact count, rounded once, for every root and size; the
+    estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
+  - `kemeny_constant` stays finite and accurate for walks that seldom leave a node or a group of
+    nodes; it became infinite (#285).
+  - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
+    spanning forests and the choice of a parallel edge (#287).
+  - `laplacian_spectrum`, `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` and
+    `spectral_layout` keep light edges next to heavy ones: every eigenvalue has a small relative
+    error, and the zeros are exact. A unit edge between two heavy pairs could give a connectivity
+    of 2,048 instead of 1 (#288).
+  - `average_shortest_path_length` no longer fails for large sums of distances, and `wiener_index`
+    only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
+    other measures that divide by a product of two counts are right beyond 65,536 nodes or
+    neighbors (#313).
+  - `subgraph_centrality` and `estrada_index` raise `LimitExceededError` where they returned NaN
+    or infinity, and are finite for every graph whose values are floats (#453).
+- **The same bits on every platform** (#415): the algorithms compute exponentials, logarithms, cube
+  roots, sines and cosines themselves, so their floating-point results, and the orders and random
+  choices that depend on them, no longer differ between Windows, Linux, macOS and WebAssembly. In
+  `spectral_ordering` nodes with equal coordinates follow their IDs, and the Fiedler vector of a
+  repeated eigenvalue is unique.
+- `fiedler_vector` with `weighted=True` raises `NotConnectedError` if only edges of weight 0
+  connect the graph, and `spectral_ordering` then orders the parts one by one (#455).
+- `time_window` no longer takes quadratic time around a node with many attributed edges (#286).
+- A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
+  (#289).
+- `approximate_personalized_pagerank` and `pagerank_nibble` raise `LimitExceededError` for an
+  `alpha` and `epsilon` that need more than `2**32` pushes; they never returned (#454).
+- Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
+  exponential time (#283).
+- Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
+  table of errors (#458).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

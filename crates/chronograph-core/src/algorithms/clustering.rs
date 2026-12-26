@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use super::frozen::Frozen;
+use super::portable::cbrt;
 use super::{NodeMap, require_undirected, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -128,7 +129,7 @@ fn undirected_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
         // Corner `v` of a triangle adds the cube root of its edge-weight product.
         let mut add = |v: usize, x: usize, y: usize| {
             let (u, w) = if x < y { (x, y) } else { (y, x) };
-            t[v] += (wt(v, u) * wt(u, w) * wt(w, v)).cbrt();
+            t[v] += cbrt(wt(v, u) * wt(u, w) * wt(w, v));
         };
         for_each_triangle(&adj, |a, b, c| {
             add(a, b, c);
@@ -149,7 +150,8 @@ fn undirected_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
             if d < 2 || t == 0.0 {
                 0.0
             } else {
-                t / (d * (d - 1)) as f64
+                // The product need not fit the 32-bit `usize` of WebAssembly.
+                t / (d as f64 * (d - 1) as f64)
             }
         })
         .collect()
@@ -209,19 +211,19 @@ fn weighted_directed_triangles(
         for &k in &pred[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(j, i) * w(k, i) * w(k, j)).cbrt();
+                t += cbrt(w(j, i) * w(k, i) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(j, i) * w(k, i) * w(j, k)).cbrt();
+                t += cbrt(w(j, i) * w(k, i) * w(j, k));
             }
         }
         for &k in &succ[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(j, i) * w(i, k) * w(k, j)).cbrt();
+                t += cbrt(w(j, i) * w(i, k) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(j, i) * w(i, k) * w(j, k)).cbrt();
+                t += cbrt(w(j, i) * w(i, k) * w(j, k));
             }
         }
     }
@@ -230,19 +232,19 @@ fn weighted_directed_triangles(
         for &k in &pred[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(i, j) * w(k, i) * w(k, j)).cbrt();
+                t += cbrt(w(i, j) * w(k, i) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(i, j) * w(k, i) * w(j, k)).cbrt();
+                t += cbrt(w(i, j) * w(k, i) * w(j, k));
             }
         }
         for &k in &succ[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(i, j) * w(i, k) * w(k, j)).cbrt();
+                t += cbrt(w(i, j) * w(i, k) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(i, j) * w(i, k) * w(j, k)).cbrt();
+                t += cbrt(w(i, j) * w(i, k) * w(j, k));
             }
         }
     }
@@ -270,10 +272,10 @@ pub fn transitivity(snapshot: &Snapshot) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let t = triangle_counts(&g);
-    let (mut tri, mut triads) = (0usize, 0usize);
+    let (mut tri, mut triads) = (0u64, 0u64);
     for v in 0..g.n() {
-        let d = plain_neighbors(&g, v).len();
-        tri += 2 * t[v];
+        let d = plain_neighbors(&g, v).len() as u64;
+        tri += 2 * t[v] as u64;
         triads += d * d.saturating_sub(1);
     }
     Ok(if tri == 0 {
@@ -397,7 +399,7 @@ pub fn rich_club_coefficient(snapshot: &Snapshot) -> Result<BTreeMap<usize, f64>
         }
         out.insert(
             k,
-            2.0 * edges_above as f64 / (nodes_above * (nodes_above - 1)) as f64,
+            2.0 * edges_above as f64 / (nodes_above as f64 * (nodes_above - 1) as f64),
         );
     }
     Ok(out)

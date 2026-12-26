@@ -1006,6 +1006,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Ill-formed or recursive [SHACL](shacl.md) shapes graph, invalid `sh:pattern` or regular expression | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Malformed or invalid [SPARQL](sparql.md) query or update request | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | SPARQL evaluation above `max_solutions` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Approximate PageRank that needs more than 2³² pushes | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |

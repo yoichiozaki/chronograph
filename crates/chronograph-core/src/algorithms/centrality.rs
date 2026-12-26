@@ -1,7 +1,7 @@
 //! Centrality: degree, closeness, harmonic, betweenness (of nodes and edges; exact, sampled and
 //! for subsets), eigenvector, Katz, HITS, Laplacian centrality and VoteRank.
 //!
-//! Betweenness uses Brandes' accumulation (`O(nm)` unweighted, `O(nm + n^2 log n)` weighted)
+//! Betweenness uses Brandes' accumulation (`O(nm)` unweighted, `O(nm log n)` weighted)
 //! and, like closeness and harmonic centrality, runs its per-source searches in parallel with
 //! a deterministic reduction. Scores follow the NetworkX definitions and scaling conventions.
 
@@ -702,7 +702,8 @@ pub fn betweenness_centrality_subset(
     );
     let mut bc = sum_parts(n, parts);
     let scale = if normalized {
-        (n > 2).then(|| 1.0 / ((n - 1) * (n - 2)) as f64)
+        // The product of two node counts does not fit the 32-bit `usize` of WebAssembly.
+        (n > 2).then(|| 1.0 / ((n - 1) as f64 * (n - 2) as f64))
     } else {
         (!g.directed).then_some(0.5)
     };
@@ -738,7 +739,7 @@ pub fn edge_betweenness_centrality(
     );
     let flow = sum_parts(entries, parts);
     let scale = if normalized {
-        (n > 1).then(|| 1.0 / (n * (n - 1)) as f64)
+        (n > 1).then(|| 1.0 / (n as f64 * (n - 1) as f64))
     } else {
         (!g.directed).then_some(0.5)
     };

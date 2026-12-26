@@ -298,6 +298,11 @@ pub fn bidirectional_dijkstra(
 /// `heuristic(node)` estimates the remaining cost to `target`; with an admissible estimate
 /// (never above the true cost) the path is optimal. Each node's estimate is requested at most
 /// once; an error from it aborts the search.
+///
+/// With a consistent estimate (`h(u) <= w(u, v) + h(v)` for every arc) each node is expanded
+/// once, in `O((n + m) log n)`. An admissible estimate need not be consistent: a node is then
+/// expanded again whenever a cheaper way to it turns up, exponentially often in the worst case.
+/// The estimate 0 is consistent, and so is the largest of several consistent ones.
 pub fn astar_path(
     snapshot: &Snapshot,
     source: &str,
@@ -626,15 +631,194 @@ pub fn all_shortest_paths(
     Ok(out.iter().map(|p| ids_path(&g, p)).collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Arcs that the reachability checks of [`masked`] examined.
+    static CHECKED_ARCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_checked(_arcs: usize) {
+    #[cfg(test)]
+    CHECKED_ARCS.with(|c| c.set(c.get() + _arcs));
+}
+
+/// Which zero-cost tight arcs the walk of [`masked`] can follow: those from whose head the
+/// target can still be reached without revisiting the walk.
+///
+/// Every node with a distance has a tight path to the target, so only the walk can be in the
+/// way. It never is when the arc leaves its strongly connected component of zero-cost tight
+/// arcs, from which no path leads back. Inside a component of several nodes (a cycle of
+/// zero-cost arcs; every zero-cost undirected edge is one) the head needs a path off the walk to
+/// an exit of the component, as a breadth-first search backwards from the exits shows. Such a
+/// search is kept: it gives every node that it reaches a witness of `depth` arcs through nodes
+/// of smaller depth, which holds until the walk takes a node of smaller depth.
+struct Escapes<'a, F: Fn(usize, u32, u64) -> Option<u128>> {
+    g: &'a Frozen,
+    /// The cost of an arc if it is usable and tight.
+    tight: F,
+    target: usize,
+    /// Tarjan's algorithm, run from the first node of a distance level that is asked about:
+    /// the number of nodes discovered, their 1-based discovery and low indexes and the stack of
+    /// nodes without a component.
+    discovered: u32,
+    index: Vec<u32>,
+    low: Vec<u32>,
+    pending: Vec<usize>,
+    /// Component of every node, 0 before it is known; `members` lists component `c` from
+    /// `starts[c - 1]` to `starts[c]`.
+    component: Vec<u32>,
+    members: Vec<usize>,
+    starts: Vec<usize>,
+    /// The kept search: its component (0: none), the depth of the component's nodes (`NONE` if
+    /// no exit was in reach) and the smallest depth the walk has taken since.
+    searched: u32,
+    depth: Vec<u32>,
+    taken: u32,
+}
+
+impl<'a, F: Fn(usize, u32, u64) -> Option<u128>> Escapes<'a, F> {
+    fn new(g: &'a Frozen, target: usize, tight: F) -> Self {
+        let n = g.n();
+        Escapes {
+            g,
+            tight,
+            target,
+            discovered: 0,
+            index: vec![0; n],
+            low: vec![0; n],
+            pending: Vec::new(),
+            component: vec![0; n],
+            members: Vec::new(),
+            starts: vec![0],
+            searched: 0,
+            depth: vec![NONE; n],
+            taken: NONE,
+        }
+    }
+
+    /// Whether the walk, at `x`, can follow the zero-cost tight arc to `y`, which is off the
+    /// walk (`on_path`).
+    fn open(&mut self, x: usize, y: usize, on_path: &[bool]) -> bool {
+        if self.component[x] == 0 {
+            self.components_from(x);
+        }
+        let c = self.component[x];
+        if self.component[y] != c {
+            return true;
+        }
+        // A node without a witness has none on a longer walk either.
+        if self.searched != c || (self.depth[y] != NONE && self.depth[y] > self.taken) {
+            self.search(c, on_path);
+        }
+        self.depth[y] != NONE
+    }
+
+    /// Records that the walk has moved to `y`.
+    fn take(&mut self, y: usize) {
+        if self.component[y] == self.searched {
+            self.taken = self.taken.min(self.depth[y]);
+        }
+    }
+
+    /// Assigns components to the nodes that zero-cost tight arcs reach from `root`.
+    fn components_from(&mut self, root: usize) {
+        let mut frames: Vec<(usize, usize)> = Vec::new();
+        let mut enter = Some(root);
+        loop {
+            if let Some(x) = enter.take() {
+                self.discovered += 1;
+                (self.index[x], self.low[x]) = (self.discovered, self.discovered);
+                self.pending.push(x);
+                frames.push((x, 0));
+                count_checked(self.g.out(x).len());
+            }
+            let Some(&mut (x, ref mut next)) = frames.last_mut() else {
+                break;
+            };
+            let (to, ws) = self.g.adj(x, false);
+            if let Some(&y) = to.get(*next) {
+                let w = ws[*next];
+                *next += 1;
+                if (self.tight)(x, y, w) != Some(0) {
+                    continue;
+                }
+                let y = y as usize;
+                if self.index[y] == 0 {
+                    enter = Some(y);
+                } else if self.component[y] == 0 {
+                    self.low[x] = self.low[x].min(self.index[y]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                self.low[parent] = self.low[parent].min(self.low[x]);
+            }
+            if self.low[x] == self.index[x] {
+                let c = self.starts.len() as u32;
+                while let Some(z) = self.pending.pop() {
+                    self.component[z] = c;
+                    self.members.push(z);
+                    if z == x {
+                        break;
+                    }
+                }
+                self.starts.push(self.members.len());
+            }
+        }
+    }
+
+    /// Searches component `c` backwards from its exits off the walk: the target, the tails of
+    /// positive tight arcs and of zero-cost ones to other components.
+    fn search(&mut self, c: u32, on_path: &[bool]) {
+        (self.searched, self.taken) = (c, NONE);
+        let members = self.starts[c as usize - 1]..self.starts[c as usize];
+        let mut queue = Vec::new();
+        for i in members {
+            let z = self.members[i];
+            self.depth[z] = NONE;
+            if on_path[z] {
+                continue;
+            }
+            let (to, ws) = self.g.adj(z, false);
+            count_checked(to.len());
+            let leaves = |(&u, &w): (&u32, &u64)| {
+                (self.tight)(z, u, w).is_some_and(|c0| c0 > 0 || self.component[u as usize] != c)
+            };
+            if z == self.target || to.iter().zip(ws).any(leaves) {
+                self.depth[z] = 0;
+                queue.push(z);
+            }
+        }
+        let mut head = 0;
+        while let Some(&x) = queue.get(head) {
+            head += 1;
+            let (from, ws) = self.g.adj(x, self.g.directed);
+            count_checked(from.len());
+            for (&z, &w) in from.iter().zip(ws) {
+                let zu = z as usize;
+                if self.component[zu] == c
+                    && self.depth[zu] == NONE
+                    && !on_path[zu]
+                    && (self.tight)(zu, x as u32, w) == Some(0)
+                {
+                    self.depth[zu] = self.depth[x] + 1;
+                    queue.push(zu);
+                }
+            }
+        }
+    }
+}
+
 /// The shortest simple path `s → t` avoiding blocked nodes and arcs that comes first by its ID
 /// sequence, with its length; `None` if `t` is unreachable.
 ///
 /// A reverse search gives every node's distance to `t`; the tight arcs (`w(x, y) + d(y) =
 /// d(x)`) are exactly the arcs of shortest paths. The walk from `s` takes the smallest tight
 /// successor from which `t` stays reachable without revisiting the path, so it never
-/// backtracks. Only zero-cost arcs need that check: a positive tight arc leads strictly closer
-/// to `t` than every node already on the path. A failed check marks every node it explored
-/// as dead for the rest of the walk, since the path only grows.
+/// backtracks. Only zero-cost arcs need that check (see [`Escapes`]): a positive tight arc leads
+/// strictly closer to `t` than every node already on the path.
 fn masked(
     g: &Frozen,
     s: usize,
@@ -684,10 +868,8 @@ fn masked(
             && !blocked_arcs.contains(&(x as u32, y)))
         .then_some(c)
     };
+    let mut escapes = None;
     let mut on_path = vec![false; n];
-    let mut dead = vec![false; n];
-    let mut mark = vec![0u32; n];
-    let mut stamp = 0u32;
     let mut path = vec![s];
     on_path[s] = true;
     let mut cur = s;
@@ -696,49 +878,28 @@ fn masked(
         let mut next = None;
         for (&y, &w) in to.iter().zip(ws) {
             let yu = y as usize;
-            if on_path[yu] || dead[yu] {
+            if on_path[yu] {
                 continue;
             }
             let Some(c) = tight(cur, y, w) else {
                 continue;
             };
-            if c == 0 && yu != t {
-                // Search the zero-cost tight arcs off the path for `t` or a positive tight arc.
-                stamp += 1;
-                mark[yu] = stamp;
-                let (mut stack, mut seen) = (vec![yu], vec![yu]);
-                let mut found = false;
-                'explore: while let Some(z) = stack.pop() {
-                    let (zt, zw) = g.adj(z, false);
-                    for (&u, &wu) in zt.iter().zip(zw) {
-                        let uu = u as usize;
-                        let Some(cu) = tight(z, u, wu) else {
-                            continue;
-                        };
-                        if cu > 0 || uu == t {
-                            found = true;
-                            break 'explore;
-                        }
-                        if !on_path[uu] && !dead[uu] && mark[uu] != stamp {
-                            mark[uu] = stamp;
-                            seen.push(uu);
-                            stack.push(uu);
-                        }
-                    }
-                }
-                if !found {
-                    for z in seen {
-                        dead[z] = true;
-                    }
-                    continue;
-                }
+            if c > 0
+                || yu == t
+                || escapes
+                    .get_or_insert_with(|| Escapes::new(g, t, tight))
+                    .open(cur, yu, &on_path)
+            {
+                next = Some(yu);
+                break;
             }
-            next = Some(yu);
-            break;
         }
         let y = next?;
         on_path[y] = true;
         path.push(y);
+        if let Some(escapes) = &mut escapes {
+            escapes.take(y);
+        }
         cur = y;
     }
     Some((dt[s], path))
@@ -751,8 +912,13 @@ fn path_cost(g: &Frozen, path: &[usize], weighted: bool) -> u128 {
 }
 
 /// The `k` shortest simple paths `source → target` in non-decreasing length, as
-/// `(length, path)` (Yen's algorithm, `O(k n (m + n log n))`). Paths of equal length are
-/// ordered by their ID sequences. Fewer than `k` paths are returned when no more exist.
+/// `(length, path)`. Paths of equal length are ordered by their ID sequences. Fewer than `k`
+/// paths are returned when no more exist.
+///
+/// Yen's algorithm: one search per node of each path but the last, `O(k n (n + m) log n)` in
+/// all, plus `O(k^2 n)` to compare the paths. Cycles of zero-cost arcs on shortest paths can cost
+/// more, up to `O(n (n + m))` in one search, if the path that comes first by IDs keeps running
+/// into itself there.
 pub fn k_shortest_paths(
     snapshot: &Snapshot,
     source: &str,
@@ -776,12 +942,17 @@ pub fn k_shortest_paths(
     let mut candidates: BTreeSet<(u128, Vec<usize>)> = BTreeSet::new();
     while accepted.len() < k {
         let prev = accepted[accepted.len() - 1].1.clone();
+        // How many nodes every accepted path shares with the last one from the source on.
+        let common: Vec<usize> = accepted
+            .iter()
+            .map(|(_, p)| p.iter().zip(&prev).take_while(|(a, b)| a == b).count())
+            .collect();
         for j in 0..prev.len().saturating_sub(1) {
             let spur = prev[j];
             let root = &prev[..=j];
             let mut arcs = HashSet::new();
-            for (_, p) in &accepted {
-                if p.len() > j + 1 && &p[..=j] == root {
+            for ((_, p), &common) in accepted.iter().zip(&common) {
+                if p.len() > j + 1 && common > j {
                     let (a, b) = (p[j] as u32, p[j + 1] as u32);
                     arcs.insert((a, b));
                     if !g.directed {
@@ -1052,6 +1223,106 @@ mod tests {
                     .map(|(c, p)| (*c, p.iter().map(|v| format!("{v:02}")).collect()))
                     .collect();
                 assert_eq!(got, want, "round {round}, k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn k_shortest_paths_through_zero_cost_cycles_match_exhaustive_enumeration() {
+        let mut rng = Rng::new(289);
+        for round in 0..400 {
+            let directed = round % 2 == 0;
+            let n = 3 + rng.below(5) as usize;
+            // Half of the graphs cost nothing at all: every tie, and every cycle, is at one
+            // distance from the target.
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, 3 * n, round as u64 / 2 % 2);
+            let (s, t) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+            let want: Vec<(u128, Vec<String>)> = simple_paths(n, directed, &edges, true, s, t)
+                .into_iter()
+                .map(|(c, p)| (c, p.iter().map(|v| format!("{v:02}")).collect()))
+                .collect();
+            for k in [1, 3, 12] {
+                let got = k_shortest_paths(&snap, &format!("{s:02}"), &format!("{t:02}"), k, true)
+                    .unwrap();
+                let got: Vec<(u128, Vec<String>)> = got
+                    .into_iter()
+                    .map(|(c, p)| (c, p.iter().map(|x| x.to_string()).collect()))
+                    .collect();
+                assert_eq!(got, want[..k.min(want.len())], "round {round}, k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn k_shortest_paths_check_zero_cost_arcs_in_linear_work_per_search() {
+        let checked = |s: &Snapshot, first: &str, last: &str| {
+            CHECKED_ARCS.with(|c| c.set(0));
+            let paths = k_shortest_paths(s, first, last, 2, true).unwrap();
+            assert_eq!(paths.len(), 2);
+            (paths, CHECKED_ARCS.with(|c| c.get()))
+        };
+        for n in [64, 128, 256] {
+            let names: Vec<String> = (0..n).map(|i| format!("{i:03}")).collect();
+            let arc = |i: usize, j: usize| (names[i].as_str(), names[j].as_str(), 0);
+            // One or two positions ahead, for free: the first path takes every position and each
+            // of the n - 1 searches for the second one runs through the rest of the chain.
+            let steps = (1..=2).flat_map(|d| (0..n - d).map(move |i| (i, i + d)));
+            let s = snapshot(
+                true,
+                &[],
+                &steps.map(|(i, j)| arc(i, j)).collect::<Vec<_>>(),
+            );
+            let (paths, work) = checked(&s, &names[0], &names[n - 1]);
+            assert_eq!(strs(&paths[0].1), names);
+            assert_eq!(paths[1].1.len(), n - 1);
+            assert!(work <= 2 * n * n, "{work} arcs for {n} nodes");
+            // Undirected zero-cost edges are cycles: both ways around a ring.
+            let ring: Vec<_> = (0..n).map(|i| arc(i, (i + 1) % n)).collect();
+            let s = snapshot(false, &[], &ring);
+            let (paths, work) = checked(&s, &names[0], &names[n / 2]);
+            assert_eq!(paths[0].1.len(), n / 2 + 1);
+            assert_eq!(paths[1].1.len(), n / 2 + 1);
+            assert!(work <= 6 * n * n, "{work} arcs for a ring of {n} nodes");
+        }
+    }
+
+    /// Estimates that never exceed the true cost keep A* exact, consistent or not.
+    #[test]
+    fn astar_expands_nodes_again_under_inconsistent_estimates() {
+        // The cheaper way to b (1 + 1) turns up after b was expanded at cost 3, because a's
+        // estimate 4 exceeds the step to b plus b's estimate 0.
+        let s = snapshot(
+            true,
+            &[],
+            &[("s", "a", 1), ("s", "b", 3), ("a", "b", 1), ("b", "t", 3)],
+        );
+        let mut estimate = |v: &str| Ok(if v == "a" { 4 } else { 0 });
+        let (length, path) = astar_path(&s, "s", "t", true, &mut estimate)
+            .unwrap()
+            .unwrap();
+        assert_eq!((length, strs(&path)), (5, vec!["s", "a", "b", "t"]));
+        let mut rng = Rng::new(283);
+        for round in 0..500 {
+            let directed = round % 2 == 0;
+            let n = 2 + rng.below(8) as usize;
+            let (snap, edges) = random_snapshot(&mut rng, directed, n, 3 * n, 9);
+            let d = all_pairs(n, directed, &edges, true);
+            let t = rng.below(n as u64) as usize;
+            // Any value up to the true remaining cost, anything where there is none.
+            let h: Vec<u128> = (0..n)
+                .map(|v| u128::from(rng.below(d[v][t].map_or(50, |x| x as u64) + 1)))
+                .collect();
+            for s in 0..n {
+                let mut estimate = |v: &str| Ok(h[v.parse::<usize>().unwrap()]);
+                let found = astar_path(
+                    &snap,
+                    &format!("{s:02}"),
+                    &format!("{t:02}"),
+                    true,
+                    &mut estimate,
+                )
+                .unwrap();
+                assert_eq!(found.map(|(length, _)| length), d[s][t], "round {round}");
             }
         }
     }

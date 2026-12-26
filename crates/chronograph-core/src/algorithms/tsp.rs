@@ -8,6 +8,7 @@
 //! complete graph's edge weights.
 
 use super::frozen::Frozen;
+use super::portable::exp;
 use super::rng::Rng;
 use super::search::{INF, search};
 use super::{Path, not_connected, require_directed, require_undirected, to_ids};
@@ -263,7 +264,7 @@ fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
             let mut candidate = tour.clone();
             swap_move(&mut candidate, rng);
             let c = dist.tour_cost(&candidate);
-            let accept = c <= cost || (-((c - cost) as f64) / temp).exp() >= rng.unit();
+            let accept = c <= cost || exp(-((c - cost) as f64) / temp) >= rng.unit();
             if accept {
                 tour = candidate;
                 cost = c;

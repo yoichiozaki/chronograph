@@ -1,0 +1,19 @@
+[
+  {"function": "spectral_ordering", "args": {}, "digest": "4bf1956f7d90ecf8752bdb74af90ec3b35fe14347fedacb41acc0876a2a71c97"},
+  {"function": "spectral_ordering", "args": {"weighted": true, "normalized": true}, "digest": "4c6797649922d9cbfe3737ebac08709ef882e70dd2e05021e43bd4f28928c336"},
+  {"function": "fiedler_vector", "args": {}, "digest": "3bb3d19332a36441c0eb5cc5c80089a59b4224570f723afda94499d60425eed1"},
+  {"function": "fiedler_vector", "args": {"weighted": true}, "digest": "ff518a056f03de9992d92cb09a4e61b4b357ee8b313fd007c02b6a567789cb16"},
+  {"function": "laplacian_spectrum", "args": {"weighted": true}, "digest": "c8ebe9dbbfb583ce0e3506ba355d9ed85443678b901bb8e378b7f58e6b665b13"},
+  {"function": "laplacian_spectrum", "args": {"normalized": true}, "digest": "f8e0d8dc1cbcfae2b91897f3b186ecb1d8677b6dbb69258af7df1b3e3ba88fdd"},
+  {"function": "adjacency_spectrum", "args": {"weighted": true}, "digest": "2e358d7b5f53d2d46063d0c1bf1dedb3c42b908b5cb95187baaf47d2b3fef417"},
+  {"function": "clustering", "args": {"weighted": true}, "digest": "45d93dccd7d467ee33262ee3c265b66fd68ea10fec062a83555537253dd92e1e"},
+  {"function": "adamic_adar_index", "args": {}, "digest": "a6f17b0092761e0c95f189f2d7fe6231d29fae286b160c98d8962db96aaaa25c"},
+  {"function": "effective_diameter", "args": {"log2m": 4, "seed": 1}, "digest": "76bf019fe95696421b36966875eb28e4f2afee2fcab769b4aa4e0417f33ceb08"},
+  {"function": "leiden_communities", "args": {"metric": "modularity", "theta": 1.5, "seed": 5}, "digest": "a7252cb061ded13d6ce2ba6a53878d1a4081ff38896155f63eab337694740f1a"},
+  {"function": "traveling_salesman_problem", "args": {"method": "simulated_annealing", "seed": 2}, "digest": "f7cfedd80c8b133147daa2c8045b94d509ffb8ae1f0ab0403d910be94e4dd9fa"},
+  {"function": "spring_layout", "args": {"seed": 3}, "digest": "434830d880c086b941ba13ff89eccbd4db9fbe5dd2c29475cd4f6976b914b2cb"},
+  {"function": "kamada_kawai_layout", "args": {}, "digest": "e510ee72a8dd4e95c4b8cf07e3862079985d649351f1895ef46f10671765c239"},
+  {"function": "spectral_layout", "args": {"weighted": true}, "digest": "d7e1edea9f511f1707ad6e3ae6ce209ce610c214a53a812456bb1a8f6d68909b"},
+  {"function": "circular_layout", "args": {}, "digest": "1eb47bd2291f11aac33f1d51792a95d8c630f6fb1d5dc14b0d3feaa82684a9e6"},
+  {"function": "spiral_layout", "args": {"equidistant": true}, "digest": "31f186eb4262cf8a8b1e52171adcf2fa5f38fb7c7cd1cb59011c114516bf9cd4"}
+]

@@ -10,18 +10,25 @@
 //!   negative total cost as [`Error::NegativeCycle`]. An undirected edge is two opposite arcs,
 //!   so a negative undirected edge is itself a negative cycle, as in NetworkX.
 //!
-//! Distances are `f64` sums accumulated along each path from its source. Integer attributes
-//! become the nearest `f64` (exact up to `2**53`); a cost of `+inf` makes an edge impassable
-//! for paths; `NaN`, `-inf` and non-numeric values are rejected. Bellman–Ford compares path
-//! costs exactly (as integers counting units of the lowest set bit of any cost), so a cycle is
-//! negative exactly when its costs add up to less than zero, however much rounding the float
-//! sums would lose; a distance whose float sum leaves the `f64` range is an
-//! [`Error::Overflow`].
+//! Distances are reported as `f64`, added up along each path from its source as Python would:
+//! whole-number costs exactly and rounded once, others as floats. A cost of `+inf` makes an edge
+//! impassable for paths; `NaN`, `-inf` and non-numeric values are rejected. A distance whose
+//! float sum leaves the `f64` range is an [`Error::Overflow`].
+//!
+//! Integer attributes and weights are 64 bits wide and stay exact, also beyond `2^53`, where
+//! floats skip integers: a cost is kept as the nearest `f64` and what rounding took from it.
+//! Bellman–Ford and Johnson compare path costs exactly (as integers counting units of the lowest
+//! set bit of any cost, see [`fixed`](super::fixed)), so a cycle is negative exactly when its
+//! costs add up to less than zero, however much rounding the float sums would lose. Dijkstra's
+//! algorithm compares float sums, and exact ones if every cost is a whole number and a path can
+//! cost more than `2^53`. The spanning forests and the choice of the cheapest parallel edge
+//! compare single costs, exactly.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+use super::fixed::{Exact, Scale, with_exact};
 use super::frozen::{Frozen, NONE};
 use super::{
     NodeMap, Path, RealEdge, TotalF64, for_each_attributed_edge, for_each_parallel_edge,
@@ -31,18 +38,70 @@ use crate::attrs::Value;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
+/// Floats represent every integer up to `2^53`.
+const WHOLE_FLOATS: u64 = 1 << 53;
+
+/// One cost: its exact value is `float + rest`. Costs order by value.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct Cost {
+    /// The nearest float.
+    float: f64,
+    /// What rounding took from an integer beyond `2^53` (at most `2^10`), 0 for every other cost.
+    rest: i16,
+}
+
+impl Cost {
+    /// A 64-bit integer, signed or not.
+    fn integer(x: i128) -> Cost {
+        let float = x as f64;
+        Cost {
+            float,
+            rest: (x - float as i128) as i16,
+        }
+    }
+
+    fn passable(self) -> bool {
+        self.float < f64::INFINITY
+    }
+
+    /// The value of a whole number of at most 64 bits.
+    fn whole(self) -> Option<i128> {
+        // 2^64
+        const LIMIT: f64 = 18_446_744_073_709_551_616.0;
+        (self.float.abs() <= LIMIT && self.float.trunc() == self.float)
+            .then(|| self.float as i128 + i128::from(self.rest))
+    }
+}
+
 /// Edge costs parallel to a frozen view's out-adjacency (incidence, if undirected).
 pub(crate) struct Costs {
-    out: Vec<f64>,
+    /// [`Cost::float`] of every slot.
+    float: Vec<f64>,
+    /// [`Cost::rest`] of every slot, empty while all of them are 0.
+    rest: Vec<i16>,
+    /// Every cost is a whole number, and float sums along a path could skip some.
+    large_integers: bool,
 }
 
 impl Costs {
     /// Reads the costs of `snapshot` from the edge attribute `weight` (see the module docs).
     /// `O(n + m)` plus `O(log d)` per attributed edge.
     pub(crate) fn of(snapshot: &Snapshot, g: &Frozen, weight: &str) -> Result<Costs> {
-        let mut out = Vec::with_capacity(g.entries());
+        let mut out = Costs {
+            float: Vec::with_capacity(g.entries()),
+            rest: Vec::new(),
+            large_integers: false,
+        };
         for v in 0..g.n() {
-            out.extend(g.out_w(v).iter().map(|&w| w as f64));
+            out.float.extend(g.out_w(v).iter().map(|&w| w as f64));
+        }
+        // The weights that a float does not hold; `set` completes them.
+        for v in 0..g.n() {
+            for (i, &w) in g.out_w(v).iter().enumerate() {
+                if w > WHOLE_FLOATS {
+                    out.set(g.out_start(v) + i, Cost::integer(i128::from(w)));
+                }
+            }
         }
         let invalid = |u: usize, v: usize, value: &Value| {
             Error::InvalidArgument(format!(
@@ -53,49 +112,72 @@ impl Costs {
         };
         if snapshot.is_multigraph() {
             // The cheapest parallel edge: its cost attribute, or its own weight without one.
-            let mut set = vec![false; out.len()];
+            let mut set = vec![false; out.float.len()];
             for_each_parallel_edge(snapshot, g, |u, v, w, attrs| {
                 let cost = match attrs.get(weight) {
                     Some(value) => number(value).ok_or_else(|| invalid(u, v, value))?,
-                    None => w as f64,
+                    None => Cost::integer(i128::from(w)),
                 };
                 let mut slots = vec![slot(g.out(u), g.out_start(u), v)];
                 if !g.directed && u != v {
                     slots.push(slot(g.out(v), g.out_start(v), u));
                 }
                 for s in slots {
-                    if !set[s] || cost < out[s] {
-                        (out[s], set[s]) = (cost, true);
+                    if !set[s] || cost < out.get(s) {
+                        out.set(s, cost);
+                        set[s] = true;
                     }
                 }
                 Ok(())
             })?;
-            return Ok(Costs { out });
+        } else {
+            for_each_attributed_edge(snapshot, g, |u, v, attrs| {
+                let Some(value) = attrs.get(weight) else {
+                    return Ok(());
+                };
+                let cost = number(value).ok_or_else(|| invalid(u, v, value))?;
+                out.set(slot(g.out(u), g.out_start(u), v), cost);
+                if !g.directed && u != v {
+                    out.set(slot(g.out(v), g.out_start(v), u), cost);
+                }
+                Ok(())
+            })?;
         }
-        for_each_attributed_edge(snapshot, g, |u, v, attrs| {
-            let Some(value) = attrs.get(weight) else {
-                return Ok(());
-            };
-            let cost = number(value).ok_or_else(|| invalid(u, v, value))?;
-            out[slot(g.out(u), g.out_start(u), v)] = cost;
-            if !g.directed && u != v {
-                out[slot(g.out(v), g.out_start(v), u)] = cost;
-            }
-            Ok(())
-        })?;
-        Ok(Costs { out })
+        let finite = || out.float.iter().filter(|c| c.is_finite());
+        let largest = finite().fold(0.0f64, |m, c| m.max(c.abs()));
+        out.large_integers =
+            largest * g.n() as f64 > WHOLE_FLOATS as f64 && finite().all(|c| c.trunc() == *c);
+        Ok(out)
     }
 
-    /// Costs parallel to [`Frozen::out`].
+    fn set(&mut self, slot: usize, cost: Cost) {
+        self.float[slot] = cost.float;
+        if cost.rest != 0 && self.rest.is_empty() {
+            self.rest = vec![0; self.float.len()];
+        }
+        if let Some(rest) = self.rest.get_mut(slot) {
+            *rest = cost.rest;
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> Cost {
+        Cost {
+            float: self.float[slot],
+            rest: self.rest.get(slot).copied().unwrap_or(0),
+        }
+    }
+
+    /// The float costs parallel to [`Frozen::out`].
     #[inline]
     fn out<'a>(&'a self, g: &Frozen, v: usize) -> &'a [f64] {
         let start = g.out_start(v);
-        &self.out[start..start + g.out(v).len()]
+        &self.float[start..start + g.out(v).len()]
     }
 
     /// The cost of arc `u -> v`, which must exist.
-    fn arc(&self, g: &Frozen, u: usize, v: usize) -> f64 {
-        self.out[slot(g.out(u), g.out_start(u), v)]
+    fn arc(&self, g: &Frozen, u: usize, v: usize) -> Cost {
+        self.get(slot(g.out(u), g.out_start(u), v))
     }
 
     /// The first negative cost in ID order as `(u, v, cost)`.
@@ -108,6 +190,26 @@ impl Costs {
                 .map(|(&v, &c)| (u, v as usize, c))
         })
     }
+
+    /// The scale that holds the exact cost of every walk the searches sum.
+    fn scale(&self, g: &Frozen) -> Scale {
+        let rests = self.rest.iter().map(|&r| f64::from(r));
+        Scale::of(self.float.iter().copied().chain(rests), walk_terms(g.n()))
+    }
+
+    /// The exact cost of a slot in units of `scale`, `None` if it is impassable.
+    #[inline]
+    fn exact<T: Exact>(&self, scale: &Scale, slot: usize) -> Option<T> {
+        let cost = self.get(slot);
+        cost.passable().then(|| {
+            let float = scale.to::<T>(cost.float);
+            if cost.rest == 0 {
+                float
+            } else {
+                float.add(scale.to(f64::from(cost.rest)))
+            }
+        })
+    }
 }
 
 /// Position of neighbor `v` in an adjacency slice starting at `start`.
@@ -118,165 +220,13 @@ fn slot(adjacency: &[u32], start: usize, v: usize) -> usize {
             .expect("an attributed edge is in the adjacency")
 }
 
-fn number(value: &Value) -> Option<f64> {
-    let x = match value {
-        Value::Int(i) => *i as f64,
-        Value::Float(x) => *x,
-        _ => return None,
-    };
-    (!x.is_nan() && x != f64::NEG_INFINITY).then_some(x)
-}
-
-/// Exact sums of finite costs: integers counting units of `2^lsb` (see [`Scale`]).
-trait Exact: Copy + Ord {
-    fn zero() -> Self;
-    /// `m · 2^shift`.
-    fn from_parts(m: i64, shift: u32) -> Self;
-    fn add(self, other: Self) -> Self;
-    fn sub(self, other: Self) -> Self;
-}
-
-impl Exact for i128 {
-    fn zero() -> Self {
-        0
-    }
-    fn from_parts(m: i64, shift: u32) -> Self {
-        i128::from(m) << shift
-    }
-    fn add(self, other: Self) -> Self {
-        self.wrapping_add(other)
-    }
-    fn sub(self, other: Self) -> Self {
-        self.wrapping_sub(other)
-    }
-}
-
-/// A two's-complement integer of `64 N` bits, least significant word first.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Wide<const N: usize>([u64; N]);
-
-impl<const N: usize> Wide<N> {
-    fn negate(self) -> Self {
-        let mut out = [0u64; N];
-        let mut carry = true;
-        for (o, &w) in out.iter_mut().zip(&self.0) {
-            let (x, c) = (!w).overflowing_add(u64::from(carry));
-            *o = x;
-            carry = c;
+fn number(value: &Value) -> Option<Cost> {
+    match value {
+        Value::Int(i) => Some(Cost::integer(i128::from(*i))),
+        Value::Float(x) => {
+            (!x.is_nan() && *x != f64::NEG_INFINITY).then_some(Cost { float: *x, rest: 0 })
         }
-        Wide(out)
-    }
-}
-
-impl<const N: usize> Ord for Wide<N> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // The top word carries the sign; the lower words compare as unsigned digits.
-        (self.0[N - 1] as i64)
-            .cmp(&(other.0[N - 1] as i64))
-            .then_with(|| {
-                self.0[..N - 1]
-                    .iter()
-                    .rev()
-                    .cmp(other.0[..N - 1].iter().rev())
-            })
-    }
-}
-
-impl<const N: usize> PartialOrd for Wide<N> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<const N: usize> Exact for Wide<N> {
-    fn zero() -> Self {
-        Wide([0; N])
-    }
-    fn from_parts(m: i64, shift: u32) -> Self {
-        let mut out = [0u64; N];
-        let (word, bit) = ((shift / 64) as usize, shift % 64);
-        let magnitude = m.unsigned_abs();
-        out[word] = magnitude << bit;
-        if bit > 0 && word + 1 < N {
-            out[word + 1] = magnitude >> (64 - bit);
-        }
-        if m < 0 { Wide(out).negate() } else { Wide(out) }
-    }
-    fn add(self, other: Self) -> Self {
-        let mut out = [0u64; N];
-        let mut carry = false;
-        for (i, o) in out.iter_mut().enumerate() {
-            let (x, c1) = self.0[i].overflowing_add(other.0[i]);
-            let (y, c2) = x.overflowing_add(u64::from(carry));
-            *o = y;
-            carry = c1 || c2;
-        }
-        Wide(out)
-    }
-    fn sub(self, other: Self) -> Self {
-        self.add(other.negate())
-    }
-}
-
-/// Calls `f::<T>(args)` with the narrowest [`Exact`] type that holds `bits` signed bits.
-macro_rules! with_exact {
-    ($bits:expr, $f:ident($($arg:expr),* $(,)?)) => {
-        match $bits {
-            0..=128 => $f::<i128>($($arg),*),
-            129..=256 => $f::<Wide<4>>($($arg),*),
-            257..=1024 => $f::<Wide<16>>($($arg),*),
-            _ => $f::<Wide<36>>($($arg),*),
-        }
-    };
-}
-
-/// A finite nonzero `x` as `m · 2^e` with an odd `m`.
-fn parts(x: f64) -> (i64, i32) {
-    let bits = x.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1 << 52) - 1);
-    let (m, e) = if exponent == 0 {
-        (fraction, -1074)
-    } else {
-        (fraction | (1 << 52), exponent - 1075)
-    };
-    let zeros = m.trailing_zeros();
-    let m = (m >> zeros) as i64;
-    (if x < 0.0 { -m } else { m }, e + zeros as i32)
-}
-
-/// Fixed point that represents sums of finite costs exactly: every finite `f64` is an integer
-/// multiple of `2^lsb`, the lowest set bit of any cost, and `bits` signed bits hold the sum of
-/// `terms` of them.
-struct Scale {
-    lsb: i32,
-    bits: u32,
-}
-
-impl Scale {
-    fn of(costs: &[f64], terms: u128) -> Scale {
-        let (mut lsb, mut top) = (i32::MAX, i32::MIN);
-        for &c in costs {
-            if c != 0.0 && c.is_finite() {
-                let (m, e) = parts(c);
-                lsb = lsb.min(e);
-                top = top.max(e + (64 - m.unsigned_abs().leading_zeros()) as i32);
-            }
-        }
-        if lsb == i32::MAX {
-            return Scale { lsb: 0, bits: 2 };
-        }
-        // |cost| < 2^top, so a sum of `terms` costs counts fewer than 2^(top - lsb) · terms units.
-        let bits = (top - lsb) as u32 + (128 - terms.leading_zeros()) + 1;
-        Scale { lsb, bits }
-    }
-
-    fn to<T: Exact>(&self, x: f64) -> T {
-        if x == 0.0 {
-            return T::zero();
-        }
-        let (m, e) = parts(x);
-        T::from_parts(m, (e - self.lsb) as u32)
+        _ => None,
     }
 }
 
@@ -307,9 +257,11 @@ impl Tree {
     }
 
     /// A tree from an acyclic predecessor forest: every reached node's float cost is its
-    /// parent's plus the arc's cost, summed from the root as a float search would.
+    /// parent's plus the arc's cost, summed from the root as Python would. Whole numbers add up
+    /// exactly and are rounded once; from the first other cost on, the sum is a float.
     fn along(g: &Frozen, costs: &Costs, pred: Vec<u32>, reached: Vec<bool>) -> Tree {
         let mut dist = vec![f64::INFINITY; g.n()];
+        let mut whole: Vec<Option<i128>> = vec![None; g.n()];
         let mut done = vec![false; g.n()];
         let mut stack = Vec::new();
         for v in 0..g.n() {
@@ -322,12 +274,14 @@ impl Tree {
                 x = pred[x] as usize;
             }
             if !done[x] {
-                dist[x] = 0.0;
+                (dist[x], whole[x]) = (0.0, Some(0));
                 done[x] = true;
             }
             while let Some(y) = stack.pop() {
                 let p = pred[y] as usize;
-                dist[y] = dist[p] + costs.arc(g, p, y);
+                let cost = costs.arc(g, p, y);
+                whole[y] = whole[p].zip(cost.whole()).map(|(a, b)| a + b);
+                dist[y] = whole[y].map_or(dist[p] + cost.float, |x| x as f64);
                 done[y] = true;
             }
         }
@@ -393,9 +347,10 @@ fn forest_path(g: &Frozen, pred: &[u32], v: usize) -> Path {
 
 /// Dijkstra from `sources` (costs must be nonnegative), stopping at `target` once settled.
 /// Ties between equal distances settle the smaller index first; a node keeps the first
-/// predecessor that reached its final distance. If the float sum of finite costs overflows
-/// before some node of interest (`target`, or every node) is reached, the search is repeated on
-/// exact costs, so such a node is reached with an infinite float cost rather than lost.
+/// predecessor that reached its final distance. Whole-number costs too large for float sums are
+/// searched on exact costs. If the float sum of finite costs overflows before some node of
+/// interest (`target`, or every node) is reached, the search is repeated on exact costs, so such
+/// a node is reached with an infinite float cost rather than lost.
 fn dijkstra(
     g: &Frozen,
     costs: &Costs,
@@ -403,6 +358,9 @@ fn dijkstra(
     cutoff: Option<f64>,
     target: Option<usize>,
 ) -> Tree {
+    if costs.large_integers {
+        return exact_search(g, costs, sources, cutoff, target);
+    }
     let n = g.n();
     let mut dist = vec![f64::INFINITY; n];
     let mut pred = vec![NONE; n];
@@ -439,20 +397,32 @@ fn dijkstra(
     }
     let missed = |v: usize| dist[v] == f64::INFINITY;
     if lost.iter().any(|&v| missed(v)) && target.is_none_or(missed) {
-        let scale = Scale::of(&costs.out, walk_terms(n));
-        return with_exact!(
-            scale.bits,
-            exact_dijkstra_tree(g, costs, &scale, sources, target)
-        );
+        return exact_search(g, costs, sources, cutoff, target);
     }
     Tree::of_floats(dist, pred)
 }
 
+/// [`dijkstra`] on exact costs.
+fn exact_search(
+    g: &Frozen,
+    costs: &Costs,
+    sources: &[usize],
+    cutoff: Option<f64>,
+    target: Option<usize>,
+) -> Tree {
+    let scale = costs.scale(g);
+    with_exact!(
+        scale.bits,
+        exact_dijkstra_tree(g, costs, &scale, sources, cutoff, target)
+    )
+}
+
 /// Dijkstra on exact costs (`cost(slot)` of each adjacency slot, `None` if impassable) with the
-/// tie rules of [`dijkstra`]: distances (`None` if unreached) and predecessors.
+/// tie rules of [`dijkstra`], up to `limit`: distances (`None` if unreached) and predecessors.
 fn exact_dijkstra<T: Exact>(
     g: &Frozen,
     sources: &[usize],
+    limit: Option<T>,
     target: Option<usize>,
     cost: impl Fn(usize) -> Option<T>,
 ) -> Labels<T> {
@@ -480,6 +450,9 @@ fn exact_dijkstra<T: Exact>(
             };
             let v = v as usize;
             let next = d.add(c);
+            if limit.is_some_and(|l| next > l) {
+                continue;
+            }
             if dist[v].is_none_or(|x| next < x) {
                 dist[v] = Some(next);
                 pred[v] = u as u32;
@@ -495,12 +468,12 @@ fn exact_dijkstra_tree<T: Exact>(
     costs: &Costs,
     scale: &Scale,
     sources: &[usize],
+    cutoff: Option<f64>,
     target: Option<usize>,
 ) -> Tree {
-    let (dist, pred) = exact_dijkstra::<T>(g, sources, target, |slot| {
-        let c = costs.out[slot];
-        (c < f64::INFINITY).then(|| scale.to(c))
-    });
+    let limit = cutoff.and_then(|k| scale.floor::<T>(k));
+    let cost = |slot: usize| costs.exact(scale, slot);
+    let (dist, pred) = exact_dijkstra::<T>(g, sources, limit, target, cost);
     let reached = dist.iter().map(Option::is_some).collect();
     Tree::along(g, costs, pred, reached)
 }
@@ -516,7 +489,7 @@ fn bellman_ford(
     costs: &Costs,
     sources: &[usize],
 ) -> std::result::Result<Tree, Vec<usize>> {
-    let scale = Scale::of(&costs.out, walk_terms(g.n()));
+    let scale = costs.scale(g);
     with_exact!(scale.bits, exact_bellman_ford(g, costs, &scale, sources))
 }
 
@@ -559,12 +532,13 @@ fn exact_distances<T: Exact>(
             let Some(d) = dist[u] else {
                 continue;
             };
-            for (&v, &c) in g.out(u).iter().zip(costs.out(g, u)) {
-                if c == f64::INFINITY {
+            let start = g.out_start(u);
+            for (i, &v) in g.out(u).iter().enumerate() {
+                let Some(c) = costs.exact::<T>(scale, start + i) else {
                     continue;
-                }
+                };
                 let v = v as usize;
-                let candidate = d.add(scale.to(c));
+                let candidate = d.add(c);
                 if dist[v].is_none_or(|x| candidate < x) {
                     dist[v] = Some(candidate);
                     pred[v] = u as u32;
@@ -866,7 +840,7 @@ pub fn find_negative_cycle(
 pub fn johnson(snapshot: &Snapshot, weight: &str) -> Result<NodeMap<NodeMap<Path>>> {
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
-    let scale = Scale::of(&costs.out, walk_terms(g.n()));
+    let scale = costs.scale(&g);
     with_exact!(scale.bits, exact_johnson(&g, &costs, &scale))
 }
 
@@ -883,21 +857,17 @@ fn exact_johnson<T: Exact>(
         .map(|p| p.unwrap_or(T::zero()))
         .collect();
     // The reweighted cost of every slot: c(u, v) + p(u) - p(v) >= 0, exactly.
-    let mut reduced: Vec<Option<T>> = Vec::with_capacity(costs.out.len());
+    let mut reduced: Vec<Option<T>> = Vec::with_capacity(g.entries());
     for u in 0..g.n() {
-        for (&v, &c) in g.out(u).iter().zip(costs.out(g, u)) {
-            reduced.push((c < f64::INFINITY).then(|| {
-                scale
-                    .to::<T>(c)
-                    .add(potential[u])
-                    .sub(potential[v as usize])
-            }));
+        for &v in g.out(u) {
+            let cost = costs.exact::<T>(scale, reduced.len());
+            reduced.push(cost.map(|c| c.add(potential[u]).sub(potential[v as usize])));
         }
     }
     Ok(to_map(
         g,
         (0..g.n()).map(|s| {
-            let (dist, pred) = exact_dijkstra(g, &[s], None, |slot| reduced[slot]);
+            let (dist, pred) = exact_dijkstra(g, &[s], None, None, |slot| reduced[slot]);
             let reached: Vec<bool> = dist.iter().map(Option::is_some).collect();
             (s, tree_paths(g, &pred, &reached))
         }),
@@ -921,23 +891,20 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let costs = Costs::of(snapshot, &g, weight)?;
-    let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(g.edges);
+    let mut edges: Vec<(usize, usize, Cost)> = Vec::with_capacity(g.edges);
     for u in 0..g.n() {
-        for (&v, &c) in g.out(u).iter().zip(costs.out(&g, u)) {
+        for (i, &v) in g.out(u).iter().enumerate() {
             if u < v as usize {
-                edges.push((u, v as usize, c));
+                edges.push((u, v as usize, costs.get(g.out_start(u) + i)));
             }
         }
     }
     edges.sort_by(|a, b| {
-        // Adding 0.0 turns -0.0 into 0.0, so equal costs tie whatever the sign of zero.
-        let (x, y) = (a.2 + 0.0, b.2 + 0.0);
-        let by_cost = if maximum {
-            y.total_cmp(&x)
-        } else {
-            x.total_cmp(&y)
-        };
-        by_cost.then((a.0, a.1).cmp(&(b.0, b.1)))
+        // By value, so 0.0 and -0.0 tie.
+        let (x, y) = if maximum { (b.2, a.2) } else { (a.2, b.2) };
+        x.partial_cmp(&y)
+            .expect("costs are not NaN")
+            .then((a.0, a.1).cmp(&(b.0, b.1)))
     });
     let mut parent: Vec<usize> = (0..g.n()).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -952,7 +919,7 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
         let (a, b) = (find(&mut parent, u), find(&mut parent, v));
         if a != b {
             parent[a.max(b)] = a.min(b);
-            chosen.push((u, v, c));
+            chosen.push((u, v, c.float));
         }
     }
     chosen.sort_by_key(|&(u, v, _)| (u, v));

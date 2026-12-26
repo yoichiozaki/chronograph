@@ -16,12 +16,13 @@
 //! only when an instantaneous contact improves the node it leaves (enters, for latest
 //! departures), in the order repeated passes over the group would take. Times are exact `i64`
 //! values when every time, duration and bound is an integer and `f64` otherwise; results are
-//! [`Value::Int`] or [`Value::Float`] accordingly.
+//! [`Value::Int`] or [`Value::Float`] accordingly. [`time_window`] computes no times: it compares
+//! the stored ones with its bounds by their exact values, whatever their types.
 //! Times must be finite and durations nonnegative ([`Error::InvalidArgument`] otherwise); an
 //! arrival, elapsed time or total duration outside the `i64` or finite `f64` range is an
 //! [`Error::Overflow`] in both modes.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ use super::{NodeMap, for_each_attributed_edge, to_map};
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use crate::multi::{decode_record, record};
 
 /// A time in exact (`i64`) or floating (`f64`) mode.
 trait Instant: Copy + PartialOrd + std::fmt::Debug {
@@ -682,20 +684,41 @@ pub fn shortest_temporal_distances(
     )
 }
 
-/// Numeric comparison of two finite numbers (exact for two integers).
-fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
+/// Order of two finite numbers by their exact values: an integer and a float are not rounded to
+/// a common type, so equal instants are never told apart.
+fn compare(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Int(x), Value::Float(y)) => int_float(*x, *y),
+        (Value::Float(x), Value::Int(y)) => int_float(*y, *x).reverse(),
         _ => f64::of(a)
             .partial_cmp(&f64::of(b))
             .expect("finite numbers compare"),
     }
 }
 
+/// Exact order of an integer and a finite float.
+fn int_float(i: i64, x: f64) -> Ordering {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    if x >= LIMIT {
+        Ordering::Less
+    } else if x < -LIMIT {
+        Ordering::Greater
+    } else {
+        // The integer part of x is an i64.
+        let whole = x.trunc();
+        i.cmp(&(whole as i64))
+            .then_with(|| whole.partial_cmp(&x).expect("x is finite"))
+    }
+}
+
 /// The graph restricted to the contacts with `start <= time < end`: every node (with its
 /// attributes) and every edge with at least one such contact, its other attributes unchanged and
 /// list-valued `time` and `duration` attributes reduced to the contacts in the window. Edges
-/// without the `time` attribute are dropped. A new root snapshot that starts its own lineage.
+/// without the `time` attribute are dropped. Times and bounds compare by their exact values, an
+/// integer with a float too, so contacts at one instant are in the same windows. A new root
+/// snapshot that starts its own lineage. `O(n log n + m log m + c)` for `c` contacts, besides
+/// copying the kept attributes.
 pub fn time_window(
     snapshot: &Snapshot,
     start: &Value,
@@ -708,9 +731,8 @@ pub fn time_window(
     // Validates every contact like the path functions do.
     let g = snapshot.frozen();
     raw_contacts(snapshot, &g, time, duration)?;
-    let inside = |t: &Value| {
-        compare(t, start) != std::cmp::Ordering::Less && compare(t, end) == std::cmp::Ordering::Less
-    };
+    let inside =
+        |t: &Value| compare(t, start) != Ordering::Less && compare(t, end) == Ordering::Less;
     // The attributes an edge keeps in the window, `None` if it has no contact there.
     let keep = |attrs: &Attrs| -> Option<Attrs> {
         let times = attrs.get(time)?;
@@ -743,27 +765,48 @@ pub fn time_window(
         }
         Some(kept)
     };
+    // The kept edges and their attributes (of a multigraph: their records), stored in one batch
+    // each. One by one, every edge of a hub would copy the attributes of the ones before it.
+    let mut edges = Vec::new();
+    let mut attrs = Vec::new();
+    for (u, v, weight, all) in snapshot.edges_with_attrs() {
+        if snapshot.is_multigraph() {
+            let mut least = None::<u64>;
+            for (key, value) in all.iter() {
+                let Some((weight, all)) = decode_record(value) else {
+                    continue;
+                };
+                if let Some(kept) = keep(&all) {
+                    least = Some(least.map_or(weight, |l| l.min(weight)));
+                    let value = record(weight, Arc::new(kept));
+                    attrs.push((u.clone(), v.clone(), key.clone(), value));
+                }
+            }
+            edges.extend(least.map(|weight| (u, v, weight)));
+        } else if let Some(kept) = keep(&all) {
+            attrs.extend(
+                kept.into_iter()
+                    .map(|(key, value)| (u.clone(), v.clone(), key, value)),
+            );
+            edges.push((u, v, weight));
+        }
+    }
+    let nodes = snapshot.nodes_with_attrs();
     let mut out = if snapshot.is_multigraph() {
         Graph::new_multi(snapshot.is_directed())
     } else {
         Graph::new(snapshot.is_directed())
     };
-    for (id, attrs) in snapshot.nodes_with_attrs() {
-        out.add_node_with_attrs(&id, attrs.iter().map(|(k, v)| (k.clone(), v.clone())))?;
-    }
-    if snapshot.is_multigraph() {
-        for e in snapshot.parallel_edges()? {
-            if let Some(kept) = keep(&e.attrs) {
-                out.add_parallel_edge(&e.u, &e.v, Some(&e.key), e.weight, kept)?;
-            }
-        }
-    } else {
-        for (u, v, w, attrs) in snapshot.edges_with_attrs() {
-            if let Some(kept) = keep(&attrs) {
-                out.add_edge_with_attrs(&u, &v, w, kept)?;
-            }
-        }
-    }
+    out.unlocked(|g| {
+        g.add_nodes(nodes.iter().map(|(id, _)| id))?;
+        g.set_node_attrs(nodes.iter().flat_map(|(id, attrs)| {
+            attrs
+                .iter()
+                .map(move |(key, value)| (id, key, value.clone()))
+        }))?;
+        g.add_edges(edges)?;
+        g.set_edge_attrs(attrs)
+    })?;
     Ok(out.commit("time window"))
 }
 
@@ -886,6 +929,96 @@ mod tests {
             .unwrap();
         }
         (departure, visits)
+    }
+
+    #[test]
+    fn integers_and_floats_compare_by_exact_value() {
+        let two53 = 1i64 << 53;
+        // Ascending; equal values in one group.
+        let groups: [&[Value]; 12] = [
+            &[Value::Float(f64::MIN)],
+            &[Value::Float(-9_223_372_036_854_777_856.0)], // the float below -2^63
+            &[
+                Value::Int(i64::MIN),
+                Value::Float(-9_223_372_036_854_775_808.0),
+            ],
+            &[Value::Int(-two53 - 1)],
+            &[Value::Int(-two53), Value::Float(-(two53 as f64))],
+            &[Value::Float(-0.5)],
+            &[Value::Int(0), Value::Float(0.0), Value::Float(-0.0)],
+            &[Value::Float(1e-300)],
+            &[Value::Int(two53), Value::Float(two53 as f64)],
+            &[Value::Int(two53 + 1)],
+            &[Value::Int(i64::MAX)],
+            &[Value::Float(9_223_372_036_854_775_808.0)], // 2^63
+        ];
+        for (i, x) in groups.iter().enumerate() {
+            for (j, y) in groups.iter().enumerate() {
+                for (a, b) in x.iter().flat_map(|a| y.iter().map(move |b| (a, b))) {
+                    assert_eq!(compare(a, b), i.cmp(&j), "{a} {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_write_every_edge_attribute_once() {
+        use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+        let n = 500;
+        let names: Vec<String> = (0..n).map(|i| format!("v{i:03}")).collect();
+        let contact = |i: usize| {
+            let times = vec![Value::Int(i as i64 % 5), Value::Int(7)];
+            let lens = vec![Value::Int(i as i64), Value::Int(1)];
+            [
+                ("time", Value::from(times)),
+                ("duration", Value::from(lens)),
+                ("line", Value::Int(i as i64)),
+            ]
+        };
+        // An out-star, whose hub owns the attributes of every edge, and the same with two
+        // parallel edges per leaf, of which one has no contact in the window.
+        for multi in [false, true] {
+            let mut g = if multi {
+                Graph::new_multi(true)
+            } else {
+                Graph::new(true)
+            };
+            g.add_nodes(names.iter().map(String::as_str).chain(["hub"]))
+                .unwrap();
+            for (i, v) in names.iter().enumerate() {
+                if multi {
+                    g.add_parallel_edge("hub", v, Some("k"), 9, contact(i))
+                        .unwrap();
+                    g.add_parallel_edge("hub", v, Some("late"), 1, [("time", Value::Int(7))])
+                        .unwrap();
+                } else {
+                    g.add_edge_with_attrs("hub", v, 9, contact(i)).unwrap();
+                }
+            }
+            let s = g.commit("star");
+            take(&WRITTEN);
+            let w = time_window(&s, &Value::Int(1), &Value::Int(5), "time", "duration").unwrap();
+            let kept: Vec<usize> = (0..n).filter(|i| i % 5 != 0).collect();
+            assert_eq!(take(&WRITTEN), kept.len(), "multigraph: {multi}");
+            assert_eq!(w.edge_count(), kept.len());
+            for i in kept {
+                let v = names[i].as_str();
+                assert_eq!(w.weight("hub", v).unwrap(), 9);
+                let attrs = if multi {
+                    let parallel = w.parallel_edges_between("hub", v).unwrap();
+                    assert_eq!(parallel.len(), 1);
+                    assert_eq!(&*parallel[0].key, "k");
+                    parallel[0].attrs.clone()
+                } else {
+                    w.edge_attrs("hub", v).unwrap()
+                };
+                let mut want = Attrs::new();
+                want.insert("time".into(), vec![Value::Int(i as i64 % 5)].into());
+                want.insert("duration".into(), vec![Value::Int(i as i64)].into());
+                want.insert("line".into(), Value::Int(i as i64));
+                assert_eq!(*attrs, want);
+            }
+        }
     }
 
     #[test]

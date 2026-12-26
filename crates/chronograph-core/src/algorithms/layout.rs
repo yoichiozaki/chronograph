@@ -9,9 +9,11 @@
 //! `center` together put a node beyond the range of `f64`.
 
 use super::frozen::Frozen;
+use super::laplacian::modes;
+use super::portable::{hypot, sin_cos};
 use super::rng::Rng;
 use super::search::{INF, search};
-use super::spectral::symmetric_eigen;
+use super::spectral::linked_components;
 use super::stats::pow2_scale;
 use super::{NodeMap, check_positive, to_map};
 use crate::error::{Error, Result};
@@ -93,8 +95,8 @@ pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result
     }
     let mut pos: Vec<Point> = (0..n)
         .map(|i| {
-            let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
-            (t.cos(), t.sin())
+            let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / n as f64);
+            (cos, sin)
         })
         .collect();
     rescale(&mut pos, scale);
@@ -141,11 +143,8 @@ pub fn shell_layout(
     for shell in &groups {
         let k = shell.len();
         for (i, &v) in shell.iter().enumerate() {
-            let t = 2.0 * std::f64::consts::PI * i as f64 / k as f64 + first;
-            out.insert(
-                g.id(v),
-                (radius * t.cos() + center.0, radius * t.sin() + center.1),
-            );
+            let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / k as f64 + first);
+            out.insert(g.id(v), (radius * cos + center.0, radius * sin + center.1));
         }
         radius += bump;
         first += rotate;
@@ -162,21 +161,6 @@ pub fn random_layout(snapshot: &Snapshot, center: Point, seed: u64) -> Result<No
         &g,
         (0..g.n()).map(|v| (v, (rng.unit() + center.0, rng.unit() + center.1))),
     ))
-}
-
-/// Symmetric adjacency weights (both directions of an arc), self-loops excluded.
-fn weights(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
-    let n = g.n();
-    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for (u, v, w) in g.edge_list() {
-        if u == v {
-            continue;
-        }
-        let x = if weighted { w as f64 } else { 1.0 };
-        rows[u].push((v, x));
-        rows[v].push((u, x));
-    }
-    rows
 }
 
 /// Spring layout by Fruchterman and Reingold's force-directed algorithm, as NetworkX's
@@ -255,7 +239,7 @@ pub fn spring_layout(
                 fx += dx * f;
                 fy += dy * f;
             }
-            let len = fx.hypot(fy);
+            let len = hypot(fx, fy);
             let len = if len < 0.01 { 0.1 } else { len };
             moves[i] = (fx * t / len, fy * t / len);
         }
@@ -332,8 +316,8 @@ pub fn kamada_kawai_layout(
     };
     let mut pos: Vec<Point> = (0..n)
         .map(|i| {
-            let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
-            (longest.max(1.0) * t.cos(), longest.max(1.0) * t.sin())
+            let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / n as f64);
+            (longest.max(1.0) * cos, longest.max(1.0) * sin)
         })
         .collect();
     let stress = |p: &[Point]| -> f64 {
@@ -382,7 +366,10 @@ pub fn kamada_kawai_layout(
 /// Spectral layout: the eigenvectors of the second and third smallest Laplacian eigenvalues as
 /// coordinates (signs chosen so that the first nonzero entry is positive; weights as strengths
 /// when `weighted`), as NetworkX's dense `spectral_layout`; rescaled. Two nodes or fewer are
-/// placed as NetworkX does (on a horizontal line).
+/// placed as NetworkX does (on a horizontal line). The eigenvectors of a repeated eigenvalue
+/// are chosen as in [`fiedler_vector`](super::fiedler_vector). In a disconnected graph 0 is
+/// repeated: the first coordinate separates the second component from the first one, and the
+/// second coordinate the third component from both.
 pub fn spectral_layout(
     snapshot: &Snapshot,
     weighted: bool,
@@ -403,26 +390,32 @@ pub fn spectral_layout(
         }
         _ => {}
     }
-    let rows = weights(&g, weighted);
-    let mut lap = vec![0.0f64; n * n];
-    for (u, row) in rows.iter().enumerate() {
-        for &(v, w) in row {
-            lap[u * n + v] -= w;
-            lap[u * n + u] += w;
+    // Eigenvectors of 0 besides the constant one, from the components.
+    let components = linked_components(&g, weighted);
+    let mut axes: Vec<Vec<f64>> = (1..components.len().min(3))
+        .map(|k| {
+            let (inside, outside) = (components[..k].concat(), &components[k]);
+            let (a, b) = (1.0 / inside.len() as f64, 1.0 / outside.len() as f64);
+            let mut x = vec![0.0; n];
+            inside.iter().for_each(|&v| x[v] = a / (a + b).sqrt());
+            outside.iter().for_each(|&v| x[v] = -b / (a + b).sqrt());
+            x
+        })
+        .collect();
+    if axes.len() < 2 {
+        // The arcs in both directions add up; self-loops cancel in the Laplacian.
+        let mut conductances = vec![0.0f64; n * n];
+        for (u, v, w) in g.edge_list() {
+            if u != v {
+                let x = if weighted { w as f64 } else { 1.0 };
+                conductances[u * n + v] += x;
+                conductances[v * n + u] += x;
+            }
         }
+        let modes = modes(conductances, &vec![1.0; n])?.smallest(2 - axes.len());
+        axes.extend(modes.into_iter().map(|mode| mode.vector));
     }
-    let (_, vecs) = symmetric_eigen(&lap, n);
-    let column = |c: usize| -> Vec<f64> {
-        let mut x: Vec<f64> = (0..n).map(|i| vecs[i * n + c]).collect();
-        if let Some(first) = x.iter().copied().find(|v| v.abs() > 1e-12)
-            && first < 0.0
-        {
-            x.iter_mut().for_each(|v| *v = -*v);
-        }
-        x
-    };
-    let (xs, ys) = (column(1), column(2));
-    let mut pos: Vec<Point> = xs.into_iter().zip(ys).collect();
+    let mut pos: Vec<Point> = (0..n).map(|v| (axes[0][v], axes[1][v])).collect();
     rescale(&mut pos, scale);
     shifted(&g, &nodes, pos, center)
 }
@@ -562,12 +555,13 @@ pub fn spiral_layout(
         for _ in 0..n {
             let r = step * theta;
             theta += chord / r;
-            pos.push((theta.cos() * r, theta.sin() * r));
+            let (sin, cos) = sin_cos(theta);
+            pos.push((cos * r, sin * r));
         }
     } else {
         for i in 0..n {
-            let (r, a) = (i as f64, resolution * i as f64);
-            pos.push((r * a.cos(), r * a.sin()));
+            let (r, (sin, cos)) = (i as f64, sin_cos(resolution * i as f64));
+            pos.push((r * cos, r * sin));
         }
     }
     if !all_finite(pos.iter()) {

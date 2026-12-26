@@ -1,5 +1,6 @@
 //! Bindings of the real-valued cost functions: fractional and negative weights read from an
 //! edge attribute (``weight``, default ``"weight"``; edges without it cost their int weight).
+//! Ints stay exact, also beyond ``2**53``.
 
 use chronograph_core::algorithms as alg;
 use pyo3::prelude::*;
@@ -131,7 +132,7 @@ graph_binding!(
 );
 graph_binding!(
     /// Whether the graph has a cycle of negative total cost anywhere (a negative undirected
-    /// edge counts, as in NetworkX).
+    /// edge counts, as in NetworkX). Costs are added exactly, ints and floats.
     negative_edge_cycle
 );
 graph_binding!(

@@ -121,6 +121,43 @@ class RealCosts(OracleCase):
         self.assertGreater(negative_seen, 5)
         self.assertGreater(clean_seen, 5)
 
+    def test_large_integer_costs_match_networkx(self) -> None:
+        # Costs are Python ints in NetworkX, so its sums are exact, also beyond 2**53, where
+        # floats skip integers. Rounded costs once hid negative cycles and invented others.
+        big = 2**53
+        costs = [big, big + 1, big + 2, -big, -big - 1, 2**63 - 1, 1 - 2**63, -(2**63), 1, -1, 0]
+        rng = random.Random(287)
+        negative = 0
+        for case in range(120):
+            directed = case % 4 != 0
+            g = nx.DiGraph() if directed else nx.Graph()
+            ids = names(5)
+            g.add_nodes_from(ids)
+            for _ in range(rng.randint(3, 9)):
+                u, v = rng.sample(ids, 2)
+                if not g.has_edge(u, v):
+                    g.add_edge(u, v, cost=rng.choice(costs if directed else [abs(c) - 1 for c in costs if c]))
+            s = cg.from_networkx(g, weight=None, attributes=True)
+            with self.subTest(case=case):
+                has_cycle = nx.negative_edge_cycle(g, weight="cost")
+                self.assertEqual(alg.negative_edge_cycle(s, weight="cost"), has_cycle)
+                negative += has_cycle
+                if has_cycle:
+                    with self.assertRaises(cg.NegativeCycleError) as caught:
+                        alg.johnson(s, weight="cost")
+                    cycle = caught.exception.cycle
+                    self.assertLess(sum(g[u][v]["cost"] for u, v in itertools.pairwise(cycle)), 0)
+                    continue
+                for u in ids:
+                    want = nx.single_source_bellman_ford_path_length(g, u, weight="cost")
+                    want = {v: float(d) for v, d in want.items()}
+                    self.assertEqual(alg.single_source_bellman_ford_path_length(s, u, weight="cost"), want)
+                    if all(c >= 0 for _, _, c in g.edges(data="cost")):
+                        self.assertEqual(alg.single_source_dijkstra_path_length(s, u, weight="cost"), want)
+                    for v, path in alg.johnson(s, weight="cost")[u].items():
+                        self.assertEqual(float(sum(g[a][b]["cost"] for a, b in itertools.pairwise(path))), want[v])
+        self.assertTrue(20 < negative < 100, negative)
+
     def test_spanning_edges_match_networkx(self) -> None:
         for seed in range(25):
             snap, g = cost_pair(300 + seed, 10, 22, directed=False, negative=True)

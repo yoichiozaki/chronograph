@@ -395,19 +395,25 @@ macro_rules! spectral {
 }
 
 spectral!(
-    /// Laplacian eigenvalues, ascending (of the normalized Laplacian if ``normalized``).
+    /// Laplacian eigenvalues, ascending (of the normalized Laplacian if ``normalized``): 0 for
+    /// each component, and each other one with a small relative error at any weight scale.
     laplacian_spectrum
 );
 spectral!(
-    /// Second smallest Laplacian eigenvalue (0 if disconnected).
+    /// Second smallest Laplacian eigenvalue (0 if disconnected, with ``weighted`` by the edges of
+    /// positive weight).
     algebraic_connectivity
 );
 spectral!(
-    /// Unit eigenvector of the algebraic connectivity, ``{node: value}``.
+    /// Unit eigenvector of the algebraic connectivity, ``{node: value}``, whose first nonzero
+    /// value is positive; of a repeated eigenvalue, the direction of the first node's projection.
+    /// NotConnectedError for a disconnected graph, with ``weighted`` also if only edges of weight
+    /// 0 connect it.
     fiedler_vector
 );
 spectral!(
-    /// Nodes ordered component by component along the Fiedler vector.
+    /// Nodes ordered component by component along the Fiedler vector, ties by ID; edges of weight
+    /// 0 do not connect a component with ``weighted``.
     spectral_ordering
 );
 
@@ -436,7 +442,8 @@ weighted_only!(
     effective_graph_resistance
 );
 weighted_only!(
-    /// Kemeny's constant of the random walk on the graph.
+    /// Kemeny's constant of the random walk on the graph: the mean number of steps to a node drawn
+    /// from the stationary distribution, with a small relative error at any weight scale.
     kemeny_constant
 );
 
@@ -452,11 +459,12 @@ macro_rules! unit_adjacency {
 }
 
 unit_adjacency!(
-    /// Subgraph centrality ``{node: exp(A)[node][node]}``.
+    /// Subgraph centrality ``{node: exp(A)[node][node]}``; LimitExceededError if a value is not
+    /// a float.
     subgraph_centrality
 );
 unit_adjacency!(
-    /// Estrada index: the trace of ``exp(A)``.
+    /// Estrada index: the trace of ``exp(A)``; LimitExceededError if it is not a float.
     estrada_index
 );
 unit_adjacency!(

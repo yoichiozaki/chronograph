@@ -3,7 +3,9 @@
 //! HyperANF) with the effective diameter.
 
 use super::components::weak_components;
-use super::spectral::{nonnegative_expm, times_pow2};
+use super::fixed::{Exact, Scale, with_exact};
+use super::portable::{ln, times_pow2};
+use super::spectral::nonnegative_expm;
 use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -194,10 +196,12 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
 /// Solves the linear sum assignment problem on a rectangular cost matrix (rows of equal
 /// length, finite costs): pairs each row with a distinct column (or each column with a distinct
 /// row, whichever are fewer) minimizing the total cost, or maximizing it with `maximize`, by
-/// shortest augmenting paths with potentials (`O(n^2 m)`). Returns the row indexes (ascending)
-/// and their columns, as SciPy's `linear_sum_assignment`. The costs are scaled by the power of
-/// two that brings the largest magnitude below 2, which changes no comparison but keeps the
-/// potentials and reduced costs far from overflow.
+/// shortest augmenting paths with potentials (`O(n^2 m)` for `n <= m`). Returns the row indexes
+/// (ascending) and their columns, as SciPy's `linear_sum_assignment`.
+///
+/// The total is optimal exactly, not up to rounding: potentials and path lengths are integers
+/// that count units of the lowest set bit of any cost, 64 or 128 bits wide for costs of similar
+/// magnitude and wider (and slower) for costs that differ by more than about `10^20`.
 pub fn linear_sum_assignment(
     cost: &[Vec<f64>],
     maximize: bool,
@@ -221,84 +225,104 @@ pub fn linear_sum_assignment(
     } else {
         (rows, cols)
     };
-    let top = cost.iter().flatten().fold(0.0f64, |m, x| m.max(x.abs()));
-    let scale = if top > 0.0 {
-        let e = ((top.to_bits() >> 52) & 0x7ff) as i64 - 1023;
-        f64::from_bits(((1023 - e.clamp(-1022, 1022)) as u64) << 52)
-    } else {
-        1.0
-    };
-    let at = |i: usize, j: usize| -> f64 {
-        let x = if transpose { cost[j][i] } else { cost[i][j] };
-        (if maximize { -x } else { x }) * scale
-    };
-    // 1-based Hungarian algorithm (e-maxx), n <= m.
-    let mut u = vec![0.0f64; n + 1];
-    let mut v = vec![0.0f64; m + 1];
-    let mut p = vec![0usize; m + 1];
-    let mut way = vec![0usize; m + 1];
-    for i in 1..=n {
-        p[0] = i;
-        let mut j0 = 0;
-        let mut minv = vec![f64::INFINITY; m + 1];
-        let mut used = vec![false; m + 1];
-        loop {
-            used[j0] = true;
-            let i0 = p[j0];
-            let mut delta = f64::INFINITY;
-            let mut j1 = 0;
-            for j in 1..=m {
-                if !used[j] {
-                    let cur = at(i0 - 1, j - 1) - u[i0] - v[j];
-                    if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
-                    }
-                    if minv[j] < delta {
-                        delta = minv[j];
-                        j1 = j;
-                    }
-                }
-            }
-            if j1 == 0 || !delta.is_finite() {
-                // Every unused column is unreachable or the reduced costs left the float range:
-                // no augmenting path can be priced. Never loop on it.
-                return Err(Error::NoConvergence(i as u32));
-            }
-            for j in 0..=m {
-                if used[j] {
-                    u[p[j]] += delta;
-                    v[j] -= delta;
-                } else {
-                    minv[j] -= delta;
-                }
-            }
-            j0 = j1;
-            if p[j0] == 0 {
-                break;
-            }
-        }
-        loop {
-            let j1 = way[j0];
-            p[j0] = p[j1];
-            j0 = j1;
-            if j0 == 0 {
-                break;
-            }
+    let scale = Scale::of(cost.iter().flatten().copied(), ASSIGNMENT_TERMS);
+    let mut cells = Vec::with_capacity(n * m);
+    for i in 0..n {
+        for j in 0..m {
+            let x = if transpose { cost[j][i] } else { cost[i][j] };
+            cells.push(scale.split(if maximize { -x } else { x }));
         }
     }
-    let mut pairs: Vec<(usize, usize)> = (1..=m)
-        .filter(|&j| p[j] != 0)
-        .map(|j| {
-            if transpose {
-                (j - 1, p[j] - 1)
-            } else {
-                (p[j] - 1, j - 1)
-            }
-        })
-        .collect();
+    let column = with_exact!(scale.bits, assign(&cells, n, m));
+    let pairs = column.into_iter().enumerate();
+    let mut pairs: Vec<(usize, usize)> = if transpose {
+        pairs.map(|(i, j)| (j, i)).collect()
+    } else {
+        pairs.collect()
+    };
     pairs.sort_unstable();
     Ok(pairs.into_iter().unzip())
+}
+
+/// Bound on the numbers of [`assign`] as a multiple of the largest cost magnitude `C`.
+///
+/// Before each search some column is free, and free columns have potential 0. Reduced costs are
+/// nonnegative, so every row's potential is at most `C`; matched pairs have reduced cost 0, so it
+/// is at least `-C` and the columns' are within `[-2C, 0]`. The shortest path to a free column
+/// lies within `[-C, C]`, and a tentative one is a path length minus a row's potential plus a
+/// cost minus a column's potential: at most `5C`. The last search moves the potentials to at most
+/// `3C` and `4C`.
+const ASSIGNMENT_TERMS: u128 = 8;
+
+/// The column of every row in an optimal assignment of the `n x m` matrix `cells` (`n <= m`,
+/// row by row, as [`Scale::split`] gives the costs). Adds the rows one at a time: Dijkstra's
+/// algorithm on the reduced costs, which the potentials keep nonnegative, finds the shortest
+/// alternating path from the new row to a free column (ties to the smaller column).
+fn assign<T: Exact>(cells: &[(i64, u32)], n: usize, m: usize) -> Vec<usize> {
+    const FREE: usize = usize::MAX;
+    let mut row_potential = vec![T::zero(); n];
+    let mut column_potential = vec![T::zero(); m];
+    let mut row_of = vec![FREE; m];
+    let mut column_of = vec![FREE; n];
+    // Of the search in progress: path lengths, the row before each column and the settled
+    // columns.
+    let mut length = vec![T::zero(); m];
+    let mut before = vec![0usize; m];
+    let mut settled = vec![false; m];
+    let mut order: Vec<usize> = Vec::new();
+    for start in 0..n {
+        settled.fill(false);
+        order.clear();
+        let mut row = start;
+        let mut reached = T::zero();
+        let last = loop {
+            let base = reached.sub(row_potential[row]);
+            let costs = &cells[row * m..(row + 1) * m];
+            let mut nearest: Option<(T, usize)> = None;
+            for j in 0..m {
+                if settled[j] {
+                    continue;
+                }
+                let (mantissa, shift) = costs[j];
+                let through = base
+                    .add(T::from_parts(mantissa, shift))
+                    .sub(column_potential[j]);
+                if order.is_empty() || through < length[j] {
+                    length[j] = through;
+                    before[j] = row;
+                }
+                if nearest.is_none_or(|(least, _)| length[j] < least) {
+                    nearest = Some((length[j], j));
+                }
+            }
+            let (least, j) = nearest.expect("a column is free: there are at least as many as rows");
+            reached = least;
+            settled[j] = true;
+            order.push(j);
+            if row_of[j] == FREE {
+                break j;
+            }
+            row = row_of[j];
+        };
+        row_potential[start] = reached;
+        for &j in &order[..order.len() - 1] {
+            let slack = reached.sub(length[j]);
+            let row = row_of[j];
+            row_potential[row] = row_potential[row].add(slack);
+            column_potential[j] = column_potential[j].sub(slack);
+        }
+        let mut j = last;
+        loop {
+            let row = before[j];
+            row_of[j] = row;
+            let next = std::mem::replace(&mut column_of[row], j);
+            if row == start {
+                break;
+            }
+            j = next;
+        }
+    }
+    column_of
 }
 
 /// HyperLogLog counter with `2^b` registers.
@@ -346,7 +370,7 @@ impl Hll {
         let raw = alpha * m * m / sum;
         let zeros = self.regs.iter().filter(|&&r| r == 0).count();
         if raw <= 2.5 * m && zeros > 0 {
-            m * (m / zeros as f64).ln()
+            m * ln(m / zeros as f64)
         } else {
             raw
         }
@@ -481,59 +505,127 @@ pub fn effective_diameter(
 mod tests {
     use super::super::rng::Rng;
     use super::*;
+    use crate::rational::Rational;
 
-    /// The smallest and largest sum of `k[i][perm[i]]` over all row-to-column injections.
-    fn brute_force(k: &[Vec<i64>]) -> (i64, i64) {
-        fn go(k: &[Vec<i64>], row: usize, used: &mut Vec<bool>, sum: i64, out: &mut (i64, i64)) {
-            if row == k.len() {
-                *out = (out.0.min(sum), out.1.max(sum));
+    /// The smallest and largest exact total over all ways to pair every row with a column of its
+    /// own (`cost` has at most as many rows as columns).
+    fn brute_force(cost: &[Vec<Rational>]) -> (Rational, Rational) {
+        fn go(
+            cost: &[Vec<Rational>],
+            row: usize,
+            used: &mut Vec<bool>,
+            sum: &Rational,
+            out: &mut Option<(Rational, Rational)>,
+        ) {
+            if row == cost.len() {
+                let (low, high) = out.get_or_insert_with(|| (sum.clone(), sum.clone()));
+                if sum < low {
+                    *low = sum.clone();
+                }
+                if sum > high {
+                    *high = sum.clone();
+                }
                 return;
             }
             for c in 0..used.len() {
                 if !used[c] {
                     used[c] = true;
-                    go(k, row + 1, used, sum + k[row][c], out);
+                    go(cost, row + 1, used, &(sum + &cost[row][c]), out);
                     used[c] = false;
                 }
             }
         }
-        let mut out = (i64::MAX, i64::MIN);
-        go(k, 0, &mut vec![false; k[0].len()], 0, &mut out);
-        out
+        let mut out = None;
+        let mut used = vec![false; cost[0].len()];
+        go(cost, 0, &mut used, &Rational::zero(), &mut out);
+        out.expect("at most as many rows as columns")
+    }
+
+    /// Checks both objectives, on `cost` and transposed, against [`brute_force`].
+    fn check_assignment(cost: &[Vec<f64>]) {
+        let flip = |cost: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            (0..cost[0].len())
+                .map(|j| cost.iter().map(|row| row[j]).collect())
+                .collect()
+        };
+        let exact = |x: f64| Rational::from_f64(x).unwrap();
+        let wide = if cost.len() <= cost[0].len() {
+            cost.to_vec()
+        } else {
+            flip(cost)
+        };
+        let rational: Vec<Vec<Rational>> = wide
+            .iter()
+            .map(|row| row.iter().map(|&x| exact(x)).collect())
+            .collect();
+        let (low, high) = brute_force(&rational);
+        for cost in [&wide, &flip(&wide)] {
+            for (maximize, want) in [(false, &low), (true, &high)] {
+                let (rows, cols) = linear_sum_assignment(cost, maximize).unwrap();
+                assert_eq!(rows.len(), wide.len());
+                assert!(rows.windows(2).all(|w| w[0] < w[1]));
+                let mut distinct = cols.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                assert_eq!(distinct.len(), cols.len());
+                let total = rows
+                    .iter()
+                    .zip(&cols)
+                    .fold(Rational::zero(), |sum, (&i, &j)| &sum + &exact(cost[i][j]));
+                assert_eq!(total, *want, "{cost:?}, maximize: {maximize}");
+            }
+        }
     }
 
     #[test]
     fn assignments_of_huge_costs_terminate_and_are_optimal() {
         for x in [1.0, 1e308, f64::MAX] {
-            for maximize in [false, true] {
-                let s = if maximize { -1.0 } else { 1.0 };
-                let cost = vec![vec![-x * s, x * s], vec![-x * s, x * s]];
-                let (rows, cols) = linear_sum_assignment(&cost, maximize).unwrap();
-                assert_eq!(rows, [0, 1]);
-                let mut c = cols.clone();
-                c.sort_unstable();
-                assert_eq!(c, [0, 1]);
-            }
+            check_assignment(&[vec![-x, x], vec![-x, x]]);
         }
-        // Random matrices of multiples of 2**1020: sums exact in units, optimal by enumeration.
+        // Random matrices of multiples of 2^1020.
         let unit = 2f64.powi(1020);
         let mut rng = Rng::new(139);
-        for _ in 0..300 {
+        for _ in 0..200 {
             let (r, c) = (1 + rng.below(4) as usize, 1 + rng.below(4) as usize);
-            let k: Vec<Vec<i64>> = (0..r)
-                .map(|_| (0..c).map(|_| rng.below(15) as i64 - 7).collect())
+            let cost: Vec<Vec<f64>> = (0..r)
+                .map(|_| {
+                    (0..c)
+                        .map(|_| (rng.below(15) as f64 - 7.0) * unit)
+                        .collect()
+                })
                 .collect();
-            let cost: Vec<Vec<f64>> = k
-                .iter()
-                .map(|row| row.iter().map(|&x| x as f64 * unit).collect())
-                .collect();
-            let t: Vec<Vec<i64>> = (0..c).map(|j| (0..r).map(|i| k[i][j]).collect()).collect();
-            let (low, high) = brute_force(if r <= c { &k } else { &t });
-            for (maximize, want) in [(false, low), (true, high)] {
-                let (rows, cols) = linear_sum_assignment(&cost, maximize).unwrap();
-                assert_eq!(rows.len(), r.min(c));
-                let got: i64 = rows.iter().zip(&cols).map(|(&i, &j)| k[i][j]).sum();
-                assert_eq!(got, want, "{k:?}");
+            check_assignment(&cost);
+        }
+    }
+
+    /// Scaling the costs to a common magnitude once lost the small ones, and rounding any that
+    /// differ by more than `2^53`.
+    #[test]
+    fn assignments_are_optimal_for_costs_of_every_magnitude() {
+        for cost in [
+            vec![vec![1e-30, 0.0, 1e308]],
+            vec![vec![1e-30, 0.0, 1e308], vec![0.0, 1e-30, 1e308]],
+            vec![vec![1.0, 1e16], vec![1e16, 2e16]],
+            vec![vec![f64::MAX, 5e-324, 0.0], vec![f64::MIN, 0.0, 5e-324]],
+        ] {
+            check_assignment(&cost);
+        }
+        let mut rng = Rng::new(281);
+        for (low, high) in [(0, 0), (0, 60), (-60, 0), (-120, 30), (-1074, 1000)] {
+            for _ in 0..60 {
+                let (r, c) = (1 + rng.below(4) as usize, 1 + rng.below(5) as usize);
+                // Powers of two and small multiples of them: many ties and near ties.
+                let cost: Vec<Vec<f64>> = (0..r)
+                    .map(|_| {
+                        (0..c)
+                            .map(|_| {
+                                let e = low + rng.below((high - low + 1) as u64) as i64;
+                                times_pow2(rng.below(9) as f64 - 4.0, e)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                check_assignment(&cost);
             }
         }
     }
