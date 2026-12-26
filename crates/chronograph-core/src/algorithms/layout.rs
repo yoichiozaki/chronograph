@@ -6,6 +6,7 @@
 
 use super::frozen::Frozen;
 use super::laplacian::modes;
+use super::portable::{hypot, sin_cos};
 use super::rng::Rng;
 use super::search::{INF, search};
 use super::spectral::linked_components;
@@ -62,8 +63,8 @@ pub fn circular_layout(snapshot: &Snapshot, scale: f64, center: Point) -> Result
     }
     let mut pos: Vec<Point> = (0..n)
         .map(|i| {
-            let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
-            (t.cos(), t.sin())
+            let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / n as f64);
+            (cos, sin)
         })
         .collect();
     rescale(&mut pos, scale);
@@ -108,11 +109,8 @@ pub fn shell_layout(
     for shell in &groups {
         let k = shell.len();
         for (i, &v) in shell.iter().enumerate() {
-            let t = 2.0 * std::f64::consts::PI * i as f64 / k as f64 + first;
-            out.insert(
-                g.id(v),
-                (radius * t.cos() + center.0, radius * t.sin() + center.1),
-            );
+            let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / k as f64 + first);
+            out.insert(g.id(v), (radius * cos + center.0, radius * sin + center.1));
         }
         radius += bump;
         first += rotate;
@@ -201,7 +199,7 @@ pub fn spring_layout(
                 fx += dx * f;
                 fy += dy * f;
             }
-            let len = fx.hypot(fy);
+            let len = hypot(fx, fy);
             let len = if len < 0.01 { 0.1 } else { len };
             moves[i] = (fx * t / len, fy * t / len);
         }
@@ -277,8 +275,8 @@ pub fn kamada_kawai_layout(
     };
     let mut pos: Vec<Point> = (0..n)
         .map(|i| {
-            let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
-            (longest.max(1.0) * t.cos(), longest.max(1.0) * t.sin())
+            let (sin, cos) = sin_cos(2.0 * std::f64::consts::PI * i as f64 / n as f64);
+            (longest.max(1.0) * cos, longest.max(1.0) * sin)
         })
         .collect();
     let stress = |p: &[Point]| -> f64 {
@@ -373,7 +371,7 @@ pub fn spectral_layout(
             }
         }
         let modes = modes(conductances, &vec![1.0; n])?.smallest(2 - axes.len());
-        axes.extend(modes);
+        axes.extend(modes.into_iter().map(|mode| mode.vector));
     }
     let mut pos: Vec<Point> = (0..n).map(|v| (axes[0][v], axes[1][v])).collect();
     rescale(&mut pos, scale);
@@ -511,12 +509,13 @@ pub fn spiral_layout(
         for _ in 0..n {
             let r = step * theta;
             theta += chord / r;
-            pos.push((theta.cos() * r, theta.sin() * r));
+            let (sin, cos) = sin_cos(theta);
+            pos.push((cos * r, sin * r));
         }
     } else {
         for i in 0..n {
-            let (r, a) = (i as f64, resolution * i as f64);
-            pos.push((r * a.cos(), r * a.sin()));
+            let (r, (sin, cos)) = (i as f64, sin_cos(resolution * i as f64));
+            pos.push((r * cos, r * sin));
         }
     }
     rescale(&mut pos, scale);

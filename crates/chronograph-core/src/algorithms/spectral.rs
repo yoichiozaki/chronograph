@@ -20,7 +20,7 @@ use std::sync::Arc;
 use super::components::weak_components;
 use super::frozen::Frozen;
 use super::laplacian::{Modes, modes};
-use super::portable::times_pow2;
+use super::portable::{hypot, times_pow2};
 use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -150,7 +150,7 @@ pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                 iterations += 1;
                 let mut g = d[l];
                 let mut p = (d[l + 1] - g) / (2.0 * e[l]);
-                let mut r = p.hypot(1.0);
+                let mut r = hypot(p, 1.0);
                 if p < 0.0 {
                     r = -r;
                 }
@@ -175,7 +175,7 @@ pub(crate) fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                     s2 = s;
                     g = c * e[i];
                     h = c * p;
-                    r = p.hypot(e[i]);
+                    r = hypot(p, e[i]);
                     e[i + 1] = s * r;
                     s = e[i] / r;
                     c = p / r;
@@ -382,14 +382,16 @@ pub fn fiedler_vector(
     require_linked(&g, weighted)?;
     let all: Vec<usize> = (0..n).collect();
     let modes = laplacian_modes(&g, &all, weighted, normalized)?.smallest(1);
-    let vector = modes.into_iter().flatten();
+    let vector = modes.into_iter().flat_map(|mode| mode.vector);
     Ok(to_map(&g, vector.enumerate()))
 }
 
 /// Spectral ordering: each connected component (in order of smallest node; made by the edges of
 /// positive weight when `weighted`) ordered by decreasing value of its Fiedler vector, chosen as
 /// in [`fiedler_vector`] so that the order starts at the end holding the component's first node
-/// in ID order (ties by ID). Components of at most two nodes keep ID order.
+/// in ID order. Values that follow each other within rounding errors are tied and keep ID
+/// order: `16 n eps` over the relative gap between the eigenvalue and the next one, at most
+/// `1e-8`. Components of at most two nodes keep ID order.
 pub fn spectral_ordering(
     snapshot: &Snapshot,
     weighted: bool,
@@ -404,10 +406,8 @@ pub fn spectral_ordering(
             continue;
         }
         let modes = laplacian_modes(&g, &component, weighted, normalized)?;
-        for x in modes.smallest(1) {
-            let mut ranking: Vec<usize> = (0..x.len()).collect();
-            ranking.sort_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
-            order.extend(ranking.into_iter().map(|i| component[i]));
+        for mode in modes.smallest(1) {
+            order.extend(mode.ranking().into_iter().map(|i| component[i]));
         }
     }
     Ok(to_ids(&g, order))
@@ -468,16 +468,27 @@ pub(crate) fn nonnegative_expm(a: &[f64], k: usize) -> (Vec<f64>, i64) {
         .iter()
         .map(|r| r.iter().map(|&(_, x)| x).sum::<f64>())
         .fold(0.0, f64::max);
-    let log2_factorial = (2..=k).map(|i| (i as f64).log2()).sum::<f64>();
-    let need = (2.0 * std::f64::consts::E * largest_row).max(log2_factorial + 60.0);
-    let s = need.log2().ceil().max(0.0) as i32;
-    let scale = 0.5f64.powi(s);
+    // log2(k!), rounded up: the factorial is at most 2^log2_factorial.
+    let (mut factorial, mut log2_factorial) = (1.0, 0);
+    for i in 2..=k {
+        factorial *= i as f64;
+        while factorial > 1.0 {
+            factorial /= 2.0;
+            log2_factorial += 1;
+        }
+    }
+    let need = (2.0 * std::f64::consts::E * largest_row).max(f64::from(log2_factorial) + 60.0);
+    let mut s = 0;
+    while times_pow2(1.0, s) < need {
+        s += 1;
+    }
+    let scale = times_pow2(1.0, -s);
     // The smallest degree whose next Taylor term, 1 / (m + 1)!, is below 2^-(s + 60).
     let mut m = 1usize;
-    let mut log2_next = 1.0f64; // log2((m + 1)!)
-    while log2_next < f64::from(s) + 60.0 {
+    let mut next_factorial = 2.0; // (m + 1)!
+    while next_factorial < times_pow2(1.0, s + 60) {
         m += 1;
-        log2_next += ((m + 1) as f64).log2();
+        next_factorial *= (m + 1) as f64;
     }
     // Horner: H = I + (A / N) H / j for j = m, ..., 1, starting from H = I.
     let mut h = vec![0.0; k * k];

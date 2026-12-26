@@ -290,6 +290,11 @@ Versioned knowledge graphs, live queries and exact optimization
     only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
     other measures that divide by a product of two counts are right beyond 65,536 nodes or
     neighbors (#313).
+- **The same bits on every platform** (#415): the algorithms compute exponentials, logarithms, cube
+  roots, sines and cosines themselves, so their floating-point results, and the orders and random
+  choices that depend on them, no longer differ between Windows, Linux, macOS and WebAssembly. In
+  `spectral_ordering` nodes with equal coordinates follow their IDs, and the Fiedler vector of a
+  repeated eigenvalue is unique.
 - `fiedler_vector` with `weighted=True` raises `NotConnectedError` if only edges of weight 0
   connect the graph, and `spectral_ordering` then orders the parts one by one (#455).
 - `time_window` no longer takes quadratic time around a node with many attributed edges (#286).

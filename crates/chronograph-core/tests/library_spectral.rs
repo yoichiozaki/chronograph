@@ -5,6 +5,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chronograph_core::algorithms::{
     NodeMap, algebraic_connectivity, communicability, communicability_betweenness_centrality,
@@ -598,6 +599,151 @@ fn zero_weight_edges_do_not_connect_a_weighted_graph() {
         let vector = fiedler_vector(&s, true, false);
         assert_eq!(vector.is_ok(), parts(n, &edges).len() == 1, "{edges:?}");
     }
+}
+
+/// Nodes 3 and 4 have the same neighbors, so `(2 - lambda) (x_3 - x_4) = 0` and they tie. Their
+/// computed coordinates differed in the last bit, in one direction on Windows and in the other
+/// in WebAssembly.
+#[test]
+fn mathematical_ties_keep_the_id_order_under_every_labeling() {
+    let edges = [(0, 1), (1, 3), (1, 4), (2, 3), (2, 4)];
+    let x = [0.811, 0.138, -0.438, -0.256, -0.256];
+    for at in permutations(5) {
+        let s = weighted(5, &edges.map(|(u, v)| (at[u], at[v], 1)));
+        let first = at.iter().position(|&v| v == 0).unwrap();
+        let sign = f64::signum(x[first]);
+        let mut order: Vec<usize> = (0..5).collect();
+        order.sort_by(|&a, &b| {
+            f64::total_cmp(&(sign * x[b]), &(sign * x[a])).then(at[a].cmp(&at[b]))
+        });
+        let want: Vec<String> = order.into_iter().map(|v| format!("v{}", at[v])).collect();
+        let got = spectral_ordering(&s, false, false).unwrap();
+        assert_eq!(got.iter().map(|v| &**v).collect::<Vec<_>>(), want);
+    }
+}
+
+/// Copies of a node have the same coordinate, unless the eigenvector lives on the copies alone.
+#[test]
+fn symmetric_nodes_are_tied_in_larger_graphs() {
+    let mut rng = Rng::new(415);
+    let mut tied = 0;
+    for round in 0..150 {
+        // Every node of a random connected graph gets one or two copies with the same
+        // neighbors and weights, under random labels.
+        let n = 3 + round % 6;
+        let mut edges: Vec<(usize, usize, u64)> = (1..n)
+            .map(|v| {
+                (
+                    rng.below(v as u64) as usize,
+                    v,
+                    1 + rng.below(1 << (round % 40)),
+                )
+            })
+            .collect();
+        for u in 0..n {
+            for v in u + 1..n {
+                if rng.below(3) == 0 && !edges.iter().any(|e| (e.0, e.1) == (u, v)) {
+                    edges.push((u, v, 1 + rng.below(1 << (round % 40))));
+                }
+            }
+        }
+        let copies: Vec<usize> = (0..n)
+            .flat_map(|v| vec![v; 1 + rng.below(3) as usize])
+            .collect();
+        let mut label: Vec<usize> = (0..copies.len()).collect();
+        rng.shuffle(&mut label);
+        let mut blown = Vec::new();
+        for (i, &a) in copies.iter().enumerate() {
+            for (j, &b) in copies.iter().enumerate() {
+                if let Some(e) = edges.iter().find(|e| (e.0, e.1) == (a, b)) {
+                    blown.push((label[i], label[j], e.2));
+                }
+            }
+        }
+        let s = weighted(copies.len(), &blown);
+        let x = coordinates(&fiedler_vector(&s, true, round % 2 == 0).unwrap());
+        let order = spectral_ordering(&s, true, round % 2 == 0).unwrap();
+        let place = |id: &str| order.iter().position(|v| **v == *id).unwrap();
+        for i in 0..copies.len() {
+            for j in 0..copies.len() {
+                let (a, b) = (format!("v{}", label[i]), format!("v{}", label[j]));
+                let apart = (x[label[i]] - x[label[j]]).abs();
+                if copies[i] == copies[j] && a < b && apart < 1e-6 {
+                    tied += 1;
+                    assert!(place(&a) < place(&b), "{blown:?}: {order:?} {x:?}");
+                }
+            }
+        }
+    }
+    assert!(tied > 300, "{tied}");
+}
+
+/// A repeated eigenvalue has a plane or a larger space of eigenvectors, whose basis depended on
+/// the last bits. The vector is the projection of the first node now, which has a closed form.
+#[test]
+fn repeated_eigenvalues_have_one_fiedler_vector() {
+    let mut rng = Rng::new(4150);
+    // A name, the edges, and the coordinate of node j if node i comes first.
+    type Family = (usize, Vec<(usize, usize)>, Box<dyn Fn(usize, usize) -> f64>);
+    let families: Vec<Family> = vec![
+        // Complete: any vector with the sum 0.
+        (
+            9,
+            (0..9).flat_map(|v| (0..v).map(move |u| (u, v))).collect(),
+            Box::new(|i, j| if i == j { 8.0 } else { -1.0 }),
+        ),
+        // Cycle: one wave around it.
+        (
+            11,
+            (0..11).map(|v| (v, (v + 1) % 11)).collect(),
+            Box::new(|i, j| (std::f64::consts::TAU * (i as f64 - j as f64) / 11.0).cos()),
+        ),
+        // Hypercube: the number of equal minus that of different bits.
+        (
+            16,
+            (0..16)
+                .flat_map(|v| (0..4).map(move |k| (v, v ^ (1 << k))))
+                .filter(|&(u, v)| u < v)
+                .collect(),
+            Box::new(|i, j| 4.0 - 2.0 * (i ^ j).count_ones() as f64),
+        ),
+    ];
+    for (n, edges, coordinate) in &families {
+        for _ in 0..5 {
+            let mut at: Vec<usize> = (0..*n).collect();
+            rng.shuffle(&mut at);
+            let edges: Vec<_> = edges.iter().map(|&(u, v)| (at[u], at[v], 3)).collect();
+            let s = weighted(*n, &edges);
+            // Labels sort as text: v0 is the first node.
+            let first = at.iter().position(|&v| v == 0).unwrap();
+            let raw: Vec<f64> = (0..*n).map(|j| coordinate(first, j)).collect();
+            let length = raw.iter().map(|x| x * x).sum::<f64>().sqrt();
+            for normalized in [false, true] {
+                let x = coordinates(&fiedler_vector(&s, true, normalized).unwrap());
+                for j in 0..*n {
+                    assert!((x[at[j]] - raw[j] / length).abs() < 1e-12, "{n}: {x:?}");
+                }
+            }
+            let mut order: Vec<usize> = (0..*n).collect();
+            order.sort_by(|&a, &b| {
+                let (x, y) = ((raw[a] * 1e6).round(), (raw[b] * 1e6).round());
+                y.total_cmp(&x)
+                    .then(format!("v{}", at[a]).cmp(&format!("v{}", at[b])))
+            });
+            let want: Vec<Arc<str>> = order
+                .iter()
+                .map(|&j| format!("v{}", at[j]).into())
+                .collect();
+            assert_eq!(spectral_ordering(&s, true, false).unwrap(), want);
+        }
+    }
+    // The star's center has no projection: the first leaf comes first.
+    let star = weighted(6, &[(0, 1, 1), (0, 2, 1), (0, 3, 1), (0, 4, 1), (0, 5, 1)]);
+    let order = spectral_ordering(&star, false, false).unwrap();
+    assert_eq!(
+        order.iter().map(|v| &**v).collect::<String>(),
+        "v1v0v2v3v4v5"
+    );
 }
 
 /// The coordinates of a disconnected graph are the components: 0 is a repeated eigenvalue.

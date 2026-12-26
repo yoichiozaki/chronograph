@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use super::frozen::Frozen;
+use super::portable::cbrt;
 use super::{NodeMap, require_undirected, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -128,7 +129,7 @@ fn undirected_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
         // Corner `v` of a triangle adds the cube root of its edge-weight product.
         let mut add = |v: usize, x: usize, y: usize| {
             let (u, w) = if x < y { (x, y) } else { (y, x) };
-            t[v] += (wt(v, u) * wt(u, w) * wt(w, v)).cbrt();
+            t[v] += cbrt(wt(v, u) * wt(u, w) * wt(w, v));
         };
         for_each_triangle(&adj, |a, b, c| {
             add(a, b, c);
@@ -210,19 +211,19 @@ fn weighted_directed_triangles(
         for &k in &pred[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(j, i) * w(k, i) * w(k, j)).cbrt();
+                t += cbrt(w(j, i) * w(k, i) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(j, i) * w(k, i) * w(j, k)).cbrt();
+                t += cbrt(w(j, i) * w(k, i) * w(j, k));
             }
         }
         for &k in &succ[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(j, i) * w(i, k) * w(k, j)).cbrt();
+                t += cbrt(w(j, i) * w(i, k) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(j, i) * w(i, k) * w(j, k)).cbrt();
+                t += cbrt(w(j, i) * w(i, k) * w(j, k));
             }
         }
     }
@@ -231,19 +232,19 @@ fn weighted_directed_triangles(
         for &k in &pred[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(i, j) * w(k, i) * w(k, j)).cbrt();
+                t += cbrt(w(i, j) * w(k, i) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(i, j) * w(k, i) * w(j, k)).cbrt();
+                t += cbrt(w(i, j) * w(k, i) * w(j, k));
             }
         }
         for &k in &succ[i] {
             let k = k as usize;
             if has(&pred[j], k) {
-                t += (w(i, j) * w(i, k) * w(k, j)).cbrt();
+                t += cbrt(w(i, j) * w(i, k) * w(k, j));
             }
             if has(&succ[j], k) {
-                t += (w(i, j) * w(i, k) * w(j, k)).cbrt();
+                t += cbrt(w(i, j) * w(i, k) * w(j, k));
             }
         }
     }

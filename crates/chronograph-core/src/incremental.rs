@@ -46,6 +46,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use crate::algorithms::portable::ln;
 use crate::attrs::Value;
 use crate::diff::{GraphDiff, diff};
 use crate::error::{Error, Result};
@@ -481,9 +482,9 @@ impl<'s> Push<'s> {
                     let now = self.est.absolute.value();
                     let target = n * eps;
                     if epoch_start.1 > 0.0 && now > target {
-                        let decay = (now / epoch_start.1).ln();
+                        let decay = ln(now / epoch_start.1);
                         let needed = if decay < 0.0 {
-                            epoch as f64 * (target / now).ln() / decay
+                            epoch as f64 * ln(target / now) / decay
                         } else {
                             f64::INFINITY
                         };
@@ -868,7 +869,7 @@ const MAX_ROUNDS: f64 = 1_048_576.0;
 /// for hours.
 fn push_limit(snapshot: &Snapshot, damping: f64, tolerance: f64) -> u64 {
     let size = (snapshot.node_count() + snapshot.edge_count() + 1) as f64;
-    let rounds = ((tolerance * (1.0 - damping) / 4.0).ln() / damping.max(1e-3).ln()).abs() + 8.0;
+    let rounds = (ln(tolerance * (1.0 - damping) / 4.0) / ln(damping.max(1e-3))).abs() + 8.0;
     (size * rounds.min(MAX_ROUNDS) * 4.0).min(1e12) as u64
 }
 

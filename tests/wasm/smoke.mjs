@@ -5,9 +5,11 @@
 //
 // It exercises what only the wasm32 build can get wrong: the exports and memory protocol,
 // memory growth during a request, the single-threaded fallback of the parallel algorithms,
-// hashing and allocation at runtime, exact integers through BigInt, and error reporting.
+// hashing and allocation at runtime, exact integers through BigInt, error reporting, and
+// floating-point results that must have the same bits as those of the native library.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
@@ -432,6 +434,56 @@ check("layouts and operators", () => {
   assert.equal(layout.size, 6);
   const ego = cg.run(base.snapshot, "ego_graph", { n: "c" });
   assert.equal(ego.nodes, 4);
+});
+
+// tests/python/test_alg_extra.py checks the native library against the same digests.
+const parity = JSON.parse(await readFile(new URL("parity.json", import.meta.url), "utf8"));
+check("floating-point results and the orders they decide are the same bits as in Python", () => {
+  let state = 415n;
+  const wrap = (x) => BigInt.asUintN(64, x);
+  const below = (n) => {
+    state = wrap(state + 0x9e3779b97f4a7c15n);
+    let z = state;
+    z = wrap((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n);
+    z = wrap((z ^ (z >> 27n)) * 0x94d049bb133111ebn);
+    return Number((z ^ (z >> 31n)) % BigInt(n));
+  };
+  const name = (v) => `v${String(v).padStart(2, "0")}`;
+  const graphs = [];
+  for (let i = 0; i < 40; i += 1) {
+    const n = 4 + below(9);
+    const edges = new Map();
+    const end = n + below(n);
+    for (let k = 1; k < end; k += 1) {
+      const v = k < n ? k : 1 + below(n - 1);
+      const u = below(v);
+      edges.set(`${u} ${v}`, [name(u), name(v), 1 + below(9)]);
+    }
+    const nodes = Array.from({ length: n }, (_, v) => ({ op: "add_node", id: name(v) }));
+    const links = [...edges.values()].map(([u, v, weight]) => ({ op: "add_edge", u, v, weight }));
+    graphs.push(cg.create({ directed: false, edits: [...nodes, ...links] }).snapshot);
+  }
+  const flat = (x) => {
+    if (typeof x === "string") return [Buffer.from(`${x}\0`)];
+    if (Array.isArray(x)) return x.flatMap(flat);
+    const bytes = Buffer.alloc(8);
+    bytes.writeDoubleLE(Number(x));
+    return [bytes];
+  };
+  const differ = parity.filter(({ function: f, args, digest }) => {
+    const hash = createHash("sha256");
+    for (const g of graphs) hash.update(Buffer.concat(flat(cg.run(g, f, args))));
+    return hash.digest("hex") !== digest;
+  });
+  assert.deepEqual(differ, []);
+  cg.release(graphs);
+  // Nodes 3 and 4 have the same neighbors.
+  const twins = cg.create({ directed: false, edits: [
+    ..."01234".split("").map((id) => ({ op: "add_node", id })),
+    ...["01", "13", "14", "23", "24"].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 })),
+  ] });
+  assert.deepEqual(cg.run(twins.snapshot, "spectral_ordering"), ["0", "1", "3", "4", "2"]);
+  cg.release([twins.snapshot]);
 });
 
 check("Python's optional arguments and names reach the algorithms", () => {

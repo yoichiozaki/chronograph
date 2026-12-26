@@ -24,6 +24,13 @@ pub(super) struct Modes {
     vectors: Vec<Vec<f64>>,
 }
 
+/// A unit eigenvector.
+pub(super) struct Mode {
+    pub(super) vector: Vec<f64>,
+    /// Rounding errors move a coordinate by less than this.
+    noise: f64,
+}
+
 /// Eigenpairs of `S (D - C) S` for symmetric nonnegative conductances `c` between `n` nodes
 /// (row-major, the diagonal ignored), `D` the diagonal matrix of their row sums and `S` that of
 /// `scale`, which is positive for every node with a conductance.
@@ -141,7 +148,7 @@ impl Modes {
     /// repeated, the first vector is the projection of the first node onto its eigenspace, the
     /// second that of the next node onto what is left of the space, and so on; a node without a
     /// projection is passed over.
-    pub(super) fn smallest(&self, count: usize) -> Vec<Vec<f64>> {
+    pub(super) fn smallest(&self, count: usize) -> Vec<Mode> {
         let n = self.vectors.first().map_or(0, Vec::len);
         // Measured errors stay below n eps, relative for eigenvalues, and below n eps over the
         // relative gap to the next eigenvalue for coordinates.
@@ -170,7 +177,7 @@ impl Modes {
                 let sign = first.map_or(1.0, |x| x.signum());
                 // Adding 0 turns -0 into 0.
                 let vector = vector.iter().map(|x| sign * x + 0.0).collect();
-                modes.push(vector);
+                modes.push(Mode { vector, noise });
                 continue;
             }
             // Orthonormal directions in the coordinates of `space`.
@@ -198,10 +205,27 @@ impl Modes {
                         *sum += part * x;
                     }
                 }
-                modes.push(vector);
+                modes.push(Mode {
+                    vector,
+                    noise: (noise / length).min(1e-8),
+                });
                 chosen.push(direction);
             }
         }
         modes
+    }
+}
+
+impl Mode {
+    /// The nodes by decreasing coordinate. Those whose coordinates follow each other within
+    /// rounding errors are tied and keep their own order.
+    pub(super) fn ranking(&self) -> Vec<usize> {
+        let x = &self.vector;
+        let mut order: Vec<usize> = (0..x.len()).collect();
+        order.sort_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
+        for tied in order.chunk_by_mut(|&a, &b| x[a] - x[b] <= self.noise) {
+            tied.sort_unstable();
+        }
+        order
     }
 }

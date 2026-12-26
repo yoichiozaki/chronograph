@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::portable::ln;
 use super::search::INF;
 use super::{NodeMap, check_probability, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
@@ -106,7 +107,7 @@ pub fn adamic_adar_index(
     score_pairs(snapshot, pairs, |g, u, v| {
         common_list(g, u, v)
             .into_iter()
-            .map(|w| 1.0 / (g.degree(w) as f64).ln())
+            .map(|w| 1.0 / ln(g.degree(w) as f64))
             .sum()
     })
 }

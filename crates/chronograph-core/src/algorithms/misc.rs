@@ -4,7 +4,7 @@
 
 use super::components::weak_components;
 use super::fixed::{Exact, Scale, with_exact};
-use super::portable::times_pow2;
+use super::portable::{ln, times_pow2};
 use super::spectral::nonnegative_expm;
 use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
 use crate::error::{Error, Result};
@@ -370,7 +370,7 @@ impl Hll {
         let raw = alpha * m * m / sum;
         let zeros = self.regs.iter().filter(|&&r| r == 0).count();
         if raw <= 2.5 * m && zeros > 0 {
-            m * (m / zeros as f64).ln()
+            m * ln(m / zeros as f64)
         } else {
             raw
         }

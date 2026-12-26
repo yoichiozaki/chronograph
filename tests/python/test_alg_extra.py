@@ -8,13 +8,17 @@ closed forms.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
 import math
 import random
+import struct
 import unittest
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from fractions import Fraction
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -22,6 +26,8 @@ import chronograph as cg
 from _oracle import OracleCase, connected_pair, groups, needs_networkx, nx, random_pair
 from chronograph import algorithms as alg
 from chronograph import generators as gen
+
+PARITY = Path(__file__).resolve().parents[1] / "wasm" / "parity.json"
 
 
 def nx_of(s: cg.Snapshot) -> Any:
@@ -673,6 +679,90 @@ class SpectralTests(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             alg.resistance_distance(g.commit("zero"), "a", "b", weighted=True)
         self.assertEqual(alg.laplacian_spectrum(gen.empty_graph(0)), [])
+
+
+class TiedNodes(unittest.TestCase):
+    """Nodes with the same coordinate in the Fiedler vector follow each other in ID order."""
+
+    def test_ties_keep_the_id_order_under_every_labeling(self) -> None:
+        edges = [(0, 1), (1, 3), (1, 4), (2, 3), (2, 4)]
+        s = cg.from_edges([(str(u), str(v)) for u, v in edges], directed=False)
+        self.assertEqual(alg.spectral_ordering(s), ["0", "1", "3", "4", "2"])
+        x = [0.8115, 0.1380, -0.4375, -0.2560, -0.2560]  # by numpy.linalg.eigh; 3 and 4 are twins
+        for at in itertools.permutations("vwxyz"):
+            s = cg.from_edges([(at[u], at[v]) for u, v in edges], directed=False)
+            sign = 1 if x[at.index("v")] > 0 else -1
+            want = sorted(range(5), key=lambda i: (-sign * x[i], at[i]))
+            self.assertEqual(alg.spectral_ordering(s), [at[i] for i in want])
+
+    def test_relabeling_a_graph_relabels_its_ordering(self) -> None:
+        compared = 0
+        for s in portable_graphs():
+            first, *rest = sorted(s.nodes())
+            x = alg.fiedler_vector(s, weighted=True)
+            if abs(x[first]) < 1e-9:
+                continue  # another node chooses the sign
+            compared += 1
+            new = {first: first} | dict(zip(rest, reversed(rest), strict=True))
+            r = alg.relabel_nodes(s, new)
+            y = alg.fiedler_vector(r, weighted=True)
+            for v in s.nodes():
+                self.assertAlmostEqual(x[v], y[new[v]], places=12)
+            want = sorted(r.nodes(), key=lambda v: (-round(y[v], 9), v))
+            self.assertEqual(alg.spectral_ordering(r, weighted=True), want)
+        self.assertGreater(compared, 30)
+
+
+def portable_graphs() -> list[cg.Snapshot]:
+    """The graphs of tests/wasm/parity.json, which tests/wasm/smoke.mjs builds as well: random
+    trees, whose leaves often have twins, with a few more edges."""
+    state = 415
+
+    def below(n: int) -> int:
+        nonlocal state
+        state = (state + 0x9E3779B97F4A7C15) % 2**64
+        z = state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9 % 2**64
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB % 2**64
+        return (z ^ (z >> 31)) % n
+
+    out = []
+    for _ in range(40):
+        n = 4 + below(9)
+        edges = {}
+        for k in range(1, n + below(n)):
+            v = k if k < n else 1 + below(n - 1)
+            u = below(v)
+            edges[u, v] = 1 + below(9)
+        out.append(cg.from_edges([(f"v{u:02}", f"v{v:02}", w) for (u, v), w in edges.items()], directed=False))
+    return out
+
+
+class SameBitsEverywhere(unittest.TestCase):
+    """Floating-point results do not depend on the platform's mathematics library. The WebAssembly
+    module, which has another one, is checked against the same digests by tests/wasm/smoke.mjs.
+    A deliberate change of a method changes its digest: record the one that a failure shows, and
+    check that the module agrees."""
+
+    def test_results_have_the_recorded_digests(self) -> None:
+        def flat(x: object) -> bytes:
+            if isinstance(x, str):
+                return x.encode() + b"\0"
+            if isinstance(x, (int, float)):
+                return struct.pack("<d", x)
+            if isinstance(x, dict):
+                x = x.items()
+            assert isinstance(x, Iterable)
+            return b"".join(map(flat, x))
+
+        graphs = portable_graphs()
+        for case in json.loads(PARITY.read_text(encoding="utf-8")):
+            with self.subTest(case["function"], **case["args"]):
+                f = getattr(alg, case["function"])
+                digest = hashlib.sha256()
+                for s in graphs:
+                    digest.update(flat(f(s, **case["args"])))
+                self.assertEqual(digest.hexdigest(), case["digest"])
 
 
 @needs_networkx

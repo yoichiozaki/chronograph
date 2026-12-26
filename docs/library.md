@@ -34,9 +34,12 @@ assert width >= alg.clique_number(club) - 1
 - **Input.** A `Snapshot` and node IDs as `str`. Functions that take two graphs (isomorphism,
   set operators, products) accept snapshots of any lineage.
 - **Determinism.** Nodes and neighbors are processed in UTF-8 byte order of their IDs and ties are
-  broken by ID, so results never depend on insertion order, hashing or the process. Randomized
-  methods take a `seed` (default 0) and return the same result on every platform — but not the
-  result NetworkX draws for the same seed.
+  broken by ID, so results never depend on insertion order, hashing or the process. Floats, and
+  the orders and choices that follow from them, have the same bits on every platform, WebAssembly
+  included: exponentials, logarithms, cube roots, sines and cosines are the library's own,
+  because those of the platforms round differently. Randomized methods take a `seed` (default 0)
+  and return the same result everywhere as well — but not the result NetworkX draws for the same
+  seed.
 - **Weights** are the nonnegative integer edge weights. Functions built on path lengths
   (distances, closeness, betweenness, shortest paths, TSP, Kamada–Kawai) use them as costs by
   default (`weighted=True`; `False` counts hops); `steiner_tree` has no `weighted` option and
@@ -402,9 +405,14 @@ positive weight connect the graph, and `spectral_ordering` orders the components
 The Fiedler vector has length 1, and its first nonzero value in ID order is positive. If the
 eigenvalue is repeated, as in complete graphs, cycles and grids of equal sides, the vector is the
 projection of the first node onto the eigenspace (of the next one if that projection is 0). So
-the vector is unique, whatever the solver finds first.
+the vector is unique, whatever the solver finds first. `spectral_ordering` sorts by decreasing
+value and breaks ties by ID. Values are tied if they follow each other within the rounding errors:
+`16 n ε` over the relative gap to the next eigenvalue, at most `1e-8`. Symmetric nodes, whose
+values are equal, are therefore in ID order.
 
 ```python
+kite = cg.from_edges([("0", "1"), ("1", "3"), ("1", "4"), ("2", "3"), ("2", "4")], directed=False)
+assert alg.spectral_ordering(kite) == ["0", "1", "3", "4", "2"]     # 3 and 4 have the same neighbors
 w = 2**60                                                          # two heavy pairs, one light edge
 pairs = cg.from_edges([("a", "b", w), ("b", "c", 1), ("c", "d", w)], directed=False)
 assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
