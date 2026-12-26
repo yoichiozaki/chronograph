@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::syntax::{BinOp, Clause, ClauseKind, Expr, NodePat, Pattern, SingleQuery};
+use super::syntax::{
+    BinOp, Clause, ClauseKind, Expr, NodePat, Pattern, RemoveItem, SetItem, SingleQuery,
+};
 use super::value::err;
 use crate::attrs::Value;
 use crate::error::{Error, Result};
@@ -166,15 +168,15 @@ pub(crate) fn free_vars<'e>(
     walk(e, imports, &mut Vec::new(), read);
 }
 
-/// The names that `query` mentions, its subqueries included, and that no comprehension in it
-/// binds: the outer variables it reads are among them.
-pub(crate) fn mentioned<'q>(query: &'q SingleQuery, subs: &'q [SingleQuery]) -> BTreeSet<&'q str> {
+/// The names that `clauses` mention, their subqueries included, and that no comprehension in
+/// them binds: the variables from outside that they read are among them.
+pub(crate) fn mentioned<'q>(clauses: &'q [Clause], subs: &'q [SingleQuery]) -> BTreeSet<&'q str> {
     let mut found = Mentioned {
         subs,
         bound: Vec::new(),
         names: BTreeSet::new(),
     };
-    query.clauses.iter().for_each(|c| found.clause(c));
+    clauses.iter().for_each(|c| found.clause(c));
     found.names
 }
 
@@ -241,7 +243,40 @@ impl<'q> Mentioned<'q> {
                 let rest = p.skip.iter().chain(&p.limit).chain(&p.filter);
                 rest.for_each(|e| self.expr(e));
             }
-            _ => unreachable!("subqueries only read the graph"),
+            ClauseKind::Create(patterns) => patterns.iter().for_each(|p| self.pattern(p)),
+            ClauseKind::Merge {
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                self.pattern(pattern);
+                on_create.iter().chain(on_match).for_each(|i| self.set(i));
+            }
+            ClauseKind::Set(items) => items.iter().for_each(|i| self.set(i)),
+            ClauseKind::Remove(items) => items.iter().for_each(|item| match item {
+                RemoveItem::Property { target, .. } => self.expr(target),
+                RemoveItem::Labels { var, .. } => self.name(var),
+            }),
+            ClauseKind::Delete { targets, .. } => targets.iter().for_each(|e| self.expr(e)),
+            ClauseKind::Foreach { var, list, body } => {
+                self.expr(list);
+                self.name(var);
+                body.iter().for_each(|c| self.clause(c));
+            }
+        }
+    }
+
+    fn set(&mut self, item: &'q SetItem) {
+        match item {
+            SetItem::Property { target, value, .. } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            SetItem::Replace { var, value } | SetItem::Merge { var, value } => {
+                self.name(var);
+                self.expr(value);
+            }
+            SetItem::Labels { var, .. } => self.name(var),
         }
     }
 }

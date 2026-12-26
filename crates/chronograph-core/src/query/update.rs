@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::analysis::mentioned;
 use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
 use super::matcher::{ClausePlan, Matcher, Step};
@@ -52,8 +53,10 @@ pub(crate) enum WriteOp<'q> {
     Foreach {
         layout: usize,
         list: &'q Expr,
-        /// The number of slots of the rows before `FOREACH` that its body sees.
-        outer: usize,
+        /// The slots of the rows before `FOREACH` that its body reads.
+        reads: Vec<usize>,
+        /// The slot of the element in the rows of the body, behind those of the rows before.
+        element: usize,
         body: Plan<'q>,
     },
 }
@@ -425,13 +428,18 @@ fn plan_foreach<'q>(
             "FOREACH ({var} IN ...): variable `{var}` is already bound"
         )));
     }
+    let read = mentioned(body, &planner.stmt.subqueries);
+    let reads = rows.names.iter().enumerate();
+    let reads = reads.filter(|(_, name)| read.contains(name.as_str()));
+    let reads = reads.map(|(slot, _)| slot).collect();
     let mut inner = rows.names.clone();
     inner.push(var.to_owned());
     let (body, _) = planner.clauses(body, inner)?;
     Ok(WriteOp::Foreach {
         layout,
         list,
-        outer: rows.width(),
+        reads,
+        element: rows.width(),
         body,
     })
 }
@@ -960,14 +968,25 @@ fn create_row(
     Ok(())
 }
 
-/// Replaces every reference to a deleted node or relationship in `v` with null.
-fn forget(v: &mut V, store: &Store) {
+/// Replaces every reference to a deleted node or relationship in `v` with null, where nothing in
+/// `v` was deleted when there were `since` deletions. (A relationship may have been created again
+/// between the same nodes since then, which is not the one that `v` means.)
+fn forget(v: &mut V, store: &Store, since: u64) {
     match v {
         V::Node(n) if !store.node_alive(*n) => *v = V::Null,
-        V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,
-        V::List(items) => items.iter_mut().for_each(|x| forget(x, store)),
-        V::Map(map) => map.values_mut().for_each(|x| forget(x, store)),
+        V::Edge(a, b) if store.edge_deleted_since((*a, *b), since) => *v = V::Null,
+        V::List(items) => items.iter_mut().for_each(|x| forget(x, store, since)),
+        V::Map(map) => map.values_mut().for_each(|x| forget(x, store, since)),
         _ => {}
+    }
+}
+
+/// [`forget`] for the values of `rows`, if there were deletions.
+fn forget_in_rows(rows: &mut [Row], store: &Store, since: u64) {
+    if store.deletions() > since {
+        for v in rows.iter_mut().flatten().flatten() {
+            forget(v, store, since);
+        }
     }
 }
 
@@ -1027,8 +1046,12 @@ fn apply(
             detach, targets, ..
         } => delete_rows(store, at, *detach, targets, &mut rows)?,
         WriteOp::Foreach {
-            list, body, outer, ..
-        } => foreach_rows(store, at, list, body, *outer, &mut rows)?,
+            list,
+            reads,
+            element,
+            body,
+            ..
+        } => foreach_rows(store, at, list, (reads, *element, body), &mut rows)?,
     }
     Ok(rows)
 }
@@ -1091,6 +1114,7 @@ fn delete_rows(
     targets: &[&Expr],
     rows: &mut [Row],
 ) -> Result<()> {
+    let before = store.deletions();
     let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
     for row in &*rows {
         let scope = Scope::new(row, at.slots());
@@ -1122,24 +1146,24 @@ fn delete_rows(
             store.delete_node(n);
         }
     }
-    for row in rows {
-        for v in row.iter_mut().flatten() {
-            forget(v, store);
-        }
-    }
+    forget_in_rows(rows, store, before);
     Ok(())
 }
 
+/// `FOREACH`: runs the clauses of `body` for every element of every row's list, on a row of its
+/// own that has the slots `reads` of the row, and the element in slot `element`. What an
+/// iteration deletes is null in all later ones and in the rows after the clause.
 fn foreach_rows(
     store: &mut Store,
     at: Within<'_>,
     list: &Expr,
-    body: &Plan<'_>,
-    outer: usize,
+    (reads, element, body): (&[usize], usize, &Plan<'_>),
     rows: &mut [Row],
 ) -> Result<()> {
     let width = body.layouts[0].width();
-    for row in &*rows {
+    let start = store.deletions();
+    for row in rows.iter_mut() {
+        forget_in_rows(std::slice::from_mut(row), store, start);
         let items = match at
             .cx(store)
             .eval(list, &Scope::new(row, at.slots()), None)?
@@ -1153,12 +1177,23 @@ fn foreach_rows(
                 )));
             }
         };
-        for item in items {
-            // The body sees the variables bound before FOREACH (the first slots of the row) and
-            // the list element.
-            let mut inner: Row = row[..outer].to_vec();
-            inner.push(Some(item));
-            inner.resize(width, None);
+        let evaluated = store.deletions();
+        let mut current = evaluated;
+        for mut item in items {
+            if store.deletions() > evaluated {
+                forget(&mut item, store, evaluated);
+            }
+            if store.deletions() > current {
+                current = store.deletions();
+                for &slot in reads {
+                    row[slot].iter_mut().for_each(|v| forget(v, store, start));
+                }
+            }
+            let mut inner: Row = vec![None; width];
+            for &slot in reads {
+                inner[slot] = row[slot].clone();
+            }
+            inner[element] = Some(item);
             let mut body_rows = vec![inner];
             for op in &body.ops {
                 let Op::Write(w) = op else {
@@ -1168,11 +1203,7 @@ fn foreach_rows(
             }
         }
     }
-    for row in rows {
-        for v in row.iter_mut().flatten() {
-            forget(v, store);
-        }
-    }
+    forget_in_rows(rows, store, start);
     Ok(())
 }
 

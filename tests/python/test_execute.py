@@ -97,6 +97,20 @@ class Writes(unittest.TestCase):
         self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
         self.assertEqual(g.node_count, 5_003)
 
+    def test_foreach_forgets_what_its_iterations_delete(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"old": 1})
+        text = "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE CASE WHEN k = 1 THEN a END) RETURN a"
+        r = cg.execute(g, text)
+        self.assertEqual((r.rows, r.counters.nodes_deleted, g.node_count), (((None,),), 1, 0))
+        g = cg.from_edges([("a", "b")]).branch()
+        text = (
+            "MATCH (a)-[r]->(b) WHERE id(a) = 'a' "
+            "FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) SET r.note = 'old' RETURN r"
+        )
+        self.assertEqual(cg.execute(g, text).rows, ((None,),))
+        self.assertEqual(g.commit("").edges(data=True), [("a", "b", 1, {"type": "NEW"})])
+
     def test_merge_matches_the_weighted_relationships_it_creates(self) -> None:
         g = cg.Graph(directed=True)
         text = "MERGE (a:A)-[r:T {weight: 3}]->(b:B) ON MATCH SET r.seen = true RETURN id(a), id(b), weight(r), r.seen"

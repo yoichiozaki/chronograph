@@ -359,9 +359,10 @@ order.
   ignored), at once. A node that still has a relationship that the clause does not delete is
   an error unless the clause is `DETACH DELETE`, which deletes the node's relationships too.
   Afterwards every reference to a deleted element in the rows, in lists and maps too, is
-  `null`.
+  `null`, and stays so if a relationship is created again between the same nodes.
 - `FOREACH (x IN list | clauses)` runs its clauses, which must change the graph, once per
-  element of each row's list, in order.
+  element of each row's list, in order. What an iteration deletes is `null` in the later ones, in
+  the elements still to come and in the rows after the clause.
 - After a clause that changes the graph, `RETURN ... LIMIT n` limits the rows returned, not the
   changes: the changes of a clause are complete before the next clause starts.
 

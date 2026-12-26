@@ -279,6 +279,9 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - What an iteration of `FOREACH` deletes is `null` in the iterations and rows after it. A later
+    `SET` brought a deleted node back without its attributes, and a variable of a deleted
+    relationship named the one created after it between the same nodes.
   - `MERGE (a)-[:T {weight: 3}]->(b)` matches an edge of weight 3. It looked for an attribute
     called `weight`, so that running it again, or for two equal rows, created the pattern a second
     time or failed with `EdgeExistsError`. A property `type` in `CREATE` and `MERGE` is refused

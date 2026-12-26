@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use chronograph_core::{
-    Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, algorithms, diff,
-    execute, query,
+    Attrs, Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, algorithms,
+    diff, execute, query,
 };
 
 fn q(s: &Snapshot, text: &str) -> QueryResult {
@@ -787,6 +787,7 @@ fn replacing_maps_conflict_on_what_they_leave_out() {
         assert!(execute(&mut g, &text, &BTreeMap::new()).is_err(), "{text}");
     }
 }
+
 #[test]
 fn relationship_weights_and_properties() {
     let mut g = Graph::directed();
@@ -995,6 +996,151 @@ fn foreach_and_clauses_read_earlier_writes() {
         "MATCH (n:K) CREATE (n)-[:C]->(:Copy) RETURN n.k LIMIT 1",
     );
     assert_eq!((r.rows.len(), r.counters.nodes_created), (1, 3));
+}
+
+/// What an iteration of FOREACH deletes is null in everything after it: the later iterations of
+/// its row and of the other rows, the elements still to come, and the rows after the clause. A
+/// relationship created again between the same nodes is another one.
+#[test]
+fn foreach_forgets_what_its_iterations_delete() {
+    let null = Value::Null;
+    let content = |g: &mut Graph| {
+        let s = g.commit("");
+        let nodes: Vec<String> = s.nodes().iter().map(|n| n.to_string()).collect();
+        let edges = s.edges_with_attrs();
+        let edges: Vec<String> = edges
+            .iter()
+            .map(|(u, v, w, attrs)| format!("{u}-{v} {w} {}", Value::Map(attrs.clone())))
+            .collect();
+        (nodes.join(" "), edges.join(", "))
+    };
+    // A node does not come back, however it is reached.
+    for text in [
+        "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE CASE WHEN k = 1 THEN a END) RETURN a",
+        "MATCH (a) FOREACH (x IN [a, a, null] | SET x.v = 1 DELETE x) RETURN a",
+        "MATCH (a) FOREACH (x IN [{n: a}, {n: a}] | SET (x.n).v = 1 DELETE x.n) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | FOREACH (y IN [a, a] | SET y.v = 1, a:L DELETE y)) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | SET a.v = 1 FOREACH (y IN [1] | DELETE a) SET a.w = 1) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | REMOVE a.old, a:L FOREACH (y IN [1] | DELETE a)) RETURN a",
+        "MATCH (a) FOREACH (x IN [1, 2] | SET a = {v: x} SET a += {w: 1} DETACH DELETE a) RETURN a",
+    ] {
+        let mut g = Graph::directed();
+        g.add_node_with_attrs("a", [("old", i(1))]).unwrap();
+        let r = x(&mut g, text);
+        assert_eq!(
+            (r.rows, r.counters.nodes_deleted),
+            (vec![vec![null.clone()]], 1),
+            "{text}"
+        );
+        assert_eq!(content(&mut g).0, "", "{text}");
+    }
+    // Two rows with the same node, and with lists and maps that hold it.
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let r = x(
+        &mut g,
+        "UNWIND [1, 2] AS i MATCH (a) WITH i, a, [a, i] AS l, {n: a} AS m \
+         FOREACH (k IN [i] | SET a.v = k DELETE a) RETURN i, a, l, m",
+    );
+    let map = |v: Value| Value::Map([("n".into(), v)].into_iter().collect::<Attrs>().into());
+    let row = |k| {
+        vec![
+            i(k),
+            null.clone(),
+            list(vec![null.clone(), i(k)]),
+            map(null.clone()),
+        ]
+    };
+    assert_eq!(r.rows, [row(1), row(2)]);
+    assert_eq!(
+        (r.counters.nodes_deleted, r.counters.properties_set),
+        (1, 1)
+    );
+    // A relationship that is replaced: neither the variable nor an element still to come, a list
+    // or a map means the new one.
+    let replace = "DELETE r CREATE (a)-[:NEW]->(b)";
+    for (text, returned) in [
+        (
+            format!("FOREACH (k IN [1] | {replace}) SET r.note = 'old' RETURN r"),
+            null.clone(),
+        ),
+        (
+            format!(
+                "WITH a, b, r, [r] AS l FOREACH (k IN [1] | {replace} SET r.note = 'old') RETURN l"
+            ),
+            list(vec![null.clone()]),
+        ),
+        (
+            format!(
+                "FOREACH (x IN [[r, 1], [r, 2]] | FOREACH (y IN x[1..2] | SET (x[0]).k = y) \
+                     FOREACH (y IN [1][x[1] - 1..] | {replace})) RETURN r"
+            ),
+            null.clone(),
+        ),
+    ] {
+        for (directed, multigraph) in [(true, false), (false, false), (true, true)] {
+            let mut g = if multigraph {
+                Graph::new_multi(directed)
+            } else {
+                Graph::new(directed)
+            };
+            g.add_nodes(["a", "b"]).unwrap();
+            // In an undirected graph the edge is matched against the order of its ends.
+            if multigraph {
+                g.add_parallel_edge("b", "a", Some("k"), 4, [("type", s("OLD"))])
+                    .unwrap();
+            } else {
+                g.add_edge_with_attrs("b", "a", 4, [("type", s("OLD"))])
+                    .unwrap();
+            }
+            let text = format!("MATCH (a)-[r]->(b) WHERE id(a) = 'b' {text}");
+            // A multigraph's relationships have no properties to set.
+            if multigraph && text.contains("SET (x[0]).k") {
+                continue;
+            }
+            let r = x(&mut g, &text);
+            assert_eq!(r.rows, [[returned.clone()]], "{text}");
+            assert_eq!((r.counters.edges_created, r.counters.edges_deleted), (1, 1));
+            let (nodes, edges) = content(&mut g);
+            assert_eq!(nodes, "a b");
+            assert!(
+                edges.contains("NEW") && !edges.contains("note"),
+                "{text}: {edges}"
+            );
+            assert!(
+                !edges.contains("OLD") && !edges.contains("\"k\""),
+                "{text}: {edges}"
+            );
+        }
+    }
+    // An element that is gone cannot be the end of a relationship, and a later error undoes
+    // everything, pending edits aside.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 4).unwrap();
+    let base = g.commit("base");
+    g.add_node("pending").unwrap();
+    for (text, why) in [
+        (
+            "MATCH (a)-[r]->(b) FOREACH (k IN [1, 2] | DETACH DELETE a CREATE (b)-[:T]->(:N) CREATE (a)-[:T]->(b))",
+            "`a`, which is null",
+        ),
+        (
+            "MATCH (a)-[r]->(b) FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) SET r.note = 'old' \
+             WITH a MATCH (n) DELETE n",
+            "DETACH",
+        ),
+        (
+            "MATCH (n) FOREACH (k IN [1, 2] | SET n.v = k DETACH DELETE n) WITH n RETURN 1 / 0",
+            "division by zero",
+        ),
+    ] {
+        let e = execute(&mut g, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(why), "{text}: {e}");
+    }
+    let changes = diff(&base, &g.commit("")).unwrap();
+    assert_eq!(changes.added_nodes, ["pending".into()]);
+    assert_eq!(changes.len(), 1, "{changes:?}");
 }
 
 #[test]

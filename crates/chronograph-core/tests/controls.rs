@@ -951,6 +951,36 @@ fn execute_merge_sees_the_rows_before() {
     assert_eq!(g.node_count(), 2);
 }
 
+/// A node that an iteration of FOREACH deletes is null in the later ones, which cannot write it
+/// back.
+#[test]
+fn execute_foreach_iterations_forget_deleted_nodes() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let text = "MATCH (a) FOREACH (k IN [1, 2] | SET a.v = k DELETE a) RETURN a";
+    let r = run(&mut g, text).unwrap();
+    assert_eq!(r.rows, [[chronograph_core::Value::Null]]);
+    assert_eq!(
+        (r.counters.nodes_deleted, r.counters.properties_set),
+        (1, 1)
+    );
+    assert_eq!(g.node_count(), 0);
+}
+
+/// A variable of a deleted relationship does not mean the one created after it between the same
+/// nodes.
+#[test]
+fn execute_recreated_relationships_are_other_ones() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let text = "MATCH (a)-[r]->(b) FOREACH (k IN [1] | DELETE r CREATE (a)-[:NEW]->(b)) \
+                SET r.note = 'old' RETURN r";
+    let r = run(&mut g, text).unwrap();
+    assert_eq!(r.rows, [[chronograph_core::Value::Null]]);
+    assert!(!g.edge_attrs("a", "b").unwrap().contains_key("note"));
+}
+
 /// MERGE matches the weighted relationship that it created before.
 #[test]
 fn execute_merge_matches_the_edge_weight() {
