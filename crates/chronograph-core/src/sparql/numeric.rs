@@ -492,15 +492,14 @@ impl Num {
         }
     }
 
-    /// `fn:round`: halves round towards positive infinity (`-2.5` gives `-2`).
+    /// `fn:round`: halves round towards positive infinity (`-2.5` gives `-2`), and a negative
+    /// number that rounds to zero gives negative zero.
     pub(crate) fn round(&self) -> Num {
         fn round_f64(x: f64) -> f64 {
-            if x.is_nan() || x.is_infinite() {
-                return x;
-            }
-            let r = (x + 0.5).floor();
-            // Keep the sign of negative zero results (`round(-0.4)` is `-0`).
-            if r == 0.0 && x < 0.0 { -0.0 } else { r }
+            // Adding a half first would round twice. The distance to the floor may be rounded too,
+            // but never across a half.
+            let floor = x.floor();
+            if x - floor < 0.5 { floor } else { x.ceil() }
         }
         match self {
             Num::Int(_) => self.clone(),
@@ -608,6 +607,53 @@ mod tests {
         );
         assert!(Num::parse("300", xsd::BYTE).is_none());
         assert!(Num::parse("1.5", xsd::INTEGER).is_none());
-        assert_eq!(Num::Double(-0.4).round().lexical(), "-0.0E0");
+    }
+
+    #[test]
+    fn round_is_exact() {
+        let odd = 4_503_599_627_370_497.0; // 2^52 + 1
+        for (x, rounded) in [
+            (0.5, 1.0),
+            (0.5f64.next_down(), 0.0),
+            (0.5f64.next_up(), 1.0),
+            (1.5f64.next_down(), 1.0),
+            (2.5, 3.0),
+            (2.5f64.next_down(), 2.0),
+            (-0.4, -0.0),
+            (-0.5, -0.0),
+            ((-0.5f64).next_down(), -1.0),
+            ((-0.5f64).next_up(), -0.0),
+            (-2.5, -2.0),
+            ((-2.5f64).next_down(), -3.0),
+            (odd, odd),
+            (-odd, -odd),
+            (odd - 1.5, odd - 1.0),
+            (1.5 - odd, 2.0 - odd),
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (f64::MAX, f64::MAX),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ] {
+            let Num::Double(r) = Num::Double(x).round() else {
+                panic!("a double")
+            };
+            assert_eq!(r.to_bits(), rounded.to_bits(), "{x:e} rounds to {r:e}");
+        }
+        assert!(matches!(Num::Double(f64::NAN).round(), Num::Double(x) if x.is_nan()));
+        let single = Num::Float(0.5f32.next_down()).round();
+        assert_eq!(
+            (single.datatype(), single.lexical().as_str()),
+            (xsd::FLOAT, "0.0E0")
+        );
+        // Against the rounding of the exact decimal value.
+        let mut bits = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..2000 {
+            bits = bits.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            // Magnitudes from 2^-3 to 2^56, whose rounding is a double.
+            let x = f64::from_bits(bits & !(0x7FF << 52) | (1020 + (bits >> 52) % 60) << 52);
+            let exact = f64_to_dec(x).unwrap().round().to_f64();
+            assert_eq!(Num::Double(x).round().to_f64(), exact, "{x:e}");
+        }
     }
 }

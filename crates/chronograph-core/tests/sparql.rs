@@ -1269,6 +1269,32 @@ fn operators_bind_as_in_the_grammar() {
     }
 }
 
+/// The value of an expression, as an N-Triples term without the namespace of XSD.
+fn value(s: &Snapshot, expression: &str) -> String {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let q = format!("PREFIX xsd: <{xsd}> SELECT (({expression}) AS ?x) {{}}");
+    select(s, &q)[0][0].replace(&format!("^^<{xsd}"), "^^<")
+}
+
+#[test]
+fn round_gives_the_nearest_whole_number() {
+    let s = parse("", Format::Turtle);
+    for (x, rounded) in [
+        ("4503599627370497E0", "\"4.503599627370497E15\"^^<double>"),
+        ("-4503599627370497E0", "\"-4.503599627370497E15\"^^<double>"),
+        ("0.49999999999999994E0", "\"0.0E0\"^^<double>"),
+        ("-0.0E0", "\"-0.0E0\"^^<double>"),
+        ("-0.5E0", "\"-0.0E0\"^^<double>"),
+        ("-2.5E0", "\"-2.0E0\"^^<double>"),
+        ("'8388609'^^xsd:float", "\"8.388609E6\"^^<float>"),
+        ("-2.5", "\"-2.0\"^^<decimal>"),
+        ("0.49999999999999999999999999999", "\"0.0\"^^<decimal>"),
+        ("7", "\"7\"^^<integer>"),
+    ] {
+        assert_eq!(value(&s, &format!("ROUND({x})")), rounded, "{x}");
+    }
+}
+
 #[test]
 fn nan_is_not_equal_to_itself() {
     let s = parse(
