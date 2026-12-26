@@ -340,6 +340,7 @@ fn forest_path(g: &Frozen, pred: &[u32], v: usize) -> Path {
         x = pred[x] as usize;
         path.push(g.id(x));
     }
+    g.tick_by(path.len() / 16);
     path.reverse();
     path
 }

@@ -7,6 +7,7 @@ use super::fixed::{Exact, Scale, with_exact};
 use super::portable::{ln, times_pow2};
 use super::spectral::nonnegative_expm;
 use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
+use crate::cancel::poll_by;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -71,6 +72,7 @@ pub fn max_weight_clique(
             let mut class: Vec<usize> = Vec::new();
             let mut rest: Vec<usize> = (0..residual.len()).collect();
             while let Some(&first) = rest.first() {
+                g.tick();
                 class.push(first);
                 let v = residual[first].0;
                 rest.retain(|&i| i != first && !adj(v, residual[i].0));
@@ -176,6 +178,7 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
             let ratio = times_pow2(1.0, without_exp - full_exp);
             let mut total = 0.0;
             for p in 0..k {
+                g.tick_by(1 + k / 16);
                 for q in 0..k {
                     if p != q && p != r && q != r {
                         let rest = without[p * k + q] * ratio;
@@ -228,6 +231,7 @@ pub fn linear_sum_assignment(
     let scale = Scale::of(cost.iter().flatten().copied(), ASSIGNMENT_TERMS);
     let mut cells = Vec::with_capacity(n * m);
     for i in 0..n {
+        poll_by(1 + m / 8);
         for j in 0..m {
             let x = if transpose { cost[j][i] } else { cost[i][j] };
             cells.push(scale.split(if maximize { -x } else { x }));
@@ -276,6 +280,7 @@ fn assign<T: Exact>(cells: &[(i64, u32)], n: usize, m: usize) -> Vec<usize> {
         let mut row = start;
         let mut reached = T::zero();
         let last = loop {
+            poll_by(1 + m / 16);
             let base = reached.sub(row_potential[row]);
             let costs = &cells[row * m..(row + 1) * m];
             let mut nearest: Option<(T, usize)> = None;
@@ -359,6 +364,7 @@ impl Hll {
     }
 
     fn estimate(&self) -> f64 {
+        poll_by(1 + self.regs.len() / 16);
         let m = self.regs.len() as f64;
         let alpha = match self.regs.len() {
             16 => 0.673,
@@ -404,6 +410,7 @@ pub fn neighborhood_function(
         let mut dist = vec![usize::MAX; n];
         let mut queue = std::collections::VecDeque::new();
         for s in 0..n {
+            g.tick_by(1 + n / 64);
             dist.iter_mut().for_each(|d| *d = usize::MAX);
             dist[s] = 0;
             queue.push_back(s);
@@ -449,10 +456,15 @@ pub fn neighborhood_function(
     let mut out = vec![counters.iter().map(Hll::estimate).sum::<f64>()];
     let mut t = 0;
     while t < limit {
-        let mut next = counters.clone();
+        let mut next: Vec<Hll> = Vec::with_capacity(n);
+        for counter in &counters {
+            g.tick_by(1 + counter.regs.len() / 256);
+            next.push(counter.clone());
+        }
         let mut changed = false;
         for v in 0..n {
             for &u in g.out(v) {
+                g.tick_by(1 + next[v].regs.len() / 256);
                 changed |= next[v].union(&counters[u as usize]);
             }
         }

@@ -1065,6 +1065,7 @@ pub fn voterank(snapshot: &Snapshot, number_of_nodes: Option<usize>) -> Vec<Arc<
     let mut elected = vec![false; n];
     let mut winners = Vec::new();
     for _ in 0..rounds {
+        g.tick_by(1 + (n + edges.len()) / 64);
         score.iter_mut().for_each(|s| *s = 0.0);
         for &(u, v, _) in &edges {
             score[u] += ability[v];

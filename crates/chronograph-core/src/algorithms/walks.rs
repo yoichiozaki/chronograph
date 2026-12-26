@@ -136,6 +136,7 @@ pub fn personalized_pagerank(
         x = vec![0.0; n];
         let danglesum = alpha * dangling_nodes.iter().map(|&v| last[v]).sum::<f64>();
         for v in 0..n {
+            g.tick();
             for &(u, w) in &arcs[v] {
                 x[u] += alpha * last[v] * w;
             }
@@ -458,6 +459,7 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
     let budget = (2.0 * most + 2.0 * n as f64 + 16.0).min(MAX_PUSHES as f64) as u64;
     let mut pushes = 0u64;
     while let Some(u) = queue.pop_front() {
+        g.tick_by(1 + rows[u].len() / 32);
         queued[u] = false;
         let ru = r[u];
         if degree[u] == 0.0 {

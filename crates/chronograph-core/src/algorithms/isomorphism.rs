@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{NodeMap, to_map};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -155,7 +156,7 @@ fn refine(a: &Frozen, b: &Frozen, weighted: bool) -> (Vec<u32>, Vec<u32>, usize)
                         .map(|(&x, &w)| (base + x as usize, weight(w))),
                 );
             }
-            arcs.sort_unstable();
+            cancel::sort(&mut arcs);
             nodes.clear();
             for (i, &(x, _)) in arcs.iter().enumerate() {
                 match nodes.last_mut() {
@@ -174,7 +175,7 @@ fn refine(a: &Frozen, b: &Frozen, weighted: bool) -> (Vec<u32>, Vec<u32>, usize)
                     .cmp(&(d, m))
                     .then_with(|| v.into_iter().flatten().cmp(w.into_iter().flatten()))
             };
-            nodes.sort_by(order);
+            cancel::stable_sort_by(&mut nodes, order);
             let listed: Vec<usize> = nodes.iter().map(|(x, _)| *x).collect();
             let mut groups: Vec<(usize, Vec<&[usize]>)> = Vec::new();
             let mut start = 0;
@@ -741,6 +742,7 @@ pub fn could_be_isomorphic(a: &Snapshot, b: &Snapshot) -> Result<bool> {
         let tri = super::clustering::triangles(s)?;
         let mut cliques = vec![0usize; g.n()];
         for c in super::cliques::maximal_cliques_of(&super::cliques::simple_adj(g)) {
+            g.tick();
             for v in c {
                 cliques[v] += 1;
             }

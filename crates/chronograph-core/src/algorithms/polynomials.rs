@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use super::components::weak_components;
 use super::require_undirected;
+use crate::cancel::{poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -81,6 +82,7 @@ fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
     type State = (Vec<(usize, usize)>, u32, u32);
     let mut stack: Vec<State> = vec![(edges, 0, 0)];
     while let Some((mut edges, mut a, mut b)) = stack.pop() {
+        poll_by(1 + edges.len());
         let before = edges.len();
         edges.retain(|&(u, v)| u != v);
         b += (before - edges.len()) as u32;
@@ -205,6 +207,7 @@ fn multiply(
     let mut out: BTreeMap<(u32, u32), u128> = BTreeMap::new();
     for (&(i, j), &c) in a {
         for (&(k, l), &d) in b {
+            poll();
             let term = c.checked_mul(d).ok_or_else(overflow)?;
             let entry = out.entry((i + k, j + l)).or_insert(0);
             *entry = entry.checked_add(term).ok_or_else(overflow)?;

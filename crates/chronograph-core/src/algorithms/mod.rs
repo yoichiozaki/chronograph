@@ -370,10 +370,9 @@ pub(crate) fn new_snapshot(
     edges: &[(Arc<str>, Arc<str>, u64)],
     message: &str,
 ) -> Result<Snapshot> {
-    let mut graph = Graph::new(directed);
-    graph.insert_nodes(&nodes.iter().map(|n| &**n).collect::<Vec<&str>>())?;
-    let edges: Vec<(&str, &str, u64)> = edges.iter().map(|(u, v, w)| (&**u, &**v, *w)).collect();
-    graph.insert_named_edges(&edges)?;
+    let mut graph = Graph::new(directed).draft();
+    graph.add_nodes(nodes)?;
+    graph.add_edges(edges.iter().map(|(u, v, w)| (u, v, *w)))?;
     Ok(graph.commit(message))
 }
 

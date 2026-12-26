@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::frozen::Frozen;
 use super::{Edge, NodeMap, to_edge, to_map};
+use crate::cancel::poll;
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -159,6 +160,7 @@ impl<'a> Lr<'a> {
         while let Some(v) = dfs.pop() {
             let e = self.parent[v];
             while ind[v] < self.adj[v].len() {
+                poll();
                 let w = self.adj[v][ind[v]];
                 let id;
                 if resume[v] {
@@ -336,6 +338,7 @@ impl<'a> Lr<'a> {
             let e = self.parent[v];
             let mut skip_final = false;
             while ind[v] < self.ordered[v].len() {
+                poll();
                 let ei = self.ordered[v][ind[v]];
                 let w = self.to[ei];
                 if resume[v] {
@@ -375,6 +378,7 @@ impl<'a> Lr<'a> {
         let mut old: HashMap<usize, usize> = HashMap::new();
         let mut dfs = vec![e];
         while let Some(x) = dfs.pop() {
+            poll();
             if self.reference[x] != NONE {
                 dfs.push(x);
                 dfs.push(self.reference[x]);
@@ -440,6 +444,7 @@ impl<'a> Lr<'a> {
             list.sort_by_key(|&e| self.depth[e]);
             let mut previous: Option<usize> = None;
             for &e in &list {
+                poll();
                 rot.add(v, self.to[e], None, previous);
                 previous = Some(self.to[e]);
             }
@@ -452,6 +457,7 @@ impl<'a> Lr<'a> {
             let mut dfs = vec![root];
             while let Some(v) = dfs.pop() {
                 while ind[v] < self.ordered[v].len() {
+                    poll();
                     let ei = self.ordered[v][ind[v]];
                     ind[v] += 1;
                     let w = self.to[ei];
@@ -544,6 +550,7 @@ pub fn check_planarity(snapshot: &Snapshot, counterexample: bool) -> Result<Plan
     for u in 0..g.n() {
         let snapshot_nbrs = lists[u].clone();
         for v in snapshot_nbrs {
+            poll();
             if !lists[u].contains(&v) {
                 continue;
             }

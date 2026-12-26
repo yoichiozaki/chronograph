@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::frozen::Frozen;
 use super::{NodeMap, to_map};
+use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -84,6 +85,7 @@ fn blake2b_state(data: &[u8], size: usize) -> [u8; 64] {
         (data.len() - 1) / 128
     };
     for (i, block) in data[..full * 128].as_chunks::<128>().0.iter().enumerate() {
+        poll();
         compress(&mut h, block, ((i + 1) * 128) as u128, false);
     }
     let rest = &data[full * 128..];
@@ -212,6 +214,7 @@ pub fn weisfeiler_lehman_graph_hash(
         labels = step(&g, &labels, weighted, digest_size);
         let mut counter: BTreeMap<&str, usize> = BTreeMap::new();
         for l in &labels {
+            g.tick();
             *counter.entry(l.as_str()).or_insert(0) += 1;
         }
         counts.extend(counter.into_iter().map(|(l, c)| (l.to_string(), c)));

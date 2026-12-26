@@ -19,6 +19,7 @@ use super::for_each_attributed_edge;
 use super::frozen::Frozen;
 use crate::attrs::Value;
 use crate::bigint::BigInt;
+use crate::cancel::{poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lp::simplex::{Form, Hint, Phase, Simplex, State, guide};
@@ -208,6 +209,7 @@ impl Network {
         let mut ends = Vec::new();
         let mut cap = Vec::new();
         for u in 0..n {
+            g.tick();
             for e in offsets[u]..offsets[u + 1] {
                 let v = targets[e] as usize;
                 if u == v || weights[e] == 0 || (!g.directed && v < u) {
@@ -221,6 +223,7 @@ impl Network {
         if !g.directed {
             for u in 0..n {
                 for e in offsets[u]..offsets[u + 1] {
+                    g.tick();
                     let v = targets[e] as usize;
                     if v < u && weights[e] != 0 {
                         let row = &targets[offsets[v]..offsets[v + 1]];
@@ -233,6 +236,7 @@ impl Network {
         let mut start = vec![0];
         let (mut to, mut edge) = (Vec::new(), Vec::new());
         for u in 0..n {
+            g.tick();
             for e in offsets[u]..offsets[u + 1] {
                 if entry_edge[e] != u32::MAX {
                     to.push(targets[e]);
@@ -424,6 +428,7 @@ fn dijkstra<K: Key>(net: &Network, s: usize, len: &[K]) -> (Vec<Option<K>>, Vec<
     dist[s] = Some(K::zero());
     heap.push(Reverse((K::zero(), s as u32)));
     while let Some(Reverse((d, x))) = heap.pop() {
+        poll();
         let x = x as usize;
         if done[x] {
             continue;
@@ -455,6 +460,7 @@ fn tree_path(net: &Network, via: &[u32], s: usize, t: usize) -> Vec<u32> {
     let mut arcs = Vec::new();
     let mut v = t;
     while v != s {
+        poll();
         let a = via[v] as usize;
         arcs.push(a as u32);
         v = tail(net, a);
@@ -468,6 +474,7 @@ fn tree_path(net: &Network, via: &[u32], s: usize, t: usize) -> Vec<u32> {
 fn exact_distances(net: &Network, s: usize, len: &[Rational]) -> (Vec<Option<Rational>>, Vec<u32>) {
     let mut lcm = BigInt::one();
     for l in len {
+        poll();
         let d = l.denom();
         if !d.is_one() {
             let g = lcm.gcd(d);
@@ -477,6 +484,7 @@ fn exact_distances(net: &Network, s: usize, len: &[Rational]) -> (Vec<Option<Rat
     let scaled: Option<Vec<u128>> = len
         .iter()
         .map(|l| {
+            poll();
             let factor = lcm.div_rem(l.denom()).expect("nonzero").0;
             (l.numer() * &factor).to_u64().map(u128::from)
         })
@@ -621,6 +629,7 @@ impl<'p, 'a> Master<'p, 'a> {
             }
         }
         for path in &self.paths {
+            poll_by(1 + path.arcs.len());
             if let Some(r) = self.crow[path.commodity] {
                 index.push(r as u32);
                 value.push(match p.objective {
@@ -977,6 +986,7 @@ fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> Multicomm
         }
         routed[path.commodity] = &routed[path.commodity] + f;
         for &a in &path.arcs {
+            poll();
             let (from, to) = (tail(&p.net, a as usize) as u32, p.net.to[a as usize]);
             let entry = arcs[path.commodity]
                 .entry((from, to))

@@ -12,10 +12,12 @@ use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
 use super::{NodeMap, Nodes, Path, to_ids, to_map};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 fn ids_path(g: &Frozen, path: &[usize]) -> Path {
+    g.tick_by(1 + path.len() / 16);
     path.iter().map(|&v| g.id(v)).collect()
 }
 
@@ -429,6 +431,7 @@ pub fn floyd_warshall(snapshot: &Snapshot, weighted: bool) -> Result<NodeMap<Nod
     }
     for k in 0..n {
         for i in 0..n {
+            g.tick_by(1 + n / 32);
             let dik = d[i * n + k];
             if dik == INF {
                 continue;
@@ -532,8 +535,10 @@ pub fn all_shortest_paths(
     let mut stack: Vec<(usize, usize, usize)> = Vec::new();
     let mut enter = Some(t);
     loop {
+        g.tick();
         if let Some(y) = enter.take() {
             if y == s {
+                g.tick_by(stack.len() / 64);
                 out.push(
                     std::iter::once(s)
                         .chain(stack.iter().rev().map(|f| f.0))
@@ -585,6 +590,7 @@ pub fn all_shortest_paths(
                     }
                     let mut head = 0;
                     while head < queue.len() && pending > 0 {
+                        g.tick();
                         let x = queue[head];
                         head += 1;
                         for &z in &zero[x] {
@@ -627,7 +633,7 @@ pub fn all_shortest_paths(
             stack.pop();
         }
     }
-    out.sort_unstable();
+    cancel::sort(&mut out);
     Ok(out.iter().map(|p| ids_path(&g, p)).collect())
 }
 

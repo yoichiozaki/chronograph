@@ -21,6 +21,7 @@ use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::cancel::{self, poll};
 use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
+use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
@@ -490,6 +491,7 @@ impl<'a> AttrPlan<'a> {
         let mut first = None;
         let mut names: Vec<(usize, usize)> = Vec::new();
         for group in self.order.chunk_by(|a, b| a.0 == b.0) {
+            poll();
             names.clear();
             names.extend(group.iter().map(|&(_, i)| (self.name_of[i], i)));
             names.sort_unstable();
@@ -555,6 +557,9 @@ pub struct Graph {
     pub(crate) merging: Option<Arc<VersionMeta>>,
     /// Inside a transaction, its claims on the IDs it interned.
     pub(crate) claims: Option<Claims>,
+    /// Whether a cancellation may stop an edit half way: a transaction takes it back then, or
+    /// nobody sees the workspace (see [`Graph::draft`]).
+    stoppable: bool,
 }
 
 /// A running [`Graph::transaction`]: what it changed is taken back when this is dropped, however
@@ -574,6 +579,7 @@ struct Before {
     dirty: bool,
     storage: StorageStats,
     unlocked: bool,
+    stoppable: bool,
 }
 
 impl<'g> Transaction<'g> {
@@ -586,6 +592,7 @@ impl<'g> Transaction<'g> {
             dirty: graph.dirty,
             storage: graph.storage,
             unlocked: graph.unlocked,
+            stoppable: std::mem::replace(&mut graph.stoppable, true),
         };
         Transaction {
             graph,
@@ -611,6 +618,7 @@ impl<'g> Transaction<'g> {
             g.pending = Some(outer);
         }
         g.unlocked = before.unlocked;
+        g.stoppable = before.stoppable;
     }
 }
 
@@ -626,6 +634,7 @@ impl Drop for Transaction<'_> {
         g.dirty = before.dirty;
         g.storage = before.storage;
         g.unlocked = before.unlocked;
+        g.stoppable = before.stoppable;
         if let Some(outer) = before.claims {
             let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
             g.lineage.symbols.release(claims);
@@ -663,6 +672,7 @@ impl Graph {
             unlocked: false,
             merging: None,
             claims: None,
+            stoppable: false,
         }
     }
 
@@ -726,9 +736,9 @@ impl Graph {
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
                 lists_read: AtomicU64::new(0),
-                digest: OnceLock::new(),
-                frozen: OnceLock::new(),
-                sparql: OnceLock::new(),
+                digest: Once::default(),
+                frozen: Once::default(),
+                sparql: Once::default(),
             }),
         })
     }
@@ -825,13 +835,20 @@ impl Graph {
     }
 
     /// Runs the edit `f`. Once it has begun it finishes, whatever is cancelled meanwhile, except in a
-    /// transaction, which undoes it.
+    /// transaction, which undoes it, and in a [`Graph::draft`].
     pub(crate) fn edit<T>(&mut self, f: impl FnOnce(&mut Graph) -> T) -> T {
-        if self.claims.is_some() {
+        if self.stoppable {
             f(self)
         } else {
             cancel::shield(|| f(self))
         }
+    }
+
+    /// This workspace, for a computation that builds a new version in it. Only that version may leave
+    /// the computation: a cancellation can stop the edits half way.
+    pub(crate) fn draft(mut self) -> Graph {
+        self.stoppable = true;
+        self
     }
 
     fn resolve(&self, id: &str) -> Result<Handle> {
@@ -1703,8 +1720,17 @@ impl Graph {
         K: AsRef<str>,
     {
         let items: Vec<(S, K, Value)> = items.into_iter().collect();
+        self.edit(|g| g.put_node_attrs(&items))
+    }
+
+    fn put_node_attrs<S, K>(&mut self, items: &[(S, K, Value)]) -> Result<()>
+    where
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
         let mut plan = AttrPlan::new(items.len());
         let checked = items.iter().try_for_each(|(id, key, value)| {
+            poll();
             let h = self.resolve(id.as_ref())?;
             check_value(value)?;
             plan.push((h, 0), key.as_ref());
@@ -1719,6 +1745,7 @@ impl Graph {
         }
         checked?;
         for group in plan.order.chunk_by(|a, b| a.0 == b.0) {
+            poll();
             let h = (group[0].0 >> 32) as Handle;
             let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].2));
             let current = self.state.node_attr_map(h).cloned();
@@ -1753,9 +1780,18 @@ impl Graph {
         K: AsRef<str>,
     {
         let items: Vec<(S, K)> = items.into_iter().collect();
+        self.edit(|g| g.drop_attrs_of_nodes(&items))
+    }
+
+    fn drop_attrs_of_nodes<S, K>(&mut self, items: &[(S, K)]) -> Result<()>
+    where
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
         let mut plan: BTreeMap<Handle, Vec<Arc<str>>> = BTreeMap::new();
         let mut seen: HashSet<(Handle, &str)> = HashSet::with_capacity(items.len());
-        for (id, key) in &items {
+        for (id, key) in items {
+            poll();
             let (id, key) = (id.as_ref(), key.as_ref());
             let h = self.resolve(id)?;
             if !self
@@ -1778,6 +1814,7 @@ impl Graph {
         }
         drop(seen);
         for (h, keys) in plan {
+            poll();
             let mut map = self
                 .state
                 .node_attr_map(h)
@@ -1813,10 +1850,19 @@ impl Graph {
     {
         self.require_simple()?;
         let items: Vec<(S, S, K, Value)> = items.into_iter().collect();
+        self.edit(|g| g.put_edge_attrs(&items))
+    }
+
+    fn put_edge_attrs<S, K>(&mut self, items: &[(S, S, K, Value)]) -> Result<()>
+    where
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
         let mut plan = AttrPlan::new(items.len());
         // The attributes of one edge usually follow each other.
         let mut last = None;
         let checked = items.iter().try_for_each(|(u, v, key, value)| {
+            poll();
             let ends = (u.as_ref(), v.as_ref());
             let edge = match last {
                 Some((before, edge)) if before == ends => edge,
@@ -1842,6 +1888,7 @@ impl Graph {
             let owner = (owned[0].0 >> 32) as Handle;
             let mut maps = Vec::new();
             for group in owned.chunk_by(|a, b| a.0 == b.0) {
+                poll();
                 let edge = (owner, group[0].0 as Handle);
                 let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].3));
                 let current = self.state.edge_attr_map(edge).cloned();
@@ -1882,9 +1929,18 @@ impl Graph {
     {
         self.require_simple()?;
         let items: Vec<(S, S, K)> = items.into_iter().collect();
+        self.edit(|g| g.drop_attrs_of_edges(&items))
+    }
+
+    fn drop_attrs_of_edges<S, K>(&mut self, items: &[(S, S, K)]) -> Result<()>
+    where
+        S: AsRef<str>,
+        K: AsRef<str>,
+    {
         let mut plan: BTreeMap<(Handle, Handle), Vec<Arc<str>>> = BTreeMap::new();
         let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
-        for (u, v, key) in &items {
+        for (u, v, key) in items {
+            poll();
             let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
             let edge = self.resolve_edge(u, v)?;
             if !self
@@ -1910,6 +1966,7 @@ impl Graph {
         for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
             let mut maps = Vec::with_capacity(group.len());
             for (edge, keys) in group {
+                poll();
                 let mut map = self
                     .state
                     .edge_attr_map(*edge)
@@ -2004,9 +2061,9 @@ impl Graph {
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
                 lists_read: AtomicU64::new(0),
-                digest: OnceLock::new(),
-                frozen: OnceLock::new(),
-                sparql: OnceLock::new(),
+                digest: Once::default(),
+                frozen: Once::default(),
+                sparql: Once::default(),
             }),
         }
     }
@@ -2019,11 +2076,13 @@ impl Graph {
     /// sizes of the touched buckets)`.
     fn undo(&mut self, delta: &CommitDelta, names: &NamesView) {
         for c in delta.nodes.iter().filter(|c| c.before && !c.after) {
+            poll();
             self.put_node(c.node);
         }
         let directed = self.lineage.directed;
         let mut ops = Vec::with_capacity(2 * delta.edges.len());
         for c in delta.edges.iter() {
+            poll();
             let op = match (c.before, c.after) {
                 (Some(w), None) => {
                     self.state.edge_count += 1;
@@ -2040,6 +2099,7 @@ impl Graph {
         }
         self.apply_bucket_ops(ops, names);
         for group in delta.node_attrs().chunk_by(|a, b| a.node == b.node) {
+            poll();
             let h = group[0].node;
             let mut map: Attrs = self
                 .state
@@ -2055,6 +2115,7 @@ impl Graph {
         for owner in delta.edge_attrs().chunk_by(|a, b| a.u == b.u) {
             let mut maps = Vec::new();
             for group in owner.chunk_by(|a, b| a.v == b.v) {
+                poll();
                 let edge = (group[0].u, group[0].v);
                 let mut map: Attrs = self
                     .state
@@ -2069,6 +2130,7 @@ impl Graph {
             self.write_edge_attrs_of(owner[0].u, &maps);
         }
         for c in delta.nodes.iter().filter(|c| !c.before && c.after) {
+            poll();
             debug_assert!(
                 self.state
                     .entry(c.node)
@@ -2090,7 +2152,7 @@ impl Graph {
         if ops.is_empty() {
             return;
         }
-        ops.sort_unstable_by_key(|&(owner, incoming, n, _)| (owner, incoming, n));
+        cancel::sort_by(&mut ops, |a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         let same = |a: &NeighborOp, b: &NeighborOp| (a.0, a.1) == (b.0, b.1);
         // Only changes of the same bucket need an order among neighbors.
         let sorted = ops
@@ -2105,6 +2167,7 @@ impl Graph {
         };
         let mut changes = Vec::new();
         for group in ops.chunk_by_mut(same) {
+            poll();
             match &order {
                 _ if group.len() == 1 => {}
                 NeighborOrder::Ranks(ranks) => {
@@ -2263,6 +2326,7 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
+            stoppable: true,
         };
         let mut again = Vec::new();
         walk_back(&self.inner.meta, target, |of_self, version| {
@@ -2287,9 +2351,9 @@ impl Snapshot {
                 lookups: Mutex::new(g.state.lookups.clone()),
                 lists_read: AtomicU64::new(0),
                 state: g.state,
-                digest: OnceLock::new(),
-                frozen: OnceLock::new(),
-                sparql: OnceLock::new(),
+                digest: Once::default(),
+                frozen: Once::default(),
+                sparql: Once::default(),
             }),
         };
         (snapshot, g.storage)
@@ -2303,13 +2367,13 @@ pub(crate) struct SnapshotInner {
     /// The indexes of `state` that lookups have asked for so far, also after the commit.
     lookups: Mutex<Lookups>,
     /// Content digest, computed on first request.
-    digest: OnceLock<[u8; 32]>,
+    digest: Once<[u8; 32]>,
     /// Dense adjacency for the algorithm library, built on first use.
-    frozen: OnceLock<Arc<Rows>>,
+    frozen: Once<Arc<Rows>>,
     /// How many adjacency lists queries have read without it.
     lists_read: AtomicU64,
     /// The SPARQL index of edge keys and annotations, built on first use.
-    pub(crate) sparql: OnceLock<Arc<crate::sparql::store::Index>>,
+    pub(crate) sparql: Once<Arc<crate::sparql::store::Index>>,
 }
 
 /// An immutable, committed version of a graph.
@@ -2454,6 +2518,7 @@ impl Snapshot {
         let mut out = Vec::with_capacity(self.inner.meta.depth as usize + 1);
         let mut cur = Some(&*self.inner.meta);
         while let Some(meta) = cur {
+            poll();
             out.push((meta.id(), &*meta.message));
             cur = meta.parent.as_deref();
         }
@@ -2491,6 +2556,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
+            poll();
             if let Ok(i) = meta.delta.nodes.binary_search_by_key(&h, |c| c.node) {
                 let c = meta.delta.nodes[i];
                 out.push((meta.id(), c.before, c.after));
@@ -2541,6 +2607,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
+            poll();
             if let Ok(i) = meta.delta.edges.binary_search_by_key(&key, |c| (c.u, c.v)) {
                 let c = meta.delta.edges[i];
                 out.push((meta.id(), c.before, c.after));
@@ -2752,6 +2819,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
+            poll();
             let changes = &meta.delta.node_attrs();
             if let Ok(i) = changes.binary_search_by(|c| (c.node, &*c.key).cmp(&(h, key))) {
                 out.push((
@@ -2796,6 +2864,7 @@ impl Snapshot {
         let mut cur = Some(&*self.inner.meta);
         let mut root = &*self.inner.meta;
         while let Some(meta) = cur {
+            poll();
             let changes = &meta.delta.edge_attrs();
             if let Ok(i) =
                 changes.binary_search_by(|c| (c.u, c.v, &*c.key).cmp(&(edge.0, edge.1, key)))
@@ -3000,6 +3069,7 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
+            stoppable: false,
         }
     }
 

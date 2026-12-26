@@ -7,6 +7,7 @@ use super::determinant::{Arcs, arborescences};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
 use super::{require_directed, require_nodes, require_undirected};
+use crate::cancel::{self, Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 pub use crate::structure::WeightedEdge;
@@ -76,11 +77,13 @@ fn kruskal(
     edges: impl IntoIterator<Item = (usize, usize, u64)>,
 ) -> Vec<(usize, usize, u64)> {
     let mut dsu = Dsu::new(n);
+    let ticker = Ticker::new();
     let mut out: Vec<(usize, usize, u64)> = edges
         .into_iter()
+        .inspect(|_| ticker.tick())
         .filter(|&(u, v, _)| u != v && dsu.union(u, v))
         .collect();
-    out.sort_unstable();
+    cancel::sort(&mut out);
     out
 }
 
@@ -90,7 +93,9 @@ pub fn maximum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let mut edges = g.edge_list();
-    edges.sort_by_key(|&(u, v, w)| (std::cmp::Reverse(w), u, v));
+    cancel::sort_by(&mut edges, |a, b| {
+        (b.2, a.0, a.1).cmp(&(a.2, b.0, b.1))
+    });
     Ok(to_weighted(&g, kruskal(g.n(), edges)))
 }
 
@@ -192,6 +197,7 @@ fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<u
         .collect();
     let (mut size, mut root) = (n, root);
     let final_sel: Vec<usize> = loop {
+        poll_by(1 + (cur_arcs.len() + size) / 32);
         let mut sel = vec![usize::MAX; size];
         for (i, &(u, v, c, _)) in cur_arcs.iter().enumerate() {
             if u == v || v == root {
@@ -281,6 +287,7 @@ fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<u
         .collect();
     let mut arcs_here = cur_arcs;
     while let Some(level) = levels.pop() {
+        poll_by(1 + (chosen.len() + level.cycles.len()) / 32);
         let mut picked: Vec<usize> = chosen.iter().map(|&i| arcs_here[i].3).collect();
         // Each contracted cycle is entered by exactly one picked arc; keep the cycle's other arcs.
         let mut entered = vec![usize::MAX; level.cycles.len()];
@@ -376,6 +383,7 @@ fn prune(n: usize, edges: Vec<(usize, usize, u64)>, terminal: &[bool]) -> Vec<(u
     }
     let mut alive = vec![true; edges.len()];
     loop {
+        poll_by(1 + edges.len() / 32);
         let mut changed = false;
         for (i, &(u, v, _)) in edges.iter().enumerate() {
             if alive[i] && ((deg[u] == 1 && !terminal[u]) || (deg[v] == 1 && !terminal[v])) {
@@ -479,6 +487,7 @@ pub fn steiner_tree(
             let mut bridges: std::collections::BTreeMap<(usize, usize), (u128, usize, usize)> =
                 Default::default();
             for (u, v, w) in g.edge_list() {
+                g.tick();
                 let (a, b) = (base[u], base[v]);
                 if a == NONE as usize || b == NONE as usize || a == b {
                     continue;
@@ -516,6 +525,7 @@ pub fn steiner_tree(
                 .collect();
             let mut closure: Vec<(u128, usize, usize)> = Vec::new();
             for i in 0..terms.len() {
+                g.tick_by(1 + terms.len() / 32);
                 for j in i + 1..terms.len() {
                     let d = trees[i].dist[terms[j]];
                     if d != INF {
@@ -523,7 +533,7 @@ pub fn steiner_tree(
                     }
                 }
             }
-            closure.sort_unstable();
+            cancel::sort(&mut closure);
             let mut dsu = Dsu::new(terms.len());
             let mut joined = 0;
             for (_, i, j) in closure {

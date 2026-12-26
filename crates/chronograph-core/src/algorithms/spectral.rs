@@ -22,6 +22,7 @@ use super::frozen::Frozen;
 use super::laplacian::{Modes, modes};
 use super::portable::{dot, hypot, times_pow2};
 use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
+use crate::cancel::poll_by;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -68,6 +69,7 @@ fn symmetric_eigenvalues(a: &[f64], n: usize) -> Vec<f64> {
                 *item = 0.0;
             }
             for j in 0..i {
+                poll_by(1 + i / 16);
                 f = d[j];
                 v[idx(j, i)] = f;
                 g = e[j] + v[idx(j, j)] * f;
@@ -87,6 +89,7 @@ fn symmetric_eigenvalues(a: &[f64], n: usize) -> Vec<f64> {
                 e[j] -= hh * d[j];
             }
             for j in 0..i {
+                poll_by(1 + i / 16);
                 f = d[j];
                 g = e[j];
                 for k in j..i {
@@ -122,6 +125,7 @@ fn symmetric_eigenvalues(a: &[f64], n: usize) -> Vec<f64> {
         if m > l {
             let mut iterations = 0;
             loop {
+                poll_by(1 + n / 8);
                 iterations += 1;
                 let mut g = d[l];
                 let mut p = (d[l + 1] - g) / (2.0 * e[l]);
@@ -432,6 +436,7 @@ fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) 
     }
     let rows: Vec<Vec<(usize, f64)>> = (0..k)
         .map(|p| {
+            poll_by(1 + k / 32);
             (0..k)
                 .filter(|&q| a[p * k + q] > 0.0)
                 .map(|q| (q, a[p * k + q]))
@@ -479,6 +484,7 @@ fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) 
             }
             let out = &mut row[p..k];
             out.fill(0.0);
+            poll_by(1 + rows[p].len() * k / 64);
             for &(x, w) in &rows[p] {
                 let f = w * scale / j as f64;
                 for (o, &y) in out.iter_mut().zip(&h[x * k + p..(x + 1) * k]) {
@@ -498,6 +504,7 @@ fn nonnegative_expm_root(a: &[f64], k: usize, halvings: u32) -> (Vec<f64>, i64) 
         for start in (0..k).step_by(ROWS) {
             let end = k.min(start + ROWS);
             for p in 0..end {
+                poll_by(1 + (end - start) * k / 128);
                 for q in p.max(start)..end {
                     let x = dot(&h[p * k..(p + 1) * k], &h[q * k..(q + 1) * k]);
                     next[p * k + q] = x;
@@ -608,7 +615,9 @@ fn grounded_elimination(c: &mut [f64], to_ground: &mut [f64]) -> Vec<f64> {
             }
         }
         pivots.push(d);
+        poll_by(1 + k / 32);
         for &i in &later {
+            poll_by(1 + later.len() / 16);
             let f = c[p * k + i] / d;
             c[i * k + p] = f;
             to_ground[i] += f * to_ground[p];
@@ -670,6 +679,7 @@ fn resistance_sum(g: &Frozen, conductance: impl Fn(u64) -> f64, a: &[f64], groun
         let factor = a[order[q]];
         y[q] = 1.0;
         for i in q + 1..k {
+            poll_by(1 + (i - q) / 32);
             let mut x = 0.0;
             for j in q..i {
                 x += c[i * k + j] * y[j];

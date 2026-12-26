@@ -12,6 +12,7 @@ use super::portable::exp;
 use super::rng::Rng;
 use super::search::{INF, search};
 use super::{Path, not_connected, require_directed, require_undirected, to_ids};
+use crate::cancel::{Ticker, poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -93,6 +94,7 @@ fn greedy(dist: &Dist, start: usize) -> Vec<usize> {
     seen[start] = true;
     let mut cur = start;
     for _ in 1..k {
+        poll_by(1 + k / 16);
         let next = (0..k)
             .filter(|&x| !seen[x])
             .min_by_key(|&x| (dist.at(cur, x), x))
@@ -115,6 +117,7 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
     let mut edges: Vec<(usize, usize)> = Vec::new();
     best[start] = (0, usize::MAX);
     for _ in 0..k {
+        poll_by(1 + k / 8);
         let u = (0..k)
             .filter(|&x| !in_tree[x])
             .min_by_key(|&x| (best[x].0, x))
@@ -140,6 +143,7 @@ fn christofides_tour(dist: &Dist, start: usize) -> Result<Vec<usize>> {
         // limit, so they enter it unnarrowed.
         let mut wedges = Vec::new();
         for (i, &a) in odd.iter().enumerate() {
+            poll_by(1 + odd.len() / 16);
             for (j, &b) in odd.iter().enumerate().skip(i + 1) {
                 let w = i128::try_from(dist.at(a, b)).map_err(|_| Error::Overflow("distance"))?;
                 wedges.push((i, j, w));
@@ -205,6 +209,7 @@ fn local_search(dist: &Dist, mut tour: Vec<usize>) -> Vec<usize> {
         }
         let mut applied = false;
         'scan: for i in 1..k {
+            poll_by(1 + k / 8);
             for j in i + 1..k {
                 // Reverse positions i..=j (the closed tour keeps positions 0 and k fixed).
                 let old = d(tour[i - 1], tour[i]) + (fwd[j] - fwd[i]) + d(tour[j], tour[j + 1]);
@@ -261,6 +266,7 @@ fn annealing(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<usize> {
     while count <= max_rounds && temp > 0.0 {
         count += 1;
         for _ in 0..inner {
+            poll_by(1 + tour.len() / 32);
             let mut candidate = tour.clone();
             swap_move(&mut candidate, rng);
             let c = dist.tour_cost(&candidate);
@@ -295,6 +301,7 @@ fn threshold_accepting(dist: &Dist, mut tour: Vec<usize>, rng: &mut Rng) -> Vec<
         count += 1;
         let mut accepted = false;
         for _ in 0..inner {
+            poll_by(1 + tour.len() / 32);
             let mut candidate = tour.clone();
             swap_move(&mut candidate, rng);
             let c = dist.tour_cost(&candidate);
@@ -348,6 +355,7 @@ fn held_karp(dist: &Dist, start: usize, cycle: bool) -> Result<Vec<usize>> {
             if cur == INF || mask & (1 << v) == 0 {
                 continue;
             }
+            poll();
             for x in 0..k {
                 if mask & (1 << x) != 0 {
                     continue;
@@ -457,6 +465,7 @@ pub fn traveling_salesman_problem(
         .collect();
     let mut d = vec![0u128; k * k];
     for i in 0..k {
+        g.tick_by(1 + k / 32);
         for j in 0..k {
             let x = trees[i].dist[chosen[j]];
             if x == INF {
@@ -487,6 +496,7 @@ pub fn traveling_salesman_problem(
         let mut piece = vec![chosen[b]];
         let mut x = chosen[b];
         while x != chosen[a] {
+            g.tick();
             x = trees[a].pred[x] as usize;
             piece.push(x);
         }
@@ -556,9 +566,12 @@ fn hamilton_table(adj: &[u32], starts: u32) -> Vec<u32> {
             reach[1 << v] = 1 << v;
         }
     }
+    let ticker = Ticker::new();
     for mask in 1..(1usize << n) {
+        ticker.tick();
         let mut ends = reach[mask];
         while ends != 0 {
+            ticker.tick();
             let v = ends.trailing_zeros() as usize;
             ends &= ends - 1;
             let mut next = adj[v] & !(mask as u32);

@@ -86,6 +86,7 @@ pub mod lp;
 mod merge;
 mod msf;
 pub mod multi;
+mod once;
 pub mod ontology;
 mod pmap;
 mod pvec;
