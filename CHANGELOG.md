@@ -325,7 +325,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Arguments that had no effect**: `rdf.canonicalize` and `shacl.Shapes` refuse `format` and `base`
   with a snapshot, and `rdf.triples` refuses a `graph` that cannot name one instead of finding no
   triple in it.
-- **WebAssembly**: `parallel_edge_history`, the only history that the protocol lacked.
+- **WebAssembly**: the protocol lacked three of the histories: `node_attr_history`,
+  `edge_attr_history` and `parallel_edge_history`.
 - The site shows a bar in the code of a table (`a|b`) without the backslash of the Markdown source.
 
 ### Fixed

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chronograph_core::{
-    Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex, ParallelState,
+    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
     UpdatePolicy, VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content,
     execute, merge, merge_at, query, rebase, revert,
@@ -202,6 +202,18 @@ fn values(a: &Args) -> Result<WriteValue, ApiError> {
     } else {
         value_json
     })
+}
+
+/// What a history lists: per commit that changed something, the state before and after it.
+fn changes_json<T>(changes: Vec<(VersionId, T, T)>, state: impl Fn(T) -> Json) -> Json {
+    let entries = changes.into_iter().map(|(version, before, after)| {
+        obj([
+            ("version", Json::Str(version.to_string())),
+            ("before", state(before)),
+            ("after", state(after)),
+        ])
+    });
+    Json::Arr(entries.collect())
 }
 
 fn content(s: &Snapshot, write: WriteValue) -> Result<Json, ApiError> {
@@ -864,60 +876,41 @@ impl Session {
                 ))
             }
             "node_history" => {
-                let (s, id) = (self.snapshot(a, "snapshot")?, a.str("id")?);
-                Out::Value(Json::Arr(
-                    s.node_history(id)
-                        .into_iter()
-                        .map(|(v, before, after)| {
-                            obj([
-                                ("version", Json::Str(v.to_string())),
-                                ("before", Json::Bool(before)),
-                                ("after", Json::Bool(after)),
-                            ])
-                        })
-                        .collect(),
-                ))
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Value(changes_json(s.node_history(a.str("id")?), Json::Bool))
             }
             "edge_history" => {
                 let s = self.snapshot(a, "snapshot")?;
-                let (u, v) = (a.str("u")?, a.str("v")?);
-                let w = |x: Option<u64>| x.map_or(Json::Null, |x| uint(u128::from(x)));
-                Out::Value(Json::Arr(
-                    s.edge_history(u, v)
-                        .into_iter()
-                        .map(|(version, before, after)| {
-                            obj([
-                                ("version", Json::Str(version.to_string())),
-                                ("before", w(before)),
-                                ("after", w(after)),
-                            ])
-                        })
-                        .collect(),
+                let weight = |x: Option<u64>| x.map_or(Json::Null, |x| uint(u128::from(x)));
+                Out::Value(changes_json(
+                    s.edge_history(a.str("u")?, a.str("v")?),
+                    weight,
                 ))
             }
+            "node_attr_history" => {
+                let (s, write) = (self.snapshot(a, "snapshot")?, values(a)?);
+                let changes = s.node_attr_history(a.str("id")?, a.str("key")?);
+                Out::Value(changes_json(changes, |x| {
+                    x.map_or(Json::Null, |x| write(&x))
+                }))
+            }
+            "edge_attr_history" => {
+                let (s, write) = (self.snapshot(a, "snapshot")?, values(a)?);
+                let changes = s.edge_attr_history(a.str("u")?, a.str("v")?, a.str("key")?);
+                Out::Value(changes_json(changes, |x| {
+                    x.map_or(Json::Null, |x| write(&x))
+                }))
+            }
             "parallel_edge_history" => {
-                let s = self.snapshot(a, "snapshot")?;
-                let write = values(a)?;
-                let state = |x: ParallelState| {
-                    x.map_or(Json::Null, |(weight, attrs)| {
-                        obj([
-                            ("weight", uint(u128::from(weight))),
-                            ("attrs", map_json(&attrs, write)),
-                        ])
-                    })
+                let (s, write) = (self.snapshot(a, "snapshot")?, values(a)?);
+                let state = |(weight, attrs): (u64, std::sync::Arc<Attrs>)| {
+                    obj([
+                        ("weight", uint(u128::from(weight))),
+                        ("attrs", map_json(&attrs, write)),
+                    ])
                 };
-                Out::Value(Json::Arr(
-                    s.parallel_edge_history(a.str("u")?, a.str("v")?, a.str("key")?)?
-                        .into_iter()
-                        .map(|(version, before, after)| {
-                            obj([
-                                ("version", Json::Str(version.to_string())),
-                                ("before", state(before)),
-                                ("after", state(after)),
-                            ])
-                        })
-                        .collect(),
-                ))
+                let changes = s.parallel_edge_history(a.str("u")?, a.str("v")?, a.str("key")?)?;
+                Out::Value(changes_json(changes, |x| x.map_or(Json::Null, state)))
             }
             "diff" => {
                 let (old, new) = (self.snapshot(a, "old")?, self.snapshot(a, "new")?);
