@@ -118,8 +118,9 @@ Versioned knowledge graphs, live queries and exact optimization
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
-  `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
-  others with reasons; a reference interpreter on map models checks random statements.
+  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
+  others with reasons; a scenario that expects an error passes only with that error, in the phase
+  the TCK names. A reference interpreter on map models checks random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -268,6 +269,13 @@ Versioned knowledge graphs, live queries and exact optimization
 - The Python test suite compares the exact solvers with SciPy's HiGHS, pinned in
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
+
+### Fixed
+
+- **Query language** ([decision 83](docs/decisions.md)):
+  - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
+    else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
+    so even if the type is missing too.
 
 ## 0.4.0 — unreleased
 

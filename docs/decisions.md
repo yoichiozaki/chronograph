@@ -687,7 +687,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     trait, implemented by a snapshot's dense adjacency and by the working copy, with the pattern
     matcher separate from projection and aggregation and able to start from bound nodes, which
     #266 (standing queries) builds on. Read semantics did not change (the existing tests pass
-    unchanged). Conformance: the vendored openCypher TCK subset passes 540 of 637 scenarios; the
+    unchanged). Conformance: the vendored openCypher TCK subset passes 540 of 637 scenarios (535
+    since the runner checks which error a scenario expects, decision 83); the
     97 others are listed with their reasons (temporal values, named paths, `rand()`, parallel
     relationships in a simple graph, labels as attributes, two grouping rules, `split()`). An
     independent reference interpreter on map models checks random statements, failures

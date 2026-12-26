@@ -200,6 +200,14 @@ fn plan_create<'q>(
     };
     nodes.push(node(planner, plan, seg, &p.start, p.steps.is_empty())?);
     for (rel, end) in &p.steps {
+        let visible = plan.layouts[seg.layout].names.clone();
+        if let Some(v) = &rel.var
+            && visible.contains(v)
+        {
+            return Err(err(format!(
+                "{clause}: variable `{v}` is already bound, so it cannot name a new relationship"
+            )));
+        }
         if rel.types.len() != 1 {
             return Err(err(format!(
                 "{clause} needs exactly one type for each relationship, like -[:KNOWS]->"
@@ -215,16 +223,8 @@ fn plan_create<'q>(
                 "{clause} needs a direction for each relationship, like -[:KNOWS]->"
             )));
         }
-        let visible = plan.layouts[seg.layout].names.clone();
         for (_, e) in &rel.props {
             planner.check_expr(e, &visible, &[])?;
-        }
-        if let Some(v) = &rel.var
-            && visible.contains(v)
-        {
-            return Err(err(format!(
-                "{clause}: variable `{v}` is already bound, so it cannot name a new relationship"
-            )));
         }
         let slot = planner.declare(plan, seg, &rel.var, "relationship")?;
         rels.push(RelSpec {

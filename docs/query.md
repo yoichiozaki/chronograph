@@ -154,9 +154,10 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 - **Labels and patterns**: `n:City` (or `n:City:Port`) is whether node `n` has the labels. In
   `WHERE`, a pattern such as `(a)-[:ROAD]->(b)` or `(a)-->()` is whether it has a match for the
   row; `exists((a)-->(b))` is the same anywhere, and `exists(n.key)` whether the property is
-  set. These patterns use only variables already bound (and anonymous elements); with new
-  variables write a subquery, `EXISTS { MATCH pattern [WHERE condition] }` (it may also end with
-  `RETURN`), which reads the graph with the row's variables and is whether it has a row.
+  set. A bare pattern outside `WHERE` is a `QuerySyntaxError`. These patterns use only variables
+  already bound (and anonymous elements); with new variables write a subquery,
+  `EXISTS { MATCH pattern [WHERE condition] }` (it may also end with `RETURN`), which reads the
+  graph with the row's variables and is whether it has a row.
 
 | Functions | |
 |---|---|
@@ -452,9 +453,11 @@ license and notice, the 75 feature files of the clauses this page describes (`CR
 `MERGE`, `SET`, `REMOVE`, `DELETE`, `UNWIND`, `WITH`, `UNION`, `OPTIONAL MATCH`) and of
 conditional, quantifier, list comprehension, pattern predicate and existential subquery
 expressions: 637 scenarios (1,359 cases once scenario outlines are expanded), which
-`cargo test -p chronograph-core --test tck` runs against `execute`. 540 pass. The other 97 are
+`cargo test -p chronograph-core --test tck` runs against `execute`. A scenario that expects an
+error passes only with that error, raised in the phase the TCK names: an error of compile time
+before the statement runs, even when no row reaches the clause. 535 pass. The other 102 are
 listed with their reasons in [`tests/tck/exclusions.txt`](../tests/tck/exclusions.txt), and the
-runner fails when a listed scenario passes or another one fails:
+runner fails when a listed scenario passes, or fails for another reason, or another one fails:
 
 | Reason | Scenarios |
 |---|---|
@@ -463,5 +466,6 @@ runner fails when a listed scenario passes or another one fails:
 | `rand()` is not supported (results depend only on the graph and the parameters) | 19 |
 | a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 9 |
 | labels and types are attributes, so `keys()` and `properties()` list them; attributes may hold maps | 9 |
-| the grouping rules above accept expressions that the TCK rejects | 3 |
+| the grouping rules above accept expressions that the TCK rejects | 4 |
+| type errors are raised when a row reaches the expression, not before the statement runs | 4 |
 | `split()` is not supported | 1 |

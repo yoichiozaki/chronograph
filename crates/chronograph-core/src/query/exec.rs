@@ -447,25 +447,18 @@ impl<'q> Planner<'q, '_> {
     }
 
     /// Plans the subqueries `e` tests, which see the variables `visible`. Pattern predicates
-    /// may not introduce variables, and bare ones may appear only in `WHERE` (`in_where`).
-    fn plan_subqueries(&mut self, e: &Expr, visible: &[String], in_where: bool) -> Result<()> {
+    /// may not introduce variables.
+    fn plan_subqueries(&mut self, e: &Expr, visible: &[String]) -> Result<()> {
         let mut found = Vec::new();
         subqueries(e, &mut found);
         for k in found {
-            let predicate = self.stmt.predicates[k];
-            if predicate == Some(true) && !in_where {
-                return Err(err(
-                    "a pattern can be used as a predicate only in WHERE; elsewhere test it with \
-                     EXISTS { MATCH ... }",
-                ));
-            }
             if self.subs[k].is_some() {
                 continue;
             }
             let body: &'q SingleQuery = &self.stmt.subqueries[k];
             let mut names = BTreeSet::new();
             mentioned(body, &self.stmt.subqueries, &mut names);
-            if predicate.is_some()
+            if self.stmt.predicates[k]
                 && let Some(v) = names.iter().find(|n| !visible.contains(n))
             {
                 return Err(err(format!(
@@ -498,11 +491,19 @@ impl<'q> Planner<'q, '_> {
         visible: &[String],
         extra: &[String],
     ) -> Result<()> {
-        self.check(e, visible, extra, false)
+        let mut scope = visible.to_vec();
+        scope.extend(extra.iter().cloned());
+        self.plan_subqueries(e, &scope)?;
+        let mut vars = Vec::new();
+        free_vars(e, &self.imports, &mut vars);
+        match vars.into_iter().find(|v| !scope.iter().any(|s| s == v)) {
+            Some(v) => Err(err(format!("unknown variable `{v}`"))),
+            None => Ok(()),
+        }
     }
 
-    /// [`Planner::check_expr`] for a `WHERE` condition, where patterns are predicates, and which
-    /// must not be a node, a relationship or a path.
+    /// [`Planner::check_expr`] for a `WHERE` condition, which must not be a node, a relationship
+    /// or a path.
     fn check_where(
         &mut self,
         e: &Expr,
@@ -516,25 +517,7 @@ impl<'q> Planner<'q, '_> {
         {
             return Err(err(format!("WHERE needs a boolean, and `{v}` is a {kind}")));
         }
-        self.check(e, visible, extra, true)
-    }
-
-    fn check(
-        &mut self,
-        e: &Expr,
-        visible: &[String],
-        extra: &[String],
-        in_where: bool,
-    ) -> Result<()> {
-        let mut scope = visible.to_vec();
-        scope.extend(extra.iter().cloned());
-        self.plan_subqueries(e, &scope, in_where)?;
-        let mut vars = Vec::new();
-        free_vars(e, &self.imports, &mut vars);
-        match vars.into_iter().find(|v| !scope.iter().any(|s| s == v)) {
-            Some(v) => Err(err(format!("unknown variable `{v}`"))),
-            None => Ok(()),
-        }
+        self.check_expr(e, visible, extra)
     }
 
     /// The variables `e` reads (subqueries included), which must be planned.

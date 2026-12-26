@@ -19,10 +19,17 @@ Chronograph's query language implements, unmodified.
 `crates/chronograph-core/tests/tck.rs` runs every scenario against `execute` (`cargo test -p
 chronograph-core --test tck -- --nocapture` prints the counts). The scenarios listed in
 [`exclusions.txt`](exclusions.txt) are expected to fail, each for the reason given there, and
-the runner fails when a listed scenario passes or an unlisted one fails, so the list stays
-exact. The reasons are features outside the query language (named paths and path values,
-temporal values, `rand()`, `split()`), the graph model (a simple graph holds one relationship per
-pair and direction; labels and relationship types are the attributes `label`, `labels` and
-`type`, which `keys()` and `properties()` therefore list; attributes may hold maps) and two
-documented grouping rules that are more permissive than the TCK. See
+the runner fails when a listed scenario passes or fails for another reason, or an unlisted one
+fails, so the list stays exact. The reasons are features outside the query language (named paths
+and path values, temporal values, `rand()`, `split()`), the graph model (a simple graph holds one
+relationship per pair and direction; labels and relationship types are the attributes `label`,
+`labels` and `type`, which `keys()` and `properties()` therefore list; attributes may hold maps),
+documented grouping rules that are more permissive than the TCK, and type errors, which are
+raised when a row reaches the expression and not before the statement runs. See
 [the query language](../../docs/query.md#conformance) for the summary.
+
+A scenario that expects an error passes only with that error. The table `REPORTED_AS` of the
+runner lists how Chronograph reports each error the TCK names (another error, such as an unknown
+function that hides the one under test, fails the scenario), and the phase is checked by running
+the statement again from no rows: an error of compile time must still be raised, one of runtime
+must not. A test of the runner makes every negative scenario fail with wrong errors.

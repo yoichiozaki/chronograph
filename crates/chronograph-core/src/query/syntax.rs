@@ -13,10 +13,10 @@ pub(crate) struct Statement {
     /// The bodies of `EXISTS { ... }` subqueries and pattern predicates, referenced by
     /// [`Expr::Exists`].
     pub(crate) subqueries: Vec<SingleQuery>,
-    /// For each subquery, whether it is a pattern predicate, which can only test a pattern of
-    /// bound variables: `Some(true)` for a bare pattern (`(a)-->(b)`, allowed in `WHERE` only),
-    /// `Some(false)` for `exists((a)-->(b))`, `None` for `EXISTS { ... }`.
-    pub(crate) predicates: Vec<Option<bool>>,
+    /// For each subquery, whether it is a pattern predicate (`(a)-->(b)` in `WHERE`, or
+    /// `exists((a)-->(b))`), which can only test a pattern of bound variables, rather than
+    /// `EXISTS { ... }`.
+    pub(crate) predicates: Vec<bool>,
 }
 
 /// A sequence of clauses.
@@ -455,6 +455,7 @@ pub(crate) fn parse(text: &str, read_only: bool) -> Result<Statement> {
         toks,
         i: 0,
         read_only,
+        in_where: false,
         subqueries: Vec::new(),
         predicates: Vec::new(),
     }
@@ -467,8 +468,11 @@ struct Parser<'a> {
     toks: Vec<(Tok, usize, usize)>,
     i: usize,
     read_only: bool,
+    /// Whether the expression being parsed belongs to a `WHERE` condition, the only place where
+    /// a bare pattern is a predicate.
+    in_where: bool,
     subqueries: Vec<SingleQuery>,
-    predicates: Vec<Option<bool>>,
+    predicates: Vec<bool>,
 }
 
 /// Words that cannot name a variable without backticks.
@@ -835,13 +839,29 @@ impl Parser<'_> {
         Ok(Some(Clause { at, kind }))
     }
 
+    /// Parses a part of the statement with bare patterns allowed as predicates or not.
+    fn patterns_as_predicates<T>(
+        &mut self,
+        allowed: bool,
+        parse: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let outer = std::mem::replace(&mut self.in_where, allowed);
+        let parsed = parse(self);
+        self.in_where = outer;
+        parsed
+    }
+
+    /// `WHERE` and its condition, if they come next.
+    fn where_condition(&mut self) -> Result<Option<Expr>> {
+        if !self.eat_keyword("where") {
+            return Ok(None);
+        }
+        self.patterns_as_predicates(true, Self::expr).map(Some)
+    }
+
     fn match_clause(&mut self, optional: bool) -> Result<ClauseKind> {
         let patterns = self.patterns()?;
-        let filter = if self.eat_keyword("where") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        let filter = self.where_condition()?;
         Ok(ClauseKind::Match {
             optional,
             patterns,
@@ -916,11 +936,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let filter = if with && self.eat_keyword("where") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        let filter = if with { self.where_condition()? } else { None };
         Ok(Projection {
             distinct,
             star,
@@ -1060,7 +1076,7 @@ impl Parser<'_> {
             labels.push(self.key("a label")?);
         }
         let has_props = self.sym("{");
-        let props = self.props()?;
+        let props = self.patterns_as_predicates(false, Self::props)?;
         self.expect(")")?;
         Ok(NodePat {
             var,
@@ -1108,7 +1124,7 @@ impl Parser<'_> {
                 }
                 hops = Some((min, max));
             }
-            props = self.props()?;
+            props = self.patterns_as_predicates(false, Self::props)?;
             self.expect("]")?;
         }
         self.expect("-")?;
@@ -1163,7 +1179,7 @@ impl Parser<'_> {
 
     /// Registers a subquery (`pattern`: see [`Statement::predicates`]) and returns the
     /// expression that tests it.
-    fn subquery(&mut self, query: SingleQuery, pattern: Option<bool>) -> Expr {
+    fn subquery(&mut self, query: SingleQuery, pattern: bool) -> Expr {
         self.subqueries.push(query);
         self.predicates.push(pattern);
         Expr::Exists(self.subqueries.len() - 1)
@@ -1177,17 +1193,18 @@ impl Parser<'_> {
             ["match", "optional", "unwind", "with", "return"].contains(&w.as_str())
                 || WRITE_CLAUSES.contains(&w.as_str())
         });
-        let query = if starts_clause {
-            self.single_query(Context::Subquery)?
-        } else {
-            let at = self.pos();
-            let kind = self.match_clause(false)?;
-            SingleQuery {
-                clauses: vec![Clause { at, kind }],
+        let query = self.patterns_as_predicates(false, |p| {
+            if starts_clause {
+                return p.single_query(Context::Subquery);
             }
-        };
+            let at = p.pos();
+            let kind = p.match_clause(false)?;
+            Ok(SingleQuery {
+                clauses: vec![Clause { at, kind }],
+            })
+        })?;
         self.expect("}")?;
-        Ok(self.subquery(query, None))
+        Ok(self.subquery(query, false))
     }
 
     pub(crate) fn expr(&mut self) -> Result<Expr> {
@@ -1397,7 +1414,15 @@ impl Parser<'_> {
                 Ok(Expr::Param(name))
             }
             Tok::Sym("(") => {
+                let start = self.pos();
                 if let Some(pattern) = self.try_relationship_pattern() {
+                    if !self.in_where {
+                        return Err(syntax_error(
+                            "a pattern can be used as a predicate only in WHERE; elsewhere test \
+                             it with EXISTS { MATCH ... }",
+                            start,
+                        ));
+                    }
                     let at = self.toks[self.i].1;
                     let query = SingleQuery {
                         clauses: vec![Clause {
@@ -1409,7 +1434,7 @@ impl Parser<'_> {
                             },
                         }],
                     };
-                    return Ok(self.subquery(query, Some(true)));
+                    return Ok(self.subquery(query, true));
                 }
                 self.i += 1;
                 let e = self.expr()?;
@@ -1494,7 +1519,7 @@ impl Parser<'_> {
                             },
                         }],
                     };
-                    return Ok(self.subquery(query, Some(false)));
+                    return Ok(self.subquery(query, true));
                 }
                 // `exists(n.key)`: whether the property is set.
                 let e = self.expr()?;

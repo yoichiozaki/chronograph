@@ -264,13 +264,29 @@ fn pattern_predicates_exists_and_label_tests() {
         [vec![i(4), i(1)]]
     );
     for text in [
-        // Pattern predicates cannot introduce variables, and appear only in WHERE.
+        // Pattern predicates cannot introduce variables.
         "MATCH (n) WHERE (n)-->(m) RETURN n",
-        "MATCH (n) RETURN (n)-->()",
         // EXISTS subqueries only read.
         "MATCH (n) WHERE EXISTS { MATCH (n)-->(m) SET m.x = 1 } RETURN n",
     ] {
         assert!(query(&c, text, &BTreeMap::new()).is_err(), "{text}");
+    }
+    // A bare pattern outside WHERE is a syntax error where it starts, whatever surrounds it.
+    for (text, position) in [
+        ("MATCH (n) RETURN (n)-->()", 17),
+        ("MATCH (n) WITH n, (n)-->() AS x RETURN x", 18),
+        ("MATCH (n) RETURN n ORDER BY (n)-->()", 28),
+        ("MATCH (n) RETURN nodes(head((n)-->()))", 28),
+        (
+            "MATCH (n) WHERE EXISTS { MATCH (n) RETURN (n)-->() } RETURN n",
+            42,
+        ),
+    ] {
+        assert!(
+            matches!(query(&c, text, &BTreeMap::new()), Err(Error::QuerySyntax { position: p, .. }) if p == position),
+            "{text}: {:?}",
+            query(&c, text, &BTreeMap::new())
+        );
     }
 }
 
