@@ -68,6 +68,7 @@ mod analytics;
 mod attrs;
 mod bigint;
 mod bulk;
+pub mod cancel;
 mod codec;
 mod connectivity;
 mod cores;

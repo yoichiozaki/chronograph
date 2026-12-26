@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::pvec::Slot;
@@ -30,7 +31,9 @@ pub(crate) fn bfs_handles(state: &GraphState, s: Handle) -> Vec<Handle> {
     let mut queue = VecDeque::new();
     seen[s as usize] = true;
     queue.push_back(s);
+    let ticker = Ticker::new();
     while let Some(x) = queue.pop_front() {
+        ticker.tick();
         order.push(x);
         for a in state.out(x) {
             let y = a.node as usize;
@@ -60,7 +63,9 @@ pub(crate) fn dfs_handles(state: &GraphState, s: Handle) -> Vec<Handle> {
     seen[s as usize] = true;
     // Frame: (vertex, index of the next neighbor to examine).
     let mut stack: Vec<(Handle, usize)> = vec![(s, 0)];
+    let ticker = Ticker::new();
     while let Some(frame) = stack.last_mut() {
+        ticker.tick();
         let out = state.out(frame.0);
         if frame.1 < out.len() {
             let y = out[frame.1].node;
@@ -277,7 +282,9 @@ pub(crate) fn settle<D: Dist, T: TieOrder>(
     stop_at: Option<Handle>,
     work: &mut Work,
 ) -> Result<()> {
+    let ticker = Ticker::new();
     while let Some(Reverse((d, _, x))) = heap.pop() {
+        ticker.tick();
         work.heap_pops += 1;
         if labels[x as usize].dist() != d.wide() {
             continue; // stale entry: the label improved after this push

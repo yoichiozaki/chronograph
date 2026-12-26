@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use crate::algorithms::portable::ln;
 use crate::attrs::{Value, check_value};
+use crate::cancel;
 use crate::diff::{GraphDiff, ValueChange, changed_values, diff};
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
@@ -387,6 +388,7 @@ impl<'s> Push<'s> {
         let n = all.len() as f64;
         let (mut mass, mut dangling) = (Sum::default(), Sum::default());
         for &h in all {
+            cancel::poll();
             let xh = Self::get(&self.est.x, h);
             mass.add(xh);
             if state.out(h).is_empty() {
@@ -399,6 +401,7 @@ impl<'s> Push<'s> {
         let mut drift = 0.0;
         let mut inflow: HashMap<Handle, f64> = HashMap::with_capacity(all.len());
         for &u in all {
+            cancel::poll();
             let out = state.out(u);
             if out.is_empty() {
                 continue;
@@ -415,6 +418,7 @@ impl<'s> Push<'s> {
         let (mut residual, mut absolute) = (Sum::default(), Sum::default());
         let mut r = PVec::new();
         for &h in all {
+            cancel::poll();
             let into = inflow.get(&h).copied().unwrap_or(0.0);
             let (partial, first) = two_sum(level, into);
             let (value, second) = two_sum(partial, -Self::get(&self.est.x, h));
@@ -469,6 +473,7 @@ impl<'s> Push<'s> {
             // Pushes never increase Σ|r| (each removes |r_v| and spreads at most d·|r_v|).
             let mut epoch_start = (self.pushes, self.est.absolute.value());
             while let Some(h) = queue.pop_front() {
+                cancel::poll();
                 queued.remove(&h);
                 let rv = Self::get(&self.est.r, h);
                 if rv.abs() <= eps {
@@ -620,6 +625,7 @@ impl PageRankIndex {
         };
         let start = 1.0 / n as f64;
         for &h in &all {
+            cancel::poll();
             push.est.x.set(h as usize, Some(start), &mut push.copies);
         }
         push.recompute(&all);
@@ -739,6 +745,7 @@ impl PageRankIndex {
         // A row u gives d·x_u/out to each out-neighbor, or spreads x_u evenly if dangling.
         let mut sparse: HashMap<Handle, f64> = HashMap::new();
         for &u in &rows {
+            cancel::poll();
             let xu = Push::get(&push.est.x, u);
             for (state, sign) in [(os, -1.0), (ns, 1.0)] {
                 if !state.contains(u) {
@@ -787,6 +794,7 @@ impl PageRankIndex {
         let mut seeds: Vec<(Handle, f64)> = sparse.into_iter().collect();
         seeds.sort_unstable_by(|a, b| by_id(&a.0, &b.0));
         for (h, delta) in seeds {
+            cancel::poll();
             if ns.contains(h) {
                 push.add_residual(h, delta);
                 queue.push(h);
@@ -927,6 +935,7 @@ fn ball(snapshot: &Snapshot, seeds: &[Handle], radius: usize, out: &mut HashSet<
         }
         let mut next = Vec::new();
         for &h in &frontier {
+            cancel::poll();
             let around = state.out(h).iter().chain(if directed {
                 state.inc(h)
             } else {
@@ -966,6 +975,7 @@ impl LocalIndex {
         let mut copies = CopyStats::default();
         let all = snapshot.sorted_handles(&names);
         for &h in &all {
+            cancel::poll();
             let v = storable::<E>(f(snapshot, names.get(h))?)?;
             values.set(h as usize, Some(v), &mut copies);
         }
@@ -1021,6 +1031,7 @@ impl LocalIndex {
         let mut copies = CopyStats::default();
         let (mut recomputed, mut removed) = (0, 0);
         for h in ordered {
+            cancel::poll();
             if new.state().contains(h) {
                 let v = storable::<E>(f(new, names.get(h))?)?;
                 values.set(h as usize, Some(v), &mut copies);

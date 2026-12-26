@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
@@ -314,6 +315,7 @@ impl<'a> Solver<'a> {
         x: Handle,
         forward: bool,
     ) -> std::result::Result<Arc<[(Handle, u64)]>, OverBudget> {
+        cancel::poll();
         let cache = if forward {
             &self.forward
         } else {
@@ -388,6 +390,7 @@ impl<'a> Solver<'a> {
 
     /// Pushes the bottleneck amount along `path` (forward orientation), at most `limit`.
     fn augment(&mut self, path: &[(Handle, u64)], limit: i128) -> i128 {
+        cancel::poll();
         let mut b = limit;
         for w in path.windows(2) {
             b = b.min(self.residual(w[0].0, w[1].0, w[1].1));

@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use crate::cancel::{Ticker, poll};
 use crate::diff::ValueChange;
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
@@ -22,6 +23,7 @@ pub(crate) trait SetSlot: Slot + PartialEq {
 
 /// The root of `x`'s set, following (and counting) parent links.
 pub(crate) fn find<E: SetSlot>(forest: &PVec<E>, mut x: Handle, steps: &mut u64) -> Handle {
+    poll();
     loop {
         let e = forest.get(x as usize).expect("node present in index");
         if e.size() > 0 {
@@ -70,7 +72,9 @@ fn members<E: SetSlot>(snapshot: &Snapshot, forest: &PVec<E>, root: Handle) -> V
     let mut seen = HashSet::from([root]);
     let mut found = vec![root];
     let mut next = 0;
+    let ticker = Ticker::new();
     while found.len() < size {
+        ticker.tick();
         let x = found[next];
         next += 1;
         let inc = if snapshot.is_directed() {
@@ -123,9 +127,11 @@ pub(crate) fn renamed<E: SetSlot>(
     });
     let names = a.names();
     let mut out = Vec::new();
+    let ticker = Ticker::new();
     for (is_new, root) in sets {
         let (snapshot, forest, other) = if is_new { (b, new, old) } else { (a, old, new) };
         for h in members(snapshot, forest, root) {
+            ticker.tick();
             if other.get(h as usize).is_none() {
                 continue;
             }

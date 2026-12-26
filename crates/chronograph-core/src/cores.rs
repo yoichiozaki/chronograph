@@ -49,6 +49,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel::{self, Ticker};
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -291,6 +292,7 @@ impl Cx<'_> {
 
     /// `Err` if `work` more units would exceed the budget.
     fn reserve(&self, work: u64) -> Step<()> {
+        cancel::poll();
         if self.stats.scanned_edges + self.stats.relabeled_nodes + work > self.budget {
             Err(Abort::Budget)
         } else {
@@ -769,7 +771,9 @@ fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec<
     let n = state.bound;
     let mut degree = vec![0u32; n];
     let mut present = Vec::new();
+    let ticker = Ticker::new();
     for (h, _) in state.nodes.iter() {
+        ticker.tick();
         let h = h as Handle;
         let adj = state.out(h);
         *scanned += adj.len() as u64;
@@ -791,6 +795,7 @@ fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec<
     let mut levels: Vec<Option<Level>> = Vec::new();
     let (mut k, mut d) = (0u32, 0usize);
     for _ in 0..present.len() {
+        ticker.tick();
         let h = loop {
             match buckets[d].pop() {
                 Some(h) if !done[h as usize] && degree[h as usize] as usize == d => break h,

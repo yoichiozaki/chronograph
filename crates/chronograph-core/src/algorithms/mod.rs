@@ -159,7 +159,7 @@ pub use trees::*;
 pub use tsp::*;
 pub use walks::*;
 
-use frozen::{Frozen, HandleIndex};
+use frozen::{Frozen, HandleIndex, Rows};
 
 /// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
 pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
@@ -211,13 +211,13 @@ pub type RealEdge = (Arc<str>, Arc<str>, f64);
 /// ```
 #[derive(Clone, Debug)]
 pub struct CompressedAdjacency {
-    inner: Arc<Frozen>,
+    inner: Arc<Rows>,
 }
 
 /// The compressed adjacency of `snapshot` (see [`CompressedAdjacency`]).
 pub fn compressed_adjacency(snapshot: &Snapshot) -> CompressedAdjacency {
     CompressedAdjacency {
-        inner: snapshot.frozen(),
+        inner: snapshot.frozen().rows().clone(),
     }
 }
 
@@ -361,8 +361,9 @@ pub(crate) fn new_snapshot(
     message: &str,
 ) -> Result<Snapshot> {
     let mut graph = Graph::new(directed);
-    graph.add_nodes(nodes.iter().map(|n| &**n))?;
-    graph.add_edges(edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))?;
+    graph.insert_nodes(&nodes.iter().map(|n| &**n).collect::<Vec<&str>>())?;
+    let edges: Vec<(&str, &str, u64)> = edges.iter().map(|(u, v, w)| (&**u, &**v, *w)).collect();
+    graph.insert_named_edges(&edges)?;
     Ok(graph.commit(message))
 }
 

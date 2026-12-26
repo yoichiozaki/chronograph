@@ -51,6 +51,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense, settle};
+use crate::cancel;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
@@ -601,6 +602,7 @@ impl ShortestPaths {
             }
         }
         while let Some(y) = stack.pop() {
+            cancel::poll();
             region.push(y);
             if region.len() > limit {
                 return None;
@@ -680,6 +682,7 @@ impl ShortestPaths {
         //    is vacant now, so a present tail label is never one of them.
         let mut restart = Vec::new();
         for &x in affected {
+            cancel::poll();
             let inc = view.inc(x);
             cx.work.scanned_edges += inc.len() as u64;
             let mut best: Option<(D, Handle)> = None;
@@ -708,6 +711,7 @@ impl ShortestPaths {
             (tie.key(x.0), tie.key(x.1)).cmp(&(tie.key(y.0), tie.key(y.1)))
         });
         for &&(a, b, w) in &ordered {
+            cancel::poll();
             stats.seed_checks += 1;
             if let Some(l) = cx.labels.get(a) {
                 cx.relax(a, D::narrow(l.dist()), b, w)?;
@@ -720,6 +724,7 @@ impl ShortestPaths {
             let Some(Reverse((d, _, x))) = cx.heap.pop() else {
                 break;
             };
+            cancel::poll();
             cx.work.heap_pops += 1;
             if cx.labels.get(x).map(|l| l.dist()) != Some(d.wide()) {
                 continue;

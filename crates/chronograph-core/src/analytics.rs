@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::algorithms::frozen::HandleIndex;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
@@ -168,6 +169,7 @@ pub fn pagerank(snapshot: &Snapshot, options: PageRankOptions) -> Result<PageRan
     let nf = n as f64;
     let mut rank = vec![1.0 / nf; n];
     let mut next = vec![0.0; n];
+    let ticker = Ticker::new();
     let mut iterations = 0;
     let mut converged = false;
     while iterations < options.max_iterations {
@@ -178,6 +180,7 @@ pub fn pagerank(snapshot: &Snapshot, options: PageRankOptions) -> Result<PageRan
         let base = (1.0 - d) / nf + d * lost / nf;
         let mut change = 0.0;
         for (v, srcs) in sources.iter().enumerate() {
+            ticker.tick();
             let mut sum = 0.0;
             for &u in srcs {
                 sum += rank[u as usize] / out_degree[u as usize];
@@ -290,9 +293,11 @@ pub fn label_propagation(snapshot: &Snapshot, max_iterations: u32) -> LabelPropa
     let mut seen: Vec<u32> = Vec::new();
     let mut iterations = 0;
     let mut converged = false;
+    let ticker = Ticker::new();
     while iterations < max_iterations {
         let mut changed = false;
         for v in 0..n {
+            ticker.tick();
             if neighbors[v].is_empty() {
                 next[v] = label[v];
                 continue;

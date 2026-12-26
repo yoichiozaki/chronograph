@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
-use super::frozen::Frozen;
+use super::frozen::{Frozen, Rows};
 use super::search::{INF, search};
 use super::{Edge, NodeMap, require_undirected, to_ids, to_map};
+use crate::cancel::Ticker;
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -116,8 +117,9 @@ struct Dfs {
     postorder: Vec<usize>,
 }
 
-fn dfs_run(g: &Frozen, source: Option<usize>, depth_limit: Option<usize>) -> Dfs {
+fn dfs_run(g: &Rows, source: Option<usize>, depth_limit: Option<usize>) -> Dfs {
     let n = g.n();
+    let ticker = Ticker::new();
     let limit = depth_limit.unwrap_or(n.max(1));
     let mut seen = vec![false; n];
     let mut run = Dfs {
@@ -138,6 +140,7 @@ fn dfs_run(g: &Frozen, source: Option<usize>, depth_limit: Option<usize>) -> Dfs
         // Frames: (node, next neighbor position); depth = stack length.
         let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
         while let Some(&(x, mut pos)) = stack.last() {
+            ticker.tick();
             let nbrs = g.out(x);
             let mut next = None;
             while pos < nbrs.len() {

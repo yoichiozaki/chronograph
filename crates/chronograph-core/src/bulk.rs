@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::adjacency::{Adj, Bucket};
 use crate::attrs::Attrs;
+use crate::cancel::{self, Ticker, poll};
 use crate::error::{Error, Result};
 use crate::graph::{EdgeAttrBucket, Graph, NodeEntry, live_nodes_fit};
 use crate::pvec::PVec;
@@ -50,17 +51,18 @@ pub(crate) fn text_order(names: &[Arc<str>]) -> Vec<u32> {
         let group = &mut sorted[range.clone()];
         // Few names are compared as they are, and so are names that differ late or only in length.
         if group.len() <= 8 || depth >= 256 {
-            group.sort_unstable_by(|a, b| names[a.1 as usize].cmp(&names[b.1 as usize]));
+            cancel::sort_by(group, |a, b| names[a.1 as usize].cmp(&names[b.1 as usize]));
             continue;
         }
         for (key, i) in group.iter_mut() {
+            poll();
             let rest = names[*i as usize].as_bytes().get(depth..).unwrap_or(&[]);
             let mut next = [0; 8];
             let n = rest.len().min(8);
             next[..n].copy_from_slice(&rest[..n]);
             *key = u64::from_be_bytes(next);
         }
-        group.sort_unstable_by_key(|g| g.0);
+        cancel::sort_by(group, |a, b| a.0.cmp(&b.0));
         let mut start = range.start;
         for equal in group.chunk_by(|a, b| a.0 == b.0) {
             if equal.len() > 1 {
@@ -82,7 +84,9 @@ impl Lists {
     /// Groups `entries`, each with its owner among `n` nodes, which keep their order within a group.
     fn new(n: usize, entries: impl Iterator<Item = (u32, Adj)> + Clone) -> Lists {
         let mut starts = vec![0usize; n + 1];
+        let ticker = Ticker::new();
         for (owner, _) in entries.clone() {
+            ticker.tick();
             starts[owner as usize + 1] += 1;
         }
         for i in 0..n {
@@ -91,6 +95,7 @@ impl Lists {
         let mut next = starts.clone();
         let mut sorted = vec![Adj::new(0, 0); starts[n]];
         for (owner, entry) in entries {
+            ticker.tick();
             sorted[next[owner as usize]] = entry;
             next[owner as usize] += 1;
         }
@@ -116,6 +121,12 @@ impl Graph {
     /// attributes had been added in order. `CapacityExceeded` is the only error, and then nothing
     /// changes. `O(n + m)`, plus the hashes of the IDs that the lineage does not know yet.
     pub(crate) fn fill(&mut self, content: Content) -> Result<()> {
+        // (The IDs of a version that did not come about are as harmless as those of one that nobody
+        // keeps, and claiming each would cost more than the rest.)
+        self.attempt(false, |g| g.fill_in(content))
+    }
+
+    fn fill_in(&mut self, content: Content) -> Result<()> {
         debug_assert!(self.state.node_count() == 0 && !self.state.has_attributes());
         let Content {
             nodes,
@@ -232,15 +243,18 @@ impl Graph {
             return;
         }
         for &h in handles {
+            poll();
             self.note_node(h, false, true);
         }
         for (position, attrs) in node_attrs {
+            poll();
             for (key, value) in attrs.iter() {
                 let h = handles[*position as usize];
                 self.note_node_attr(h, key.clone(), None, Some(value.clone()));
             }
         }
         for e in edges {
+            poll();
             let edge = self.key(handles[e.u as usize], handles[e.v as usize]);
             self.note_edge(edge, None, Some(e.weight));
             for (key, value) in e.attrs.iter().flat_map(|a| a.iter()) {

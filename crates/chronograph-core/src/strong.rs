@@ -88,6 +88,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use crate::cancel::Ticker;
 use crate::connectivity::{Reach, meet};
 use crate::diff::{ValueChange, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
@@ -532,6 +533,7 @@ fn scan<M: Marks>(
     let mut out = Vec::new();
     // Call frames: (node, position of the next neighbor to visit).
     let mut frames: Vec<(Handle, usize)> = Vec::new();
+    let ticker = Ticker::new();
     for root in roots {
         if marks.get(root).is_some() {
             continue;
@@ -541,6 +543,7 @@ fn scan<M: Marks>(
         stack.push(root);
         frames.push((root, 0));
         while let Some(&mut (v, ref mut pos)) = frames.last_mut() {
+            ticker.tick();
             if let Some(a) = state.out(v).get(*pos) {
                 *pos += 1;
                 *scanned += 1;

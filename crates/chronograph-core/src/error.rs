@@ -21,6 +21,8 @@ pub enum ErrorKind {
     Overflow,
     /// A repository file could not be read or written, or is locked.
     Io,
+    /// The computation was stopped before it was done.
+    Cancelled,
 }
 
 /// Every failing operation returns one of these and leaves all graphs, snapshots, pending
@@ -213,6 +215,12 @@ pub enum Error {
         /// Byte offset of the problem.
         offset: usize,
     },
+    /// The computation was stopped by the token it was started with (only [`crate::cancel::run`]
+    /// returns this).
+    Cancelled {
+        /// Whether the time of the token was up; otherwise somebody cancelled it.
+        timed_out: bool,
+    },
 }
 
 /// The node or edge an attribute error refers to (edges as given by the caller).
@@ -253,6 +261,7 @@ impl Error {
                 ErrorKind::Overflow
             }
             Error::Io { .. } | Error::Locked(_) => ErrorKind::Io,
+            Error::Cancelled { .. } => ErrorKind::Cancelled,
             _ => ErrorKind::InvalidValue,
         }
     }
@@ -411,6 +420,10 @@ impl fmt::Display for Error {
                 f,
                 "RDF syntax error at line {line}, column {column} (byte {offset}): {message}"
             ),
+            Error::Cancelled { timed_out: true } => {
+                write!(f, "the computation was stopped: its time is up")
+            }
+            Error::Cancelled { timed_out: false } => write!(f, "the computation was cancelled"),
         }
     }
 }

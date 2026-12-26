@@ -3,7 +3,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
-use super::frozen::{Frozen, NONE};
+use super::frozen::{NONE, Rows};
+use crate::cancel::{self, Ticker};
 
 /// Distance of an unreached node.
 pub(crate) const INF: u128 = u128::MAX;
@@ -35,7 +36,7 @@ impl Tree {
 /// be tentative). A label changes only on strict improvement and equal distances settle in
 /// index order, so predecessors are deterministic.
 pub(crate) fn search(
-    g: &Frozen,
+    g: &Rows,
     sources: &[usize],
     weighted: bool,
     reverse: bool,
@@ -43,11 +44,13 @@ pub(crate) fn search(
     target: Option<usize>,
 ) -> Tree {
     let n = g.n();
+    cancel::poll_by(n);
     let mut dist = vec![INF; n];
     let mut pred = vec![NONE; n];
     let mut starts: Vec<usize> = sources.to_vec();
     starts.sort_unstable();
     starts.dedup();
+    let ticker = Ticker::new();
     if !weighted {
         let mut queue = VecDeque::new();
         for &s in &starts {
@@ -55,6 +58,7 @@ pub(crate) fn search(
             queue.push_back(s);
         }
         while let Some(x) = queue.pop_front() {
+            ticker.tick();
             if target == Some(x) {
                 break;
             }
@@ -79,6 +83,7 @@ pub(crate) fn search(
         heap.push(Reverse((0u128, s as u32)));
     }
     while let Some(Reverse((d, x))) = heap.pop() {
+        ticker.tick();
         let x = x as usize;
         if d > dist[x] {
             continue;

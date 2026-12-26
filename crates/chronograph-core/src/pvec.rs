@@ -9,8 +9,13 @@
 //! workspace applying many edits before a commit pays for copies only once per touched path. A
 //! leaf whose last occupied slot is vacated is dropped together with the branches it leaves
 //! empty, so the trie only holds regions with occupied slots (plus the root).
+//!
+//! Whatever goes through many leaves, to read them or to build new ones, polls for a cancellation
+//! ([`crate::cancel`]) at every leaf. Updates of single slots never do.
 
 use std::sync::Arc;
+
+use crate::cancel::poll;
 
 pub(crate) const BITS: u32 = 5;
 pub(crate) const FANOUT: usize = 1 << BITS;
@@ -291,6 +296,7 @@ impl<S: Slot, const L: usize> PVec<S, L> {
         let leaves: Vec<Option<Arc<Leaf<S, L>>>> = slots
             .chunks(L)
             .map(|chunk| {
+                poll();
                 if chunk.iter().all(Slot::is_vacant) {
                     None
                 } else {
@@ -345,6 +351,7 @@ impl<S: Slot, const L: usize> PVec<S, L> {
         let mut len = 0;
         let mut leaves: Vec<(usize, Arc<Leaf<S, L>>)> = Vec::new();
         while let Some(&(i, _)) = rest.peek() {
+            poll();
             debug_assert!(leaves.last().is_none_or(|l| l.0 < i / L), "sorted slots");
             let first = i - Geometry::<L>::slot(i);
             let slots = std::array::from_fn(|j| match rest.next_if(|s| s.0 == first + j) {
@@ -539,6 +546,7 @@ impl<S: Slot, const L: usize> PVec<S, L> {
                 Branch::Leaves(kids) => {
                     for (k, kid) in kids.iter().enumerate() {
                         if let Some(leaf) = kid {
+                            poll();
                             f(base + (k << span), leaf);
                         }
                     }
@@ -795,6 +803,7 @@ fn share_leaf<S: Slot + PartialEq, const L: usize>(
     stats: &mut CopyStats,
     tally: &mut Tally,
 ) -> Option<Arc<Leaf<S, L>>> {
+    poll();
     let chunk = dense
         .get(start..)
         .map_or(&[][..], |rest| &rest[..rest.len().min(L)]);
@@ -845,6 +854,7 @@ fn report_all<S: Slot, const L: usize>(
         Branch::Leaves(kids) => {
             for (k, kid) in kids.iter().enumerate() {
                 if let Some(leaf) = kid {
+                    poll();
                     for (j, s) in leaf.slots.iter().enumerate() {
                         if !s.is_vacant() {
                             f(base + (k << span) + j, s);
@@ -890,6 +900,7 @@ fn walk_diff<S: Slot, F, const L: usize>(
                 {
                     continue;
                 }
+                poll();
                 let leaf_base = base + (k << span);
                 for j in 0..L {
                     let sa = la.map(|l| &l.slots[j]).filter(|s| !s.is_vacant());
@@ -943,6 +954,7 @@ impl<'a, S: Slot, const L: usize> Iterator for Iter<'a, S, L> {
                 }
                 Branch::Leaves(kids) => {
                     if let Some(leaf) = kids[k].as_deref() {
+                        poll();
                         self.leaf = Some((leaf, 0, child_base));
                     }
                 }

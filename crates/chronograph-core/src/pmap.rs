@@ -7,9 +7,14 @@
 //! when they are shared with another version (`Arc::make_mut`), so a uniquely owned map is
 //! updated in place and versions share every untouched node. Keys and values should be cheap to
 //! clone (handles or `Arc`s): a copied leaf clones its entries.
+//!
+//! Iterating and building a whole map polls for a cancellation ([`crate::cancel`]) at every leaf;
+//! updates never do.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+use crate::cancel::poll;
 
 /// Entries per leaf and children per inner node.
 const MAX: usize = 32;
@@ -237,6 +242,7 @@ impl<K: Clone, V: Clone> PMap<K, V> {
         let mut level: Vec<Arc<Node<K, V>>> = Vec::new();
         let mut firsts: Vec<K> = Vec::new();
         for chunk in even_chunks(entries) {
+            poll();
             firsts.push(chunk[0].0.clone());
             level.push(Arc::new(Node::Leaf(chunk)));
         }
@@ -541,6 +547,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
                         self.stack.push((n, 1));
                         n = &inner.kids[0];
                     }
+                    poll();
                     self.stack.push((n, 0));
                 }
             }

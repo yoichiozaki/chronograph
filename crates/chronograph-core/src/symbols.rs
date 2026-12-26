@@ -13,10 +13,14 @@
 //! new one. No version can contain such a handle: versions take handles from `intern_many` only,
 //! and what the failed transaction built is gone. A caller that owns a whole lineage can also take
 //! back everything that was interned since a [`Mark`] (see `savepoint`).
+//!
+//! Many identifiers are looked up and interned in batches, each under a lock of its own. In between,
+//! a cancellation ([`crate::cancel`]) can end the work, and never while a lock is held.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use crate::cancel;
 use crate::error::{Error, Result};
 
 pub(crate) type Handle = u32;
@@ -27,6 +31,9 @@ pub(crate) const MAX_HANDLES: usize = u32::MAX as usize;
 
 const CHUNK_BITS: u32 = 12;
 const CHUNK: usize = 1 << CHUNK_BITS;
+
+/// The most identifiers that are looked up or interned under one lock.
+const BATCH: usize = 1 << 14;
 
 type Chunk = Arc<[OnceLock<Arc<str>>]>;
 
@@ -128,11 +135,16 @@ impl SymbolTable {
         read(&self.index).handles.get(name).copied()
     }
 
-    /// [`SymbolTable::lookup`] for many names under one read lock. The names are resolved
-    /// `&str`s, so no caller code runs while the lock is held.
+    /// [`SymbolTable::lookup`] for many names. They are resolved `&str`s, so no caller code runs
+    /// while the lock is held.
     pub(crate) fn lookup_many(&self, names: &[&str]) -> Vec<Option<Handle>> {
-        let handles = &read(&self.index).handles;
-        names.iter().map(|&n| handles.get(n).copied()).collect()
+        let mut out = Vec::with_capacity(names.len());
+        for batch in names.chunks(BATCH) {
+            cancel::poll_by(batch.len());
+            let handles = &read(&self.index).handles;
+            out.extend(batch.iter().map(|&n| handles.get(n).copied()));
+        }
+        out
     }
 
     /// Number of interned identifiers.
@@ -188,13 +200,19 @@ impl SymbolTable {
         positions: Option<HashMap<Arc<str>, Handle>>,
     ) -> bool {
         debug_assert!(names.is_sorted_by(|a, b| a < b) && names.len() <= MAX_HANDLES);
+        if read(&self.index).next > 0 {
+            return false;
+        }
+        let positions = positions.unwrap_or_else(|| {
+            let entries = names.iter().cloned().zip(0..);
+            entries.inspect(|_| cancel::poll()).collect()
+        });
         let mut index = write(&self.index);
         if index.next > 0 {
             return false;
         }
         index.next = names.len();
-        index.handles =
-            positions.unwrap_or_else(|| names.iter().cloned().zip(0..).collect::<HashMap<_, _>>());
+        index.handles = positions;
         debug_assert_eq!(index.handles.len(), names.len());
         if index.handles.capacity() > 3 * names.len() {
             index.handles.shrink_to_fit();
@@ -250,12 +268,28 @@ impl SymbolTable {
         names: &[N],
         mut claims: Option<&mut Claims>,
     ) -> Result<Vec<Handle>> {
-        let mut index = write(&self.index);
-        let index = &mut *index;
-        if index.handles.is_empty() {
-            index.handles.reserve(names.len());
+        {
+            let mut index = write(&self.index);
+            if index.handles.is_empty() {
+                index.handles.reserve(names.len());
+            }
         }
         let mut out = Vec::with_capacity(names.len());
+        for batch in names.chunks(BATCH) {
+            cancel::poll_by(batch.len());
+            self.intern_batch(batch, claims.as_deref_mut(), &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn intern_batch<N: Name>(
+        &self,
+        names: &[N],
+        mut claims: Option<&mut Claims>,
+        out: &mut Vec<Handle>,
+    ) -> Result<()> {
+        let mut index = write(&self.index);
+        let index = &mut *index;
         let mut ranks = None;
         let mut dir: Option<Arc<Vec<Chunk>>> = None;
         for name in names {
@@ -295,7 +329,7 @@ impl SymbolTable {
             }
             out.push(h);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Ends a successful transaction: its identifiers are interned for good.
@@ -426,7 +460,7 @@ fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]>
     let mut added: Vec<Handle> = (ranks.len() as Handle..needed as Handle)
         .filter(|&h| names.is_named(h))
         .collect();
-    added.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
+    cancel::sort_by(&mut added, |&a, &b| names.get(a).cmp(names.get(b)));
     let mut out = vec![UNRANKED; needed];
     let mut rank = 0;
     let mut place = |h: Handle| {
@@ -435,6 +469,7 @@ fn extended_ranks(ranks: &[u32], needed: usize, names: &NamesView) -> Arc<[u32]>
     };
     let mut rest = &known[..];
     for h in added {
+        cancel::poll();
         let smaller = rest.partition_point(|&k| names.get(k) < names.get(h));
         rest[..smaller].iter().copied().for_each(&mut place);
         rest = &rest[smaller..];

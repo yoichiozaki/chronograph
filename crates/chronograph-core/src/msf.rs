@@ -45,6 +45,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 
+use crate::cancel::{self, Ticker};
 use crate::diff::compose;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -462,6 +463,7 @@ impl Cx {
     /// Counts `scanned` adjacency entries and `steps` link reads or writes, unless that would
     /// exceed the budget.
     fn charge(&mut self, scanned: u64, steps: u64) -> Step<()> {
+        cancel::poll();
         let s = &mut self.stats;
         if s.scanned_edges + s.tree_steps + scanned + steps > self.budget {
             return Err(OverBudget);
@@ -681,7 +683,9 @@ impl SpanningForest {
         let n = state.bound;
         let ranks = snapshot.node_ranks();
         let mut sorted: Vec<(u64, u32, u32, Handle, Handle)> = Vec::with_capacity(state.edge_count);
+        let ticker = Ticker::new();
         for (h, _) in state.nodes.iter() {
+            ticker.tick();
             let u = h as Handle;
             let adj = state.out(u);
             stats.scanned_edges += adj.len() as u64;
@@ -692,7 +696,7 @@ impl SpanningForest {
                 }
             }
         }
-        sorted.sort_unstable();
+        cancel::sort(&mut sorted);
         let mut dsu: Vec<Handle> = (0..n as Handle).collect();
         fn root(dsu: &mut [Handle], mut x: Handle) -> Handle {
             while dsu[x as usize] != x {
@@ -705,6 +709,7 @@ impl SpanningForest {
         let mut forest: Vec<(Handle, Handle, u64)> = Vec::new();
         let mut total = 0u128;
         for (w, _, _, u, v) in sorted {
+            ticker.tick();
             let (ru, rv) = (root(&mut dsu, u), root(&mut dsu, v));
             if ru != rv {
                 dsu[ru as usize] = rv;
@@ -740,6 +745,7 @@ impl SpanningForest {
             mark[s as usize] = true;
             let mut i = 0;
             while let Some(&x) = order.get(i) {
+                ticker.tick();
                 i += 1;
                 for &(y, _) in tree(x) {
                     if !mark[y as usize] {

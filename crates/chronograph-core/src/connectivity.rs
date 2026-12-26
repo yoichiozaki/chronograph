@@ -32,6 +32,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
@@ -267,7 +268,9 @@ pub(crate) fn meet<'a>(
         queue: VecDeque::from([end]),
         read: 0,
     });
+    let ticker = Ticker::new();
     loop {
+        ticker.tick();
         let mut after = [0; 2];
         for (i, side) in sides.iter().enumerate() {
             let Some(&x) = side.queue.front() else {
@@ -337,6 +340,7 @@ impl Components {
         let mut dense = vec![DsuEntry::vacant(); state.bound];
         let mut count = 0usize;
         let mut queue = VecDeque::new();
+        let ticker = Ticker::new();
         for (h, _) in state.nodes.iter() {
             let root = h as Handle;
             if !dense[h].is_vacant() {
@@ -350,6 +354,7 @@ impl Components {
             let mut size = 1u32;
             queue.push_back(root);
             while let Some(x) = queue.pop_front() {
+                ticker.tick();
                 stats.scanned_edges += for_each_neighbor(state, directed, x, |y| {
                     let slot = &mut dense[y as usize];
                     if slot.is_vacant() {
@@ -533,18 +538,22 @@ impl Components {
         let mut count = self.inner.count;
         let mut copies = CopyStats::default();
         let names = target.names();
+        let ticker = Ticker::new();
         for &h in removed {
+            ticker.tick();
             // An isolated node is the root of its own singleton set; nothing points to it.
             dsu.set(h as usize, DsuEntry::vacant(), &mut copies);
             count -= 1;
             stats.removed_nodes += 1;
         }
         for &h in added {
+            ticker.tick();
             dsu.set(h as usize, DsuEntry { parent: h, size: 1 }, &mut copies);
             count += 1;
             stats.added_nodes += 1;
         }
         for (u, v) in unions {
+            ticker.tick();
             let ru = find(&dsu, u, &mut stats.find_steps);
             let rv = find(&dsu, v, &mut stats.find_steps);
             if ru == rv {
@@ -656,7 +665,9 @@ impl Components {
         let state = self.inner.snapshot.state();
         let mut groups: std::collections::HashMap<Handle, Vec<Arc<str>>> =
             std::collections::HashMap::new();
+        let ticker = Ticker::new();
         for (h, _) in self.inner.dsu.iter() {
+            ticker.tick();
             let h = h as Handle;
             if state.contains(h) {
                 let root = find(&self.inner.dsu, h, &mut 0);

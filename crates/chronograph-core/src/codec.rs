@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use crate::attrs::{Attrs, MAX_VALUE_DEPTH, Value};
 use crate::bulk::{Content, Edge};
+use crate::cancel::{self, poll};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::version::Lineage;
@@ -85,8 +86,11 @@ static CRC_TABLE: [u32; 256] = crc_table();
 /// CRC-32 (IEEE 802.3, reflected, polynomial `0xEDB88320`).
 pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut c = u32::MAX;
-    for &b in data {
-        c = CRC_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+    for part in data.chunks(1 << 16) {
+        cancel::poll_by(part.len());
+        for &b in part {
+            c = CRC_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+        }
     }
     !c
 }
@@ -161,6 +165,7 @@ pub(crate) fn encode_attribute_sections(snapshot: &Snapshot, out: &mut Vec<u8>) 
     let with = nodes.iter().filter(|(_, a)| !a.is_empty()).count();
     put_varint(out, with as u64);
     for (i, (_, attrs)) in nodes.iter().enumerate() {
+        poll();
         if !attrs.is_empty() {
             put_varint(out, i as u64);
             put_attrs(out, attrs);
@@ -170,6 +175,7 @@ pub(crate) fn encode_attribute_sections(snapshot: &Snapshot, out: &mut Vec<u8>) 
     let with = edges.iter().filter(|e| !e.3.is_empty()).count();
     put_varint(out, with as u64);
     for (i, (.., attrs)) in edges.iter().enumerate() {
+        poll();
         if !attrs.is_empty() {
             put_varint(out, i as u64);
             put_attrs(out, attrs);
@@ -217,6 +223,7 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     }
     put_varint(&mut out, nodes.len() as u64);
     for n in &nodes {
+        poll();
         put_bytes(&mut out, n.as_bytes());
     }
     let index = |id: &Arc<str>| -> u64 {
@@ -226,6 +233,7 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     };
     put_varint(&mut out, edges.len() as u64);
     for (u, v, w) in &edges {
+        poll();
         put_varint(&mut out, index(u));
         put_varint(&mut out, index(v));
         put_varint(&mut out, *w);
@@ -450,6 +458,7 @@ impl<'a> Reader<'a> {
         self.recent = vec![None; k.min(RECENT_MAPS)];
         let mut out: Vec<(usize, Arc<Attrs>)> = Vec::with_capacity(k);
         for _ in 0..k {
+            poll();
             let i = self.varint(what)?;
             if i >= limit as u64 {
                 return Err(invalid(format!("{what} refers to an index out of range")));
@@ -523,6 +532,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     }
     let mut nodes: Vec<Arc<str>> = Vec::with_capacity(n);
     for _ in 0..n {
+        poll();
         let id = r.text("node ID")?;
         if id.is_empty() {
             return Err(invalid("node IDs must be non-empty"));
@@ -540,6 +550,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     let mut edges: Vec<Edge> = Vec::with_capacity(m);
     let mut previous: Option<(u64, u64)> = None;
     for _ in 0..m {
+        poll();
         let u = r.varint("edge tail")?;
         let v = r.varint("edge head")?;
         let w = r.varint("edge weight")?;

@@ -3,13 +3,19 @@
 //! Work items are split into at most [`CHUNKS`] contiguous chunks and each chunk's result is
 //! computed sequentially, so combining chunk results in chunk order gives the same floating
 //! point result on every machine, whatever the number of threads. Threads come from
-//! [`std::thread::scope`]; if none can be spawned the calling thread does all the work.
+//! [`std::thread::scope`]; if none can be spawned the calling thread does all the work. They stop
+//! with it when it is cancelled ([`crate::cancel`]), and all have ended when a call returns or
+//! unwinds.
 //! The environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once per
 //! process) caps the number of threads; otherwise the available parallelism is the cap.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread::Thread;
+use std::time::Duration;
+
+use crate::cancel;
 
 /// Number of chunks results are combined from (fixed, for determinism).
 pub(crate) const CHUNKS: usize = 16;
@@ -19,6 +25,10 @@ const PARALLEL_WORK: usize = 1 << 16;
 
 /// Environment variable that caps the number of threads.
 const THREADS_VAR: &str = "CHRONOGRAPH_NUM_THREADS";
+
+/// How often a thread that has nothing left to do looks whether it is cancelled, while it waits for
+/// the others.
+const WAIT: Duration = Duration::from_millis(5);
 
 /// Thread cap from a `CHRONOGRAPH_NUM_THREADS` value: a positive integer, else `None`.
 fn parse_thread_limit(value: Option<&str>) -> Option<usize> {
@@ -35,6 +45,19 @@ fn max_threads() -> usize {
                 .unwrap_or(1)
         })
     })
+}
+
+/// Tells the thread that waits, by being dropped, that a thread which helps it has ended.
+struct Helper<'a> {
+    working: &'a AtomicUsize,
+    waiting: Thread,
+}
+
+impl Drop for Helper<'_> {
+    fn drop(&mut self) {
+        self.working.fetch_sub(1, Ordering::Release);
+        self.waiting.unpark();
+    }
 }
 
 /// Runs `work(state, range)` for every chunk of `0..items` and returns the chunk results in
@@ -74,27 +97,38 @@ pub(crate) fn chunked<S, R: Send>(
     if threads <= 1 {
         run();
     } else {
+        let (tokens, working) = (cancel::inherit(), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 1..threads {
+                working.fetch_add(1, Ordering::Relaxed);
+                let helper = Helper {
+                    working: &working,
+                    waiting: std::thread::current(),
+                };
+                let help = || {
+                    let _helper = helper;
+                    tokens.run(run)
+                };
                 if std::thread::Builder::new()
-                    .spawn_scoped(scope, run)
+                    .spawn_scoped(scope, help)
                     .is_err()
                 {
                     break;
                 }
             }
             run();
+            while working.load(Ordering::Acquire) > 0 {
+                cancel::check();
+                std::thread::park_timeout(WAIT);
+            }
         });
     }
-    results
-        .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .ok()
-                .flatten()
-                .expect("every chunk produces a result")
-        })
-        .collect()
+    let results = results.into_iter().map(|slot| slot.into_inner().ok()?);
+    results.collect::<Option<Vec<R>>>().unwrap_or_else(|| {
+        // A thread was stopped before the end of its chunk, and what stopped it stops this one.
+        cancel::check();
+        unreachable!("every chunk produces a result")
+    })
 }
 
 /// Element-wise sum of equally long vectors, in order.

@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::adjacency::BucketOp;
 pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
-use crate::algorithms::frozen::Frozen;
+use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
+use crate::cancel::{self, poll};
 use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
 use crate::pvec::{CopyStats, PVec, Slot};
@@ -77,6 +78,7 @@ fn radix_sort(items: &mut Vec<(u64, usize)>) {
         if (low >> shift) & 0xFFFF == (high >> shift) & 0xFFFF {
             continue; // every key has the same digit here
         }
+        cancel::poll_by(items.len());
         let mut counts = vec![0usize; 1 << 16];
         for &(k, _) in items.iter() {
             counts[((k >> shift) & 0xFFFF) as usize] += 1;
@@ -245,8 +247,12 @@ impl GraphState {
     pub(crate) fn sorted_nodes(&self, symbols: &SymbolTable, names: &NamesView) -> Vec<Handle> {
         let mut nodes: Vec<Handle> = self.nodes.iter().map(|(h, _)| h as Handle).collect();
         match self.ranks(symbols, true) {
-            Some(ranks) => nodes.sort_unstable_by_key(|&h| ranks[h as usize]),
-            None => nodes.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
+            Some(ranks) => {
+                cancel::sort_by(&mut nodes, |&a, &b| {
+                    ranks[a as usize].cmp(&ranks[b as usize])
+                });
+            }
+            None => cancel::sort_by(&mut nodes, |&a, &b| names.get(a).cmp(names.get(b))),
         }
         nodes
     }
@@ -551,6 +557,82 @@ pub struct Graph {
     pub(crate) claims: Option<Claims>,
 }
 
+/// A running [`Graph::transaction`]: what it changed is taken back when this is dropped, however
+/// that comes about, unless it was kept.
+struct Transaction<'g> {
+    graph: &'g mut Graph,
+    /// What the workspace was before; nothing once the changes are kept.
+    before: Option<Before>,
+}
+
+struct Before {
+    state: GraphState,
+    parent: Option<Arc<VersionMeta>>,
+    pending: Option<Pending>,
+    /// The claims of the transaction around this one, if this one has claims of its own.
+    claims: Option<Option<Claims>>,
+    dirty: bool,
+    storage: StorageStats,
+    unlocked: bool,
+}
+
+impl<'g> Transaction<'g> {
+    fn begin(graph: &'g mut Graph, claims: bool) -> Transaction<'g> {
+        let before = Before {
+            state: graph.state.clone(),
+            parent: graph.parent.clone(),
+            pending: graph.pending.as_mut().map(std::mem::take),
+            claims: claims.then(|| graph.claims.replace(Claims::default())),
+            dirty: graph.dirty,
+            storage: graph.storage,
+            unlocked: graph.unlocked,
+        };
+        Transaction {
+            graph,
+            before: Some(before),
+        }
+    }
+
+    fn keep(mut self) {
+        let Some(before) = self.before.take() else {
+            return;
+        };
+        let g = &mut *self.graph;
+        if let Some(outer) = before.claims {
+            let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
+            match &mut g.claims {
+                Some(outer) => outer.absorb(claims),
+                None => g.lineage.symbols.keep(claims),
+            }
+        }
+        if let Some(mut outer) = before.pending {
+            let inner = g.pending.take().expect("edits keep the pending set");
+            outer.absorb(inner);
+            g.pending = Some(outer);
+        }
+        g.unlocked = before.unlocked;
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        let Some(before) = self.before.take() else {
+            return;
+        };
+        let g = &mut *self.graph;
+        g.state = before.state;
+        g.parent = before.parent;
+        g.pending = before.pending;
+        g.dirty = before.dirty;
+        g.storage = before.storage;
+        g.unlocked = before.unlocked;
+        if let Some(outer) = before.claims {
+            let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
+            g.lineage.symbols.release(claims);
+        }
+    }
+}
+
 impl fmt::Debug for Graph {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Graph")
@@ -713,42 +795,43 @@ impl Graph {
         self.state.clone()
     }
 
-    /// Runs `f`; if it fails, the working state, parent version, pending changes and counters are
-    /// restored to what they were before (an all-or-nothing composite edit), and the IDs that `f`
-    /// interned leave the lineage's symbol table unless another branch interned them too. The
-    /// persistent graph state is shared, not copied, and `f` records its changes into a fresh
-    /// pending set that is merged into the workspace's on success, so the cost is proportional to
-    /// the keys `f` touches, not to the pending changes accumulated before.
+    /// Runs `f`; if it fails or does not return (a panic, or [`crate::cancel`]), the working state,
+    /// parent version, pending changes and counters are restored to what they were before (an
+    /// all-or-nothing composite edit), and the IDs that `f` interned leave the lineage's symbol table
+    /// unless another branch interned them too. The persistent graph state is shared, not copied,
+    /// and `f` records its changes into a fresh pending set that is merged into the workspace's on
+    /// success, so the cost is proportional to the keys `f` touches, not to the pending changes
+    /// accumulated before.
     ///
     /// Snapshots that `f` commits must not leave a failing `f`: they may hold IDs that are taken
     /// back.
     pub(crate) fn transaction<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
-        let saved = (
-            self.state.clone(),
-            self.parent.clone(),
-            self.dirty,
-            self.storage,
-        );
-        let outer = self.pending.as_mut().map(std::mem::take);
-        let outer_claims = self.claims.replace(Claims::default());
-        let out = f(self);
-        let claims = std::mem::replace(&mut self.claims, outer_claims).unwrap_or_default();
-        if out.is_err() {
-            (self.state, self.parent, self.dirty, self.storage) = saved;
-            self.pending = outer;
-            self.lineage.symbols.release(claims);
-            return out;
-        }
-        match &mut self.claims {
-            Some(outer) => outer.absorb(claims),
-            None => self.lineage.symbols.keep(claims),
-        }
-        if let Some(mut outer) = outer {
-            let inner = self.pending.take().expect("edits keep the pending set");
-            outer.absorb(inner);
-            self.pending = Some(outer);
+        self.attempt(true, f)
+    }
+
+    /// [`Graph::transaction`], with `claims`. Without them, the IDs that a failing `f` interned stay,
+    /// which saves noting each of them.
+    pub(crate) fn attempt<T>(
+        &mut self,
+        claims: bool,
+        f: impl FnOnce(&mut Graph) -> Result<T>,
+    ) -> Result<T> {
+        let transaction = Transaction::begin(self, claims);
+        let out = f(transaction.graph);
+        if out.is_ok() {
+            transaction.keep();
         }
         out
+    }
+
+    /// Runs the edit `f`. Once it has begun it finishes, whatever is cancelled meanwhile, except in a
+    /// transaction, which undoes it.
+    pub(crate) fn edit<T>(&mut self, f: impl FnOnce(&mut Graph) -> T) -> T {
+        if self.claims.is_some() {
+            f(self)
+        } else {
+            cancel::shield(|| f(self))
+        }
     }
 
     fn resolve(&self, id: &str) -> Result<Handle> {
@@ -1025,14 +1108,21 @@ impl Graph {
         // Every ID is converted once, before the symbol table is locked (a conversion may read
         // snapshots of this lineage), and that one result is validated and interned.
         let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
+        self.edit(|g| g.insert_nodes(&ids))
+    }
+
+    /// [`Graph::add_nodes`] for a workspace that nobody else sees, or in a transaction: polls for a
+    /// cancellation, which leaves the workspace in any state.
+    pub(crate) fn insert_nodes(&mut self, ids: &[&str]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
-        let known = self.lineage.symbols.lookup_many(&ids);
+        let known = self.lineage.symbols.lookup_many(ids);
         // One pass in input order, so the first invalid ID decides the error.
         let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
         let mut fresh = 0usize;
         for (&id, h) in ids.iter().zip(&known) {
+            poll();
             if id.is_empty() {
                 return Err(Error::EmptyNodeId);
             }
@@ -1051,7 +1141,7 @@ impl Graph {
             return Err(Error::CapacityExceeded);
         }
         let symbols = &self.lineage.symbols;
-        let handles = symbols.intern_many(&ids, self.claims.as_mut())?;
+        let handles = symbols.intern_many(ids, self.claims.as_mut())?;
         // Slots a bottom-up build would cover: up to the largest new handle. Handles are
         // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
         // empty root after siblings interned many IDs); those are inserted by path copying.
@@ -1072,6 +1162,7 @@ impl Graph {
             }
         } else {
             for h in handles {
+                poll();
                 self.put_node(h);
                 self.note_node(h, false, true);
             }
@@ -1107,7 +1198,7 @@ impl Graph {
         if let Some(e) = first_error {
             return Err(e);
         }
-        self.drop_nodes(&handles);
+        self.edit(|g| g.drop_nodes(&handles));
         Ok(())
     }
 
@@ -1173,17 +1264,19 @@ impl Graph {
             .map(|(u, v)| (u.as_ref(), v.as_ref()))
             .collect();
         let resolved = self.resolve_existing_edges(&edges)?;
-        let mut keys = Vec::with_capacity(resolved.len());
-        let mut ops = Vec::with_capacity(2 * resolved.len());
-        for (hu, hv, w) in resolved {
-            let key = self.key(hu, hv);
-            push_edge_ops(&mut ops, self.lineage.directed, key, BucketOp::Remove);
-            self.note_edge(key, Some(w), None);
-            keys.push(key);
-        }
-        self.state.edge_count -= keys.len();
-        self.apply_bucket_ops(ops, &self.names_view());
-        self.drop_edge_attrs(keys);
+        self.edit(|g| {
+            let mut keys = Vec::with_capacity(resolved.len());
+            let mut ops = Vec::with_capacity(2 * resolved.len());
+            for (hu, hv, w) in resolved {
+                let key = g.key(hu, hv);
+                push_edge_ops(&mut ops, g.lineage.directed, key, BucketOp::Remove);
+                g.note_edge(key, Some(w), None);
+                keys.push(key);
+            }
+            g.state.edge_count -= keys.len();
+            g.apply_bucket_ops(ops, &g.names_view());
+            g.drop_edge_attrs(keys);
+        });
         Ok(())
     }
 
@@ -1201,11 +1294,13 @@ impl Graph {
             .map(|(u, v, _)| (u.as_ref(), v.as_ref()))
             .collect();
         let mut changes = self.resolve_existing_edges(&edges)?;
-        for (change, (_, _, weight)) in changes.iter_mut().zip(&owned) {
-            let old = std::mem::replace(&mut change.2, *weight);
-            self.note_edge(self.key(change.0, change.1), Some(old), Some(*weight));
-        }
-        self.reweigh_all(&changes);
+        self.edit(|g| {
+            for (change, (_, _, weight)) in changes.iter_mut().zip(&owned) {
+                let old = std::mem::replace(&mut change.2, *weight);
+                g.note_edge(g.key(change.0, change.1), Some(old), Some(*weight));
+            }
+            g.reweigh_all(&changes);
+        });
         Ok(())
     }
 
@@ -1231,6 +1326,7 @@ impl Graph {
         let mut resolved = Vec::new();
         let mut first_error = None;
         for (i, &(u, v)) in edges.iter().enumerate() {
+            poll();
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
@@ -1262,7 +1358,7 @@ impl Graph {
     /// yields an isolated node without attributes; removed edges are never resurrected.
     pub fn remove_node(&mut self, id: &str) -> Result<()> {
         let h = self.resolve(id)?;
-        self.drop_nodes(&[h]);
+        self.edit(|g| g.drop_nodes(&[h]));
         Ok(())
     }
 
@@ -1293,14 +1389,19 @@ impl Graph {
     {
         self.require_simple()?;
         let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
-        if owned.is_empty() {
-            return Ok(());
-        }
         // Endpoints are converted once, before the symbol table is locked.
         let edges: Vec<(&str, &str, u64)> = owned
             .iter()
             .map(|(u, v, w)| (u.as_ref(), v.as_ref(), *w))
             .collect();
+        self.edit(|g| g.insert_named_edges(&edges))
+    }
+
+    /// [`Graph::add_edges`] under the conditions of [`Graph::insert_nodes`].
+    pub(crate) fn insert_named_edges(&mut self, edges: &[(&str, &str, u64)]) -> Result<()> {
+        if edges.is_empty() {
+            return Ok(());
+        }
         let names = self.lineage.symbols.view();
         let ends: Vec<&str> = edges.iter().flat_map(|&(u, v, _)| [u, v]).collect();
         let known = self.lineage.symbols.lookup_many(&ends);
@@ -1310,6 +1411,7 @@ impl Graph {
         let mut resolved: Vec<(Handle, Handle, u64)> = Vec::with_capacity(edges.len());
         let mut first_error = None;
         for (i, &(u, v, w)) in edges.iter().enumerate() {
+            poll();
             let (Some(hu), Some(hv)) = (present(&known[2 * i]), present(&known[2 * i + 1])) else {
                 let missing = if present(&known[2 * i]).is_none() {
                     u
@@ -1349,6 +1451,7 @@ impl Graph {
         self.apply_links(&plan, &order, names);
         self.state.edge_count += edges.len();
         for &(hu, hv, w) in edges {
+            poll();
             self.state.weight_bound = self.state.weight_bound.max(w);
             let key = self.key(hu, hv);
             self.note_edge(key, None, Some(w));
@@ -1377,6 +1480,7 @@ impl Graph {
         let directed = self.lineage.directed;
         let mut entries: Vec<(Handle, bool, Adj)> = Vec::with_capacity(edges.len() * 2);
         for &(u, v, w) in edges {
+            poll();
             entries.push((u, false, Adj::new(v, w)));
             if directed {
                 entries.push((v, true, Adj::new(u, w)));
@@ -1398,11 +1502,13 @@ impl Graph {
                 let mut next = starts.clone();
                 let mut sorted = vec![(0, false, Adj::new(0, 0)); entries.len()];
                 for e in entries {
+                    poll();
                     let s = slot(e.0, e.1);
                     sorted[next[s]] = e;
                     next[s] += 1;
                 }
                 for s in 0..starts.len() - 1 {
+                    poll();
                     if starts[s + 1] - starts[s] > 1 {
                         sorted[starts[s]..starts[s + 1]]
                             .sort_unstable_by_key(|e| ranks[e.2.node as usize]);
@@ -1445,6 +1551,7 @@ impl Graph {
         };
         let mut ops = Vec::new();
         for group in plan.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            poll();
             let incoming = group[0].1;
             self.update_entry(group[0].0, |e, st| {
                 let b = if incoming { &mut e.inc } else { &mut e.out };
@@ -2198,7 +2305,7 @@ pub(crate) struct SnapshotInner {
     /// Content digest, computed on first request.
     digest: OnceLock<[u8; 32]>,
     /// Dense adjacency for the algorithm library, built on first use.
-    frozen: OnceLock<Arc<Frozen>>,
+    frozen: OnceLock<Arc<Rows>>,
     /// How many adjacency lists queries have read without it.
     lists_read: AtomicU64,
     /// The SPARQL index of edge keys and annotations, built on first use.
@@ -2233,16 +2340,17 @@ impl Snapshot {
 
     /// Dense adjacency in ID order for the algorithm library, built in `O(n log n + m)` on first
     /// use and kept until the snapshot is dropped.
-    pub(crate) fn frozen(&self) -> Arc<Frozen> {
-        self.inner
+    pub(crate) fn frozen(&self) -> Frozen {
+        let rows = self
+            .inner
             .frozen
-            .get_or_init(|| Arc::new(Frozen::build(self)))
-            .clone()
+            .get_or_init(|| Arc::new(Rows::build(self)));
+        Frozen::from(rows.clone())
     }
 
     /// The dense adjacency, if something has built it.
-    pub(crate) fn frozen_if_built(&self) -> Option<Arc<Frozen>> {
-        self.inner.frozen.get().cloned()
+    pub(crate) fn frozen_if_built(&self) -> Option<Frozen> {
+        self.inner.frozen.get().cloned().map(Frozen::from)
     }
 
     /// How many adjacency lists queries have read of this version without its dense adjacency.
@@ -2482,11 +2590,13 @@ impl Snapshot {
             let nodes = self.nodes();
             h.update(&(nodes.len() as u64).to_le_bytes());
             for n in &nodes {
+                poll();
                 put(&mut h, n.as_bytes());
             }
             let edges = self.edges();
             h.update(&(edges.len() as u64).to_le_bytes());
             for (u, v, w) in &edges {
+                poll();
                 put(&mut h, u.as_bytes());
                 put(&mut h, v.as_bytes());
                 h.update(&w.to_le_bytes());
@@ -2582,6 +2692,7 @@ impl Snapshot {
         self.sorted_handles(&names)
             .into_iter()
             .map(|h| {
+                poll();
                 let attrs = state.node_attr_map(h).cloned().unwrap_or_else(empty_attrs);
                 (names.arc(h), attrs)
             })
@@ -2595,6 +2706,7 @@ impl Snapshot {
         let state = &self.inner.state;
         let mut out = Vec::with_capacity(self.edge_count());
         for h in self.sorted_handles(&names) {
+            poll();
             let hn = names.get(h);
             for a in state.out(h) {
                 if self.is_directed() || hn <= names.get(a.node) {
@@ -2774,7 +2886,7 @@ impl Snapshot {
             .iter()
             .map(|(h, _)| names.arc(h as Handle))
             .collect();
-        out.sort_unstable();
+        cancel::sort(&mut out);
         out
     }
 
@@ -2788,7 +2900,7 @@ impl Snapshot {
             .iter()
             .map(|(h, _)| h as Handle)
             .collect();
-        hs.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
+        cancel::sort_by(&mut hs, |&a, &b| names.get(a).cmp(names.get(b)));
         hs
     }
 
@@ -2798,6 +2910,7 @@ impl Snapshot {
         let names = self.names();
         let mut out = Vec::with_capacity(self.edge_count());
         for h in self.sorted_handles(&names) {
+            poll();
             let hn = names.get(h);
             for a in self.inner.state.out(h) {
                 if self.is_directed() || hn <= names.get(a.node) {

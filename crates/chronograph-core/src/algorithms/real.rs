@@ -26,7 +26,6 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::Arc;
 
 use super::fixed::{Exact, Scale, with_exact};
 use super::frozen::{Frozen, NONE};
@@ -630,7 +629,7 @@ fn checked_dijkstra(
     weight: &str,
     cutoff: Option<f64>,
     target: Option<&str>,
-) -> Result<(Arc<Frozen>, Tree)> {
+) -> Result<(Frozen, Tree)> {
     check_cutoff(cutoff)?;
     let g = snapshot.frozen();
     let starts = g.indexes(sources)?;
@@ -642,11 +641,7 @@ fn checked_dijkstra(
 }
 
 /// Bellman–Ford tree from `source` (`NegativeCycle` if a negative cycle is reachable from it).
-fn checked_bellman_ford(
-    snapshot: &Snapshot,
-    source: &str,
-    weight: &str,
-) -> Result<(Arc<Frozen>, Tree)> {
+fn checked_bellman_ford(snapshot: &Snapshot, source: &str, weight: &str) -> Result<(Frozen, Tree)> {
     let g = snapshot.frozen();
     let s = g.index(source)?;
     let costs = Costs::of(snapshot, &g, weight)?;

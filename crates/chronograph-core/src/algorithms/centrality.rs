@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use super::frozen::{Frozen, NONE};
+use super::frozen::{Frozen, NONE, Rows};
 use super::parallel::{chunked, map_items, sum_parts};
 use super::rng::Rng;
 use super::search::{INF, search, step};
@@ -17,6 +17,7 @@ use super::{
     EdgeMap, NodeMap, check_positive, require_directed, require_nodes, require_undirected, to_edge,
     to_ids, to_map,
 };
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -53,7 +54,7 @@ pub fn out_degree_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
 /// Distances *to* every node from the nodes that reach it, one search per node in parallel;
 /// `f(distances)` turns each node's distance vector into its score.
 fn per_target<T: Send>(g: &Frozen, weighted: bool, f: impl Fn(&[u128]) -> T + Sync) -> Vec<T> {
-    let n = g.n();
+    let (n, g) = (g.n(), g.rows());
     map_items(
         n,
         n * (n + g.entries()),
@@ -108,7 +109,7 @@ pub fn harmonic_centrality(snapshot: &Snapshot, weighted: bool) -> NodeMap<f64> 
 
 /// Reusable state of Brandes' single-source path counting and dependency accumulation.
 struct Brandes<'g> {
-    g: &'g Frozen,
+    g: &'g Rows,
     weighted: bool,
     dist: Vec<u128>,
     sigma: Vec<f64>,
@@ -220,7 +221,7 @@ impl Count {
 }
 
 impl<'g> Brandes<'g> {
-    fn new(g: &'g Frozen, weighted: bool) -> Self {
+    fn new(g: &'g Rows, weighted: bool) -> Self {
         let n = g.n();
         Brandes {
             g,
@@ -319,6 +320,7 @@ impl<'g> Brandes<'g> {
         let mut stack: Vec<u32> = Vec::new();
         let mut calls: Vec<(u32, u32)> = Vec::new();
         let (mut next_index, mut next_comp) = (0u32, 0u32);
+        let ticker = Ticker::new();
         for i in 0..self.order.len() {
             let root = self.order[i] as usize;
             if index[root] != NONE {
@@ -331,6 +333,7 @@ impl<'g> Brandes<'g> {
             on_stack[root] = true;
             calls.push((root as u32, 0));
             while let Some(&mut (x, ref mut k)) = calls.last_mut() {
+                ticker.tick();
                 let x = x as usize;
                 let (to, ws) = (self.g.out(x), self.g.out_w(x));
                 if (*k as usize) < to.len() {
@@ -371,6 +374,7 @@ impl<'g> Brandes<'g> {
         // Kahn's algorithm over the counting arcs; the source is the only node without one.
         let mut indegree = vec![0u32; n];
         for &x in &self.order {
+            ticker.tick();
             let x = x as usize;
             for (&y, &w) in self.g.out(x).iter().zip(self.g.out_w(x)) {
                 if self.counts(x, y as usize, w) {
@@ -381,6 +385,7 @@ impl<'g> Brandes<'g> {
         self.topo.clear();
         let mut ready = BinaryHeap::from([Reverse(self.pos[self.source])]);
         while let Some(Reverse(p)) = ready.pop() {
+            ticker.tick();
             let x = self.order[p as usize] as usize;
             self.topo.push(x as u32);
             for (&y, &w) in self.g.out(x).iter().zip(self.g.out_w(x)) {
@@ -445,11 +450,13 @@ impl<'g> Brandes<'g> {
         self.order.clear();
         self.dist[s] = 0;
         self.sigma[s] = 1.0;
+        let ticker = Ticker::new();
         if !self.weighted {
             self.pos[s] = 0;
             self.order.push(s as u32);
             let mut head = 0;
             while head < self.order.len() {
+                ticker.tick();
                 let x = self.order[head] as usize;
                 head += 1;
                 let next = self.dist[x] + 1;
@@ -469,6 +476,7 @@ impl<'g> Brandes<'g> {
         }
         self.heap.push(Reverse((0, s as u32)));
         while let Some(Reverse((d, x))) = self.heap.pop() {
+            ticker.tick();
             let x = x as usize;
             if d > self.dist[x] || self.pos[x] != NONE {
                 continue;
@@ -495,7 +503,9 @@ impl<'g> Brandes<'g> {
     /// every counting arc with the dependency `c` it carries.
     fn accumulate(&mut self, plus: impl Fn(usize) -> f64, mut arc: impl FnMut(usize, f64)) {
         let directed = self.g.directed;
+        let ticker = Ticker::new();
         for i in (0..self.order.len()).rev() {
+            ticker.tick();
             let w = self.sequence()[i] as usize;
             let total = plus(w) + self.delta[w];
             let coeff = total / self.sigma[w];
@@ -525,7 +535,7 @@ impl<'g> Brandes<'g> {
 
 /// Raw (unscaled) node betweenness from the given sources.
 fn node_betweenness(g: &Frozen, weighted: bool, sources: &[usize], endpoints: bool) -> Vec<f64> {
-    let n = g.n();
+    let (n, g) = (g.n(), g.rows());
     let parts = chunked(
         sources.len(),
         sources.len() * (n + g.entries()),
@@ -678,10 +688,11 @@ pub fn betweenness_centrality_subset(
     for t in g.indexes(targets)? {
         is_target[t] = true;
     }
+    let rows = g.rows();
     let parts = chunked(
         sources.len(),
         sources.len() * (n + g.entries()),
-        || Brandes::new(&g, weighted),
+        || Brandes::new(rows, weighted),
         |b, range| {
             let mut bc = vec![0.0; n];
             for &s in &sources[range] {
@@ -723,11 +734,11 @@ pub fn edge_betweenness_centrality(
 ) -> EdgeMap<f64> {
     let g = snapshot.frozen();
     let n = g.n();
-    let entries = g.entries();
+    let (entries, rows) = (g.entries(), g.rows());
     let parts = chunked(
         n,
         n * (n + entries),
-        || Brandes::new(&g, weighted),
+        || Brandes::new(rows, weighted),
         |b, range| {
             let mut eb = vec![0.0; entries];
             for s in range {
@@ -764,8 +775,10 @@ pub fn edge_betweenness_centrality(
 
 /// In-neighbor sums `sum_u x[u] * w(u, v)` (incident neighbors if undirected), with weights
 /// as strengths or 1.
-fn in_products(g: &Frozen, x: &[f64], weighted: bool, out: &mut [f64]) {
+fn in_products(g: &Rows, x: &[f64], weighted: bool, out: &mut [f64]) {
+    let ticker = Ticker::new();
     for (v, o) in out.iter_mut().enumerate() {
+        ticker.tick();
         let (from, ws) = g.adj(v, g.directed);
         *o = from
             .iter()

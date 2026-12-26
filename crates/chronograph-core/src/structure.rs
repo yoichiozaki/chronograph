@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -85,6 +86,7 @@ pub(crate) fn tarjan(
     let mut out = Vec::new();
     // Call frames: (vertex, position of the next neighbor to visit).
     let mut frames: Vec<(Handle, usize)> = Vec::new();
+    let ticker = Ticker::new();
     for root in roots {
         if marks.index(root) != UNVISITED {
             continue;
@@ -94,6 +96,7 @@ pub(crate) fn tarjan(
         next_index += 1;
         stack.push(root);
         while let Some(&mut (v, ref mut pos)) = frames.last_mut() {
+            ticker.tick();
             let adj = state.out(v);
             if let Some(a) = adj.get(*pos) {
                 *pos += 1;
@@ -195,7 +198,9 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     let ranks = snapshot.node_ranks();
     let mut indegree = vec![0usize; state.bound];
     let mut heap = BinaryHeap::new();
+    let ticker = Ticker::new();
     for (h, _) in state.nodes.iter() {
+        ticker.tick();
         indegree[h] = state.inc(h as Handle).len();
         if indegree[h] == 0 {
             heap.push(Reverse((ranks[h], h as Handle)));
@@ -203,6 +208,7 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     }
     let mut order = Vec::with_capacity(state.node_count());
     while let Some(Reverse((_, x))) = heap.pop() {
+        ticker.tick();
         order.push(x);
         for a in state.out(x) {
             let d = &mut indegree[a.node as usize];
@@ -228,6 +234,7 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     let mut walk = Vec::new();
     let mut x = start;
     while position[x as usize] == NO_HANDLE {
+        ticker.tick();
         position[x as usize] = walk.len() as Handle;
         walk.push(x);
         x = state
@@ -271,7 +278,9 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     let names = snapshot.names();
     let ranks = snapshot.node_ranks();
     let mut edges: Vec<(u64, u32, u32, Handle, Handle)> = Vec::with_capacity(state.edge_count);
+    let ticker = Ticker::new();
     for (h, _) in state.nodes.iter() {
+        ticker.tick();
         let u = h as Handle;
         for a in state.out(u) {
             let (ru, rv) = (ranks[u as usize], ranks[a.node as usize]);
@@ -280,7 +289,7 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
             }
         }
     }
-    edges.sort_unstable();
+    cancel::sort(&mut edges);
     let mut parent: Vec<Handle> = (0..state.bound as Handle).collect();
     fn root(parent: &mut [Handle], mut x: Handle) -> Handle {
         while parent[x as usize] != x {
@@ -292,13 +301,14 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     }
     let mut forest = Vec::new();
     for (w, _, _, u, v) in edges {
+        ticker.tick();
         let (ru, rv) = (root(&mut parent, u), root(&mut parent, v));
         if ru != rv {
             parent[ru as usize] = rv;
             forest.push((names.arc(u), names.arc(v), w));
         }
     }
-    forest.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    cancel::sort_by(&mut forest, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     Ok(forest)
 }
 
@@ -315,6 +325,7 @@ fn low_links(snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
     let mut time = 0u32;
     // Frames: (vertex, DFS parent, position of the next neighbor).
     let mut frames: Vec<(Handle, Handle, usize)> = Vec::new();
+    let ticker = Ticker::new();
     for (root, _) in state.nodes.iter() {
         let root = root as Handle;
         if disc[root as usize] != UNVISITED {
@@ -326,6 +337,7 @@ fn low_links(snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
         let mut root_children = 0;
         frames.push((root, NO_HANDLE, 0));
         while let Some(&mut (v, parent, ref mut pos)) = frames.last_mut() {
+            ticker.tick();
             let adj = state.out(v);
             if let Some(a) = adj.get(*pos) {
                 *pos += 1;
@@ -454,7 +466,9 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
     vertex.push(r);
     parent.push(0);
     let mut frames: Vec<(Handle, usize)> = vec![(r, 0)];
+    let ticker = Ticker::new();
     while let Some(&mut (v, ref mut pos)) = frames.last_mut() {
+        ticker.tick();
         let adj = state.out(v);
         if let Some(a) = adj.get(*pos) {
             *pos += 1;
@@ -496,6 +510,7 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
         label[v as usize]
     };
     for w in (2..=n).rev() {
+        ticker.tick();
         let h = vertex[w];
         let preds = if directed { state.inc(h) } else { state.out(h) };
         for a in preds {

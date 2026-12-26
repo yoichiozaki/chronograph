@@ -307,10 +307,10 @@ impl Graph {
 
     /// Runs `f` all-or-nothing with the projected edges of a multigraph unlocked.
     pub(crate) fn unlocked<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
-        let was = std::mem::replace(&mut self.unlocked, true);
-        let out = self.transaction(f);
-        self.unlocked = was;
-        out
+        self.transaction(|g| {
+            g.unlocked = true;
+            f(g)
+        })
     }
 
     /// The records of the parallel edges between `u` and `v` (`NodeNotFound` for a missing
@@ -483,7 +483,7 @@ impl Graph {
                 pair.add(keys[i].clone(), value);
             }
         }
-        self.apply_pairs(pairs, &names);
+        self.edit(|g| g.apply_pairs(pairs, &names));
         Ok(keys)
     }
 

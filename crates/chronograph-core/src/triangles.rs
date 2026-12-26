@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel::{self, Ticker};
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -144,6 +145,7 @@ fn common_neighbors(
     v: Handle,
     scanned: &mut u64,
 ) -> Vec<Handle> {
+    cancel::poll();
     let (small, large) = if state.out(u).len() <= state.out(v).len() {
         (u, v)
     } else {
@@ -188,6 +190,7 @@ impl Triangles {
         let mut start = Vec::with_capacity(n + 1);
         let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
         for h in 0..n as Handle {
+            cancel::poll();
             start.push(forward.len());
             let adj = state.out(h);
             stats.scanned_edges += adj.len() as u64;
@@ -198,6 +201,7 @@ impl Triangles {
         let mut count = vec![0u64; n];
         let mut stamp = vec![u32::MAX; n];
         let mut total = 0u64;
+        let ticker = Ticker::new();
         // Each triangle u < v < x is found once, from u: x is a forward neighbor of both u and
         // v. Only forward lists are intersected, at most √(2m) entries each.
         for (u, _) in state.nodes.iter() {
@@ -206,6 +210,7 @@ impl Triangles {
                 stamp[v as usize] = u;
             }
             for &v in fwd(u) {
+                ticker.tick();
                 let next = fwd(v);
                 stats.scanned_edges += next.len() as u64;
                 for &x in next {
