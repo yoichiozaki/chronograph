@@ -71,15 +71,24 @@ struct Scopes {
     looked: Option<Instant>,
 }
 
-/// A call of `run`.
+/// A token that holds for a call of `run`.
 struct Scope {
     token: CancelToken,
+    /// If the answer to this is no, the token (which nobody else has) is cancelled: also for the
+    /// threads that help this one, which do not ask.
     question: Option<Question>,
     /// When to ask it (again).
     due: Option<Instant>,
-    /// If there is a question, cancelled once the answer was no: also for the threads that help
-    /// this one, which do not ask.
-    halt: Option<CancelToken>,
+}
+
+impl Scope {
+    fn new(token: CancelToken, question: Option<Question>) -> Scope {
+        Scope {
+            token,
+            question,
+            due: None,
+        }
+    }
 }
 
 /// What unwinds the stack up to the scope that has to stop.
@@ -90,37 +99,36 @@ struct Stop {
 }
 
 pub(super) fn run<T>(
-    token: &CancelToken,
+    tokens: &[CancelToken],
     question: Option<Question>,
     f: impl FnOnce() -> T,
 ) -> Result<T> {
-    /// Leaves the scope, also with a panic.
-    struct Entered;
+    /// Leaves the scopes from this one on, also with a panic.
+    struct Entered(usize);
     impl Drop for Entered {
         fn drop(&mut self) {
-            SCOPES.with_borrow_mut(|scopes| scopes.open.pop());
+            // (What belongs to a question is dropped after the borrow: it may do anything.)
+            let left = SCOPES.with_borrow_mut(|scopes| scopes.open.split_off(self.0));
             PACE.with(|pace| pace.restart(FIRST));
             OPEN.fetch_sub(1, Ordering::Relaxed);
+            drop(left);
         }
     }
     OPEN.fetch_add(1, Ordering::Relaxed);
     let depth = SCOPES.with_borrow_mut(|scopes| {
-        let halt = question.as_ref().map(|_| CancelToken::new());
-        scopes.open.push(Scope {
-            token: token.clone(),
-            question,
-            due: None,
-            halt,
-        });
+        let depth = scopes.open.len();
+        let asked = question.map(|question| Scope::new(CancelToken::new(), Some(question)));
+        let given = tokens.iter().map(|token| Scope::new(token.clone(), None));
+        scopes.open.extend(asked.into_iter().chain(given));
         scopes.looked = None;
-        scopes.open.len() - 1
+        depth
     });
     PACE.with(|pace| pace.restart(FIRST));
-    let entered = Entered;
+    let entered = Entered(depth);
     let out = catch_unwind(AssertUnwindSafe(f));
     drop(entered);
     out.map_err(|payload| match payload.downcast::<Stop>() {
-        Ok(stop) if stop.depth == depth => Error::Cancelled {
+        Ok(stop) if stop.depth >= depth => Error::Cancelled {
             timed_out: stop.timed_out,
         },
         Ok(outer) => resume_unwind(outer),
@@ -240,15 +248,14 @@ impl Drop for Aside {
     }
 }
 
-/// The tokens of a thread, for the threads that help it: those of its scopes, with what `halt` is
-/// there.
-pub(crate) struct Inherited(Vec<(CancelToken, Option<CancelToken>)>);
+/// The tokens of a thread, for the threads that help it.
+pub(crate) struct Inherited(Vec<CancelToken>);
 
 /// The tokens of this thread.
 pub(crate) fn inherit() -> Inherited {
     SCOPES.with_borrow(|scopes| {
-        let tokens = |scope: &Scope| (scope.token.clone(), scope.halt.clone());
-        Inherited(scopes.open.iter().map(tokens).collect())
+        let tokens = scopes.open.iter().map(|scope| scope.token.clone());
+        Inherited(tokens.collect())
     })
 }
 
@@ -259,13 +266,8 @@ impl Inherited {
         if self.0.is_empty() {
             return Some(f());
         }
-        let scope = |(token, halt): &(CancelToken, Option<CancelToken>)| Scope {
-            token: token.clone(),
-            question: None,
-            due: None,
-            halt: halt.clone(),
-        };
-        SCOPES.with_borrow_mut(|scopes| scopes.open.extend(self.0.iter().map(scope)));
+        let scopes = self.0.iter().map(|token| Scope::new(token.clone(), None));
+        SCOPES.with_borrow_mut(|own| own.open.extend(scopes));
         PACE.with(|pace| pace.restart(FIRST));
         let out = catch_unwind(AssertUnwindSafe(f));
         SCOPES.take();
@@ -321,8 +323,7 @@ fn stop_or_ask(now: Instant) -> bool {
     let stop = SCOPES.with_borrow_mut(|scopes| {
         let mut due = false;
         for (depth, scope) in scopes.open.iter_mut().enumerate() {
-            let halted = || scope.halt.as_ref()?.stopped(|| now);
-            if let Some(timed_out) = scope.token.stopped(|| now).or_else(halted) {
+            if let Some(timed_out) = scope.token.stopped(|| now) {
                 return Err(Stop { depth, timed_out });
             }
             if let Some((pause, _)) = &scope.question {
@@ -349,10 +350,8 @@ fn ask(now: Instant) {
             continue;
         }
         let begin = Instant::now();
-        if !go_on()
-            && let Some(halt) = &scope.halt
-        {
-            halt.cancel();
+        if !go_on() {
+            scope.token.cancel();
         }
         let end = Instant::now();
         // The answers may take a twentieth of the time, unless that makes them too rare.
@@ -376,7 +375,7 @@ pub(super) mod fuse {
     /// The result of `f`, unless its poll with the number `n` (from 0) comes first and stops it.
     pub(crate) fn run_until<T>(n: usize, f: impl FnOnce() -> T) -> Option<T> {
         LEFT.set(Some(n));
-        let out = super::run(&CancelToken::new(), None, f);
+        let out = super::run(&[CancelToken::new()], None, f);
         LEFT.set(None);
         out.ok()
     }

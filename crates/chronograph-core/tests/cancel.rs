@@ -131,18 +131,26 @@ fn the_program_around_a_computation_is_asked_on_its_own_thread() {
         count.get() < 5
     };
     let begin = Instant::now();
-    let token = CancelToken::new();
-    let out = cancel::run_while(&token, millis(10), go_on, || {
+    let tokens = [CancelToken::new(), CancelToken::new()];
+    let out = cancel::run_while(&tokens, millis(10), go_on, || {
         alg::betweenness_centrality(&s, false, true, false)
     });
     assert_eq!(out, Err(CANCELLED));
-    assert!(!token.is_cancelled(), "the token itself is not cancelled");
+    assert!(!tokens.iter().any(CancelToken::is_cancelled));
     assert_eq!(asked.get(), 5);
     assert!(begin.elapsed() >= millis(50));
     assert!(begin.elapsed() < SOON, "{:?}", begin.elapsed());
     // Not asked during a short computation.
-    let out = cancel::run_while(&token, SOON, || unreachable!(), || s.nodes().len());
+    let out = cancel::run_while(&tokens, SOON, || unreachable!(), || s.nodes().len());
     assert_eq!(out, Ok(s.node_count()));
+    // Each of the tokens stops it, and of several the first one gives the error.
+    let late = [CancelToken::new(), CancelToken::with_timeout(millis(10))];
+    let scores = || alg::betweenness_centrality(&s, false, true, false);
+    let out = cancel::run_while(&late, SOON, || true, scores);
+    assert_eq!(out, Err(TIMED_OUT));
+    late[0].cancel();
+    let out = cancel::run_while(&late, SOON, || true, || unreachable!());
+    assert_eq!(out, Err::<(), _>(CANCELLED));
 }
 
 #[test]

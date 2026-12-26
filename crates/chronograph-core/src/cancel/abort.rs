@@ -4,7 +4,7 @@
 use super::{CancelToken, Question};
 use crate::error::Result;
 
-pub(super) fn run<T>(_: &CancelToken, _: Option<Question>, f: impl FnOnce() -> T) -> Result<T> {
+pub(super) fn run<T>(_: &[CancelToken], _: Option<Question>, f: impl FnOnce() -> T) -> Result<T> {
     Ok(f())
 }
 

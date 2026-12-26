@@ -166,7 +166,7 @@ mod tests {
             true
         };
         let pause = Duration::from_millis(1);
-        let out = cancel::run_while(&CancelToken::new(), pause, answer, || {
+        let out = cancel::run_while(&[], pause, answer, || {
             *once.get_or_init(|| {
                 while asked.get() == 0 {
                     cancel::poll();

@@ -208,32 +208,34 @@ impl fmt::Debug for CancelToken {
 /// `f` may hold mutable references. What the library does with them is all or nothing (see the
 /// [module documentation](self)); what `f` itself does is up to it.
 pub fn run<T>(token: &CancelToken, f: impl FnOnce() -> T) -> Result<T> {
-    before(token)?;
-    watch::run(token, None, f)
+    let tokens = std::slice::from_ref(token);
+    before(tokens)?;
+    watch::run(tokens, None, f)
 }
 
 /// [`run`] for a program that has to be asked whether the computation may go on, for example an
 /// interpreter that looks for signals or a user interface that handles events: while `f`
 /// computes, `go_on` is called on the same thread, about every `pause` (less often if it takes
-/// long itself). Once it returns `false`, the computation stops as if `token` were cancelled,
-/// which it is not.
+/// long itself). Once it returns `false`, the computation stops as if it had been cancelled by a
+/// token. It also stops for each of `tokens`, which may be none; if several are cancelled, the
+/// error is that of the first one.
 ///
 /// `go_on` may use the library: the tokens of the computation do not hold for it.
 pub fn run_while<T>(
-    token: &CancelToken,
+    tokens: &[CancelToken],
     pause: Duration,
     go_on: impl Fn() -> bool + 'static,
     f: impl FnOnce() -> T,
 ) -> Result<T> {
-    before(token)?;
-    watch::run(token, Some((pause, Box::new(go_on))), f)
+    before(tokens)?;
+    watch::run(tokens, Some((pause, Box::new(go_on))), f)
 }
 
 /// Whether to go on, and how long to wait until the next question (see [`run_while`]).
 type Question = (Duration, Box<dyn Fn() -> bool>);
 
-fn before(token: &CancelToken) -> Result<()> {
-    match token.stopped(Instant::now) {
+fn before(tokens: &[CancelToken]) -> Result<()> {
+    match tokens.iter().find_map(|token| token.stopped(Instant::now)) {
         None => Ok(()),
         Some(timed_out) => Err(Error::Cancelled { timed_out }),
     }
