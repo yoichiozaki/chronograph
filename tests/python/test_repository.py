@@ -139,11 +139,16 @@ def option(v: object) -> bytes:
     return b"\x00" if v is None else b"\x01" + value(v)
 
 
-def commit_object(s: cg.Snapshot) -> bytes:
-    """The commit object of ``s``, encoded independently from the documentation."""
+def commit_object(s: cg.Snapshot, merged: cg.Snapshot | None = None) -> bytes:
+    """The commit object of ``s``, which merged ``merged``, encoded independently from the documentation."""
     parent = s.parent()
-    out = b"CHRCOMIT" + struct.pack("<H", 1)
-    out += b"\x00" if parent is None else b"\x01" + bytes.fromhex(parent.commit_id)
+    out = b"CHRCOMIT" + struct.pack("<H", 1 if merged is None else 2)
+    if parent is None:
+        out += b"\x00"
+    elif merged is None:
+        out += b"\x01" + bytes.fromhex(parent.commit_id)
+    else:
+        out += b"\x02" + bytes.fromhex(parent.commit_id) + bytes.fromhex(merged.commit_id)
     out += text(s.message)
     out += b"\x00" if s.timestamp is None else b"\x01" + varint(zigzag(s.timestamp))
     if parent is None:
@@ -323,6 +328,143 @@ class StoreAndLoad(RepoTest):
         self.assertIn("CommitInfo(commit_id=", repr(log[0]))
         self.assertTrue(repo.is_ancestor(versions[1].commit_id, versions[4].commit_id))
         self.assertFalse(repo.is_ancestor(versions[4].commit_id, versions[1].commit_id))
+
+
+# The objects of a history, stored by a build that did not keep what a merge merged.
+OLDER_OBJECTS = {
+    "root": (
+        "15409c4819db27a47fd2089758e1ba0b209e5cad04732af4b52c238cd2d1cc3f",
+        "434852434f4d495401000004726f6f74010a2443485247524150480200060004726f6f740a020161016200010001016e030200fe8bfc62",
+    ),
+    "left": (
+        "1be462f97696f6b60100a48b7bdb67c9fe3caca2751a525e19078163a4ecb87f",
+        "434852434f4d495401000115409c4819db27a47fd2089758e1ba0b209e5cad04732af4b52c238cd2d1cc3f046c656674010e0000010161"
+        "0162030000000101610162046b696e6400010504726f6164",
+    ),
+    "inner": (  # The merge of another commit on the root into "left".
+        "dc38c5fd5f6ad5c2cc66400153a37642fbb4582ddd5d8d5b618c346914179867",
+        "434852434f4d49540100011be462f97696f6b60100a48b7bdb67c9fe3caca2751a525e19078163a4ecb87f05696e6e6572011000000000"
+        "000101620474616773000106030501780004000000000000f83f00",
+    ),
+    "third": (
+        "2713bf0cd4ff465598a906d7a075af278a9c31986498a7a83a122c4ab4c1c7ed",
+        "434852434f4d495401000115409c4819db27a47fd2089758e1ba0b209e5cad04732af4b52c238cd2d1cc3f057468697264000101630000"
+        "00000000",
+    ),
+    "outer": (  # The merge of "inner" into "third".
+        "e224f22672221c13e02859650582b28fee03c8bd09e77c85be8f51a844fa3f37",
+        "434852434f4d49540100012713bf0cd4ff465598a906d7a075af278a9c31986498a7a83a122c4ab4c1c7ed056f75746572000000010161"
+        "01620300000101620474616773000106030501780004000000000000f83f0101610162046b696e6400010504726f6164",
+    ),
+}
+
+
+class Merges(RepoTest):
+    def branches(self) -> tuple[cg.Snapshot, cg.Snapshot, cg.Snapshot]:
+        g = cg.Graph(directed=True)
+        g.add_nodes(["a", "b", "c"])
+        base = g.commit("base")
+        mine, other = base.branch(), base.branch()
+        mine.add_edge("a", "b", 1)
+        other.add_edge("b", "c", 1)
+        return base, mine.commit("ours"), other.commit("theirs")
+
+    def test_merged_commits_can_be_reverted_after_a_reload(self) -> None:
+        base, ours, theirs = self.branches()
+        merged = cg.merge(ours, theirs, "merge")
+        repo = self.repo()
+        repo.publish("main", merged, base=None)
+        with repo.serve() as server:
+            remote = cg.RemoteRepository(server.url)
+            copies = [repo.clone_to(self.root / "copy"), cg.Repository.clone_from(remote, self.root / "http")]
+        undone = cg.revert(merged, theirs.version_id)
+        self.assertEqual(undone.edges(), [("a", "b", 1)])
+        for source in (repo, *copies):
+            handle = cg.Repository(source.path)
+            tip, side = handle.checkout("main"), handle.load(theirs.commit_id)
+            self.assertTrue(same_content(cg.revert(tip, side.version_id), undone))
+            log = handle.log(tip.commit_id)
+            self.assertEqual([c.message for c in log], ["base", "ours", "theirs", "merge"])
+            root = base.commit_id
+            links = [(None, None), (root, None), (root, None), (ours.commit_id, theirs.commit_id)]
+            self.assertEqual([(c.parent, c.merged) for c in log], links)
+            self.assertIn(f"merged='{theirs.commit_id}'", repr(log[3]))
+            self.assertIn("merged=None", repr(log[2]))
+            self.assertNotEqual(log[3], handle.log(ours.commit_id)[-1])
+            self.assertTrue(handle.is_ancestor(theirs.commit_id, tip.commit_id))
+            self.assertFalse(handle.is_ancestor(theirs.commit_id, ours.commit_id))
+
+    def test_merge_ids_follow_the_documented_object_format(self) -> None:
+        merges = 0
+        for seed in range(6):
+            rng = random.Random(seed)
+            repo = self.repo(f"format-{seed}")
+            versions = history(seed, 5)
+            merged: dict[str, cg.Snapshot] = {}
+            for i in range(20):
+                a, b = rng.choice(versions), rng.choice(versions)
+                if rng.random() < 0.4:
+                    g = a.branch()
+                    g.add_node(f"n{i}", {"n": i})
+                    versions.append(g.commit(f"commit {i}"))
+                    continue
+                with contextlib.suppress(cg.MergeConflictError):
+                    versions.append(cg.merge(a, b, f"merge {i}", timestamp=rng.choice([None, 100 + i])))
+                    merged[versions[-1].version_id] = b
+            merges += len(merged)
+            for s in versions:
+                repo.store(s)
+                data = commit_object(s, merged.get(s.version_id))
+                self.assertEqual(hashlib.sha256(data).hexdigest(), s.commit_id)
+                self.assertEqual(object_file(repo, s.commit_id).read_bytes(), data)
+        self.assertGreater(merges, 30)
+
+    def test_merges_stored_by_older_builds_still_load(self) -> None:
+        repo = self.repo()
+        ids = {}
+        for message, (commit, data) in OLDER_OBJECTS.items():
+            ids[message] = commit
+            object_file(repo, commit).parent.mkdir(exist_ok=True)
+            object_file(repo, commit).write_bytes(bytes.fromhex(data))
+        repo.update_ref("main", ids["outer"], expected=None)
+        repo.update_ref("side", ids["inner"], expected=None)
+        self.assertEqual(repo.gc(min_age_seconds=0).removed, [])
+        copy = repo.clone_to(self.root / "copy")
+        for handle in (repo, copy):
+            outer, inner = handle.checkout("main"), handle.checkout("side")
+            self.assertEqual((outer.commit_id, inner.commit_id), (ids["outer"], ids["inner"]))
+            self.assertEqual((outer.timestamp, inner.timestamp), (None, 8))
+            self.assertEqual(outer.nodes(data=True), [("a", {"n": 1}), ("b", {"tags": ["x", None, 1.5]}), ("c", {})])
+            self.assertEqual(outer.edges(data=True), [("a", "b", 3, {"kind": "road"})])
+            # Nobody knows any more what the old merges brought in, but a new merge says so.
+            log = handle.log(outer.commit_id)
+            self.assertEqual([(c.message, c.merged) for c in log], [("root", None), ("third", None), ("outer", None)])
+            left = handle.load(ids["left"]).version_id
+            with self.assertRaises(cg.LineageError):
+                cg.revert(outer, left)
+            handle.publish("main", cg.merge(outer, inner, "again"), base=outer.commit_id)
+            fresh = cg.Repository(handle.path)
+            again = fresh.checkout("main")
+            self.assertEqual(
+                [c.message for c in fresh.log(again.commit_id)], ["root", "third", "outer", "left", "inner", "again"]
+            )
+            self.assertEqual(cg.revert(again, fresh.load(ids["left"]).version_id).edges(), [])
+
+    def test_a_ref_can_move_to_a_merge_of_its_commit(self) -> None:
+        _, ours, theirs = self.branches()
+        here, there = self.repo("here"), self.repo("there")
+        here.publish("main", ours, base=None)
+        there.publish("main", theirs, base=None)
+        with self.assertRaises(cg.NotFastForwardError):
+            here.push(there, "main")
+        fetched = here.load(here.fetch(there, "main"))
+        merged = here.publish("main", cg.merge(here.checkout("main"), fetched), base=ours.commit_id)
+        self.assertEqual(here.push(there, "main"), merged.commit_id)
+        # What the tip holds through a merge is not replayed on it.
+        late = theirs.branch()
+        late.add_node("late")
+        out = there.publish("main", late.commit("late"), base=theirs.commit_id)
+        self.assertEqual([c.message for c in there.log(out.commit_id)], ["base", "ours", "theirs", "", "late"])
 
 
 class Refs(RepoTest):
@@ -1252,12 +1394,14 @@ def stored(repo: cg.Repository) -> set[str]:
 def histories(repo: cg.Repository, tips: Iterable[str]) -> set[str]:
     """The commits that `tips` reach, read from the files as docs/format.md describes them."""
     found: set[str] = set()
-    for tip in tips:
-        commit: str | None = tip
-        while commit is not None and commit not in found:
+    left = list(tips)
+    while left:
+        commit = left.pop()
+        if commit not in found:
             found.add(commit)
             data = object_file(repo, commit).read_bytes()
-            commit = data[11:43].hex() if data[10] == 1 else None
+            # The kind says how many commits this one links to.
+            left += [data[at : at + 32].hex() for at in (11, 43)[: data[10]]]
     return found
 
 
@@ -1324,9 +1468,13 @@ class GarbageCollection(RepoTest):
             repo = self.repo(f"model-{seed}")
             versions = [cg.Graph().commit("root")]
             for i in range(40):
-                g = rng.choice(versions[-8:]).branch()
-                g.add_node(f"n{i}")
-                versions.append(g.commit(f"c{i}"))
+                a, b = rng.choice(versions[-8:]), rng.choice(versions[-8:])
+                if rng.random() < 0.3:
+                    versions.append(cg.merge(a, b, f"m{i}"))
+                else:
+                    g = a.branch()
+                    g.add_node(f"n{i}")
+                    versions.append(g.commit(f"c{i}"))
                 repo.store(versions[-1])
             for name in ("main", "team/a", "team/b"):
                 repo.update_ref(name, rng.choice(versions).commit_id, expected=None)

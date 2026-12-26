@@ -1227,8 +1227,9 @@ impl PySnapshot {
             .collect()
     }
 
-    /// Content-addressed ID of this version and its whole history (64 hex digits): equal in
-    /// every process for equal histories; the ID under which a Repository stores it.
+    /// Content-addressed ID of this version and its whole history (64 hex digits), which for a
+    /// merge includes that of the version it merged: equal in every process for equal histories;
+    /// the ID under which a Repository stores it.
     #[getter]
     fn commit_id(&self, py: Python<'_>) -> String {
         let snap = self.inner.clone();
@@ -2328,7 +2329,8 @@ fn diff_since_common_ancestor(
 /// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
 /// LineageError for unrelated lineages. ``timestamp`` is the merge commit's optional
 /// timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``). The merge commit
-/// records ``theirs``, so that ``revert`` can undo the commits it brought in.
+/// records ``theirs``, so that ``revert`` can undo the commits it brought in; a Repository
+/// stores that record, and the history of ``theirs``, with the commit.
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(
