@@ -552,7 +552,7 @@ Versioned knowledge graphs, live queries and exact optimization
 
 - **WebAssembly: a rejected request leaves no trace** (#395). One that failed, even at an unknown
   field, kept the node IDs that it was the first to use and its version numbers, so later requests
-  could take another path (a rebuild instead of an incremental update) and got other version IDs.
+  could take another path (an incremental update instead of a rebuild) and got other version IDs.
 - **WebAssembly: values cross exactly or not at all.**
   Exact linear programs and flows take `$float` tags, the form in which the JavaScript wrapper sends
   `-0` and `float(x)` (#440).
