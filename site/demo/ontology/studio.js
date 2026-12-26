@@ -418,7 +418,9 @@ export class Studio {
     this.candidates = [];
     this.reference = this.m.reference.map((r) => ({ ...r, confidence: 1, matcher: "reference" }));
     this.referenceKeys = new Set(this.reference.map(keyOf));
+    /** The watched query, and the last one if it ended with an error. */
     this.watch = null;
+    this.stopped = null;
     this.rules = null;
   }
 
@@ -476,7 +478,7 @@ export class Studio {
     for (const [iri, label] of caseLabels(cg.content(this.sources.cases.snapshot))) this.labels.set(iri, label);
     // The curated lineage starts at the clinic's ontology: the indexes are built there once and
     // then follow every version with index_at.
-    const root = this.remember(this.sources.clinic, { branch: MAIN, kind: "load" });
+    const root = this.draft(this.sources.clinic, { branch: MAIN, kind: "load" });
     [root.reasoner, root.timing.reasoner] = this.time("reason (clinic)", () =>
       cg.call("index", { snapshot: root.snapshot, kind: "reasoner", policy: "dynamic" }),
     );
@@ -495,6 +497,7 @@ export class Studio {
       this.now,
     );
     this.measure(root);
+    this.install(root);
     this.adopt(this.sources.cases, root, { kind: "load" });
     return this;
   }
@@ -534,25 +537,39 @@ export class Studio {
 
   // ------------------------------------------------------------ versions and branches
 
-  remember(summary, extra) {
-    const rec = { ...summary, branch: MAIN, parentVersion: summary.parent, order: this.order.length, timing: {}, ...extra };
+  /** The record of a version, before the studio knows it. */
+  draft(summary, extra) {
+    return { ...summary, branch: MAIN, parentVersion: summary.parent, timing: {}, ...extra };
+  }
+
+  /** Makes a finished record part of the history, and the head of its branch. */
+  install(rec) {
     this.versions.set(rec.version, rec);
     this.order.push(rec.version);
     this.branches.set(rec.branch, rec.version);
     return rec;
   }
 
-  /** Records a new version (a child of `parent`) and moves the three indexes to it. */
+  /** Moves the three indexes to a new version (a child of `parent`) and records it. If one of them
+   * cannot follow, nothing is recorded: the version is released with what was made for it, and
+   * the branch, the history and the watched query stay where they were. */
   adopt(summary, parent, extra = {}) {
-    const rec = this.remember(summary, { branch: parent.branch, ...extra });
     const { cg } = this;
-    const move = (index) => cg.call("index_at", { index: index.index, snapshot: rec.snapshot });
-    [rec.reasoner, rec.timing.reasoner] = timed(() => move(parent.reasoner), this.now);
-    [rec.validator, rec.timing.validator] = timed(() => move(parent.validator), this.now);
-    [rec.alignment, rec.timing.alignment] = timed(() => move(parent.alignment), this.now);
-    rec.feed = cg.call("standing_changes", { index: parent.alignment.index, other: rec.alignment.index });
-    this.measure(rec);
-    if (this.watch && this.watch.branch === rec.branch) this.follow(rec);
+    const rec = this.draft(summary, { branch: parent.branch, ...extra });
+    const made = [];
+    try {
+      for (const name of ["reasoner", "validator", "alignment"]) {
+        [rec[name], rec.timing[name]] = timed(() => cg.call("index_at", { index: parent[name].index, snapshot: rec.snapshot }), this.now);
+        made.push(rec[name].index);
+      }
+      rec.feed = cg.call("standing_changes", { index: parent.alignment.index, other: rec.alignment.index });
+      this.measure(rec);
+    } catch (e) {
+      cg.release([rec.snapshot], made);
+      throw e;
+    }
+    this.install(rec);
+    if (this.watch?.branch === rec.branch) this.follow(rec);
     return rec;
   }
 
@@ -774,11 +791,17 @@ export class Studio {
   /** Commits step `index` of a curator's scenario on their branch (started at main's head). */
   applyStep(curator, index) {
     const step = this.m.scenario[curator][index];
-    if (!this.branches.has(curator)) this.branch(curator);
-    return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
-      curator,
-      scenario: { curator, index },
-    });
+    const starts = !this.branches.has(curator);
+    if (starts) this.branch(curator);
+    try {
+      return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
+        curator,
+        scenario: { curator, index },
+      });
+    } catch (e) {
+      if (starts) this.branches.delete(curator);
+      throw e;
+    }
   }
 
   /** The steps of a curator's scenario not committed yet. */
@@ -916,19 +939,33 @@ export class Studio {
   }
 
   /** Watches a Cypher query: a standing query on the head of `branch` that every later commit on
-   * the branch moves with index_at, recording the rows each commit adds and removes. */
+   * the branch moves with index_at, recording the rows each commit adds and removes. It takes the
+   * place of the query watched before. */
   startWatch(branch, text, params = {}) {
     const head = this.head(branch);
     const index = this.cg.call("index", { snapshot: head.snapshot, kind: "standing_query", query: text, params, policy: "dynamic" });
+    this.stopWatch();
     this.watch = { branch, text, params, index, version: head.version, feed: [] };
     return this.watch;
   }
 
+  /** Moves the watched query to a version just recorded on its branch. The query can fail on the new
+   * data, by a division by zero, for example. A reader must not keep others from writing, so the
+   * version stays, the watch ends, and `stopped` keeps what it saw, where it ended and why. */
   follow(rec) {
     const w = this.watch;
-    const [moved, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
-    const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
-    w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes });
+    let moved = null;
+    try {
+      const [index, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
+      moved = index;
+      const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
+      w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes });
+    } catch (error) {
+      if (moved) this.cg.release([], [moved.index]);
+      this.stopWatch();
+      this.stopped = { ...w, at: rec.version, error };
+      return;
+    }
     this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
@@ -937,6 +974,7 @@ export class Studio {
   stopWatch() {
     if (this.watch) this.cg.release([], [this.watch.index.index]);
     this.watch = null;
+    this.stopped = null;
   }
 
   // ------------------------------------------------------------ export

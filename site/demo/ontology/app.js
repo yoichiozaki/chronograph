@@ -42,6 +42,11 @@ function h(tag, props = {}, ...children) {
   return e;
 }
 
+/** Gives a panel its new content; as in h(), null stands for nothing (replaceChildren would write it). */
+function fill(panel, ...children) {
+  panel.replaceChildren(...children.filter((c) => c !== null));
+}
+
 function fmt(n, digits = 0) {
   if (n === null || n === undefined) return "–";
   if (typeof n === "bigint") return n.toLocaleString("en-US");
@@ -94,26 +99,33 @@ function describeError(e) {
   return text;
 }
 
-function showError(e) {
+function showProblems(problems) {
   const box = $("alert");
-  box.hidden = !e;
-  box.textContent = e ? describeError(e) : "";
+  box.hidden = !problems.length;
+  box.textContent = problems.join("\n");
 }
+
+/** What to say about a watched query that ended with an error (studio.stopped). */
+const watchEnded = (w) => `The query watched on ${w.branch} failed on version ${w.at} and is no longer watched: ${describeError(w.error)}. The commit itself went through.`;
 
 /** Runs an action that may commit, then shows its result; keeps the focus where it was. */
 function act(fn) {
-  showError(null);
   const main = $("studio");
   main.setAttribute("aria-busy", "true");
+  const [known, ended] = [studio.order.length, studio.stopped];
+  const problems = [];
   try {
     const message = fn();
     if (message) setStatus(message);
   } catch (e) {
-    showError(e);
-  } finally {
-    main.setAttribute("aria-busy", "false");
-    render();
+    problems.push(describeError(e));
+    // An action of several commits can fail after the first one: what is committed stands.
+    if (studio.order.length > known) setStatus(committed(studio.record(studio.order.at(-1))));
   }
+  if (studio.stopped && studio.stopped !== ended) problems.push(watchEnded(studio.stopped));
+  showProblems(problems);
+  main.setAttribute("aria-busy", "false");
+  render();
 }
 
 /** The status line for a new version: what moved and how. */
@@ -781,9 +793,10 @@ function renderQuery(panel) {
   const typed = () => {
     S.query.text = $("query-text").value;
     if ($("query-params")) S.query.params = $("query-params").value;
-    return { text: S.query.text, params: backend.id === "datalog" ? {} : parseParams(S.query.params) };
+    return { text: S.query.text, params: $("query-params") ? parseParams(S.query.params) : {} };
   };
-  panel.replaceChildren(
+  fill(
+    panel,
     h("h2", { tabindex: "-1" }, "Query"),
     h("p", {}, "Query the viewed version with SPARQL, Cypher or Datalog. SPARQL updates commit on the selected branch, a Cypher query can be watched as a standing query that follows the branch, and Datalog explains every fact it derives."),
     h(
@@ -809,7 +822,9 @@ function renderQuery(panel) {
       h("div", { class: "row" },
         updateMode
           ? button(`Commit the update on ${S.branch}`, () => act(() => {
-            const out = studio.update("sparql", S.branch, $("query-text").value, examples[q.example]?.title?.replace(/^Update: /, "") ?? "SPARQL update");
+            const { text } = typed();
+            const example = examples[q.example];
+            const out = studio.update("sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
             S.query.result = null;
             return `${committed(out)} · ${out.update.operations} operation(s), ${out.update.deleted} quads deleted, ${out.update.inserted} inserted in ${ms(out.update.ms)}`;
           }), { class: "act primary", id: "run-update" })
@@ -833,7 +848,7 @@ function renderQuery(panel) {
       ),
     ),
     result ? queryResult(result) : null,
-    watch ? watchFeed(watch) : null,
+    watch || studio.stopped ? watchFeed(watch ?? studio.stopped) : null,
   );
 }
 
@@ -869,8 +884,10 @@ function watchFeed(w) {
   return h(
     "div",
     { class: "box" },
-    h("h3", {}, `Watched query on ${w.branch}`),
-    h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
+    h("h3", {}, w.error ? `The query watched on ${w.branch} until version ${w.version}` : `Watched query on ${w.branch}`),
+    w.error
+      ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
+      : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
       ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), f.added.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", f.removed.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", ms(f.ms)]), [5])
       : null,
@@ -884,7 +901,8 @@ function renderExport(panel) {
   const out = S.exported;
   const ext = { turtle: "ttl", trig: "trig", ntriples: "nt", nquads: "nq" };
   const lines = out ? out.data.split("\n") : [];
-  panel.replaceChildren(
+  fill(
+    panel,
     h("h2", { tabindex: "-1" }, "Export"),
     h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
     h(
@@ -1091,7 +1109,7 @@ async function main() {
     engine.textContent = `the engine failed: ${e.message}`;
     engine.classList.add("failed");
     $("studio").setAttribute("aria-busy", "false");
-    showError(e);
+    showProblems([describeError(e)]);
     setStatus("The Ontology Studio needs a browser with WebAssembly and BigInt support, and its data files next to the page.");
   }
 }

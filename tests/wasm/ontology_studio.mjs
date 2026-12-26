@@ -426,6 +426,87 @@ check("a watched query reports the rows each later commit adds and removes", () 
   studio.stopWatch();
 });
 
+/** Everything that says where the studio is: its history, branches, watched query and live handles. */
+const standing = () => ({
+  order: [...studio.order],
+  versions: [...studio.versions.keys()],
+  branches: [...studio.branches],
+  watch: studio.watch && [studio.watch.version, studio.watch.index.index, studio.watch.feed.length],
+  handles: cg.call("handles"),
+});
+
+/** Runs `action` while the engine fails the `nth` call after its commit. */
+function broken(nth, action) {
+  let left = null;
+  const call = (op, fields) => {
+    if (left !== null && --left === 0) throw new Error(`no ${op}`);
+    const result = cg.call(op, fields);
+    if (op === "commit" || op === "sparql_update") left = nth;
+    return result;
+  };
+  studio.cg = { call, query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }), content: (s) => cg.content(s), release: (...handles) => cg.release(...handles) };
+  try {
+    return action();
+  } finally {
+    studio.cg = cg;
+    assert.equal(left, 0, "the call that was to fail was made");
+  }
+}
+
+check("a commit that an index cannot follow leaves nothing behind", () => {
+  m.scenario.carol = [{ message: "a first step", add: [["urn:s", "urn:p", "urn:o"]] }];
+  studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+  const actions = [
+    () => studio.update("sparql", "main", "INSERT DATA { <urn:s> <urn:p> <urn:a> . }"),
+    () => studio.reject(studio.candidates[0]),
+    () => studio.applyStep("carol", 0), // starts a branch
+  ];
+  for (const action of actions) {
+    const before = standing();
+    for (const [i, op] of ["index_at", "index_at", "index_at", "standing_changes", "query"].entries()) {
+      assert.throws(() => broken(i + 1, action), { message: `no ${op}` });
+      assert.deepEqual(standing(), before, `call ${i + 1}`);
+    }
+    const rec = action();
+    assert.deepEqual([studio.order.length, studio.head(rec.branch).version], [before.order.length + 1, rec.version], "nothing is in the way of the next try");
+  }
+  // The moves of the watched query come last: they end the watch, not the commit.
+  for (const nth of [6, 7]) {
+    studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+    const { handles } = standing();
+    const rec = broken(nth, () => studio.reject(studio.candidates[nth]));
+    assert.deepEqual([main().version, studio.watch, studio.stopped.at], [rec.version, null, rec.version]);
+    assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 1, indexes: handles.indexes + 2 });
+  }
+});
+
+check("a watched query that fails on new data ends, and the commit stands", () => {
+  const before = standing();
+  studio.startWatch("main", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");
+  const quiet = studio.accept(studio.candidates[0], "main", "dora");
+  assert.equal(studio.watch.version, quiet.version);
+  const rec = studio.update("sparql", "main", "INSERT DATA { <urn:new> <urn:p> <urn:y> . }");
+  assert.equal(main().version, rec.version);
+  assert.deepEqual(cg.call("sparql_query", { snapshot: main().snapshot, query: "ASK { <urn:new> <urn:p> <urn:y> }" }).boolean, true);
+  assert.equal(studio.watch, null);
+  const { stopped } = studio;
+  assert.deepEqual([stopped.version, stopped.at, stopped.feed.length, stopped.error.name], [quiet.version, rec.version, 1, "InvalidValueError"]);
+  assert.match(stopped.error.message, /division by zero/);
+  // Two versions with three indexes each, and no index of the watched query.
+  const { handles } = before;
+  assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 2, indexes: handles.indexes + 6 });
+  // The next edits are as good as any, and another query can be watched.
+  const next = studio.update("sparql", "main", "DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
+  assert.deepEqual([next.parentVersion, next.triples, studio.stopped], [rec.version, rec.triples - 1, stopped]);
+  assert.ok(studio.checkReasoner(next.version).equal);
+  studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+  assert.equal(studio.stopped, null);
+  // A second watch takes the place of the first.
+  studio.startWatch("main", "MATCH (n) RETURN count(*) AS nodes");
+  studio.stopWatch();
+  assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 3, indexes: handles.indexes + 9 });
+});
+
 check("exports keep the provenance and read back to the same content", () => {
   const head = main();
   const info = cg.call("info", { snapshot: head.snapshot });

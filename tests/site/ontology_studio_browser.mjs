@@ -53,6 +53,13 @@ await browserChecks(page, async (t) => {
   check("End selects the last view", (await evaluate(`document.activeElement.dataset.view`)) === views.at(-1));
   await key("Home");
   check("Home selects the first view", (await evaluate(`document.activeElement.dataset.view`)) === views[0]);
+  // A missing part leaves no trace, not the word "null".
+  const strays = [];
+  for (const view of views) {
+    await show(view);
+    strays.push(...(await evaluate(`[...document.getElementById(${JSON.stringify(view)}).childNodes].filter((n) => n.nodeType !== Node.ELEMENT_NODE).map((n) => "${view}: " + n.textContent)`)));
+  }
+  check("no view shows stray text", strays.length === 0, strays.join(", "));
 
   // Parameters keep every digit on their way from the form to the engine.
   await show("query");
@@ -98,6 +105,36 @@ await browserChecks(page, async (t) => {
   await until(`document.getElementById("run-query") !== null`, "the SPARQL view");
   await click("run-query");
   check("a SPARQL query runs on the viewed version", /rows? in/.test(await status()), await status());
+
+  // A watched query that fails on new data: the commit is shown, and the failure beside it.
+  const language = (id) => evaluate(`document.querySelector("#query input[value=${id}]").click()`);
+  const update = async (text) => {
+    await language("sparql");
+    await evaluate(`(() => { const s = document.getElementById("query-example"); s.selectedIndex = [...s.options].findIndex((o) => o.text.startsWith("Update")); s.dispatchEvent(new Event("change")); })()`);
+    await fill("query-text", text);
+    await click("run-update");
+  };
+  const place = () => evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("main").version, watch: studio.watch?.version ?? null, commits: studio.order.length })`);
+  await language("cypher");
+  await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");
+  await fill("query-params", "{}");
+  await click("watch");
+  const before = await place();
+  await update("INSERT DATA { <urn:new> <urn:p> <urn:y> . }");
+  const after = await place();
+  check("the page shows an update that a watched query cannot follow", after.commits === before.commits + 1 && after.viewed === after.head && after.head !== before.head && after.watch === null && (await status()).startsWith(`SPARQL update → version ${after.head} on main`), `${JSON.stringify([before, after])} ${await status()}`);
+  check("and says that the watch ended there, and why", (await alert()).includes(`failed on version ${after.head}`) && /division by zero/.test(await alert()) && (await evaluate(`document.getElementById("watch-ended").textContent.includes("division by zero")`)), await alert());
+  await update("DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
+  check("the next edit goes through", (await place()).commits === after.commits + 1 && (await alert()) === "", await alert());
+  // Of several commits in one go, those before a failure stand and are shown.
+  await show("curators");
+  await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", remove: [["urn:no", "urn:p", "urn:no"]] }); location.hash = "#sources"`);
+  await show("curators");
+  const steps = await place();
+  await click("steps-alice");
+  const stands = await evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("alice").version, branch: document.getElementById("branch").value, commits: studio.order.length })`);
+  check("of several commits, those before a failure stand and are shown", stands.commits === steps.commits + 2 && stands.viewed === stands.head && stands.branch === "alice" && (await alert()) !== "", `${JSON.stringify([steps, stands])} ${await alert()}`);
+  await evaluate(`(() => { studio.m.scenario.alice.pop(); const s = document.getElementById("branch"); s.value = "main"; s.dispatchEvent(new Event("change")); })()`);
   await show("export");
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());
