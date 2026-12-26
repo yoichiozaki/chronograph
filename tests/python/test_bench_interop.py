@@ -10,7 +10,9 @@ import os
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 from unittest import mock
 
@@ -50,6 +52,42 @@ class InteropBenchmark(unittest.TestCase):
             path = Path(directory) / "build" / "bench" / "run" / "results.json"
             return json.loads(path.read_text(encoding="utf-8"))
 
+    def test_the_report_has_the_sizes_of_what_was_converted(self) -> None:
+        sizes: dict[str, set[int]] = {}
+
+        def noting(module: ModuleType, name: str, size: Callable[[Any], int]) -> Any:
+            """Patches a function of the package to note the size of its argument."""
+            function = getattr(module, name)
+
+            def noted(data: Any, **options: Any) -> Any:
+                sizes.setdefault(name, set()).add(size(data))
+                return function(data, **options)
+
+            return mock.patch.object(module, name, noted)
+
+        def edges(snapshot: cg.Snapshot) -> int:
+            return snapshot.edge_count
+
+        # Few edges, which leave no room for them all between a tenth as many nodes, and numbers of
+        # triples where the last one is not to be a pair (32 and 33 were, with the seed of the script).
+        for rows, triples in ((1, 1), (10, 4), (40, 32), (101, 33)):
+            sizes.clear()
+            with (
+                self.subTest(edges=rows, triples=triples),
+                noting(cg, "from_arrow", lambda table: int(table.num_rows)),
+                noting(cg, "from_edges", len),
+                noting(cg, "to_arrow", edges),
+                noting(rdf, "from_rdflib", len),
+                noting(rdf, "to_rdflib", lambda snapshot: snapshot.parallel_edge_count),
+            ):
+                report = self.report("--edges", str(rows), "--triples", str(triples))
+                tables, graphs = [*IMPORTS, *EXPORTS], ["triples in", "triples out"]
+                self.assertEqual(report["sizes"], {**dict.fromkeys(tables, rows), **dict.fromkeys(graphs, triples)})
+                self.assertEqual(list(report["ns"]), [*tables, *graphs])
+                expected = {name: {rows} for name in ("from_arrow", "from_edges", "to_arrow")}
+                self.assertEqual(sizes, {**expected, "from_rdflib": {triples}, "to_rdflib": {triples}})
+                self.assertEqual(set(report["versions"]), {"chronograph-vg", "pyarrow", "rdflib"})
+
     def test_a_run_needs_only_what_the_chosen_ways_use(self) -> None:
         # Like the wheels of older commits, which had none of these functions.
         with contextlib.ExitStack() as stack:
@@ -64,6 +102,7 @@ class InteropBenchmark(unittest.TestCase):
             ):
                 with self.subTest(only=only), mock.patch.dict(sys.modules, {missing: None}):  # importing it fails
                     report = self.report("--only", only, "--edges", "10", "--triples", "10")
+                    self.assertEqual(report["sizes"], dict.fromkeys(cases, 10))
                     self.assertEqual(list(report["ns"]), cases)
                     self.assertTrue(all(only in way for ways in report["ns"].values() for way in ways))
                     self.assertNotIn(missing, report["versions"])

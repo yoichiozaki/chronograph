@@ -3,10 +3,11 @@
 
 Every case is one task with several ways to do it. The data is made before anything is timed. First
 each way runs once, untimed, and all must give the same: snapshots with one content digest, tables
-with equal columns or graphs of rdflib with equal triples; another result aborts the run. Then
-``--reps`` repetitions of each are timed with ``time.perf_counter_ns``, in an order that changes from
-one repetition to the next, with the garbage collector off inside the timed calls.
-``results.json`` and ``summary.md`` are written under ``build/bench/<run-id>/``.
+with equal columns or graphs of rdflib with equal triples, as many as there were; another result
+aborts the run. Then ``--reps`` repetitions of each are timed with ``time.perf_counter_ns``, in an order
+that changes from one repetition to the next, with the garbage collector off inside the timed calls.
+``results.json``, with the rows or triples of every case, and ``summary.md`` are written under
+``build/bench/<run-id>/``.
 
 Install ``pyarrow`` (for the tables) and ``rdflib`` next to the wheel to be measured. ``--only`` makes no
 data and calls no function that the chosen ways do not need, so an older wheel can lack the others:
@@ -23,6 +24,7 @@ import gc
 import importlib.metadata
 import itertools
 import json
+import math
 import os
 import platform
 import random
@@ -58,20 +60,23 @@ TRIPLES_OUT = {
 
 @dataclass
 class Case:
-    """A task: the ways to do it by name, and what of their results must be equal."""
+    """A task: how many rows or triples it converts, the ways to do it by name, and what of their
+    results must be equal: how many rows or triples these have, and their content."""
 
     name: str
+    size: int
     ways: dict[str, Callable[[], Any]]
-    result: Callable[[Any], object]
+    result: Callable[[Any], tuple[int, object]]
 
 
 def edge_table(edges: int) -> Any:
-    """Random distinct edges between a tenth as many nodes, with three attributes."""
+    """Random distinct edges between a tenth as many nodes, or as many as they need, with three
+    attributes."""
     import pyarrow as pa
 
     rng = random.Random(444)
-    nodes = max(edges // 10, 2)
-    pairs = [divmod(i, nodes) for i in rng.sample(range(nodes * nodes), min(edges, nodes * nodes))]
+    nodes = max(edges // 10, math.isqrt(edges - 1) + 1)
+    pairs = [divmod(i, nodes) for i in rng.sample(range(nodes * nodes), edges)]
     names = [f"node-{i:07d}" for i in range(nodes)]
     return pa.table(
         {
@@ -106,8 +111,9 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
             return list(zip(*columns, strict=True))
         return [(u, v, w, dict(zip(attributes, x, strict=True))) for u, v, w, *x in zip(*columns, strict=True)]
 
-    def digest(snapshot: Any) -> object:
-        return snapshot.content_digest()
+    def imported(snapshot: Any) -> tuple[int, object]:
+        count = snapshot.parallel_edge_count if snapshot.multigraph else snapshot.edge_count
+        return count, snapshot.content_digest()
 
     inputs = (
         ("edges in", plain, False),
@@ -121,7 +127,7 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
             FROM_ROWS: lambda t=table, m=multigraph: cg.from_edges(rows(t), multigraph=m),
             FROM_TUPLES: lambda t=tuples, m=multigraph: cg.from_edges(t, multigraph=m),
         }
-        yield Case(name, picked(ways, chosen), digest)
+        yield Case(name, table.num_rows, picked(ways, chosen), imported)
         del tuples, ways
 
     def table_of(edges: Sequence[tuple[Any, ...]], names: Sequence[str]) -> Any:
@@ -131,9 +137,9 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
         columns.update((name, [e[3][name] for e in edges]) for name in names)
         return pa.table(columns)
 
-    def content(table: Any) -> object:
+    def exported(table: Any) -> tuple[int, object]:
         names = [name for name in ["source", "target", "weight", *attributes] if name in table.column_names]
-        return [table[name].to_pylist() for name in names]
+        return table.num_rows, [table[name].to_pylist() for name in names]
 
     outputs = (("edges out", plain, []), ("edges out, 3 attributes", whole, attributes))
     for name, table, names in outputs if chosen & TABLES_OUT else ():
@@ -142,7 +148,7 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
             TO_ARROW: lambda s=snapshot: cg.to_arrow(s).edges,
             TO_ROWS: lambda s=snapshot, n=names: table_of(s.edges(data=bool(n)), n),
         }
-        yield Case(name, picked(ways, chosen), content)
+        yield Case(name, table.num_rows, picked(ways, chosen), exported)
         del snapshot, ways
 
 
@@ -157,7 +163,7 @@ def triple_graph(triples: int) -> Any:
     while len(graph) < triples:
         kind = rng.randrange(10)
         value: Any = rng.choice(people)
-        if kind == 0:
+        if kind == 0 and len(graph) + 2 <= triples:
             value = rdflib.BNode()
             graph.add((value, predicates[0], rdflib.Literal(rng.randrange(1000))))
         elif kind < 3:
@@ -185,14 +191,16 @@ def rdf_cases(triples: int, chosen: Set[str]) -> Iterator[Case]:
             FROM_RDFLIB: lambda: rdf.from_rdflib(graph),
             FROM_TEXT: lambda: read(graph),
         }
-        yield Case("triples in", picked(ways, chosen), lambda s: s.content_digest())
+        yield Case(
+            "triples in", len(graph), picked(ways, chosen), lambda s: (s.parallel_edge_count, s.content_digest())
+        )
     if chosen & TRIPLES_OUT:
         snapshot = read(graph)
         ways = {
             TO_RDFLIB: lambda: rdf.to_rdflib(snapshot),
             TO_TEXT: lambda: rdflib.Graph().parse(data=rdf.serialize(snapshot, "nt"), format="nt"),
         }
-        yield Case("triples out", picked(ways, chosen), lambda g: read(g).content_digest())
+        yield Case("triples out", len(graph), picked(ways, chosen), lambda g: (len(g), read(g).content_digest()))
 
 
 def timed(way: Callable[[], Any]) -> int:
@@ -210,10 +218,12 @@ def timed(way: Callable[[], Any]) -> int:
 
 
 def measure(case: Case, reps: int) -> dict[str, list[int]]:
-    """The times of every way, once all of them have given the same."""
+    """The times of every way, once all of them have given the same, of the size of the case."""
     found = {name: case.result(way()) for name, way in case.ways.items()}
     first = next(iter(found))
     for name, result in found.items():
+        if result[0] != case.size:
+            raise SystemExit(f"{case.name}: {name} gives {result[0]:,} rows or triples for {case.size:,}")
         if result != found[first]:
             raise SystemExit(f"{case.name}: {name} and {first} give different results")
     times: dict[str, list[int]] = {name: [] for name in case.ways}
@@ -254,9 +264,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     chosen = {way for way in ways if args.only is None or args.only in way}
     if not chosen:
         parser.error(f"--only {args.only}: no way has this in its name")
-    results = {}
+    results, sizes = {}, {}
     for case in itertools.chain(edge_cases(args.edges, chosen), rdf_cases(args.triples, chosen)):
-        results[case.name] = measure(case, args.reps)
+        results[case.name], sizes[case.name] = measure(case, args.reps), case.size
         print(summary({case.name: results[case.name]}).split("\n", 2)[2], end="", flush=True)
     if not results:
         parser.error(f"--only {args.only}: nothing of the chosen sizes is done that way")
@@ -264,8 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     versions = {name: importlib.metadata.version(name) for name, module in used.items() if sys.modules.get(module)}
     machine = {"platform": platform.platform(), "processor": platform.processor(), "logical_processors": os.cpu_count()}
     document = {
-        "edges": args.edges,
-        "triples": args.triples,
+        "sizes": sizes,
         "reps": args.reps,
         "python": sys.version,
         "versions": versions,
