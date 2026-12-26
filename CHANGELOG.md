@@ -274,6 +274,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Algorithm library: rounding no longer decides** ([decision 86](docs/decisions.md)). Weights
   and costs of very different sizes gave wrong answers where an algorithm compared or
   subtracted rounded numbers:
+  - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
+    spanning forests and the choice of a parallel edge (#287).
   - `average_shortest_path_length` no longer fails for large sums of distances, and `wiener_index`
     only if the index itself does not fit 128 bits. In WebAssembly, `clustering`, `transitivity` and
     other measures that divide by a product of two counts are right beyond 65,536 nodes or

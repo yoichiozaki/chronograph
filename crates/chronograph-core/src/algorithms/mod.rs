@@ -59,6 +59,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 
+mod fixed;
 pub(crate) mod frozen;
 pub(crate) mod parallel;
 pub(crate) mod rng;

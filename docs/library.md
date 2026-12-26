@@ -138,11 +138,17 @@ costs its integer weight), so costs may be fractional or negative. Costs are `in
 attributes (`+inf` makes an edge impassable; `NaN`, `-inf` and other values raise
 `InvalidValueError`), results are floats summed along each path, and ties are broken by ID. A
 negative undirected edge is a negative cycle, as in NetworkX; a cycle of negative total cost
-raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined. Bellman–Ford
-compares path costs exactly, so a reachable cycle is negative exactly when its costs add up to
-less than zero, even where float sums would round the difference away (NetworkX's float
-comparisons miss such cycles). A cost whose float sum leaves the `float` range raises
-`LimitExceededError` where it is reported; the path functions still return such a path.
+raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined.
+
+An `int` keeps all of its 64 bits, also beyond `2**53`, where floats skip integers. Whole numbers
+along a path are added exactly and the sum becomes a float once; other costs add up as floats, as
+in Python. Bellman–Ford and Johnson compare path costs exactly, whatever the mixture, so a
+reachable cycle is negative exactly when its costs add up to less than zero, even where float
+sums would round the difference away (NetworkX's float comparisons miss such cycles). Dijkstra
+compares float sums, and exact ones if every cost is a whole number and a path can cost more than
+`2**53`. The spanning forests compare the costs of the edges exactly. A cost whose float sum leaves
+the `float` range raises `LimitExceededError` where it is reported; the path functions still
+return such a path.
 
 | Function | Method | Cost |
 |---|---|---|
@@ -171,6 +177,11 @@ try:
     raise AssertionError("expected NegativeCycleError")
 except cg.NegativeCycleError as exc:
     assert exc.cycle == ["a", "b", "c", "a"]
+ring = cg.Graph(directed=True)
+ring.add_nodes(["x", "y"])
+ring.add_edge("x", "y", 1, {"cost": 2**53})
+ring.add_edge("y", "x", 1, {"cost": -(2**53) - 1})             # as a float: -(2**53)
+assert alg.negative_edge_cycle(ring.commit("off by one"), weight="cost")
 ```
 
 ## Temporal paths and time windows

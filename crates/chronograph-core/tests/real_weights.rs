@@ -780,3 +780,279 @@ fn spanning_edges_tie_equal_costs_whatever_the_sign_of_zero() {
         }
     }
 }
+
+/// Integer costs that floats round, cancel or confuse.
+const LARGE: [i64; 14] = [
+    1 << 53,
+    (1 << 53) + 1,
+    (1 << 53) + 2,
+    -(1 << 53),
+    -(1 << 53) - 1,
+    i64::MAX,
+    i64::MAX - 1,
+    -i64::MAX,
+    i64::MIN,
+    1,
+    -1,
+    2,
+    -2,
+    0,
+];
+
+/// A random graph whose costs are large integers: attributes, or the weight itself (up to
+/// `u64::MAX`) where an edge has none. With its arcs' exact costs.
+struct Integers {
+    n: usize,
+    arcs: BTreeMap<(usize, usize), i128>,
+    edges: Vec<(usize, usize, i128)>,
+    snapshot: Snapshot,
+}
+
+fn integer_case(rng: &mut Rng, directed: bool, nonnegative: bool) -> Integers {
+    let n = 2 + rng.below(5) as usize;
+    let mut g = Graph::new(directed);
+    for i in 0..n {
+        g.add_node(&name(i)).unwrap();
+    }
+    let (mut arcs, mut edges) = (BTreeMap::new(), Vec::new());
+    for _ in 0..rng.below(12) {
+        let (u, v) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+        let (u, v) = if directed || u <= v { (u, v) } else { (v, u) };
+        if arcs.contains_key(&(u, v)) {
+            continue;
+        }
+        let cost = if rng.below(4) == 0 {
+            let weight =
+                [u64::MAX, u64::MAX - 1, (1 << 63) + 1, (1 << 53) + 1, 1][rng.below(5) as usize];
+            g.add_edge(&name(u), &name(v), weight).unwrap();
+            i128::from(weight)
+        } else {
+            let x = *rng.pick(&LARGE);
+            let x = if nonnegative { x.max(0) } else { x };
+            g.add_edge(&name(u), &name(v), 1).unwrap();
+            g.set_edge_attr(&name(u), &name(v), "cost", Value::Int(x))
+                .unwrap();
+            i128::from(x)
+        };
+        edges.push((u, v, cost));
+        arcs.insert((u, v), cost);
+        if !directed {
+            arcs.insert((v, u), cost);
+        }
+    }
+    Integers {
+        n,
+        arcs,
+        edges,
+        snapshot: g.commit("integers"),
+    }
+}
+
+impl Integers {
+    /// Exact distances by Floyd and Warshall's recurrence, whose diagonal turns negative exactly
+    /// if the graph has a negative cycle.
+    fn distances(&self) -> Vec<Vec<Option<i128>>> {
+        let mut d = vec![vec![None; self.n]; self.n];
+        for (v, row) in d.iter_mut().enumerate() {
+            row[v] = Some(0);
+        }
+        for (&(u, v), &c) in &self.arcs {
+            d[u][v] = Some(d[u][v].map_or(c, |x: i128| x.min(c)));
+        }
+        for k in 0..self.n {
+            for i in 0..self.n {
+                for j in 0..self.n {
+                    if let (Some(a), Some(b)) = (d[i][k], d[k][j]) {
+                        d[i][j] = Some(d[i][j].map_or(a + b, |x| x.min(a + b)));
+                    }
+                }
+            }
+        }
+        d
+    }
+
+    fn cost(&self, path: &[Arc<str>]) -> i128 {
+        let walk: Vec<usize> = path.iter().map(|x| x[1..].parse().unwrap()).collect();
+        walk.windows(2).map(|w| self.arcs[&(w[0], w[1])]).sum()
+    }
+}
+
+#[test]
+fn integer_costs_stay_exact_beyond_2_to_the_53() {
+    // Rings: rounding their costs to floats once missed the first two negative cycles and
+    // reported the next two, which cost exactly nothing.
+    let n = 1i64 << 53;
+    let rings: [(&[i64], bool); 6] = [
+        (&[n, -n - 1], true),
+        (&[i64::MAX, -i64::MAX, -1], true),
+        (&[n + 1, -n, -1], false),
+        (&[i64::MIN, i64::MAX, 1], false),
+        (&[i64::MIN, i64::MAX], true),
+        (&[n + 1, -n], false),
+    ];
+    for (costs, negative) in rings {
+        let mut g = Graph::directed();
+        g.add_nodes((0..costs.len()).map(name)).unwrap();
+        for (i, &c) in costs.iter().enumerate() {
+            let (u, v) = (name(i), name((i + 1) % costs.len()));
+            g.add_edge(&u, &v, 1).unwrap();
+            g.set_edge_attr(&u, &v, "cost", Value::Int(c)).unwrap();
+        }
+        let s = g.commit("ring");
+        assert_eq!(
+            negative_edge_cycle(&s, "cost").unwrap(),
+            negative,
+            "{costs:?}"
+        );
+        assert_eq!(johnson(&s, "cost").is_err(), negative);
+        let last = bellman_ford_path_length(&s, "n0", &name(costs.len() - 1), "cost");
+        if !negative {
+            // Whole numbers add up exactly and are rounded once.
+            let total: i128 = costs[..costs.len() - 1]
+                .iter()
+                .map(|&c| i128::from(c))
+                .sum();
+            assert_eq!(last, Ok(Some(total as f64)));
+        }
+    }
+    let mut rng = Rng::new(0x287);
+    let mut negative = 0;
+    for round in 0..600 {
+        let case = integer_case(&mut rng, round % 3 != 0, false);
+        let (s, d) = (&case.snapshot, case.distances());
+        let cycle = (0..case.n).any(|v| d[v][v] < Some(0));
+        negative += usize::from(cycle);
+        assert_eq!(
+            negative_edge_cycle(s, "cost").unwrap(),
+            cycle,
+            "round {round}"
+        );
+        if cycle {
+            let found = (0..case.n)
+                .find_map(|v| find_negative_cycle(s, &name(v), "cost").unwrap())
+                .unwrap();
+            assert!(case.cost(&found) < 0, "round {round}: {found:?}");
+            assert!(matches!(johnson(s, "cost"), Err(Error::NegativeCycle(_))));
+            continue;
+        }
+        let paths = johnson(s, "cost").unwrap();
+        for (u, row) in d.iter().enumerate() {
+            let lengths = single_source_bellman_ford_path_length(s, &name(u), "cost").unwrap();
+            for (v, want) in row.iter().enumerate() {
+                let id = name(v);
+                assert_eq!(lengths.get(id.as_str()).copied(), want.map(|x| x as f64));
+                let path = paths[name(u).as_str()].get(id.as_str());
+                assert_eq!(path.map(|p| case.cost(p)), *want, "round {round}");
+                let path = bellman_ford_path(s, &name(u), &id, "cost").unwrap();
+                assert_eq!(path.map(|p| case.cost(&p)), *want, "round {round}");
+            }
+        }
+    }
+    assert!((150..450).contains(&negative), "{negative}");
+}
+
+#[test]
+fn dijkstra_and_spanning_forests_compare_large_integers_exactly() {
+    let mut rng = Rng::new(0x2870);
+    for round in 0..300 {
+        let case = integer_case(&mut rng, round % 2 == 0, true);
+        let (s, d) = (&case.snapshot, case.distances());
+        for (u, row) in d.iter().enumerate() {
+            for (v, want) in row.iter().enumerate() {
+                let (a, b) = (name(u), name(v));
+                let path = dijkstra_path(s, &a, &b, "cost").unwrap();
+                assert_eq!(path.map(|p| case.cost(&p)), *want, "round {round}");
+                assert_eq!(
+                    dijkstra_path_length(s, &a, &b, "cost").unwrap(),
+                    want.map(|x| x as f64)
+                );
+            }
+            // Cutoffs compare with the exact lengths, too.
+            for exponent in [0, 53, 54, 63, 64] {
+                let cutoff = 2f64.powi(exponent);
+                let got = single_source_dijkstra_path_length(s, &name(u), "cost", Some(cutoff));
+                let got: Vec<String> = got.unwrap().keys().map(|v| v.to_string()).collect();
+                let near = |&(_, d): &(usize, &Option<i128>)| d.is_some_and(|d| d <= 1 << exponent);
+                let want: Vec<String> = row
+                    .iter()
+                    .enumerate()
+                    .filter(near)
+                    .map(|(v, _)| name(v))
+                    .collect();
+                assert_eq!(got, want, "round {round}, cutoff 2^{exponent}");
+            }
+        }
+    }
+    for _ in 0..300 {
+        let case = integer_case(&mut rng, false, false);
+        let edges: Vec<_> = case.edges.iter().filter(|e| e.0 != e.1).collect();
+        // Every spanning forest, as the subsets of the largest acyclic size.
+        let root = |parent: &[usize], mut x: usize| {
+            while parent[x] != x {
+                x = parent[x];
+            }
+            x
+        };
+        let mut totals: BTreeMap<u32, (i128, i128)> = BTreeMap::new();
+        for mask in 0u32..1 << edges.len() {
+            let mut parent: Vec<usize> = (0..case.n).collect();
+            let mut picked = edges.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1);
+            let mut total = 0;
+            if picked.all(|(_, &&(u, v, c))| {
+                let (a, b) = (root(&parent, u), root(&parent, v));
+                parent[a] = b;
+                total += c;
+                a != b
+            }) {
+                let best = totals.entry(mask.count_ones()).or_insert((total, total));
+                *best = (best.0.min(total), best.1.max(total));
+            }
+        }
+        let (size, (least, most)) = totals.pop_last().unwrap();
+        for (forest, want) in [
+            (
+                minimum_spanning_edges(&case.snapshot, "cost").unwrap(),
+                least,
+            ),
+            (
+                maximum_spanning_edges(&case.snapshot, "cost").unwrap(),
+                most,
+            ),
+        ] {
+            assert_eq!(forest.len(), size as usize);
+            let total: i128 = forest
+                .iter()
+                .map(|(u, v, _)| case.cost(&[u.clone(), v.clone()]))
+                .sum();
+            assert_eq!(total, want);
+        }
+    }
+}
+
+/// The cheapest of two parallel edges whose costs round to one float.
+#[test]
+fn the_cheapest_parallel_edge_is_chosen_by_exact_cost() {
+    let n = 1i64 << 53;
+    for (keys, costs) in [(["a", "b"], [n + 1, n]), (["a", "b"], [n, n + 1])] {
+        for directed in [true, false] {
+            let mut g = Graph::new_multi(directed);
+            g.add_nodes(["x", "y"]).unwrap();
+            for (key, cost) in keys.into_iter().zip(costs) {
+                g.add_parallel_edge("x", "y", Some(key), 1, [("cost", Value::Int(cost))])
+                    .unwrap();
+            }
+            if directed {
+                // Together with a way back of -n: a cycle of cost 0, not 1 or a rounded one.
+                g.add_parallel_edge("y", "x", None, 1, [("cost", Value::Int(-n))])
+                    .unwrap();
+            }
+            let s = g.commit("parallel");
+            assert!(!negative_edge_cycle(&s, "cost").unwrap());
+            let mut w = s.branch();
+            let (u, v) = if directed { ("y", "x") } else { ("x", "y") };
+            w.add_parallel_edge(u, v, None, 1, [("cost", Value::Int(-n - 1))])
+                .unwrap();
+            assert!(negative_edge_cycle(&w.commit("cheaper"), "cost").unwrap());
+        }
+    }
+}
