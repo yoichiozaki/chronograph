@@ -50,6 +50,9 @@ PINNED_RUST = "1.100.1"
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
 # The version whose installed-wheel tests require NumPy (requirements-test.txt installs it there).
 NUMPY_PYTHON = "3.13"
+# What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
+# Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
+# every other file of the repository, so that a new input cannot be forgotten here.
 FINGERPRINT_INPUTS = (
     "Cargo.toml",
     "Cargo.lock",
@@ -57,16 +60,23 @@ FINGERPRINT_INPUTS = (
     "pyproject.toml",
     "requirements-dev.txt",
     "requirements-test.txt",
+    # What cargo and maturin leave out of the packages, and the line endings of what they pack.
+    ".gitignore",
+    ".gitattributes",
+    # tests/scripts/test_ci_matrix.py compares the workflows with the supported platforms.
+    ".github/workflows",
     "crates",
     "python",
     "acceptance",
     "examples",
     "scripts",
     "tests",
-    # README.md and these pages run as tests (tests/python/test_docs.py); README.md is also the
-    # package's long description, which fingerprint_inputs() adds from pyproject.toml.
-    "docs",
+    # The demos with their data: read by the site's tests and by those of the installed wheel.
+    "site",
 )
+# The ledger of the evidence: its links are checked with the other pages', but the fingerprint leaves
+# it out, because writing a result down would outdate it.
+LEDGER = "STATUS.md"
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
 PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/site", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
@@ -376,8 +386,9 @@ def unittest_counts(output: str) -> dict[str, int]:
 
 def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     """The files and directories (relative to ``root``) whose content the evidence fingerprint
-    covers: FINGERPRINT_INPUTS and the files that pyproject.toml packs into the distributions
-    (the readme and the license files)."""
+    covers: FINGERPRINT_INPUTS, the Markdown pages except the ledger (their links are checked, and
+    the examples of README.md and docs/ run) and the files that pyproject.toml packs into the
+    distributions (the readme and the license files)."""
     import tomllib
 
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
@@ -385,7 +396,7 @@ def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     extra = [readme["file"] if isinstance(readme, dict) else readme] if readme else []
     for pattern in project.get("license-files", []):
         extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
-    return sorted({*FINGERPRINT_INPUTS, *extra})
+    return sorted({*FINGERPRINT_INPUTS, *MARKDOWN_PAGES, *extra} - {LEDGER})
 
 
 def skip_reasons(output: str) -> list[str]:
@@ -569,7 +580,7 @@ MARKDOWN_PAGES = (
     "CONTRIBUTING.md",
     "CODE_OF_CONDUCT.md",
     "SECURITY.md",
-    "STATUS.md",
+    LEDGER,
     "docs",
 )
 

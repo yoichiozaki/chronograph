@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -23,6 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import verify
 
+REAL_ROOT = Path(__file__).resolve().parents[2]
 CARGO_ZERO = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out\n"
 CARGO_OK = (
     "running 2 tests\ntest a ... ok\ntest b ... ok\n\n"
@@ -215,7 +217,7 @@ class InstalledArtifacts(unittest.TestCase):
             )
 
 
-# A small checkout: every input of the builds and checks, and output that they generate.
+# A small checkout: inputs of the builds and checks, and what is none (generated output, the ledger).
 INPUTS = {
     "pyproject.toml": '[project]\nname = "x"\nreadme = "README.md"\nlicense-files = ["LICENSE-*", "NOTICE.txt"]\n',
     "README.md": "readme\n",
@@ -223,18 +225,31 @@ INPUTS = {
     "LICENSE-APACHE": "apache\n",
     "NOTICE.txt": "notices\n",
     "requirements-test.txt": "networkx==3.7\n",
+    ".github/workflows/ci.yml": 'python: ["3.11", "3.15"]\n',
+    ".gitignore": "/build/\n",
+    "CHANGELOG.md": "changes\n",
     "docs/page.md": "page\n",
     "python/x.py": "x = 1\n",
+    "site/demo/constellation/earth.json": '{"cities": [["Tokyo", 35.68, 139.69]]}\n',
+    "site/demo/ontology/data/bundle.json": '{"seed": 7}\n',
+    "site/playground/index.html": "<!doctype html>\n",
     "crates/a/src/lib.rs": "fn a() {}\n",
     "crates/a/tests/data/CRLF.nt": "<s> <p> <o> .\r\n",
 }
-GENERATED = (
+NO_INPUTS = (
     "target/release/out",
     "crates/a/target/debug/out",
     "python/__pycache__/x.pyc",
     "tests/.venv/lib/y.py",
-    "build/evidence/log",
+    "build/site/demo/ontology/data/bundle.json",
     "dist/x.whl",
+    "STATUS.md",
+)
+# The files of the repository that no build and no check reads: whoever adds a file elsewhere decides
+# whether it belongs here or to verify.FINGERPRINT_INPUTS.
+UNREAD = re.compile(
+    r"\.editorconfig|\.github/(CODEOWNERS|ISSUE_TEMPLATE/.*|PULL_REQUEST_TEMPLATE\.md|copilot-instructions\.md"
+    r"|dependabot\.yml)|CHRONOGRAPH\.md|START_HERE\.md|STATUS\.md"
 )
 
 
@@ -246,7 +261,7 @@ class Fingerprint(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name, *above)
-        for name, text in {**INPUTS, **dict.fromkeys(GENERATED, "generated\n")}.items():
+        for name, text in {**INPUTS, **dict.fromkeys(NO_INPUTS, "generated\n")}.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_bytes(text.encode())
         return root
@@ -265,7 +280,7 @@ class Fingerprint(unittest.TestCase):
                     (root / name).write_bytes(text.encode())
                     self.assertNotIn(changed, seen)
                     seen.add(changed)
-            for name in GENERATED:
+            for name in NO_INPUTS:
                 (root / name).write_text("other output\n", encoding="utf-8")
             self.assertEqual(verify.source_fingerprint(root), first)
 
@@ -277,6 +292,14 @@ class Fingerprint(unittest.TestCase):
         self.assertNotEqual(names, sorted(names, key=str.lower))
         data = b"".join(name.encode() + b"\0" + INPUTS[name].encode() + b"\0" for name in names)
         self.assertEqual(verify.source_fingerprint(root)["sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_every_file_of_the_repository_is_covered_or_known_to_be_unread(self) -> None:
+        listed = subprocess.run(["git", "ls-files", "-z"], cwd=REAL_ROOT, capture_output=True, check=True).stdout
+        tracked = {name for name in listed.decode().split("\0") if name and (REAL_ROOT / name).is_file()}
+        covered = set(verify.fingerprint_files(REAL_ROOT))
+        self.assertEqual(sorted(name for name in tracked - covered if not UNREAD.fullmatch(name)), [])
+        self.assertEqual(sorted(name for name in covered if UNREAD.fullmatch(name)), [])
+        self.assertEqual([name for name in verify.fingerprint_inputs(REAL_ROOT) if not (REAL_ROOT / name).exists()], [])
 
     def test_a_directory_that_cannot_be_read_is_not_left_out(self) -> None:
         scandir = os.scandir
@@ -381,9 +404,6 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(self.site_tests(skipped).status, "INCOMPLETE")
         failing = "    def test_page(self) -> None:\n        self.fail()\n"
         self.assertEqual(self.site_tests(failing).status, "FAIL")
-
-
-REAL_ROOT = Path(__file__).resolve().parents[2]
 
 
 class DependencyChecks(unittest.TestCase):

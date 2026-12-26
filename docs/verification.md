@@ -4,10 +4,13 @@ Everything the project claims is backed by a command you can rerun. `scripts/ver
 the checks and writes machine-readable evidence (commands, exit codes, test counts, durations and
 a source fingerprint that includes uncommitted files) to `build/evidence/<profile>-<timestamp>/`.
 The fingerprint hashes every source, build and test input (the crates, the Python package, tests,
-examples, scripts, the documentation pages that run as tests, the manifests and requirement files,
-and the readme and license files that pyproject.toml packs into the distributions), never
-generated output or caches. It is made from the names below the checkout and the bytes of the files:
-the same sources have the same fingerprint wherever the checkout lies, and on every platform.
+examples, scripts, the documentation pages, the site with its demos and their data, the CI workflows,
+the manifests and requirement files, and the readme and license files that pyproject.toml packs into
+the distributions), never generated output or caches. It is made from the names below the checkout and
+the bytes of the files: the same sources have the same fingerprint wherever the checkout lies, and on
+every platform. Only files that no build and no check reads are left out, and the ledger `STATUS.md`,
+because writing a result down would outdate it; a self-test fails for a file of the repository that is
+neither covered nor known to be one of these.
 A profile exits nonzero when a mandatory step fails, errors, times out or cannot run because a tool
 is missing; a missing tool is never reported as a pass. Exit code 0 is not enough either: a test
 step that prints no recognized summary, executes no test (for example everything filtered out or
