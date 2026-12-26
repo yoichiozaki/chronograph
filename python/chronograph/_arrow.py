@@ -54,6 +54,9 @@ def _pyarrow(function: str) -> Any:
         import pyarrow
     except ImportError as exc:
         raise ImportError(f"{function} requires pyarrow (pip install pyarrow)") from exc
+    # Older versions have no streams (14) or cannot convert the string views of Polars (15 to 17).
+    if int(pyarrow.__version__.partition(".")[0]) < 18:
+        raise ImportError(f"{function} requires pyarrow 18 or newer, not {pyarrow.__version__}")
     return pyarrow
 
 

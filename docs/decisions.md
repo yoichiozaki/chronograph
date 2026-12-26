@@ -1604,3 +1604,38 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **No public persistent map for extensions (#291).** The example histogram copies one entry per
       distinct degree when a degree changes. The guide says so, and how to split a larger state. A
       public map would be an interface to keep for good, for one example of at most `2√m + 1` entries.
+94. **Tables and rdflib graphs are read as they are (#444).** A data frame had to become a list of
+    tuples, and an rdflib graph a document, before there was a snapshot. Both detours cost more than the
+    import, and nothing led from a snapshot to a table.
+    - **PyArrow takes the columns apart, the native module copies their memory.** All libraries of data
+      frames offer the Arrow C stream interface, but reading its structs takes `unsafe` code, which the
+      bindings do not have. PyArrow has it. `chronograph._arrow` passes the part of each buffer that the
+      rows use through the buffer protocol, and the way back wraps buffers that the native module has
+      filled. PyArrow is optional and imported by these functions only, like NetworkX. Rejected: an
+      Arrow crate (a large dependency in everybody's wheel), reading the C structs here, and
+      `to_pylist()` (an object per cell, the cost that this avoids).
+    - **What has no exact attribute is refused, before a row is read.** A date, a decimal or a float as a
+      weight would come back as something else. The error names the column and its type, and a cast
+      in the data frame says what is meant. Rejected: converting what looks similar (units, time
+      zones and rounding would be guesses).
+    - **A null means that there is no value.** The attribute is not set, and a field of a struct is left
+      out. Rejected: `None` for the fields of structs, as PyArrow reads them. Tables fill up the fields
+      that any row has, so what one row holds would depend on all the others.
+    - **`to_arrow` converts nothing.** A column has the one type that holds its values exactly, or there is
+      an error with the attribute and the place, so the tables always lead back to the same content.
+      Rejected: floats or JSON text for mixed columns (another graph comes back, and nobody said so) and
+      union types (data frames do not read them).
+    - **The first bad row, whatever the batches.** A batch is tried as a whole, and only a refused one
+      is searched for its first bad row, by halving. Rejected: checking every row by itself before
+      (all imports would pay for the few that fail), and errors without a row.
+    - **`from_arrow` makes a root, like the other importers.** The next version of the same history is
+      `apply_diff(diff_by_content(...))` on a branch, which the recipes show. Rejected: a function that
+      updates a workspace from a table (two calls in one, with rules of its own for missing rows).
+    - **`parse` defines what `from_rdflib` means.** The terms are read directly, but the snapshot is that of
+      the same RDF as text, with blank nodes labelled by their content. `to_rdflib` returns a `Graph` and
+      raises an error where that would leave named graphs out. Rejected: always a `Dataset` (iterating
+      over one yields quads, so code for graphs breaks), and a class that depends on the content.
+    - **Attributes in batches.** Edges of a table bring several attributes each, which made the core look
+      up the ends and the edge again for each of them. A batch is now ordered by edge with the radix sort
+      that finds repeated edges, instead of a hash set and a map of lists, and every importer is
+      faster. Rejected: a second path for tables only (two sets of rules for one result).

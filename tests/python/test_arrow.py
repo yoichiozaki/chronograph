@@ -894,6 +894,9 @@ class WithoutPyArrow(unittest.TestCase):
                 cg.from_arrow(Table(), key="line")
             with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):
                 cg.to_arrow(workspace)
+        old = mock.patch.dict(sys.modules, {"pyarrow": mock.Mock(__version__="17.0.0")})
+        with old, self.assertRaisesRegex(ImportError, "^to_arrow requires pyarrow 18 or newer, not 17.0.0$"):
+            cg.to_arrow(s)
 
 
 if __name__ == "__main__":

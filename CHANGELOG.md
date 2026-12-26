@@ -235,6 +235,15 @@ Versioned knowledge graphs, live queries and exact optimization
   calls of `add_parallel_edge` for one pair copy its parallel edges `k` times. `from_edges(...,
   multigraph=True)`, `from_networkx` of a multigraph, `CREATE` in Cypher and runs of
   `add_parallel_edge` edits in WebAssembly use it (#302, #390).
+- **Data frames, Arrow tables and rdflib graphs** ([tables](docs/python-api.md#tables-and-data-frames),
+  [rdflib](docs/rdf.md#rdflib-graphs); [decision 94](docs/decisions.md)): `cg.from_arrow(edges,
+  nodes=None, ...)` builds a snapshot from data frames of Polars and pandas, PyArrow tables and readers
+  and DuckDB relations. Booleans, integers, floats, strings, dictionary-encoded columns, lists, structs
+  and maps become attributes, multigraphs take their keys from a column, and errors name the row and
+  the column. `cg.to_arrow(snapshot)` returns the edges and the nodes as PyArrow tables, which give the
+  same content back. No cell becomes a Python object ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).
+  `rdf.from_rdflib(graph)` and `rdf.to_rdflib(snapshot, *, dataset=False)` convert rdflib's `Graph` and
+  `Dataset` without a detour by text. PyArrow (18 or newer) and rdflib stay optional (#444).
 - **Alignment on public data**: `scripts/alignment_eval.py` scores `ontology.align` on the anatomy and
   conference tracks of the Ontology Alignment Evaluation Initiative
   ([results](docs/performance.md#ontology-reasoning-alignment-and-repair-05)): F1 0.857 and 0.657 at the
@@ -252,6 +261,9 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- Imports with attributes are faster: `set_node_attributes` and `set_edge_attributes` (Rust
+  `set_node_attrs`, `set_edge_attrs`) look up an edge once for all its attributes in a batch
+  ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module

@@ -415,6 +415,38 @@ assert changed.content_digest() != base.content_digest()
 assert cg.diff_by_content(base, changed).weight_changes == [("depot", "north", 4, 5)]
 ```
 
+## Version a data frame
+
+Tables from a warehouse or a feed usually arrive whole. `from_arrow` makes a graph of a data frame of
+Polars or pandas, a PyArrow table or a DuckDB query, and `diff_by_content` finds what is different
+from the version before, although the two graphs come from different places. Applied to a branch,
+that is the next version: a small commit, to which every index moves.
+
+```python
+import polars as pl
+
+monday = pl.DataFrame({"source": ["a", "b", "c"], "target": ["b", "c", "d"], "weight": [2, 3, 4]})
+tuesday = pl.DataFrame({"source": ["a", "b", "a"], "target": ["b", "c", "d"], "weight": [2, 5, 6]})
+
+day1 = cg.from_arrow(monday, message="Monday", timestamp=1)
+distances = cg.sssp(day1, "a")
+work = day1.branch()
+work.apply_diff(cg.diff_by_content(day1, cg.from_arrow(tuesday)))
+day2 = work.commit("Tuesday", timestamp=2)
+change = cg.diff(day1, day2)
+assert change.weight_changes == [("b", "c", 3, 5)]
+assert change.added_edges == [("a", "d", 6)] and change.removed_edges == [("c", "d", 4)]
+assert distances.at(day2).distance_to("d") == 6
+
+# Results as a column of the table of nodes.
+ranks = cg.pagerank(day2).scores
+nodes = pl.DataFrame(cg.to_arrow(day2).nodes).with_columns(rank=pl.col("id").replace_strict(ranks))
+assert nodes.sort("rank", descending=True)["id"][0] == "c"
+```
+
+The same works for the graphs of rdflib ([RDF](rdf.md#rdflib-graphs)). See
+[the mapping of types](semantics.md#arrow-tables) for what a column can hold.
+
 ## Work with NetworkX
 
 Convert in either direction; use Chronograph for versioning and incremental indexes and NetworkX

@@ -290,6 +290,50 @@ a time without a time zone compares with one that has a time zone only when they
 (`xsd::parse`, `is_well_formed`, `canonical_lexical`, `compare`, `equal`), shared by the features
 that build on RDF.
 
+## rdflib graphs
+
+`rdf.from_rdflib(graph, *, message="", work_limit=None)` reads a `Graph` or a `Dataset` of
+[rdflib](https://rdflib.readthedocs.io/), and `rdf.to_rdflib(snapshot, *, dataset=False)` makes one.
+So rdflib can supply what it reads and Chronograph does not, such as RDF/XML, JSON-LD and its stores,
+and its tools can work on any version. Nothing is written or parsed in between:
+
+```python
+import rdflib
+import rdflib.compare
+
+draft = rdflib.Graph()
+draft.parse(format="json-ld", data="""{"@context": {"@vocab": "http://example.org/"},
+    "@id": "http://example.org/flu", "label": "Influenza", "causedBy": {"label": "a virus"}}""")
+first = rdf.from_rdflib(draft, message="draft")
+assert first.content_digest() == rdf.parse(draft.serialize(format="nt"), "nt").content_digest()
+
+# The next state of the graph as the next version, which holds only what has changed.
+draft.add((rdflib.URIRef(EX + "flu"), rdflib.RDF.type, rdflib.URIRef(EX + "Disease")))
+work = first.branch()
+work.apply_diff(cg.diff_by_content(first, rdf.from_rdflib(draft)))
+second = work.commit("typed")
+assert cg.diff(first, second).added_nodes == [EX + "Disease"]
+assert rdflib.compare.isomorphic(rdf.to_rdflib(second), draft)
+```
+
+- A `Graph` becomes the default graph, whatever its identifier; a `Dataset` brings its named graphs.
+  `to_rdflib` returns a `Graph`, and raises `InvalidValueError` rather than leave named graphs out:
+  `dataset=True` returns a `Dataset` with them.
+- Terms cross exactly, lexical forms included. But rdflib itself changes the form of numbers, dates
+  and booleans when it makes a literal (`"007"^^xsd:integer` becomes `"7"^^xsd:integer`), unless it
+  is told not to (`rdflib.NORMALIZE_LITERALS = False` before it parses); `to_rdflib` tells it so.
+  As everywhere here, `"x"^^xsd:string` is the term `"x"` and language tags are in lower case.
+- Blank nodes get the [stable labels](#the-mapping) that `parse` gives them, so the same graph gives the
+  same snapshot however rdflib has named them. `to_rdflib` keeps the labels of the snapshot. Prefixes
+  and named graphs without triples are not kept.
+- rdflib takes more than RDF: relative IRIs, IRIs with spaces, literals as subjects, variables and
+  formulas of N3. `from_rdflib` raises `InvalidValueError`, which shows the first such triple.
+- It also takes less, being made for RDF 1.1. `to_rdflib` raises `InvalidValueError` for strings with a
+  base direction and for triple terms, and so for annotated triples, which RDF 1.2 writes with
+  them, as well as for an `xsd:token` with white space that rdflib would replace.
+
+rdflib is optional; versions 6.0 to 7.6 were tried.
+
 ## Rust
 
 ```rust
@@ -326,7 +370,7 @@ of the W3C suites, run for software development: they are not a claim of conform
 The Python tests use [rdflib](https://rdflib.readthedocs.io/) as an independent oracle: graph
 isomorphism with the expected results of every RDF 1.1 Turtle and TriG evaluation test, with
 rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
-library. Randomized datasets round-trip through snapshots in every format (a property test),
+library or converted without text. Randomized datasets round-trip through snapshots in every format (a property test),
 random and corrupted input never panics, and ten [mutation controls](verification.md) cover
 RDFC-1.0, stable labels, annotation folding, imports, escaping, language tags, IRI resolution and
 time zones.

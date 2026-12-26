@@ -974,14 +974,63 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
   attribute (`weight=None` leaves them out, and an edge attribute with the same name raises
   `InvalidValueError`).
-- NetworkX is optional and imported only by these two functions.
+- `from_arrow(edges, nodes=None, ...)` and `to_arrow(snapshot, ...)` convert tables, and so the data
+  frames of Polars, pandas and others; see [Arrow tables](#arrow-tables).
+- NetworkX and PyArrow are optional and imported only by the functions that need them.
 - RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
-  directed multigraphs (every triple a parallel edge keyed by its predicate) and canonicalizes
-  with RDFC-1.0; see [RDF](rdf.md) for the mapping. `chronograph.sparql` queries such snapshots
+  directed multigraphs (every triple a parallel edge keyed by its predicate), converts graphs of
+  rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping. `chronograph.sparql` queries such snapshots
   and updates such workspaces with SPARQL 1.1, atomically; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
   `Reasoner` is a Datalog index with the same `at(target)` rules), aligns and repairs ontologies
   and integrates them with provenance; see [Ontologies](ontology.md).
+
+### Arrow tables
+
+`from_arrow` makes the graph that adding the nodes of the one table and then the edges of the other row
+by row would make, with the ends of an edge added as nodes where they are missing. The order of the
+rows does not matter to the content, except that automatic keys of parallel edges are given in
+that order. What a cell means depends on its column:
+
+| Column | A value | No value (null) |
+|---|---|---|
+| source, target, ID | a nonempty string | `InvalidNodeIdError` |
+| weight | an integer in `0..=2**64 - 1` | `default_weight` |
+| key (`multigraph=True`) | a string | an automatic key |
+| any other | an attribute, as below | the attribute is not set |
+
+| Arrow type of an attribute | Value |
+|---|---|
+| `bool` | `bool` |
+| `int8` to `int64`, `uint8` to `uint64` | `int`; above `2**63 - 1` a `LimitExceededError`, as for every attribute |
+| `float16`, `float32`, `float64` | `float` with the same value; the payload of a NaN is kept |
+| `string`, `large_string`, `string_view` | `str` |
+| dictionary-encoded (Polars `Categorical` and `Enum`, pandas `category`) | the value of the entry |
+| `list`, `large_list`, `fixed_size_list`, `list_view`, `large_list_view` | `list`; an item without a value is `None` |
+| `struct` | `dict` without the fields that have no value |
+| `map` with string keys | `dict`; an entry without a value is `None`, and a repeated key an `InvalidValueError` |
+| `null` | not set |
+| dates, times, durations, decimals, binary data, unions, run-end encoded and extension types, maps with other keys, structs with two fields of one name, and what is nested deeper than attribute values (32 levels, 30 for parallel edges) | `TypeError`, also inside lists and structs |
+
+- Types are checked before the first row is read, so a mistake costs a stream nothing. Columns of
+  strings or integers can be dictionary-encoded or, without any value, of type `null`. Floats are no
+  weights even if they are whole: pandas makes floats of integers where a value is missing, unless
+  the column has its type `Int64`.
+- A field of a struct that has no value is left out of the `dict` rather than kept as `None`: tables fill
+  up all fields that any row has, so the values of one row would otherwise change when another row
+  brings a new field.
+- The index of a pandas data frame is a column if it has a name, and is ignored without one.
+- An error in a cell or row is that of the first bad row of the table; nodes are read before edges.
+
+`to_arrow` writes `string` and `uint64` columns for the names and the weights and infers one type per
+attribute: `bool`, `int64`, `double`, `string`, `list` of one such type, or `struct` with a field for
+every key that occurs. It converts nothing: values of different types in one attribute (`1` and `2.5`),
+and `None` in a `dict`, which a struct cannot tell from a missing field, are an `InvalidValueError`
+that names the attribute, the place in it and the edge or node. Therefore `from_arrow(*to_arrow(s),
+directed=s.directed, multigraph=s.multigraph)` has the content of `s`, to the last bit. A column whose
+texts or lists exceed the 2 GiB that one Arrow array can address consists of several arrays, and a
+table of a billion cells or more of which fewer than one in a thousand would have a value is a
+`LimitExceededError`.
 
 ## Errors
 

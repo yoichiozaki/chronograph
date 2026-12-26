@@ -84,6 +84,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 "scripts/bench_report.py" = ["RUF001"]
 "scripts/bench_python.py" = ["RUF001"]
 "scripts/bench_library.py" = ["RUF001"]
+"scripts/bench_interop.py" = ["RUF001"]
 # Place names and lanes ("Hakodate–Aomori", "Tokyo → Kyoto") are typeset on purpose.
 "examples/resilience_lab/*.py" = ["RUF001", "RUF002", "RUF003"]
 
