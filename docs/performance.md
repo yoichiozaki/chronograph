@@ -2885,10 +2885,14 @@ The [Ontology Studio](ontology-studio.md)'s pipeline and interactive steps on it
 (seed 7: two ontologies of 323 and 316 classes, 160 case reports, 5,204 triples once integrated),
 with the WebAssembly module (`--profile wasm`). `node scripts/bench_ontology_studio.mjs` runs the
 studio's logic (`site/demo/ontology/studio.js`) 7 times after a warm-up, each time with a fresh
-module instance, and times every step around its engine calls with `performance.now()`. Outside
-the timed blocks it checks that the incremental reasoner and validator equal fresh ones, that the
-curation commits stayed incremental and that the merge finds the semantic conflict. The browser
-column is the page's own timing table (`window.studio.timings`) from three runs of
+module instance, and times every step around its engine calls with `performance.now()`. It checks that
+the curation commits stayed incremental and that the merge finds the semantic conflict. After the last
+timed step it compares the reasoner, the validator and the standing query of each of the 7 versions that
+the timed steps made with fresh ones (those of the table, where it has one): every entailed and every
+inferred triple, the unsatisfiable classes, the inconsistencies, every field of every validation result
+and every row. On the day of the figures below it compared less: the numbers of triples and of results of
+the integrated version, and the reasoner after the curation commits. A run with all 21 comparisons on
+2026-12-26 found no difference. The browser column is the page's own timing table (`window.studio.timings`) from three runs of
 `tests/site/ontology_studio_browser.mjs` in headless Chrome 159 on the built site. Windows 11,
 Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other builds were running on the
 machine, so the times are indicative. The raw output is under the ignored

@@ -1,7 +1,7 @@
 // Tests of the demos' benchmarks (scripts/bench_constellation.mjs, scripts/bench_ontology_studio.mjs):
 // a command line that asks for nothing, a repetition that measured nothing and a wrong result end them
-// without a report, the tables that Constellation timed are among those compared, and the comparisons are
-// not part of the timings.
+// without a report, every result that was timed is among those compared, and the comparisons are not
+// part of the timings.
 //   node tests/site/demo_benchmarks.mjs [path/to/chronograph_wasm.wasm]
 
 import assert from "node:assert/strict";
@@ -175,18 +175,73 @@ await check("a wrong version of the past, or the table of another one, ends Cons
   assert.throws(() => constellation.measure(lossy, WORK), /^Error: the network flat out: other links than at that moment$/);
 });
 
+// ---------------------------------------------------------------- Ontology Studio
+
+await check("the Ontology Studio's benchmark compares whole results, with the fresh indexes that it timed", async () => {
+  let change = () => undefined;
+  const cg = await engine((...request) => change(...request));
+  const done = studio.run(cg);
+  for (const [name, value] of Object.entries(done.figures)) assert.ok(Number.isFinite(value) && value > 0, name);
+  const [integrated, , , accepted] = done.versions;
+  const [fresh, freshShacl, rebuilt] = [integrated[2].reasoner, integrated[2].validator, accepted[2].reasoner].map(({ index }) => index);
+
+  const reads = [];
+  change = (op, { index, query }) => void (op === "index_read" && reads.push([index, query]));
+  assert.equal(studio.verify(cg, done), 3 * done.versions.length);
+  for (const index of [fresh, freshShacl, rebuilt]) assert.ok(reads.some(([read]) => read === index), "an index that was timed");
+  for (const [what, record] of done.versions) {
+    for (const kind of ["reasoner", "validator", "alignment"]) assert.ok(reads.some(([read]) => read === record[kind].index), `${what}: ${kind}`);
+  }
+
+  // The same numbers of results, one of them another: on each side of each comparison.
+  const spoil = (answer) => {
+    const list = answer.triples ?? answer.classes ?? answer.inconsistencies ?? answer.results ?? answer.rows;
+    if (list.length === 0) list.push("another");
+    else if (Array.isArray(list[0])) list[0] = list[0].with(-1, "another");
+    else if (typeof list[0] === "string") list[0] = "another";
+    else list[0] = { ...list[0], [Object.keys(list[0])[0]]: "another" };
+  };
+  for (const version of done.versions) {
+    for (let k = 0; k < reads.length / done.versions.length; k++) {
+      let read = 0;
+      change = (op, fields, answer) => void (op === "index_read" && read++ === k && spoil(answer));
+      const verify = () => studio.verify(cg, { ...done, versions: [version] });
+      assert.throws(verify, new RegExp(`^Error: ${version[0]}: the .* and a fresh one differ in their `), `read ${k}`);
+    }
+  }
+  // Everything that a validation result says counts, and how often it occurs.
+  const fields = ["focus_node", "path", "value", "source_shape", "constraint_component", "severity", "messages"];
+  const results = cg.call("index_read", { index: freshShacl }).results;
+  assert.deepEqual(Object.keys(results[0]).sort(), [...fields].sort());
+  for (const [what, spoiled] of [
+    ...fields.map((field) => [field, results.with(3, { ...results[3], [field]: field === "messages" ? ["another"] : "another" })]),
+    ["multiplicity", results.with(3, results[4])],
+  ]) {
+    change = (op, { index }, answer) => void (op === "index_read" && index === freshShacl && (answer.results = spoiled));
+    assert.throws(() => studio.verify(cg, done), /the integrated version: the validator .* in their validation results/, what);
+  }
+});
+
 // ---------------------------------------------------------------- the clock
 
 await check("comparing the results is not part of any figure", async () => {
   // A clock that only the engine's operations move. Those that compare results take long in one of two
   // runs, whose figures are the same all the same.
-  const figures = [];
-  for (const cost of [1, 1e6]) {
-    let time = 0;
-    const cg = await engine((op, fields) => void (time += ["info", "content"].includes(op) || wholeTable(op, fields) ? cost : 1));
-    figures.push(constellation.measure(cg, WORK, () => time).figures);
-  }
-  assert.deepEqual(figures[0], figures[1]);
+  const timed = async (measure, compares) => {
+    const figures = [];
+    for (const cost of [1, 1e6]) {
+      let time = 0;
+      const kinds = new Map();
+      const cg = await engine((op, fields, answer) => {
+        if (op === "index" || op === "index_at") kinds.set(answer.index, answer.kind);
+        time += compares(op, fields, kinds.get(fields.index)) ? cost : 1;
+      });
+      figures.push(measure(cg, () => time).figures);
+    }
+    assert.deepEqual(figures[0], figures[1]);
+  };
+  await timed((cg, now) => constellation.measure(cg, WORK, now), (op, fields) => ["info", "content"].includes(op) || wholeTable(op, fields));
+  await timed(studio.measure, (op, fields, kind) => op === "index_read" && ["reasoner", "shacl"].includes(kind));
 });
 
 await check("a run of the scripts writes what it measured", async () => {

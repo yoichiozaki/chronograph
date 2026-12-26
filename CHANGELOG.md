@@ -290,7 +290,8 @@ Versioned knowledge graphs, live queries and exact optimization
   (another method, cohorts of the other kind, flags that it ignores). The benchmarks of the demos refuse
   counts and durations of zero, and replace a report only with a complete one; that of Constellation
   compares the tables that it timed, those of the versions of the past included, with an independent
-  computation, where it had compared others computed in their place.
+  computation, where it had compared others computed in their place, and that of the Ontology Studio
+  compares every triple and every validation result, where it had compared their numbers.
 
 ## 0.4.0 — unreleased
 
