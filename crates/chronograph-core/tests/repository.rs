@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chronograph_core::{CommitId, Error, Graph, Repository, Snapshot, Value, diff, merge};
+use chronograph_core::{CommitId, Error, Graph, Remote, Repository, Snapshot, Value, diff, merge};
 use common::Rng;
 
 /// A fresh, empty directory under the system temporary directory, removed on drop.
@@ -565,6 +565,66 @@ fn corruption_is_detected() {
         Repository::open(tmp.path("r")),
         Err(Error::Io { .. })
     ));
+}
+
+/// Writes the object of a commit `id` whose header names `parent`: a corrupted one, because its
+/// content does not match its ID.
+fn forge(repo: &Repository, id: &str, parent: &str) -> CommitId {
+    let mut bytes = b"CHRCOMIT\x01\x00\x01".to_vec();
+    bytes.extend((0..32).map(|i| u8::from_str_radix(&parent[2 * i..2 * i + 2], 16).unwrap()));
+    let dir = repo.path().join("objects").join(&id[..2]);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(&id[2..]), bytes).unwrap();
+    id.parse().unwrap()
+}
+
+#[test]
+fn corrupted_headers_that_lead_in_circles_are_detected() {
+    let tmp = TempDir::new("circles");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let root = repo.store(&Graph::directed().commit("root")).unwrap();
+    let other = Repository::init(tmp.path("other")).unwrap();
+    let id = |shape: usize, k: usize| format!("{shape:032x}{k:032x}");
+    let mut shape = 0;
+    for tail in 0..6 {
+        for length in 1..8 {
+            // Commits 0, 1, ... each on the next one, and the last one on commit `tail`.
+            shape += 1;
+            let last = tail + length - 1;
+            for k in 0..=last {
+                let parent = if k == last { tail } else { k + 1 };
+                forge(&repo, &id(shape, k), &id(shape, parent));
+            }
+            let first: CommitId = id(shape, 0).parse().unwrap();
+            let failures = [
+                repo.is_ancestor(root, first).map(|_| ()),
+                repo.remote_chain(first, 16).map(|_| ()),
+                // On the way there, whatever the page size.
+                repo.remote_chain(first, last + 1).map(|_| ()),
+                {
+                    point_main(&repo, first);
+                    repo.push(&other, "main").map(|_| ())
+                },
+                repo.clone_to(tmp.path("copy")).map(|_| ()),
+                repo.update_ref("next", Some(root), None).and_then(|()| {
+                    // Moving a ref asks for the ancestry, too.
+                    let moved = repo.remote_fast_forward("next", first).map(|_| ());
+                    repo.update_ref("next", None, Some(root))?;
+                    moved
+                }),
+            ];
+            for (i, failure) in failures.into_iter().enumerate() {
+                assert!(
+                    matches!(&failure, Err(Error::InvalidFormat(m)) if m.contains("leads back")),
+                    "tail {tail}, length {length}, call {i}: {failure:?}"
+                );
+            }
+            // A commit before the circle is found all the same.
+            let last: CommitId = id(shape, last).parse().unwrap();
+            assert!(repo.is_ancestor(last, first).unwrap());
+        }
+    }
+    assert_eq!(other.refs().unwrap(), []);
 }
 
 #[test]

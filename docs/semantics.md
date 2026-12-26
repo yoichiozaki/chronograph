@@ -808,24 +808,25 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   ancestors first, each as an immutable object file named by its commit ID, and returns the commit
   ID. `load(commit_id)` reads a version back, checking every object it reads against its ID and
   every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
-  `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember
-  (see below): a version stored or loaded through the handle is returned from memory, and a
-  history is read back only to the newest remembered version, so `store(s)` followed by
-  `load(s.commit_id)` on one handle is no read-back check; load through a fresh handle (or after
-  `forget()`) to check what is on disk. `log(commit_id)` reads and checks every object of a
-  history, oldest first; `is_ancestor(a, b)` compares two stored commits. Objects are never
-  modified or deleted.
+  `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember (see
+  below): a version stored or loaded through the handle is returned from memory, and a history is
+  read back only to the newest remembered version, so `store(s)` followed by `load(s.commit_id)` on
+  one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
+  is on disk. `log(commit_id)` reads and checks every object of a history, oldest first;
+  `is_ancestor(a, b)` compares two stored commits by reading only the headers of the objects in
+  between, without checking their hashes; headers that lead round in circles, which only corruption
+  can make them do, raise `SnapshotFormatError` here, in replication and from a server. Objects are
+  never modified or deleted.
 - A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
   loading a version that shares a stored commit with a remembered one continues the remembered
-  lineage (newer commits are rebuilt on it), so versions loaded through one handle can be
-  diffed, merged and rebased with each other and with the snapshots of that lineage stored
-  through it. A snapshot of a lineage built independently with equal commits (two
-  `Graph().commit("root")` calls give equal commit IDs) is stored as given, but loading its
-  commits returns versions of the remembered lineage. `publish` and `update` compare commits, so
-  they take either; `merge`, `rebase` and `diff` compare versions, so load what they combine
-  through one handle. Loads that run at the same time through
-  one handle return the same lineage. Other handles and processes build their own lineages.
-  `forget()` drops the memory.
+  lineage (newer commits are rebuilt on it), so versions loaded through one handle can be diffed,
+  merged and rebased with each other and with the snapshots of that lineage stored through it. A
+  snapshot of a lineage built independently with equal commits (two `Graph().commit("root")` calls
+  give equal commit IDs) is stored as given, but loading its commits returns versions of the
+  remembered lineage. `publish` and `update` compare commits, so they take either; `merge`,
+  `rebase` and `diff` compare versions, so load what they combine through one handle. Loads that
+  run at the same time through one handle return the same lineage. Other handles and processes
+  build their own lineages. `forget()` drops the memory.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
   and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
   most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one
@@ -838,13 +839,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   case, which earlier versions could create on Linux, can still be read, moved and deleted there.
 - `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
   (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
-  replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises
-  `RefConflictError` (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not
-  exist (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested
-  refs, which stay. Waiting longer than
-  `lock_timeout` seconds (default 10) for another writer raises `RepositoryLockedError` (also a
-  `TimeoutError`); a lock file left by a crashed process must be deleted by hand. Reading refs and
-  objects takes no lock.
+  replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises `RefConflictError`
+  (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not exist
+  (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
+  which stay. Waiting longer than `lock_timeout` seconds (default 10) for another writer raises
+  `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
+  deleted by hand. Reading refs and objects takes no lock.
 - `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
   the snapshot was built from) to it. If another writer moved the ref first, the writer's own
   commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is
@@ -935,15 +935,17 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   under the same lock files as local writers, so local processes and remote clients can write to
   one repository at the same time.
 - A transfer lists the source's history in pages of 16, 32, 64, ... commits, doubling up to 4096,
-  until it meets a commit the destination stores, then copies the missing commits, ancestors
-  first, in batches of at most 4096 objects. A batch read stops once it holds 64 MiB of objects,
-  so its last object can take it past 64 MiB; an upload stays within about 64 MiB, objects and
-  their framing included, and an object larger than that travels alone. Each page and each batch
-  is a request to the remote side, so the number of requests grows with the history copied: the
-  first 9 pages list 8,176 commits and every further page 4,096, and copying takes at least one
-  batch per 4,096 commits, more when the objects are large (a million missing commits take 252
-  pages and at least 245 batches). The [protocol](format.md#replication-protocol) gives the exact
-  rules.
+  until it meets a commit the destination stores, then copies the missing commits, ancestors first,
+  in batches of at most 4096 objects. A listing that names a commit twice, or a page that ends
+  before it is full although commits follow, cannot be a history and raises `SnapshotFormatError`
+  at once; one transfer copies at most 2²⁴ (16,777,216) commits (`LimitExceededError`), so a source
+  whose listing never ends is given up. A batch read stops once it holds 64 MiB of objects, so its
+  last object can take it past 64 MiB; an upload stays within about 64 MiB, objects and their
+  framing included, and an object larger than that travels alone. Each page and each batch is a
+  request to the remote side, so the number of requests grows with the history copied: the first 9
+  pages list 8,176 commits and every further page 4,096, and copying takes at least one batch per
+  4,096 commits, more when the objects are large (a million missing commits take 252 pages and at
+  least 245 batches). The [protocol](format.md#replication-protocol) gives the exact rules.
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can

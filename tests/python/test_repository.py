@@ -1112,6 +1112,49 @@ class Failures(RepoTest):
                 cg.Repository(repo.path).load(plant(bad, "bad"))
         self.assertEqual(cg.Repository(repo.path).load(plant(empty, "empty")).message, "empty")
 
+    def test_a_history_that_leads_in_circles_is_a_format_error(self) -> None:
+        repo = self.repo()
+        root = repo.publish("main", cg.Graph().commit("root"), base=None).commit_id
+        circle = "b" * 64
+
+        class Hostile(http.server.BaseHTTPRequestHandler):
+            requests = 0
+
+            def do_GET(self) -> None:
+                Hostile.requests += 1
+                data = f"{circle}\n" if self.path.startswith("/refs/") else f"{circle}\nnext {circle}\n"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Hostile) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                remote = cg.RemoteRepository(f"http://127.0.0.1:{server.server_port}", timeout=5)
+                for call in (repo.fetch, repo.pull):
+                    with self.subTest(call=call), self.assertRaisesRegex(cg.SnapshotFormatError, "listed incorrectly"):
+                        call(remote, "main")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(Hostile.requests, 4)
+        # A corrupted object whose header names itself as the parent.
+        target = repo.path / "objects" / circle[:2] / circle[2:]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"CHRCOMIT" + struct.pack("<H", 1) + b"\x01" + bytes.fromhex(circle))
+        with self.assertRaisesRegex(cg.SnapshotFormatError, "leads back"):
+            repo.is_ancestor(root, circle)
+        (repo.path / "refs" / "bad").write_text(circle + "\n")
+        with self.assertRaisesRegex(cg.SnapshotFormatError, "leads back"):
+            repo.push(self.repo("other"), "bad")
+        with repo.serve() as served, self.assertRaisesRegex(cg.SnapshotFormatError, "leads back"):
+            self.repo("other").fetch(cg.RemoteRepository(served.url), "bad")
+
     def test_a_decreasing_stored_timestamp_is_a_format_error(self) -> None:
         repo = self.repo()
         root = cg.Graph().commit("root", timestamp=3)

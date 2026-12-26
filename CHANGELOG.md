@@ -279,7 +279,10 @@ Versioned knowledge graphs, live queries and exact optimization
   only in letter case no longer overwrite or delete each other on Windows and macOS: names are
   compared exactly, and on every platform a ref cannot be created beside such a name (#447).
   Cloning into a repository that exists checks every ref before it moves the first one, so a ref
-  that diverged no longer leaves the others half updated (#293).
+  that diverged no longer leaves the others half updated (#293). Histories that lead round in
+  circles, listed by a hostile server or made of corrupted object headers, raise
+  `SnapshotFormatError` instead of keeping `fetch`, `clone_from`, `is_ancestor`, `push` or a
+  server busy forever, and one transfer copies at most 2²⁴ commits (#427).
 
 ## 0.4.0 — unreleased
 

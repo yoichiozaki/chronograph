@@ -711,6 +711,89 @@ fn batch_requests_are_bounded_and_checked() {
 }
 
 #[test]
+fn listings_that_lead_in_circles_are_detected() {
+    let tmp = TempDir::new();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    let id = |k: usize| format!("{k:064x}");
+    let page = |ids: Vec<usize>, next: usize| {
+        let lines: String = ids.into_iter().map(|k| id(k) + "\n").collect();
+        format!("{lines}next {}\n", id(next))
+    };
+    let from_to = |a: usize, b: usize| (a..b).collect::<Vec<_>>();
+    // The answers to one chain request after the other, and what is wrong with the last one.
+    let cases = [
+        (vec![page(vec![0], 0)], "ends early"),
+        (vec![page(from_to(0, 16), 0)], "comes twice"),
+        (vec![page([0, 1].repeat(8), 0)], "comes twice"),
+        (
+            vec![page(from_to(0, 16), 16), page(from_to(16, 48), 3)],
+            "comes twice",
+        ),
+        (
+            vec![page(from_to(0, 16), 16), page(from_to(16, 47), 47)],
+            "ends early",
+        ),
+    ];
+    for (answers, wrong) in cases {
+        let tip = id(0);
+        // Another request would find the connection refused, which is another error.
+        let (url, done) = mock(1 + answers.len(), move |i, s| {
+            let head = head_of(s);
+            match i {
+                0 => reply(s, "200 OK", &format!("{tip}\n")),
+                _ => reply(s, "200 OK", &answers[i - 1]),
+            }
+            head
+        });
+        let result = local.fetch(&RemoteRepository::new(&url).unwrap(), "main");
+        assert!(
+            matches!(&result, Err(Error::InvalidFormat(m)) if m.contains(wrong)),
+            "{wrong}: {result:?}"
+        );
+        done.join().unwrap();
+    }
+}
+
+#[test]
+fn the_server_reports_a_history_that_leads_in_circles() {
+    let tmp = TempDir::new();
+    let (server, remote, v1) = serve(&tmp, None);
+    // Two objects whose headers name each other as the parent.
+    let ids = ["b".repeat(64), "c".repeat(64)];
+    for (id, parent) in [(&ids[0], 0xcc), (&ids[1], 0xbb)] {
+        let dir = tmp.join("origin").join("objects").join(&id[..2]);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = b"CHRCOMIT\x01\x00\x01".to_vec();
+        bytes.extend([parent; 32]);
+        std::fs::write(dir.join(&id[2..]), bytes).unwrap();
+    }
+    let addr = server.local_addr();
+    for limit in [2, 16, 4096] {
+        let request = format!("GET /chain/{}/{limit} HTTP/1.1\r\n\r\n", ids[0]);
+        let (status, body) = raw(addr, request.as_bytes());
+        assert_eq!((status, body.lines().next()), (400, Some("InvalidFormat")));
+        assert!(body.contains("leads back"), "{body}");
+    }
+    // A ref that points there cannot be fetched, and `main` cannot be moved there.
+    std::fs::write(
+        tmp.join("origin").join("refs").join("bad"),
+        format!("{}\n", ids[0]),
+    )
+    .unwrap();
+    let local = Repository::init(tmp.join("local")).unwrap();
+    for result in [
+        local.fetch(&remote, "bad"),
+        remote.remote_fast_forward("main", CommitId::from_str(&ids[0]).unwrap()),
+    ] {
+        assert!(
+            matches!(&result, Err(Error::InvalidFormat(m)) if m.contains("leads back")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(remote.remote_ref("main").unwrap(), Some(v1));
+    server.stop();
+}
+#[test]
 fn a_dishonest_history_listing_is_detected() {
     let tmp = TempDir::new();
     let origin = Repository::init(tmp.join("origin")).unwrap();

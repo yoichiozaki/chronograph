@@ -228,7 +228,7 @@ first line and its fields on the following ones, which clients turn back into th
 |---|---|---|
 | `400` | `BadRequest` | malformed HTTP: request line, header line or `Content-Length`, request line or headers over the limits below, a body shorter than declared, a `/chain` path without a limit or with a limit outside `1..=4096` |
 | `400` | `InvalidArgument` | an invalid ref name or commit ID in the path, a ref update body that is not a commit ID, an entry of an ID list that is not one |
-| `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server |
+| `400` | `InvalidFormat` | an object that does not hash to its ID or does not decode, a malformed object batch, a non-UTF-8 ref update body, a corrupted ref on the server, object headers on the server that lead round in circles |
 | `401` | `Unauthorized` | missing or wrong `Authorization: Bearer <token>` (with `WWW-Authenticate: Bearer`) |
 | `404` | `CommitNotFound`, `RefNotFound` | the commit ID, or the ref name, on the next line |
 | `404` | `NotFound` | an unknown path |
@@ -246,21 +246,22 @@ ref already holds changes nothing), so clients send a request again after `503` 
 connection that breaks before the response is complete, up to five attempts with pauses of 50,
 100, 200 and 400 ms.
 
-A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with
-`/chain` pages of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with
-`/objects/has` until it reaches a commit the destination stores (or the root). It then copies
-the missing commits, ancestors first, in batches of at most 4096: each batch is read from the
-source by the rule of `/objects/batch` (the objects stop once they total 64 MiB or more) and
-written to the destination. A client writes with `POST /objects` requests of at most 4096
-objects, adding an object while the body so far plus the object's bytes stays within 64 MiB
-(each object also takes 40 bytes of framing: its ID and its length); an object larger than that
-is sent alone, up to the 4 GiB body limit. One side of a transfer is local, so a fetch sends one
-`/chain` request per page and one `/objects/batch` request per batch, and a push one
-`/objects/has` request per page and at least one `POST /objects` request per batch. The number
-of requests therefore grows with the history copied: finding `n` missing commits takes 9 pages
-for the first 8,176 commits listed and one more page per further 4,096, and copying them takes
-at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million missing commits
-take 252 pages and at least 245 batches).
+A transfer (`push`, `fetch`, `pull`, `clone_from`) lists the source's history with `/chain` pages
+of 16, 32, 64, ... commits, doubling up to 4096, and checks each page with `/objects/has` until it
+reaches a commit the destination stores (or the root). A page starts with the commit asked for and
+is full unless it ends at the root, and no commit comes twice; a client rejects any other listing,
+and one of more than 2²⁴ missing commits. It then copies the missing commits, ancestors first, in
+batches of at most 4096: each batch is read from the source by the rule of `/objects/batch` (the
+objects stop once they total 64 MiB or more) and written to the destination. A client writes with
+`POST /objects` requests of at most 4096 objects, adding an object while the body so far plus the
+object's bytes stays within 64 MiB (each object also takes 40 bytes of framing: its ID and its
+length); an object larger than that is sent alone, up to the 4 GiB body limit. One side of a
+transfer is local, so a fetch sends one `/chain` request per page and one `/objects/batch` request
+per batch, and a push one `/objects/has` request per page and at least one `POST /objects` request
+per batch. The number of requests therefore grows with the history copied: finding `n` missing
+commits takes 9 pages for the first 8,176 commits listed and one more page per further 4,096, and
+copying them takes at least `⌈n / 4096⌉` batches, more when a batch reaches 64 MiB first (a million
+missing commits take 252 pages and at least 245 batches).
 
 Within 30 seconds of connecting, the server reads the request line and the header lines. Each of
 them may hold at most 8 KiB (8,192 bytes, counting a carriage return but not the line feed that

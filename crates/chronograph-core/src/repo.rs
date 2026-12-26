@@ -40,7 +40,7 @@
 //! replays its commits on the new tip ([`crate::rebase`]) when another writer got there first.
 //! Reading needs no lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -1009,16 +1009,19 @@ impl Repository {
     }
 
     /// Whether commit `ancestor` is `descendant` or one of its ancestors (both stored).
-    /// `O(depth)` reads of object headers.
+    /// `O(depth)` reads of object headers in constant space; `InvalidFormat` if corrupted headers
+    /// lead round in circles.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> Result<bool> {
         if !self.contains(ancestor) {
             return Err(Error::CommitNotFound(ancestor.to_string()));
         }
+        let mut walk = Walk::default();
         let mut cur = Some(descendant);
         while let Some(c) = cur {
             if c == ancestor {
                 return Ok(true);
             }
+            walk.visit(c)?;
             cur = self.parent_of(c)?;
         }
         Ok(false)
@@ -1627,6 +1630,38 @@ fn check_new_refs(names: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn cyclic(id: CommitId) -> Error {
+    invalid(format!(
+        "the history of commit {id} leads back to it: an object header is corrupted"
+    ))
+}
+
+/// Notices when a walk from parent to parent goes round in circles. Commit IDs rule that out,
+/// because each one is a hash over the parent's, but the walk reads headers without checking them.
+/// Brent's algorithm: compares every commit with a mark that moves forward at doubling distances,
+/// so it needs constant space and at most three times the steps to the end of the first round.
+#[derive(Default)]
+struct Walk {
+    mark: Option<CommitId>,
+    steps: u64,
+    limit: u64,
+}
+
+impl Walk {
+    fn visit(&mut self, id: CommitId) -> Result<()> {
+        if self.mark == Some(id) {
+            return Err(cyclic(id));
+        }
+        if self.steps == self.limit {
+            self.mark = Some(id);
+            self.steps = 0;
+            self.limit = (2 * self.limit).max(1);
+        }
+        self.steps += 1;
+        Ok(())
+    }
+}
+
 /// Checks that `bytes` is a well-formed commit object whose ID is `id`; returns its parent.
 pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Option<CommitId>> {
     if sha256(bytes) != id.0 {
@@ -1644,24 +1679,52 @@ pub(crate) const MAX_BATCH: usize = 4096;
 pub(crate) const BATCH_BYTES: usize = 64 << 20;
 /// Size of the first chain page [`transfer`] asks for; later pages double up to [`MAX_BATCH`].
 const FIRST_PAGE: usize = 16;
+/// Commits that one [`transfer`] copies at most. It has to list them all before it can copy the
+/// oldest, so without a limit a remote that never ends its listing would fill the memory.
+const MAX_TRANSFER: usize = 1 << 24;
 
 /// Copies the commits of `id`'s history that `to` lacks from `from`, ancestors first, so that
 /// `to` never holds a commit without its history. Finds them by listing `from`'s history in
 /// pages of growing size and asking `to` which it stores (stopping at the first one it has: its
 /// history is there too), then copies them in batches. Every object is checked against its ID
-/// and against the history listed.
+/// and against the history listed. `LimitExceeded` if more than [`MAX_TRANSFER`] are missing.
 fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(from: &A, to: &B, id: CommitId) -> Result<()> {
+    transfer_at_most(MAX_TRANSFER, from, to, id)
+}
+
+fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
+    limit: usize,
+    from: &A,
+    to: &B,
+    id: CommitId,
+) -> Result<()> {
     let mut missing = Vec::new();
+    let mut listed = HashSet::new();
     // The newest commit of the history that `to` stores (`None`: none of it).
     let mut base = None;
     let mut next = Some(id);
     let mut page = FIRST_PAGE;
     'walk: while let Some(start) = next {
         let (chain, after) = from.remote_chain(start, page)?;
+        let bad = |why: String| {
+            invalid(format!(
+                "the history of {start} was listed incorrectly: {why}"
+            ))
+        };
         if chain.first() != Some(&start) || chain.len() > page {
-            return Err(invalid(format!(
-                "the history of {start} was listed incorrectly"
-            )));
+            return Err(bad("another page than the one asked for".into()));
+        }
+        if after.is_some() && chain.len() < page {
+            return Err(bad("a page that ends early".into()));
+        }
+        // A commit's ID covers its parent's, so no commit comes twice in a history.
+        for &c in &chain {
+            if !listed.insert(c) {
+                return Err(bad(format!("commit {c} comes twice")));
+            }
+        }
+        if let Some(c) = after.filter(|c| listed.contains(c)) {
+            return Err(bad(format!("commit {c} comes twice")));
         }
         let present = to.remote_has(&chain)?;
         if present.len() != chain.len() {
@@ -1676,9 +1739,16 @@ fn transfer<A: Remote + ?Sized, B: Remote + ?Sized>(from: &A, to: &B, id: Commit
             }
             missing.push(c);
         }
+        if missing.len() > limit {
+            return Err(Error::LimitExceeded(format!(
+                "more than {limit} commits of the history of {id} are missing, the most that one \
+                 transfer copies"
+            )));
+        }
         next = after;
         page = (page * 2).min(MAX_BATCH);
     }
+    drop(listed);
     missing.reverse();
     let mut done = 0;
     while done < missing.len() {
@@ -1747,8 +1817,12 @@ impl Remote for Repository {
         limit: usize,
     ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
         let mut chain = Vec::new();
+        let mut listed = HashSet::new();
         let mut cur = Some(id);
         while let Some(c) = cur {
+            if !listed.insert(c) {
+                return Err(cyclic(c));
+            }
             if chain.len() == limit.max(1) {
                 break;
             }
@@ -2104,6 +2178,79 @@ mod tests {
             published(None, &[Some(&theirs), None]).unwrap(),
             ["root", "base", "mine"]
         );
+    }
+
+    /// A source whose history never ends: every page lists commits that were not listed before.
+    struct Endless(std::sync::atomic::AtomicUsize);
+
+    impl sealed::Sealed for Endless {}
+
+    impl Remote for Endless {
+        fn remote_chain(
+            &self,
+            id: CommitId,
+            limit: usize,
+        ) -> Result<(Vec<CommitId>, Option<CommitId>)> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let mut chain = vec![id];
+            while chain.len() <= limit {
+                chain.push(CommitId(sha256(&chain.last().unwrap().0)));
+            }
+            let next = chain.pop();
+            Ok((chain, next))
+        }
+
+        fn remote_has(&self, _: &[CommitId]) -> Result<Vec<bool>> {
+            unreachable!()
+        }
+
+        fn remote_read(&self, _: &[CommitId]) -> Result<Vec<Vec<u8>>> {
+            unreachable!()
+        }
+
+        fn remote_write(&self, _: &[(CommitId, Vec<u8>)]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn remote_ref(&self, _: &str) -> Result<Option<CommitId>> {
+            unreachable!()
+        }
+
+        fn remote_refs(&self) -> Result<Vec<(String, CommitId)>> {
+            unreachable!()
+        }
+
+        fn remote_fast_forward(&self, _: &str, _: CommitId) -> Result<CommitId> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_listing_without_an_end_is_given_up() {
+        let tmp = TempDir::new("endless");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let source = Endless(Default::default());
+        let start = CommitId([7; 32]);
+        match transfer_at_most(10_000, &source, &repo, start) {
+            Err(Error::LimitExceeded(m)) => assert!(m.contains("10000 commits"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        // Pages of 16, 32, ... 4096 commits: ten of them hold 12,272.
+        assert_eq!(source.0.load(Ordering::Relaxed), 10);
+        // A history of exactly the limit is copied.
+        let mut tip = Graph::directed().commit("0");
+        for k in 1..40 {
+            tip = tip.branch().commit(&k.to_string());
+        }
+        let from = Repository::init(tmp.0.join("from")).unwrap();
+        let id = from.store(&tip).unwrap();
+        assert!(matches!(
+            transfer_at_most(39, &from, &repo, id),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert!(!repo.contains(id));
+        transfer_at_most(40, &from, &repo, id).unwrap();
+        assert_eq!(repo.log(id).unwrap().len(), 40);
     }
 
     #[test]
