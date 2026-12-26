@@ -405,10 +405,12 @@ def align(
 
     Names are labels (``rdfs:label``, ``skos:prefLabel``), synonyms (``skos:altLabel``,
     ``oboInOwl:has*Synonym``) or the local name of an IRI without a label, normalized (camel case
-    split, lower case, punctuation removed). Equal names score 1 (0.9 with a synonym); other names
-    a soft token similarity whose tokens match exactly or by ISUB. With ``structural``, similarity
-    flooding and neighbourhood agreement around mutually best lexical anchors contribute
-    ``0.4 * (flooding + agreement) / 2`` to ``0.6 *`` the name similarity. Selection is
+    split, lower case, punctuation removed). Equal names score 1 (0.9 with a synonym). The
+    similarity of names is a soft token similarity whose tokens match exactly or by ISUB (1 for
+    equal names). With ``structural``, the confidence is the larger of the equal-name score and
+    ``0.6 * similarity + 0.4 * (flooding + agreement) / 2``, from similarity flooding and
+    neighbourhood agreement around mutually best lexical anchors; without it, the larger of the
+    equal-name score and the similarity. Selection is
     one-to-one by decreasing confidence, ties broken by the source and then the target IRI,
     keeping confidences of at least ``threshold``. ``subsumptions`` adds ``"<"`` / ``">"``
     correspondences for classes left without an equivalent whose labels contain each other with

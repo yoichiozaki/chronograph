@@ -1566,6 +1566,50 @@ fn labelled(classes: &[(&str, &str)], edges: &[(&str, &str)], props: &[(&str, &s
 }
 
 #[test]
+fn lexical_scores_follow_their_definition() {
+    let score = |x: &str, y: &str| {
+        let (a, b) = (
+            labelled(&[(":a", x)], &[], &[]),
+            labelled(&[(":b", y)], &[], &[]),
+        );
+        let options = AlignOptions::new()
+            .with_threshold(0.0)
+            .with_structural(false);
+        let found = align(&a, &b, &options).unwrap();
+        (found[0].confidence, found[0].matcher.clone())
+    };
+    // A token of both names weighs 1/√2, a token of one name 1.
+    let half = 0.5f64.sqrt();
+    for (x, y, expected, matcher) in [
+        ("Red Car", "blue car", half / (1.0 + half), "lexical"),
+        // One direction is 1, the other the weight of the shared tokens.
+        (
+            "Red Car",
+            "Car",
+            (1.0 + half / (1.0 + half)) / 2.0,
+            "lexical",
+        ),
+        // A typo matches with its ISUB similarity, weighted like a token of one name.
+        (
+            "Debezi Car",
+            "Debeiz Car",
+            (isub("debezi", "debeiz") + half) / (1.0 + half),
+            "lexical",
+        ),
+        // Stop words are no tokens; whole names are compared only if nothing else is left.
+        ("The Car of the Year", "Car, Year", 1.0, "lexical"),
+        ("Of the", "Of them", isub("of the", "of them"), "lexical"),
+        ("Red Car", "redCar", 1.0, "label"),
+    ] {
+        let (confidence, found) = score(x, y);
+        assert!(
+            (confidence - expected).abs() < 1e-12 && found == matcher,
+            "{x} / {y}: {confidence} ({found}), not {expected}"
+        );
+    }
+}
+
+#[test]
 fn alignment_breaks_ties_by_iri_and_is_deterministic() {
     let a = labelled(&[(":a2", "Kamido"), (":a1", "Kamido")], &[], &[]);
     let b = labelled(

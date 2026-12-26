@@ -92,7 +92,8 @@ assert [round(c.confidence, 2) for c in found] == [1.0, 0.62, 0.9, 1.0, 1.0]
 ```
 
 Equal labels score 1 and a label equal to a synonym 0.9. "Bat" and "Bats" differ, so their
-score is a string similarity. Each correspondence reads as an OWL axiom
+score combines the similarity of the names with the agreement of their neighbours
+([below](#alignment)). Each correspondence reads as an OWL axiom
 (`c.triple()`: here `owl:equivalentClass` or `owl:equivalentProperty`).
 
 ### Repairing the alignment
@@ -490,26 +491,54 @@ subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
   `oboInOwl:hasExactSynonym`, `oboInOwl:hasRelatedSynonym`, `oboInOwl:hasSynonym`) or, for an
   entity without a label, the local name of its IRI. Names are normalized: camel case and
   letter–digit boundaries split, lower case, everything that is not a letter or a digit a space.
-- **Lexical matchers.** Equal names score 1 (two labels) or 0.9 (a label and a synonym, or two
-  synonyms); matcher `"label"` or `"synonym"`. Other pairs of names score the mean of a soft
-  token similarity (a symmetric Monge–Elkan measure whose tokens, weighted `1/√df` by their
-  document frequency, match when equal or when their ISUB similarity is at least 0.75, a typo)
-  and the ISUB string similarity of Stoilos, Stamou and Kollias (ISWC 2005). Candidates are the
-  pairs of entities whose names share a token or enough character trigrams (Dice ≥ 0.4).
+- **Lexical matchers.** Two entities have an equal-name score and a similarity, each that of
+  their best pair of names, and their lexical score is the larger one:
+  - The *equal-name score* is 1 for two equal labels (matcher `"label"`), 0.9 for a label equal to
+    a synonym or two equal synonyms (`"synonym"`), and 0 without equal names.
+  - The *similarity* compares the tokens of two names, which are their words without stop words
+    ("of", "the"), by a symmetric Monge–Elkan measure: every token contributes its best match in
+    the other name, 1 for an equal token, the ISUB similarity of Stoilos, Stamou and Kollias
+    (ISWC 2005) for one that is at least 0.75 similar (a typo) and else 0. The mean is weighted by
+    `1/√df`, where `df` counts the classes (or properties) of both ontologies that have the token
+    in a name, and the means of the two directions are averaged. Only when a name consists of stop
+    words are the two whole names compared, by ISUB. Equal names have a similarity of 1.
+
+  Candidates are the pairs of entities whose names share a token or enough character trigrams
+  (Dice ≥ 0.4).
 - **Structural matchers.** Anchors are mutually best pairs with a lexical score of at least 0.8;
   the neighbours (superclasses and subclasses) of anchored classes become candidates too.
   Similarity flooding (Melnik, Garcia-Molina and Rahm, ICDE 2002; inverse-product propagation,
   fixpoint formula C, at most 10 rounds) propagates lexical scores along subclass links, and
   neighbourhood agreement, after LogMap's locality principle, is the fraction of neighbours that
   anchors pair up. A pair's confidence is the larger of its equal-name score and
-  `0.6 × lexical + 0.4 × (flooding + agreement) / 2`; matcher `"structural"` when the structure
-  contributes more than the names, `"lexical"` otherwise. Properties use the anchors of their
-  domains and ranges. With `structural=False`, the confidence is the lexical score.
+  `0.6 × similarity + 0.4 × (flooding + agreement) / 2`; without equal names, the matcher is
+  `"structural"` when `(flooding + agreement) / 2` is larger than the similarity and `"lexical"`
+  otherwise. For properties, both terms are the fraction of their domains and ranges that the
+  class correspondences pair up. With `structural=False`, the confidence is the lexical score, so
+  equal names score 1 with a synonym too.
 - **Selection.** One-to-one and greedy by decreasing confidence, ties broken by the source and
   then the target IRI, keeping confidences of at least `threshold`. With `subsumptions=True`,
   classes left without an equivalent get `"<"` / `">"` correspondences (matcher
-  `"containment"`) when the tokens of one label are a proper subset of the other's and both end
-  with the same head word ("Flying animal" < "Animal").
+  `"containment"`) when the tokens of one name are a proper subset of the other's and both end
+  with the same head word ("Flying animal" < "Animal"). Their confidence is `0.5 + 0.5 × J`, where
+  `J` is the weight of the shared tokens divided by that of all tokens.
+
+"Red Car" and "Blue Car" share one of their two tokens. As the only names, "car" occurs twice and
+the others once, so their similarity is `(1/√2) / (1 + 1/√2) = √2 − 1` in either direction:
+
+```python
+import math
+
+cars = [
+    rdf.parse(f"""
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    <http://ex/{color}/car> a owl:Class ; rdfs:label "{color} Car" .""", "turtle")
+    for color in ("Red", "Blue")
+]
+(match,) = ontology.align(*cars, threshold=0.4, structural=False)
+assert match.matcher == "lexical" and math.isclose(match.confidence, math.sqrt(2) - 1)
+```
 
 The result depends only on the two snapshots' triples and the options: no hash order, threads
 or clocks. `evaluate(found, reference)` compares two alignments by source, target, relation and

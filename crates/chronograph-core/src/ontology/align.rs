@@ -590,7 +590,7 @@ fn token_weights(a: &Entities, b: &Entities) -> HashMap<String, f64> {
         .collect()
 }
 
-/// The weighted Jaccard similarity of two token sets.
+/// The weighted Jaccard similarity of two token sets, for [`containment`].
 fn token_similarity(x: &[String], y: &[String], w: &HashMap<String, f64>) -> f64 {
     let xs: BTreeSet<&String> = x.iter().collect();
     let ys: BTreeSet<&String> = y.iter().collect();
@@ -610,7 +610,7 @@ fn trigrams(s: &str) -> BTreeSet<String> {
 struct Lexical {
     /// 1 for equal labels, 0.9 for an equal label and synonym (or two synonyms), else 0.
     exact: f64,
-    /// The mean of the token similarity and ISUB of the best pair of names.
+    /// The similarity of the best pair of names (see [`compare`]): 1 for equal names.
     similarity: f64,
 }
 
@@ -650,6 +650,8 @@ fn soft_similarity(x: &[String], y: &[String], w: &HashMap<String, f64>) -> f64 
     (one_way(x, y) + one_way(y, x)) / 2.0
 }
 
+/// Compares the names of two entities pair by pair: whether they are equal, and their
+/// [`soft_similarity`], or the ISUB of the whole names when one consists of stop words.
 fn compare(x: &[Name], y: &[Name], w: &HashMap<String, f64>) -> Lexical {
     let mut out = Lexical::default();
     for a in x {
@@ -1034,17 +1036,23 @@ fn containment(
 ///
 /// * **Lexical**: names are labels (`rdfs:label`, `skos:prefLabel`), synonyms
 ///   (`skos:altLabel`, `oboInOwl:has*Synonym`) or, without a label, the IRI's local name,
-///   [normalized](normalize). Equal names score 1 (labels) or 0.9 (a synonym); otherwise the
-///   similarity of two names is the mean of a weighted token Jaccard similarity (tokens weighted
-///   `1/sqrt(df)`) and [`isub`]. Candidate pairs share a token or enough character trigrams.
+///   [normalized](normalize). Equal names score 1 (labels) or 0.9 (a synonym). The similarity
+///   of two names is a symmetric Monge–Elkan measure of their tokens (words without stop words):
+///   the mean, weighted `1/sqrt(df)`, of each token's best match in the other name (1 for an
+///   equal token, the [`isub`] of a token if at least 0.75, else 0), averaged over both
+///   directions. Whole names are compared by [`isub`] only when one consists of stop words. The
+///   lexical score is the larger of the two. Candidate pairs share a token or enough character
+///   trigrams.
 /// * **Structural**: anchors are mutually best pairs with a lexical score of at least 0.8;
 ///   the neighbours of anchored classes become candidates too. Similarity flooding propagates
-///   the lexical scores along superclass and subclass links, and neighbourhood agreement counts
-///   the anchored neighbours. A pair's confidence is the larger of its exact-name score and
-///   `0.6 × similarity + 0.4 × (flooding + agreement) / 2`. Properties use the class anchors of
-///   their domains and ranges.
+///   the lexical scores along superclass and subclass links, and neighbourhood agreement is the
+///   fraction of neighbours that anchors pair up. A pair's confidence is the larger of its
+///   equal-name score and `0.6 × similarity + 0.4 × (flooding + agreement) / 2`; for properties,
+///   both terms are the fraction of their domains and ranges that the class correspondences pair
+///   up. Without the structural matchers it is the lexical score.
 /// * **Selection**: one-to-one and greedy, by decreasing confidence, ties broken by the source
-///   and then the target IRI, keeping confidences of at least `threshold`.
+///   and then the target IRI, keeping confidences of at least `threshold`. Subsumptions score
+///   `0.5 + 0.5 × J`, where `J` is the weight of the shared tokens divided by that of all tokens.
 ///
 /// Everything is deterministic: the result depends only on the two snapshots' triples and the
 /// options. `RequiresDirected` / `RequiresMultigraph` unless both hold RDF.

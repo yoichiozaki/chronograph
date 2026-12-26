@@ -284,6 +284,8 @@ Versioned knowledge graphs, live queries and exact optimization
   space) instead of finding nothing to validate.
 - `Reasoner.is_unsatisfiable` is true for `owl:Nothing` in the OWL 2 RL profile, as
   `explain_unsatisfiable` proves; only the list `unsatisfiable_classes` leaves it out.
+- The [description of `ontology.align`](docs/ontology.md#alignment) states how names are scored; it
+  averaged two measures that the matcher never averages.
 
 ## 0.4.0 — unreleased
 

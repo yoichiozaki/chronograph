@@ -791,7 +791,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       datatype rules, the tests leave those triples out and check the specification's rule
       directly.
     - **Alignment.** Lexical matchers (normalized labels and synonyms, equal names 1 or 0.9, a
-      soft token similarity with ISUB between tokens, ISUB between names) and structural ones
+      soft token similarity with ISUB between tokens) and structural ones
       (similarity flooding and LogMap-style neighbourhood agreement around mutually best
       anchors), combined as the larger of the equal-name score and `0.6 × lexical + 0.4 ×
       structure`, then a greedy one-to-one selection whose ties go to the smaller source and
