@@ -69,14 +69,6 @@ def _pyarrow(function: str) -> Any:
     return pyarrow
 
 
-def _names(**names: str | None) -> None:
-    """TypeError unless the names of columns, given by argument, are ``str`` or, for ``weight`` and
-    ``key``, ``None``."""
-    for argument, name in names.items():
-        if not isinstance(name, str) and not (name is None and argument in ("weight", "key")):
-            raise TypeError(f"{argument} must be a str, not {type(name).__name__}")
-
-
 def _distinct(columns: Sequence[tuple[str, str | None]]) -> None:
     """InvalidValueError if two of the ``(argument, name)`` pairs name the same column."""
     arguments: dict[str, str] = {}
@@ -420,7 +412,6 @@ def from_arrow(
         snap = cg.from_arrow(roads, directed=False)
         assert snap.edges(data=True) == [("a", "b", 2, {"lanes": 1}), ("b", "c", 3, {})]
     """
-    _names(source=source, target=target, weight=weight, key=key, id=id)
     for title, data in (("edges", edges), ("nodes", nodes)):
         if not hasattr(data, "__arrow_c_stream__") and (data is not None or title == "edges"):
             raise TypeError(
@@ -428,6 +419,9 @@ def from_arrow(
                 f"not {type(data).__name__}"
             )
     # What is wrong with an argument is noticed before a stream is read, which can be done once.
+    text, text_or_none = _interop._text, _interop._text_or_none
+    source, target, id = text("source", source), text("target", target), text("id", id)
+    weight, key = text_or_none("weight", weight), text_or_none("key", key)
     graph = Graph(directed=directed, multigraph=multigraph)
     message = _interop._message(message)
     default_weight, timestamp = _arrow_arguments(default_weight, timestamp)
@@ -494,9 +488,9 @@ def to_arrow(
     ``from_arrow(*to_arrow(s), directed=s.directed, multigraph=s.multigraph)`` has the content of ``s``.
     """
     _interop._require_snapshot(snapshot)
-    _names(source=source, target=target, weight=weight, key=key, id=id)
-    if not isinstance(key, str):
-        raise TypeError(f"key must be a str, not {type(key).__name__}")
+    text = _interop._text
+    source, target, id = text("source", source), text("target", target), text("id", id)
+    weight, key = _interop._text_or_none("weight", weight), text("key", key)
     used = [("source", source), ("target", target), ("weight", weight), ("key", key if snapshot.multigraph else None)]
     _distinct(used)
     pyarrow = _pyarrow("to_arrow")

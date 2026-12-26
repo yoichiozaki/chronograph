@@ -580,6 +580,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
   because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
   a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
+- **Python: options of another type.** `from_networkx(g, weight=123)` gave every edge the weight 1,
+  `attributes="false"` copied the attributes, and `to_networkx(s, weight=123)` made edge attributes that
+  no graph takes back. A `weight` that is no `str` or `None`, `attributes` that are no `bool` and a
+  `node_id` that cannot be called are a `TypeError` now, also for an empty graph (#510).
 - **Python: a wrong `message`** of `from_edges` and `from_networkx` is a `TypeError` before anything is
   read. It was one after the last edge, when the generator was used up (#508).
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of

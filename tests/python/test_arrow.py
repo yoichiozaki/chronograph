@@ -561,7 +561,7 @@ class Import(ArrowCase):
         cases: list[tuple[dict[str, Any], type[Exception], str]] = [
             ({"source": None}, TypeError, "^source must be a str, not NoneType$"),
             ({"id": 3}, TypeError, "^id must be a str, not int$"),
-            ({"weight": b"w"}, TypeError, "^weight must be a str, not bytes$"),
+            ({"weight": b"w"}, TypeError, "^weight must be a str or None, not bytes$"),
             ({"default_weight": 1.5}, TypeError, "weight must be an int, not float"),
             ({"default_weight": -1}, cg.InvalidWeightError, "nonnegative"),
             ({"message": 3}, TypeError, "^message must be a str, not int$"),
