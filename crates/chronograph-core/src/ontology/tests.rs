@@ -2023,7 +2023,7 @@ fn classes(names: &[&str], disjoint: &[(&str, &str)], edges: &[(&str, &str)]) ->
 /// Whether the union plus the kept correspondences leaves no class unsatisfiable that the
 /// union alone leaves satisfiable.
 fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
-    let mut g = integrate::union(a, b, "").unwrap().branch();
+    let mut g = integrate::union(a, b).unwrap().branch();
     let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     for c in kept {
         let (s, p, o) = c.triple(Vocabulary::Owl);
@@ -2051,7 +2051,7 @@ fn unions_add_each_new_triple_once_in_linear_time() {
         };
         let expected = parse((0..n).map(both).collect());
         let start = Instant::now();
-        let union = integrate::union(&a, &b, "").unwrap();
+        let union = integrate::union(&a, &b).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(union.content_digest(), expected.content_digest());
         elapsed
@@ -2595,6 +2595,31 @@ fn integration_reasons_within_the_limits_of_its_options() {
     }
 }
 
+#[test]
+fn a_lineage_keeps_only_the_ids_of_the_ontologies_integrated_into_it() {
+    let a = classes(&[":A", ":B"], &[], &[(":A", ":B")]);
+    let b = classes(&[":Y", ":Z"], &[(":Y", ":Z")], &[]);
+    let alignment = [eq(":A", ":Z", 1.0), eq(":B", ":Y", 0.5)];
+    let symbols = &a.inner.lineage.symbols;
+    let own = symbols.len();
+    // A repair only reads the ontologies, whether it succeeds or not, and an integration that
+    // exceeds the limits of reasoning takes the new IDs back.
+    let out = repair(&a, &b, &alignment, &RepairOptions::new()).unwrap();
+    assert_eq!((out.removed.len(), symbols.len()), (1, own));
+    let tight = RepairOptions::new().with_max_work(10);
+    assert!(repair(&a, &b, &alignment, &tight).is_err());
+    for repaired in [true, false] {
+        let options = IntegrateOptions::new()
+            .with_repair_options(tight)
+            .with_repair(repaired);
+        assert!(integrate(&a, &b, &alignment, &options).is_err());
+        assert_eq!(symbols.len(), own);
+    }
+    let out = integrate(&a, &b, &alignment, &IntegrateOptions::new()).unwrap();
+    assert_eq!(symbols.len(), out.snapshot.node_count());
+    assert!(symbols.len() > own);
+}
+
 fn blank_nodes(s: &Snapshot) -> usize {
     crate::rdf::to_dataset(s).unwrap().blank_node_count()
 }
@@ -2670,7 +2695,7 @@ fn blank_nodes_of_two_ontologies_stay_apart() {
     ]
     .concat();
     let types: Vec<_> = labels.iter().map(|l| (&**l, "rdf:type", ":P")).collect();
-    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]), "");
+    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]));
     assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
 }
 
@@ -2724,7 +2749,7 @@ fn unions_are_rdf_merges() {
             g.commit("")
         };
         let (a, b) = (version(&x), version(&y));
-        let merged = super::integrate::union(&a, &b, "").unwrap();
+        let merged = super::integrate::union(&a, &b).unwrap();
         // The documents have no label in common, so together they are their RDF merge.
         let expected = parse_dataset(&format!("{core}{x}{y}"), Format::TriG, None).unwrap();
         let actual = to_dataset(&merged).unwrap();
@@ -2734,8 +2759,11 @@ fn unions_are_rdf_merges() {
         // The labels are those of a parsed snapshot, and nothing of `a` changed.
         let again = crate::rdf::from_dataset(&actual, None, "").unwrap();
         assert_eq!(again.content_digest(), merged.content_digest());
-        let change = crate::diff(&a, &merged).unwrap();
-        assert!(change.removed_nodes.is_empty() && change.removed_edges.is_empty());
+        let view = crate::rdf::RdfView::new(&merged).unwrap();
+        for q in crate::rdf::RdfView::new(&a).unwrap().quads() {
+            let kept = view.annotations(q.subject(), q.predicate(), q.object(), q.graph());
+            assert_eq!(kept.as_ref(), Some(q.annotations()), "{q:?}");
+        }
         relabelled += crate::rdf::mapping::standardize_apart(&a, &b).len();
     }
     assert!(relabelled > 100, "{relabelled}");

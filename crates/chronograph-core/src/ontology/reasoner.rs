@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::attrs::{Attrs, Value};
 use crate::datalog::{Datalog, DatalogOptions, DatalogStats, StepKind, Term};
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
+use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
@@ -572,7 +572,7 @@ impl Reasoner {
         for (s, p, o) in &inferred {
             pairs.entry((s, o)).or_default().push(p);
         }
-        g.unlocked(|g| {
+        let add = |g: &mut Graph| {
             g.add_nodes(nodes.iter().copied())?;
             let mut added: Vec<(&str, &str, u64)> = Vec::new();
             let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
@@ -592,7 +592,8 @@ impl Reasoner {
                 }
             }
             g.set_edge_attrs(records)
-        })?;
+        };
+        g.transaction(|g| g.unlocked(add))?;
         Ok(g.commit(message))
     }
 }
