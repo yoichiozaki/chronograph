@@ -2726,8 +2726,8 @@ policy, medians as above:
   update, and the updates concern the same nodes: the triples that a query can read lead back to the
   focus nodes in the same way as those of a path. (The deletions concern fewer nodes because no query
   asks for the class of an acquaintance, as `sh:class` does.)
-- A plan serves all focus nodes of a version. An update makes the plans of the queries it runs again,
-  which is most of the 0.1 ms for one triple.
+- One plan of a query serves all focus nodes of a version. An update plans the queries that it runs
+  again.
 
 ## Query engine (0.5)
 
