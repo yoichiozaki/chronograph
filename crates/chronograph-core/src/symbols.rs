@@ -3,9 +3,10 @@
 //! Every lineage (all versions descending from one root) owns one append-only symbol table.
 //! A handle, once assigned to an identifier, means that identifier in every version of the
 //! lineage, including siblings, so comparing handles within a lineage is comparing external
-//! IDs. Handles are never recycled. Identifiers introduced by dropped branches stay interned
-//! until the whole lineage is dropped; memory is bounded by the number of distinct IDs ever
-//! introduced in the lineage.
+//! IDs. Handles are never recycled while anything can refer to them. Identifiers introduced by
+//! dropped branches stay interned until the whole lineage is dropped; memory is bounded by the
+//! number of distinct IDs ever introduced in the lineage. The exception is a failed attempt that
+//! its caller takes back completely (see `savepoint`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -38,6 +39,14 @@ pub(crate) struct SymbolTable {
     index: RwLock<HashMap<Arc<str>, Handle>>,
     /// Cached positions of handles in external-ID order (see [`SymbolTable::ranks`]).
     ranks: RwLock<Option<Arc<[u32]>>>,
+}
+
+/// A symbol table at one moment (see [`SymbolTable::restore`]).
+pub(crate) struct Mark {
+    len: usize,
+    capacity: usize,
+    dir: Arc<Vec<Chunk>>,
+    ranks: Option<Arc<[u32]>>,
 }
 
 /// Immutable, lock-free view of all handles interned when the view was taken.
@@ -97,6 +106,44 @@ impl SymbolTable {
             *cached = Some(ranks.clone());
         }
         Some(ranks)
+    }
+
+    /// The table as it is now, for [`SymbolTable::restore`]. `O(1)`.
+    pub(crate) fn mark(&self) -> Mark {
+        let index = read(&self.index);
+        Mark {
+            len: index.len(),
+            capacity: index.capacity(),
+            dir: read(&self.dir).clone(),
+            ranks: read(&self.ranks).clone(),
+        }
+    }
+
+    /// Forgets every name interned since `mark`, whose handles go to the next new names. Only for
+    /// a caller that knows that no version, workspace or index holds one of these handles any
+    /// more; views from before stay valid. `O(forgotten names + chunks of the table)`.
+    pub(crate) fn restore(&self, mark: Mark) {
+        let mut index = write(&self.index);
+        if index.len() > mark.len {
+            let names = self.view();
+            for h in mark.len..index.len() {
+                index.remove(names.get(h as Handle));
+            }
+            index.shrink_to(mark.capacity);
+            let mut dir = Vec::clone(&mark.dir);
+            // Slots are written once, so a chunk that keeps some of its names is replaced.
+            if let Some(chunk) = dir.get_mut(mark.len >> CHUNK_BITS) {
+                let kept = mark.len & (CHUNK - 1);
+                *chunk = (0..CHUNK)
+                    .map(|i| match chunk[i].get() {
+                        Some(name) if i < kept => OnceLock::from(name.clone()),
+                        _ => OnceLock::new(),
+                    })
+                    .collect();
+            }
+            *write(&self.dir) = Arc::new(dir);
+        }
+        *write(&self.ranks) = mark.ranks;
     }
 
     /// Interns all names (existing names keep their handle). Callers validate capacity first,

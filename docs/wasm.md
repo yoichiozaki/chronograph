@@ -77,7 +77,11 @@ A request is a JSON object with an `op` field; the response is `{"ok": result}` 
 `{"error": {"name", "kind", "message", ...details}}`. The wrapper returns `result` or throws a
 `ChronographError` with `name`, `kind` and `details`. Requests are checked strictly: unknown
 fields, unknown operations and mistyped values are errors (`RequestError`), never ignored, and a
-rejected request changes nothing.
+rejected request changes nothing. That includes what one cannot see: the node IDs that it was
+the first to use and the version numbers that it got to are taken back, so a later request does
+the same work (`mode`, `stats`) and returns the same versions as if the rejected one had never been
+sent, whether it failed at an unknown field, at the last of many edits or in the middle of
+`advance`.
 
 **Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
 handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released or

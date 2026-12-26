@@ -614,6 +614,38 @@ check("two different standing queries have no changes between them", () => {
   cg.release([], made);
 });
 
+check("a rejected request changes nothing that a later one could see or pay for", () => {
+  const node = (id) => ({ op: "add_node", id });
+  const names = Array.from({ length: 1200 }, (_, i) => String(i));
+  const ring = names.map((u, i) => ({ op: "add_edge", u, v: names[(i + 1) % names.length], weight: 1 }));
+  const strangers = Array.from({ length: 9000 }, (_, i) => node(`extra${i}`));
+  /** The same work in a module of its own, with or without rejected requests in between. */
+  const work = (rejected) => {
+    const own = new Chronograph(new WebAssembly.Instance(module));
+    const reject = (op, fields, name) => {
+      if (!rejected) return;
+      const handles = own.call("handles");
+      assert.throws(() => own.call(op, fields), (e) => e.name === name);
+      assert.deepEqual(own.call("handles"), handles);
+    };
+    reject("create", { edits: strangers, messsage: "unknown field" }, "RequestError");
+    reject("create", { edits: [...strangers, node("extra0")] }, "NodeExistsError");
+    const start = own.create({ directed: false, edits: [...names.map(node), ...ring] });
+    const index = own.call("index", { snapshot: start.snapshot, kind: "components", policy: "dynamic" });
+    reject("commit", { parent: start.snapshot, edits: strangers, messsage: "unknown field" }, "RequestError");
+    reject("commit", { parent: start.snapshot, edits: [...strangers, { op: "remove_node", id: "missing" }] }, "NodeNotFoundError");
+    reject("advance", { parent: start.snapshot, commits: [{ edits: strangers }, { edits: [node("0")] }], indexes: [index.index] }, "NodeExistsError");
+    const after = own.commit(start.snapshot, [node("new"), { op: "remove_edge", u: "0", v: "1" }]);
+    const moved = own.call("index_at", { index: index.index, snapshot: after.snapshot });
+    return { start, index, after, moved, unrelated: own.create({ edits: [node("z")] }), size: own.call("to_bytes", { snapshot: after.snapshot }).data.length };
+  };
+  // The search for another way around the ring exceeds its budget, which depends on how many node
+  // IDs the lineage knows.
+  const clean = work(false);
+  assert.equal(clean.moved.mode, "rebuild");
+  assert.deepEqual(work(true), clean);
+});
+
 check("malformed requests never break the instance", () => {
   assert.throws(() => cg.call("no_such_op"), (e) => e.name === "RequestError");
   assert.throws(() => cg.call("info", { snapshot: 99999 }), (e) => e.name === "HandleError");

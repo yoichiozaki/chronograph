@@ -1282,6 +1282,14 @@ Short record of reversible decisions and their tradeoffs. Newest last.
 90. **A rejected request leaves no trace, and a form can name every value.** The review of the
     WebAssembly build and of the Playground found one weakness in many places: something was lost or
     changed on the way, without a word.
+    - **Rejected requests are taken back, not checked in advance.** A branch interns node IDs and takes
+      version numbers from its lineage. Both outlived a failure, and they matter: budgets follow the
+      number of known IDs, so a later update chose another path. A session owns every object of its
+      lineages, so a savepoint per request can note the length of the table and the next number, in
+      constant time, and return to them once everything that the request made is dropped. Rejected:
+      validating first (a long edit list, a statement or a stream fails late by nature, and each new
+      operation would have to know the rule), and a private table for every branch (each lookup in the
+      core would pay for it).
     - **A NaN keeps its bits** in a `Float64` object, the wrapper's form for what a JavaScript number
       cannot hold. Rejected: one NaN for all (the snapshot format and the digests of Python and Rust
       tell them apart, so a change set would not replay).

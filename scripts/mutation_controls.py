@@ -444,6 +444,15 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a rejected WebAssembly request keeps the node IDs and version numbers that it used",
+        WASM_API,
+        "            savepoint.rollback();",
+        "            drop(savepoint);",
+        "tests::rejected_requests_leave_no_trace",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
         REPO,
         "            && !self.contains(parent)\n",

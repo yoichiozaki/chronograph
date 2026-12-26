@@ -1,13 +1,14 @@
 //! The session state (snapshot and index handles) and the operations of the protocol.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
 use chronograph_core::{
     Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
-    SNAPSHOT_FORMAT_VERSION, ShortestPaths, Snapshot, SsspOptions, UpdateMode, UpdatePolicy,
-    VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content, execute, merge,
-    merge_at, query, rebase, revert,
+    SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
+    UpdatePolicy, VERSION, Value, VersionId, amend, common_ancestor, diff, diff_by_content,
+    execute, merge, merge_at, query, rebase, revert,
 };
 
 use crate::args::{Args, What};
@@ -41,6 +42,19 @@ impl Index {
             Index::Shacl(v) => Index::Shacl(v.at(target)?),
             Index::Reasoner(r) => Index::Reasoner(r.at(target)?),
         })
+    }
+
+    /// The version the index describes.
+    fn snapshot(&self) -> &Snapshot {
+        match self {
+            Index::Paths(p) => p.snapshot(),
+            Index::Components(c) => c.snapshot(),
+            Index::PageRank(p) => p.snapshot(),
+            Index::Datalog(d) => d.snapshot(),
+            Index::Standing(q) => q.snapshot(),
+            Index::Shacl(v) => v.snapshot(),
+            Index::Reasoner(r) => r.snapshot(),
+        }
     }
 
     /// How the index was last derived.
@@ -81,7 +95,8 @@ enum Out {
 /// Every request is a JSON object with an `"op"` field; every response is `{"ok": result}` or
 /// `{"error": {"name", "kind", "message", ...details}}`. The repository's `docs/wasm.md`
 /// documents the operations. Handles are never reused, so a released or unknown handle is an
-/// error (`HandleError`) rather than a different object.
+/// error (`HandleError`) rather than a different object. A request that fails leaves no trace:
+/// later requests do the same work and return the same results as without it.
 ///
 /// ```
 /// use chronograph_wasm::Session;
@@ -104,6 +119,8 @@ pub struct Session {
     next: u64,
     snapshots: BTreeMap<u64, Snapshot>,
     indexes: BTreeMap<u64, Index>,
+    /// While a request is answered: the lineages it reads, as they were before.
+    savepoint: RefCell<Option<Savepoint>>,
 }
 
 impl fmt::Debug for Session {
@@ -502,7 +519,21 @@ impl Session {
         (self.snapshots.len(), self.indexes.len())
     }
 
+    /// Answers one request. Operations edit branches of the snapshots they are given, which
+    /// share the interned node IDs and the version numbers of the lineage; both are taken back
+    /// when the request fails (an unknown field or a late invalid edit, for example).
     fn dispatch(&mut self, req: &Json) -> Result<Json, ApiError> {
+        self.savepoint.replace(Some(Savepoint::new()));
+        let answer = self.answer(req);
+        // All that a failed request made is dropped by now, and nobody else has a reference.
+        let savepoint = self.savepoint.take();
+        if let (Err(_), Some(savepoint)) = (&answer, savepoint) {
+            savepoint.rollback();
+        }
+        answer
+    }
+
+    fn answer(&mut self, req: &Json) -> Result<Json, ApiError> {
         let a = Args::new(req, "request")?;
         let op = a.str("op")?;
         let out = self.run(op, &a)?;
@@ -589,19 +620,31 @@ impl Session {
         summary
     }
 
+    /// Has the savepoint of the request cover the lineage of `s`.
+    fn cover(&self, s: &Snapshot) {
+        if let Some(savepoint) = &mut *self.savepoint.borrow_mut() {
+            savepoint.cover(s);
+        }
+    }
+
     fn snapshot(&self, a: &Args, key: &str) -> Result<Snapshot, ApiError> {
         let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
-        self.snapshots
+        let s = self
+            .snapshots
             .get(&h)
-            .cloned()
-            .ok_or_else(|| handle_error(a.field(key), Some(h)))
+            .ok_or_else(|| handle_error(a.field(key), Some(h)))?;
+        self.cover(s);
+        Ok(s.clone())
     }
 
     fn index(&self, a: &Args, key: &str) -> Result<&Index, ApiError> {
         let h = a.u64(key).map_err(|_| handle_error(a.field(key), None))?;
-        self.indexes
+        let index = self
+            .indexes
             .get(&h)
-            .ok_or_else(|| handle_error(a.field(key), Some(h)))
+            .ok_or_else(|| handle_error(a.field(key), Some(h)))?;
+        self.cover(index.snapshot());
+        Ok(index)
     }
 
     /// A list of handles, each a handle number (plain or `$int`), live in `live`, listed once;

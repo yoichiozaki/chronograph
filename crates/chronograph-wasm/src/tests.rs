@@ -987,6 +987,225 @@ fn malformed_requests_are_rejected_without_side_effects() {
     }
 }
 
+/// `j` with the lineage numbers of its version IDs replaced by the order in which they appear:
+/// the tests of this process share the counter of lineages.
+fn without_lineages(j: &Json, seen: &mut Vec<String>) -> Json {
+    match j {
+        Json::Arr(items) => Json::Arr(items.iter().map(|x| without_lineages(x, seen)).collect()),
+        Json::Obj(entries) => Json::Obj(
+            entries
+                .iter()
+                .map(|(k, v)| {
+                    let v = match (k.as_str(), v) {
+                        ("version" | "parent", Json::Str(id)) => {
+                            let (lineage, number) = id.split_once(':').unwrap();
+                            if !seen.iter().any(|l| l == lineage) {
+                                seen.push(lineage.into());
+                            }
+                            let i = seen.iter().position(|l| l == lineage).unwrap();
+                            Json::Str(format!("{i}:{number}"))
+                        }
+                        _ => without_lineages(v, seen),
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// A request that fails with an error of this class, given the replies before it.
+type Rejected<'a> = (&'a dyn Fn(&[Json]) -> String, &'a str);
+
+/// Sends `setup`, `rejected` in each of its forms, which must all fail, and `later`, and requires
+/// the replies to `later` that a session gives which never got a rejected request.
+fn assert_no_trace(setup: &[String], rejected: &[Rejected<'_>], later: &[String]) {
+    let replies = |wrong: Option<&Rejected<'_>>| -> Vec<Json> {
+        let mut s = Session::new();
+        let mut all: Vec<Json> = setup.iter().map(|r| ok(&mut s, r)).collect();
+        if let Some((request, class)) = wrong {
+            let (request, handles) = (request(&all), s.live_handles());
+            for _ in 0..2 {
+                let e = err(&mut s, &request);
+                assert_eq!(name(&e), *class, "{}", e.to_text());
+            }
+            assert_eq!(s.live_handles(), handles);
+        }
+        all.extend(later.iter().map(|r| ok(&mut s, r)));
+        let mut seen = Vec::new();
+        all.iter().map(|r| without_lineages(r, &mut seen)).collect()
+    };
+    let expected = replies(None);
+    for wrong in rejected {
+        for (i, (got, want)) in replies(Some(wrong)).iter().zip(&expected).enumerate() {
+            assert_eq!(got.to_text(), want.to_text(), "{} reply {i}", wrong.1);
+        }
+    }
+}
+
+#[test]
+fn rejected_requests_leave_no_trace() {
+    // A ring whose reconnection search is just above the floor of the work budget, and enough
+    // new IDs to raise the budget above it if they stayed interned.
+    let n = 600;
+    let ring: Vec<String> = (0..n)
+        .map(|i| format!(r#"{{"op":"add_node","id":"{i}"}}"#))
+        .chain((0..n).map(|i| {
+            format!(
+                r#"{{"op":"add_edge","u":"{i}","v":"{}","weight":1}}"#,
+                (i + 1) % n
+            )
+        }))
+        .collect();
+    let more: Vec<String> = (0..4_000)
+        .map(|i| format!(r#"{{"op":"add_node","id":"x{i}"}}"#))
+        .collect();
+    let more = more.join(",");
+    let list: Vec<String> = (0..4_000).map(|i| format!(r#""x{i}""#)).collect();
+    let list = list.join(",");
+    let request = |text: &str| text.replace("MORE", &more).replace("LIST", &list);
+    let fixed = |text: &'static str| {
+        let text = request(text);
+        move |_: &[Json]| text.clone()
+    };
+    let setup = [
+        format!(
+            r#"{{"op":"create","directed":false,"timestamp":5,"edits":[{}]}}"#,
+            ring.join(",")
+        ),
+        r#"{"op":"index","snapshot":1,"kind":"components","policy":"dynamic"}"#.into(),
+        r#"{"op":"index","snapshot":1,"kind":"shortest_paths","source":"0","policy":"dynamic"}"#
+            .into(),
+        r#"{"op":"commit","parent":1,"edits":[{"op":"set_weight","u":"5","v":"6","weight":9}]}"#
+            .into(),
+    ];
+    let later: Vec<String> = [
+        r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"new"},{"op":"remove_edge","u":"0","v":"1"}]}"#,
+        r#"{"op":"index_at","index":2,"snapshot":5}"#,
+        r#"{"op":"index_at","index":3,"snapshot":5}"#,
+        r#"{"op":"advance","parent":5,"indexes":[6,7],"watch":["2"],"commits":[
+            {"edits":[{"op":"add_node","id":"z"},{"op":"add_node","id":"y"},{"op":"add_edge","u":"y","v":"z","weight":2}]},
+            {"edits":[{"op":"remove_edge","u":"300","v":"301"},{"op":"add_edge","u":"0","v":"z","weight":1}]}]}"#,
+        r#"{"op":"create"}"#,
+        r#"{"op":"history","snapshot":8}"#,
+        r#"{"op":"handles"}"#,
+    ]
+    .map(String::from)
+    .to_vec();
+    let typo = fixed(r#"{"op":"commit","parent":1,"edits":[MORE],"messsage":"typo"}"#);
+    let digest = fixed(r#"{"op":"commit","parent":1,"edits":[MORE],"digest":"no"}"#);
+    let late = fixed(
+        r#"{"op":"commit","parent":4,"edits":[MORE,{"op":"add_edge","u":"x0","v":"missing","weight":1}]}"#,
+    );
+    let earlier = fixed(r#"{"op":"commit","parent":1,"edits":[MORE],"timestamp":4}"#);
+    let entry = fixed(
+        r#"{"op":"advance","parent":1,"indexes":[2,3],"commits":[{"edits":[MORE]},{"edits":[{"op":"add_node","id":"0"}]}]}"#,
+    );
+    let index = fixed(
+        r#"{"op":"advance","parent":1,"indexes":[3],"commits":[{"edits":[MORE]},{"edits":[{"op":"remove_node","id":"0"}]}]}"#,
+    );
+    let advance = fixed(r#"{"op":"advance","parent":1,"commits":[{"edits":[MORE]}],"wtach":[]}"#);
+    let execute = fixed(
+        r#"{"op":"execute","parent":1,"edits":[MORE],"query":"CREATE (n) RETURN id(n)","mesage":""}"#,
+    );
+    let statement = fixed(r#"{"op":"execute","parent":1,"edits":[MORE],"query":"RETURN 1 / 0"}"#);
+    let diff = fixed(
+        r#"{"op":"apply_diff","snapshot":1,"diff":{"added_nodes":[LIST]},"messages":"typo"}"#,
+    );
+    let cut = fixed(r#"{"op":"without_history","snapshot":1,"message":"x"}"#);
+    let merge = fixed(r#"{"op":"merge","ours":1,"theirs":4,"mesage":"x"}"#);
+    let amend = |replies: &[Json]| {
+        request(&format!(
+            r#"{{"op":"amend","snapshot":4,"version":{},"diff":{{"added_nodes":[LIST],"weight_changes":[["5","6",1,3]]}}}}"#,
+            replies[0].at("version").to_text()
+        ))
+    };
+    let create = fixed(r#"{"op":"create","edits":[MORE,{"op":"remove_node","id":"y"}]}"#);
+    let operator = fixed(r#"{"op":"run","snapshot":1,"algorithm":"complement","digests":true}"#);
+    assert_no_trace(
+        &setup,
+        &[
+            (&typo, "RequestError"),
+            (&digest, "RequestError"),
+            (&late, "NodeNotFoundError"),
+            (&earlier, "InvalidValueError"),
+            (&entry, "NodeExistsError"),
+            (&index, "SourceMissingError"),
+            (&advance, "RequestError"),
+            (&execute, "RequestError"),
+            (&statement, "InvalidValueError"),
+            (&diff, "RequestError"),
+            (&cut, "RequestError"),
+            (&merge, "RequestError"),
+            (&amend, "ReplayConflictError"),
+            (&create, "NodeNotFoundError"),
+            (&operator, "RequestError"),
+        ],
+        &later,
+    );
+}
+
+#[test]
+fn rejected_rdf_and_ontology_requests_leave_no_trace() {
+    let n = 600;
+    let node = |i: usize| format!("<http://ex/{i}>");
+    let link = |i: usize, j: usize| format!("{} <http://ex/p> {} .", node(i), node(j));
+    let ring: Vec<String> = (0..n).map(|i| link(i, (i + 1) % n)).collect();
+    let more: Vec<String> = (n..n + 4_000).map(|i| link(i, 0)).collect();
+    let (ring, more) = (ring.join("\\n"), more.join(" "));
+    let setup = [
+        format!(r#"{{"op":"rdf_parse","data":"{ring}","format":"nt"}}"#),
+        r#"{"op":"index","snapshot":1,"kind":"components","weak":true,"policy":"dynamic"}"#.into(),
+    ];
+    let later: Vec<String> = [
+        r#"{"op":"sparql_update","parent":1,"update":"DELETE DATA { <http://ex/0> <http://ex/p> <http://ex/1> } ; INSERT DATA { <http://ex/a> <http://ex/p> <http://ex/a> }"}"#,
+        r#"{"op":"index_at","index":2,"snapshot":3}"#,
+        r#"{"op":"rdf_parse","data":"","format":"nt"}"#,
+    ]
+    .map(String::from)
+    .to_vec();
+    let failing_step = |_: &[Json]| {
+        format!(
+            r#"{{"op":"sparql_update","parent":1,"update":"INSERT DATA {{ {more} }} ; DROP GRAPH <http://ex/none>"}}"#
+        )
+    };
+    let update = |_: &[Json]| {
+        format!(
+            r#"{{"op":"sparql_update","parent":1,"update":"INSERT DATA {{ {more} }}","mesage":""}}"#
+        )
+    };
+    let commit = |_: &[Json]| {
+        format!(r#"{{"op":"rdf_commit","parent":1,"data":"{more}","format":"turtle","bas":""}}"#)
+    };
+    let parse =
+        |_: &[Json]| format!(r#"{{"op":"rdf_parse","data":"{more}","format":"turtle","bas":""}}"#);
+    assert_no_trace(
+        &setup,
+        &[
+            (&failing_step, "InvalidValueError"),
+            (&update, "RequestError"),
+            (&commit, "RequestError"),
+            (&parse, "RequestError"),
+        ],
+        &later,
+    );
+    // The reasoner's index is all that `ontology_materialize` names of the lineage it extends.
+    let doc = "PREFIX : <http://ex/>\\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\\n\
+               :Cat rdfs:subClassOf :Animal .\\n:tom a :Cat .";
+    let setup = [
+        format!(r#"{{"op":"rdf_parse","data":"{doc}","format":"turtle"}}"#),
+        r#"{"op":"index","snapshot":1,"kind":"reasoner","policy":"dynamic"}"#.into(),
+    ];
+    let materialize =
+        |_: &[Json]| r#"{"op":"ontology_materialize","index":2,"mesage":"typo"}"#.to_string();
+    let later = [
+        r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"http://ex/z"}]}"#.to_string(),
+        r#"{"op":"ontology_materialize","index":2}"#.to_string(),
+    ];
+    assert_no_trace(&setup, &[(&materialize, "RequestError")], &later);
+}
+
 #[test]
 fn releasing_handles_frees_them() {
     let mut s = Session::new();
