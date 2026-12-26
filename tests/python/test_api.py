@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import gc
+import inspect
 import sys
 import threading
 import time
+import typing
 import unittest
 import weakref
 from collections.abc import Callable, Iterator
 from typing import Any, assert_type
 
 import chronograph as cg
+from chronograph import algorithms, ontology, rdf, shacl, sparql
 
 
 def tokyo() -> cg.Snapshot:
@@ -482,6 +487,195 @@ class Lifetimes(unittest.TestCase):
             t.join()
         self.assertEqual(sorted(r for r in results if r is not None), list(range(6)))
         self.assertEqual(cg.sssp(base, "v00000").distance_to(f"v{n - 1:05}"), n - 1)
+
+
+def containers(value: object) -> list[Any]:
+    """Every list and dict in ``value``, at any depth."""
+    if isinstance(value, list | tuple):
+        inside: list[object] = list(value)
+    elif isinstance(value, dict):
+        inside = list(value.values())
+    elif dataclasses.is_dataclass(value):
+        inside = [getattr(value, field.name) for field in dataclasses.fields(value) if field.name[0] != "_"]
+    else:
+        return []
+    own = [value] if isinstance(value, list | dict) else []
+    return own + [found for item in inside for found in containers(item)]
+
+
+class Ownership(unittest.TestCase):
+    """Lists and dicts belong to whoever asked for them: changing one changes neither the object it
+    came from nor what the next reader gets."""
+
+    def setUp(self) -> None:
+        g = cg.Graph(directed=True)
+        g.add_node("a", {"tags": ["x", {"deep": [1]}], "label": "N"})
+        g.add_nodes(["b", "c"])
+        g.add_edges([("a", "b", 3), ("b", "c", 2)])
+        g.set_edge_attr("a", "b", "log", [{"n": 1}])
+        self.old = g.commit("old", timestamp=1)
+        g.set_node_attr("a", "tags", ["y", {"deep": [2]}])
+        g.add_edge("c", "a", 1)
+        self.new = g.commit("new", timestamp=2)
+        g.set_node_attr("a", "tags", [])
+        self.later = g.commit("later", timestamp=3)
+        m = cg.Graph(directed=True, multigraph=True)
+        m.add_nodes(["a", "b"])
+        m.add_parallel_edge("a", "b", 3, {"log": [1]}, key="tags")
+        self.multi = m.commit("parallel")
+        self.ring = cg.from_edges([("a", "b", 1), ("b", "c", 2), ("a", "c", 3)], directed=False)
+        self.zoo = rdf.parse(
+            """@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            :Cat rdfs:subClassOf :Pet . :Pet rdfs:subClassOf :Cat . :Cat owl:disjointWith :Dog .
+            :Mule rdfs:subClassOf :Cat, :Dog . :tom a :Cat, :Dog .""",
+            "turtle",
+        )
+        self.shapes = shacl.Shapes(
+            """@prefix sh: <http://www.w3.org/ns/shacl#> .
+            <http://ex/S> sh:targetNode <http://ex/tom> ; sh:property [ sh:path <http://ex/name> ; sh:minCount 1 ] ."""
+        )
+
+    def failure(self, call: Callable[[], object]) -> cg.ChronographError:
+        with self.assertRaises(cg.ChronographError) as caught:
+            call()
+        return caught.exception
+
+    def merge(self) -> cg.Snapshot:
+        """Fails with a conflict of lists: both sides changed ``tags``."""
+        other = self.old.branch()
+        other.set_node_attr("a", "tags", ["z"])
+        return cg.merge(self.new, other.commit())
+
+    def objects(self) -> list[object]:
+        """One object of every public class that reads its own state again."""
+        s, u = self.new, self.ring
+        read = "MATCH (n)-[r]->(m) RETURN n.tags, r, properties(n), collect(m)"
+        rules = 'tagged(X, V) :- attr(X, "tags", V).'
+        debt = cg.from_edges([("a", "b", 1, {"weight": -1.0}), ("b", "a", 1, {"weight": -1.0})])
+        return [
+            *(s, self.multi, cg.diff(self.old, s)),
+            *(cg.sssp(s, "a"), cg.strong_components(s), cg.max_flow(s, "a", "c"), cg.dominators(s, "a")),
+            *(cg.connectivity(u), cg.triangles(u), cg.core_numbers(u), cg.spanning_forest(u)),
+            *(cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: [node, {"k": [node]}])),
+            *(cg.datalog(s, rules), cg.standing_query(s, read, {"unused": [1]})),
+            *(ontology.reasoner(self.zoo), self.shapes, shacl.validator(self.zoo, self.shapes)),
+            algorithms.linear_program([1, 2], [([1, 1], ">=", 3)]),
+            algorithms.linear_program([-1, 0], [([1, -1], "<=", 1)]),
+            algorithms.multicommodity_flow(s, [("a", "c")]),
+            self.failure(self.merge),
+            self.failure(lambda: cg.topological_sort(s)),
+            self.failure(lambda: algorithms.johnson(debt)),
+        ]
+
+    def data(self) -> list[Callable[[], object]]:
+        """Calls that return plain data (dataclasses and named tuples)."""
+        s, zoo, axiom = self.new, self.zoo, ontology.Correspondence("http://ex/Cat", "http://ex/Dog")
+        read = "MATCH (n)-[r]->(m) RETURN n.tags AS tags, r"
+        standing = cg.standing_query(self.old, read)
+        conflict = self.failure(self.merge)
+        assert isinstance(conflict, cg.MergeConflictError)
+        return [
+            lambda: cg.query(s, read),
+            lambda: cg.execute(s.branch(), "MATCH (n)-[r]->(m) SET m.seen = 1 RETURN r"),
+            lambda: standing.changes(standing.at(s)),
+            lambda: cg.pagerank(s),
+            lambda: cg.label_propagation(s),
+            lambda: ontology.integrate(zoo, zoo, [axiom]),
+            lambda: ontology.generate_pair(classes=3, properties=1),
+            lambda: conflict.conflicts[0],
+        ]
+
+    def test_what_an_object_returns_can_be_changed_without_changing_the_object(self) -> None:
+        # Arguments for the required parameters of the members, by name.
+        arguments: dict[str, object] = {
+            **{"id": "a", "u": "a", "v": "b", "node": "a", "a": "a", "b": "b", "key": "tags", "k": 1, "timestamp": 1},
+            **{"policy": "dynamic", "name": "tagged", "fact": ("a", ["y", {"deep": [2]}]), "directed": True},
+            **{"cls": "http://ex/Mule", "triple": ("http://ex/tom", rdf.RDF + "type", "http://ex/Pet")},
+            "inconsistency": ontology.reasoner(self.zoo).inconsistencies()[0],
+        }
+        found: dict[str, set[str]] = {}
+
+        def read(obj: object, name: str) -> object:
+            value = getattr(obj, name)
+            if not callable(value) or inspect.isfunction(value):
+                return value
+            its = {"target": getattr(obj, "snapshot", obj), "other": obj, "versions": [self.new]}
+            its["version_id"] = getattr(obj, "version_id", None)
+            if isinstance(obj, cg.StandingQuery):
+                its["other"] = obj.at(self.later)
+            elif isinstance(obj, cg.Diff):
+                its["other"] = obj.inverse()
+            required = [p for p in inspect.signature(value).parameters.values() if p.default is p.empty]
+            named = {p.name: its.get(p.name, arguments.get(p.name)) for p in required}
+            keywords = {p.name: named.pop(p.name) for p in required if p.kind is p.KEYWORD_ONLY}
+            return value(*named.values(), **keywords)
+
+        for obj in self.objects():
+            kind = type(obj).__name__
+            inherited = {*dir(Exception)} if isinstance(obj, Exception) else {"from_bytes"}
+            for name in dir(obj):
+                if name.startswith("_") or name in inherited:
+                    continue
+                with self.subTest(kind=kind, member=name):
+                    try:
+                        first = read(obj, name)
+                    except cg.GraphKindError:  # the members of multigraphs, on a simple graph
+                        continue
+                    if not (reached := containers(first)):
+                        continue
+                    found.setdefault(kind, set()).add(name)
+                    expected = copy.deepcopy(first)
+                    for container in reached:
+                        if isinstance(container, list):
+                            container.append("changed by a caller")
+                        else:
+                            container.clear()
+                    self.assertEqual(read(obj, name), expected)
+        # What the sweep must have reached.
+        for kind, names in {
+            "Snapshot": {"node_attrs", "edges", "parallel_edges", "parallel_edge_history", "timeline"},
+            "Diff": {"added_edges", "node_attr_changes"},
+            "StandingQuery": {"result", "params", "stats", "changes", "timeline"},
+            "LinearProgramResult": {"x", "duals", "reduced_costs", "ray", "stats"},
+            "MulticommodityFlowResult": {"routed", "flows", "lengths", "potentials", "stats"},
+            "Datalog": {"relation", "relations", "explain", "stats"},
+            "LocalIndex": {"value", "values", "stats"},
+            "Reasoner": {"triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"},
+            "Validator": {"results", "stats"},
+            "MergeConflictError": {"conflicts"},
+        }.items():
+            self.assertLessEqual(names, found[kind], kind)
+
+    def test_plain_data_is_made_for_each_call(self) -> None:
+        for make in self.data():
+            one, two = make(), make()
+            with self.subTest(kind=type(one).__name__):
+                self.assertTrue(containers(one))
+                self.assertFalse({id(c) for c in containers(one)} & {id(c) for c in containers(two)})
+
+    def test_every_public_class_with_lists_or_dicts_is_covered(self) -> None:
+        covered = {type(obj) for obj in self.objects()} | {type(make()) for make in self.data()}
+        covered |= {cg.ReplayConflictError}  # a MergeConflictError
+        # Not values: a workspace, repositories and what belongs to them.
+        covered |= {cg.Graph, cg.Repository, cg.RemoteRepository, cg.RepositoryServer, cg.Transaction, cg.CommitInfo}
+        for module in (cg, algorithms, rdf, sparql, shacl, ontology):
+            for name in module.__all__:
+                cls = getattr(module, name)
+                if not inspect.isclass(cls) or cls in covered or typing.is_typeddict(cls):
+                    continue
+                with self.subTest(module=module.__name__, name=name):
+                    hints: dict[str, object] = dict(typing.get_type_hints(cls))
+                    for key, member in vars(cls).items():
+                        if isinstance(member, property):
+                            hints[key] = typing.get_type_hints(member.fget)
+                    self.assertNotRegex(str(hints), r"\b(list|dict)\[")
+
+    def test_results_without_lists_and_dicts_are_shared(self) -> None:
+        names = cg.standing_query(self.new, "MATCH (n) RETURN n")
+        self.assertIs(names.result, names.result)
+        with self.assertRaises(TypeError):
+            rdf.PREFIXES["ex"] = "http://ex/"  # type: ignore[index]
 
 
 class Interpreter(unittest.TestCase):

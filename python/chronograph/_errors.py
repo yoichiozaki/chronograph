@@ -23,6 +23,7 @@ All details live in ``args``, so every exception pickles and compares like a bui
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Literal
 
@@ -446,7 +447,7 @@ class MergeConflictError(InvalidValueError):
 
     @property
     def conflicts(self) -> list[Conflict]:
-        """Every conflict found, in change-set order."""
+        """Every conflict found, in change-set order (new objects on every access)."""
         out = []
         for kind, edge, node, base, ours, theirs, edges, key, keys in self.args[1]:
             out.append(
@@ -454,9 +455,9 @@ class MergeConflictError(InvalidValueError):
                     kind=kind,
                     edge=None if edge is None else (str(edge[0]), str(edge[1])),
                     node=node,
-                    base=base,
-                    ours=ours,
-                    theirs=theirs,
+                    base=copy.deepcopy(base),
+                    ours=copy.deepcopy(ours),
+                    theirs=copy.deepcopy(theirs),
                     edges=tuple((str(u), str(v)) for u, v in edges),
                     key=key,
                     keys=tuple(str(k) for k in keys),

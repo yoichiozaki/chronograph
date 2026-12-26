@@ -18,7 +18,8 @@ __all__ = ["QueryResult", "query"]
 class QueryResult:
     """The result of :func:`query`: column names (distinct) and rows of values. Nodes are
     returned as their IDs, edges as ``[u, v]`` lists, variable-length relationships as lists of
-    edges and null as ``None``. Iterating yields one ``{column: value}`` dict per row."""
+    edges and null as ``None``. Iterating yields one ``{column: value}`` dict per row. The lists and
+    dicts among the values belong to whoever asked for the result."""
 
     columns: tuple[str, ...]
     rows: tuple[tuple[AttrValue | None, ...], ...]

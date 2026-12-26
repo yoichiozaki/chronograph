@@ -56,11 +56,17 @@ impl PyStandingQuery {
         self.inner.columns().to_vec()
     }
 
-    /// The rows of the result, as tuples.
-    fn rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+    /// ``(rows, immutable)``: the rows of the result as new tuples, and whether nobody can change
+    /// them because no value is a list or a dict.
+    fn rows<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyList>, bool)> {
         let me = self.inner.clone();
         let result = py.detach(move || me.result());
-        query::rows(py, &result.rows)
+        let containers = result
+            .rows
+            .iter()
+            .flatten()
+            .any(|v| matches!(v, core::Value::List(_) | core::Value::Map(_)));
+        Ok((query::rows(py, &result.rows)?, !containers))
     }
 
     /// Number of rows of the result.

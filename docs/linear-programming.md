@@ -55,7 +55,10 @@ The result is a `LinearProgramResult`:
 | `ray` | `[]` | `[]` | a direction of unbounded improvement |
 | `stats` | work counters: `float_pivots`, `exact_pivots`, `bland_pivots`, `factorizations`, `basis_repairs` | | |
 
-Every number is a `Fraction`. The dual value of a constraint is the rate at which the optimal
+Every number is a `Fraction`. The lists are new on every access, so changing one never changes the
+result; keep one in a variable when a loop reads it.
+
+The dual value of a constraint is the rate at which the optimal
 objective changes with its right-hand side. A `<=` row has a dual of the objective's sign when
 maximizing (nonnegative) and of the opposite sign when minimizing (nonpositive), and a `>=` row
 the reverse. A reduced cost is the variable's cost minus the duals' combination of its column:
@@ -141,6 +144,8 @@ The result is a `MulticommodityFlowResult`:
 - `bound`: what the certificate proves, equal to `value` when optimal;
 - `stats`: `rounds`, `exact_rounds`, `columns` (paths generated), `rows` (of the final master
   problem), `float_pivots` and `exact_pivots`.
+
+As for linear programs, the lists and dicts are new on every access.
 
 ```python
 g = cg.Graph(directed=False)

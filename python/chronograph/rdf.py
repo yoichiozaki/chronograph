@@ -25,6 +25,7 @@ import decimal
 import os
 import pathlib
 import re
+import types
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, TypeAlias
@@ -97,8 +98,11 @@ OWL = "http://www.w3.org/2002/07/owl#"
 ATTRIBUTE_NAMESPACE: str = _RDF_ATTRIBUTE_NAMESPACE
 """The namespace of annotation properties for attribute keys that are not IRIs: the attribute
 ``source`` is the property ``<https://yoichiozaki.github.io/chronograph/attr#source>``."""
-PREFIXES: Mapping[str, str] = {"attr": ATTRIBUTE_NAMESPACE, "owl": OWL, "rdf": RDF, "rdfs": RDFS, "xsd": XSD}
-"""The prefixes :func:`serialize`, :func:`expand` and :func:`compact` know without being told."""
+PREFIXES: Mapping[str, str] = types.MappingProxyType(
+    {"attr": ATTRIBUTE_NAMESPACE, "owl": OWL, "rdf": RDF, "rdfs": RDFS, "xsd": XSD}
+)
+"""The prefixes :func:`serialize`, :func:`expand` and :func:`compact` know without being told
+(read-only: pass others as ``prefixes``)."""
 
 Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig"]
 """A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl`` and the

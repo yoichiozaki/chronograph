@@ -269,6 +269,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Python: results belong to the caller** ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots)).
+  Changing a list or dict in `StandingQuery.result`, in an exact optimization result or in
+  `MergeConflictError.conflicts` no longer changes what the object returns afterwards (#349).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

@@ -100,12 +100,12 @@ impl<'py> Fractions<'py> {
         self.class.call1((num, big_to_int(self.py, r.denom())?))
     }
 
-    fn list(&self, values: &[Rational]) -> PyResult<Py<PyAny>> {
-        let list = PyList::empty(self.py);
-        for v in values {
-            list.append(self.one(v)?)?;
-        }
-        Ok(list.into_any().unbind())
+    fn tuple(&self, values: &[Rational]) -> PyResult<Py<PyTuple>> {
+        let items = values
+            .iter()
+            .map(|v| self.one(v))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(PyTuple::new(self.py, items)?.unbind())
     }
 
     fn edges(
@@ -189,7 +189,8 @@ fn lp_stats<'py>(py: Python<'py>, s: &LpStats) -> PyResult<Bound<'py, PyDict>> {
     Ok(d)
 }
 
-/// The exact result of linear_program() and its checked certificate.
+/// The exact result of linear_program() and its checked certificate. Immutable: the lists it
+/// returns are new on every access.
 #[pyclass(
     name = "LinearProgramResult",
     module = "chronograph.algorithms",
@@ -198,10 +199,10 @@ fn lp_stats<'py>(py: Python<'py>, s: &LpStats) -> PyResult<Bound<'py, PyDict>> {
 pub(crate) struct PyLinearProgramResult {
     status: &'static str,
     objective: Option<Py<PyAny>>,
-    x: Py<PyAny>,
-    duals: Py<PyAny>,
-    reduced_costs: Py<PyAny>,
-    ray: Py<PyAny>,
+    x: Py<PyTuple>,
+    duals: Py<PyTuple>,
+    reduced_costs: Py<PyTuple>,
+    ray: Py<PyTuple>,
     stats: LpStats,
 }
 
@@ -222,27 +223,27 @@ impl PyLinearProgramResult {
     /// Variable values (Fractions): an optimal solution, or for an unbounded program a feasible
     /// point the ray starts from; empty if infeasible.
     #[getter]
-    fn x(&self, py: Python<'_>) -> Py<PyAny> {
-        self.x.clone_ref(py)
+    fn x<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+        self.x.bind(py).to_list()
     }
 
     /// Per constraint: the dual values (shadow prices) if optimal, the Farkas multipliers if
     /// infeasible, empty if unbounded.
     #[getter]
-    fn duals(&self, py: Python<'_>) -> Py<PyAny> {
-        self.duals.clone_ref(py)
+    fn duals<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+        self.duals.bind(py).to_list()
     }
 
     /// Per variable, if optimal: cost minus the duals' combination of its column.
     #[getter]
-    fn reduced_costs(&self, py: Python<'_>) -> Py<PyAny> {
-        self.reduced_costs.clone_ref(py)
+    fn reduced_costs<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+        self.reduced_costs.bind(py).to_list()
     }
 
     /// If unbounded: a direction along which x stays feasible and the objective improves.
     #[getter]
-    fn ray(&self, py: Python<'_>) -> Py<PyAny> {
-        self.ray.clone_ref(py)
+    fn ray<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+        self.ray.bind(py).to_list()
     }
 
     /// Work counters (a new dict on every access).
@@ -271,10 +272,10 @@ fn lp_result(py: Python<'_>, s: &LpSolution) -> PyResult<PyLinearProgramResult> 
             .objective()
             .map(|o| f.one(o).map(Bound::unbind))
             .transpose()?,
-        x: f.list(s.values())?,
-        duals: f.list(s.duals())?,
-        reduced_costs: f.list(s.reduced_costs())?,
-        ray: f.list(s.ray())?,
+        x: f.tuple(s.values())?,
+        duals: f.tuple(s.duals())?,
+        reduced_costs: f.tuple(s.reduced_costs())?,
+        ray: f.tuple(s.ray())?,
         stats: s.stats(),
     })
 }
@@ -397,7 +398,8 @@ fn flow_stats<'py>(py: Python<'py>, s: &MulticommodityStats) -> PyResult<Bound<'
     Ok(d)
 }
 
-/// The exact result of multicommodity_flow() and its checked certificate.
+/// The exact result of multicommodity_flow() and its checked certificate. Immutable: the lists
+/// and dicts it returns are new on every access.
 #[pyclass(
     name = "MulticommodityFlowResult",
     module = "chronograph.algorithms",
@@ -407,10 +409,10 @@ pub(crate) struct PyMulticommodityFlowResult {
     objective: &'static str,
     status: &'static str,
     value: Option<Py<PyAny>>,
-    routed: Py<PyAny>,
-    flows: Py<PyAny>,
-    lengths: Py<PyAny>,
-    potentials: Py<PyAny>,
+    routed: Py<PyTuple>,
+    flows: Vec<Py<PyDict>>,
+    lengths: Py<PyDict>,
+    potentials: Py<PyTuple>,
     bound: Py<PyAny>,
     stats: MulticommodityStats,
 }
@@ -438,26 +440,30 @@ impl PyMulticommodityFlowResult {
 
     /// Flow routed per commodity (Fractions), in input order.
     #[getter]
-    fn routed(&self, py: Python<'_>) -> Py<PyAny> {
-        self.routed.clone_ref(py)
+    fn routed<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+        self.routed.bind(py).to_list()
     }
 
     /// Per commodity: {(u, v): flow} for the edges it uses, in the direction it runs.
     #[getter]
-    fn flows(&self, py: Python<'_>) -> Py<PyAny> {
-        self.flows.clone_ref(py)
+    fn flows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for edges in &self.flows {
+            list.append(edges.bind(py).copy()?)?;
+        }
+        Ok(list)
     }
 
     /// The certificate's positive edge lengths, {(u, v): length} (u <= v if undirected).
     #[getter]
-    fn lengths(&self, py: Python<'_>) -> Py<PyAny> {
-        self.lengths.clone_ref(py)
+    fn lengths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.lengths.bind(py).copy()
     }
 
     /// The certificate's potential per commodity (Fractions), in input order.
     #[getter]
-    fn potentials(&self, py: Python<'_>) -> Py<PyAny> {
-        self.potentials.clone_ref(py)
+    fn potentials<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
+        self.potentials.bind(py).to_list()
     }
 
     /// The dual bound the certificate proves; equal to value when optimal.
@@ -486,18 +492,19 @@ impl PyMulticommodityFlowResult {
 
 fn flow_result(py: Python<'_>, r: &MulticommodityFlow) -> PyResult<PyMulticommodityFlowResult> {
     let f = Fractions::new(py)?;
-    let flows = PyList::empty(py);
-    for edges in r.flows() {
-        flows.append(f.edges(edges)?)?;
-    }
+    let flows = r
+        .flows()
+        .iter()
+        .map(|edges| f.edges(edges).map(Bound::unbind))
+        .collect::<PyResult<_>>()?;
     Ok(PyMulticommodityFlowResult {
         objective: r.objective().as_str(),
         status: r.status().as_str(),
         value: r.value().map(|v| f.one(v).map(Bound::unbind)).transpose()?,
-        routed: f.list(r.routed())?,
-        flows: flows.into_any().unbind(),
-        lengths: f.edges(r.lengths())?.into_any().unbind(),
-        potentials: f.list(r.potentials())?,
+        routed: f.tuple(r.routed())?,
+        flows,
+        lengths: f.edges(r.lengths())?.unbind(),
+        potentials: f.tuple(r.potentials())?,
         bound: f.one(r.bound())?.unbind(),
         stats: r.stats(),
     })
