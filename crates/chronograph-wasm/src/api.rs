@@ -1057,6 +1057,27 @@ impl Session {
                 })?;
                 Out::Value(value_changes(x.diff(y)?, |id| name(&id)))
             }
+            "datalog_changes" => {
+                let (x, y) = self.compared(a, op, "datalog", |i| match i {
+                    Index::Datalog(d) => Some(d),
+                    _ => None,
+                })?;
+                Out::Value(datalog::changes(x, y)?)
+            }
+            "shacl_changes" => {
+                let (x, y) = self.compared(a, op, "shacl", |i| match i {
+                    Index::Shacl(v) => Some(v),
+                    _ => None,
+                })?;
+                Out::Value(crate::shacl::changes(x, y)?)
+            }
+            "ontology_changes" => {
+                let (x, y) = self.compared(a, op, "reasoner", |i| match i {
+                    Index::Reasoner(r) => Some(r),
+                    _ => None,
+                })?;
+                Out::Value(ontology::changes(x, y)?)
+            }
             "index_read" => Out::Value(match self.index(a, "index")? {
                 Index::Paths(p) => match a.opt_str("node")? {
                     Some(node) => obj([

@@ -111,7 +111,7 @@ pub use bigint::BigInt;
 pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use cores::{CoreNumbers, CoreStats, core_numbers};
-pub use datalog::{Datalog, DatalogOptions, DatalogStats, datalog};
+pub use datalog::{Datalog, DatalogChanges, DatalogOptions, DatalogStats, datalog};
 pub use diff::{
     EdgeAttrDiff, GraphDiff, NodeAttrDiff, ValueChange, common_ancestor, diff, diff_by_content,
     diff_since_common_ancestor,

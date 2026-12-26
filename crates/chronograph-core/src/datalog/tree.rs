@@ -321,6 +321,59 @@ fn scan_rec<V>(
     }
 }
 
+/// What [`Tree::diff`] has still to visit of one tree, the next part on top: nodes with their
+/// height (a leaf has height 1), and entries (height 0) of leaves that were opened.
+enum Part<'a, V> {
+    Node(&'a Arc<Node<V>>, usize),
+    Entry(&'a [u32], &'a V),
+}
+
+impl<'a, V> Part<'a, V> {
+    fn height(&self) -> usize {
+        match self {
+            Part::Node(_, height) => *height,
+            Part::Entry(..) => 0,
+        }
+    }
+
+    /// The smallest key.
+    fn first_key(&self, ar: usize) -> &'a [u32] {
+        match self {
+            Part::Entry(key, _) => key,
+            Part::Node(node, _) => {
+                let mut node: &Node<V> = node;
+                loop {
+                    match node {
+                        Node::Leaf { keys, .. } => return key_at(keys, ar, 0),
+                        Node::Inner { kids, .. } => node = &kids[0],
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_shared_with(&self, other: &Self) -> bool {
+        matches!((self, other), (Part::Node(a, _), Part::Node(b, _)) if Arc::ptr_eq(a, b))
+    }
+}
+
+/// Replaces the node on top of `stack` by its children or entries.
+fn open<V>(stack: &mut Vec<Part<'_, V>>, ar: usize) {
+    if let Some(Part::Node(node, height)) = stack.pop() {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::DIFF_WORK, 1);
+        match &**node {
+            Node::Leaf { keys, vals } => {
+                let entry = |(i, v)| Part::Entry(key_at(keys, ar, i), v);
+                stack.extend(vals.iter().enumerate().map(entry).rev());
+            }
+            Node::Inner { kids, .. } => {
+                stack.extend(kids.iter().map(|kid| Part::Node(kid, height - 1)).rev());
+            }
+        }
+    }
+}
+
 impl<V: Clone> Tree<V> {
     /// An empty tree of `arity`-tuples.
     pub(crate) fn new(arity: usize) -> Self {
@@ -478,6 +531,87 @@ impl<V: Clone> Tree<V> {
         !self.scan(prefix, &mut |_, _| false)
     }
 
+    /// Calls `f(key, old, new)` in key order for every entry of `self` (old) and `other` (new)
+    /// outside the nodes that both trees share; `None` where a tree has no such key. Entries with
+    /// equal values are reported too, if their nodes are different.
+    ///
+    /// Both trees are walked in key order side by side, the part with the smaller first key first,
+    /// and of two parts with the same first key the higher one is opened. The parts on top of the
+    /// two stacks then hold the smallest keys not visited yet, and a node that both trees share is
+    /// on top of both at the same time, wherever it hangs in them, because no part that contains it
+    /// is left over in one of them only. So shared nodes are never opened, and the cost follows
+    /// the number of the others.
+    pub(crate) fn diff<'a>(
+        &'a self,
+        other: &'a Self,
+        mut f: impl FnMut(&'a [u32], Option<&'a V>, Option<&'a V>),
+    ) {
+        #[cfg(test)]
+        let mut f = |key: &'a [u32], old: Option<&'a V>, new: Option<&'a V>| {
+            crate::graph::work::add(&crate::graph::work::DIFF_WORK, 1);
+            f(key, old, new);
+        };
+        let ar = self.arity;
+        let [mut old, mut new] = [self, other].map(|tree| {
+            let mut height = 0;
+            let mut node = tree.root.as_deref();
+            while let Some(n) = node {
+                height += 1;
+                node = match n {
+                    Node::Leaf { .. } => None,
+                    Node::Inner { kids, .. } => Some(&*kids[0]),
+                };
+            }
+            let root = tree.root.iter();
+            root.map(|root| Part::Node(root, height))
+                .collect::<Vec<_>>()
+        });
+        loop {
+            // Whether the next part of the old and of the new tree is due.
+            let (x, y) = match (old.last(), new.last()) {
+                (None, None) => return,
+                (Some(_), None) => (true, false),
+                (None, Some(_)) => (false, true),
+                (Some(x), Some(y)) if x.is_shared_with(y) => {
+                    old.pop();
+                    new.pop();
+                    continue;
+                }
+                (Some(x), Some(y)) => match x.first_key(ar).cmp(y.first_key(ar)) {
+                    Ordering::Less => (true, false),
+                    Ordering::Greater => (false, true),
+                    Ordering::Equal => (x.height() >= y.height(), y.height() >= x.height()),
+                },
+            };
+            match (
+                x.then(|| old.last()).flatten(),
+                y.then(|| new.last()).flatten(),
+            ) {
+                (Some(Part::Entry(key, a)), Some(Part::Entry(_, b))) => {
+                    f(key, Some(a), Some(b));
+                    old.pop();
+                    new.pop();
+                }
+                (Some(Part::Entry(key, a)), _) => {
+                    f(key, Some(a), None);
+                    old.pop();
+                }
+                (_, Some(Part::Entry(key, b))) => {
+                    f(key, None, Some(b));
+                    new.pop();
+                }
+                _ => {
+                    if x {
+                        open(&mut old, ar);
+                    }
+                    if y {
+                        open(&mut new, ar);
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether both trees are the same object in memory (both empty counts as the same).
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.root, &other.root) {
@@ -564,7 +698,7 @@ impl<V: Clone> Tree<V> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
 
@@ -706,5 +840,90 @@ mod tests {
         assert_eq!(copies, 0);
         t.check();
         child.check();
+    }
+
+    /// The addresses of a tree's nodes.
+    fn nodes(t: &Tree<u64>) -> BTreeSet<usize> {
+        fn go(n: &Arc<Node<u64>>, out: &mut BTreeSet<usize>) {
+            out.insert(Arc::as_ptr(n) as usize);
+            if let Node::Inner { kids, .. } = &**n {
+                kids.iter().for_each(|k| go(k, out));
+            }
+        }
+        let mut out = BTreeSet::new();
+        t.root.iter().for_each(|root| go(root, &mut out));
+        out
+    }
+
+    #[test]
+    fn differences_match_sorted_maps_and_open_no_shared_node() {
+        use crate::graph::work::{DIFF_WORK, take};
+        type Version = (Tree<u64>, BTreeMap<Vec<u32>, u64>);
+        for arity in [0usize, 1, 2, 3, 5] {
+            let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ arity as u64);
+            let span = [1u64, 6000, 80, 18, 10, 6][arity];
+            let key = |rng: &mut Rng| -> Vec<u32> {
+                (0..arity).map(|_| rng.below(span) as u32).collect()
+            };
+            let mut start: Version = (Tree::new(arity), BTreeMap::new());
+            for _ in 0..4000 {
+                let k = key(&mut rng);
+                start.0.insert(&k, 0, &mut 0);
+                start.1.insert(k, 0);
+            }
+            let mut versions = vec![(Tree::new(arity), BTreeMap::new()), start];
+            for _ in 0..60 {
+                let from = rng.below(versions.len() as u64) as usize;
+                let (mut t, mut m) = versions[from].clone();
+                // A few edits, or many in one range of keys, which merges and splits nodes.
+                let n = [1, 3, 40, 900][rng.below(4) as usize];
+                let (at, removes) = (key(&mut rng), rng.below(4));
+                for _ in 0..n {
+                    let mut k = key(&mut rng);
+                    if n > 40 && arity > 0 {
+                        k[0] = at[0];
+                    }
+                    if rng.below(4) < removes {
+                        t.remove(&k, &mut 0);
+                        m.remove(&k);
+                    } else {
+                        let v = rng.below(3);
+                        t.insert(&k, v, &mut 0);
+                        m.insert(k, v);
+                    }
+                }
+                t.check();
+                versions.push((t, m));
+                let (new, new_map) = versions.last().unwrap();
+                for (old, old_map) in [
+                    &versions[from],
+                    &versions[rng.below(versions.len() as u64) as usize],
+                ] {
+                    for ((a, am), (b, bm)) in [
+                        ((old, old_map), (new, new_map)),
+                        ((new, new_map), (old, old_map)),
+                    ] {
+                        take(&DIFF_WORK);
+                        let mut calls = Vec::new();
+                        a.diff(b, |k, x, y| {
+                            calls.push((k.to_vec(), x.copied(), y.copied()))
+                        });
+                        let opened = take(&DIFF_WORK) - calls.len();
+                        assert_eq!(opened, nodes(a).symmetric_difference(&nodes(b)).count());
+                        assert!(
+                            calls.windows(2).all(|w| w[0].0 < w[1].0),
+                            "in key order, once"
+                        );
+                        for (k, x, y) in &calls {
+                            assert_eq!((am.get(k), bm.get(k)), (x.as_ref(), y.as_ref()));
+                        }
+                        let keys: BTreeSet<&Vec<u32>> = am.keys().chain(bm.keys()).collect();
+                        let changed = keys.into_iter().filter(|k| am.get(*k) != bm.get(*k));
+                        let listed = calls.iter().filter(|(_, x, y)| x != y).map(|(k, ..)| k);
+                        assert!(changed.eq(listed));
+                    }
+                }
+            }
+        }
     }
 }

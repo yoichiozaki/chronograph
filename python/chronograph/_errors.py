@@ -255,7 +255,7 @@ class SinkMissingError(_NodeDetail):
 
 class IndexMismatchError(InvalidValueError):
     """Two indexes cannot be compared: they have different roots, directions or sinks, or are
-    versions of different standing queries."""
+    versions of different queries, programs, validations or reasoners."""
 
 
 class GraphKindError(InvalidValueError):

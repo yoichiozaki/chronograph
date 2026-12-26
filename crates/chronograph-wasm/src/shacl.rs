@@ -1,6 +1,6 @@
 //! The SHACL operations of the protocol (see `docs/wasm.md`): `shacl` indexes (built with
-//! `index`, moved with `index_at`, read with `index_read`), the one-shot `shacl_validate`, and
-//! `shacl_report`, the report graph of an index as a snapshot.
+//! `index`, moved with `index_at`, read with `index_read`, compared with `shacl_changes`), the
+//! one-shot `shacl_validate`, and `shacl_report`, the report graph of an index as a snapshot.
 
 use chronograph_core::rdf::{self, Format};
 use chronograph_core::shacl::{Shapes, ValidationResult, Validator};
@@ -147,6 +147,16 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
     ]))
 }
 
+/// `shacl_changes` (`index`, `other`) → `{version, added: [results], removed: [results]}`.
+pub(crate) fn changes(v: &Validator, other: &Validator) -> Result<Json, ApiError> {
+    let c = v.changes(other)?;
+    Ok(obj([
+        ("version", Json::Str(c.version_id.to_string())),
+        ("added", results_json(&c.added)),
+        ("removed", results_json(&c.removed)),
+    ]))
+}
+
 /// The one-shot `shacl_validate`: `data` (a snapshot handle), the shapes and `graph` →
 /// `{conforms, results}`.
 pub(crate) fn validate(a: &Args<'_>, snapshot: Resolve<'_>) -> Result<Json, ApiError> {
@@ -230,6 +240,21 @@ mod tests {
         assert_eq!(moved.at("conforms"), &Json::Bool(true));
         assert_eq!(moved.at("stats").at("affected_focus_nodes"), &Json::Int(1));
         assert_eq!(moved.at("stats").at("removed_results"), &Json::Int(1));
+        // The feed names the result that is resolved, and the one that is new the other way round.
+        let changes = ok(&mut s, r#"{"op":"shacl_changes","index":2,"other":4}"#);
+        assert_eq!(
+            [
+                changes.at("version"),
+                changes.at("added"),
+                changes.at("removed")
+            ],
+            [moved.at("version"), &Json::Arr(vec![]), read.at("results")]
+        );
+        let back = ok(&mut s, r#"{"op":"shacl_changes","index":4,"other":2}"#);
+        assert_eq!(
+            [back.at("version"), back.at("added"), back.at("removed")],
+            [idx.at("version"), read.at("results"), &Json::Arr(vec![])]
+        );
         // The report of the first version as a snapshot.
         let report = ok(&mut s, r#"{"op":"shacl_report","index":2}"#);
         assert_eq!(report.at("multigraph"), &Json::Bool(true));
@@ -252,6 +277,23 @@ mod tests {
         assert_eq!(once.at("conforms"), &Json::Bool(false));
         let once = ok(&mut s, r#"{"op":"shacl_validate","data":3,"shapes":6}"#);
         assert_eq!(once.to_text(), r#"{"conforms":true,"results":[]}"#);
+        // Validations of other data or against other shapes have no changes, nor have snapshots.
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":3,"kind":"shacl","shapes_data":""}"#,
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":6,"kind":"shacl","shapes":6}"#,
+        );
+        for (other, name) in [
+            (7, "IndexMismatchError"),
+            (8, "LineageError"),
+            (3, "HandleError"),
+        ] {
+            let request = format!(r#"{{"op":"shacl_changes","index":2,"other":{other}}}"#);
+            assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
+        }
     }
 
     #[test]

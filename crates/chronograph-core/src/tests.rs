@@ -3567,3 +3567,39 @@ fn differences_after_one_edge_read_little_of_indexes_of_a_large_graph() {
         assert!(changes > 0 && (1..=1_000).contains(&work), "{read}");
     }
 }
+
+#[test]
+fn changes_of_a_validation_read_little_of_many_results() {
+    use crate::graph::work::{DIFF_WORK, take};
+    use crate::shacl::{Shapes, Validator};
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix : <http://ex/> .
+        :S sh:targetClass :P ; sh:property [ sh:path :name ; sh:minCount 1 ] .";
+    let shapes = Shapes::parse(shapes, rdf::Format::Turtle, None).unwrap();
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["http://ex/P", "\"name\""]).unwrap();
+    let ids: Vec<String> = (0..5_000).map(|i| format!("http://ex/n{i}")).collect();
+    g.add_nodes(&ids).unwrap();
+    let none = std::iter::empty::<(&str, Value)>;
+    for id in &ids {
+        g.add_parallel_edge(id, "http://ex/P", Some(rdf::RDF_TYPE), 1, none())
+            .unwrap();
+    }
+    let base = Validator::build(&g.commit("no names"), &shapes).unwrap();
+    let children = [7, 4_321].map(|i: usize| {
+        let mut w = base.snapshot().branch();
+        w.add_parallel_edge(&ids[i], "\"name\"", Some("http://ex/name"), 1, none())
+            .unwrap();
+        base.at(&w.commit("one name")).unwrap()
+    });
+    let versions = [&base, &children[0], &children[1]];
+    for (i, a) in versions.into_iter().enumerate() {
+        for (j, b) in versions.into_iter().enumerate() {
+            take(&DIFF_WORK);
+            let feed = a.changes(b).unwrap();
+            let read = take(&DIFF_WORK);
+            let named = |k: usize| usize::from(k > 0 && i != j);
+            assert_eq!((feed.added.len(), feed.removed.len()), (named(i), named(j)));
+            assert!(read <= 300, "read {read} of 5,000 results");
+        }
+    }
+}

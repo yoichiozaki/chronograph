@@ -1620,3 +1620,11 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       reading a component but double the index.
     - **No `diff` for PageRank.** Its scores are approximations, and every update moves nearly all of
       them by less than the error bound; the difference would say nothing.
+    - **Feeds come from the trees, not from a log.** Datalog, SHACL and the reasoner compare the
+      persistent trees of their two versions and skip the nodes that both have. A standing query
+      records the rows of its last update instead, which costs memory in every version and knows only
+      the step from a version to its child. Datalog numbers values per version, and a number whose value
+      is gone goes to the next new value, so facts compare by value and not by number.
+    - **The questions are compared, not the objects.** Two validators have the same shapes when their
+      compiled shapes are equal, not only when they share one `Shapes`: a process that loads the shapes
+      again can compare with a validator that it made before.

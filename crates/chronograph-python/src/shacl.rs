@@ -104,6 +104,9 @@ type ResultTuple = (
     Vec<String>,
 );
 
+/// `(version_id, added, removed)`.
+type Changes = (String, Vec<ResultTuple>, Vec<ResultTuple>);
+
 /// A predicate path is its IRI, any other path SPARQL property path syntax.
 fn path_text(p: &Path) -> String {
     match p.as_predicate() {
@@ -230,6 +233,21 @@ impl PyValidator {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
         let inner = py.detach(move || me.at(&snap)).py()?;
         Ok(PyValidator { inner })
+    }
+
+    /// ``(version_id, added, removed)`` from this version to ``other``.
+    fn changes(&self, py: Python<'_>, other: PyRef<'_, PyValidator>) -> PyResult<Changes> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        py.detach(move || {
+            let c = a.changes(&b)?;
+            let tuples = |results: &[ValidationResult]| results.iter().map(result_tuple).collect();
+            Ok((
+                c.version_id.to_string(),
+                tuples(&c.added),
+                tuples(&c.removed),
+            ))
+        })
+        .py()
     }
 
     fn with_policy(&self, policy: &str) -> PyResult<PyValidator> {

@@ -236,6 +236,13 @@ Versioned knowledge graphs, live queries and exact optimization
   versions of an index answer differently for, siblings included, and reads only the parts that they
   do not share. The components have names for this: `representative(u)`, the smallest ID in the
   node's component (#460).
+- **Change feeds of rules, shapes and ontologies**: `changes(other)`, which standing queries had, on
+  `Datalog` ([docs](docs/datalog.md#what-changed-between-two-versions)), `shacl.Validator`
+  ([docs](docs/shacl.md#new-and-resolved-violations)) and `ontology.Reasoner`
+  ([docs](docs/ontology.md#reasoning)), in Python, Rust and WebAssembly (`datalog_changes`,
+  `shacl_changes`, `ontology_changes`): the facts, the validation results, and the entailed triples,
+  unsatisfiable classes and inconsistencies that appear and disappear between two versions, for the
+  cost of what changed (#449).
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the

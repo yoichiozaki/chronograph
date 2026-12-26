@@ -191,6 +191,13 @@ impl Shapes {
         self.inner.compiled.shapes.len()
     }
 
+    /// Whether both were compiled to the same shapes, with the same node IDs (from one shapes
+    /// graph, or from two that differ in other triples only).
+    fn same_as(&self, other: &Shapes) -> bool {
+        let (a, b) = (&self.inner.compiled, &other.inner.compiled);
+        Arc::ptr_eq(&self.inner, &other.inner) || (&a.shapes, &a.roots) == (&b.shapes, &b.roots)
+    }
+
     /// The node IDs of the shapes with targets that are not deactivated, sorted.
     pub fn targeted_shapes(&self) -> Vec<Arc<str>> {
         let c = &self.inner.compiled;
@@ -313,6 +320,19 @@ impl ValidationReport {
     }
 }
 
+/// The results that appeared and disappeared between two versions of a validation, as a multiset
+/// difference (see [`Validator::changes`]), both sorted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ValidationChanges {
+    /// The version the changes lead to.
+    pub version_id: VersionId,
+    /// Results of the newer version that the older one lacks: violations that are new.
+    pub added: Vec<ValidationResult>,
+    /// Results of the older version that the newer one lacks: violations that are resolved.
+    pub removed: Vec<ValidationResult>,
+}
+
 /// Counters describing how one [`Validator`] version was produced. For a rebuild after an
 /// abandoned update the counters of work add up both.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,22 +443,28 @@ impl Store {
         }
     }
 
-    /// The results that `self` and the `old` store do not have in common.
+    /// The results that this store and the `old` one, both of the same shapes, do not have in
+    /// common. Reads the parts of the two trees that they do not share.
     fn churn(&self, old: &Store) -> Churn {
+        fn of<'a>(bucket: Option<&'a Bucket>, focus: &str) -> &'a [ValidationResult] {
+            let mut pairs = bucket.into_iter().flat_map(|b| b.iter());
+            pairs.find(|(f, _)| &**f == focus).map_or(&[], |(_, r)| r)
+        }
         let mut churn = Churn::default();
-        self.results.scan(&[], &mut |k, bucket| {
-            for (f, after) in bucket.iter() {
-                churn.add(old.get(k[0] as usize, f).map_or(&[], |r| r), after);
+        old.results.diff(&self.results, |_, before, after| {
+            if let (Some(before), Some(after)) = (before, after)
+                && Arc::ptr_eq(before, after)
+            {
+                return;
             }
-            true
-        });
-        old.results.scan(&[], &mut |k, bucket| {
-            for (f, before) in bucket.iter() {
-                if self.get(k[0] as usize, f).is_none() {
-                    churn.add(before, &[]);
+            for (f, results) in after.into_iter().flat_map(|b| b.iter()) {
+                churn.add(of(before, f), results);
+            }
+            for (f, results) in before.into_iter().flat_map(|b| b.iter()) {
+                if of(after, f).is_empty() {
+                    churn.add(results, &[]);
                 }
             }
-            true
         });
         churn
     }
@@ -474,13 +500,19 @@ impl Churn {
         self.gained.len() + self.lost.len() > known
     }
 
-    /// The numbers of results gained and lost. A result that one pair lost and another one gained
-    /// (root shapes can share a property shape) is in both versions, so it counts as neither.
-    fn counts(mut self) -> (u64, u64) {
+    /// The results gained and lost, sorted. A result that one pair lost and another one gained
+    /// (root shapes can share a property shape) is in both versions, so it is neither.
+    fn net(mut self) -> Churn {
         self.gained.sort();
         self.lost.sort();
         let mut net = Churn::default();
         net.add(&self.lost, &self.gained);
+        net
+    }
+
+    /// The numbers of results gained and lost.
+    fn counts(self) -> (u64, u64) {
+        let net = self.net();
         (net.gained.len() as u64, net.lost.len() as u64)
     }
 }
@@ -852,6 +884,36 @@ impl Validator {
         stats.work = search + old.work + new.work;
         stats.copied_blocks = copies;
         Ok(self.derive(target, store, stats, inner.fresh_work))
+    }
+
+    /// The results that appeared (`added`) and disappeared (`removed`) from this version to
+    /// `other`, a multiset difference like the results themselves. `other` must validate the same
+    /// data graph against the same shapes (`IndexMismatch` otherwise; policies may differ) in the
+    /// same lineage (`UnrelatedLineage`): any version, sibling or ancestor. Cost: the nodes of the
+    /// result trees that the two versions do not share, so it follows the changes between a
+    /// version and one that [`Validator::at`] made from it, and the results of both when one of
+    /// them was rebuilt.
+    pub fn changes(&self, other: &Validator) -> Result<ValidationChanges> {
+        let (a, b) = (&self.inner, &other.inner);
+        if !a.snapshot.same_lineage(&b.snapshot) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if a.graphs != b.graphs {
+            return Err(Error::IndexMismatch(
+                "they validate different graphs".into(),
+            ));
+        }
+        if !a.shapes.same_as(&b.shapes) {
+            return Err(Error::IndexMismatch(
+                "they validate against different shapes".into(),
+            ));
+        }
+        let net = b.store.churn(&a.store).net();
+        Ok(ValidationChanges {
+            version_id: b.snapshot.version_id(),
+            added: net.gained,
+            removed: net.lost,
+        })
     }
 
     /// The same validator with another update policy for future [`Validator::at`] calls. `O(1)`.

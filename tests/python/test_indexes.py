@@ -12,6 +12,7 @@ import heapq
 import itertools
 import random
 import unittest
+from collections.abc import Callable
 from typing import Any, assert_type
 
 import chronograph as cg
@@ -423,7 +424,7 @@ class Differences(OracleCase):
         g.add_edges([("a", "b", 1), ("b", "c", 2), ("a", "c", 4)])
         s = g.commit("base")
         other = cg.from_edges(s.edges(), nodes=s.nodes(), directed=False)
-        for make in (
+        makers: list[Callable[[cg.Snapshot], Any]] = [
             lambda s: cg.connectivity(s),
             lambda s: cg.dominators(s, "a"),
             lambda s: cg.max_flow(s, "a", "c"),
@@ -432,7 +433,8 @@ class Differences(OracleCase):
             lambda s: cg.core_numbers(s),
             lambda s: cg.strong_components(cg.from_edges(s.edges(), nodes=s.nodes())),
             lambda s: cg.local_index(s, lambda s, n: len(n)),
-        ):
+        ]
+        for make in makers:
             index = make(s)
             self.assertEqual(index.diff(index), {})
             with self.assertRaises(cg.LineageError):

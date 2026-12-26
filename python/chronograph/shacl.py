@@ -25,6 +25,7 @@ Example::
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn, TypedDict
 
 from chronograph._native import Snapshot, _shacl_shapes, _shacl_validator, _ShaclShapes, _ShaclValidator
@@ -37,6 +38,7 @@ __all__ = [
     "WARNING",
     "ShaclStats",
     "Shapes",
+    "ValidationChanges",
     "ValidationResult",
     "Validator",
     "validator",
@@ -72,6 +74,18 @@ class ValidationResult(NamedTuple):
     """``sh:resultSeverity``: :data:`VIOLATION` unless the shape says otherwise."""
     messages: tuple[str, ...]
     """``sh:resultMessage``: the shape's ``sh:message`` literals."""
+
+
+@dataclass(frozen=True)
+class ValidationChanges:
+    """The results that appeared (``added``: new violations) and disappeared (``removed``: resolved
+    ones) between two versions of a validation (see :meth:`Validator.changes`), as a multiset
+    difference, both sorted like :attr:`Validator.results`. ``version_id`` is the version the
+    changes lead to."""
+
+    version_id: str
+    added: tuple[ValidationResult, ...]
+    removed: tuple[ValidationResult, ...]
 
 
 class ShaclStats(TypedDict):
@@ -207,6 +221,17 @@ class Validator:
         says why). :class:`~chronograph.LineageError` for an ancestor, a sibling or another
         lineage."""
         return Validator(self._native.at(target))
+
+    def changes(self, other: Validator) -> ValidationChanges:
+        """The results that appear and disappear from this version to ``other``: the violations
+        that a change introduces and those it resolves. ``other`` must validate the same data graph
+        against the same shapes (:class:`~chronograph.IndexMismatchError` otherwise) in the same
+        lineage (:class:`~chronograph.LineageError`): a descendant, an ancestor or a sibling. The
+        cost follows the results that :meth:`at` changed between the two, not all results."""
+        if not isinstance(other, Validator):
+            raise TypeError(f"other must be a Validator, not {type(other).__name__}")
+        version, added, removed = self._native.changes(other._native)
+        return ValidationChanges(version, tuple(_results(added)), tuple(_results(removed)))
 
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Validator:
         """The same validator with another update policy for future :meth:`at` calls."""

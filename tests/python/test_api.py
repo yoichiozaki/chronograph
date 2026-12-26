@@ -561,6 +561,7 @@ class Ownership(unittest.TestCase):
             *(cg.connectivity(u), cg.triangles(u), cg.core_numbers(u), cg.spanning_forest(u)),
             *(cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: [node, {"k": [node]}])),
             *(cg.datalog(s, rules), cg.standing_query(s, read, {"unused": [1]})),
+            cg.datalog(self.old, rules).changes(cg.datalog(s, rules)),
             *(ontology.reasoner(self.zoo), self.shapes, shacl.validator(self.zoo, self.shapes)),
             algorithms.linear_program([1, 2], [([1, 1], ">=", 3)]),
             algorithms.linear_program([-1, 0], [([1, -1], "<=", 1)]),
@@ -642,6 +643,7 @@ class Ownership(unittest.TestCase):
             "LinearProgramResult": {"x", "duals", "reduced_costs", "ray", "stats"},
             "MulticommodityFlowResult": {"routed", "flows", "lengths", "potentials", "stats"},
             "Datalog": {"relation", "relations", "explain", "stats"},
+            "DatalogChanges": {"added", "removed"},
             "LocalIndex": {"value", "values", "stats"},
             "Reasoner": {"triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"},
             "Validator": {"results", "stats"},
@@ -762,6 +764,7 @@ class Interpreter(unittest.TestCase):
             lambda: cg.MaxFlow(),  # type: ignore[call-arg]
             lambda: cg.PageRankIndex(),  # type: ignore[call-arg]
             lambda: cg.LocalIndex(),  # type: ignore[call-arg]
+            lambda: cg.DatalogChanges(),  # type: ignore[call-arg]
             lambda: cg.CommitInfo(),  # type: ignore[call-arg]
             lambda: cg.RepositoryServer(),  # type: ignore[call-arg]
             lambda: cg.Transaction(),  # type: ignore[call-arg]

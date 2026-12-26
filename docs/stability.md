@@ -39,9 +39,9 @@ The following are **public API** and follow the policy above:
   `Conflict`, `SsspStats`, `ConnectivityStats`, `StrongStats`, `TriangleStats`, `CoreStats`,
   `FlowStats`, `SpanningForestStats`, `DominatorStats`, `PageRankStats`, `LocalStats`,
   `StorageFootprint`, `SsspOptions`, `ConnectivityOptions`, `PageRankOptions`, `DatalogOptions`,
-  `DatalogStats`, `StandingOptions`, `StandingStats` and `QueryChanges`, and in the modules
-  `datalog::{Step, StepKind}`, `shacl::ShaclStats` and the option, result and report types of
-  `ontology`.
+  `DatalogStats`, `DatalogChanges`, `StandingOptions`, `StandingStats` and `QueryChanges`, and in
+  the modules `datalog::{Step, StepKind}`, `shacl::{ShaclStats, ValidationChanges}` and the option,
+  result and report types of `ontology`.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
   topological order, unique spanning forest) and therefore every reported order, witness path and
   component list for a given version and index history.

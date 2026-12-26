@@ -55,7 +55,8 @@ pub use integrate::{
     IntegrateOptions, Integration, IntegrationReport, PROVENANCE_ATTRIBUTES, integrate,
 };
 pub use reasoner::{
-    Explanation, ExplanationKind, ExplanationStep, INFERRED_ATTRIBUTE, Inconsistency, Reasoner,
+    EntailmentChanges, Entailments, Explanation, ExplanationKind, ExplanationStep,
+    INFERRED_ATTRIBUTE, Inconsistency, Reasoner,
 };
 pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair};
 pub use rules::{RuleInfo, RuleTable, rule_table};

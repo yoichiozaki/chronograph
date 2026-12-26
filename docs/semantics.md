@@ -654,8 +654,9 @@ fresh build's and are not exposed.
 - **`Datalog`** (`datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)`,
   both graph kinds; see [Datalog](datalog.md)) materializes the relations a program of rules
   with recursion, stratified negation and aggregates derives from the snapshot, with
-  `relation(name)` (sorted facts), `contains`, `count`, `relations()`, `fact_count` and
-  `explain(name, fact)` (a well-founded derivation down to snapshot facts), and the members and
+  `relation(name)` (sorted facts), `contains`, `count`, `relations()`, `fact_count`,
+  `explain(name, fact)` (a well-founded derivation down to snapshot facts) and `changes(other)`
+  ([below](#differences-between-two-versions-of-an-index)), and the members and
   `at(target)` rules above. Every relation equals a fresh evaluation on the version. Counting
   maintains non-recursive relations, deletion in rank order with rederivation (DRed) the
   recursive ones, and aggregates recompute the groups whose matches changed. Conservative is
@@ -682,7 +683,9 @@ fresh build's and are not exposed.
   SHACL Core validation of the data graph (the default graph, a named graph or a union of
   graphs), with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
-  `focus_node_count` and `report()`, and the members and `at(target)` rules above. The results
+  `focus_node_count`, `report()` and `changes(other)`
+  ([below](#differences-between-two-versions-of-an-index)), and the members and `at(target)` rules
+  above. The results
   always equal a fresh validation of the version. An update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
   the shapes' paths over the target version. Conservative rebuilds with a reason when a commit
@@ -764,10 +767,9 @@ rebuild.
 
 ### Differences between two versions of an index
 
-`old.diff(new)` compares two indexes of one kind and lists the nodes they answer differently for, as
-`{node: (old, new)}` in ID order. The two may describe any two versions of one lineage, in either
-direction: an ancestor and a descendant, siblings, one that followed the versions and one that was
-built anew.
+Two indexes of one kind can be compared: any two versions of one lineage, in either direction — an
+ancestor and a descendant, siblings, one that followed the versions and one that was built anew.
+`old.diff(new)` lists the nodes they answer differently for, as `{node: (old, new)}` in ID order:
 
 | Index | What is compared |
 |---|---|
@@ -779,13 +781,28 @@ built anew.
 | `SpanningForest` | the edges of the forest: `{(u, v): (old, new)}` with `u <= v` and the weight in each forest, `None` for an edge that is not in it |
 | `LocalIndex` | the value; that both hold values of the same function is not checked |
 
-- Nodes that only one of the two versions has are not listed; `diff` of the snapshots names them. The
-  forest's edges are listed with the nodes that came or went.
-- Indexes of unrelated lineages raise `LineageError`; other roots, directions or sinks,
-  `IndexMismatchError`.
-- The cost is that of the parts the two indexes do not share: the blocks that the updates between
-  them rewrote, or everything if one of them was built anew. `Components` and `StrongComponents` also
-  read the smaller one of the two components that a listed node was and is in.
+The indexes that hold what a program, a query, shapes or an ontology say of a version list what
+appeared and what disappeared. `old.changes(new)` returns the `version_id` of `new` with `added`,
+which only `new` has, and `removed`, which only `old` has:
+
+| Index | What is listed |
+|---|---|
+| `Datalog` | the facts, `{relation: facts}` with an entry for every relation that the program defines |
+| `StandingQuery` | the rows, a multiset difference ([standing queries](standing-queries.md#change-feeds-and-timelines)) |
+| `shacl.Validator` | the validation results, a multiset difference: violations that are new and violations that are resolved |
+| `ontology.Reasoner` | the entailed `triples`, the `unsatisfiable_classes` and the `inconsistencies` |
+
+- Nodes that only one of the two versions has are not listed by `diff`; `diff` of the snapshots names
+  them. The forest's edges are listed with the nodes that came or went.
+- Every list has a fixed order, that of the index's own members (rows are sorted by their values), so
+  it does not depend on the versions between the two or on how the indexes were made.
+- Indexes of unrelated lineages raise `LineageError`. Indexes that answer different questions raise
+  `IndexMismatchError`: other roots, directions or sinks; other programs, queries or parameters; other
+  shapes or data graphs; other profiles. Policies and limits may differ.
+- The cost is that of the parts the two indexes do not share: the blocks and tree nodes that the
+  updates between them rewrote, or everything if one of them was built anew. `Components` and
+  `StrongComponents` also read the smaller one of the two components that a listed node was and is in,
+  and `StandingQuery` reads both results unless `at` made one of the two from the other.
 - `PageRankIndex` has no `diff`. Its scores are approximations within `error_bound`, and an update
   moves nearly all of them, so a list of the scores that differ would not say what changed.
 
@@ -1036,7 +1053,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Unrelated lineages, `at` to an ancestor or sibling, a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | `UnrelatedLineage`, `NotDescendant`, `NotInHistory { version, snapshot }` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
-| `diff` of indexes with different roots, directions or sinks; `StandingQuery.changes` with another query | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |
+| `diff` of indexes with different roots, directions or sinks; `changes` between versions of different queries, programs, validations or reasoners | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |
 | Operation for the other graph kind, or two graphs of different kinds compared (`diff_by_content`) | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph`, `DirectednessMismatch` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |

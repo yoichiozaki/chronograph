@@ -482,10 +482,12 @@ impl Dict {
 
     /// The term of an interned ID.
     pub(crate) fn term(&self, id: Id) -> &Term {
-        self.terms
-            .get(id as usize)
-            .and_then(Option::as_ref)
-            .expect("interned term")
+        self.get(id).expect("interned term")
+    }
+
+    /// The term that has the ID, if any.
+    pub(crate) fn get(&self, id: Id) -> Option<&Term> {
+        self.terms.get(id as usize).and_then(Option::as_ref)
     }
 
     /// The ID of `t`, if interned.

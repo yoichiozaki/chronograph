@@ -2,9 +2,10 @@
 
 pyshacl is the independent oracle: random data graphs validated against shapes that use every
 SHACL Core component must give the same multiset of results (focus node, path, value, source
-shape, component, severity) and the same ``conforms``. Random version histories check that a
-validator moved with ``at`` (both policies, from the root and from the previous version) always
-equals a fresh validation.
+shape, component, severity) and the same ``conforms``, and the change feed between two of them the
+difference of pyshacl's reports. Random version histories check that a validator moved with ``at``
+(both policies, from the root and from the previous version) always equals a fresh validation, and
+that the feed between any two versions is the difference of their results.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+from collections.abc import Iterable
 from typing import cast
 
 import chronograph as cg
@@ -167,10 +169,14 @@ def random_triples(rnd: random.Random) -> list[str]:
 Row = tuple[str, str | None, str | None, str, str, str]
 
 
-def ours(v: shacl.Validator) -> collections.Counter[Row]:
+def rows_of(results: Iterable[shacl.ValidationResult]) -> collections.Counter[Row]:
     return collections.Counter(
-        (r.focus_node, r.path, r.value, r.source_shape, r.constraint_component, r.severity) for r in v.results
+        (r.focus_node, r.path, r.value, r.source_shape, r.constraint_component, r.severity) for r in results
     )
+
+
+def ours(v: shacl.Validator) -> collections.Counter[Row]:
+    return rows_of(v.results)
 
 
 def assert_fresh(case: unittest.TestCase, v: shacl.Validator, what: str) -> None:
@@ -178,6 +184,17 @@ def assert_fresh(case: unittest.TestCase, v: shacl.Validator, what: str) -> None
     case.assertEqual(v.results, fresh.results, f"{what}: {v.stats}")
     case.assertEqual(v.focus_node_count, fresh.focus_node_count, what)
     case.assertEqual(v.conforms, fresh.conforms, what)
+
+
+def assert_changes(case: unittest.TestCase, old: shacl.Validator, new: shacl.Validator) -> shacl.ValidationChanges:
+    """The feed is the multiset difference of the results, in their order."""
+    changes = old.changes(new)
+    before, after = collections.Counter(old.results), collections.Counter(new.results)
+    case.assertEqual(changes.version_id, new.version_id)
+    for listed, rest, order in ((changes.added, after - before, new), (changes.removed, before - after, old)):
+        case.assertEqual(collections.Counter(listed), rest)
+        case.assertEqual(sorted(listed, key=order.results.index), list(listed))
+    return changes
 
 
 class ShaclApiTests(unittest.TestCase):
@@ -254,6 +271,11 @@ class ShaclApiTests(unittest.TestCase):
         self.assertIn("Validator(", repr(v2))
         self.assertIs(copy.copy(v2), v2)
         self.assertIs(copy.deepcopy(v2), v2)
+        # The violation is resolved, and the warning is new.
+        changes = v1.changes(v2)
+        self.assertEqual(changes, shacl.ValidationChanges(v2.version_id, tuple(v2.results), (r,)))
+        self.assertEqual(v2.changes(v1), shacl.ValidationChanges(v1.version_id, (r,), tuple(v2.results)))
+        self.assertEqual(v2.changes(v2), shacl.ValidationChanges(v2.version_id, (), ()))
 
     def test_policies_lineages_and_errors(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
@@ -272,6 +294,16 @@ class ShaclApiTests(unittest.TestCase):
         sibling = base.branch().commit("sibling")
         with self.assertRaises(cg.LineageError):
             moved.at(sibling)
+        # Versions of one validation compare on any branch and under any policy.
+        self.assertEqual(len(moved.changes(v.with_policy("dynamic").at(sibling)).removed), 1)
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different shapes"):
+            moved.changes(shacl.validator(base, shacl.Shapes("")))
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different graphs"):
+            moved.changes(shacl.validator(base, self.shapes, graph="urn:other"))
+        with self.assertRaises(cg.LineageError):
+            moved.changes(shacl.validator(rdf.parse("", "turtle"), self.shapes))
+        with self.assertRaisesRegex(TypeError, "other must be a Validator, not Snapshot"):
+            moved.changes(sibling)  # type: ignore[arg-type]
         with self.assertRaises(cg.LineageError):
             v.at(rdf.parse("<http://a> <http://b> <http://c> .", "ntriples"))
         with self.assertRaises(cg.GraphKindError):
@@ -394,6 +426,8 @@ class ShaclIncrementalTests(unittest.TestCase):
     def test_random_histories_equal_fresh_validation(self) -> None:
         shapes = shacl.Shapes(SHAPES)
         rnd = random.Random(20261222)
+        others = random.Random(20261227)
+        listed = 0
         modes: collections.Counter[str] = collections.Counter()
         for _ in range(6):
             pool = random_triples(rnd) + random_triples(rnd)
@@ -420,7 +454,13 @@ class ShaclIncrementalTests(unittest.TestCase):
                 snapshots.append(snap)
                 models.append(model)
                 validators.append(cast(tuple[shacl.Validator, shacl.Validator], moved))
+                # From the parent, and between any two versions, on one branch or on two.
+                pairs = [(validators[parent], moved), (others.choice(validators), others.choice(validators))]
+                for old, new in pairs:
+                    changes = assert_changes(self, others.choice(old), others.choice(new))
+                    listed += len(changes.added) + len(changes.removed)
         self.assertGreater(modes["incremental"], 80, modes)
+        self.assertGreater(listed, 250)
 
 
 def _term(t: object) -> str:
@@ -549,6 +589,34 @@ class PyshaclOracleTests(unittest.TestCase):
         self.assertGreater(results, 1000)
         # Every component of SHACL Core but sh:property (whose results are its shapes') occurs.
         self.assertEqual(len(components), 28, sorted(components))
+
+    def test_changes_equal_the_differences_of_pyshacl_reports(self) -> None:
+        assert rdflib is not None
+        logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
+        shapes_graph = rdflib.Graph()
+        shapes_graph.parse(data=SHAPES, format="turtle")
+        rnd = random.Random(12)
+        listed = 0
+        for _ in range(4):
+            lines = set(random_triples(rnd))
+            pool = sorted(lines.union(random_triples(rnd)))
+            root = cg.Graph(directed=True, multigraph=True)
+            rdf.load_into(root, "\n".join(sorted(lines)) + "\n", "ntriples")
+            v = shacl.validator(root.commit(""), shacl.Shapes(SHAPES), policy="dynamic")
+            versions = [(v, lines, self.oracle("\n".join(sorted(lines)) + "\n", shapes_graph)[1])]
+            for _ in range(6):
+                old, model, _ = rnd.choice(versions)  # the last one, or another branch
+                model = model.symmetric_difference(rnd.sample(pool, 6))
+                g = old.snapshot.branch()
+                data = "\n".join(sorted(model)) + "\n"
+                rdf.load_into(g, data, "ntriples")
+                versions.append((old.at(g.commit("")), model, self.oracle(data, shapes_graph)[1]))
+                for (a, _, before), (b, _, after) in ((rnd.choice(versions), versions[-1]), rnd.sample(versions, 2)):
+                    changes = a.changes(b)
+                    self.assertEqual(rows_of(changes.added), after - before)
+                    self.assertEqual(rows_of(changes.removed), before - after)
+                    listed += len(changes.added) + len(changes.removed)
+        self.assertGreater(listed, 300)
 
 
 if __name__ == "__main__":

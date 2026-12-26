@@ -268,6 +268,30 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 | `work` | work units: adjacency entries the validation and the searches examined, plus search steps |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
 
+### New and resolved violations
+
+`changes(other)` lists the results that `stats` counts, and between any two versions: a
+`ValidationChanges` with `version_id` (`other`'s), `added` (the results of `other` that this version
+does not have) and `removed` (the results of this version that `other` does not have). A gate can so
+reject the violations that a change introduces and let those pass that were there before:
+
+```python
+release3 = release2.replace("ex:knows ex:bob", "ex:knows ex:bob, ex:carol")
+work = v2.snapshot.branch()
+rdf.load_into(work, release3, "turtle")
+v3 = v2.at(work.commit("release 3"))
+(new,) = v2.changes(v3).added
+assert (new.focus_node, new.value) == (EX + "alice", EX + "carol")      # not a person
+since_release1 = v.changes(v3)
+assert since_release1.added == (new,) and list(since_release1.removed) == [missing, malformed]
+```
+
+The feed is the difference of two multisets, each sorted like `results`. `other` validates the same
+data graph against the same shapes (`IndexMismatchError` otherwise) anywhere in the lineage, so a
+branch compares with the version that it leaves. Two compilations of one shapes graph are the same
+shapes, and so are those of two documents that say the same with the same node IDs. The cost follows
+the results that `at` replaced between the two versions, not the number of all results.
+
 ## Regular expressions
 
 `sh:pattern` and `sh:flags` use `chronograph_core::regex`, a regular-expression engine for the
@@ -346,12 +370,13 @@ patterns and texts.
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and two operations:
+The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 
 | `op` | Fields | Result |
 |---|---|---|
 | `index` with `kind: "shacl"` | `snapshot`, `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy` ("conservative"), `graph` | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, stats}` (`results` is the number of results) |
 | `index_at`, `index_read` | `index_read`: `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages}]}`, sorted; the results of the focus node `node` only if given |
+| `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
 | `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
 
@@ -376,6 +401,7 @@ for r in v.results().iter() {
 let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
 let of_graphs = Validator::build_on(&dataset, &graphs, &shapes, UpdatePolicy::Dynamic)?;
 let moved = v.at(&later)?;                                           // stats(), mode(), results_for()
+let feed = v.changes(&moved)?;                                       // ValidationChanges { version_id, added, removed }
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport
 let re = Regex::new(r"^\p{Lu}\w*$", "")?;                            // is_match, find, replace

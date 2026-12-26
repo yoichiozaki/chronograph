@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
-use crate::datalog::{Datalog, DatalogOptions, DatalogStats, StepKind, Term};
+use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, StepKind, Term};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::multi::record;
@@ -41,6 +41,31 @@ impl Inconsistency {
             terms,
         }
     }
+}
+
+/// What a reasoner derives, or a part of it (see [`EntailmentChanges`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Entailments {
+    /// Entailed RDF triples, asserted ones included, sorted: see [`Reasoner::triples`].
+    pub triples: Vec<(String, String, String)>,
+    /// Sorted: see [`Reasoner::unsatisfiable_classes`].
+    pub unsatisfiable_classes: Vec<String>,
+    /// Sorted: see [`Reasoner::inconsistencies`].
+    pub inconsistencies: Vec<Inconsistency>,
+}
+
+/// The entailments that appeared and disappeared between two versions of a reasoner (see
+/// [`Reasoner::changes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntailmentChanges {
+    /// The version the changes lead to.
+    pub version_id: VersionId,
+    /// What the newer version entails and the older one does not.
+    pub added: Entailments,
+    /// What the older version entails and the newer one does not.
+    pub removed: Entailments,
 }
 
 /// How the fact of an [`ExplanationStep`] holds.
@@ -178,6 +203,30 @@ fn is_rdf(s: &str, p: &str) -> bool {
     !s.starts_with('"') && !s.starts_with("<<(") && is_iri(p)
 }
 
+/// The fact `t(S, P, O)` as an RDF triple, if it is one.
+fn rdf_triple(fact: &[Term]) -> Option<TripleIds> {
+    match fact {
+        [Term::Str(s), Term::Str(p), Term::Str(o)] if is_rdf(s, p) => {
+            Some((s.to_string(), p.to_string(), o.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The class of the fact `unsat(C)`, unless it is `owl:Nothing`.
+fn unsatisfiable_class(fact: &[Term]) -> Option<String> {
+    strings(fact).pop().filter(|c| c != OWL_NOTHING)
+}
+
+/// The violation that a fact of the relation `inconsistent` stands for: the rule and four terms,
+/// unused ones empty.
+fn inconsistency(fact: &[Term]) -> Inconsistency {
+    let mut terms = strings(fact);
+    let rule = terms.remove(0);
+    terms.retain(|t| !t.is_empty());
+    Inconsistency { rule, terms }
+}
+
 impl Reasoner {
     /// The entailments of `snapshot` (a directed multigraph holding RDF; `RequiresDirected` /
     /// `RequiresMultigraph` otherwise) under `profile`, with the default options (conservative
@@ -313,15 +362,8 @@ impl Reasoner {
     /// object)`, sorted. Generalized triples that the rules use internally (literal subjects,
     /// non-IRI predicates) are not reported.
     pub fn triples(&self) -> Vec<(String, String, String)> {
-        let mut out = Vec::new();
-        for f in self.relation("t") {
-            if let [Term::Str(s), Term::Str(p), Term::Str(o)] = &f[..]
-                && is_rdf(s, p)
-            {
-                out.push((s.to_string(), p.to_string(), o.to_string()));
-            }
-        }
-        out
+        let facts = self.relation("t");
+        facts.iter().filter_map(|f| rdf_triple(f)).collect()
     }
 
     /// The entailed RDF triples that none of the graphs it reads asserts, sorted.
@@ -419,10 +461,10 @@ impl Reasoner {
     /// `owl:Nothing`, which is empty by definition. Always empty for the RDFS profile, which cannot
     /// express it.
     pub fn unsatisfiable_classes(&self) -> Vec<String> {
-        self.relation("unsat")
+        let facts = self.relation("unsat");
+        facts
             .iter()
-            .map(|f| strings(f).remove(0))
-            .filter(|c| c != OWL_NOTHING)
+            .filter_map(|f| unsatisfiable_class(f))
             .collect()
     }
 
@@ -439,15 +481,57 @@ impl Reasoner {
     /// owl:sameAs against owl:differentFrom, ...), sorted. Empty when the snapshot is
     /// consistent (as far as the rules can tell) and always for the RDFS profile.
     pub fn inconsistencies(&self) -> Vec<Inconsistency> {
-        self.relation("inconsistent")
-            .iter()
-            .map(|f| {
-                let mut terms = strings(f);
-                let rule = terms.remove(0);
-                terms.retain(|t| !t.is_empty());
-                Inconsistency { rule, terms }
-            })
-            .collect()
+        let facts = self.relation("inconsistent");
+        facts.iter().map(|f| inconsistency(f)).collect()
+    }
+
+    /// The entailments that appeared (`added`) and disappeared (`removed`) from this version to
+    /// `other`: triples, unsatisfiable classes and inconsistencies, as the methods of these names
+    /// list them. `other` must be a reasoner with the same profile over the same graphs
+    /// (`IndexMismatch` otherwise; policies and limits may differ) in the same lineage
+    /// (`UnrelatedLineage`): any version, sibling or ancestor. The cost is that of
+    /// [`Datalog::changes`]: it follows the changed facts between a version and one that
+    /// [`Reasoner::at`] made from it.
+    pub fn changes(&self, other: &Reasoner) -> Result<EntailmentChanges> {
+        let mut compared = self.compared(other)?;
+        let mut sides = [Entailments::default(), Entailments::default()];
+        for relation in ["t", "unsat", "inconsistent"] {
+            let Some(id) = self.index.relation_id(relation) else {
+                continue;
+            };
+            compared.relation(id, |dict, ids, is_new| {
+                let fact: Vec<Term> = ids.iter().map(|id| dict.term(*id).clone()).collect();
+                let side = &mut sides[usize::from(is_new)];
+                match relation {
+                    "t" => side.triples.extend(rdf_triple(&fact)),
+                    "unsat" => side
+                        .unsatisfiable_classes
+                        .extend(unsatisfiable_class(&fact)),
+                    _ => side.inconsistencies.push(inconsistency(&fact)),
+                }
+            });
+        }
+        for side in &mut sides {
+            side.triples.sort_unstable();
+            side.unsatisfiable_classes.sort_unstable();
+            side.inconsistencies.sort_unstable();
+        }
+        let [removed, added] = sides;
+        Ok(EntailmentChanges {
+            version_id: other.version_id(),
+            added,
+            removed,
+        })
+    }
+
+    /// The comparison of the facts of two versions of this reasoner.
+    fn compared<'a>(&'a self, other: &'a Reasoner) -> Result<Comparison<'a>> {
+        self.index.compared(&other.index).map_err(|e| match e {
+            Error::IndexMismatch(_) => Error::IndexMismatch(
+                "the reasoners have different profiles or read different graphs".into(),
+            ),
+            e => e,
+        })
     }
 
     fn convert(&self, raw: Vec<crate::datalog::Step>) -> Explanation {

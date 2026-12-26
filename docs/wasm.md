@@ -198,13 +198,16 @@ digest, as the content is the same.
 | `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `{component_size, representative}`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
 | `paths_changes` | `index`, `other`: two `shortest_paths` indexes of one source and direction in one lineage | `[[node, distance in index, distance in other], ...]`: the nodes of both versions whose distance differs (`null` = unreachable) |
 | `components_changes` | `index`, `other`: two `components` indexes in one lineage | `[[node, name in index, name in other], ...]`: the nodes of both versions whose component is named differently, by its smallest node ID (`representative`) |
+| `datalog_changes` | `index`, `other`: two `datalog` indexes of one program (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the facts that only `other` has and those that only `index` has, `{name: [facts]}` with an entry for every relation of the program |
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
 | `standing_changes` | `index`, `other`: two `standing_query` indexes of one query (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
 | `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot), `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
+| `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
+| `ontology_changes` | `index`, `other`: two `reasoner` indexes with the same profile and graphs (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: what only `other` entails and what only `index` does, `{triples, unsatisfiable, inconsistencies}` |
 | `ontology_materialize` | `index` (a `reasoner`), `message` ("materialize"), `graph` | child snapshot with the inferred triples, in the graph the reasoner reads or in `graph` |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences `[{source, target, relation, confidence, kind, matcher}]` |
@@ -281,8 +284,8 @@ new]]}`, with `null` for "not set"; missing lists are empty. A change set replay
 integral float values (at any depth) are `$float` tags, which the wrapper returns as `Float64`
 objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
 never becomes the integer `1`. The same form keeps the types of conflict details (`base`, `ours`,
-`theirs`), of [Datalog](datalog.md#webassembly) facts and bindings, which can be sent back to
-`index_read` and `explain`, and of the rows of [standing queries](standing-queries.md)
+`theirs`), of [Datalog](datalog.md#webassembly) facts and bindings (`datalog_changes` included), which
+can be sent back to `index_read` and `explain`, and of the rows of [standing queries](standing-queries.md)
 (`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
 row and adds another. The attributes of `content` and the rows of `query` and `execute` have it when
 the request says `"typed": true`: use it when you send attributes back, for example with

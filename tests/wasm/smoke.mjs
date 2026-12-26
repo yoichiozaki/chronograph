@@ -431,6 +431,9 @@ check("Datalog indexes follow versions and explain their facts", () => {
   const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
   assert.equal(moved.mode, "incremental");
   assert.equal(moved.relations.reach, 4 * 4 + 2 * 2);
+  const changes = cg.call("datalog_changes", { index: index.index, other: moved.index });
+  assert.deepEqual([changes.version, changes.added, changes.removed.reach.length], [moved.version, { reach: [] }, 4 * 4]);
+  assert.deepEqual(changes.removed.reach[0], ["a", "e"]);
   const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
   assert.equal(steps[0].kind, "rule");
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
@@ -532,6 +535,8 @@ check("SHACL indexes follow RDF versions", () => {
   const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: '@prefix ex: <http://ex/> . ex:a ex:name "Alice" . ex:b ex:name "Bob" .' });
   const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
   assert.deepEqual([moved.mode, moved.conforms, moved.stats.affected_focus_nodes], ["incremental", true, 1]);
+  const changes = cg.call("shacl_changes", { index: index.index, other: moved.index });
+  assert.deepEqual(changes, { version: moved.version, added: [], removed: [result] });
   const report = cg.call("shacl_report", { index: index.index });
   assert.equal(report.multigraph, true);
   assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [] });
@@ -572,6 +577,9 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
   assert.equal(moved.mode, "incremental");
   assert.equal(cg.call("index_read", { index: moved.index, query: "contains", triple: [ex("kitty"), type, ex("Animal")] }).contains, true);
+  const changes = cg.call("ontology_changes", { index: index.index, other: moved.index });
+  assert.ok(changes.added.triples.some(([s, p, o]) => s === ex("kitty") && p === type && o === ex("Animal")));
+  assert.deepEqual(changes.removed, { triples: [], unsatisfiable: [], inconsistencies: [] });
   const materialized = cg.call("ontology_materialize", { index: moved.index });
   const closed = cg.call("index", { snapshot: materialized.snapshot, kind: "reasoner" });
   assert.deepEqual([closed.triples, closed.inferred], [moved.triples, 0]);

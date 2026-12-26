@@ -70,21 +70,37 @@ fn check_equal_to_fresh(v: &Validator, what: &str) {
     assert_eq!(v.result_count(), fresh.result_count(), "{what}");
 }
 
-/// The counters of an update against a count of the results of both versions.
-fn check_counters(before: &Validator, after: &Validator, what: &str) {
+/// `changes` between two versions, both ways, against a count of the results of both. Returns the
+/// numbers of results that `b` has gained and lost.
+fn check_changes(a: &Validator, b: &Validator, what: &str) -> (u64, u64) {
     let mut change: BTreeMap<ValidationResult, i64> = BTreeMap::new();
-    for r in after.results().iter() {
+    for r in b.results().iter() {
         *change.entry(r.clone()).or_default() += 1;
     }
-    for r in before.results().iter() {
+    for r in a.results().iter() {
         *change.entry(r.clone()).or_default() -= 1;
     }
-    let gained: i64 = change.values().filter(|n| **n > 0).sum();
-    let lost: i64 = change.values().filter(|n| **n < 0).sum();
+    let more = |sign: i64| -> Vec<ValidationResult> {
+        let times = |(r, n): (&ValidationResult, &i64)| {
+            std::iter::repeat_n(r.clone(), (n * sign).max(0) as usize)
+        };
+        change.iter().flat_map(times).collect()
+    };
+    let (gained, lost) = (more(1), more(-1));
+    for (old, new, added, removed) in [(a, b, &gained, &lost), (b, a, &lost, &gained)] {
+        let feed = old.changes(new).unwrap();
+        assert_eq!((&feed.added, &feed.removed), (added, removed), "{what}");
+        assert_eq!(feed.version_id, new.version_id());
+    }
+    (gained.len() as u64, lost.len() as u64)
+}
+
+/// The counters of an update against the results that changed.
+fn check_counters(before: &Validator, after: &Validator, what: &str) {
     let st = after.stats();
     assert_eq!(
-        (st.inserted_results as i64, st.removed_results as i64),
-        (gained, -lost),
+        (st.inserted_results, st.removed_results),
+        check_changes(before, after, what),
         "{what}: {st:?}"
     );
 }
@@ -279,7 +295,7 @@ fn random_histories_match_fresh_validation() {
     let shapes = shapes(RICH);
     let pool = pool();
     let mut rng = Rng(0x5EED_5EED_1234_5678);
-    let (mut incremental, mut rebuilds, mut versions) = (0, 0, 0);
+    let (mut incremental, mut rebuilds, mut versions, mut changes) = (0, 0, 0, 0);
     let mut reasons: BTreeSet<String> = BTreeSet::new();
     for history in 0..24 {
         let root = Graph::new_multi(true).commit("empty");
@@ -331,6 +347,12 @@ fn random_histories_match_fresh_validation() {
                 &format!("history {history} step {step} from the root"),
             );
             assert_eq!(jumped.stats().changed_triples, changed(&models[0]));
+            // Any other version: an ancestor, a sibling, a cousin.
+            let [old, _] = &validators[rng.below(validators.len())];
+            for v in next.iter().chain([&jumped]) {
+                let (gained, lost) = check_changes(old, v, "any two versions");
+                changes += gained + lost;
+            }
             versions += 1;
             models.push(model);
             snapshots.push(snap);
@@ -343,6 +365,76 @@ fn random_histories_match_fresh_validation() {
     assert_eq!(versions, 720);
     assert!(incremental > 800, "{incremental} incremental updates");
     assert!(rebuilds > 20, "{rebuilds} rebuilds");
+    assert!(changes > 5_000, "{changes} changed results");
+}
+
+#[test]
+fn change_feeds_list_the_results_that_are_new_and_those_that_are_resolved() {
+    // A bound that is no number and an expression: shapes compiled twice are the same shapes.
+    let text = "ex:S sh:targetClass ex:P ;
+        sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:pattern \"^[A-Z]\" ] ;
+        sh:property [ sh:path ex:age ; sh:minInclusive 0 ;
+                      sh:maxInclusive \"NaN\"^^xsd:double ] .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a a ex:P . ex:b a ex:P ; ex:name \"B\" .");
+    let base = Validator::build(&g.commit("base"), &shapes(text)).unwrap();
+    load(
+        &mut g,
+        "ex:a a ex:P ; ex:name \"A\" . ex:b a ex:P ; ex:name \"b\" .",
+    );
+    let fixed = base.at(&g.commit("a named, b renamed")).unwrap();
+    let results = |changes: &[ValidationResult]| -> Vec<(String, String)> {
+        let short = |c: &str| c.strip_prefix(SH).unwrap().to_string();
+        let row = |r: &ValidationResult| (r.focus_node().into(), short(r.constraint_component()));
+        changes.iter().map(row).collect()
+    };
+    let feed = base.changes(&fixed).unwrap();
+    assert_eq!(
+        results(&feed.added),
+        [(ex("b"), "PatternConstraintComponent".into())]
+    );
+    assert_eq!(
+        results(&feed.removed),
+        [(ex("a"), "MinCountConstraintComponent".into())]
+    );
+    let mut other = base.snapshot().branch();
+    load(
+        &mut other,
+        "ex:c a ex:P . ex:a a ex:P . ex:b a ex:P ; ex:name \"B\" .",
+    );
+    let sibling = Validator::build(&other.commit("c without a name"), &shapes(text)).unwrap();
+    let feed = fixed.changes(&sibling).unwrap();
+    let missing = "MinCountConstraintComponent";
+    assert_eq!(
+        results(&feed.added),
+        [(ex("a"), missing.into()), (ex("c"), missing.into())]
+    );
+    assert_eq!(
+        results(&feed.removed),
+        [(ex("b"), "PatternConstraintComponent".into())]
+    );
+    // Other shapes, another data graph, another lineage.
+    let mismatch = |v: Validator| match base.changes(&v).unwrap_err() {
+        Error::IndexMismatch(why) => why,
+        e => panic!("{e}"),
+    };
+    for (old, new) in [
+        ("\"^[A-Z]\"", "\"^[A-Z]+\""),
+        ("minInclusive 0", "minInclusive 1"),
+        ("ex:S", "ex:T"),
+    ] {
+        let v = Validator::build(base.snapshot(), &shapes(&text.replace(old, new))).unwrap();
+        assert!(mismatch(v).contains("shapes"), "{new}");
+    }
+    let policy = UpdatePolicy::Conservative;
+    let named = Validator::build_with(base.snapshot(), base.shapes(), policy, Some(&ex("g")));
+    assert!(mismatch(named.unwrap()).contains("graphs"));
+    let foreign = Graph::new_multi(true).commit("");
+    let foreign = Validator::build(&foreign, base.shapes()).unwrap();
+    assert!(matches!(
+        base.changes(&foreign),
+        Err(Error::UnrelatedLineage)
+    ));
 }
 
 #[test]

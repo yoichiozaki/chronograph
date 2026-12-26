@@ -168,6 +168,7 @@ assert r2.mode == "incremental"
 assert r2.unsatisfiable_classes() == [ZOO + "Penguin"]
 (clash,) = r2.inconsistencies()
 assert clash == ("cax-dw", (ZOO + "pingu", ZOO + "Penguin", VET + "FlyingAnimal"))
+assert r.changes(r2).added.inconsistencies == (clash,)  # what the two curators' work brought
 steps = r2.explain_inconsistency(clash)
 assert (ZOO + "pingu", TYPE, VET + "FlyingAnimal") in [s.fact for s in steps]
 
@@ -225,6 +226,7 @@ triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 | `explain(triple)`, `explain_unsatisfiable(c)`, `explain_inconsistency(i)` | a derivation (below), or `None` |
 | `materialize(message="", *, graph=...)` | a child snapshot with every inferred triple added (below) |
 | `at(target)`, `with_policy(policy)` | the reasoner of a descendant version; another update policy |
+| `changes(other)` | the entailments that appear and disappear from this version to `other`'s (below) |
 | `profile`, `graph` | the rule set; what it reads: `None`, a node ID, or a tuple of them |
 | `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
 
@@ -300,6 +302,30 @@ triples stay as they are.
 policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the
 `"dynamic"` policy maintains both. The result always equals a fresh reasoner on the target;
 [performance](performance.md#ontology-reasoning-alignment-and-repair-05) has measurements.
+
+**Changes.** `changes(other)` says what a change of the ontology or the data means: an
+`EntailmentChanges` with `version_id` (`other`'s), `added` and `removed`, each an
+`Entailments(triples, unsatisfiable_classes, inconsistencies)` in the order of the members of these
+names. `other` is a reasoner with the same profile over the same graphs (`IndexMismatchError`
+otherwise) anywhere in the lineage: a descendant, an ancestor or a sibling. It costs what the updates
+between the two versions changed, as [for Datalog](datalog.md#what-changed-between-two-versions).
+`added.triples` lists the triples that a commit asserts along with those that follow from them; to
+list what is entailed only, leave out those of `cg.diff`.
+
+```python
+pet = rdf.parse("""
+PREFIX : <http://ex/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+:Cat rdfs:subClassOf :Animal . :tom a :Cat .
+""", "turtle")
+before = ontology.reasoner(pet, "rdfs")
+g = pet.branch()
+g.add_node("http://ex/Pet")
+g.add_parallel_edge("http://ex/Cat", "http://ex/Pet", key=SUB)
+now = before.changes(before.at(g.commit("cats are pets")))
+assert ("http://ex/tom", TYPE, "http://ex/Pet") in now.added.triples
+assert now.removed == ontology.Entailments((), (), ())
+```
 
 ### Named graphs
 
@@ -717,7 +743,7 @@ version are the same nodes. The result:
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and seven operations. Snapshots come from
+The [WebAssembly protocol](wasm.md) has an index kind and eight operations. Snapshots come from
 `rdf_parse` and `rdf_commit`; correspondences are objects
 `{source, target, relation, confidence, kind, matcher}` (defaults `"="`, 1, `"class"`,
 `"manual"`).
@@ -728,6 +754,7 @@ The [WebAssembly protocol](wasm.md) has an index kind and seven operations. Snap
 | `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
 | `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
 | `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
+| `ontology_changes` | `index`, `other`: two versions of one reasoner | `{version, added, removed}`, both `{triples, unsatisfiable, inconsistencies}` |
 | `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
@@ -766,6 +793,7 @@ let found = align(&zoo, &vet, &AlignOptions::new())?;
 let fixed = repair(&zoo, &vet, &found, &RepairOptions::new())?;
 let merged = integrate(&zoo, &vet, &found, &IntegrateOptions::new())?;
 let moved = r.at(&later)?;                                 // incremental, like Datalog::at
+let change = r.changes(&moved)?;                           // EntailmentChanges { version_id, added, removed }
 
 let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
 let of_graphs = Reasoner::build_on(&dataset, &graphs, Profile::OwlRl, DatalogOptions::new())?;
@@ -789,6 +817,8 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   policies and profiles, check that `at` gives every relation of the underlying Datalog index,
   the triples, the unsatisfiable classes and the inconsistencies of a fresh reasoner; so do the
   Python tests and the [benchmark](performance.md#ontology-reasoning-alignment-and-repair-05).
+  `changes` between any two versions of these histories is the difference of what the two reasoners
+  list, and in Python of the closures that owlrl computes for them.
 - **Repair.** Exact repairs are checked against an enumeration of every subset of small
   alignments: they leave no new unsatisfiable class and no lighter subset does.
 - **Graphs.** Random histories over four graphs compare reasoners of six selections, moved under both
