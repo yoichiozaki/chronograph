@@ -959,6 +959,70 @@ fn describe_gives_concise_bounded_descriptions() {
     );
 }
 
+#[test]
+fn describe_all_covers_every_visible_variable() {
+    let s = parse(DOC, Format::Turtle);
+    let describe = |q: &str, params: &[(&str, &str)]| {
+        let options = QueryOptions {
+            bindings: params
+                .iter()
+                .map(|(v, n)| {
+                    (
+                        v.to_string(),
+                        rdf::Iri::new(&format!("{EX}{n}")).unwrap().into(),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let q = format!("PREFIX : <{EX}> DESCRIBE {q}");
+        let r = sparql::query(&s, &q, &options).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let subjects: BTreeSet<String> = r
+            .triples()
+            .unwrap()
+            .iter()
+            .filter_map(|t| {
+                t.subject()
+                    .to_string()
+                    .strip_prefix(&format!("<{EX}"))?
+                    .strip_suffix('>')
+                    .map(str::to_string)
+            })
+            .collect();
+        subjects.into_iter().collect::<Vec<_>>().join(" ")
+    };
+    for (q, params, expected) in [
+        ("* { VALUES ?x { :flu } }", &[][..], "flu"),
+        ("* {} VALUES ?x { :flu }", &[], "flu"),
+        ("* {}", &[("x", "flu")], "flu"),
+        ("?x {}", &[("x", "flu")], "flu"),
+        // The pattern, VALUES (with UNDEF, and a resource again) and parameters together.
+        (
+            "* { ?d :causedBy :rhino } VALUES (?d ?x) { (:cold :virus) (UNDEF :cold) }",
+            &[("y", "orthomyxo")],
+            "cold orthomyxo virus",
+        ),
+        // Not the variables of a subquery, of blank nodes or of an EXISTS pattern.
+        ("* { { SELECT ?d { ?d :causedBy ?v } } }", &[], "cold flu"),
+        ("* { [] :causedBy ?v }", &[], "virus"),
+        (
+            "* { ?v :partOf [] FILTER EXISTS { ?d :causedBy ?v } }",
+            &[],
+            "virus",
+        ),
+        // After grouping, only the grouped variables have a value.
+        ("* { ?d :causedBy ?v } GROUP BY ?d", &[], "cold flu"),
+        (
+            "* { ?d :causedBy ?v } GROUP BY (?v AS ?w) VALUES ?x { :cold }",
+            &[],
+            "cold virus",
+        ),
+        ("* { ?d :causedBy ?v } HAVING (COUNT(*) > 1)", &[], ""),
+    ] {
+        assert_eq!(describe(q, params), expected, "{q}");
+    }
+}
+
 // ----- updates against a model -----
 
 fn digest_of_dataset(quads: &BTreeSet<String>) -> [u8; 32] {

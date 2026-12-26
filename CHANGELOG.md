@@ -283,6 +283,8 @@ Versioned knowledge graphs, live queries and exact optimization
     grouped query, already projected, or assigned twice by `GROUP BY`, and so is a variable that
     is not grouped in `HAVING`. Such queries gave empty results or two columns of one name.
     `ORDER BY` samples a variable that is not grouped instead of ignoring it.
+  - `DESCRIBE *` describes the values of parameters, of a trailing `VALUES` and of
+    `GROUP BY (... AS ?k)` too: it stands for the same variables as `SELECT *`.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 

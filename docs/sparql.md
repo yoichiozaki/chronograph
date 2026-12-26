@@ -84,7 +84,7 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
 into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`). They form the initial
 solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
-`?x = 41.0` is true), and `SELECT *` includes it. `base` resolves relative IRIs (a `BASE` in
+`?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
 the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
 may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
 

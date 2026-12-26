@@ -18,7 +18,7 @@ use crate::rdf::{Term, xsd};
 /// A variable's position in a solution.
 pub(crate) type Slot = usize;
 
-/// The projected variables of a query and their slots.
+/// The projected variables of a query (or those `DESCRIBE *` stands for) and their slots.
 pub(crate) type Columns = Vec<(Arc<str>, Slot)>;
 
 /// Expressions and the slots they are assigned to, in order.
@@ -621,9 +621,9 @@ impl<'s> Translator<'s> {
     /// The clauses after the pattern (sections 18.2.4 and 18.2.5); `op` gives its solutions and
     /// `input` are the variables in scope in it.
     fn modifiers(&mut self, q: &ast::Query, mut op: Op, input: Vec<Var>) -> Result<(Op, Columns)> {
-        let (star, items) = match &q.form {
-            Form::Select { projection, .. } => (projection.is_none(), projection.as_deref()),
-            _ => (false, None),
+        let items = match &q.form {
+            Form::Select { projection, .. } => projection.as_deref(),
+            _ => None,
         };
         let items = items.unwrap_or_default();
         let grouped = !q.group_by.is_empty()
@@ -632,7 +632,8 @@ impl<'s> Translator<'s> {
                 .any(|item| item.expr.as_ref().is_some_and(Expr::has_aggregate))
             || q.having.iter().any(|(e, _)| e.has_aggregate())
             || q.order_by.iter().any(|o| o.expr.has_aggregate());
-        if grouped && star {
+        let select_all = matches!(&q.form, Form::Select { projection, .. } if projection.is_none());
+        if grouped && select_all {
             return err(
                 q.position,
                 "SELECT * is not allowed with GROUP BY or aggregates",
@@ -655,8 +656,17 @@ impl<'s> Translator<'s> {
         }
         let values = q.values.iter().flat_map(|v| &v.vars);
         level.visible.extend(values.clone().cloned());
-        let (assigned, columns) = if star {
-            let mut vars = std::mem::take(&mut level.input);
+        let (assigned, columns) = if select_all || matches!(q.form, Form::Describe(None)) {
+            // `*`: every variable that is visible now, in order of appearance.
+            let mut vars = if grouped {
+                q.group_by
+                    .iter()
+                    .filter_map(grouped_name)
+                    .cloned()
+                    .collect()
+            } else {
+                level.input.clone()
+            };
             extend_new(&mut vars, values);
             let columns = vars.into_iter().map(|v| (v.clone(), self.slot(&v)));
             (Vec::new(), columns.collect())
@@ -928,6 +938,14 @@ fn cast_target(iri: &str) -> Option<&'static str> {
     })
 }
 
+/// The variable a condition of `GROUP BY` groups by, if it has a name.
+fn grouped_name((e, alias): &(Expr, Option<(Var, usize)>)) -> Option<&Var> {
+    match (e, alias) {
+        (_, Some((v, _))) | (Expr::Var(v), None) => Some(v),
+        _ => None,
+    }
+}
+
 /// Appends those of `more` that `vars` does not have.
 fn extend_new<'v>(vars: &mut Vec<Var>, more: impl Iterator<Item = &'v Var>) {
     let mut known: HashSet<Var> = vars.iter().cloned().collect();
@@ -1031,11 +1049,7 @@ pub(crate) fn compile_with(mut t: Translator<'_>, q: &ast::Query) -> Result<Plan
         Form::Construct(template) => Output::Construct(t.template(template)),
         Form::Describe(targets) => Output::Describe(match targets {
             Some(ts) => ts.iter().map(|x| t.tpos(x)).collect(),
-            None => scope_vars_group(&q.pattern)
-                .iter()
-                .filter(|v| !v.starts_with("_:"))
-                .map(|v| TPos::Var(t.slot(v)))
-                .collect(),
+            None => columns.iter().map(|(_, s)| TPos::Var(*s)).collect(),
         }),
     };
     if let Form::Select {
