@@ -65,7 +65,8 @@ pub fn rebase(snapshot: &Snapshot, onto: &Snapshot) -> Result<Snapshot> {
 /// included): a new commit on top of it applies `changes` with the three-way rule, and the
 /// commits after `version` up to `snapshot` are replayed on the correction ([`rebase`]). The
 /// correction commit has `message` and takes the time of `version`. Returns the corrected tip;
-/// the errors of [`Snapshot::ancestor`], [`crate::Graph::apply_diff`] and [`rebase`].
+/// the errors of [`Snapshot::ancestor`], [`crate::Graph::apply_diff`] and [`rebase`]. A failed
+/// call leaves nothing in the lineage, new node IDs of `changes` included.
 pub fn amend(
     snapshot: &Snapshot,
     version: VersionId,
@@ -73,10 +74,11 @@ pub fn amend(
     message: &str,
 ) -> Result<Snapshot> {
     let base = snapshot.ancestor(version)?;
-    let mut w = base.branch();
-    w.apply_diff(changes)?;
-    let corrected = w.commit(message);
-    rebase(snapshot, &corrected)
+    // One transaction with the replay, which decides whether the correction's new IDs stay.
+    base.branch().transaction(|w| {
+        w.apply_diff(changes)?;
+        rebase(snapshot, &w.commit(message))
+    })
 }
 
 /// Undoes commit `version` with a new commit on top of `snapshot` that applies the inverse of

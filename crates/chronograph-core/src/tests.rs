@@ -1612,6 +1612,51 @@ fn a_failed_update_request_takes_back_every_id_it_interned() {
     assert!(symbols.lookup("urn:z2999").is_some() && symbols.lookup("urn:later").is_some());
 }
 
+#[test]
+fn a_rejected_amend_takes_back_the_ids_of_its_correction() {
+    let history = || {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_edge("a", "b", 1).unwrap();
+        let root = g.commit("root");
+        g.set_weight("a", "b", 2).unwrap();
+        let later = g.commit("later");
+        (g, root, later)
+    };
+    let (mut g, root, later) = history();
+    let symbols = &root.inner.lineage.symbols;
+    let mut correction = GraphDiff {
+        added_nodes: (0..5000).map(|i| format!("new{i}").into()).collect(),
+        weight_changes: vec![("a".into(), "b".into(), 1, 3)],
+        ..GraphDiff::default()
+    };
+    let amended =
+        |tip: &Snapshot, changes: &GraphDiff| amend(tip, root.version_id(), changes, "correction");
+    let failed = amended(&later, &correction);
+    assert!(
+        matches!(failed, Err(Error::ReplayConflict { .. })),
+        "{failed:?}"
+    );
+    assert_eq!(symbols.len(), 2);
+    // The next version has the storage bound and the labels of a lineage without the failure.
+    let (mut control, ..) = history();
+    let paths = sssp(&later, "a").unwrap();
+    let [next, twin] = [&mut g, &mut control].map(|g| {
+        g.add_nodes((0..500).map(|i| i.to_string())).unwrap();
+        g.add_edges((0..500).map(|i| ("a".to_string(), i.to_string(), 1)))
+            .unwrap();
+        g.commit("next")
+    });
+    assert_eq!((next.state().bound, twin.state().bound), (502, 502));
+    assert!(paths.at(&next).unwrap().stats().densified);
+    // A correction that applies interns its IDs once.
+    correction.weight_changes.clear();
+    for _ in 0..2 {
+        let tip = amended(&next, &correction).unwrap();
+        assert_eq!((tip.node_count(), symbols.len()), (5502, 5502));
+    }
+}
+
 /// Threads run transactions, half of which fail, on branches of one lineage and share many IDs.
 /// Every version has the content of a model, and the lineage holds the IDs of successes only.
 #[test]

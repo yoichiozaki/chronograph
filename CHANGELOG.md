@@ -279,9 +279,9 @@ Versioned knowledge graphs, live queries and exact optimization
 ### Fixed
 
 - Operations of several steps that fail leave no IDs in the lineage. A SPARQL Update request whose
-  later operation failed kept every ID of the earlier ones, which cost memory and handles for the
-  life of the lineage and changed the work of later index updates
-  ([semantics](docs/semantics.md#memory-retention); #370).
+  later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
+  correction, which cost memory and handles for the life of the lineage and changed the work of
+  later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
 - Work on a small version no longer grows with what other branches of its lineage hold. A batch of
   edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
   the library's view of a version that uses few of them sorts and indexes its own nodes only
