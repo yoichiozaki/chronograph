@@ -49,7 +49,12 @@ const worker = new Worker(new URL("worker.js", import.meta.url), { type: "module
 /** Commands are numbered. The worker decides what they mean in its state, which can be newer than the one
  * on display, and every frame names the last command in it. */
 let asked = 0;
-const send = (type, fields = {}) => worker.postMessage({ type, n: ++asked, ...fields });
+/** What the page says instead of the version on display if the last command named one that there is not. */
+let refused = null;
+function send(type, fields = {}) {
+  refused = null;
+  worker.postMessage({ type, n: ++asked, ...fields });
+}
 /** Whether the page shows what the last command has led to. */
 const settled = () => frame.done === asked;
 const strip = new Strip($("strip"));
@@ -76,7 +81,7 @@ worker.onmessage = ({ data }) => {
   if (data.type === "error") return broken(data.message);
   data.arrived = performance.now();
   frame = data;
-  for (const { gone, target } of data.answers) say(gone === null ? `No route leads to ${nameOf(target)}, so no satellite is taken out.` : `Satellite ${net.ids[gone]} is gone, on a branch.`);
+  data.answers.forEach(hear);
   if (data.curves) [curves, activity] = [data.curves, data.activity];
   if (globe) {
     if (data.table) {
@@ -109,6 +114,19 @@ function begin() {
 }
 
 const say = (text) => ($("say").textContent = text);
+
+/** What the worker answers to command `n`, in a frame that knows of it. */
+function hear({ n, gone, target, missing }) {
+  if (missing === undefined) {
+    say(gone === null ? `No route leads to ${nameOf(target)}, so no satellite is taken out.` : `Satellite ${net.ids[gone]} is gone, on a branch.`);
+  } else if (n === asked) {
+    const { first, last } = frame;
+    const those = first === last ? `only ${number.format(last)}` : `${number.format(first)} to ${number.format(last)}`;
+    refused = `There is no version ${number.format(missing)}${frame.shown ? " on the branch" : ""}: ${those} can be opened.`;
+    unspoken = 0;
+    say(refused);
+  }
+}
 
 // --- Commands
 
@@ -421,10 +439,11 @@ let typing = false;
   $("forth").onclick = () => step(1);
   const field = $("version");
   field.oninput = () => (typing = true);
-  field.onblur = () => (typing = false);
+  // Then the field shows the version on display again, also if it was left empty.
+  field.onblur = () => ([typing, dirty] = [false, true]);
   field.onchange = () => {
-    typing = false;
     if (field.value !== "") open(Number(field.value));
+    [typing, dirty] = [false, true];
   };
   const canvas = $("cells");
   const under = (event) => cells.at(event.clientX - canvas.getBoundingClientRect().left);
@@ -522,7 +541,7 @@ function drawNumbers() {
     write($("rate-unit"), `versions per second, ${mode === "refresh" ? "with routes up to 15 seconds old" : "each with exact routes"}`);
   } else {
     write($("rate"), number.format(frame.kept));
-    write($("rate-unit"), "versions can be opened, by time or by number");
+    write($("rate-unit"), `versions can be opened${line ? " on the branch" : ""}, by time or by number${frame.first ? ` from ${number.format(frame.first)} on` : ""}`);
   }
   // The same on the stage, where the panel is not beside it.
   write($("pulse"), $("rate").textContent);
@@ -589,6 +608,11 @@ function drawVersion() {
   $("forth").setAttribute("aria-disabled", version >= last);
   const speak = unspoken > 0 && frame.done >= unspoken;
   if (speak) unspoken = 0;
+  $("change").classList.toggle("wrong", refused !== null);
+  if (refused !== null) {
+    write($("change"), refused);
+    return;
+  }
   if (!change) {
     write($("change"), "Pause to go from one version to the next.");
     return;

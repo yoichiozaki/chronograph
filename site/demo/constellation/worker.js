@@ -28,9 +28,10 @@ const AROUND = 64;
 
 let cg;
 let network;
-/** The number of the last command that was carried out, and what the page is to say about commands
- * since the last frame: `{ gone, target }`, the satellite that was taken out on the way to a city, or
- * `null` if there was no way. */
+/** The number of the last command that was carried out, and what there is to say about commands since
+ * the last frame, with their numbers `n`: `{ gone, target }`, the satellite that was taken out on the
+ * way to a city, `null` if there was no way, or `{ missing }`, the number of a version that the line
+ * does not have. */
 let done = 0;
 let answers = [];
 let visible = true;
@@ -159,6 +160,7 @@ function lost(line) {
   return out;
 }
 
+/** They return what there is to say, if anything. */
 const commands = {
   async start({ cities, targets, seconds, engine, source, mode, speed, visible: on }) {
     cg = await load(new URL(engine, import.meta.url));
@@ -188,10 +190,10 @@ const commands = {
     network.seek(time ?? network.clock + by);
   },
   open({ version }) {
-    network.open(version);
+    if (!network.open(version)) return { missing: version };
   },
   step({ by }) {
-    network.open(network.version + by);
+    network.step(by);
   },
   show({ line }) {
     network.show(line);
@@ -205,10 +207,11 @@ const commands = {
     const { target } = network;
     const { path } = network.routes().find(({ city }) => city === target);
     const gone = path.length > 2 ? path[1] : null;
-    answers.push({ gone, target });
-    if (gone === null) return;
-    commands.lose({ losses: [{ after: 0, satellite: gone }] });
-    commands.play({ playing: true });
+    if (gone !== null) {
+      commands.lose({ losses: [{ after: 0, satellite: gone }] });
+      commands.play({ playing: true });
+    }
+    return { gone, target };
   },
   discard() {
     network.discard();
@@ -230,7 +233,8 @@ onmessage = async ({ data }) => {
     if (data.type === "start") started = commands.start(data);
     await started;
     if (network === undefined) return;
-    if (data.type !== "start") commands[data.type](data);
+    const answer = data.type === "start" ? undefined : commands[data.type](data);
+    if (answer) answers.push({ n: data.n, ...answer });
     // What was drawn is no command: it has no number and changes nothing.
     if (data.n !== undefined) [done, changed] = [data.n, true];
     next();

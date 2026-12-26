@@ -478,9 +478,11 @@ export class Network {
   get live() {
     return this.version === this.line.last;
   }
-  /** Versions of the network as it is that can be opened, besides the launch. */
+  /** How many versions of the line on display can be opened, besides the launch: those with the numbers
+   * from its `first` to its `last`. */
   get kept() {
-    return this.main.last - Math.max(this.main.first, 1) + 1;
+    const { first, last } = this.line;
+    return last - Math.max(first, 1) + 1;
   }
 
   /** The city that the routes start from: new tables, and latencies recorded anew. */
@@ -628,12 +630,21 @@ export class Network {
     this.look();
   }
 
-  /** Shows a version by its number: any that the line on display still keeps. */
+  /** Shows a version by its number and returns whether there is one, among those that the line on
+   * display still keeps. If not, nothing changes. */
   open(version) {
     const { line } = this;
-    this.chosen = Math.round(Math.max(line.first, Math.min(line.last, version)));
-    this.clock = Math.max(line.oldest, line.timeOf(this.chosen));
+    if (!Number.isInteger(version) || version < line.first || version > line.last) return false;
+    this.chosen = version;
+    this.clock = Math.max(line.oldest, line.timeOf(version));
     this.look();
+    return true;
+  }
+
+  /** Shows the version `by` numbers further, or the first or last one of the line. */
+  step(by) {
+    const { line, version } = this;
+    this.open(Math.max(line.first, Math.min(line.last, version + by)));
   }
 
   /** Shows line `i`: 0 the network as it is, 1 the branch. */

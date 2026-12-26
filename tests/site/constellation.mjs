@@ -388,9 +388,19 @@ await check("every version that is counted opens by its number, also when severa
   // The clock alone stands for the last version of its microsecond, and beyond both ends is the end.
   network.seek(events[70302].time);
   assert.equal(network.version, 70305);
-  network.open(-5);
+  // A number that names no version opens nothing. Steps end at the ends.
+  for (const n of [-5, first - 1, first + 0.5, events.length + 1, NaN, Infinity]) {
+    assert.equal(network.open(n), false);
+    assert.deepEqual([network.version, network.clock], [70305, events[70302].time], `version ${n}`);
+  }
+  assert.ok(network.open(first + 1) && network.version === first + 1);
+  network.step(-1);
   assert.deepEqual([network.version, network.clock], [first, main.oldest]);
-  network.open(Infinity);
+  network.step(-1);
+  assert.equal(network.version, first);
+  network.step(2);
+  assert.equal(network.version, first + 2);
+  network.step(events.length);
   assert.ok(network.version === events.length && network.live);
   // From a chosen version the clock runs on.
   network.open(70303);
@@ -488,6 +498,35 @@ await check("a branch goes on from any single version, with the changes that fol
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
+await check("the count and the numbers are those of the line on display", () => {
+  const network = start({ window: 2 * SECOND });
+  const counts = () => {
+    const { first, last } = network.line;
+    assert.equal(network.kept, last - Math.max(first, 1) + 1);
+    assert.deepEqual([first - 1, first, last, last + 1].map((n) => network.open(n)), [false, true, true, false]);
+    return network.kept;
+  };
+  run(network, 1);
+  const all = counts();
+  assert.equal(all, network.versions);
+  // A branch from the past has a hundred versions of the network as it is, and its own.
+  network.open(100);
+  network.lose([{ after: 0, satellite: 0 }]);
+  run(network, 0.01);
+  assert.equal(counts(), 100 + network.branch.versions);
+  assert.ok(network.kept < all / 10);
+  network.show(0);
+  assert.equal(counts(), all);
+  // The same later, when the launch cannot be opened any more, on both sides.
+  network.show(1);
+  network.seek(Infinity);
+  run(network, 4);
+  const later = counts();
+  network.show(0);
+  assert.ok(network.main.first > all && network.branch.first > 0 && counts() !== later);
+  network.close();
+});
+
 await check("the target stays when the source changes, and the source is never the target", () => {
   const network = start();
   const [london, cairo, sydney, moscow] = ["London", "Cairo", "Sydney", "Moscow"].map(city);
@@ -551,6 +590,11 @@ await check("commands that cross the frames mean what they say in the state that
   for (let i = 0; i < 3; i++) page.send("seek", { by: -1000 });
   const moved = await page.frame();
   assert.ok(moved.version < frame.version - 5 && moved.time <= frame.time - 3000 && moved.time > frame.time - 9000, `${moved.time} after ${frame.time}`);
+  // A number that the line does not have is answered, and the display stays.
+  page.send("step", { by: -1 });
+  page.send("open", { version: moved.last + 1 });
+  frame = await page.frame();
+  assert.deepEqual([frame.version, frame.answers], [moved.version - 1, [{ n: frame.done, missing: moved.last + 1 }]]);
   // The first hop is that of the route from the new source.
   page.send("source", { source: cairo });
   page.send("cut");
@@ -609,6 +653,7 @@ await check("any commands in any order leave a network that agrees with itself",
     assert.ok(target !== source && frame.routes.some((r) => r.city === target) && frame.routes.every((r) => r.city !== source));
     const line = frame.lines[frame.shown];
     assert.ok(frame.first <= frame.version && frame.version <= frame.last && line.oldest <= frame.time && frame.time <= line.time);
+    assert.equal(frame.kept, frame.last - Math.max(frame.first, 1) + 1);
     assert.ok(frame.done > previous && frame.curves.every(({ times, values }) => times.length === values.length));
     previous = frame.done;
   }

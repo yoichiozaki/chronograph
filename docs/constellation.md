@@ -174,7 +174,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   To open version *n*, it asks for the moment of that version and goes back from there with
   [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
   version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
-  others follow in its microsecond, the branch makes their changes next.
+  others follow in its microsecond, the branch makes their changes next. Its own versions are numbered on
+  from there. How many can be opened, and which numbers, is said of the line on display; a number that
+  this line does not have, or has no longer, opens nothing, and the page says which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
@@ -234,7 +236,8 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the
-  field, the buttons, the keys and the cells, the storm, the keyboard, small screens, reduced motion,
+  field, the buttons, the keys and the cells, how many there are on each line and what a number without
+  a version leads to, the storm, the keyboard, small screens, reduced motion,
   what is chosen while the engine loads, quick clicks and keys with a slow worker, a machine without a
   graphics card, a browser without WebGL, and that it asks no other server for anything.
 

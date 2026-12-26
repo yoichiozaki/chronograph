@@ -236,9 +236,32 @@ await browserChecks(
     await evaluate(`(() => { const f = document.getElementById("version"); f.value = "18241"; f.dispatchEvent(new Event("change")); })()`);
     const lost = await shows(18241, "at 0:10.720695", "the lost satellite");
     check("a branch starts from a single version", /^S\d-\d+-\d+ fails with \d+ links at 0:10\.720695$/.test(lost.change), JSON.stringify(lost));
+    // The count and the numbers are those of the line on display.
+    const numbers = async (line) => {
+      await evaluate(click(`[data-line="${line}"]`));
+      await until(`document.getElementById("app").dataset.shown === "${line}" && document.querySelector('[data-line="${line}"]').getAttribute("aria-pressed") === "true"`, `line ${line}`);
+      return evaluate(`(() => { const f = document.getElementById("version"); return { count: ${text("rate")}, unit: ${text("rate-unit")}, kept: ${text("kept")}, newest: ${text("newest")}, min: f.min, max: f.max }; })()`);
+    };
+    const [asItIs, onBranch] = [await numbers(0), await numbers(1)];
+    const fits = ({ count, kept, newest, min, max }) => min === "0" && count === Number(max).toLocaleString("en-US") && kept === count && newest === count;
+    check("the count is that of the line on display", fits(asItIs) && fits(onBranch) && Number(onBranch.max) < Number(asItIs.max) && asItIs.unit === "versions can be opened, by time or by number" && onBranch.unit === "versions can be opened on the branch, by time or by number", JSON.stringify([asItIs, onBranch]));
+    const before = await display();
+    await evaluate(`(() => { const f = document.getElementById("version"); f.focus(); f.select(); })()`);
+    await t.text(asItIs.max);
+    await t.key("Enter");
+    const none = `There is no version ${asItIs.count} on the branch: 0 to ${onBranch.count} can be opened.`;
+    await until(`${text("change")} === ${JSON.stringify(none)}`, "the answer").catch(() => {});
+    const refused = await display();
+    check("a number that the line does not have opens nothing, and the page says so", refused.change === none && refused.said === none && refused.version === before.version && refused.clock === before.clock, JSON.stringify([before, refused]));
+    await evaluate(`document.getElementById("back").click()`);
+    await until(`document.getElementById("version").value === "${Number(before.version) - 1}"`, "one version back");
+    check("until the next command", !(await evaluate(text("change"))).startsWith("There is no version"));
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = ""; f.dispatchEvent(new Event("change")); })()`);
+    await t.sleep(200);
+    check("a field that is left empty shows the version again", (await display()).version === String(Number(before.version) - 1), (await display()).version);
     // At the ends the buttons do nothing, and keep the focus.
     await evaluate(click("#discard"));
-    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "-7"; f.dispatchEvent(new Event("change")); document.getElementById("back").focus(); })()`);
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "0"; f.dispatchEvent(new Event("change")); document.getElementById("back").focus(); })()`);
     await shows(0, "The launch", "the launch");
     await t.key(" ");
     await t.sleep(200);
