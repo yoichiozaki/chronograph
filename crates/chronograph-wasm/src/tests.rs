@@ -595,6 +595,130 @@ fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
 }
 
 #[test]
+fn numbers_are_no_dictionaries() {
+    let mut s = Session::new();
+    ok(
+        &mut s,
+        r#"{"op":"create","multigraph":true,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"k","weight":1}]}"#,
+    );
+    let handles = s.live_handles();
+    // Where a request holds a dictionary: the request with X in its place, and what X is called.
+    let edit = |edit: &str, field: &str| {
+        (
+            format!(
+                r#"{{"op":"commit","parent":1,"edits":[{{"op":"add_node","id":"n"}},{edit}]}}"#
+            ),
+            format!("edits[1]{field}"),
+        )
+    };
+    let run = |algorithm: &str, args: &str, field: &str| {
+        (
+            format!(r#"{{"op":"run","snapshot":1,"algorithm":"{algorithm}","args":{args}}}"#),
+            format!("request.args{field}"),
+        )
+    };
+    let request = |text: &str, what: &str| (text.to_string(), what.to_string());
+    let places = [
+        request("X", "request"),
+        edit("X", ""),
+        edit(r#"{"op":"add_node","id":"x","attrs":X}"#, ".attrs"),
+        edit(
+            r#"{"op":"add_parallel_edge","u":"a","v":"b","weight":2,"attrs":X}"#,
+            ".attrs",
+        ),
+        edit(
+            r#"{"op":"set_parallel_edge","u":"a","v":"b","key":"k","weight":2,"attrs":X}"#,
+            ".attrs",
+        ),
+        request(
+            r#"{"op":"create","edits":[{"op":"add_node","id":"x"},{"op":"add_edge","u":"x","v":"x","weight":1,"attrs":X}]}"#,
+            "edits[1].attrs",
+        ),
+        request(
+            r#"{"op":"advance","parent":1,"commits":[{},X]}"#,
+            "commits[1]",
+        ),
+        request(
+            r#"{"op":"advance","parent":1,"commits":[{"edits":[{"op":"add_node","id":"x","attrs":X}]}]}"#,
+            "commits[0].edits[0].attrs",
+        ),
+        request(r#"{"op":"apply_diff","snapshot":1,"diff":X}"#, "diff"),
+        request(
+            r#"{"op":"query","snapshot":1,"query":"RETURN 1","params":X}"#,
+            "params",
+        ),
+        request(
+            r#"{"op":"execute","parent":1,"query":"CREATE (n)","params":X}"#,
+            "params",
+        ),
+        request(
+            r#"{"op":"index","snapshot":1,"kind":"standing_query","query":"MATCH (n) RETURN n","params":X}"#,
+            "params",
+        ),
+        run("pagerank", "X", ""),
+        run(
+            "personalized_pagerank",
+            r#"{"personalization":X}"#,
+            ".personalization",
+        ),
+        run(
+            "weisfeiler_lehman_graph_hash",
+            r#"{"node_labels":X}"#,
+            ".node_labels",
+        ),
+        request(
+            r#"{"op":"generate","generator":"grid_2d_graph","args":X}"#,
+            "request.args",
+        ),
+    ];
+    for (place, what) in &places {
+        for (x, kind) in [
+            // As JavaScript sends 3n, 2^53 + 1, -0, Infinity, float(1) and 3.
+            (r#"{"$int":"3"}"#, "an integer"),
+            (r#"{"$int":"9007199254740993"}"#, "an integer"),
+            (r#"{"$float":"0x8000000000000000"}"#, "a number"),
+            (r#"{"$float":"inf"}"#, "a number"),
+            (r#"{"$float":"0x3ff0000000000000"}"#, "a number"),
+            ("3", "an integer"),
+            // Tag names that hold something else need the escape as well.
+            (r#"{"$int":"tag"}"#, "an integer"),
+            (r#"{"$float":{"a":1}}"#, "a number"),
+            (r#"{"$map":5}"#, "a $map without an object"),
+            (r#"{"$map":[["a",1]]}"#, "a $map without an object"),
+            (r#"[["a",1]]"#, "an array"),
+        ] {
+            let e = err(&mut s, &place.replace('X', x));
+            assert_eq!(name(&e), "RequestError");
+            let message = text(e.at("message"));
+            assert!(
+                message.starts_with(&format!("{what} must be an object"))
+                    && message.ends_with(&format!(", not {kind}")),
+                "{place} {x}: {message}"
+            );
+            assert_eq!(s.live_handles(), handles, "{place} {x}");
+        }
+    }
+    // The coefficients of a constraint are a dictionary or an array.
+    let row = |x: &str| {
+        format!(r#"{{"op":"linear_program","objective":[1],"constraints":[[{x},"<=",1]]}}"#)
+    };
+    ok(&mut s, &row(r#"{"0":1}"#));
+    ok(&mut s, &row("{}"));
+    let e = err(&mut s, &row(r#"{"$int":"3"}"#));
+    assert_eq!(
+        text(e.at("message")),
+        "request.constraints[0][0] must be an array, not an integer"
+    );
+    // A tagged number where a string belongs is named as what it is, too.
+    let e = err(&mut s, r#"{"op":"create","message":{"$int":"3"}}"#);
+    assert_eq!(
+        text(e.at("message")),
+        "request.message must be a string, not an integer"
+    );
+}
+
+#[test]
 fn summaries_compute_the_digest_only_when_asked() {
     let mut s = Session::new();
     let base = create(&mut s, true, &DAG);
@@ -903,6 +1027,44 @@ fn multigraphs_keep_parallel_edges() {
         [("null".into(), train.clone()), (train, "null".into())]
     );
     assert_eq!(states(&mut s, "car", ""), []);
+}
+
+#[test]
+fn a_change_of_a_parallel_edge_keeps_what_it_does_not_name() {
+    let mut s = Session::new();
+    ok(
+        &mut s,
+        r#"{"op":"create","multigraph":true,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"bus","weight":7,"attrs":{"line":"9","x":{"$float":"-inf"}}},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"train","weight":3}]}"#,
+    );
+    let request = |key: &str, change: &str| {
+        format!(
+            r#"{{"op":"commit","parent":1,"edits":[{{"op":"set_parallel_edge","u":"a","v":"b","key":"{key}"{change}}}]}}"#
+        )
+    };
+    let was = r#"{"line":"9","x":{"$float":"-inf"}}"#;
+    for (change, weight, attrs) in [
+        (r#","weight":5"#, 5, was),
+        (r#","weight":5,"attrs":null"#, 5, was),
+        (r#","attrs":{"line":"10"}"#, 7, r#"{"line":"10"}"#),
+        (r#","weight":5,"attrs":{}"#, 5, "{}"),
+        ("", 7, was),
+    ] {
+        let h = handle(&ok(&mut s, &request("bus", change)));
+        let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+        assert_eq!(
+            content.at("parallel").to_text(),
+            format!(
+                r#"[{{"u":"a","v":"b","key":"bus","weight":{weight},"attrs":{attrs}}},{{"u":"a","v":"b","key":"train","weight":3,"attrs":{{}}}}]"#
+            ),
+            "{change}"
+        );
+    }
+    for change in ["", r#","weight":5"#, r#","weight":5,"attrs":{}"#] {
+        let e = err(&mut s, &request("car", change));
+        assert_eq!(name(&e), "ParallelEdgeNotFoundError", "{change}");
+    }
 }
 
 #[test]

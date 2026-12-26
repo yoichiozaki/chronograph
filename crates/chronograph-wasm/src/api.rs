@@ -15,7 +15,7 @@ use chronograph_core::{
 use crate::args::{Args, What};
 use crate::convert::{
     ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
-    read_attrs, read_diff, read_int, read_params, typed_value_json, uint, value_json,
+    read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
 use crate::{datalog, library, ontology, stream};
@@ -276,7 +276,7 @@ pub(crate) fn edit(g: &mut Graph, a: &Args, commit: Option<usize>) -> Result<(),
         return Err(ApiError::request(format!(
             "{} must be an array, not {}",
             a.field("edits"),
-            edits.type_name()
+            type_name(edits)
         )));
     };
     let mut done = 0;
@@ -383,9 +383,20 @@ fn apply_edit(g: &mut Graph, item: &Json, what: What) -> Result<(), ApiError> {
         }
         "set_parallel_edge" => {
             let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
-            let (w, attrs) = (a.u64("weight")?, attrs(&a)?);
+            let mut weight = a.opt("weight").map(|_| a.u64("weight")).transpose()?;
+            let mut attrs = a.opt("attrs").map(|_| attrs(&a)).transpose()?;
             a.finish()?;
-            g.set_parallel_edge(u, v, key, w, attrs)?;
+            if weight.is_none() || attrs.is_none() {
+                // What the edit does not name stays as it is, like in Python.
+                let mut edges = g.parallel_edges_between(u, v)?.into_iter();
+                if let Some(edge) = edges.find(|e| *e.key == *key) {
+                    let now = edge.attrs.iter().map(|(k, x)| (k.to_string(), x.clone()));
+                    weight.get_or_insert(edge.weight);
+                    attrs.get_or_insert_with(|| now.collect());
+                }
+            }
+            let (weight, attrs) = (weight.unwrap_or_default(), attrs.unwrap_or_default());
+            g.set_parallel_edge(u, v, key, weight, attrs)?;
         }
         "remove_parallel_edge" => {
             let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);

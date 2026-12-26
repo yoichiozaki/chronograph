@@ -674,6 +674,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **WebAssembly: a rejected request leaves no trace** (#395). One that failed, even at an unknown
   field, kept the node IDs that it was the first to use and its version numbers, so later requests
   could take another path (an incremental update instead of a rebuild) and got other version IDs.
+- **WebAssembly**: a `set_parallel_edge` edit without `attrs` removed the attributes of the edge. The
+  weight or the attributes that it does not name now stay, as in Python.
 - **WebAssembly: values cross exactly or not at all.**
   Exact linear programs and flows take `$float` tags, the form in which the JavaScript wrapper sends
   `-0` and `float(x)` (#440).
@@ -682,6 +684,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
   (#373).
   A NaN keeps its sign and payload through the wrapper, as a `Float64` with `bits` (#372).
+  A number where attributes, parameters or another object belong is an error in each of its forms:
+  `attrs: 3n` was stored as an attribute named `$int`, while `attrs: 3` was refused (#511).
 - **Playground.**
   Results show every value as it is, where infinities, `-0.0` and `1.0` had become `null`, `0` and
   `1` (#404).
@@ -696,6 +700,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Opposite edges and loops are drawn apart, each with its weight beside it (#422).
   `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
   with its amounts (#389).
+  A cycle is drawn with the edge that closes it, which is all there is of a loop (#517).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
