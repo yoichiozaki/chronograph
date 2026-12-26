@@ -243,7 +243,7 @@ committed:
 | `set_node_attr`, `remove_node_attr` | `id`, `key`, `value` (set only) |
 | `set_edge_attr`, `remove_edge_attr` | `u`, `v`, `key`, `value` (set only) |
 | `add_parallel_edge` | `u`, `v`, `key` (generated if omitted), `weight`, `attrs` (multigraphs) |
-| `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` |
+| `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` (either one stays as it is if omitted) |
 | `remove_parallel_edge` | `u`, `v`, `key` |
 
 Consecutive `add_parallel_edge` edits are applied as one batch, which writes the parallel edges of

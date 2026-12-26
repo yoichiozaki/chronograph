@@ -1030,6 +1030,44 @@ fn multigraphs_keep_parallel_edges() {
 }
 
 #[test]
+fn a_change_of_a_parallel_edge_keeps_what_it_does_not_name() {
+    let mut s = Session::new();
+    ok(
+        &mut s,
+        r#"{"op":"create","multigraph":true,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"bus","weight":7,"attrs":{"line":"9","x":{"$float":"-inf"}}},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"train","weight":3}]}"#,
+    );
+    let request = |key: &str, change: &str| {
+        format!(
+            r#"{{"op":"commit","parent":1,"edits":[{{"op":"set_parallel_edge","u":"a","v":"b","key":"{key}"{change}}}]}}"#
+        )
+    };
+    let was = r#"{"line":"9","x":{"$float":"-inf"}}"#;
+    for (change, weight, attrs) in [
+        (r#","weight":5"#, 5, was),
+        (r#","weight":5,"attrs":null"#, 5, was),
+        (r#","attrs":{"line":"10"}"#, 7, r#"{"line":"10"}"#),
+        (r#","weight":5,"attrs":{}"#, 5, "{}"),
+        ("", 7, was),
+    ] {
+        let h = handle(&ok(&mut s, &request("bus", change)));
+        let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+        assert_eq!(
+            content.at("parallel").to_text(),
+            format!(
+                r#"[{{"u":"a","v":"b","key":"bus","weight":{weight},"attrs":{attrs}}},{{"u":"a","v":"b","key":"train","weight":3,"attrs":{{}}}}]"#
+            ),
+            "{change}"
+        );
+    }
+    for change in ["", r#","weight":5"#, r#","weight":5,"attrs":{}"#] {
+        let e = err(&mut s, &request("car", change));
+        assert_eq!(name(&e), "ParallelEdgeNotFoundError", "{change}");
+    }
+}
+
+#[test]
 fn attributes_have_histories() {
     let mut s = Session::new();
     let first = handle(&ok(
