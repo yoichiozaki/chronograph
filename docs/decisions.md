@@ -1280,8 +1280,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
 86. **Rounding may blur a result, but not decide it.** The review of the algorithm library found a
-    dozen wrong answers for valid input with one cause: an algorithm subtracted or compared rounded
-    numbers of very different sizes. Weights are `u64`, which allows nineteen orders of magnitude.
+    common cause of seven wrong answers: an algorithm subtracted or compared numbers that rounding had
+    already changed. Weights are `u64`, so those that meet in one sum can differ by nineteen orders of
+    magnitude.
     - **Comparisons are exact.** Bellman–Ford, Johnson, the assignment problem, and Dijkstra on large
       whole numbers compare sums of integers that count the lowest bit of any cost, in the narrowest
       of five widths. Rejected: scaling the costs (it rounds the small ones away) and tolerances
