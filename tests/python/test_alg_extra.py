@@ -952,18 +952,19 @@ class OperatorTests(OracleCase):
                 alg.union(a, b)
 
     def test_products_match_networkx(self) -> None:
-        a, ga = random_pair(1, 4, 4, directed=False)
-        b, gb = random_pair(2, 3, 3, directed=False)
-        for ours, theirs in (
-            (alg.cartesian_product, nx.cartesian_product),
-            (alg.tensor_product, nx.tensor_product),
-            (alg.strong_product, nx.strong_product),
-            (alg.lexicographic_product, nx.lexicographic_product),
-        ):
-            got = ours(a, b, separator=":")
-            want = theirs(ga, gb)
-            self.assertEqual(edge_set(got), nx_edge_set(want, lambda p: f"{p[0]}:{p[1]}"), ours.__name__)
-            self.assertEqual(got.node_count, want.number_of_nodes())
+        for directed, loops in ((False, False), (False, True), (True, True)):
+            a, ga = random_pair(1, 4, 4, directed=directed, loops=loops)
+            b, gb = random_pair(2, 3, 3, directed=directed, loops=loops)
+            for ours, theirs in (
+                (alg.cartesian_product, nx.cartesian_product),
+                (alg.tensor_product, nx.tensor_product),
+                (alg.strong_product, nx.strong_product),
+                (alg.lexicographic_product, nx.lexicographic_product),
+            ):
+                got = ours(a, b, separator=":")
+                want = theirs(ga, gb)
+                self.assertEqual(edge_set(got), nx_edge_set(want, lambda p: f"{p[0]}:{p[1]}"), ours.__name__)
+                self.assertEqual(got.node_count, want.number_of_nodes())
         self.assertTrue(
             alg.is_isomorphic(alg.cartesian_product(gen.path_graph(3), gen.path_graph(4)), gen.grid_2d_graph(3, 4))
         )
@@ -979,8 +980,11 @@ class OperatorTests(OracleCase):
         ):
             with self.assertRaises(cg.LimitExceededError):
                 product(many, many)
-        with self.assertRaises(cg.LimitExceededError):
-            alg.lexicographic_product(gen.complete_graph(300), gen.empty_graph(300_000))
+        # A self-loop joins all nodes of its copy of the second factor.
+        loops = cg.from_edges([(str(i), str(i)) for i in range(300)], directed=False)
+        for first in (gen.complete_graph(300), loops):
+            with self.assertRaises(cg.LimitExceededError):
+                alg.lexicographic_product(first, gen.empty_graph(300_000))
 
     def test_contraction_quotient_and_relabeling(self) -> None:
         for seed in range(4):
