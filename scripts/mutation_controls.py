@@ -475,6 +475,14 @@ MUTATIONS = [
         "execute_merge_matches_the_edge_weight",
     ),
     Mutation(
+        "MERGE creates an element with a NaN or a nested null, which it never finds again",
+        QUERY_UPDATE,
+        "        if merge && equal(&wanted, &wanted) != Some(true) {",
+        "        if merge && value.is_none() {",
+        "merge_creates_only_what_it_finds_again",
+        target="query_updates",
+    ),
+    Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
         "    let results = results?;\n    let rows = {",

@@ -327,6 +327,7 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | the iterations of `FOREACH` keep the elements that an earlier one deleted | `execute_foreach_iterations_forget_deleted_nodes` |
 | a deleted relationship is mistaken for the one created after it between the same nodes | `execute_recreated_relationships_are_other_ones` |
 | MERGE looks for the weight that it creates among the attributes | `execute_merge_matches_the_edge_weight` |
+| MERGE creates an element with a NaN or a nested null, which it never finds again | `merge_creates_only_what_it_finds_again` (`tests/query_updates.rs`) |
 | a failing statement applies the changes made before the error | `execute_errors_leave_the_workspace_unchanged` |
 | a lookup keeps a statement from the nodes on which an earlier condition raises an error | `query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes` (core unit) |
 | a lookup takes a list with a node in it for a value that nothing is ordered with | `query::seek::tests::ranges_of_lists_leave_none_out` (core unit) |

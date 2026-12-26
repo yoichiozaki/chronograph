@@ -2,12 +2,16 @@
 //! comprehensions, quantifiers, pattern predicates and `EXISTS`; `CREATE`, `MERGE`, `SET`,
 //! `REMOVE`, `DELETE` and `FOREACH` with their atomicity, counters, IDs and determinism.
 
+mod common;
+
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chronograph_core::{
     Attrs, Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, algorithms,
     diff, execute, query,
 };
+use common::Rng;
 
 fn q(s: &Snapshot, text: &str) -> QueryResult {
     query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -694,6 +698,131 @@ fn merge_matches_the_weighted_relationships_it_creates() {
                 UpdateCounters::default(),
                 "{text}"
             );
+        }
+    }
+}
+
+/// A value with nulls and NaNs in it, or without.
+fn any_value(rng: &mut Rng, depth: u64) -> Value {
+    let map = |v: Value| Value::Map(Arc::new(Attrs::from([("k".into(), v)])));
+    match rng.below(if depth == 0 { 7 } else { 13 }) {
+        0 => Value::Null,
+        1 => Value::Float(f64::NAN),
+        2 => i(1),
+        3 => Value::Float(1.0),
+        4 => Value::Float(-0.0),
+        5 => s("NaN"),
+        6 => Value::Bool(true),
+        7 | 8 => map(any_value(rng, depth - 1)),
+        _ => {
+            let n = rng.below(4);
+            list((0..n).map(|_| any_value(rng, depth - 1)).collect())
+        }
+    }
+}
+
+/// Null and NaN equal nothing, not even themselves, and so does what holds one of them. A pattern
+/// with such a value never matches, and MERGE would create it again for every row and every time:
+/// it refuses, like Neo4j does for null and NaN. (The openCypher TCK has the case of null and calls
+/// it MergeReadOwnWrites.) Everything else it creates once.
+#[test]
+fn merge_creates_only_what_it_finds_again() {
+    fn equals_itself(v: &Value) -> bool {
+        match v {
+            Value::Null => false,
+            Value::Float(x) => !x.is_nan(),
+            Value::List(items) => items.iter().all(equals_itself),
+            Value::Map(map) => map.values().all(equals_itself),
+            _ => true,
+        }
+    }
+    let nan = Value::Float(f64::NAN);
+    let mut values = vec![
+        list(vec![i(1), i(2)]),
+        list(vec![i(1), Value::Null]),
+        Value::Map(Arc::new(Attrs::from([("key".into(), Value::Null)]))),
+        nan.clone(),
+        list(vec![list(vec![]), nan.clone()]),
+        Value::Null,
+    ];
+    let mut rng = Rng::new(474);
+    values.extend((0..200).map(|_| any_value(&mut rng, 3)));
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let mut refused = 0;
+    for (v, form) in values.iter().flat_map(|v| {
+        [
+            ("MERGE (n {v: $v})", (1, 0)),
+            ("MERGE (n:L {u: 1, v: $v, u: 1.0})", (1, 0)),
+            ("MERGE (a)-[r:T {v: $v}]->(b)", (0, 1)),
+            ("MERGE (:A)-[:T {v: $v, weight: 2}]->(:B {v: $v})", (2, 1)),
+            ("FOREACH (x IN [1, 2] | MERGE (:N {v: $v}))", (1, 0)),
+        ]
+        .map(|form| (v, form))
+    }) {
+        let (merge, created) = form;
+        // Two equal rows, after a clause that changed something.
+        let text = format!(
+            "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b' SET a.seen = 1 WITH a, b \
+             UNWIND [1, 2] AS row {merge}"
+        );
+        let params = BTreeMap::from([("v".to_string(), v.clone())]);
+        let mut g = base.branch();
+        g.add_node("pending").unwrap();
+        let first = execute(&mut g, &text, &params);
+        if equals_itself(v) {
+            let c = first
+                .unwrap_or_else(|e| panic!("{merge}, {v}: {e}"))
+                .counters;
+            assert_eq!((c.nodes_created, c.edges_created), created, "{merge}, {v}");
+            let again = execute(&mut g, &text, &params).unwrap().counters;
+            assert_eq!(again, UpdateCounters::default(), "{merge}, {v}");
+        } else {
+            refused += 1;
+            let what = format!("MERGE cannot create an element whose property `v` is {v}");
+            assert!(
+                matches!(&first, Err(Error::InvalidArgument(m)) if m.contains(&what)),
+                "{merge}, {v}: {first:?}"
+            );
+            let changes = diff(&base, &g.commit("")).unwrap();
+            assert_eq!(changes.added_nodes, ["pending".into()], "{merge}, {v}");
+            assert_eq!(changes.len(), 1, "{merge}, {v}: {changes:?}");
+        }
+        // CREATE takes any value.
+        if merge == "MERGE (n {v: $v})" {
+            let text = text.replace("MERGE", "CREATE");
+            let r = execute(&mut base.branch(), &text, &params).unwrap();
+            assert_eq!(r.counters.nodes_created, 2, "{v}");
+        }
+    }
+    assert!((200..800).contains(&refused), "{refused}");
+    // A property that the pattern names twice has one value in the end.
+    for (map, matches) in [
+        ("{x: 1, x: 2}", false),
+        ("{x: [1], y: 0, x: [1, 1]}", false),
+        ("{weight: 1, weight: 2}", false),
+        ("{x: 1, x: 1.0}", true),
+        ("{weight: 2, weight: 2}", true),
+    ] {
+        for pattern in ["(:A)-[:T MAP]->(:B)", "(n MAP)"] {
+            let text = format!("UNWIND [1, 2] AS i MERGE {}", pattern.replace("MAP", map));
+            let mut g = base.branch();
+            match execute(&mut g, &text, &BTreeMap::new()) {
+                Ok(r) => {
+                    assert!(matches, "{text}");
+                    assert!(r.counters.nodes_created <= 2, "{text}");
+                    assert_eq!(
+                        x(&mut g, &text).counters,
+                        UpdateCounters::default(),
+                        "{text}"
+                    );
+                }
+                Err(e) => {
+                    assert!(!matches, "{text}: {e}");
+                    assert!(e.to_string().contains("has two values"), "{text}: {e}");
+                }
+            }
         }
     }
 }

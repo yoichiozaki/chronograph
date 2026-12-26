@@ -371,8 +371,12 @@ order.
   rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
   that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
   row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A pattern
-  that could not match what it creates is an error where `MERGE` would create it: one with a
-  property that is `null`, or a list `labels` that lacks a label of the pattern.
+  that could not match what it creates is an error where `MERGE` would create it, since every row
+  would create it once more: one with a property that is `null` or NaN, or a list or map that holds
+  one of them, because these equal nothing, not even themselves (Neo4j refuses `null` and NaN here,
+  too); one that gives a property two different values (`{x: 1, x: 2}`); and one with a list `labels`
+  that lacks a label of the pattern. For a part of a key that may be missing, write
+  `coalesce(row.unit, '')`.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
   all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to
@@ -491,8 +495,8 @@ assert cg.query(kansai, "MATCH (c:City) RETURN count(*)").value() == 4
 ```
 
 Errors: `QuerySyntaxError` for malformed text; `InvalidValueError` for errors while running,
-among them conflicting `SET` values, deleting a node that keeps relationships, a `null` property
-in a pattern that `MERGE` creates, a relationship pattern without one type and a direction,
+among them conflicting `SET` values, deleting a node that keeps relationships, a pattern that
+`MERGE` would create and not find again, a relationship pattern without one type and a direction,
 labels on a relationship, and a negative weight; `EdgeExistsError` for creating an edge that a
 simple graph has; `GraphKindError` for relationship updates in a multigraph. Calls on one
 `Graph` from several threads are serialized like its other methods.

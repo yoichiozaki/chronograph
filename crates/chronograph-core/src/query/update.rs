@@ -12,7 +12,7 @@ use super::matcher::{ClausePlan, Matcher, Step};
 use super::seek;
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
-use super::value::{Slots, V, err, labels};
+use super::value::{Slots, V, equal, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::error::{Error, Result};
@@ -904,7 +904,8 @@ fn set_rows(store: &mut Store, at: Within<'_>, items: &[SetPlan<'_>], rows: &[Ro
 }
 
 /// The attributes of a node to create, or of a relationship together with the weight its
-/// `weight` property gives (`edge`).
+/// `weight` property gives (`edge`). `MERGE` refuses those that its pattern does not match (see
+/// `Matcher`): it would not find what it created, and create it again for every row.
 fn evaluate_props(
     cx: &Cx<'_, Store>,
     scope: &Scope<'_>,
@@ -915,21 +916,30 @@ fn evaluate_props(
     let mut attrs = Attrs::new();
     let mut weight = None;
     for (key, e) in props {
-        let value = stored(&cx.eval(e, scope, None)?, key)?;
-        let Some(value) = value else {
-            if merge {
-                return Err(err(format!(
-                    "MERGE cannot create an element whose property `{key}` is null (a pattern \
-                     with a null property matches nothing)"
-                )));
-            }
-            continue;
-        };
-        if edge && key == WEIGHT {
-            weight = Some(weight_of(&Some(value))?);
-            continue;
+        let wanted = cx.eval(e, scope, None)?;
+        let value = stored(&wanted, key)?;
+        if merge && equal(&wanted, &wanted) != Some(true) {
+            let value = value.map_or("null".into(), |v| v.to_string());
+            return Err(err(format!(
+                "MERGE cannot create an element whose property `{key}` is {value}: null and NaN \
+                 equal nothing, not even themselves, so the pattern would not match it"
+            )));
         }
-        attrs.insert(Arc::from(key.as_str()), value);
+        let Some(value) = value else { continue };
+        // A property that is there twice gets the last value.
+        let before = if edge && key == WEIGHT {
+            let before = weight.replace(weight_of(&Some(value))?);
+            before.map(|w| V::Int(w as i64))
+        } else {
+            let before = attrs.insert(Arc::from(key.as_str()), value);
+            before.map(|v| V::from_value(&v))
+        };
+        if merge && before.is_some_and(|before| equal(&before, &wanted) != Some(true)) {
+            return Err(err(format!(
+                "MERGE cannot create an element whose property `{key}` has two values: the \
+                 pattern would not match it"
+            )));
+        }
     }
     Ok((attrs, weight))
 }
