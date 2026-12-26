@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use super::clustering::{DegreeKind, degree_of, parse_degree};
+use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
 use super::{NodeMap, require_directed, require_nodes, to_ids, to_map};
 use crate::error::{Error, Result};
@@ -37,37 +37,30 @@ pub fn degree_histogram(snapshot: &Snapshot) -> Vec<usize> {
     hist
 }
 
-/// Pearson correlation of the pairs, NaN when undefined (no pairs or zero variance).
+/// Pearson correlation of the pairs `(xs[i], ys[i])`, NaN when undefined (no pairs or zero
+/// variance). Every coordinate is given by its differences from its first value.
 ///
-/// A coordinate whose values are all equal has zero variance, however its mean rounds. The
-/// coefficient is invariant under positive scaling, so each coordinate is first scaled by the
-/// power of two of its largest magnitude: exact, and it keeps the squares and their product
-/// far from overflow and underflow. The result is clamped to `[-1, 1]`.
-fn pearson(pairs: &[(f64, f64)]) -> f64 {
-    let Some(&(x0, y0)) = pairs.first() else {
-        return f64::NAN;
-    };
-    if pairs.iter().all(|p| p.0 == x0) || pairs.iter().all(|p| p.1 == y0) {
+/// These differences have to be taken before anything is rounded, or a large common offset hides
+/// what distinguishes the values. After that no offset does harm: the first value is 0 and
+/// another one the largest magnitude `D`, so the squared deviations add up to at least `D^2 / 2`,
+/// and rounding errors relative to `D` remain small relative to them. A coordinate whose
+/// differences are all 0 has zero variance.
+///
+/// The coefficient is invariant under positive scaling, so each coordinate is scaled by the power
+/// of two of its largest magnitude: exact, and it keeps the squares and their product far from
+/// overflow and underflow. The result is clamped to `[-1, 1]`.
+fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
+    let top = |values: &[f64]| values.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let (dx, dy) = (top(xs), top(ys));
+    if dx == 0.0 || dy == 0.0 {
         return f64::NAN;
     }
-    let scale = |top: f64| {
-        if top > 0.0 && top.is_finite() {
-            pow2_scale(top)
-        } else {
-            1.0
-        }
-    };
-    let (kx, ky) = (
-        scale(pairs.iter().fold(0.0f64, |m, p| m.max(p.0.abs()))),
-        scale(pairs.iter().fold(0.0f64, |m, p| m.max(p.1.abs()))),
-    );
-    let n = pairs.len() as f64;
-    let (mx, my) = (
-        pairs.iter().map(|p| p.0 * kx).sum::<f64>() / n,
-        pairs.iter().map(|p| p.1 * ky).sum::<f64>() / n,
-    );
+    let (kx, ky) = (pow2_scale(dx), pow2_scale(dy));
+    let n = xs.len() as f64;
+    let mean = |values: &[f64], k: f64| values.iter().map(|x| x * k).sum::<f64>() / n;
+    let (mx, my) = (mean(xs, kx), mean(ys, ky));
     let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
-    for &(x, y) in pairs {
+    for (x, y) in xs.iter().zip(ys) {
         let (dx, dy) = (x * kx - mx, y * ky - my);
         sxy += dx * dy;
         sxx += dx * dx;
@@ -78,7 +71,7 @@ fn pearson(pairs: &[(f64, f64)]) -> f64 {
 
 /// The power of two `2^-e` that scales a finite `top > 0` with binary exponent `e` into
 /// `[1, 2)`, or as close as a normal power of two allows.
-fn pow2_scale(top: f64) -> f64 {
+pub(super) fn pow2_scale(top: f64) -> f64 {
     let bits = top.to_bits();
     let e = match ((bits >> 52) & 0x7ff) as i64 {
         0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
@@ -114,10 +107,20 @@ pub fn degree_assortativity_coefficient(
     } else {
         (DegreeKind::Both, DegreeKind::Both)
     };
-    let dx: Vec<f64> = (0..g.n()).map(|v| degree_of(&g, v, kx, weighted)).collect();
-    let dy: Vec<f64> = (0..g.n()).map(|v| degree_of(&g, v, ky, weighted)).collect();
-    let pairs: Vec<(f64, f64)> = arcs(&g).map(|(u, v)| (dx[u], dy[v])).collect();
-    Ok(pearson(&pairs))
+    // Exact sums and differences: distinct degrees can be equal as floats.
+    let degrees = |kind: DegreeKind| -> Vec<u128> {
+        (0..g.n())
+            .map(|v| strength_of(&g, v, kind, weighted))
+            .collect()
+    };
+    let (dx, dy) = (degrees(kx), degrees(ky));
+    let Some((u0, v0)) = arcs(&g).next() else {
+        return Ok(f64::NAN);
+    };
+    let difference = |d: u128, first: u128| (d as i128 - first as i128) as f64;
+    let xs: Vec<f64> = arcs(&g).map(|(u, _)| difference(dx[u], dx[u0])).collect();
+    let ys: Vec<f64> = arcs(&g).map(|(_, v)| difference(dy[v], dy[v0])).collect();
+    Ok(pearson(&xs, &ys))
 }
 
 /// Numeric assortativity: the Pearson correlation of `value(u)` and `value(v)` over the edges
@@ -128,16 +131,35 @@ pub fn numeric_assortativity_coefficient(
 ) -> f64 {
     let g = snapshot.frozen();
     let values: Vec<Option<f64>> = g.ids.iter().map(|id| value(id)).collect();
-    let pairs: Vec<(f64, f64)> = arcs(&g)
+    let (mut xs, mut ys): (Vec<f64>, Vec<f64>) = arcs(&g)
         .filter_map(|(u, v)| Some((values[u]?, values[v]?)))
-        .collect();
-    pearson(&pairs)
+        .unzip();
+    subtract_first(&mut xs);
+    subtract_first(&mut ys);
+    pearson(&xs, &ys)
+}
+
+/// Replaces every value by its difference from the first one, or by half of that where the
+/// difference of two finite values could overflow.
+fn subtract_first(values: &mut [f64]) {
+    let Some(&first) = values.first() else {
+        return;
+    };
+    let half = if values.iter().any(|x| x.abs() > f64::MAX / 2.0) {
+        0.5
+    } else {
+        1.0
+    };
+    for x in values {
+        *x = *x * half - first * half;
+    }
 }
 
 /// Attribute assortativity (Newman): `(sum_i e_ii - sum_i a_i b_i) / (1 - sum_i a_i b_i)` over
 /// the categorical labels at the ends of the edges whose endpoints both have a label. NaN if
 /// undefined. Only the diagonal and the two marginals of the mixing matrix are needed, so they
-/// are counted directly: `O(n + m)` time and `O(k)` space for `k` labels.
+/// are counted directly: `O(n + m)` time and `O(k)` space for `k` labels. Numerator and
+/// denominator are exact integers, so nothing cancels where nearly all labels agree.
 pub fn attribute_assortativity_coefficient<L: Eq + Hash>(
     snapshot: &Snapshot,
     label: impl Fn(&str) -> Option<L>,
@@ -155,25 +177,19 @@ pub fn attribute_assortativity_coefficient<L: Eq + Hash>(
         })
         .collect();
     let k = index.len();
-    let (mut from, mut to) = (vec![0u64; k], vec![0u64; k]);
-    let (mut same, mut total) = (0u64, 0u64);
+    let (mut from, mut to) = (vec![0i128; k], vec![0i128; k]);
+    let (mut same, mut total) = (0i128, 0i128);
     for (u, v) in arcs(&g) {
         if let (Some(a), Some(b)) = (labels[u], labels[v]) {
             from[a] += 1;
             to[b] += 1;
-            same += u64::from(a == b);
+            same += i128::from(a == b);
             total += 1;
         }
     }
-    if total == 0 {
-        return f64::NAN;
-    }
-    let total = total as f64;
-    let trace = same as f64 / total;
-    let ab: f64 = (0..k)
-        .map(|i| (from[i] as f64 / total) * (to[i] as f64 / total))
-        .sum();
-    (trace - ab) / (1.0 - ab)
+    // Both sides of the fraction times `total^2`; 0 / 0 is NaN.
+    let joint: i128 = from.iter().zip(&to).map(|(a, b)| a * b).sum();
+    (total * same - joint) as f64 / (total * total - joint) as f64
 }
 
 /// Overall reciprocity of a directed graph: the fraction of arcs whose reverse arc also exists
@@ -281,6 +297,7 @@ pub fn non_edges(snapshot: &Snapshot) -> Vec<(Arc<str>, Arc<str>)> {
 mod tests {
     use super::*;
     use crate::graph::Graph;
+    use crate::rational::Rational;
 
     fn snapshot(directed: bool, edges: &[(&str, &str)]) -> Snapshot {
         let mut g = Graph::new(directed);
@@ -353,7 +370,7 @@ mod tests {
                 at(v).map(|l| order.iter().position(|&x| x == l).unwrap())
             });
             assert!(
-                got == want || (got.is_nan() && want.is_nan()),
+                (got - want).abs() <= 1e-12 || (got.is_nan() && want.is_nan()),
                 "{got} vs {want}"
             );
         }
@@ -367,6 +384,153 @@ mod tests {
         let s = g.commit("sparse");
         let r = attribute_assortativity_coefficient(&s, |v| Some(v.to_string()));
         assert!((r - (-1.0 / 3.0)).abs() < 1e-12, "{r}");
+        // All but the first node of a path share a label. With t arcs the fraction is
+        // (t (t - 2) - (t - 1)^2 - 1) / (t^2 - (t - 1)^2 - 1) = -1 / (t - 1).
+        let path: Vec<(&str, &str)> = names.windows(2).map(|p| (&*p[0], &*p[1])).collect();
+        let r =
+            attribute_assortativity_coefficient(&snapshot(false, &path), |v| Some(v == names[0]));
+        assert_eq!(r, -1.0 / (2 * path.len() - 1) as f64);
+    }
+
+    /// The correlation of exact pairs: every moment is a rational number.
+    fn exact_correlation(pairs: &[(Rational, Rational)]) -> f64 {
+        let zero = Rational::zero;
+        let sum = |f: &dyn Fn(&(Rational, Rational)) -> Rational| {
+            pairs.iter().fold(zero(), |s, p| &s + &f(p))
+        };
+        let n = Rational::from(pairs.len());
+        let (sx, sy) = (sum(&|p| p.0.clone()), sum(&|p| p.1.clone()));
+        let covariance = &(&n * &sum(&|p| &p.0 * &p.1)) - &(&sx * &sy);
+        let vx = &(&n * &sum(&|p| &p.0 * &p.0)) - &(&sx * &sx);
+        let vy = &(&n * &sum(&|p| &p.1 * &p.1)) - &(&sy * &sy);
+        let variances = &vx * &vy;
+        if variances.is_zero() {
+            return f64::NAN;
+        }
+        let r = (&(&covariance * &covariance) / &variances).to_f64().sqrt();
+        if covariance.is_negative() { -r } else { r }
+    }
+
+    fn assert_correlation(got: f64, pairs: &[(Rational, Rational)], what: &str) {
+        let want = exact_correlation(pairs);
+        assert!(
+            (got - want).abs() <= 1e-14 || (got.is_nan() && want.is_nan()),
+            "{what}: {got} vs {want}"
+        );
+    }
+
+    /// Values with a large common offset were once rounded before they were centered: two adjacent
+    /// floats at the ends of an edge gave 0 instead of -1.
+    #[test]
+    fn numeric_assortativity_does_not_depend_on_a_common_offset() {
+        let edge = snapshot(false, &[("a", "b")]);
+        for x in [
+            0.0f64,
+            1.0,
+            1e-300,
+            5e-324,
+            2f64.powi(53),
+            1e18,
+            1e300,
+            f64::MAX,
+        ] {
+            for y in [x.next_up(), x.next_down(), -x, 1.5 * x, 0.0] {
+                if x != y && y.is_finite() {
+                    let ends = |v: &str| Some(if v == "a" { x } else { y });
+                    let r = numeric_assortativity_coefficient(&edge, ends);
+                    assert_eq!(r, -1.0, "{x:e} {y:e}");
+                }
+            }
+        }
+        // Small graphs whose values share an offset, against exact moments.
+        let mut rng = super::super::rng::Rng::new(309);
+        for round in 0..600 {
+            let directed = round % 2 == 0;
+            let n = 2 + rng.below(6) as usize;
+            let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let offset = [0.0, 1.0, -3e15, 2f64.powi(60), -1e300, 1e-310][rng.below(6) as usize];
+            let step = [offset.abs().next_up() - offset.abs(), 1.0, 1e-200][rng.below(3) as usize];
+            let values: Vec<f64> = (0..n)
+                .map(|_| offset + step * rng.below(9) as f64)
+                .collect();
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in if directed { 0 } else { u }..n {
+                    if rng.below(2) == 0 {
+                        edges.push((names[u].as_str(), names[v].as_str()));
+                    }
+                }
+            }
+            if edges.is_empty() {
+                continue;
+            }
+            let s = snapshot(directed, &edges);
+            let at = |v: &str| values[v.parse::<usize>().unwrap()];
+            let exact = |v: usize| Rational::from_f64(at(&s.frozen().ids[v])).unwrap();
+            let pairs: Vec<_> = arcs(&s.frozen())
+                .map(|(u, v)| (exact(u), exact(v)))
+                .collect();
+            let got = numeric_assortativity_coefficient(&s, |v| Some(at(v)));
+            assert_correlation(got, &pairs, &format!("round {round}: {values:?}"));
+        }
+    }
+
+    /// Weighted degrees are sums of `u64` weights: beyond the 53 bits of a float, distinct ones were
+    /// once equal, which left the coefficient undefined.
+    #[test]
+    fn weighted_degree_assortativity_tells_large_degrees_apart() {
+        for w in [1, 1 << 53, 1 << 63, u64::MAX - 1] {
+            // Arcs of strength w and w + 1 at both ends.
+            let mut g = Graph::directed();
+            g.add_nodes(["a", "b", "c", "d"]).unwrap();
+            g.add_edges([("a", "b", w), ("c", "d", w + 1)]).unwrap();
+            let r = degree_assortativity_coefficient(&g.commit("two"), "out", "in", true).unwrap();
+            assert_eq!(r, 1.0, "{w}");
+            // Equal strengths have no variance, whatever they are made of.
+            let mut g = Graph::directed();
+            g.add_nodes(["a", "b", "c", "d"]).unwrap();
+            g.add_edges([("a", "c", w), ("a", "d", 5), ("b", "c", 5), ("b", "d", w)])
+                .unwrap();
+            let r = degree_assortativity_coefficient(&g.commit("equal"), "out", "in", true);
+            assert!(r.unwrap().is_nan(), "{w}");
+        }
+        let mut rng = super::super::rng::Rng::new(310);
+        for round in 0..600 {
+            let directed = round % 2 == 0;
+            let n = 2 + rng.below(5) as usize;
+            let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let mut g = Graph::new(directed);
+            g.add_nodes(names.iter().map(String::as_str)).unwrap();
+            let (mut out, mut into) = (vec![0u128; n], vec![0u128; n]);
+            let mut ends = Vec::new();
+            for u in 0..n {
+                for v in if directed { 0 } else { u }..n {
+                    if rng.below(2) == 0 {
+                        let w = u64::MAX - rng.below(4);
+                        g.add_edge(&names[u], &names[v], w).unwrap();
+                        out[u] += u128::from(w);
+                        into[v] += u128::from(w);
+                        ends.push((u, v));
+                        if !directed && u != v {
+                            ends.push((v, u));
+                        }
+                    }
+                }
+            }
+            if !directed {
+                // A self-loop counts twice.
+                for v in 0..n {
+                    out[v] += into[v];
+                }
+                into.clone_from(&out);
+            }
+            let pairs: Vec<_> = ends
+                .iter()
+                .map(|&(u, v)| (Rational::from(out[u]), Rational::from(into[v])))
+                .collect();
+            let got = degree_assortativity_coefficient(&g.commit("random"), "out", "in", true);
+            assert_correlation(got.unwrap(), &pairs, &format!("round {round}"));
+        }
     }
 
     #[test]

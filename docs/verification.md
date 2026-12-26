@@ -299,6 +299,7 @@ mutant and requires its named test to fail:
 | an infeasible program reports the phase-2 duals as Farkas multipliers | `lp_infeasible_programs_return_verified_farkas_multipliers` |
 | column generation prices paths without the master problem's edge prices | `multicommodity_pricing_uses_the_edge_prices` |
 | random regular graphs come straight from the pairing (some are likelier than others) | `algorithms::generators::tests::regular_graphs_are_equally_likely` (core unit) |
+| numeric assortativity rounds the values before it subtracts them | `algorithms::stats::tests::numeric_assortativity_does_not_depend_on_a_common_offset` (core unit) |
 | long division never adds the divisor back after an overestimated quotient digit | `bigint::tests::long_division_adds_back` (core unit) |
 | Datalog deletion never rederives facts that still have another derivation | `datalog_deletion_rederives_facts_with_another_derivation` |
 | Datalog deletion keeps a fact supported by premises of its own rank | `datalog_facts_that_only_support_each_other_are_deleted` |

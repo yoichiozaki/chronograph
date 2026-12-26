@@ -252,7 +252,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `rich_club_coefficient`, `average_neighbor_degree`, `average_degree_connectivity` | Degree statistics | `O(n + m)` |
 | `common_neighbors`, `jaccard_coefficient`, `adamic_adar_index`, `resource_allocation_index`, `preferential_attachment`, `common_neighbor_centrality` | Link prediction scores for given pairs or all non-edges | `O(d(u) + d(v))` per pair; `common_neighbor_centrality` with `alpha < 1` adds one breadth-first search per distinct first node (`O(n + m)` each, `O(n)` memory) |
 | `simrank_similarity` | SimRank iteration (one pair, one source's row, one target's column or all; NetworkX ignores a `target` given without `source` and returns all) | `O(iterations · Σ d(u) d(v))` |
-| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) | `O(n + m)` |
+| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on differences taken before any rounding, so degrees above `2**53` and values with a large common offset stay distinct; labels are counted exactly | `O(n + m)` |
 | `overall_reciprocity`, `reciprocity`, `is_regular`, `is_k_regular`, `is_complete`, `is_empty`, `number_of_selfloops`, `nodes_with_selfloops`, `non_edges` | Scans | `O(n + m)` (`non_edges` `O(n^2)`) |
 
 ## Directed acyclic graphs
@@ -539,6 +539,8 @@ inputs with a sensible answer, or has a bug:
 - `hits` returns uniform scores where no edge has a strength (NetworkX raises).
 - `katz_centrality` with `normalized=True` does not depend on the size of `beta` (in NetworkX a
   small one ends the iteration at its first, uniform iterate).
+- Assortativity coefficients come from exact differences: two values one float apart at the ends
+  of an edge give -1 (NetworkX: 0).
 - `powerlaw_cluster_graph` gives every node after the first `m` its `m` edges and draws their other
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,

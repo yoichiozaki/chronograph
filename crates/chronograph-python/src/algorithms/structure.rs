@@ -328,8 +328,8 @@ infallible!(
     degree_histogram
 );
 
-/// Degree assortativity coefficient (Pearson correlation of edge-end degrees); NaN if
-/// undefined.
+/// Degree assortativity coefficient: the Pearson correlation of the degrees at the two ends of
+/// every edge, from their exact differences; NaN if undefined.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, x = "out", y = "in", weighted = false))]
 fn degree_assortativity_coefficient(
@@ -345,7 +345,8 @@ fn degree_assortativity_coefficient(
         .py()
 }
 
-/// Numeric assortativity of the node ``values`` (a mapping from node to number).
+/// Numeric assortativity: the Pearson correlation of the ``values`` (a mapping from node to
+/// number, read as a float) at the two ends of every edge; NaN if undefined.
 #[pyfunction]
 fn numeric_assortativity_coefficient(
     py: Python<'_>,

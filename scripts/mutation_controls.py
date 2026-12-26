@@ -72,6 +72,7 @@ LP = "crates/chronograph-core/src/lp/mod.rs"
 SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 GENERATORS = "crates/chronograph-core/src/algorithms/generators.rs"
+STATS = "crates/chronograph-core/src/algorithms/stats.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
@@ -569,6 +570,14 @@ MUTATIONS = [
         "        for _ in 0..4 * edges.len() {",
         "        for _ in 0..0 * edges.len() {",
         "algorithms::generators::tests::regular_graphs_are_equally_likely",
+        target="lib",
+    ),
+    Mutation(
+        "numeric assortativity rounds the values before it subtracts them",
+        STATS,
+        "    subtract_first(&mut xs);\n    subtract_first(&mut ys);\n",
+        "",
+        "algorithms::stats::tests::numeric_assortativity_does_not_depend_on_a_common_offset",
         target="lib",
     ),
     Mutation(

@@ -471,19 +471,19 @@ pub(crate) fn parse_degree(s: &str) -> Result<DegreeKind> {
 }
 
 /// Degree of the given kind, weighted (sum of weights, an undirected self-loop counted twice)
-/// or not.
-pub(crate) fn degree_of(g: &Frozen, v: usize, kind: DegreeKind, weighted: bool) -> f64 {
-    let sum = |ws: &[u64]| -> f64 {
+/// or not, exactly.
+pub(crate) fn strength_of(g: &Frozen, v: usize, kind: DegreeKind, weighted: bool) -> u128 {
+    let sum = |ws: &[u64]| -> u128 {
         if weighted {
-            ws.iter().map(|&w| w as f64).sum()
+            ws.iter().map(|&w| u128::from(w)).sum()
         } else {
-            ws.len() as f64
+            ws.len() as u128
         }
     };
     if !g.directed {
         let base = sum(g.out_w(v));
         return match g.weight(v, v) {
-            Some(w) => base + if weighted { w as f64 } else { 1.0 },
+            Some(w) => base + if weighted { u128::from(w) } else { 1 },
             None => base,
         };
     }
@@ -492,6 +492,11 @@ pub(crate) fn degree_of(g: &Frozen, v: usize, kind: DegreeKind, weighted: bool) 
         DegreeKind::Out => sum(g.out_w(v)),
         DegreeKind::Both => sum(g.inc_w(v)) + sum(g.out_w(v)),
     }
+}
+
+/// [`strength_of`] as the nearest `f64`.
+fn degree_of(g: &Frozen, v: usize, kind: DegreeKind, weighted: bool) -> f64 {
+    strength_of(g, v, kind, weighted) as f64
 }
 
 /// Average degree connectivity `k_nn(k)`: for every source degree `k`, the mean target degree
