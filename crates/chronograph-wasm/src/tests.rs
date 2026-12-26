@@ -1528,6 +1528,83 @@ fn exact_results_are_rational_strings() {
     assert_eq!(name(&e), "InvalidValueError");
 }
 
+#[test]
+fn exact_inputs_take_tagged_floats() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let tag = |x: f64| format!(r#"{{"$float":"0x{:016x}"}}"#, x.to_bits());
+    let program = |s: &mut Session, x: &dyn Fn(f64) -> String| {
+        ok(
+            s,
+            &format!(
+                r#"{{"op":"linear_program","objective":[{},{},{}],"maximize":true,
+                    "constraints":[[[{},{},{}],"<=",{}],[{{"1":{}}},"<=",{}]],
+                    "bounds":[[{},{}],[{},null],[{},{}]]}}"#,
+                x(3.0),
+                x(0.5),
+                x(-0.0),
+                x(1.0),
+                x(1.0),
+                x(-0.0),
+                x(4.0),
+                x(3.0),
+                x(4.5),
+                x(-0.0),
+                x(3.0),
+                x(-2.0),
+                x(-0.0),
+                x(-0.0),
+            ),
+        )
+    };
+    let tagged = program(&mut s, &tag);
+    assert_eq!(tagged, program(&mut s, &|x| format!("{x:?}")));
+    assert_eq!(text(tagged.at("objective")), "19/2");
+    assert_eq!(tagged.at("x").to_text(), r#"["3/1","1/1","0/1"]"#);
+    let single = ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"linear_program","objective":[1,1],"bounds":[{},{}]}}"#,
+            tag(-0.0),
+            tag(7.0)
+        ),
+    );
+    assert_eq!(text(single.at("objective")), "0/1");
+    let flow = |demand: &str| {
+        format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow",
+                "args":{{"commodities":[["a","f",{demand}]]}}}}"#
+        )
+    };
+    let half = ok(&mut s, &flow(&tag(0.5)));
+    assert_eq!(half, ok(&mut s, &flow(r#""1/2""#)));
+    assert_eq!(text(half.at("value")), "1/2");
+    let zero = ok(&mut s, &flow(&tag(-0.0)));
+    assert_eq!(text(zero.at("value")), "0/1");
+    for (bad, why) in [
+        (r#"{"$float":"NaN"}"#, "must be finite"),
+        (r#"{"$float":"inf"}"#, "must be finite"),
+        (r#"{"$float":"-inf"}"#, "must be finite"),
+        (r#"{"$float":"0x7ff8000000000042"}"#, "must be finite"),
+        (r#"{"$float":"0.5"}"#, "invalid $float"),
+        (r#"{"$float":0.5}"#, "must be a number"),
+        (r#"{"$float":"NaN","x":1}"#, "must be a number"),
+    ] {
+        for request in [
+            flow(bad),
+            format!(r#"{{"op":"linear_program","objective":[{bad}]}}"#),
+            format!(
+                r#"{{"op":"linear_program","objective":[1],"constraints":[[{{"0":1}},"<=",{bad}]]}}"#
+            ),
+            format!(r#"{{"op":"linear_program","objective":[1],"bounds":[[0,{bad}]]}}"#),
+        ] {
+            let e = err(&mut s, &request);
+            assert_eq!(name(&e), "RequestError", "{request}");
+            assert!(text(e.at("message")).contains(why), "{}", e.to_text());
+        }
+    }
+}
+
 /// Valid arguments for every generator.
 fn generator_args(name: &str) -> &'static str {
     match name {

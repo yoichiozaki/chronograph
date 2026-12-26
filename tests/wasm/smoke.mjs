@@ -493,6 +493,21 @@ check("exact rationals cross as p/q strings", () => {
   assert.deepEqual([lp.status, lp.objective, lp.x], ["optimal", "11/1", ["3/1", "1/1"]]);
   const [p, q] = lp.duals[0].split("/").map(BigInt);
   assert.equal(p / q, 2n);
+  // Every finite number is one, also -0 (as computed by -x for x = 0) and wrapped floats.
+  const zero = 0;
+  const same = cg.call("linear_program", {
+    objective: [float(3), 2, -zero],
+    constraints: [[[1, float(1), -zero], "<=", float(4)], [{ 0: float(1), 1: 3, 2: -zero }, "<=", 9]],
+    bounds: [[-zero, float(3)], [-zero, null], [-zero, float(0.5)]],
+    maximize: true,
+  });
+  assert.deepEqual([same.objective, same.x.slice(0, 2), same.duals], ["11/1", lp.x, lp.duals]);
+  const demand = (x) => cg.run(base.snapshot, "multicommodity_flow", { commodities: [["a", "f", x]] }).value;
+  assert.deepEqual([demand(float(1)), demand(-zero), demand(0.5)], ["1/1", "0/1", "1/2"]);
+  for (const x of [NaN, Infinity, -Infinity, float(NaN)]) {
+    assert.throws(() => demand(x), (e) => e.name === "RequestError" && /must be finite/.test(e.message));
+    assert.throws(() => cg.call("linear_program", { objective: [x] }), (e) => e.name === "RequestError" && /must be finite/.test(e.message));
+  }
 });
 
 check("create() reports unknown options instead of ignoring them", () => {

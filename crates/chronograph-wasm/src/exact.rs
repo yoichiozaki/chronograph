@@ -1,7 +1,7 @@
 //! Exact linear programming and multicommodity flows over the protocol. Rationals travel as
 //! strings `"p/q"` (always with the denominator, `"5/1"` for an integer) so that no precision
 //! is lost in JavaScript; inputs also accept JSON integers (`$int` tags of any size), finite
-//! JSON floats (their exact binary value) and `"p"` strings.
+//! floats (their exact binary value; JSON numbers or `$float` tags) and `"p"` strings.
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use chronograph_core::lp::{Goal, LinearProgram, LpOptions, Relation};
 use chronograph_core::{BigInt, Rational, Snapshot};
 
 use crate::args::Args;
-use crate::convert::{ApiError, uint};
+use crate::convert::{ApiError, read_float, uint};
 use crate::json::{Json, obj};
 
 /// A rational as `"p/q"`.
@@ -40,16 +40,20 @@ fn edges(values: &[(Arc<str>, Arc<str>, Rational)]) -> Json {
 /// Reads an exact number (see the module documentation).
 pub(crate) fn read_rational(j: &Json, what: &str) -> Result<Rational, ApiError> {
     let invalid = || ApiError::request(format!("{what} must be a number or a \"p/q\" string"));
+    let float = |x: f64| {
+        Rational::from_f64(x).ok_or_else(|| ApiError::request(format!("{what} must be finite")))
+    };
     match j {
         Json::Int(i) => Ok(Rational::from(*i)),
-        Json::Float(x) => Rational::from_f64(*x)
-            .ok_or_else(|| ApiError::request(format!("{what} must be finite"))),
+        Json::Float(x) => float(*x),
         Json::Str(s) => s.parse::<Rational>().map_err(|_| invalid()),
         Json::Obj(entries) => match entries.as_slice() {
             [(key, Json::Str(digits))] if key == "$int" => digits
                 .parse::<BigInt>()
                 .map(Rational::from_integer)
                 .map_err(|_| ApiError::request(format!("{what}: invalid $int {digits:?}"))),
+            // How JavaScript sends -0, a number wrapped as a float, NaN and the infinities.
+            [(key, _)] if key == "$float" => float(read_float(j, what)?),
             _ => Err(invalid()),
         },
         _ => Err(invalid()),

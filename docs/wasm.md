@@ -112,8 +112,9 @@ arrays of `[u, v, value]`; tuples are arrays; node IDs are strings.
 **Exact rationals.** The [exact linear programs](linear-programming.md) (`linear_program`) and
 `multicommodity_flow` return rationals as strings `"p/q"` in lowest terms, always with the
 denominator (`"5/1"`), so that no digit is lost: `const [p, q] = s.split("/").map(BigInt)`.
-Their inputs accept the same strings, `"p"`, integers (`$int` tags of any size) and finite floats
-(their exact binary value, as in Python: `0.1` is `3602879701896397/36028797018963968`). A
+Their inputs accept the same strings, `"p"`, integers (`$int` tags of any size) and finite floats,
+as numbers or `$float` tags (their exact binary value, as in Python: `0.1` is
+`3602879701896397/36028797018963968`, and `-0` is `0`). A
 `linear_program` constraint is `[coefficients, relation, rhs]` with a dense coefficient array or
 a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bounds` is one
 `[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
