@@ -428,8 +428,59 @@ impl Pending {
     }
 }
 
-/// One attribute assignment of a batch: key and new value.
-type AttrWrite = (Arc<str>, Value);
+/// The attribute assignments of a batch, given by their positions in the input. Names are
+/// interned, so the maps that a batch writes share one string per name.
+struct AttrPlan<'a> {
+    names: Vec<Arc<str>>,
+    known: HashMap<&'a str, usize>,
+    /// Per assignment, its name's position in `names`.
+    name_of: Vec<usize>,
+    /// Per assignment, the node or edge packed into a `u64`, and its position.
+    order: Vec<(u64, usize)>,
+}
+
+impl<'a> AttrPlan<'a> {
+    fn new(len: usize) -> AttrPlan<'a> {
+        AttrPlan {
+            names: Vec::new(),
+            known: HashMap::new(),
+            name_of: Vec::with_capacity(len),
+            order: Vec::with_capacity(len),
+        }
+    }
+
+    /// Adds the next assignment of the input.
+    fn push(&mut self, (a, b): (Handle, Handle), name: &'a str) {
+        let next = self.names.len();
+        let number = *self.known.entry(name).or_insert(next);
+        if number == next {
+            self.names.push(name.into());
+        }
+        let target = (u64::from(a) << 32) | u64::from(b);
+        self.order.push((target, self.name_of.len()));
+        self.name_of.push(number);
+    }
+
+    /// Orders the assignments by node or edge, and those of one as in the input. Returns the
+    /// position of the first assignment that repeats an earlier one, if any.
+    fn sort(&mut self) -> Option<usize> {
+        radix_sort(&mut self.order);
+        let mut first = None;
+        let mut names: Vec<(usize, usize)> = Vec::new();
+        for group in self.order.chunk_by(|a, b| a.0 == b.0) {
+            names.clear();
+            names.extend(group.iter().map(|&(_, i)| (self.name_of[i], i)));
+            names.sort_unstable();
+            let repeated = names.windows(2).filter(|w| w[0].0 == w[1].0);
+            first = repeated.map(|w| w[1].1).chain(first).min();
+        }
+        first
+    }
+
+    fn name(&self, i: usize) -> &Arc<str> {
+        &self.names[self.name_of[i]]
+    }
+}
 
 /// An edge with its weight and attributes: (u, v, weight, attributes).
 pub type AttributedEdge = (Arc<str>, Arc<str>, u64, Arc<Attrs>);
@@ -1496,34 +1547,36 @@ impl Graph {
         K: AsRef<str>,
     {
         let items: Vec<(S, K, Value)> = items.into_iter().collect();
-        let mut plan: BTreeMap<Handle, Vec<(Arc<str>, Value)>> = BTreeMap::new();
-        let mut seen: HashSet<(Handle, &str)> = HashSet::with_capacity(items.len());
-        for (id, key, value) in &items {
-            let (id, key) = (id.as_ref(), key.as_ref());
-            let h = self.resolve(id)?;
+        let mut plan = AttrPlan::new(items.len());
+        let checked = items.iter().try_for_each(|(id, key, value)| {
+            let h = self.resolve(id.as_ref())?;
             check_value(value)?;
-            if !seen.insert((h, key)) {
-                return Err(Error::DuplicateAttribute {
-                    target: node_target(id),
-                    key: key.into(),
-                });
-            }
-            plan.entry(h).or_default().push((key.into(), value.clone()));
+            plan.push((h, 0), key.as_ref());
+            Ok(())
+        });
+        // A repetition among the items before the first other error comes earlier in the input.
+        if let Some(i) = plan.sort() {
+            return Err(Error::DuplicateAttribute {
+                target: node_target(items[i].0.as_ref()),
+                key: items[i].1.as_ref().into(),
+            });
         }
-        drop(seen);
-        for (h, sets) in plan {
+        checked?;
+        for group in plan.order.chunk_by(|a, b| a.0 == b.0) {
+            let h = (group[0].0 >> 32) as Handle;
+            let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].2));
             let current = self.state.node_attr_map(h).cloned();
-            if holds_all(current.as_deref(), &sets) {
+            if holds_all(current.as_deref(), sets.clone()) {
                 // Same values: a net-zero edit that keeps the stored map shared.
                 for (key, value) in sets {
-                    self.note_node_attr(h, key, Some(value.clone()), Some(value));
+                    self.note_node_attr(h, key.clone(), Some(value.clone()), Some(value.clone()));
                 }
                 continue;
             }
             let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
             for (key, value) in sets {
                 let before = map.insert(key.clone(), value.clone());
-                self.note_node_attr(h, key, before, Some(value));
+                self.note_node_attr(h, key.clone(), before, Some(value.clone()));
             }
             self.write_node_attrs(h, Some(Arc::new(map)));
         }
@@ -1604,48 +1657,56 @@ impl Graph {
     {
         self.require_simple()?;
         let items: Vec<(S, S, K, Value)> = items.into_iter().collect();
-        let mut plan: BTreeMap<(Handle, Handle), Vec<AttrWrite>> = BTreeMap::new();
-        let mut seen: HashSet<((Handle, Handle), &str)> = HashSet::with_capacity(items.len());
-        for (u, v, key, value) in &items {
-            let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
-            let edge = self.resolve_edge(u, v)?;
+        let mut plan = AttrPlan::new(items.len());
+        // The attributes of one edge usually follow each other.
+        let mut last = None;
+        let checked = items.iter().try_for_each(|(u, v, key, value)| {
+            let ends = (u.as_ref(), v.as_ref());
+            let edge = match last {
+                Some((before, edge)) if before == ends => edge,
+                _ => self.resolve_edge(ends.0, ends.1)?,
+            };
+            last = Some((ends, edge));
             check_value(value)?;
-            if !seen.insert((edge, key)) {
-                return Err(Error::DuplicateAttribute {
-                    target: edge_target(u, v),
-                    key: key.into(),
-                });
-            }
-            plan.entry(edge)
-                .or_default()
-                .push((key.into(), value.clone()));
+            plan.push(edge, key.as_ref());
+            Ok(())
+        });
+        // A repetition among the items before the first other error comes earlier in the input.
+        if let Some(i) = plan.sort() {
+            let (u, v, key, _) = &items[i];
+            return Err(Error::DuplicateAttribute {
+                target: edge_target(u.as_ref(), v.as_ref()),
+                key: key.as_ref().into(),
+            });
         }
-        drop(seen);
+        checked?;
         // The plan is ordered by canonical key, so the edges of one owner are adjacent: each
         // owner's attribute bucket is rebuilt once for the whole batch.
-        let plan: Vec<_> = plan.into_iter().collect();
-        for group in plan.chunk_by(|a, b| a.0.0 == b.0.0) {
-            let mut maps = Vec::with_capacity(group.len());
-            for (edge, sets) in group {
-                let current = self.state.edge_attr_map(*edge).cloned();
-                if holds_all(current.as_deref(), sets) {
+        for owned in plan.order.chunk_by(|a, b| a.0 >> 32 == b.0 >> 32) {
+            let owner = (owned[0].0 >> 32) as Handle;
+            let mut maps = Vec::new();
+            for group in owned.chunk_by(|a, b| a.0 == b.0) {
+                let edge = (owner, group[0].0 as Handle);
+                let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].3));
+                let current = self.state.edge_attr_map(edge).cloned();
+                if holds_all(current.as_deref(), sets.clone()) {
                     // Same values: a net-zero edit that keeps the stored map shared.
                     for (key, value) in sets {
                         let value = Some(value.clone());
-                        self.note_edge_attr(*edge, key.clone(), value.clone(), value);
+                        self.note_edge_attr(edge, key.clone(), value.clone(), value);
                     }
                     continue;
                 }
                 let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
                 for (key, value) in sets {
                     let before = map.insert(key.clone(), value.clone());
-                    self.note_edge_attr(*edge, key.clone(), before, Some(value.clone()));
+                    self.note_edge_attr(edge, key.clone(), before, Some(value.clone()));
                 }
                 #[cfg(test)]
                 work::add(&work::EDGE_ATTRS_WRITTEN, map.len());
                 maps.push((edge.1, Some(Arc::new(map))));
             }
-            self.write_edge_attrs_of(group[0].0.0, &maps);
+            self.write_edge_attrs_of(owner, &maps);
         }
         Ok(())
     }
@@ -1933,9 +1994,11 @@ fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
 }
 
 /// Whether `map` already holds every assignment of `sets` (exact value equality).
-fn holds_all(map: Option<&Attrs>, sets: &[AttrWrite]) -> bool {
-    sets.iter()
-        .all(|(key, value)| map.and_then(|m| m.get(key)) == Some(value))
+fn holds_all<'a>(
+    map: Option<&Attrs>,
+    mut sets: impl Iterator<Item = (&'a Arc<str>, &'a Value)>,
+) -> bool {
+    sets.all(|(key, value)| map.and_then(|m| m.get(key)) == Some(value))
 }
 
 impl Snapshot {

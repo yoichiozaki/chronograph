@@ -31,6 +31,14 @@ try:
     import networkx as nx
 except ImportError:  # pragma: no cover - depends on the environment
     nx = None
+try:
+    import pyarrow as pa
+except ImportError:  # pragma: no cover - depends on the environment
+    pa = None
+try:
+    import rdflib
+except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
+    rdflib = None  # type: ignore[assignment]
 
 PAGES = generator().collect()
 """The public names of every module, with their signatures."""
@@ -86,10 +94,14 @@ def module(name: str) -> ModuleType:
 
 
 def calls() -> Iterator[Call]:
-    """Every public function, constructor and method, once per overload."""
+    """Every public function, constructor and method, once per overload, if what it needs is installed."""
     for page in PAGES:
         prefix = "" if page.name == "chronograph" else f"{page.name}."
         for entry in page.entries:
+            if (pa is None and entry.name in ("from_arrow", "to_arrow")) or (
+                rdflib is None and entry.name in ("from_rdflib", "to_rdflib")
+            ):
+                continue
             shown = getattr(module(page.name), entry.name)
             # Dataclasses keep what they are given, and the constructors of the classes that wrap
             # a native object are for the package only.
@@ -199,6 +211,9 @@ class Arguments(unittest.TestCase):
         elif isinstance(node, ast.Constant):
             if not leaf:
                 yield node.value
+        elif ast.unparse(node) == "rdflib.Graph":  # not the Graph of this package
+            if not leaf:
+                yield rdflib.Graph()
         else:
             name = node.attr if isinstance(node, ast.Attribute) else ast.unparse(node)
             if name in VALUES:
@@ -474,6 +489,7 @@ SIMPLE: dict[str, Any] = {
     "bytes": b"a",
     "object": "a",
     "Any": "a",
+    "ArrowStream": pa and pa.table({"source": ["a"], "target": ["b"], "id": ["a"]}),
     "Hashable": "a",
     "Decimal": decimal.Decimal(1),
     "date": datetime.date(2026, 1, 1),

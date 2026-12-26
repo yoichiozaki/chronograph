@@ -735,14 +735,20 @@ class Annotations(unittest.TestCase):
                     kinds = typing.get_args(described[key]) or (described[key],)
                     self.assertIn(value if key == "mode" else type(value), kinds, key)
 
-    def test_networkx_stays_optional(self) -> None:
+    def test_networkx_pyarrow_and_rdflib_stay_optional(self) -> None:
         code = """
-import sys, typing
-sys.modules["networkx"] = None  # importing it would raise
+import collections.abc, sys, typing
+sys.modules["networkx"] = sys.modules["pyarrow"] = sys.modules["rdflib"] = None  # importing them would raise
 import chronograph as cg
+from chronograph import rdf
+from chronograph.typing import ArrowStream
 graph = typing.get_type_hints(cg.from_networkx)["graph"]
 assert isinstance(typing.get_type_hints(cg.to_networkx)["return"], type(graph))
 assert not isinstance(cg.Graph(), typing.get_origin(graph))
+assert typing.get_type_hints(cg.from_arrow)["edges"] is ArrowStream
+assert typing.get_type_hints(cg.ArrowTables) == {"edges": ArrowStream, "nodes": ArrowStream}
+assert typing.get_type_hints(rdf.from_rdflib)["graph"] is collections.abc.Iterable
+assert typing.get_type_hints(rdf.to_rdflib)["return"] is collections.abc.Iterable
 """
         run = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", code], capture_output=True, encoding="utf-8")
         self.assertEqual((run.returncode, run.stderr), (0, ""))

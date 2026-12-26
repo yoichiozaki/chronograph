@@ -622,6 +622,61 @@ convert in both directions
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
 
+### Tables and data frames
+
+`cg.from_arrow(edges, nodes=None, *, source="source", target="target", weight="weight", key="key",
+id="id", directed=True, multigraph=False, default_weight=1, message="", timestamp=None)` builds the
+root of a new lineage from a table of edges and, if you have one, a table of nodes. A table is
+anything with the method `__arrow_c_stream__`: a data frame of Polars or pandas (2.2 or newer), a
+PyArrow table or record batch reader, a DuckDB relation. `cg.to_arrow(snapshot, *, source="source",
+target="target", weight="weight", key="key", id="id")` returns the edges and the nodes as two PyArrow
+tables, the named tuple `ArrowTables(edges, nodes)`. Both need PyArrow (18 or newer):
+
+```python
+import polars as pl
+
+roads = pl.DataFrame({
+    "source": ["depot", "north", "depot"],
+    "target": ["north", "east", "east"],
+    "weight": [4, 3, None],
+    "surface": ["paved", None, "gravel"],
+})
+places = pl.DataFrame({"id": ["depot", "harbour"], "size": [120, 45]})
+network = cg.from_arrow(roads, places, directed=False, default_weight=9, message="import")
+assert network.edges(data=True)[0] == ("depot", "east", 9, {"surface": "gravel"})
+assert network.nodes(data=True)[0] == ("depot", {"size": 120})
+
+edges, nodes = cg.to_arrow(network)
+assert edges.column_names == ["source", "target", "weight", "surface"]
+assert pl.DataFrame(edges).filter(pl.col("weight") > 3)["target"].to_list() == ["east", "north"]
+assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.content_digest()
+```
+
+- **Columns.** The arguments name the columns that hold the ends of an edge, its weight and its key,
+  and the ID of a node; every other column is an attribute. IDs and keys are strings, weights
+  integers. The columns `weight` and `key` may be missing, and `weight=None` or `key=None` makes them
+  attributes. With `multigraph=True` every row is a parallel edge, with an automatic key where
+  `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
+- **Types.** Booleans, integers, floats, strings, lists, structs, maps with string keys and
+  dictionary-encoded columns become attributes, and a null means that the attribute is not set
+  ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
+  decimals, is a `TypeError` that names it before any row is read: cast it (`pl.col("day").cast(pl.String)`)
+  or leave it out.
+- **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
+  'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
+- **Memory.** No cell becomes a Python object: the columns are copied as they are, and the import runs
+  with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so a
+  `RecordBatchReader` or a query of DuckDB can deliver more edges than fit into one table. The
+  [measurements](performance.md#tables-and-rdflib-graphs-05) compare this with tuples.
+- **`to_arrow`** has a row per edge or node, sorted by ID, and a column per attribute, sorted by name,
+  whose type follows from the values: `bool`, `int64`, `double`, `string`, lists and structs. Weights are
+  `uint64`. An attribute that is a number here and a string there has no such type and raises
+  `InvalidValueError`, which names it; so does an attribute with the name of another column, until you
+  pass a different name for that one, such as `weight="cost"`.
+
+A table that is delivered again every day becomes the next version of the same history in three lines;
+see [Version a data frame](recipes.md#version-a-data-frame).
+
 ## Queries: `query` and `execute`
 
 `cg.query(snapshot, text, params=None)` runs a read-only query in a subset of openCypher
@@ -726,6 +781,7 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
 | `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
 | `rdf.serialize(snapshot, format="turtle", *, prefixes=None)` | The document a snapshot holds: canonical N-Triples / N-Quads, or Turtle / TriG with `prefixes` (prefix → namespace) added to `rdf.PREFIXES`. |
+| `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an rdflib `Graph` or `Dataset`, as `parse` makes it of the same RDF; an rdflib `Graph`, or with `dataset=True` a `Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names; the key of a triple's parallel edge. |
 | `rdf.term(node_id)`, `rdf.iri(value)`, `rdf.blank(label)`, `rdf.literal(value, datatype=None, *, language=None, direction=None)`, `rdf.triple_term(subject, predicate, object)` | Decode a node ID into a `Term` (`kind`, `value`, `datatype`, `language`, `direction`, `subject`, `predicate`, `object`); build node IDs (`literal` also takes `bool`, `int`, `float`, `Decimal`, `date` and `datetime`). |
@@ -953,7 +1009,8 @@ except cg.NodeNotFoundError as exc:
 The stubs describe every member precisely. `chronograph.typing` has the names that your own
 annotations need: the literal types of arguments and results (`Policy`, `Direction`, `Mode`,
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
-(`PathsStats`, `FlowStats`, `DatalogStats`, ...) and the steps of an explanation (`DatalogStep`).
+(`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
+tables that `from_arrow` reads (`ArrowStream`).
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
 returned and as accepted:
 
@@ -972,7 +1029,7 @@ def follow(paths: cg.Paths, target: cg.Snapshot, policy: Policy) -> PathsStats:
 `examples/typed_consumer.py` is checked with `mypy --strict` against the installed wheel in CI,
 and `mypy.stubtest` compares the stubs with the compiled module. The annotations of the functions,
 methods and properties that are written in Python also resolve at run time
-(`typing.get_type_hints`), with or without NetworkX.
+(`typing.get_type_hints`), with or without NetworkX, PyArrow and rdflib.
 
 ## Threads and the GIL
 

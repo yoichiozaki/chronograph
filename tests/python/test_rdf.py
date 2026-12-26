@@ -8,15 +8,19 @@ import array
 import datetime
 import decimal
 import hashlib
+import itertools
 import logging
 import pathlib
 import pickle
 import random
+import re
 import sys
 import tempfile
 import unittest
+import warnings
 from collections.abc import Callable
 from typing import Any
+from unittest import mock
 
 import chronograph as cg
 from chronograph import rdf, sparql
@@ -549,11 +553,16 @@ def _rdflib_graph(data: str | bytes, fmt: str, base: str | None = None) -> Any:
 
 
 def _rdflib_dataset(data: str | bytes) -> Any:
-    """An N-Quads document as one graph that rdflib's graph isomorphism compares like a
-    dataset: every quad becomes a fresh blank node with its subject, predicate, object and graph
-    name (``urn:x-default`` for the default graph)."""
+    """An N-Quads document as rdflib reads it (see :func:`_as_graph`)."""
     ds = rdflib.Dataset()
     ds.parse(data=data, format="nquads")
+    return _as_graph(ds)
+
+
+def _as_graph(ds: Any) -> Any:
+    """A dataset as one graph that rdflib's graph isomorphism compares like a dataset: every quad
+    becomes a fresh blank node with its subject, predicate, object and graph name
+    (``urn:x-default`` for the default graph)."""
     out = rdflib.Graph()
     ns = rdflib.Namespace("urn:x-quad:")
     for s, p, o, g in ds.quads((None, None, None, None)):
@@ -564,6 +573,21 @@ def _rdflib_dataset(data: str | bytes) -> Any:
         for k, v in (("s", s), ("p", p), ("o", _same_term(o)), ("g", name)):
             out.add((q, ns[k], v))
     return out
+
+
+class WithoutRdflib(unittest.TestCase):
+    """What the conversions say where rdflib is not installed."""
+
+    def test_errors(self) -> None:
+        s = rdf.parse("", "nt")
+        workspace: Any = s.branch()
+        with mock.patch.dict(sys.modules, {"rdflib": None}):  # importing it fails
+            with self.assertRaisesRegex(ImportError, r"^to_rdflib requires rdflib \(pip install rdflib\)$"):
+                rdf.to_rdflib(s)
+            with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):
+                rdf.to_rdflib(workspace)
+            with self.assertRaisesRegex(TypeError, "^graph must be an rdflib Graph or Dataset, not Snapshot$"):
+                rdf.from_rdflib(s)  # type: ignore[arg-type]
 
 
 @unittest.skipIf(rdflib is None, "rdflib is not installed")
@@ -590,7 +614,8 @@ class AgainstRdflib(unittest.TestCase):
             _, only_ours, only_theirs = rdflib.compare.graph_diff(ours, theirs)
             self.fail(f"{what}: only chronograph {sorted(only_ours)}, only rdflib {sorted(only_theirs)}")
 
-    def test_random_graphs(self) -> None:
+    def random_triples(self, seed: int) -> list[tuple[tuple[Any, Any, Any], bool]]:
+        """Triples of all kinds of terms, and whether rdflib's Turtle writer keeps them."""
         xsd = rdflib.namespace.XSD
         # (literal, whether rdflib's Turtle writer keeps its lexical form: it rewrites doubles
         # and non-canonical numerals, so graphs read from its Turtle leave those out).
@@ -613,16 +638,21 @@ class AgainstRdflib(unittest.TestCase):
             (rdflib.Literal("2024-01-02", datatype=xsd.date), True),
             (rdflib.Literal("x", datatype=rdflib.URIRef(EX + "dt")), True),
         ]
+        rng = random.Random(seed)
+        resources: list[Any] = [rdflib.URIRef(f"{EX}n{i}") for i in range(5)]
+        resources += [rdflib.URIRef("urn:x:%C3%A9#é"), *(rdflib.BNode(f"b{seed}x{i}") for i in range(4))]
+        predicates = [rdflib.URIRef(f"{EX}p{i}") for i in range(3)] + [rdflib.RDF.type]
+        objects: list[tuple[Any, bool]] = [(t, True) for t in resources] + literals
+        triples = []
+        for _ in range(rng.randrange(1, 30)):
+            o, safe = rng.choice(objects)
+            triples.append(((rng.choice(resources), rng.choice(predicates), o), safe))
+        return triples
+
+    def test_random_graphs(self) -> None:
         for seed in range(60):
-            rng = random.Random(seed)
-            resources: list[Any] = [rdflib.URIRef(f"{EX}n{i}") for i in range(5)]
-            resources += [rdflib.URIRef("urn:x:%C3%A9#é"), *(rdflib.BNode(f"b{seed}x{i}") for i in range(4))]
-            predicates = [rdflib.URIRef(f"{EX}p{i}") for i in range(3)] + [rdflib.RDF.type]
-            objects: list[tuple[Any, bool]] = [(t, True) for t in resources] + literals
             g, turtle_safe = rdflib.Graph(), rdflib.Graph()
-            for _ in range(rng.randrange(1, 30)):
-                o, safe = rng.choice(objects)
-                triple = (rng.choice(resources), rng.choice(predicates), o)
+            for triple, safe in self.random_triples(seed):
                 g.add(triple)
                 if safe:
                     turtle_safe.add(triple)
@@ -633,6 +663,132 @@ class AgainstRdflib(unittest.TestCase):
                         back = rdflib.Graph()
                         back.parse(data=rdf.serialize(snapshot, out), format=out_fmt)
                         self.assert_isomorphic(_normalized(back), source, f"seed {seed}")
+
+    def test_graphs_and_datasets_cross_without_text(self) -> None:
+        # The oracle is TriG, which the terms of rdflib write themselves.
+        for seed in range(100):
+            rng = random.Random(seed)
+            names = [
+                None,
+                rdflib.URIRef(EX + "g"),
+                rdflib.URIRef("urn:g"),
+                rdflib.BNode(f"b{seed}x0"),
+                rdflib.BNode("g"),
+            ]
+            graph, dataset = rdflib.Graph(), rdflib.Dataset()
+            lines, quads = [], []
+            for (s, p, o), _ in self.random_triples(seed):
+                name = rng.choice(names)
+                graph.add((s, p, o))
+                (dataset if name is None else dataset.graph(name)).add((s, p, o))
+                line = f"{s.n3()} {p.n3()} {o.n3()} ."
+                lines.append(line)
+                quads.append(line if name is None else f"GRAPH {name.n3()} {{ {line} }}")
+            with self.subTest(seed=seed):
+                snapshot = rdf.from_rdflib(graph, message="m")
+                self.assertEqual((snapshot.message, snapshot.parent_id), ("m", None))
+                self.assertEqual(snapshot.content_digest(), rdf.parse("\n".join(lines), "turtle").content_digest())
+                back = rdf.to_rdflib(snapshot)
+                self.assertIs(type(back), rdflib.Graph)
+                self.assert_isomorphic(back, _normalized(graph), "to_rdflib")
+                self.assertEqual(rdf.from_rdflib(back).content_digest(), snapshot.content_digest())
+                snapshot = rdf.from_rdflib(dataset)
+                self.assertEqual(snapshot.content_digest(), rdf.parse("\n".join(quads), "trig").content_digest())
+                named = rdf.to_rdflib(snapshot, dataset=True)
+                self.assertIs(type(named), rdflib.Dataset)
+                self.assert_isomorphic(_as_graph(named), _as_graph(dataset), "to_rdflib")
+                self.assertEqual(rdf.from_rdflib(named).content_digest(), snapshot.content_digest())
+
+    def test_terms_cross_as_they_are(self) -> None:
+        a, p = f"{EX}a", f"{EX}p"
+        g = rdflib.Graph()
+        # Any string is a label in rdflib, and "x"^^xsd:string is the term "x" in RDF.
+        g.add((rdflib.BNode("no label"), rdflib.URIRef(p), rdflib.Literal("x", lang="en-GB")))
+        for literal in (rdflib.Literal("x"), rdflib.Literal("x", datatype=rdflib.XSD.string)):
+            g.add((rdflib.URIRef(a), rdflib.URIRef(p), literal))
+        g.add((rdflib.URIRef(a), rdflib.URIRef(p), rdflib.Literal("007", datatype=rdflib.XSD.integer)))
+        s = rdf.from_rdflib(g)
+        first, *rest = rdf.triples(s)
+        self.assertRegex(first.subject, "^_:b[0-9a-f]{32}$")
+        self.assertEqual(first[1:], (p, '"x"@en-gb'))
+        self.assertEqual(rest, [(a, p, rdf.literal("007", f"{XSD}integer")), (a, p, '"x"')])
+        # Back with the labels of the snapshot and with the lexical forms.
+        texts = {tuple(term.n3() for term in triple) for triple in rdf.to_rdflib(s)}
+        self.assertEqual(
+            texts,
+            {
+                (first.subject, f"<{p}>", '"x"@en-gb'),
+                (f"<{a}>", f"<{p}>", f'"007"^^<{XSD}integer>'),
+                (f"<{a}>", f"<{p}>", '"x"'),
+            },
+        )
+
+    def test_every_kind_of_rdflib_graph(self) -> None:
+        a, p, name = f"{EX}a", f"{EX}p", rdflib.URIRef(EX + "g")
+        for kind in (rdflib.Dataset, rdflib.ConjunctiveGraph):
+            with self.subTest(kind=kind.__name__), warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # of ConjunctiveGraph
+                whole = kind()
+                whole.add((rdflib.URIRef(a), rdflib.URIRef(p), rdflib.Literal("default")))
+                whole.get_context(name).add((rdflib.URIRef(a), rdflib.URIRef(p), rdflib.Literal("named")))
+                quads = [(a, p, '"default"', None), (a, p, '"named"', f"{EX}g")]
+                self.assertEqual(rdf.quads(rdf.from_rdflib(whole)), quads)
+                # One graph of a dataset is a graph like any other.
+                self.assertEqual(rdf.quads(rdf.from_rdflib(whole.get_context(name))), [(a, p, '"named"', None)])
+        self.assertEqual(rdf.from_rdflib(rdflib.Graph()).node_count, 0)
+        self.assertEqual(len(rdf.to_rdflib(cg.Graph(multigraph=True).commit())), 0)
+
+    def test_what_rdflib_takes_and_rdf_does_not(self) -> None:
+        a, p = rdflib.URIRef(EX + "a"), rdflib.URIRef(EX + "p")
+        formulas = rdflib.Graph().parse(data=f"{{ <{a}> <{p}> 1 }} => {{ }} .", format="n3")
+        cases: list[tuple[Any, str]] = [
+            ((rdflib.URIRef("a"), p, a), '"a" is not an absolute IRI'),
+            ((a, p, rdflib.URIRef(EX + "a b")), '"http://example.org/a b" is not an absolute IRI'),
+            ((a, p, rdflib.Literal("x", datatype=rdflib.URIRef("dt"))), '"dt" is not an absolute IRI'),
+            ((rdflib.Literal("x"), p, a), "the subject of a triple must be an IRI or a blank node"),
+            ((a, rdflib.BNode("p"), a), "the predicate is not an IRI"),
+            (
+                (a, p, rdflib.Variable("x")),
+                "rdflib.term.Variable('x') is neither an IRI nor a blank node nor a literal",
+            ),
+            ((a, p, rdflib.Literal("\ud800")), "a string has an unpaired surrogate"),
+            ((a, p, rdflib.Literal("x", datatype=rdflib.RDF.langString)), "needs a language tag"),
+            (next(iter(formulas)), "is neither an IRI nor a blank node nor a literal"),
+        ]
+        for triple, message in cases:
+            g = rdflib.Graph()
+            g.add(triple)
+            expected = "^" + re.escape(f"invalid argument: {triple!r} is not RDF: ") + ".*" + re.escape(message)
+            with self.subTest(message=message), self.assertRaisesRegex(cg.InvalidValueError, expected):
+                rdf.from_rdflib(g)
+        limited = rdflib.Graph()
+        for i, j in itertools.permutations(range(5), 2):
+            limited.add((rdflib.BNode(f"b{i}"), p, rdflib.BNode(f"b{j}")))
+        with self.assertRaises(cg.LimitExceededError):
+            rdf.from_rdflib(limited, work_limit=10)
+
+    def test_what_rdf_holds_and_rdflib_does_not(self) -> None:
+        triple = f"<{EX}a> <{EX}p> <{EX}b>"
+        cases = [
+            (f"<{EX}g> {{ {triple} . }}", "^the snapshot has named graphs, such as .*/g'\\): pass dataset=True$"),
+            (f'<{EX}a> <{EX}p> "x"@en--ltr .', 'no string with a base direction, such as "x"@en--ltr$'),
+            (f"<{EX}a> <{EX}p> <<( {triple} )>> .", "no triple terms .*, such as <<\\( .* \\)>>$"),
+            (
+                f'{triple} {{| <{EX}source> "x" |}} .',
+                "no triple terms .the annotations of triples are written with them., such as",
+            ),
+            (
+                f'<{EX}a> <{EX}p> " x"^^<{XSD}token> .',
+                "^rdflib cannot hold the literal ' x' of type .*#token: it makes it",
+            ),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(cg.InvalidValueError, message):
+                rdf.to_rdflib(rdf.parse(text, "trig"))
+        with self.assertRaises(cg.InvalidValueError):
+            rdf.to_rdflib(cg.from_edges([("a", "b")], multigraph=True))
+        with self.assertRaises(cg.GraphKindError):
+            rdf.to_rdflib(cg.from_edges([("a", "b")]))
 
     def test_appended_documents_are_merged_as_rdflib_merges_them(self) -> None:
         # rdflib gives every document it parses its own blank nodes, so parsing several into one

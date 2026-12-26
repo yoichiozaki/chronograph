@@ -67,11 +67,15 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "_ArrowColumn",
     "_Reasoner",
     "_ShaclShapes",
     "_ShaclValidator",
     "_StandingQuery",
     "__version__",
+    "_arrow_add_edges",
+    "_arrow_add_nodes",
+    "_arrow_tables",
     "_exact_arithmetic",
     "_execute",
     "_float_from_bits",
@@ -94,6 +98,7 @@ __all__ = [
     "_rdf_compare",
     "_rdf_double",
     "_rdf_expand",
+    "_rdf_from_terms",
     "_rdf_iri",
     "_rdf_literal",
     "_rdf_load_into",
@@ -102,6 +107,7 @@ __all__ = [
     "_rdf_quads",
     "_rdf_serialize",
     "_rdf_term",
+    "_rdf_to_terms",
     "_rdf_triple",
     "_rdf_xsd",
     "_shacl_shapes",
@@ -1215,6 +1221,36 @@ def _execute(
     graph: Graph, text: str, params: Mapping[str, AttrInput | None] | None = None
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
 
+# Arrow tables (wrapped by chronograph.from_arrow and chronograph.to_arrow).
+
+@final
+class _ArrowColumn:
+    """The rows of an Arrow array, copied out of its buffers."""
+
+    def __new__(
+        cls,
+        kind: str,
+        length: int,
+        first: int,
+        buffers: Sequence[Buffer | None],
+        children: Sequence[_ArrowColumn] = ...,
+        names: Sequence[str] = ...,
+        number: int = 0,
+    ) -> Self: ...
+
+# The number of rows and the columns, None for one that the table lacks.
+_ArrowRows = tuple[int, Sequence[_ArrowColumn | None]]
+# Kind, length, number of nulls, buffers and children with their names.
+_ArrowArray = tuple[str, int, int, list[bytes | None], list[tuple[str, "_ArrowArray"]]]
+
+def _arrow_add_nodes(graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows]) -> None: ...
+def _arrow_add_edges(
+    graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows], default_weight: int
+) -> None: ...
+def _arrow_tables(
+    snapshot: Snapshot, names: tuple[str, str, str, str | None, str], limit: int
+) -> tuple[list[tuple[str, list[_ArrowArray]]], list[tuple[str, list[_ArrowArray]]]]: ...
+
 # Standing queries (wrapped by chronograph.StandingQuery).
 
 StandingChanges = tuple[str, list[tuple[AttrValue | None, ...]], list[tuple[AttrValue | None, ...]]]
@@ -1284,6 +1320,18 @@ def _rdf_canonicalize(
     work_limit: int | None = None,
 ) -> str: ...
 def _rdf_quads(snapshot: Snapshot) -> list[tuple[str, str, str, str | None]]: ...
+def _rdf_from_terms(
+    quads: Iterable[tuple[object, ...]],
+    classes: tuple[type[str], type[str], type[str]],
+    message: str = "",
+    work_limit: int | None = None,
+) -> Snapshot: ...
+def _rdf_to_terms(
+    snapshot: Snapshot,
+) -> tuple[
+    list[tuple[Literal["iri", "blank", "literal"], str, str | None, str | None]],
+    list[tuple[int, int, int, int | None]],
+]: ...
 def _rdf_term(
     node_id: str,
 ) -> tuple[

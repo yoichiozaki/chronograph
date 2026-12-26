@@ -25,11 +25,13 @@ import decimal
 import os
 import pathlib
 import re
+import sys
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, TypeVar, overload
 
+from chronograph import _interop
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
     _RDF_ATTRIBUTE_NAMESPACE,
@@ -42,6 +44,7 @@ from chronograph._native import (
     _rdf_compare,
     _rdf_double,
     _rdf_expand,
+    _rdf_from_terms,
     _rdf_iri,
     _rdf_literal,
     _rdf_load_into,
@@ -50,6 +53,7 @@ from chronograph._native import (
     _rdf_quads,
     _rdf_serialize,
     _rdf_term,
+    _rdf_to_terms,
     _rdf_triple,
     _rdf_xsd,
 )
@@ -75,6 +79,7 @@ __all__ = [
     "compare",
     "edge_key",
     "expand",
+    "from_rdflib",
     "graphs",
     "iri",
     "is_well_formed",
@@ -85,10 +90,17 @@ __all__ = [
     "quads",
     "serialize",
     "term",
+    "to_rdflib",
     "triple_term",
     "triples",
     "value",
 ]
+
+if TYPE_CHECKING:
+    import rdflib
+else:
+    # What the annotations mean at run time (typing.get_type_hints): rdflib is optional.
+    rdflib = types.SimpleNamespace(Graph=Iterable, Dataset=Iterable)
 
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 """The RDF namespace."""
@@ -297,6 +309,83 @@ def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: 
     Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
     return _rdf_serialize(snapshot, format, list(_entries("prefixes", prefixes).items()))
+
+
+def _default_graph(dataset: Any) -> Any:
+    """The default graph of an rdflib ``Dataset``, which older versions call its default context."""
+    return dataset.default_graph if hasattr(dataset, "default_graph") else dataset.default_context
+
+
+def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
+    """The quads of an rdflib ``Dataset`` (or ``ConjunctiveGraph``), with ``None`` as the name of the
+    default graph. Depending on the class and the version of rdflib, a graph is given by its name
+    or as an object with an ``identifier``, and the default graph like the others or by ``None``."""
+    default = _default_graph(dataset).identifier
+    for s, p, o, graph in dataset.quads((None, None, None, None)):
+        name = getattr(graph, "identifier", graph)
+        yield s, p, o, None if name == default else name
+
+
+def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
+    """The snapshot of an rdflib ``Graph``, whose triples become the default graph, or of a
+    ``Dataset`` with its named graphs: the root of a new lineage, committed with ``message``. It
+    has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
+    that depend on what is said about them, not those of rdflib. Prefixes are not kept, nor are
+    named graphs without triples.
+
+    :class:`~chronograph.InvalidValueError` names the first triple that is not RDF: rdflib takes
+    relative and malformed IRIs, literals as subjects, and the variables and formulas of N3.
+    ``work_limit`` and :class:`~chronograph.LimitExceededError` as for :func:`parse`."""
+    rdflib = sys.modules.get("rdflib")  # imported by whoever made a graph
+    if rdflib is None or not isinstance(graph, rdflib.Graph):
+        raise TypeError(f"graph must be an rdflib Graph or Dataset, not {type(graph).__name__}")
+    quads = _dataset_quads(graph) if hasattr(graph, "quads") else graph.triples((None, None, None))
+    return _rdf_from_terms(quads, (rdflib.URIRef, rdflib.BNode, rdflib.Literal), message, work_limit)
+
+
+@overload
+def to_rdflib(snapshot: Snapshot, *, dataset: Literal[False] = False) -> rdflib.Graph: ...
+@overload
+def to_rdflib(snapshot: Snapshot, *, dataset: Literal[True]) -> rdflib.Dataset: ...
+@overload
+def to_rdflib(snapshot: Snapshot, *, dataset: bool) -> rdflib.Graph: ...
+def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
+    """The RDF a snapshot holds as a new rdflib ``Graph`` or, with ``dataset=True``, as a ``Dataset``
+    with the named graphs: the triples that :func:`serialize` writes, added in sorted order, with
+    the labels of the blank nodes and the lexical forms of the literals as they are. Requires
+    ``rdflib``.
+
+    :class:`~chronograph.InvalidValueError` for a snapshot that is not RDF (see
+    :func:`serialize`), for named graphs without ``dataset=True``, and for what rdflib cannot
+    hold: strings with a base direction, triple terms, which the annotations of triples (the
+    attributes of their edges) need, and an ``xsd:token`` or ``xsd:normalizedString`` with white
+    space that it would replace."""
+    _interop._require_snapshot(snapshot)
+    try:
+        import rdflib
+    except ImportError as exc:
+        raise ImportError("to_rdflib requires rdflib (pip install rdflib)") from exc
+    plain, quads = _rdf_to_terms(snapshot)
+    terms: list[rdflib.URIRef | rdflib.BNode | rdflib.Literal] = []
+    for kind, text, language, datatype in plain:
+        if kind == "literal":
+            literal = rdflib.Literal(text, lang=language, datatype=datatype, normalize=False)
+            if str(literal) != text:
+                raise InvalidValueError(
+                    f"rdflib cannot hold the literal {text!r} of type {datatype}: it makes it {literal!r}"
+                )
+            terms.append(literal)
+        else:
+            terms.append(rdflib.URIRef(text) if kind == "iri" else rdflib.BNode(text))
+    names = sorted({name for _, _, _, name in quads if name is not None})
+    if names and not dataset:
+        raise InvalidValueError(f"the snapshot has named graphs, such as {terms[names[0]]!r}: pass dataset=True")
+    graph = rdflib.Dataset() if dataset else rdflib.Graph()
+    graphs: dict[int | None, rdflib.Graph] = {None: graph}
+    if isinstance(graph, rdflib.Dataset):
+        graphs = {None: _default_graph(graph), **{name: graph.graph(terms[name]) for name in names}}
+    graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in quads)
+    return graph
 
 
 def canonicalize(

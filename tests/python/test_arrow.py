@@ -1,0 +1,922 @@
+"""Arrow tables and data frames in and out (``chronograph.from_arrow`` and ``chronograph.to_arrow``).
+
+The oracle of the import is a graph that is filled row by row with the Python values the tables were
+made of; for the export, it is what PyArrow reads from the tables. The tests that need PyArrow,
+Polars or pandas are skipped when the package is not installed, unless ``CHRONOGRAPH_REQUIRE_ARROW=1``
+(set by ``scripts/verify.py`` where ``requirements-test.txt`` installs them) turns the absence into a
+failure.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+import random
+import re
+import struct
+import sys
+import unittest
+from collections.abc import Iterable, Iterator, Sequence
+from typing import Any, NamedTuple
+from unittest import mock
+
+import chronograph as cg
+from chronograph import _arrow, _interop, _native
+
+try:
+    import pyarrow as pa
+except ImportError:  # pragma: no cover - depends on the environment
+    pa = None
+
+REQUIRE_ARROW = os.environ.get("CHRONOGRAPH_REQUIRE_ARROW") == "1"
+
+needs_pyarrow = unittest.skipUnless(pa is not None or REQUIRE_ARROW, "pyarrow is not installed")
+
+
+def has(package: str) -> bool:
+    return importlib.util.find_spec(package) is not None
+
+
+class ArrowCase(unittest.TestCase):
+    def setUp(self) -> None:
+        if pa is None:
+            self.fail("pyarrow is required (CHRONOGRAPH_REQUIRE_ARROW=1) but not installed")
+
+
+class Stream:
+    """The least that an object needs to be read: the method of the Arrow C stream interface, which
+    can be called once, as for a generator or the cursor of a database."""
+
+    def __init__(self, table: Any) -> None:
+        self.table = table
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        table, self.table = self.table, None
+        return table.__arrow_c_stream__(requested_schema)
+
+
+# --- random tables --------------------------------------------------------------------------------
+
+INTEGERS = [f"{sign}int{bits}" for sign in ("", "u") for bits in (8, 16, 32, 64)]
+STRINGS = ["string", "large_string", "string_view"]
+TEXTS = ["", "x", "y", "日本", "with a longer text that no view holds inline", "\0", "é" * 7]
+#: A quiet NaN with a payload, as a double and as the narrower types hold it.
+NAN = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_0000 | 1 << 48))[0]
+
+
+def number(rng: random.Random, name: str) -> Any:
+    """A number that the type ``name`` holds exactly, extreme ones among them."""
+    if "int" in name:
+        bits, signed = int(name.lstrip("uint")), name[0] != "u"
+        low, high = (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1) if signed else (0, 2**bits - 1)
+        # No attribute holds more than 63 bits.
+        return min(rng.choice([low, high, rng.randint(low, high), rng.randint(0, 9)]), 2**63 - 1)
+    code = {"float16": "e", "float32": "f", "float64": "d"}[name]
+    size = struct.calcsize(code)
+    value = struct.unpack(f"<{code}", rng.randbytes(size))[0]
+    # A random NaN could be a signaling one, which Python need not keep.
+    return rng.choice([0.0, -0.0, math.inf, -math.inf, 0.5, -2.0, NAN if math.isnan(value) else value])
+
+
+def random_type(rng: random.Random, depth: int = 0) -> Any:
+    """An Arrow type that attributes can hold."""
+    scalar = rng.choice(["bool_", "null", *INTEGERS, "float16", "float32", "float64", *STRINGS, *STRINGS])
+    if depth == 3 or rng.random() < 0.55:
+        return getattr(pa, scalar)()
+    kind = rng.choice(["list", "large", "fixed", "view", "large view", "struct", "map", "dictionary"])
+    if kind == "dictionary":
+        # PyArrow makes no dictionaries of views from Python values, except at the top (see `array`).
+        values = rng.choice([*INTEGERS, "float64", *(STRINGS if depth == 0 else STRINGS[:2])])
+        return pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), getattr(pa, values)())
+    if kind == "struct":
+        return pa.struct(
+            [(name, random_type(rng, depth + 1)) for name in rng.sample(["a", "b", "é", ""], rng.randrange(4))]
+        )
+    item = random_type(rng, depth + 1)
+    if kind == "map":
+        return pa.map_(getattr(pa, rng.choice(STRINGS))(), item)
+    if kind == "fixed":
+        return pa.list_(item, rng.randrange(4))
+    makers = {"list": pa.list_, "large": pa.large_list, "view": pa.list_view, "large view": pa.large_list_view}
+    return makers[kind](item)
+
+
+def cell(rng: random.Random, type_: Any) -> tuple[Any, Any]:
+    """A random value of the type as PyArrow takes it, and as attributes hold it (``None``: no value)."""
+    types = pa.types
+    if types.is_null(type_) or rng.random() < 0.2:
+        return None, None
+    if types.is_dictionary(type_):
+        type_ = type_.value_type
+    if types.is_boolean(type_):
+        value: Any = rng.random() < 0.5
+    elif types.is_string(type_) or types.is_large_string(type_) or types.is_string_view(type_):
+        value = rng.choice(TEXTS)
+    elif types.is_struct(type_):
+        fields = {field.name: cell(rng, field.type) for field in type_}
+        raw = {name: x for name, (x, _) in fields.items()}
+        return raw, {name: x for name, (_, x) in fields.items() if x is not None}
+    elif types.is_map(type_):
+        entries = [(key, *cell(rng, type_.item_type)) for key in rng.sample(TEXTS, rng.randrange(4))]
+        return [(key, x) for key, x, _ in entries], {key: x for key, _, x in entries}
+    elif types.is_nested(type_):
+        size = type_.list_size if types.is_fixed_size_list(type_) else rng.randrange(4)
+        items = [cell(rng, type_.value_type) for _ in range(size)]
+        return [x for x, _ in items], [x for _, x in items]
+    else:
+        value = number(
+            rng, {"halffloat": "float16", "float": "float32", "double": "float64"}.get(str(type_), str(type_))
+        )
+    return value, value
+
+
+def array(values: Sequence[Any], type_: Any) -> Any:
+    if pa.types.is_dictionary(type_) and pa.types.is_string_view(type_.value_type):
+        # A dictionary may hold a null and what no row uses.
+        entries = [*dict.fromkeys(values), None, "unused"]
+        indices = pa.array([None if v is None else entries.index(v) for v in values], type_.index_type)
+        return pa.DictionaryArray.from_arrays(indices, pa.array(entries, type_.value_type))
+    return pa.array(values, type_)
+
+
+def chunked(rng: random.Random, type_: Any, values: Sequence[Any]) -> Any:
+    """A column in chunks of random sizes, each a slice of an array with other rows around it."""
+    chunks: list[Any] = []
+    at = 0
+    while at < len(values) or not chunks:
+        n = rng.randint(0, len(values) - at)
+        before, after = ([cell(rng, type_)[0] for _ in range(rng.randrange(12))] for _ in range(2))
+        chunks.append(array([*before, *values[at : at + n], *after], type_).slice(len(before), n))
+        at += n
+    return pa.chunked_array(chunks, type_)
+
+
+class Row(NamedTuple):
+    u: Any
+    v: Any
+    weight: Any
+    key: Any
+    attrs: dict[str, Any]
+
+
+class Fault(Exception):
+    """The first row that a graph cannot take, and the class of the error."""
+
+
+def row_by_row(
+    rows: Iterable[Row], nodes: Iterable[tuple[Any, dict[str, Any]]], directed: bool, multigraph: bool
+) -> cg.Snapshot:
+    """What an import must give: the graph after adding every row by itself, with weight 7 where a row
+    has none, or a :class:`Fault` for the first that cannot be added."""
+    graph = cg.Graph(directed=directed, multigraph=multigraph)
+    for i, (n, attrs) in enumerate(nodes):
+        try:
+            if not n:
+                raise cg.InvalidNodeIdError("")
+            graph.add_node(n, attrs)
+        except cg.ChronographError as exc:
+            raise Fault("nodes", i, type(exc)) from None
+    for i, row in enumerate(rows):
+        try:
+            if not row.u or not row.v:
+                raise cg.InvalidNodeIdError("")
+            for n in (row.u, row.v):
+                if not graph.has_node(n):
+                    graph.add_node(n)
+            weight = 7 if row.weight is None else row.weight
+            if multigraph:
+                graph.add_parallel_edge(row.u, row.v, weight, row.attrs, key=row.key)
+            else:
+                graph.add_edge(row.u, row.v, weight, row.attrs)
+        except cg.ChronographError as exc:
+            raise Fault("edges", i, type(exc)) from None
+    return graph.commit()
+
+
+@needs_pyarrow
+class RandomTables(ArrowCase):
+    def test_any_table_gives_the_graph_of_its_rows(self) -> None:
+        for seed in range(400):
+            rng = random.Random(seed)
+            directed, multigraph = rng.random() < 0.5, rng.random() < 0.4
+            faulty = rng.random() < 0.4
+            edges, nodes, rows, node_rows = self.tables(rng, directed, multigraph, faulty)
+            chunk = rng.choice([1, 2, 3, 7, 1_000_000])
+            with self.subTest(seed=seed), mock.patch.object(_interop, "_CHUNK", chunk):
+                try:
+                    expected = row_by_row(rows, node_rows, directed, multigraph)
+                except Fault as fault:
+                    title, row, kind = fault.args
+                    kind = {
+                        cg.EdgeExistsError: cg.DuplicateEdgeError,
+                        cg.NodeExistsError: cg.DuplicateNodeError,
+                    }.get(kind, kind)
+                    with self.assertRaisesRegex(kind, rf"^row {row} of the {title}\b"):
+                        cg.from_arrow(edges, nodes, directed=directed, multigraph=multigraph, default_weight=7)
+                    continue
+                found = cg.from_arrow(Stream(edges), nodes, directed=directed, multigraph=multigraph, default_weight=7)
+                self.assertEqual(found.content_digest(), expected.content_digest())
+                self.assertEqual((found.directed, found.multigraph), (directed, multigraph))
+
+    def tables(
+        self, rng: random.Random, directed: bool, multigraph: bool, faulty: bool
+    ) -> tuple[Any, Any, list[Row], list[tuple[Any, dict[str, Any]]]]:
+        """Random tables and their rows; if ``faulty``, some rows may repeat others or have bad cells."""
+        ids = ["a", "b", "c", "日本", "a longer name that no view holds inline"]
+        pairs = [(u, v) for u in ids for v in ids if directed or u <= v]
+        ends = rng.sample(pairs, rng.randrange(len(pairs)))
+        if multigraph or faulty:
+            ends += rng.choices(pairs, k=rng.randrange(6))
+        if not directed:
+            ends = [(v, u) if rng.random() < 0.5 else (u, v) for u, v in ends]
+        weight_type = getattr(pa, rng.choice([*INTEGERS, "null"]))()
+        names = rng.sample(["k", "l", "source_", "ü"], rng.randrange(4))
+        types = {name: random_type(rng) for name in names}
+        if not multigraph and rng.random() < 0.3:
+            types["key"] = random_type(rng)
+        rows: list[Row] = []
+        cells: list[dict[str, Any]] = []
+        u: Any
+        v: Any
+        for u, v in ends:
+            weight: Any = None
+            if rng.random() < 0.8 and not pa.types.is_null(weight_type):
+                weight = number(rng, str(weight_type))
+                weight = weight if faulty else max(weight, 0)
+            if faulty and rng.random() < 0.1:
+                u, v = rng.choice([None, "", u]), rng.choice([None, "", v])
+            key = rng.choice([None, None, "", "0", f"k{len(rows)}"])
+            made = {name: cell(rng, t) for name, t in types.items()}
+            cells.append({name: raw for name, (raw, _) in made.items()})
+            rows.append(Row(u, v, weight, key, {name: x for name, (_, x) in made.items() if x is not None}))
+
+        def ids_of(values: list[Any]) -> Any:
+            type_ = getattr(pa, rng.choice(STRINGS))()
+            return chunked(rng, pa.dictionary(pa.int8(), type_) if rng.random() < 0.3 else type_, values)
+
+        columns = {"source": ids_of([r.u for r in rows]), "target": ids_of([r.v for r in rows])}
+        if not pa.types.is_null(weight_type) or rng.random() < 0.5:
+            columns["weight"] = chunked(rng, weight_type, [r.weight for r in rows])
+        if multigraph:
+            columns["key"] = ids_of([r.key for r in rows])
+        for name, type_ in types.items():
+            columns[name] = chunked(rng, type_, [c[name] for c in cells])
+        shuffled = rng.sample(list(columns), len(columns))
+        edges = pa.table({name: columns[name] for name in shuffled})
+        if rng.random() < 0.4:
+            return edges, None, rows, []
+        listed: list[Any] = rng.sample([*ids, "z", "y"], rng.randrange(6))
+        if faulty and listed and rng.random() < 0.3:
+            listed.insert(rng.randrange(len(listed)), rng.choice([None, "", listed[0]]))
+        types = {name: random_type(rng) for name in rng.sample(["k", "source", "ü"], rng.randrange(3))}
+        node_cells = [{name: cell(rng, t) for name, t in types.items()} for _ in listed]
+        node_rows = [
+            (n, {name: x for name, (_, x) in made.items() if x is not None})
+            for n, made in zip(listed, node_cells, strict=True)
+        ]
+        node_columns = {name: chunked(rng, t, [made[name][0] for made in node_cells]) for name, t in types.items()}
+        return edges, pa.table({**node_columns, "id": ids_of(listed)}), rows, node_rows
+
+
+def typed(value: Any) -> Any:
+    """``value`` in a form that tells 1, 1.0 and True, as well as 0.0 and -0.0, apart."""
+    if isinstance(value, dict):
+        return {key: typed(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [typed(item) for item in value]
+    return type(value).__name__, repr(value)
+
+
+#: The ends of the edges of a triangle.
+ENDS = {"source": ["a", "b", "a"], "target": ["b", "c", "c"]}
+
+
+@needs_pyarrow
+class Import(ArrowCase):
+    def attributes(self, column: Any) -> list[Any]:
+        """The attribute that a column with three rows gives the edges, in the order of its rows."""
+        s = cg.from_arrow(pa.table({**ENDS, "x": column}))
+        attrs = {(u, v): a for u, v, _, a in s.edges(data=True)}
+        return [attrs[ends].get("x", "not set") for ends in zip(ENDS["source"], ENDS["target"], strict=True)]
+
+    def test_types_and_the_values_they_give(self) -> None:
+        none = "not set"
+        cases: list[tuple[Any, list[Any], list[Any]]] = [
+            (pa.null(), [None, None, None], [none, none, none]),
+            (pa.bool_(), [True, None, False], [True, none, False]),
+            (pa.int8(), [-128, None, 127], [-128, none, 127]),
+            (pa.int64(), [-(2**63), None, 2**63 - 1], [-(2**63), none, 2**63 - 1]),
+            (pa.uint8(), [0, None, 255], [0, none, 255]),
+            (pa.uint64(), [0, None, 2**63 - 1], [0, none, 2**63 - 1]),
+            (pa.float16(), [0.5, None, 65504.0], [0.5, none, 65504.0]),
+            (pa.float32(), [0.1, None, -0.0], [0.10000000149011612, none, -0.0]),
+            (pa.float64(), [0.1, None, 1.0], [0.1, none, 1.0]),
+            (pa.string(), ["", None, "日本"], ["", none, "日本"]),
+            (pa.large_string(), ["x", None, "y"], ["x", none, "y"]),
+            (pa.string_view(), ["x", None, "y" * 13], ["x", none, "y" * 13]),
+            (pa.dictionary(pa.int8(), pa.string()), ["x", None, "x"], ["x", none, "x"]),
+            (pa.dictionary(pa.uint32(), pa.float64()), [1.0, None, 0.5], [1.0, none, 0.5]),
+            (pa.list_(pa.int32()), [[1, None], None, []], [[1, None], none, []]),
+            (pa.large_list(pa.string()), [["x"], None, []], [["x"], none, []]),
+            (pa.list_(pa.bool_(), 2), [[True, None], None, [False, True]], [[True, None], none, [False, True]]),
+            (pa.list_view(pa.int8()), [[1, 2], None, [3]], [[1, 2], none, [3]]),
+            (pa.large_list_view(pa.int8()), [[1, 2], None, [3]], [[1, 2], none, [3]]),
+            # A field without a value is left out; an entry of a map is kept.
+            (
+                pa.struct([("a", pa.int8()), ("b", pa.list_(pa.struct([("c", pa.string())])))]),
+                [{"a": 1, "b": [{"c": None}, None]}, None, {}],
+                [{"a": 1, "b": [{}, None]}, none, {}],
+            ),
+            (pa.map_(pa.string(), pa.int8()), [[("k", 1), ("l", None)], None, []], [{"k": 1, "l": None}, none, {}]),
+        ]
+        for type_, values, expected in cases:
+            with self.subTest(type=str(type_)):
+                self.assertEqual(typed(self.attributes(pa.array(values, type_))), typed(expected))
+
+    def test_floats_keep_every_bit(self) -> None:
+        def bits(values: Iterable[float]) -> list[bytes]:
+            return [struct.pack("<d", x) for x in values]
+
+        # NaNs too: a payload stands at the head of the wider fraction.
+        doubles = [NAN, -NAN, 5e-324]
+        self.assertEqual(bits(self.attributes(pa.array(doubles, pa.float64()))), bits(doubles))
+        halves = [None, pa.py_buffer(struct.pack("=3H", 0x7E40, 0x0001, 0xFC00))]
+        found = self.attributes(pa.Array.from_buffers(pa.float16(), 3, halves))
+        self.assertEqual(bits(found), bits([NAN, 2.0**-24, -math.inf]))
+
+    def test_types_that_attributes_cannot_hold(self) -> None:
+        cases = [
+            (pa.date32(), "date32[day] values"),
+            (pa.timestamp("us", "UTC"), "timestamp[us, tz=UTC] values"),
+            (pa.duration("s"), "duration[s] values"),
+            (pa.decimal128(5, 2), "decimal128(5, 2) values"),
+            (pa.binary(), "binary values"),
+            (pa.list_(pa.time32("s")), "time32[s] values"),
+            (pa.struct([("a", pa.struct([("b", pa.large_binary())]))]), "large_binary values"),
+            (pa.dictionary(pa.int8(), pa.binary()), "binary values"),
+            (pa.map_(pa.int32(), pa.string()), "maps with keys of type int32"),
+            (pa.map_(pa.string(), pa.date64()), "date64[ms] values"),
+            (pa.struct([("a", pa.int8()), ("a", pa.int8())]), "structs with two fields 'a'"),
+            (pa.run_end_encoded(pa.int32(), pa.int64()), "run_end_encoded<"),
+            (pa.uuid(), "extension<arrow.uuid> values"),
+        ]
+        for type_, what in cases:
+            for table in ("edges", "nodes"):
+                with self.subTest(type=str(type_), table=table):
+                    refused = pa.table({**ENDS, "id": ["a"] * 3}).append_column("x", pa.nulls(3, type_))
+                    edges, nodes = (refused, None) if table == "edges" else (pa.table(ENDS), refused)
+                    message = f"column 'x' of the {table} holds {what}"
+                    with self.assertRaisesRegex(TypeError, "^" + re.escape(message)):
+                        cg.from_arrow(edges, nodes)
+
+    def test_values_nest_as_deep_as_attributes(self) -> None:
+        for multigraph, deepest in ((False, 32), (True, 30)):
+            type_, value = pa.int8(), 1
+            for level in range(1, deepest + 2):
+                type_ = pa.list_(type_) if level % 2 else pa.struct([("a", type_)])
+                value = [value] if level % 2 else {"a": value}  # type: ignore[assignment]
+                table = pa.table({"source": ["a"], "target": ["b"], "x": pa.array([value], type_)})
+                with self.subTest(multigraph=multigraph, level=level):
+                    if level > deepest:
+                        message = "'x' of the edges holds values that are nested too deeply"
+                        with self.assertRaisesRegex(TypeError, message):
+                            cg.from_arrow(table, multigraph=multigraph)
+                    else:
+                        s = cg.from_arrow(table, multigraph=multigraph)
+                        attrs = s.parallel_edges(data=True)[0][4] if multigraph else s.edges(data=True)[0][3]
+                        self.assertEqual(attrs, {"x": value})
+
+    def test_columns(self) -> None:
+        columns = {"from": ["a", "b"], "to": ["b", "c"], "km": [3, None], "weight": [0.5, 1.5], "key": [None, "k"]}
+        table = pa.table(columns)
+        s = cg.from_arrow(table, source="from", target="to", weight="km", default_weight=2**64 - 1)
+        first, second = ("a", "b", 3, {"weight": 0.5}), ("b", "c", 2**64 - 1, {"key": "k", "weight": 1.5})
+        self.assertEqual(s.edges(data=True), [first, second])
+        s = cg.from_arrow(table.drop(["km"]), source="to", target="from", weight=None)
+        self.assertEqual(s.edges(data=True)[0], ("b", "a", 1, {"weight": 0.5}))
+        m = cg.from_arrow(table, source="from", target="to", weight="km", multigraph=True)
+        self.assertEqual(m.parallel_edges(), [("a", "b", "0", 3), ("b", "c", "k", 1)])
+        m = cg.from_arrow(table, source="from", target="to", weight="km", key=None, multigraph=True)
+        self.assertEqual(m.parallel_edges(data=True)[1], ("b", "c", "0", 1, {"key": "k", "weight": 1.5}))
+        renamed = table.rename_columns(["from", "to", "km", "weight", "line"])
+        m = cg.from_arrow(renamed, source="from", target="to", weight="km", key="line", multigraph=True)
+        self.assertEqual(m.parallel_edges(), [("a", "b", "0", 3), ("b", "c", "k", 1)])
+        nodes = pa.table({"name": ["z", "b"], "id": [1, None]})
+        s = cg.from_arrow(pa.table(ENDS), nodes, id="name")
+        self.assertEqual(s.nodes(data=True), [("a", {}), ("b", {}), ("c", {}), ("z", {"id": 1})])
+
+    def test_columns_that_are_missing_or_named_twice(self) -> None:
+        table = pa.table({**ENDS, "x": [1, 2, 3]})
+        there = "they have 'source', 'target', 'x'"
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({"source": "from"}, f"the edges have no column 'from' (for source); {there}"),
+            ({"target": "to"}, f"the edges have no column 'to' (for target); {there}"),
+            ({"weight": "km"}, f"the edges have no column 'km' (for weight); {there}"),
+            ({"key": "line", "multigraph": True}, f"the edges have no column 'line' (for key); {there}"),
+            ({"nodes": pa.table({})}, "the nodes have no column 'id' (for id); they have none"),
+            ({"key": "x"}, "key names the column of the keys of parallel edges, which need multigraph=True"),
+            ({"source": "target"}, "source and target name the same column, 'target'"),
+            ({"weight": "source"}, "source and weight name the same column, 'source'"),
+            ({"weight": "x", "key": "x", "multigraph": True}, "weight and key name the same column, 'x'"),
+        ]
+        for arguments, message in cases:
+            with self.subTest(arguments=arguments), self.assertRaises(cg.InvalidValueError) as caught:
+                cg.from_arrow(table, **arguments)
+            self.assertEqual(str(caught.exception), message)
+        twice = pa.Table.from_arrays([pa.array(["a"])] * 4, ["source", "target", "x", "x"])
+        with self.assertRaisesRegex(cg.InvalidValueError, "^the edges have two columns 'x'$"):
+            cg.from_arrow(twice)
+
+    def test_columns_of_other_types(self) -> None:
+        for name, column, message in (
+            ("source", [1, 2, 3], "column 'source' of the edges must hold strings, not int64$"),
+            ("target", pa.array([b"b"] * 3), "column 'target' of the edges must hold strings, not binary$"),
+            ("weight", [1.0, 2.0, 3.0], "column 'weight' of the edges must hold integers, not double; weight=None"),
+            ("weight", ["1", "2", "3"], "column 'weight' of the edges must hold integers, not string$"),
+            ("weight", [True, False, True], "column 'weight' of the edges must hold integers, not bool$"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(TypeError, f"^{message}"):
+                cg.from_arrow(pa.table({**ENDS, name: column}))
+        with self.assertRaisesRegex(TypeError, "^column 'key' of the edges must hold strings, not int64$"):
+            cg.from_arrow(pa.table({**ENDS, "key": [1, 2, 3]}), multigraph=True)
+        with self.assertRaisesRegex(TypeError, "^column 'id' of the nodes must hold strings, not int64$"):
+            cg.from_arrow(pa.table(ENDS), pa.table({"id": [1]}))
+        with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: "):
+            cg.from_arrow(pa.chunked_array([[1, 2]]))
+
+    def test_wrong_arguments_cost_a_stream_no_rows(self) -> None:
+        table = pa.table(ENDS)
+        reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+        cases: list[tuple[dict[str, Any], type[Exception], str]] = [
+            ({"source": None}, TypeError, "^source must be a str, not NoneType$"),
+            ({"id": 3}, TypeError, "^id must be a str, not int$"),
+            ({"weight": b"w"}, TypeError, "^weight must be a str, not bytes$"),
+            ({"default_weight": 1.5}, TypeError, "weight must be an int, not float"),
+            ({"default_weight": -1}, cg.InvalidWeightError, "nonnegative"),
+            ({"message": 3}, TypeError, "'int' object is not an instance of 'str'"),
+            ({"timestamp": "now"}, TypeError, "timestamp"),
+        ]
+        for arguments, kind, message in cases:
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(kind, message):
+                cg.from_arrow(reader, **arguments)
+        s = cg.from_arrow(reader, message="day 1", timestamp=86_400)
+        self.assertEqual((s.edge_count, s.message, s.timestamp, s.parent_id), (3, "day 1", 86_400, None))
+        self.assertIsNone(cg.from_arrow(table).timestamp)
+
+    def test_errors_name_the_row_and_the_column(self) -> None:
+        good = {"source": ["a", "b", "c", "d"], "target": ["b", "c", "d", "e"]}
+        offsets = pa.py_buffer(struct.pack("=5i", 0, 1, 2, 3, 5))
+        broken = pa.Array.from_buffers(pa.string(), 4, [None, offsets, pa.py_buffer(b"abc\xc3(")])
+        repeated = pa.MapArray.from_arrays([0, 1, 1, 2, 4], ["k", "k", "k", "k"], [1, 2, 3, 4])
+        lost = pa.DictionaryArray.from_arrays(pa.array([0, 0, 0, 7], pa.int8()), pa.array(["x"]), safe=False)
+        no_id, not_text = (
+            (cg.InvalidNodeIdError, "null is no node identifier"),
+            (cg.InvalidValueError, "the string is not"),
+        )
+        cases: list[tuple[dict[str, Any], dict[str, Any], tuple[type[Exception], str], str]] = [
+            ({"source": ["a", "b", "c", None]}, {}, no_id, "edges, column 'source'"),
+            ({"target": ["b", "c", "d", None]}, {}, no_id, "edges, column 'target'"),
+            (
+                {"target": ["b", "c", "d", ""]},
+                {},
+                (cg.InvalidNodeIdError, "node identifiers must be nonempty"),
+                "edges, column 'target'",
+            ),
+            ({"source": broken}, {}, not_text, "edges, column 'source'"),
+            (
+                {"weight": [1, 0, 2, -3]},
+                {},
+                (cg.InvalidWeightError, "weight must be nonnegative, got -3"),
+                "edges, column 'weight'",
+            ),
+            ({"key": broken}, {"multigraph": True}, not_text, "edges, column 'key'"),
+            (
+                {"x": pa.array([1, 2, 3, 2**63], pa.uint64())},
+                {},
+                (cg.LimitExceededError, "integer attribute values must be between"),
+                "edges, column 'x'",
+            ),
+            ({"x": broken}, {}, not_text, "edges, column 'x'"),
+            ({"x": repeated}, {}, (cg.InvalidValueError, "the map has two entries 'k'"), "edges, column 'x'"),
+            (
+                {"x": lost},
+                {},
+                (cg.InvalidValueError, "the dictionary has no entry with this index"),
+                "edges, column 'x'",
+            ),
+            (
+                {"source": ["a", "b", "c", "a"], "target": ["b", "c", "d", "b"]},
+                {},
+                (cg.DuplicateEdgeError, 'edge ("a", "b") appears more than once'),
+                "edges",
+            ),
+            (
+                {"source": ["a", "b", "c", "b"], "target": ["b", "c", "d", "a"]},
+                {"directed": False},
+                (cg.DuplicateEdgeError, 'edge ("b", "a") appears more than once'),
+                "edges",
+            ),
+            (
+                {"source": ["a"] * 4, "target": ["b"] * 4, "key": ["1", None, None, "1"]},
+                {"multigraph": True},
+                (cg.ParallelEdgeExistsError, 'parallel edge ("a", "b") with key "1" already exists'),
+                "edges",
+            ),
+            ({}, {"nodes": pa.table({"id": ["x", "y", "z", None]})}, no_id, "nodes, column 'id'"),
+            (
+                {},
+                {"nodes": pa.table({"id": ["x", "y", "z", "x"]})},
+                (cg.DuplicateNodeError, 'node "x" appears more than once'),
+                "nodes",
+            ),
+        ]
+        for columns, arguments, (kind, message), place in cases:
+            for chunk in (1, 3, 1_000_000):
+                expected = "^" + re.escape(f"row 3 of the {place}: {message}")
+                with (
+                    self.subTest(expected=expected, chunk=chunk),
+                    mock.patch.object(_interop, "_CHUNK", chunk),
+                    self.assertRaisesRegex(kind, expected),
+                ):
+                    cg.from_arrow(pa.table({**good, **columns}), **arguments)
+        with self.assertRaises(cg.DuplicateEdgeError) as edge:
+            cg.from_arrow(pa.table({"source": ["a", "b"], "target": ["b", "a"]}), directed=False)
+        self.assertEqual(edge.exception.edge, ("b", "a"))
+        with self.assertRaises(cg.DuplicateNodeError) as node:
+            cg.from_arrow(pa.table(ENDS), pa.table({"id": ["x", "x"]}))
+        self.assertEqual(node.exception.node, "x")
+
+    def test_a_stream_is_imported_batch_by_batch(self) -> None:
+        schema = pa.schema([("source", pa.string()), ("target", pa.string())])
+        log: list[Any] = []
+
+        def batches() -> Iterator[Any]:
+            for i in range(5):
+                log.append(f"read {i}")
+                columns = {"source": [f"n{i}", f"n{i}"], "target": [f"n{i + 1}", f"n{i + 2}"]}
+                yield pa.record_batch(columns, schema)
+
+        def add(graph: cg.Graph, first: int, names: Any, parts: Any, weight: int) -> None:
+            log.append((first, [n for n, _ in parts]))
+            native(graph, first, names, parts, weight)
+
+        native = _native._arrow_add_edges
+        with mock.patch.object(_interop, "_CHUNK", 4), mock.patch.object(_arrow, "_arrow_add_edges", add):
+            s = cg.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
+        self.assertEqual((s.node_count, s.edge_count), (7, 10))
+        # The first call adds nothing: it checks the default weight.
+        self.assertEqual(log[:4], [(0, []), "read 0", "read 1", (0, [2, 2])])
+        self.assertEqual(log[4:], ["read 2", "read 3", (4, [2, 2]), "read 4", (8, [2])])
+
+        def failing() -> Iterator[Any]:
+            yield pa.record_batch({"source": ["a"], "target": ["b"]}, schema)
+            raise RuntimeError("the connection is lost")
+
+        with self.assertRaisesRegex(Exception, "the connection is lost"):
+            cg.from_arrow(pa.RecordBatchReader.from_batches(schema, failing()))
+
+    def test_the_order_of_rows_and_columns_does_not_matter(self) -> None:
+        table = pa.table({**ENDS, "x": [1, 2, 3], "weight": [4, 5, 6]})
+        turned = table.take([2, 0, 1]).select(["x", "weight", "target", "source"])
+        self.assertEqual(cg.from_arrow(table).content_digest(), cg.from_arrow(turned).content_digest())
+
+    def test_a_map_entry_without_a_key_is_an_error(self) -> None:
+        # PyArrow refuses to make one, but another library may pass one on.
+        offsets = struct.pack("=3i", 0, 1, 2)
+        keys = _native._ArrowColumn("string", 2, 0, [b"\1", offsets, b"kl"])  # the second is null
+        values = _native._ArrowColumn("string", 2, 0, [None, offsets, b"vw"])
+        node = _native._ArrowColumn("string", 1, 0, [None, offsets[:8], b"a"])
+
+        def attrs_with(entries: int) -> Any:
+            column = _native._ArrowColumn("map", 1, 0, [None, struct.pack("=2i", 0, entries)], [keys, values])
+            graph = cg.Graph()
+            _native._arrow_add_nodes(graph, 5, ["id", "x"], [(1, [node, column])])
+            return graph.node_attrs("a")
+
+        self.assertEqual(attrs_with(1), {"x": {"k": "v"}})
+        with self.assertRaisesRegex(
+            cg.InvalidValueError, "^row 5 of the nodes, column 'x': .* an entry without a key$"
+        ):
+            attrs_with(2)
+
+    def test_broken_buffers_are_errors_and_no_crashes(self) -> None:
+        # What PyArrow hands over is trusted no further than its memory reaches.
+        rng = random.Random(7)
+        kinds = ["null", "bool", *INTEGERS, "float16", "float32", "float64", "string", "large_string", "dictionary"]
+        kinds += ["list", "large_list", "list_view", "large_list_view", "fixed_size_list", "map", "struct", "other"]
+        columns = [_native._ArrowColumn("null", 0, 0, [None])]
+        refused = 0
+        for _ in range(6000):
+            length = rng.choice([0, 1, 1, 2, 3, 8, 9, 2**63, 2**64 - 1])
+            size = min(length, 9)
+
+            def buffer(size: int = size) -> bytes | None:
+                words = [rng.choice([0, 0, 1, 2, 3, 9, 2**31 - 1, 2**32 - 1]) for _ in range(2 * size + 2)]
+                numbers = [
+                    struct.pack(f"={n}I", *words[:n]) for n in (size, size + 1, size + 1, 2 * size, 2 * size + 2)
+                ]
+                return rng.choice([None, None, b"", b"a\xff", rng.randbytes(2 * size), rng.randbytes(8), *numbers])
+
+            buffers = [buffer() for _ in range(rng.randrange(5))]
+            children = rng.choices(columns, k=rng.randrange(3))
+            first, number = rng.choice([0, 0, 3, 2**64 - 1]), rng.choice([0, 0, 1, 2, 2**64 - 1])
+            names = rng.choice([[], ["a"], ["a", "b"]])
+            try:
+                column = _native._ArrowColumn(rng.choice(kinds), length, first, buffers, children, names, number)
+            except cg.InvalidValueError as exc:
+                self.assertIn("malformed Arrow data", str(exc))
+                refused += 1
+                continue
+            columns.append(column)
+            ids = _native._ArrowColumn("string", 1, 0, [None, struct.pack("=2i", 0, 1), b"a"])
+            for used in ([column, ids, None, None], [ids, ids, column, None], [ids, ids, None, None, column]):
+                roles = ["source", "target", "weight", "key", "x"][: len(used)]
+                try:
+                    _native._arrow_add_edges(cg.Graph(), 0, roles, [(1, used)], 1)
+                except cg.ChronographError:
+                    refused += 1
+        self.assertGreater(len(columns), 500)
+        self.assertGreater(refused, 3000)
+
+
+class Shape(NamedTuple):
+    """What the values of an attribute look like: scalars, lists of one shape, or dicts with some."""
+
+    kind: str
+    parts: dict[str, Any]
+
+
+def random_shape(rng: random.Random, depth: int = 0) -> Shape:
+    kind = rng.choice(["bool", "int", "float", "str", "list", "dict"][: 6 if depth < 3 else 4])
+    names = {"list": ["item"], "dict": rng.sample(["a", "b", "é", ""], rng.randrange(4))}.get(kind, [])
+    return Shape(kind, {name: random_shape(rng, depth + 1) for name in names})
+
+
+def random_value(rng: random.Random, shape: Shape) -> Any:
+    if shape.kind == "bool":
+        return rng.random() < 0.5
+    if shape.kind in ("int", "float"):
+        return number(rng, f"{shape.kind}64")
+    if shape.kind == "str":
+        return rng.choice(TEXTS)
+    if shape.kind == "list":
+        item = shape.parts["item"]
+        return [None if rng.random() < 0.2 else random_value(rng, item) for _ in range(rng.randrange(4))]
+    return {name: random_value(rng, part) for name, part in shape.parts.items() if rng.random() < 0.7}
+
+
+def present(value: Any) -> Any:
+    """What PyArrow read from a table, without the nulls in rows and structs."""
+    if isinstance(value, dict):
+        return {key: present(item) for key, item in value.items() if item is not None}
+    return [present(item) for item in value] if isinstance(value, list) else value
+
+
+@needs_pyarrow
+class Export(ArrowCase):
+    def test_random_snapshots_come_back(self) -> None:
+        for seed in range(150):
+            rng = random.Random(seed)
+            s = self.snapshot(rng)
+            limit = rng.choice([200, 2**31 - 1])
+            with self.subTest(seed=seed), mock.patch.object(_arrow, "_LIMIT", limit):
+                tables = cg.to_arrow(s)
+                for table in tables:
+                    table.validate(full=True)
+                rows: list[dict[str, Any]]
+                if s.multigraph:
+                    parallel = s.parallel_edges(data=True)
+                    rows = [{"source": u, "target": v, "key": k, "weight": w, **a} for u, v, k, w, a in parallel]
+                else:
+                    rows = [{"source": u, "target": v, "weight": w, **a} for u, v, w, a in s.edges(data=True)]
+                self.assertEqual(typed(present(tables.edges.to_pylist())), typed(rows))
+                nodes = [{"id": n, **a} for n, a in s.nodes(data=True)]
+                self.assertEqual(typed(present(tables.nodes.to_pylist())), typed(nodes))
+                back = cg.from_arrow(*tables, directed=s.directed, multigraph=s.multigraph)
+                self.assertEqual(back.content_digest(), s.content_digest())
+
+    def snapshot(self, rng: random.Random) -> cg.Snapshot:
+        """A random snapshot whose attributes have one type each."""
+        directed, multigraph = rng.random() < 0.5, rng.random() < 0.5
+        graph = cg.Graph(directed=directed, multigraph=multigraph)
+        ids = rng.sample(["a", "b", "c", "日本", "\0", "n" * 40], rng.randrange(7))
+        names = ["x", "y", "", "ü"]
+        shapes = [{name: random_shape(rng) for name in rng.sample(names, 3)} for _ in range(2)]
+
+        def attrs(shapes: dict[str, Shape]) -> dict[str, Any]:
+            return {name: random_value(rng, shape) for name, shape in shapes.items() if rng.random() < 0.6}
+
+        for n in ids:
+            graph.add_node(n, attrs(shapes[0]))
+        for _ in range(rng.randrange(3 * len(ids) + 1)):
+            u, v = rng.choice(ids), rng.choice(ids)
+            weight = rng.choice([0, 1, 2**64 - 1])
+            if multigraph:
+                graph.add_parallel_edge(u, v, weight, attrs(shapes[1]))
+            elif not graph.has_edge(u, v):
+                graph.add_edge(u, v, weight, attrs(shapes[1]))
+        return graph.commit()
+
+    def test_columns_and_types(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"population": 5, "names": ["A", None], "at": {"lat": 1.5}})
+        g.add_node("b", {"at": {"lat": 2.5, "tags": []}, "hub": True})
+        g.add_edge("b", "a", 2**64 - 1, {"open": "always"})
+        g.add_edge("a", "b", 3)
+        tables = cg.to_arrow(g.commit())
+        self.assertIsInstance(tables, cg.ArrowTables)
+        text, at = pa.string(), pa.struct([("lat", pa.float64()), ("tags", pa.list_(pa.null()))])
+        edges = pa.schema([("source", text), ("target", text), ("weight", pa.uint64()), ("open", text)])
+        self.assertEqual(tables.edges.schema, edges)
+        nodes = [("id", text), ("at", at), ("hub", pa.bool_()), ("names", pa.list_(text)), ("population", pa.int64())]
+        self.assertEqual(tables.nodes.schema, pa.schema(nodes))
+        rows = [("a", "b", 3, None), ("b", "a", 2**64 - 1, "always")]
+        self.assertEqual([tuple(row.values()) for row in tables.edges.to_pylist()], rows)
+        m = cg.from_edges([("a", "b", 4), ("a", "b", 5)], multigraph=True)
+        self.assertEqual(cg.to_arrow(m, source="u", target="v", key="k", weight="w").edges.column_names, list("uvkw"))
+        few = cg.to_arrow(m, id="n", weight=None)
+        self.assertEqual((few.edges.column_names, few.nodes.column_names), (["source", "target", "key"], ["n"]))
+        self.assertEqual(few.edges["key"].to_pylist(), ["0", "1"])
+        empty = cg.to_arrow(cg.Graph().commit())
+        self.assertEqual((empty.edges.num_rows, empty.edges.column_names), (0, ["source", "target", "weight"]))
+        self.assertEqual((empty.nodes.num_rows, empty.nodes.column_names), (0, ["id"]))
+
+    def test_values_without_a_common_type(self) -> None:
+        cases: list[tuple[Any, Any, str]] = [
+            (1, 1.0, 'attribute "x" is float for edge ("b", "c"), but int before'),
+            ("1", 1, 'attribute "x" is int for edge ("b", "c"), but str before'),
+            ([1], [2, True], 'attribute "x"[] is bool for edge ("b", "c"), but int before'),
+            (
+                {"k": {"l": 1}},
+                {"k": {"l": []}},
+                """attribute "x"['k']['l'] is list for edge ("b", "c"), but int before""",
+            ),
+            ({"k": 1}, {"k": None}, """attribute "x"['k'] is None for edge ("b", "c"), which a struct cannot tell"""),
+        ]
+        for first, second, message in cases:
+            s = cg.from_edges([("a", "b", 1, {"x": first}), ("b", "c", 1, {"x": second})])
+            with self.subTest(message=message), self.assertRaisesRegex(cg.InvalidValueError, re.escape(message)):
+                cg.to_arrow(s)
+        m = cg.from_edges([("a", "b", 1, {"x": 1}), ("a", "b", 1, {"x": "1"})], multigraph=True)
+        message = 'is str for parallel edge ("a", "b", "1"), but int before'
+        with self.assertRaisesRegex(cg.InvalidValueError, re.escape(message)):
+            cg.to_arrow(m)
+
+    def test_names_that_occur_twice(self) -> None:
+        s = cg.from_edges([("a", "b", 1, {"weight": 1.5})])
+        with self.assertRaisesRegex(cg.InvalidValueError, 'attribute "weight" has the name of another column'):
+            cg.to_arrow(s)
+        self.assertEqual(cg.to_arrow(s, weight="w").edges.column_names, ["source", "target", "w", "weight"])
+        self.assertEqual(cg.to_arrow(s, weight=None).edges.column_names, ["source", "target", "weight"])
+        with self.assertRaisesRegex(cg.InvalidValueError, "^source and target name the same column, 'x'$"):
+            cg.to_arrow(s, source="x", target="x")
+        cases: list[dict[str, Any]] = [{"key": None}, {"id": None}, {"source": 3}]
+        for arguments in cases:
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(TypeError, "must be a str"):
+                cg.to_arrow(s, **arguments)
+
+    def test_an_array_ends_where_its_offsets_would_overflow(self) -> None:
+        texts = ["x" * n for n in (5, 5, 1, 9, 10, 0, 3)]
+        s = cg.from_edges([(f"n{i}", "z", 1, {"text": t, "list": [t] * (i % 3)}) for i, t in enumerate(texts)])
+        message = 'a value of column "list" has 11 bytes or items'
+        with mock.patch.object(_arrow, "_LIMIT", 10), self.assertRaisesRegex(cg.LimitExceededError, message):
+            cg.to_arrow(s)
+        with mock.patch.object(_arrow, "_LIMIT", 12):
+            table = cg.to_arrow(s).edges
+        self.assertEqual([len(c) for c in table["text"].chunks], [3, 1, 2, 1])
+        self.assertEqual(table["text"].to_pylist(), texts)
+        self.assertEqual(cg.from_arrow(table).content_digest(), s.content_digest())
+
+    def test_a_table_of_almost_only_nulls_is_refused(self) -> None:
+        # A column for each of 40,000 attributes and as many rows: 1.6 billion cells.
+        g = cg.Graph()
+        g.add_nodes([f"n{i}" for i in range(40_000)])
+        g.set_node_attributes({f"n{i}": {f"only here {i}": i} for i in range(40_000)})
+        with self.assertRaisesRegex(cg.LimitExceededError, "1600000000 cells for 40000 values"):
+            cg.to_arrow(g.commit())
+
+
+@unittest.skipUnless(has("polars") or REQUIRE_ARROW, "polars is not installed")
+class Polars(unittest.TestCase):
+    def test_frames(self) -> None:
+        import polars as pl
+
+        long = "a name that no view holds inline"
+        frame = pl.DataFrame(
+            {
+                "source": pl.Series(["a", "b", "a"], dtype=pl.Categorical),
+                "target": pl.Series(["b", "c", "c"], dtype=pl.Enum(["b", "c"])),
+                "weight": pl.Series([1, None, 3], dtype=pl.UInt16),
+                "line": ["Nozomi", None, long],
+                "stops": [["x", "y"], [], None],
+                "at": [{"lat": 0.5, "lon": None}, None, {"lat": 1.5, "lon": 2}],
+                "pair": pl.Series([[1, 2], None, [3, 4]], dtype=pl.Array(pl.Int8, 2)),
+            }
+        )
+        expected = [
+            ("a", "b", 1, {"at": {"lat": 0.5}, "line": "Nozomi", "pair": [1, 2], "stops": ["x", "y"]}),
+            ("a", "c", 3, {"at": {"lat": 1.5, "lon": 2}, "line": long, "pair": [3, 4]}),
+            ("b", "c", 1, {"stops": []}),
+        ]
+        s = cg.from_arrow(frame)
+        self.assertEqual(s.edges(data=True), expected)
+        self.assertEqual(cg.from_arrow(frame[1:]).edges(data=True), expected[1:])
+        chunks = pl.concat([frame[:2], frame[2:]], rechunk=False)
+        self.assertEqual(cg.from_arrow(chunks).edges(data=True), expected)
+        tables = cg.to_arrow(s)
+        back = cg.from_arrow(pl.DataFrame(tables.edges), pl.DataFrame(tables.nodes))
+        self.assertEqual(back.content_digest(), s.content_digest())
+
+    def test_frames_that_are_refused(self) -> None:
+        import polars as pl
+
+        ends = {"source": ["a"], "target": ["b"]}
+        lazy: Any = pl.LazyFrame(ends)
+        with self.assertRaisesRegex(TypeError, "^edges must be an Arrow table or a data frame .*, not LazyFrame$"):
+            cg.from_arrow(lazy)
+        with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: "):
+            cg.from_arrow(pl.DataFrame({**ends, "x": pl.Series([1], dtype=pl.Int128)}))
+        with self.assertRaisesRegex(TypeError, r"^column 'x' of the edges holds date32\[day\] values"):
+            cg.from_arrow(pl.DataFrame(ends).with_columns(x=pl.date(2026, 1, 1)))
+
+
+@unittest.skipUnless(has("pandas") or REQUIRE_ARROW, "pandas is not installed")
+class Pandas(unittest.TestCase):
+    def test_frames(self) -> None:
+        import pandas as pd
+
+        frame = pd.DataFrame(
+            {
+                "source": pd.Categorical(["a", "b", "a"]),
+                "target": ["b", "c", "c"],
+                "weight": pd.array([1, None, 3], dtype="Int64"),
+                "km": [0.5, math.nan, 2.0],
+                "stops": [["x", "y"], [], None],
+                "open": [True, False, True],
+            }
+        )
+        expected = [
+            ("a", "b", 1, {"km": 0.5, "open": True, "stops": ["x", "y"]}),
+            ("a", "c", 3, {"km": 2.0, "open": True}),
+            ("b", "c", 1, {"open": False, "stops": []}),
+        ]
+        s = cg.from_arrow(frame)
+        self.assertEqual(s.edges(data=True), expected)
+        edges, nodes = (table.to_pandas() for table in cg.to_arrow(s))
+        self.assertEqual(cg.from_arrow(edges, nodes).content_digest(), s.content_digest())
+        with self.assertRaisesRegex(TypeError, "^column 'weight' of the edges .*those of its type Int64"):
+            cg.from_arrow(frame.assign(weight=[1, None, 3]))
+        with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: "):
+            cg.from_arrow(frame.assign(mixed=["x", 1, 2]))
+
+    def test_an_index_is_a_column_if_it_has_a_name(self) -> None:
+        import pandas as pd
+
+        frame = pd.DataFrame({"source": ["a", "b", "a", "a"], "target": ["b", "c", "b", "c"], "weight": [1, 2, 3, 4]})
+        chosen = frame.iloc[[3, 0, 1]]  # with the index 3, 0, 1, which has no name
+        self.assertEqual(
+            cg.from_arrow(chosen).edges(data=True), [("a", "b", 1, {}), ("a", "c", 4, {}), ("b", "c", 2, {})]
+        )
+        total = cg.from_arrow(frame.groupby(["source", "target"]).sum())
+        self.assertEqual(total.edges(data=True), [("a", "b", 4, {}), ("a", "c", 4, {}), ("b", "c", 2, {})])
+        nodes = pd.DataFrame({"size": [1, 2]}, index=pd.Index(["a", "z"], name="id"))
+        s = cg.from_arrow(frame[:1], nodes)
+        self.assertEqual(s.nodes(data=True), [("a", {"size": 1}), ("b", {}), ("z", {"size": 2})])
+
+
+class WithoutPyArrow(unittest.TestCase):
+    """What the functions say where PyArrow is not installed."""
+
+    def test_the_error_names_the_package(self) -> None:
+        class Table:
+            def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+                raise AssertionError("nobody can read this")
+
+        s = cg.from_edges([("a", "b")])
+        workspace: Any = s.branch()
+        with mock.patch.dict(sys.modules, {"pyarrow": None}):  # importing it fails
+            with self.assertRaisesRegex(ImportError, r"^from_arrow requires pyarrow \(pip install pyarrow\)$"):
+                cg.from_arrow(Table())
+            with self.assertRaisesRegex(ImportError, r"^to_arrow requires pyarrow \(pip install pyarrow\)$"):
+                cg.to_arrow(s)
+            # Whatever is wrong with the arguments is said first.
+            wrong: list[tuple[Any, Any, str]] = [
+                ([("a", "b")], None, "^edges must be an Arrow table .*, not list$"),
+                (None, None, "^edges must be an Arrow table .*, not NoneType$"),
+                (Table(), {"id": ["a"]}, "^nodes must be an Arrow table .*, not dict$"),
+            ]
+            for edges, nodes, message in wrong:
+                with self.subTest(message=message), self.assertRaisesRegex(TypeError, message):
+                    cg.from_arrow(edges, nodes)
+            with self.assertRaisesRegex(cg.InvalidValueError, "need multigraph=True$"):
+                cg.from_arrow(Table(), key="line")
+            with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):
+                cg.to_arrow(workspace)
+        old = mock.patch.dict(sys.modules, {"pyarrow": mock.Mock(__version__="17.0.0")})
+        with old, self.assertRaisesRegex(ImportError, "^to_arrow requires pyarrow 18 or newer, not 17.0.0$"):
+            cg.to_arrow(s)
+
+
+if __name__ == "__main__":
+    unittest.main()
