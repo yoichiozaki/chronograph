@@ -90,9 +90,10 @@ the predicate IRI, a space and the graph name's node ID, for example
 `http://example.org/p http://example.org/g` (`rdf.edge_key(p, g)`). IRIs contain no spaces, so
 keys split unambiguously, and a release of a dataset is still one commit with one diff.
 `rdf.triples(s, graph)` (Rust `RdfView::graph`) reads one graph and `rdf.graphs(s)` lists the
-named graphs, which is what SPARQL's `GRAPH` and `FROM NAMED` need. Graph names are only part of
-keys, never nodes, unless they also occur in triples. A dataset is a set of quads, so an empty
-named graph is not represented (as in N-Quads).
+named graphs, which is what SPARQL's `GRAPH` and `FROM NAMED` need; Datalog rules read every graph
+through [`quad(S, P, O, G)`](datalog.md#snapshot-relations). Graph names are only part of keys, never
+nodes, unless they also occur in triples. A dataset is a set of quads, so an empty named graph is
+not represented (as in N-Quads).
 
 **Annotations and edge attributes.** RDF 1.2 annotations describe a triple through a reifier:
 `:s :p :o {| :source "A" |}` is `:s :p :o` plus `_:r rdf:reifies <<( :s :p :o )>>` and

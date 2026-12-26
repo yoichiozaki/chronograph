@@ -284,10 +284,13 @@ fn random_histories_match_fresh_validation() {
                 }
             }
             let snap = commit(&snapshots[parent], &model, &format!("{history}.{step}"));
+            let changed =
+                |from: &BTreeSet<Triple>| from.symmetric_difference(&model).count() as u64;
             let mut next = Vec::new();
             for v in &validators[parent] {
                 let moved = v.at(&snap).expect("at");
                 check_equal_to_fresh(&moved, &format!("history {history} step {step}"));
+                assert_eq!(moved.stats().changed_triples, changed(&models[parent]));
                 match moved.mode() {
                     UpdateMode::Incremental => incremental += 1,
                     UpdateMode::Rebuild => {
@@ -306,6 +309,7 @@ fn random_histories_match_fresh_validation() {
                 &jumped,
                 &format!("history {history} step {step} from the root"),
             );
+            assert_eq!(jumped.stats().changed_triples, changed(&models[0]));
             versions += 1;
             models.push(model);
             snapshots.push(snap);

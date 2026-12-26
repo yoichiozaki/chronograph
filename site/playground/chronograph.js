@@ -11,7 +11,8 @@
 // are shorthands. Integers outside Number.MAX_SAFE_INTEGER come back as BigInt and may be
 // passed as BigInt; NaN, infinities and -0 round-trip as numbers; integral numbers are sent as
 // the exact integers they hold unless wrapped with `float(x)`, and the integral floats of change
-// sets come back wrapped, so a diff replays exactly. Failures throw ChronographError.
+// sets, Datalog facts and standing queries come back wrapped, so a diff replays exactly and a fact
+// can be looked up and explained. Failures throw ChronographError.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -47,9 +48,9 @@ function floatTag(x) {
 }
 
 /** A number to send as a float even when its value is integral (JavaScript has one number
- * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. Change sets and
- * conflicts return their integral float values as Float64 too, so that they replay unchanged;
- * `valueOf()` makes it usable in arithmetic. */
+ * type, so integral numbers are sent as integers): `float(1)` is the float `1.0`. Change sets,
+ * conflicts, Datalog facts and standing queries return their integral float values as Float64 too,
+ * so that they can be sent back unchanged; `valueOf()` makes it usable in arithmetic. */
 export class Float64 {
   constructor(value) {
     this.value = Number(value);

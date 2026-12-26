@@ -5,9 +5,9 @@
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
 use chronograph_core::{Snapshot, Value};
 
-use crate::api::{policy, query_error, table};
+use crate::api::{policy, query_error};
 use crate::args::Args;
-use crate::convert::{ApiError, read_int, read_params, uint, value_json};
+use crate::convert::{ApiError, read_int, read_params, typed_value_json, uint};
 use crate::json::{Json, obj};
 
 /// The `standing_query` kind of `index`: `query`, `params` (optional), `policy`
@@ -63,16 +63,23 @@ pub(crate) fn summary(handle: u64, q: &StandingQuery) -> Json {
     ])
 }
 
-/// `index_read` on a standing query: its result, `{columns, rows}` like `query`.
+/// `index_read` on a standing query: its result, `{columns, rows}` like `query`, in the encoding
+/// of its change feeds.
 pub(crate) fn read(q: &StandingQuery) -> Json {
     let result = q.result();
-    Json::Obj(table(result.columns, &result.rows))
+    let columns = result.columns.into_iter().map(Json::Str).collect();
+    obj([
+        ("columns", Json::Arr(columns)),
+        ("rows", rows(&result.rows)),
+    ])
 }
 
+/// Rows whose values keep their type through JavaScript: a feed may replace the integer `1` by the
+/// float `1.0`, and applying it to the rows read before must find the row to remove.
 fn rows(rows: &[Vec<Value>]) -> Json {
     Json::Arr(
         rows.iter()
-            .map(|row| Json::Arr(row.iter().map(value_json).collect()))
+            .map(|row| Json::Arr(row.iter().map(typed_value_json).collect()))
             .collect(),
     )
 }
@@ -201,6 +208,46 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].at("added").to_text(), r#"[["c",4]]"#);
         assert_eq!(steps[1].at("added").to_text(), "[]");
+    }
+
+    #[test]
+    fn rows_and_feeds_keep_the_type_of_their_numbers() {
+        let mut s = Session::new();
+        let one = r#"{"$float":"0x3ff0000000000000"}"#;
+        ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"create","edits":[{{"op":"add_node","id":"a","attrs":{{"x":1,"l":[1,{one}]}}}}]}}"#
+            ),
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":1,"kind":"standing_query","query":"MATCH (n) RETURN n.x, n.l"}"#,
+        );
+        ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"commit","parent":1,"edits":[{{"op":"set_node_attr","id":"a","key":"x","value":{one}}}]}}"#
+            ),
+        );
+        ok(&mut s, r#"{"op":"index_at","index":2,"snapshot":3}"#);
+        let (before, after) = (format!("[[1,[1,{one}]]]"), format!("[[{one},[1,{one}]]]"));
+        for (index, rows) in [(2, &before), (4, &after)] {
+            let read = ok(&mut s, &format!(r#"{{"op":"index_read","index":{index}}}"#));
+            assert_eq!(read.at("rows").to_text(), *rows);
+        }
+        let feed = ok(&mut s, r#"{"op":"standing_changes","index":2,"other":4}"#);
+        let line = ok(
+            &mut s,
+            r#"{"op":"standing_timeline","index":2,"snapshots":[3]}"#,
+        );
+        let Json::Arr(line) = line else {
+            panic!("a timeline is an array")
+        };
+        for feed in [&feed, &line[0]] {
+            assert_eq!(feed.at("removed").to_text(), before);
+            assert_eq!(feed.at("added").to_text(), after);
+        }
     }
 
     #[test]

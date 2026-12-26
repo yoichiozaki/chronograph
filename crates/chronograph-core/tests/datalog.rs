@@ -7,9 +7,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use chronograph_core::datalog::{Datalog, DatalogOptions, Step, StepKind, Term};
-use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms};
+use chronograph_core::{
+    BigInt, Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms,
+};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 
@@ -142,7 +145,7 @@ fn key(r: &str, arity: usize) -> String {
     format!("{r}/{arity}")
 }
 
-/// The snapshot relations the random programs read, through the public snapshot API.
+/// The snapshot relations, through the public snapshot API.
 fn snapshot_db(s: &Snapshot) -> Db {
     let mut db = Db::new();
     let mut add = |r: &str, t: Vec<Term>| {
@@ -176,14 +179,40 @@ fn snapshot_db(s: &Snapshot) -> Db {
             add("label", vec![Term::from(n.clone()), Term::from(l)]);
         }
     }
-    for (u, v, w) in s.edges() {
-        let mut both = vec![(u.clone(), v.clone())];
-        if !s.is_directed() && u != v {
-            both.push((v.clone(), u.clone()));
+    let both = |u: &Arc<str>, v: &Arc<str>| {
+        let (u, v) = (Term::from(u.clone()), Term::from(v.clone()));
+        if s.is_directed() || u == v {
+            vec![[u, v]]
+        } else {
+            vec![[u.clone(), v.clone()], [v, u]]
         }
-        for (a, b) in both {
-            add("edge", vec![Term::from(a.clone()), Term::from(b.clone())]);
-            add("edge", vec![Term::from(a), Term::from(b), Term::from(w)]);
+    };
+    for (u, v, w) in s.edges() {
+        for [a, b] in both(&u, &v) {
+            add("edge", vec![a.clone(), b.clone()]);
+            add("edge", vec![a.clone(), b.clone(), Term::from(w)]);
+            for (k, x) in s.edge_attrs(&u, &v).unwrap().iter() {
+                let (k, x) = (Term::from(k.clone()), Term::from_value(x).unwrap());
+                add("eattr", vec![a.clone(), b.clone(), k, x]);
+            }
+        }
+    }
+    if s.is_multigraph() {
+        for e in s.parallel_edges().unwrap() {
+            let k = Term::from(e.key.clone());
+            for [a, b] in both(&e.u, &e.v) {
+                add("pedge", vec![a.clone(), b.clone(), k.clone()]);
+                let w = Term::from(e.weight);
+                add("pedge", vec![a.clone(), b.clone(), k.clone(), w]);
+                add("triple", vec![a.clone(), k.clone(), b.clone()]);
+                let named = e.key.split_once(' ').filter(|(_, name)| !name.is_empty());
+                let (p, name) = named.unwrap_or((&*e.key, ""));
+                add("quad", vec![a.clone(), p.into(), b.clone(), name.into()]);
+                for (name, x) in e.attrs.iter() {
+                    let (name, x) = (Term::from(name.clone()), Term::from_value(x).unwrap());
+                    add("pattr", vec![a.clone(), b.clone(), k.clone(), name, x]);
+                }
+            }
         }
     }
     db
@@ -278,15 +307,15 @@ fn aggregate(db: &Db, f: Agg, e: &Option<E>, body: &[L], env: &Env) -> Option<Te
     match f {
         Agg::Count => Some(Term::Int(assignments.len() as i128)),
         Agg::Sum => {
-            let mut s: i128 = 0;
+            let mut s = BigInt::zero();
             for a in &assignments {
                 let m: Env = a.iter().cloned().collect();
                 match eval_expr(e.as_ref().unwrap(), &m)? {
-                    Term::Int(x) => s = s.checked_add(x)?,
+                    Term::Int(x) => s = &s + &BigInt::from(x),
                     _ => return None,
                 }
             }
-            Some(Term::Int(s))
+            s.to_i128().map(Term::Int)
         }
         Agg::Min | Agg::Max => {
             let mut vals = Vec::new();
@@ -398,6 +427,30 @@ fn oracle(p: &Prog, s: &Snapshot) -> Db {
         }
     }
     db
+}
+
+/// How many facts of the snapshot relations the program reads differ between two versions.
+fn changed_inputs(p: &Prog, old: &Db, new: &Db) -> u64 {
+    fn reads(body: &[L], out: &mut BTreeSet<String>) {
+        for lit in body {
+            match lit {
+                L::Pos(r, args) | L::Neg(r, args) => {
+                    out.insert(key(r, args.len()));
+                }
+                L::Agg(_, _, _, inner) => reads(inner, out),
+                L::Cmp(..) => {}
+            }
+        }
+    }
+    let mut relations = BTreeSet::new();
+    p.clauses
+        .iter()
+        .for_each(|c| reads(&c.body, &mut relations));
+    let facts = |db: &Db, r: &String| db.get(r).cloned().unwrap_or_default();
+    relations
+        .iter()
+        .map(|r| facts(old, r).symmetric_difference(&facts(new, r)).count() as u64)
+        .sum()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -554,9 +607,13 @@ fn gen2(
             let agg = rng.below(7);
             let (f, e, body) = match agg {
                 0 => (Agg::Count, None, vec![pos("edge", vec![v("X"), A::W])]),
+                // An aggregated expression that starts with a parenthesis.
                 1 => (
                     Agg::Sum,
-                    Some(ev("W")),
+                    Some(E::Mul(
+                        Box::new(E::Add(Box::new(ev("W")), Box::new(ei(1)))),
+                        Box::new(ei(2)),
+                    )),
                     vec![pos("edge", vec![v("X"), A::W, v("W")])],
                 ),
                 2 => (
@@ -811,12 +868,16 @@ fn expected(db: &Db, p: &Prog) -> BTreeMap<String, Vec<Vec<Term>>> {
         .collect()
 }
 
-/// Every step is a fact that holds; every rule step is an instance of its clause whose
-/// premises are the facts of the body's positive atoms, whose negated atoms are absent and
-/// whose comparisons and aggregates hold; the premises form an acyclic graph.
+/// Every step is a fact that holds, listed once; every rule step is an instance of its clause
+/// whose premises, all listed after it, are the facts of the body's positive atoms, whose negated
+/// atoms are absent and whose comparisons and aggregates hold.
 fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
-    let snapshot_rels = ["node", "edge", "attr", "label"];
+    let snapshot_rels = ["node", "edge", "attr", "label", "quad"];
+    let mut facts = BTreeSet::new();
     for (i, st) in steps.iter().enumerate() {
+        if !facts.insert((&*st.relation, &st.tuple)) {
+            return Err(format!("step {i} repeats a fact"));
+        }
         let k = key(&st.relation, st.tuple.len());
         if !db.get(&k).is_some_and(|s| s.contains(&st.tuple)) {
             return Err(format!("step {i} ({k} {:?}) does not hold", st.tuple));
@@ -859,6 +920,11 @@ fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
                                 return Err(format!("step {i}: missing premise"));
                             };
                             k += 1;
+                            if pi <= i {
+                                return Err(format!(
+                                    "step {i}: premise {pi} is not listed after it"
+                                ));
+                            }
                             let prem = &steps[pi];
                             let mut e = env.clone();
                             if prem.relation.as_ref() != r
@@ -900,36 +966,6 @@ fn check_explanation(p: &Prog, db: &Db, steps: &[Step]) -> Result<(), String> {
                 }
             }
             other => return Err(format!("unexpected step kind {other:?}")),
-        }
-    }
-    // Acyclic: a depth-first search over premise edges finds no back edge.
-    let mut state = vec![0u8; steps.len()];
-    for root in 0..steps.len() {
-        if state[root] != 0 {
-            continue;
-        }
-        let mut stack = vec![(root, 0usize)];
-        state[root] = 1;
-        while let Some(&mut (n, ref mut next)) = stack.last_mut() {
-            let prem = match &steps[n].kind {
-                StepKind::Rule { premises, .. } => premises.clone(),
-                _ => Vec::new(),
-            };
-            if *next < prem.len() {
-                let m = prem[*next];
-                *next += 1;
-                match state[m] {
-                    0 => {
-                        state[m] = 1;
-                        stack.push((m, 0));
-                    }
-                    1 => return Err(format!("the derivation is cyclic through step {m}")),
-                    _ => {}
-                }
-            } else {
-                state[n] = 2;
-                stack.pop();
-            }
         }
     }
     Ok(())
@@ -1090,18 +1126,25 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 let s = ws.commit("step");
                 let fresh = build(&s, UpdatePolicy::Dynamic)?;
                 let db = check(&s, &fresh, "fresh evaluation")?;
-                let (_, pd, pc) = &versions[current];
+                let (parent, pd, pc) = &versions[current];
                 let d = pd.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let c = pc.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let jump = root_dynamic.at(&s).map_err(|e| ctx(&e.to_string()))?;
-                for (label, idx) in [
-                    ("dynamic update", &d),
-                    ("conservative update", &c),
-                    ("jump from the root", &jump),
+                let inputs = snapshot_db(&s);
+                for (label, from, idx) in [
+                    ("dynamic update", parent, &d),
+                    ("conservative update", parent, &c),
+                    ("jump from the root", &root, &jump),
                 ] {
                     check(&s, idx, label)?;
                     if idx.mode() == UpdateMode::Rebuild && idx.stats().reason.is_none() {
                         return Err(ctx(&format!("{label}: a rebuild without a reason")));
+                    }
+                    let want = changed_inputs(&p, &snapshot_db(from), &inputs);
+                    let got = idx.stats().changed_facts;
+                    if got != want {
+                        let what = format!("{label}: {got} changed facts instead of {want}");
+                        return Err(ctx(&what));
                     }
                 }
                 check_explanations(&d, &p, &db, &mut rng).map_err(|e| ctx(&e))?;
@@ -1611,6 +1654,118 @@ fn snapshot_relations_follow_the_documented_mapping() {
     assert_eq!((sd.count("pe").unwrap(), sd.count("tr").unwrap()), (0, 0));
 }
 
+/// The key of a parallel edge is a predicate and the name of a graph, or a predicate alone. A program
+/// that has a relation `quad` of its own keeps it; every other name of the snapshot's is reserved.
+#[test]
+fn quads_split_keys_unless_the_program_defines_the_relation() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["s", "o"]).unwrap();
+    for key in ["p", "p ", "p g", "p g h"] {
+        g.add_parallel_edge("s", "o", Some(key), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+    }
+    let s = g.commit("");
+    let quads = |program: &str| dynamic(&s, program).relation("q").unwrap();
+    let t = |x: &[&str]| x.iter().map(|s| Term::from(*s)).collect::<Vec<Term>>();
+    assert_eq!(
+        quads("q(S, P, O, G) :- quad(S, P, O, G)."),
+        [
+            t(&["s", "p", "o", ""]),
+            t(&["s", "p", "o", "g"]),
+            t(&["s", "p", "o", "g h"]),
+            t(&["s", "p ", "o", ""]),
+        ]
+    );
+    let own = "quad(\"a\", \"b\", \"c\", \"d\"). q(X) :- quad(X, _, _, _).";
+    assert_eq!(quads(own), [t(&["a"])]);
+    assert_eq!(
+        quads("quad(X) :- node(X). q(X) :- quad(X)."),
+        [t(&["o"]), t(&["s"])]
+    );
+    let (message, position) = syntax_error("q(S) :- quad(S, _, _).");
+    assert_eq!((message.as_str(), position), ("quad takes 4 arguments", 8));
+}
+
+/// Closures, sizes and gaps within each named graph equal the naive evaluator's at every version of
+/// random multigraph histories, explanations included.
+#[test]
+fn per_graph_results_match_the_naive_evaluator_along_histories() {
+    let quad = |args: [A; 4]| pos("quad", args.to_vec());
+    let k = || A::C(Term::from("k"));
+    let (x, y, z, g) = (|| v("X"), || v("Y"), || v("Z"), || v("G"));
+    let any = || quad([A::W, A::W, A::W, g()]);
+    let p = Prog {
+        clauses: vec![
+            rule(
+                "all",
+                vec![x(), v("P"), y(), g()],
+                vec![quad([x(), v("P"), y(), g()])],
+            ),
+            rule(
+                "near",
+                vec![g(), x(), y()],
+                vec![quad([x(), k(), y(), g()])],
+            ),
+            rule(
+                "near",
+                vec![g(), x(), z()],
+                vec![pos("near", vec![g(), x(), y()]), quad([y(), k(), z(), g()])],
+            ),
+            rule(
+                "size",
+                vec![g(), v("N")],
+                vec![any(), L::Agg("N".into(), Agg::Count, None, vec![any()])],
+            ),
+            rule(
+                "gap",
+                vec![g(), x(), y()],
+                vec![
+                    pos("near", vec![g(), x(), y()]),
+                    L::Neg("quad".into(), vec![x(), A::W, y(), g()]),
+                ],
+            ),
+        ],
+        strata: vec![vec![0], vec![1, 2], vec![3], vec![4]],
+        defined: [("all", 4), ("near", 3), ("size", 2), ("gap", 3)]
+            .map(|(r, n)| (r.to_string(), n))
+            .into(),
+    };
+    let text = render(&p);
+    let mut largest = 0;
+    for seed in 1..=8u64 {
+        let mut rng = Rng(seed * 7919);
+        let mut g = Graph::new_multi(seed % 2 == 0);
+        for i in 0..4 {
+            g.add_node(&format!("n{i}")).unwrap();
+        }
+        let mut d = dynamic(&g.commit(""), &text);
+        for step in 0..60 {
+            for _ in 0..1 + rng.below(3) {
+                edit_anything(&mut g, &mut rng);
+            }
+            let s = g.commit("");
+            d = d.at(&s).unwrap();
+            assert_eq!(d.mode(), UpdateMode::Incremental);
+            let db = oracle(&p, &s);
+            for index in [&d, &dynamic(&s, &text)] {
+                assert_eq!(
+                    relations(index, &p),
+                    expected(&db, &p),
+                    "seed {seed}, step {step}"
+                );
+                check_explanations(index, &p, &db, &mut rng).unwrap();
+            }
+            // One fact for every parallel edge (and orientation).
+            assert_eq!(
+                d.count("all").unwrap(),
+                db.get(&key("triple", 3)).map_or(0, |t| t.len())
+            );
+            largest = largest.max(d.count("gap").unwrap());
+        }
+    }
+    assert!(largest > 3, "{largest} gaps");
+}
+
 fn syntax_error(program: &str) -> (String, usize) {
     let mut g = Graph::directed();
     g.add_node("a").unwrap();
@@ -1624,7 +1779,7 @@ fn syntax_error(program: &str) -> (String, usize) {
 #[test]
 fn programs_are_checked_with_positions() {
     // (program, the text the error points at, a phrase of the message)
-    let cases: [(&str, &str, &str); 14] = [
+    let cases: [(&str, &str, &str); 15] = [
         ("p(X, Y) :- node(X).", "Y)", "variable Y of the head"),
         (
             "p(X) :- node(X), !q(Y).\nq(X) :- node(X).",
@@ -1657,6 +1812,11 @@ fn programs_are_checked_with_positions() {
         ("p(X).", "X)", "only constants"),
         ("p(X) :- node(X), Y = frob(X).", "frob", "unknown function"),
         (
+            "p(X, N) :- node(X), N = count (X) : { edge(X, _) }.",
+            "(X) : {",
+            "expected ':' before the aggregate's body",
+        ),
+        (
             "p(X, N) :- node(X), N = count : { edge(X, Z), M = count : { node(Z) } }.",
             "M = count",
             "nested",
@@ -1686,6 +1846,97 @@ fn programs_are_checked_with_positions() {
             .0
             .contains("2 or 3 arguments")
     );
+}
+
+/// Runs `f` with the stack of the WebAssembly build, 1 MB (here without optimization).
+fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(f);
+    thread.unwrap().join().unwrap();
+}
+
+#[test]
+fn deep_nesting_is_refused_whatever_its_form() {
+    on_a_small_stack(|| {
+        let mut g = Graph::directed();
+        g.add_node("a").unwrap();
+        let s = g.commit("");
+        let program = |expr: &str| format!("p(Y) :- node(N), X = 7, Y = {expr}.");
+        let start = program("").len() - 1;
+        // What opens some levels, how many, and what closes them. Each is worth 7 at 128 levels.
+        for (open, levels, close) in [
+            ("(", 1, ")"),
+            ("-", 1, ""),
+            ("to_int(", 1, ")"),
+            ("(X - 1 * ", 1, ")"),
+            ("-(", 2, ")"),
+            ("to_int(7 * X - (6 * ", 2, "))"),
+        ] {
+            let nest = |n: usize| program(&format!("{}X{}", open.repeat(n), close.repeat(n)));
+            let most = 128 / levels;
+            let d = dynamic(&s, &nest(most));
+            let seven = vec![Term::Int(7)];
+            assert_eq!(d.relation("p").unwrap(), vec![seven.clone()], "{open}");
+            assert_eq!(d.explain("p", &seven).unwrap().unwrap().len(), 2, "{open}");
+            for n in [most + 1, 20_000] {
+                let (message, position) = syntax_error(&nest(n));
+                assert_eq!(message, "nested more than 128 levels deep", "{open}");
+                assert_eq!(position, start + most * open.len(), "{open}");
+            }
+        }
+        let aggregates = format!("p(N) :- {}node(X)", "N = count : { ".repeat(20_000));
+        let (message, position) = syntax_error(&aggregates);
+        assert_eq!(message, "aggregates cannot be nested");
+        assert_eq!(position, "p(N) :- N = count : { ".len());
+    });
+}
+
+#[test]
+fn chains_of_any_length_are_evaluated_or_refused() {
+    on_a_small_stack(|| {
+        const N: usize = 100_000;
+        let mut g = Graph::directed();
+        g.add_node("a").unwrap();
+        let s = g.commit("");
+        g.add_node("b").unwrap();
+        let t = g.commit("");
+        let chain = |x: &str, by: &str| vec![x; N].join(by);
+        for (expr, value) in [
+            (chain("X", " + "), 7 * N),
+            (chain("(X - 6)", " * "), 1),
+            (format!("X * {N} - {}", chain("6", " - ")), N),
+            (format!("strlen(concat({}))", chain("\"ab\"", ", ")), 2 * N),
+        ] {
+            let program = format!("p(Y) :- node(N), X = 7, Y = {expr}.");
+            let want = vec![vec![Term::Int(value as i128)]];
+            assert_eq!(dynamic(&s, &program).relation("p").unwrap(), want);
+        }
+        // A body may hold any number of assignments, comparisons and tests ...
+        let mut program = "p(N, X199) :- node(N), X0 = 1".to_string();
+        for i in 1..200 {
+            let _ = write!(program, ", X{i} = X{} + 1", i - 1);
+        }
+        let _ = write!(program, ", {}.", chain("X0 < X9", ", "));
+        let row = |n: &str| vec![Term::from(n), Term::Int(200)];
+        let d = dynamic(&s, &program);
+        assert_eq!(d.relation("p").unwrap(), vec![row("a")]);
+        let moved = d.at(&t).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        assert_eq!(moved.relation("p").unwrap(), vec![row("a"), row("b")]);
+        // ... and 128 atoms, negated atoms and aggregates.
+        let atoms = |n: usize| vec!["node(N)"; n].join(", ");
+        let d = dynamic(&s, &format!("p(N) :- {}, N != \"\".", atoms(128)));
+        assert_eq!(d.count("p").unwrap(), 1);
+        assert_eq!(d.at(&t).unwrap().count("p").unwrap(), 2);
+        let mut refused = vec![format!("p(N) :- {}.", atoms(N))];
+        for last in ["node(N)", "!edge(N, N)", "K = count : { edge(N, _) }"] {
+            refused.push(format!("p(N) :- {}, {last}.", atoms(128)));
+        }
+        for program in refused {
+            let (message, position) = syntax_error(&program);
+            assert!(message.starts_with("more than 128 atoms"), "{message}");
+            assert_eq!(position, "p(N) :- ".len() + 128 * "node(N), ".len());
+        }
+    });
 }
 
 fn values(program: &str, rel: &str) -> Vec<Vec<Term>> {
@@ -1760,6 +2011,16 @@ fn arithmetic_is_exact_and_partial() {
         values("p(X, M) :- node(X), M = min W : { edge(X, _, W) }.", "p"),
         vec![vec![Term::from("a"), int(3)]]
     );
+    // The aggregated expression may start with a parenthesis, which need not span all of it.
+    assert_eq!(
+        values(
+            "p(S, L, M, T) :- node(\"a\"), S = sum (W + 1) * 2 : { edge(_, _, W) }, \
+             L = min (W + 1) : { edge(_, _, W) }, M = max (W - 1) : { edge(_, _, W) }, \
+             T = sum ((W)) - (1) : { edge(_, _, W) }.",
+            "p"
+        ),
+        vec![vec![int(8), int(4), int(2), int(2)]]
+    );
     assert!(
         values(
             "p(S) :- node(\"a\"), S = sum V * V * 2 : { attr(_, \"big\", V) }.",
@@ -1781,6 +2042,188 @@ fn arithmetic_is_exact_and_partial() {
         ),
         vec![vec![int(big * big * 2)]]
     );
+}
+
+/// A string test of anything but two strings is neither true nor false: neither the test nor its
+/// negation holds, whichever way the index got to the version.
+#[test]
+fn string_tests_and_their_negations_need_two_strings() {
+    fn string(v: &Value) -> Option<String> {
+        match v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+    // Arguments over the attribute value V, and the string each is worth, if it is one.
+    type Worth = fn(&Value) -> Option<String>;
+    let args: [(&str, Worth); 7] = [
+        ("V", string),
+        ("lower(V)", |v| string(v).map(|s| s.to_lowercase())),
+        ("substr(V, 1 / 0, 2)", |_| None),
+        ("to_string(to_int(V))", |v| match v {
+            Value::Int(i) => Some(i.to_string()),
+            Value::Str(s) => s.parse::<i64>().ok().map(|i| i.to_string()),
+            _ => None,
+        }),
+        ("\"a\"", |_| Some("a".into())),
+        ("\"\"", |_| Some(String::new())),
+        ("1", |_| None),
+    ];
+    type Holds = fn(&str, &str) -> bool;
+    let tests: [(&str, Holds); 3] = [
+        ("starts_with", |s, p| s.starts_with(p)),
+        ("ends_with", |s, p| s.ends_with(p)),
+        ("contains", |s, p| s.contains(p)),
+    ];
+    let mut program = String::new();
+    let mut rules: Vec<(String, Holds, Worth, Worth, bool)> = Vec::new();
+    for (test, holds) in tests {
+        for (a, left) in args {
+            for (b, right) in args {
+                for (sign, positive) in [("", true), ("!", false)] {
+                    let name = format!("r{}", rules.len());
+                    let _ = writeln!(
+                        program,
+                        "{name}(X) :- attr(X, \"v\", V), {sign}{test}({a}, {b})."
+                    );
+                    rules.push((name, holds, left, right, positive));
+                }
+            }
+        }
+    }
+    let values = [
+        Value::from("Abba"),
+        Value::from("a"),
+        Value::from(""),
+        Value::from("12"),
+        Value::from(12),
+        Value::from(1.5),
+        Value::from(true),
+        Value::List(vec![Value::from("a")].into()),
+    ];
+    let mut g = Graph::directed();
+    for (i, value) in values.iter().enumerate() {
+        g.add_node(&format!("n{i}")).unwrap();
+        g.set_node_attr(&format!("n{i}"), "v", value.clone())
+            .unwrap();
+    }
+    let mut moved = dynamic(&g.commit(""), &program);
+    // One node after the other loses its value, then takes the next one's.
+    for step in 0..2 * values.len() {
+        let id = format!("n{}", step / 2);
+        if step % 2 == 0 {
+            g.remove_node_attr(&id, "v").unwrap();
+        } else {
+            let next = values[(step / 2 + 1) % values.len()].clone();
+            g.set_node_attr(&id, "v", next).unwrap();
+        }
+        let s = g.commit("");
+        moved = moved.at(&s).unwrap();
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        let fresh = dynamic(&s, &program);
+        for ((name, holds, left, right, positive), rule) in rules.iter().zip(program.lines()) {
+            let want: Vec<Vec<Term>> = s
+                .nodes()
+                .into_iter()
+                .filter(|n| {
+                    let attrs = s.node_attrs(n).unwrap();
+                    let worth = attrs.get("v").map(|v| (left(v), right(v)));
+                    matches!(worth, Some((Some(a), Some(b))) if holds(&a, &b) == *positive)
+                })
+                .map(|n| vec![Term::from(n)])
+                .collect();
+            assert_eq!(fresh.relation(name).unwrap(), want, "step {step}: {rule}");
+            assert_eq!(moved.relation(name).unwrap(), want, "step {step}: {rule}");
+        }
+    }
+}
+
+/// Every order of `0..n`.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    if n == 0 {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for p in permutations(n - 1) {
+        for at in 0..n {
+            let mut q = p.clone();
+            q.insert(at, n - 1);
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// The sums of an index moved from commit to commit and those of a fresh one must be the exact
+/// sum of the values, or no value where that does not fit 128 bits, whatever the order in which
+/// the values came and went: the additions may leave the range on the way.
+#[test]
+fn sums_are_exact_in_every_order() {
+    const MAX: i128 = i128::MAX;
+    const MIN: i128 = i128::MIN;
+    // `none` holds where the sum has no value, which is what a wrong sum changes downstream.
+    let program = "total(T) :- T = sum to_int(V) : { attr(_, \"val\", V) }.\n\
+                   none(\"none\") :- !total(_).";
+    let cases: [&[i128]; 7] = [
+        &[MAX, 1, -1],
+        &[MIN, -1, 1],
+        &[MAX, MAX, MIN, MIN],
+        &[MAX, MAX, MIN],
+        &[MIN, MIN, MAX],
+        &[MAX, 1],
+        &[MAX, MAX, MAX, MIN, 3],
+    ];
+    for values in cases {
+        for order in permutations(values.len()) {
+            let mut g = Graph::directed();
+            let mut present = BTreeSet::new();
+            let mut index = dynamic(&g.commit(""), program);
+            let mut check = |s: &Snapshot, present: &BTreeSet<usize>| {
+                index = index.at(s).unwrap();
+                assert_eq!(index.mode(), UpdateMode::Incremental);
+                let mut exact = BigInt::zero();
+                for &i in present {
+                    exact = &exact + &BigInt::from(values[i]);
+                }
+                let want: Vec<Vec<Term>> = exact
+                    .to_i128()
+                    .map(|x| vec![x.into()])
+                    .into_iter()
+                    .collect();
+                let what = format!("{values:?} in the order {order:?}, {present:?} present");
+                for d in [&index, &dynamic(s, program)] {
+                    assert_eq!(d.relation("total").unwrap(), want, "{what}");
+                    assert_eq!(
+                        d.count("none").unwrap(),
+                        usize::from(want.is_empty()),
+                        "{what}"
+                    );
+                }
+            };
+            let id = |i: usize| format!("n{i}");
+            // The values come one by one, then go and come back one by one across history cuts.
+            for &i in &order {
+                g.add_node(&id(i)).unwrap();
+                g.set_node_attr(&id(i), "val", values[i].to_string())
+                    .unwrap();
+                present.insert(i);
+                check(&g.commit(""), &present);
+            }
+            for &i in &order {
+                g.remove_node_attr(&id(i), "val").unwrap();
+                present.remove(&i);
+                let gone = g.commit("");
+                check(&gone, &present);
+                let cut = gone.without_history();
+                check(&cut, &present);
+                g = cut.branch();
+                g.set_node_attr(&id(i), "val", values[i].to_string())
+                    .unwrap();
+                present.insert(i);
+                check(&g.commit(""), &present);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1858,6 +2301,119 @@ fn the_conservative_policy_handles_insertions_into_monotone_programs() {
     assert!(r.stats().reason.as_ref().unwrap().contains("negation"));
 }
 
+/// A random edit of what the snapshot relations read, on a graph of up to four nodes.
+fn edit_anything(g: &mut Graph, rng: &mut Rng) {
+    let (a, b) = (format!("n{}", rng.below(4)), format!("n{}", rng.below(4)));
+    let label = ["A", "B"][rng.below(2)];
+    let weight = 1 + rng.below(2) as u64;
+    let _ = match rng.below(12) {
+        0 => g.add_node(&a),
+        1 => g.remove_node(&a),
+        2 => g.set_node_attr(&a, "label", label),
+        3 => g.set_node_attr(&a, "label", 1),
+        4 => g.remove_node_attr(&a, "label"),
+        5 => {
+            let all = [Value::from("A"), Value::from("B"), Value::from(1)];
+            let some: Vec<Value> = all.into_iter().filter(|_| rng.chance(60)).collect();
+            g.set_node_attr(&a, "labels", Value::List(some.into()))
+        }
+        6 => g.remove_node_attr(&a, "labels"),
+        _ if g.is_multigraph() => {
+            let key = ["k", "k ", "k g", "k g h", "l g"][rng.below(5)];
+            let attrs: Vec<(&str, Value)> = match rng.below(3) {
+                0 => vec![("w", Value::from(label))],
+                _ => Vec::new(),
+            };
+            match rng.below(4) {
+                0 => g.remove_parallel_edge(&a, &b, key),
+                1 => g.set_parallel_edge(&a, &b, key, weight, attrs),
+                _ => g
+                    .add_parallel_edge(&a, &b, Some(key), weight, attrs)
+                    .map(drop),
+            }
+        }
+        7 | 8 => g.add_edge(&a, &b, weight),
+        9 => g.remove_edge(&a, &b),
+        10 => g.set_weight(&a, &b, weight),
+        _ if rng.chance(50) => g.set_edge_attr(&a, &b, "kind", label),
+        _ => g.remove_edge_attr(&a, &b, "kind"),
+    };
+}
+
+/// The conservative policy rebuilds exactly when a commit on the way deletes a fact of a relation
+/// that the program reads, and names that commit: a later commit that brings the fact back does
+/// not make up for it, and a change that deletes no fact is none.
+#[test]
+fn conservative_rebuilds_follow_the_facts_that_commits_delete() {
+    const RELATIONS: [(&str, usize); 11] = [
+        ("node", 1),
+        ("edge", 2),
+        ("edge", 3),
+        ("attr", 3),
+        ("eattr", 4),
+        ("label", 2),
+        ("pedge", 3),
+        ("pedge", 4),
+        ("triple", 3),
+        ("quad", 4),
+        ("pattr", 5),
+    ];
+    let programs = RELATIONS.map(|(r, n)| {
+        let args: Vec<String> = (0..n).map(|i| format!("X{i}")).collect();
+        format!("r({0}) :- {r}({0}).", args.join(", "))
+    });
+    let mut seen = BTreeSet::new();
+    for seed in 1..=8u64 {
+        let directed = seed % 2 == 0;
+        let mut rng = Rng(seed * 7919);
+        let mut g = match seed % 4 {
+            0 | 1 => Graph::new_multi(directed),
+            _ if directed => Graph::directed(),
+            _ => Graph::undirected(),
+        };
+        for i in 0..4 {
+            g.add_node(&format!("n{i}")).unwrap();
+        }
+        let mut versions: Vec<(Snapshot, Db, Vec<Datalog>)> = Vec::new();
+        for _ in 0..40 {
+            for _ in 0..1 + rng.below(2) {
+                edit_anything(&mut g, &mut rng);
+            }
+            let s = g.commit("");
+            let db = snapshot_db(&s);
+            for first in versions.len().saturating_sub(3)..versions.len() {
+                let mut path: Vec<(&Snapshot, &Db)> =
+                    versions[first..].iter().map(|v| (&v.0, &v.1)).collect();
+                path.push((&s, &db));
+                for (i, (r, n)) in RELATIONS.into_iter().enumerate() {
+                    let facts = |db: &Db| db.get(&key(r, n)).cloned().unwrap_or_default();
+                    let culprit = path
+                        .windows(2)
+                        .find(|w| !facts(w[0].1).is_subset(&facts(w[1].1)))
+                        .map(|w| w[1].0.version_id());
+                    let moved = versions[first].2[i].at(&s).unwrap();
+                    let reason = moved.stats().reason.clone().unwrap_or_default();
+                    let what = format!("seed {seed}, {}: {reason}", programs[i]);
+                    match culprit {
+                        None => assert_eq!(moved.mode(), UpdateMode::Incremental, "{what}"),
+                        Some(id) => {
+                            assert_eq!(moved.mode(), UpdateMode::Rebuild, "{what}");
+                            assert!(reason.contains(&format!("in version {id} (")), "{what}");
+                        }
+                    }
+                    let want: Vec<Vec<Term>> = facts(&db).into_iter().collect();
+                    assert_eq!(moved.relation("r").unwrap(), want, "{what}");
+                    seen.insert((r, n, culprit.is_some()));
+                }
+            }
+            let build = |p: &String| Datalog::build(&s, p).unwrap();
+            let indexes = programs.iter().map(build).collect();
+            versions.push((s, db, indexes));
+        }
+    }
+    assert_eq!(seen.len(), 2 * RELATIONS.len(), "both outcomes for each");
+}
+
 #[test]
 fn updates_rebuild_past_their_budget() {
     let mut g = Graph::directed();
@@ -1885,6 +2441,44 @@ fn updates_rebuild_past_their_budget() {
         r.relation("tc").unwrap(),
         dynamic(&target, TC).relation("tc").unwrap()
     );
+}
+
+/// An index that follows a stream without end keeps the values of its own facts: each value goes
+/// with the last version that holds it, while a version kept on the way still has its own.
+#[test]
+fn replaced_values_are_freed_with_the_versions_that_held_them() {
+    let program = "now(V) :- attr(\"n\", \"v\", V).\nshout(U) :- now(V), U = upper(V).";
+    let facts = |d: &Datalog| {
+        let one = |r| strs(&d.relation(r).unwrap().concat());
+        (one("now"), one("shout"))
+    };
+    let mut g = Graph::directed();
+    g.add_node("n").unwrap();
+    let mut s = g.commit("");
+    let mut d = dynamic(&s, program);
+    let mut kept = None;
+    let mut values = Vec::new();
+    for k in 0..2_000 {
+        let value: Arc<str> = format!("value {k}").into();
+        values.push(Arc::downgrade(&value));
+        g = s.branch();
+        g.set_node_attr("n", "v", Value::Str(value)).unwrap();
+        s = g.commit("");
+        d = d.at(&s).unwrap();
+        assert_eq!(d.mode(), UpdateMode::Incremental);
+        s = s.without_history();
+        d = d.at(&s).unwrap();
+        if k == 1_000 {
+            kept = Some(d.clone());
+        }
+        g = s.branch();
+        let alive = values.iter().filter(|v| v.strong_count() > 0).count();
+        assert_eq!(alive, if k > 1_000 { 2 } else { 1 }, "after {k} values");
+    }
+    drop(g);
+    let of = |k: u32| (vec![format!("value {k}")], vec![format!("VALUE {k}")]);
+    assert_eq!(facts(&d), of(1_999));
+    assert_eq!(facts(&kept.unwrap()), of(1_000));
 }
 
 #[test]
@@ -1969,6 +2563,34 @@ fn index_moves_are_checked() {
     assert_eq!(d2.relations(), vec![("tc".into(), 2)]);
 }
 
+/// A fact that several steps use comes after all of them, so the list read backwards derives
+/// every fact from facts it has met.
+#[test]
+fn explanations_list_shared_premises_after_every_use() {
+    let g = Graph::directed().commit("");
+    let d = dynamic(
+        &g,
+        "r(1). r(2) :- r(1). r(3) :- r(1), r(2). r(4) :- r(1), r(3), r(2).",
+    );
+    let steps: Vec<(Term, Vec<usize>)> = d
+        .explain("r", &[Term::Int(4)])
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|s| match s.kind {
+            StepKind::Rule { premises, .. } => (s.tuple[0].clone(), premises),
+            _ => (s.tuple[0].clone(), Vec::new()),
+        })
+        .collect();
+    let want: [(i64, Vec<usize>); 4] = [
+        (4, vec![3, 1, 2]),
+        (3, vec![3, 2]),
+        (2, vec![3]),
+        (1, vec![]),
+    ];
+    assert_eq!(steps, want.map(|(x, p)| (Term::from(x), p)));
+}
+
 #[test]
 fn explanations_stay_well_founded_after_rederivation() {
     // A cycle a -> b -> c -> a plus a chain into it: after removing and re-adding edges,
@@ -1991,8 +2613,7 @@ fn explanations_stay_well_founded_after_rederivation() {
         idx = idx.at(&g.commit("")).unwrap();
         for f in idx.relation("tc").unwrap() {
             let steps = idx.explain("tc", &f).unwrap().unwrap();
-            // Rule steps only point to later steps (a tree in breadth-first order), and every
-            // leaf is an edge of the snapshot.
+            // Rule steps only point to later steps, and every leaf is an edge of the snapshot.
             for (k, st) in steps.iter().enumerate() {
                 match &st.kind {
                     StepKind::Rule { premises, .. } => assert!(premises.iter().all(|p| *p > k)),

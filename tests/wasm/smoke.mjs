@@ -363,6 +363,71 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("Datalog facts and standing-query rows keep the type of their numbers", () => {
+  const nested = { list: [float(1), 1, [float(2)]], map: { f: float(0), i: 0, $int: float(3) } };
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a", attrs: { x: 1, zero: -0, half: 0.5, inf: Infinity, big: 2n ** 62n, nested } }] });
+  const program = 'r(1). r(1.0). v(K, V) :- attr("a", K, V).';
+  const { index } = cg.call("index", { snapshot, kind: "datalog", program });
+  const { relations } = cg.call("datalog", { snapshot, program });
+  const why = (relation, fact) => cg.call("explain", { index, relation, fact })[0];
+  for (const relation of ["r", "v"]) {
+    const { facts } = cg.call("index_read", { index, relation });
+    assert.deepEqual(facts, relations[relation]);
+    for (const fact of facts) {
+      assert.deepEqual(cg.call("index_read", { index, relation, fact }), { contains: true }, String(fact));
+      assert.deepEqual(why(relation, fact).fact, fact);
+    }
+  }
+  assert.deepEqual(relations.r, [[1], [float(1)]]);
+  assert.deepEqual(relations.r.map((fact) => why("r", fact).text), ["r(1).", "r(1.0)."]);
+  assert.deepEqual(why("v", ["nested", nested]).bindings, { K: "nested", V: nested });
+  // A change of type is a change, and a feed applies to the rows it follows.
+  const query = "MATCH (n) RETURN n.x, n.nested";
+  const before = cg.call("index", { snapshot, kind: "standing_query", query });
+  const next = cg.execute(snapshot, "MATCH (n) SET n.x = 1.0");
+  const after = cg.call("index_at", { index: before.index, snapshot: next.snapshot });
+  const rows = (q) => cg.call("index_read", { index: q.index }).rows;
+  const feed = cg.call("standing_changes", { index: before.index, other: after.index });
+  assert.deepEqual([rows(before), rows(after)], [[[1, nested]], [[float(1), nested]]]);
+  assert.deepEqual([feed.removed, feed.added], [rows(before), rows(after)]);
+  assert.deepEqual(cg.call("standing_timeline", { index: before.index, snapshots: [next.snapshot] }), [feed]);
+  cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
+});
+
+check("Datalog rules read named graphs and follow them", () => {
+  const parse = (data) => cg.call("rdf_parse", { data: `PREFIX : <urn:> ${data}`, format: "trig" });
+  const v1 = parse(":a :v 1 . :g1 { :a :v 2 . :b :v 3 } :g2 { :b :v 3 }");
+  const program = "size(G, N) :- quad(_, _, _, G), N = count : { quad(_, <urn:v>, _, G) }.";
+  const index = cg.call("index", { snapshot: v1.snapshot, kind: "datalog", program, policy: "dynamic" });
+  const sizes = (i) => cg.call("index_read", { index: i.index, relation: "size" }).facts;
+  assert.deepEqual(sizes(index), [["", 1], ["urn:g1", 2], ["urn:g2", 1]]);
+  const v2 = cg.call("sparql_update", { parent: v1.snapshot, update: "MOVE <urn:g1> TO <urn:g3>" });
+  const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
+  assert.equal(moved.mode, "incremental");
+  assert.deepEqual(sizes(moved), [["", 1], ["urn:g2", 1], ["urn:g3", 2]]);
+  cg.release([v1.snapshot, v2.snapshot], [index.index, moved.index]);
+});
+
+check("Datalog refuses deep nesting and evaluates long chains within the module's stack", () => {
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a" }] });
+  const start = "p(Y) :- node(N), X = 7, ";
+  const rules = (body) => cg.call("datalog", { snapshot, program: `${start}${body}.` }).relations.p;
+  const refused = (body, message, offset) =>
+    assert.throws(() => rules(body), (e) => e.name === "QuerySyntaxError" && message.test(e.message) && e.details.position === start.length + offset, body.slice(0, 40));
+  for (const [open, close] of [["(", ")"], ["-", ""], ["to_int(", ")"], ["(X - 1 * ", ")"]]) {
+    const nest = (n) => `Y = ${open.repeat(n)}X${close.repeat(n)}`;
+    assert.deepEqual(rules(nest(128)), [[7]], open);
+    for (const n of [129, 5000, 100000]) refused(nest(n), /nested more than 128 levels deep/, 4 + 128 * open.length);
+  }
+  refused("Y = count : { ".repeat(5000), /aggregates cannot be nested/, 14);
+  const many = (x, by, n) => Array(n).fill(x).join(by);
+  assert.deepEqual(rules(`Y = ${many("X", " + ", 100000)}`), [[700000]]);
+  assert.deepEqual(rules(`Y = 1, ${many("X > Y", ", ", 100000)}`), [[1]]);
+  assert.deepEqual(rules(`Y = 1, ${many("node(N)", ", ", 127)}`), [[1]]);
+  refused(many("node(N)", ", ", 100000), /more than 128 atoms/, 127 * 9);
+  cg.release([snapshot]);
+});
+
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
     'ex:S sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ; sh:pattern "^\\\\p{Lu}" ; sh:maxCount 1 ] .';

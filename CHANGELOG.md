@@ -48,7 +48,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
   comparisons, exact checked integer arithmetic and string functions over the snapshot relations
-  `node`, `edge`, `pedge`, `triple`, `attr`, `eattr`, `pattr` and `label`, and returns a
+  `node`, `edge`, `pedge`, `triple`, `quad`, `attr`, `eattr`, `pattr` and `label` (`quad(S, P, O, G)`
+  reads the triples of every named graph with its name, for results per graph), and returns a
   `Datalog` index (`relation`, `count`, `contains`, `relations`, `explain`, `at`, `with_policy`,
   `mode`, `stats`, `version_id`, `snapshot`). `at(target)` equals a fresh evaluation: counting
   for non-recursive relations, delete-and-rederive in rank order for recursive ones, recomputed
@@ -268,6 +269,29 @@ Versioned knowledge graphs, live queries and exact optimization
 - The Python test suite compares the exact solvers with SciPy's HiGHS, pinned in
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
+
+### Fixed
+
+- **Datalog** ([docs/datalog.md](docs/datalog.md)): a `sum` is exact in whatever order the values
+  are added. An intermediate total outside 128 bits used to lose the sum, on an updated index or on
+  a fresh one, depending on the order in which each had met the values (#328). A negated string
+  test (`!contains(S, P)`) no longer holds when an argument has no value or is not a string (#329).
+  An aggregated expression may start with a parenthesis (`S = sum (W + 1) * 2 : { … }`, #435).
+  Parentheses, function calls and signs nested more than 128 levels deep, and bodies of more than
+  128 atoms, are syntax errors instead of overflowing the stack, and chains such as `1 + 1 + …` may
+  have any length (#434). The conservative policy no longer rebuilds for changes that delete no fact
+  the program reads: a `label` that the `labels` attribute still provides, or an edge without
+  attributes under a program that reads `eattr` (#337). `explain` lists every step before all of its
+  premises, also a premise that several steps share, for reasoners too (#336). An index drops the
+  values that no fact of its version holds, so one that follows a stream no longer grows with every
+  value it has seen (#359).
+- **Rebuilds say how much changed**: `changed_facts` (Datalog and reasoners), `changed_nodes` and
+  `changed_edges` (standing queries) and `changed_triples` (SHACL) also count when an update
+  rebuilds without trying. They were 0 for the very removal that `reason` named (#355).
+- **WebAssembly**: Datalog facts and bindings and the rows of standing queries and their feeds keep
+  the type of integral floats (`Float64` in the wrapper, as in change sets). A fact such as `r(1.0)`
+  came back as `1`, which `index_read` and `explain` then denied, and a change from `1` to `1.0`
+  looked like the same row removed and added (#342).
 
 ## 0.4.0 — unreleased
 

@@ -207,7 +207,7 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 |---|---|
 | `mode`, `reason` | `"build"`, `"incremental"` or `"rebuild"`; the rebuild reason or `None` |
 | `version_steps` | commits between the previous version and the target (0 for a build) |
-| `changed_triples` | triples of the data graph added or removed between the two versions (net) |
+| `changed_triples` | triples of the data graph added or removed between the two versions (net), also when the validator rebuilds |
 | `affected_focus_nodes` | candidates: (shape, focus node) pairs whose targets or reads the change touches |
 | `validated_focus_nodes` | (shape, focus node) pairs validated: the candidates that are focus nodes in the target, or every pair for a build |
 | `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse (every result for a build) |

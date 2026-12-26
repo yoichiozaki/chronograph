@@ -56,6 +56,7 @@ pub(crate) enum LitAst {
         rhs: ExprAst,
         pos: usize,
     },
+    /// The body holds no aggregates (the parser refuses them).
     Agg {
         var: String,
         var_pos: usize,
@@ -70,7 +71,9 @@ pub(crate) enum ExprAst {
     Var(String, usize),
     Const(Term),
     Neg(Box<ExprAst>),
-    Bin(BinOp, Box<ExprAst>, Box<ExprAst>),
+    /// Operands joined by operators of one precedence, applied from the left. One node however
+    /// long the chain, so that a tree is only as deep as its text is nested.
+    Chain(Box<ExprAst>, Vec<(BinOp, ExprAst)>),
     Call(Func, Vec<ExprAst>),
 }
 
@@ -425,10 +428,23 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// How deep parentheses, function calls and signs may nest. Everything that recurses over a
+/// program (the parser, the compiler, the evaluation of expressions, dropping them) recurses at
+/// most a few calls per level, which the 1 MB stack of the WebAssembly build has to hold.
+pub(crate) const MAX_NESTING: usize = 128;
+
+/// The atoms, negated atoms and aggregates one body may hold. The evaluation recurses once per
+/// atom it joins, and every one of them has a join plan over all the others, so that this also keeps
+/// the size of the plans linear in the length of the program.
+pub(crate) const MAX_ATOMS: usize = 128;
+
 struct Parser {
     toks: Vec<(Tok, usize)>,
     i: usize,
     prefixes: BTreeMap<String, String>,
+    /// Levels of nesting around the current token (see [`Parser::nested`]).
+    depth: usize,
+    in_aggregate: bool,
 }
 
 /// Parses a program (see the [module documentation](super)).
@@ -442,6 +458,8 @@ pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
         toks,
         i: 0,
         prefixes,
+        depth: 0,
+        in_aggregate: false,
     };
     let mut clauses = Vec::new();
     while *p.peek() != Tok::End {
@@ -496,6 +514,21 @@ impl Parser {
         }
     }
 
+    /// Parses what the current token opens one level deeper. Every rule of the grammar that can
+    /// contain itself goes through here.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth == MAX_NESTING {
+            return Err(syntax_error(
+                format!("nested more than {MAX_NESTING} levels deep"),
+                self.pos(),
+            ));
+        }
+        self.depth += 1;
+        let out = parse(self);
+        self.depth -= 1;
+        out
+    }
+
     fn directive(&mut self) -> Result<()> {
         self.next();
         let at = self.pos();
@@ -516,16 +549,8 @@ impl Parser {
     fn clause(&mut self) -> Result<ClauseAst> {
         let start = self.pos();
         let head = self.atom()?;
-        let mut body = Vec::new();
         let is_rule = self.eat(":-");
-        if is_rule {
-            loop {
-                body.push(self.literal()?);
-                if !self.eat(",") {
-                    break;
-                }
-            }
-        }
+        let body = if is_rule { self.body()? } else { Vec::new() };
         if !self.is(".") {
             let what = if is_rule {
                 "',' or '.' after a literal"
@@ -543,6 +568,32 @@ impl Parser {
             end,
             is_rule,
         })
+    }
+
+    /// The literals of a rule or of an aggregate.
+    fn body(&mut self) -> Result<Vec<LitAst>> {
+        let mut body = Vec::new();
+        let mut atoms = 0;
+        loop {
+            let pos = self.pos();
+            let lit = self.literal()?;
+            if !matches!(lit, LitAst::Test { .. } | LitAst::Cmp { .. }) {
+                atoms += 1;
+                if atoms > MAX_ATOMS {
+                    return Err(syntax_error(
+                        format!(
+                            "more than {MAX_ATOMS} atoms and aggregates in one body (move some \
+                             of them to a rule of their own)"
+                        ),
+                        pos,
+                    ));
+                }
+            }
+            body.push(lit);
+            if !self.eat(",") {
+                return Ok(body);
+            }
+        }
     }
 
     fn atom(&mut self) -> Result<AtomAst> {
@@ -656,8 +707,12 @@ impl Parser {
         if let (Tok::Upper(var), Tok::Sym("="), Tok::Lower(agg)) =
             (self.peek().clone(), self.peek_at(1), self.peek_at(2))
             && let Some(f) = agg_fn(agg)
-            && !matches!(self.peek_at(3), Tok::Sym("("))
         {
+            // None of these names is a function, so this can only be an aggregate: a parenthesis
+            // that follows opens its expression, as in `S = sum (W + 1) * 2 : { ... }`.
+            if self.in_aggregate {
+                return Err(syntax_error("aggregates cannot be nested", pos));
+            }
             self.next();
             self.next();
             self.next();
@@ -713,13 +768,9 @@ impl Parser {
         };
         self.expect(":", "':' before the aggregate's body")?;
         self.expect("{", "'{' to open the aggregate's body")?;
-        let mut body = Vec::new();
-        loop {
-            body.push(self.literal()?);
-            if !self.eat(",") {
-                break;
-            }
-        }
+        self.in_aggregate = true;
+        let body = self.body()?;
+        self.in_aggregate = false;
         self.expect("}", "',' or '}' in the aggregate's body")?;
         Ok(LitAst::Agg {
             var,
@@ -747,38 +798,49 @@ impl Parser {
     }
 
     fn expr(&mut self) -> Result<ExprAst> {
-        let mut lhs = self.product()?;
-        loop {
-            let op = match self.peek() {
-                Tok::Sym("+") => BinOp::Add,
-                Tok::Sym("-") => BinOp::Sub,
-                _ => return Ok(lhs),
-            };
-            self.next();
-            let rhs = self.product()?;
-            lhs = ExprAst::Bin(op, Box::new(lhs), Box::new(rhs));
-        }
+        self.chain(Self::product, |op| match op {
+            "+" => Some(BinOp::Add),
+            "-" => Some(BinOp::Sub),
+            _ => None,
+        })
     }
 
     fn product(&mut self) -> Result<ExprAst> {
-        let mut lhs = self.unary()?;
-        loop {
-            let op = match self.peek() {
-                Tok::Sym("*") => BinOp::Mul,
-                Tok::Sym("/") => BinOp::Div,
-                Tok::Sym("%") => BinOp::Mod,
-                _ => return Ok(lhs),
-            };
+        self.chain(Self::unary, |op| match op {
+            "*" => Some(BinOp::Mul),
+            "/" => Some(BinOp::Div),
+            "%" => Some(BinOp::Mod),
+            _ => None,
+        })
+    }
+
+    /// One operand, or several joined by the operators that `op` knows.
+    fn chain(
+        &mut self,
+        operand: fn(&mut Self) -> Result<ExprAst>,
+        op: fn(&str) -> Option<BinOp>,
+    ) -> Result<ExprAst> {
+        let first = operand(self)?;
+        let mut rest = Vec::new();
+        while let Tok::Sym(sym) = self.peek()
+            && let Some(op) = op(sym)
+        {
             self.next();
-            let rhs = self.unary()?;
-            lhs = ExprAst::Bin(op, Box::new(lhs), Box::new(rhs));
+            rest.push((op, operand(self)?));
         }
+        Ok(if rest.is_empty() {
+            first
+        } else {
+            ExprAst::Chain(Box::new(first), rest)
+        })
     }
 
     fn unary(&mut self) -> Result<ExprAst> {
         if self.is("-") && !matches!(self.peek_at(1), Tok::Int(_) | Tok::Float(_)) {
-            self.next();
-            return Ok(ExprAst::Neg(Box::new(self.unary()?)));
+            return self.nested(|p| {
+                p.next();
+                Ok(ExprAst::Neg(Box::new(p.unary()?)))
+            });
         }
         self.primary()
     }
@@ -803,8 +865,10 @@ impl Parser {
                         pos,
                     ));
                 };
-                self.next();
-                let args = self.call_args()?;
+                let args = self.nested(|p| {
+                    p.next();
+                    p.call_args()
+                })?;
                 if args.len() < arity || (!variadic && args.len() > arity) {
                     let n = if variadic {
                         format!("at least {arity}")
@@ -818,12 +882,12 @@ impl Parser {
                 }
                 Ok(ExprAst::Call(f, args))
             }
-            Tok::Sym("(") => {
-                self.next();
-                let e = self.expr()?;
-                self.expect(")", "')'")?;
+            Tok::Sym("(") => self.nested(|p| {
+                p.next();
+                let e = p.expr()?;
+                p.expect(")", "')'")?;
                 Ok(e)
-            }
+            }),
             _ => Err(syntax_error("expected an expression", pos)),
         }
     }

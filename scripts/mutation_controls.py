@@ -4,7 +4,8 @@
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
 (``crates/chronograph-core/tests/controls.rs``, the replication tests in
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
-``crates/chronograph-core/tests/without_history.rs``, the core crate's unit tests (storage,
+``crates/chronograph-core/tests/without_history.rs``, Datalog's values in
+``crates/chronograph-core/tests/datalog.rs``, the core crate's unit tests (storage,
 arithmetic, RDF, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -73,6 +74,8 @@ SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
+DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
+DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
 RDF_MAPPING = "crates/chronograph-core/src/rdf/mapping.rs"
@@ -444,6 +447,24 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "WebAssembly Datalog facts lose the type of integral floats",
+        "crates/chronograph-wasm/src/datalog.rs",
+        "        Term::Float(x) => typed_value_json(&Value::Float(*x)),\n",
+        "        Term::Float(x) => crate::convert::float(*x),\n",
+        "datalog::tests::facts_keep_the_type_of_their_numbers",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
+        "WebAssembly rows and feeds of standing queries lose the type of integral floats",
+        "crates/chronograph-wasm/src/standing.rs",
+        "row.iter().map(typed_value_json)",
+        "row.iter().map(crate::convert::value_json)",
+        "standing::tests::rows_and_feeds_keep_the_type_of_their_numbers",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
         REPO,
         "            && !self.contains(parent)\n",
@@ -580,8 +601,8 @@ MUTATIONS = [
     Mutation(
         "Datalog deletion keeps a fact supported by premises of its own rank",
         DATALOG,
-        "                        if m >= max {",
-        "                        if m > max {",
+        "                    if m >= max {",
+        "                    if m > max {",
         "datalog_facts_that_only_support_each_other_are_deleted",
     ),
     Mutation(
@@ -613,11 +634,46 @@ MUTATIONS = [
         "datalog_aggregate_groups_follow_lost_matches",
     ),
     Mutation(
+        "a Datalog sum whose additions left 128 bits on the way and came back loses its total",
+        DATALOG,
+        "            self.wraps += if x < 0 { -1 } else { 1 };",
+        "            self.wraps += 1;",
+        "sums_are_exact_in_every_order",
+        target="datalog",
+    ),
+    Mutation(
+        "a negated Datalog string test holds for arguments that are not strings",
+        DATALOG,
+        "                holds == Some(!*neg)",
+        "                holds.unwrap_or(false) != *neg",
+        "string_tests_and_their_negations_need_two_strings",
+        target="datalog",
+    ),
+    Mutation(
+        "the Datalog parser does not count signs as levels of nesting (the stack overflows)",
+        DATALOG_SYNTAX,
+        "            return self.nested(|p| {\n"
+        "                p.next();\n"
+        "                Ok(ExprAst::Neg(Box::new(p.unary()?)))\n"
+        "            });",
+        "            self.next();\n            return Ok(ExprAst::Neg(Box::new(self.unary()?)));",
+        "deep_nesting_is_refused_whatever_its_form",
+        target="datalog",
+    ),
+    Mutation(
         "the conservative Datalog policy maintains deletions without reporting a rebuild",
         DATALOG_API,
-        "edb::first_deletion(meta, &names, target.is_multigraph(), used)",
-        "edb::first_deletion(meta, &names, target.is_multigraph(), used).filter(|_| false)",
+        "edb::first_deletion(me, target, &path, used)",
+        "edb::first_deletion(me, target, &path, used).filter(|_| false)",
         "datalog_conservative_policy_rebuilds_after_a_deletion",
+    ),
+    Mutation(
+        "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
+        DATALOG_EDB,
+        "                .find(|l| !after.contains(l))",
+        "                .find(|_| after.len() < usize::MAX)",
+        "conservative_rebuilds_follow_the_facts_that_commits_delete",
+        target="datalog",
     ),
     Mutation(
         "Datalog results cached by version depth (shared sibling state)",
@@ -641,6 +697,22 @@ MUTATIONS = [
         "            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], *r)),",
         "            (StratumKind::Recursive, Some(r)) => Some((&in_s[..], r.saturating_add(u64::MAX))),",
         "datalog_explanations_never_justify_a_fact_by_itself",
+    ),
+    Mutation(
+        "Datalog explanations list a premise that several steps share before one of them",
+        DATALOG,
+        "    Ok(premises_last(steps))",
+        "    let _ = premises_last;\n    Ok(steps)",
+        "explanations_list_shared_premises_after_every_use",
+        target="datalog",
+    ),
+    Mutation(
+        "a Datalog index keeps the values that no fact of its version holds (memory of an endless stream grows)",
+        DATALOG,
+        "    new.dict.settle(uses, &mut env.c.copies);",
+        "    drop(uses);",
+        "replaced_values_are_freed_with_the_versions_that_held_them",
+        target="datalog",
     ),
     Mutation(
         "RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path",
@@ -1077,6 +1149,13 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         env=env,
         parse=verify.cargo_test_counts,
     )
+    base_datalog = runner.run(
+        "baseline: Datalog tests pass on the unmodified copy",
+        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "datalog"],
+        cwd=tmp,
+        env=env,
+        parse=verify.cargo_test_counts,
+    )
     base_lib = runner.run(
         "baseline: core unit tests pass on the unmodified copy",
         ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
@@ -1142,6 +1221,7 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
     runner.extra["baseline_wasm"] = base_wasm.status
     runner.extra["baseline_remote"] = base_remote.status
     runner.extra["baseline_history"] = base_history.status
+    runner.extra["baseline_datalog"] = base_datalog.status
     runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 

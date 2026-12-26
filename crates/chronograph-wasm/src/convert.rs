@@ -7,9 +7,9 @@
 //! * `{"$int": "<decimal>"}`: an integer outside the safe range (always accepted on input);
 //! * `{"$float": "NaN" | "inf" | "-inf" | "0x<16 hex digits>"}`: a non-finite float; the hex
 //!   form carries exact IEEE 754 bits (output: NaNs with a nonstandard sign or payload, and the
-//!   integral floats of change sets and conflicts, which JavaScript would otherwise read as
-//!   integers; input: any float, which is how JavaScript sends `-0` or an integral value as a
-//!   float);
+//!   integral floats of change sets, conflicts, Datalog facts and standing queries, which
+//!   JavaScript would otherwise read as integers; input: any float, which is how JavaScript sends
+//!   `-0` or an integral value as a float);
 //! * `{"$map": {...}}`: an attribute map whose only key is itself one of the three tag names.
 
 use std::collections::BTreeMap;
@@ -410,8 +410,9 @@ pub(crate) fn value_json(v: &Value) -> Json {
 }
 
 /// An attribute value as JSON that keeps its type through JavaScript: like [`value_json`], but
-/// integral floats, which `JSON.parse` would turn into integers, are `$float` tags. Change sets
-/// and conflicts use it, so that their values can be sent back (replayed) unchanged.
+/// integral floats, which `JSON.parse` would turn into integers, are `$float` tags. Change sets,
+/// conflicts, Datalog facts and the rows of standing queries use it, so that their values can be
+/// sent back (replayed, looked up, explained) unchanged and `1` and `1.0` stay apart.
 pub(crate) fn typed_value_json(v: &Value) -> Json {
     match v {
         Value::Float(x) if x.is_finite() && x.fract() == 0.0 => {

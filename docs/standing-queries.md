@@ -178,7 +178,7 @@ add up both.
 | Key | Meaning |
 |---|---|
 | `mode`, `reason`, `version_steps` | As for the other indexes (see [stats](semantics.md#stats)). |
-| `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions. |
+| `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions, also when the query is evaluated from scratch. |
 | `seeds` | Seeds the delta queries started from (a changed element at a step that can bind it), in both versions. |
 | `delta_rows` | Matches the delta queries found: lost on the previous version plus gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
@@ -203,7 +203,9 @@ let line = sq.timeline(&[v2.clone()])?;   // Vec<QueryChanges>
 In the [WebAssembly protocol](wasm.md#operations) a standing query is an index of kind
 `"standing_query"` (`query`, `params`, `policy`), moved with `index_at` and read with
 `index_read` (`{columns, rows}`); `standing_changes` (`index`, `other`) and `standing_timeline`
-(`index`, `snapshots`) return `{version, added, removed}` feeds.
+(`index`, `snapshots`) return `{version, added, removed}` feeds. Integral floats in rows are `$float`
+tags, `Float64` objects in the JavaScript wrapper, so that a feed tells `1.0` from `1` and applies to
+the rows read before it.
 
 Measurements: [performance](performance.md#standing-queries-05). Decision:
 [71](decisions.md).

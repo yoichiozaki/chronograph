@@ -5,19 +5,20 @@ use chronograph_core::datalog::{Datalog, DatalogOptions, StepKind, Term};
 use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value};
 
 use crate::args::Args;
-use crate::convert::{ApiError, float, int, read_int, read_value, uint, value_json};
+use crate::convert::{ApiError, int, read_int, read_value, typed_value_json, uint};
 use crate::json::{Json, obj};
 
-/// A term as JSON: integers as exact integers (`$int` outside the safe range), strings,
-/// booleans, floats, and lists and maps as attribute values.
+/// A term as JSON that keeps its type through JavaScript, so that a fact that was read can be
+/// sent back to test or explain it: integers as exact integers (`$int` outside the safe range),
+/// strings, booleans, and floats, lists and maps as [`typed_value_json`] writes them.
 fn term_json(t: &Term) -> Json {
     match t {
         Term::Bool(b) => Json::Bool(*b),
         Term::Int(i) => int(*i),
-        Term::Float(x) => float(*x),
+        Term::Float(x) => typed_value_json(&Value::Float(*x)),
         Term::Str(s) => Json::Str(s.to_string()),
-        Term::List(items) => value_json(&Value::List(items.clone())),
-        Term::Map(map) => value_json(&Value::Map(map.clone())),
+        Term::List(items) => typed_value_json(&Value::List(items.clone())),
+        Term::Map(map) => typed_value_json(&Value::Map(map.clone())),
     }
 }
 
@@ -300,6 +301,57 @@ mod tests {
         assert_eq!(moved.at("stats").at("overdeleted_facts"), &Json::Int(2));
         let facts = ok(&mut s, r#"{"op":"index_read","index":4,"relation":"tc"}"#);
         assert_eq!(facts.to_text(), r#"{"facts":[["b","c"]]}"#);
+    }
+
+    #[test]
+    fn facts_keep_the_type_of_their_numbers() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            r#"{"op":"create","edits":[{"op":"add_node","id":"a","attrs":
+                {"v":{"i":0,"f":{"$float":"0x0000000000000000"},"l":[2,{"$float":"0x4000000000000000"}]}}}]}"#,
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","snapshot":1,"kind":"datalog","program":"r(1). r(1.0). v(V) :- attr(_, \"v\", V)."}"#,
+        );
+        let mut texts = Vec::new();
+        for relation in ["r", "v"] {
+            let read = format!(r#""index":2,"relation":"{relation}""#);
+            let facts = ok(&mut s, &format!(r#"{{"op":"index_read",{read}}}"#));
+            let Json::Arr(facts) = facts.at("facts") else {
+                panic!("facts")
+            };
+            for fact in facts {
+                let fact = fact.to_text();
+                let has = ok(
+                    &mut s,
+                    &format!(r#"{{"op":"index_read",{read},"fact":{fact}}}"#),
+                );
+                assert_eq!(has.to_text(), r#"{"contains":true}"#, "{fact}");
+                let steps = ok(
+                    &mut s,
+                    &format!(r#"{{"op":"explain",{read},"fact":{fact}}}"#),
+                );
+                let Json::Arr(steps) = steps else {
+                    panic!("{fact} has no derivation")
+                };
+                assert_eq!(steps[0].at("fact").to_text(), fact);
+                let bindings = steps[0].at("bindings").to_text();
+                texts.push((fact, steps[0].at("text").to_text(), bindings));
+            }
+        }
+        let map = r#"{"f":{"$float":"0x0000000000000000"},"i":0,"l":[2,{"$float":"0x4000000000000000"}]}"#;
+        let want = [
+            ("[1]", r#""r(1).""#, "{}"),
+            (r#"[{"$float":"0x3ff0000000000000"}]"#, r#""r(1.0).""#, "{}"),
+            (
+                &format!("[{map}]"),
+                r#""v(V) :- attr(_, \"v\", V).""#,
+                &format!(r#"{{"V":{map}}}"#),
+            ),
+        ];
+        assert_eq!(texts, want.map(|(a, b, c)| (a.into(), b.into(), c.into())));
     }
 
     #[test]

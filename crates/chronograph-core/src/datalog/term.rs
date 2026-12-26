@@ -1,11 +1,12 @@
 //! Values of the Datalog language ([`Term`]) and the persistent dictionary that interns them.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
-use crate::error::{Error, Result};
 use crate::pvec::{CopyStats, PVec};
 
 use super::tree::Tree;
@@ -428,24 +429,55 @@ pub(crate) type Id = u32;
 /// The ID no term receives: marks an aggregate whose value is undefined.
 pub(crate) const UNDEFINED: Id = u32::MAX;
 
-/// Interned terms of one version: dense IDs in the order the terms were first seen, in a
-/// persistent vector, and a persistent index from term hashes to IDs. Versions share both, so a
-/// version that sees new terms copies only the paths it extends. IDs are assigned
-/// deterministically from the sequence of evaluations an index went through; they never leave
-/// the index.
+/// Every ID is taken.
+#[derive(Debug)]
+pub(crate) struct Full;
+
+/// The terms of one version, interned: the constants of the program and the values of the stored
+/// facts, in a persistent vector with a persistent index from term hashes to IDs. Versions share
+/// both, so a version that sees new terms copies only the paths it extends.
+///
+/// An evaluation also interns the values it computes on the way. When it is done,
+/// [`Dict::settle_all`] or [`Dict::settle`] drops every term that no fact holds, so that an index
+/// that follows a stream of versions is as large as its facts and not as everything they ever held.
+///
+/// A new term takes the smallest free ID, so IDs stay dense. They are assigned deterministically
+/// from the evaluations an index went through and never leave it. An update reads two versions
+/// under one dictionary: the one it starts from, no fact of which holds a free ID, and the one it
+/// makes. Terms are dropped only at its end, so an ID means the same in both.
 #[derive(Clone)]
 pub(crate) struct Dict {
     terms: PVec<Option<Term>>,
     /// `[hash >> 32, hash as u32, id]`.
     index: Tree<()>,
+    /// The number of columns of stored facts that hold each term.
+    uses: PVec<Option<NonZeroU64>, 8>,
+    /// The IDs below this one are the constants', which stay.
+    constants: Id,
+    /// Every ID below `next` that no term has; the largest one always has a term.
+    free: Tree<()>,
+    next: Id,
+    /// The terms interned since the dictionary was settled.
+    unsettled: Vec<Id>,
 }
 
 impl Dict {
-    pub(crate) fn new() -> Self {
-        Dict {
+    /// A dictionary of the constants `terms`, all different: constant `i` has ID `i`.
+    pub(crate) fn new(terms: &[Term]) -> std::result::Result<Self, Full> {
+        let mut d = Dict {
             terms: PVec::new(),
             index: Tree::new(3),
+            uses: PVec::new(),
+            constants: 0,
+            free: Tree::new(1),
+            next: 0,
+            unsettled: Vec::new(),
+        };
+        for t in terms {
+            d.intern(t.clone(), &mut 0)?;
         }
+        d.constants = d.next;
+        Ok(d)
     }
 
     /// The term of an interned ID.
@@ -472,23 +504,123 @@ impl Dict {
     }
 
     /// The ID of `t`, interning it if needed. `copies` counts copied or new storage nodes.
-    pub(crate) fn intern(&mut self, t: Term, copies: &mut u64) -> Result<Id> {
+    pub(crate) fn intern(&mut self, t: Term, copies: &mut u64) -> std::result::Result<Id, Full> {
         if let Some(id) = self.lookup(&t) {
             return Ok(id);
         }
-        let id = self.terms.len();
-        if id >= UNDEFINED as usize {
-            return Err(Error::LimitExceeded(
-                "a Datalog index holds at most 4294967295 distinct values".into(),
-            ));
-        }
+        let mut free = None;
+        self.free.scan(&[], &mut |k, _| {
+            free = Some(k[0]);
+            false
+        });
+        let id = match free {
+            Some(id) => {
+                self.free.remove(&[id], copies);
+                id
+            }
+            None if self.next == UNDEFINED => return Err(Full),
+            None => {
+                self.next += 1;
+                self.next - 1
+            }
+        };
         let h = hash(&t);
         let mut cs = CopyStats::default();
-        self.terms.set(id, Some(t), &mut cs);
+        self.terms.set(id as usize, Some(t), &mut cs);
         *copies += cs.copied + cs.created;
         self.index
-            .insert(&[(h >> 32) as u32, h as u32, id as u32], (), copies);
-        Ok(id as u32)
+            .insert(&[(h >> 32) as u32, h as u32, id], (), copies);
+        self.unsettled.push(id);
+        Ok(id)
+    }
+
+    /// One more than the largest ID in use.
+    pub(crate) fn bound(&self) -> usize {
+        self.next as usize
+    }
+
+    /// Ends a full evaluation: `uses[id]` columns of its facts hold the term `id`. Drops the terms
+    /// without a use.
+    pub(crate) fn settle_all(&mut self, uses: &[u64]) {
+        let slots: Vec<Option<NonZeroU64>> = uses.iter().map(|n| NonZeroU64::new(*n)).collect();
+        self.uses = PVec::from_dense(&slots);
+        self.unsettled = Vec::new();
+        let unused = (self.constants..self.next).filter(|id| slots[*id as usize].is_none());
+        self.drop_terms(unused.collect(), &mut 0);
+    }
+
+    /// Ends an update that changed the numbers of uses by `changes`. Drops the terms that lost
+    /// their last use and those interned without getting one.
+    pub(crate) fn settle(&mut self, mut changes: BTreeMap<Id, i64>, copies: &mut u64) {
+        for id in std::mem::take(&mut self.unsettled) {
+            changes.entry(id).or_default();
+        }
+        let mut unused = Vec::new();
+        for (id, change) in changes {
+            let mut used = self.uses.get(id as usize).is_some();
+            if change != 0 {
+                let mut cs = CopyStats::default();
+                used = self.uses.update(id as usize, &mut cs, |slot| {
+                    let uses = slot.map_or(0, NonZeroU64::get).checked_add_signed(change);
+                    *slot = NonZeroU64::new(uses.expect("only facts that were stored are deleted"));
+                    slot.is_some()
+                });
+                *copies += cs.copied + cs.created;
+            }
+            if !used && id >= self.constants {
+                unused.push(id);
+            }
+        }
+        self.drop_terms(unused, copies);
+    }
+
+    /// Drops the terms `ids`, in ascending order, and frees their IDs.
+    fn drop_terms(&mut self, ids: Vec<Id>, copies: &mut u64) {
+        for id in ids.into_iter().rev() {
+            let mut cs = CopyStats::default();
+            let term = self.terms.set(id as usize, None, &mut cs);
+            *copies += cs.copied + cs.created;
+            let h = hash(&term.expect("interned term"));
+            self.index.remove(&[(h >> 32) as u32, h as u32, id], copies);
+            if id + 1 == self.next {
+                self.next = id;
+            } else {
+                self.free.insert(&[id], (), copies);
+            }
+        }
+        while self.next > 0 && self.free.remove(&[self.next - 1], copies).is_some() {
+            self.next -= 1;
+        }
+    }
+
+    /// The terms and their numbers of uses, checked against each other.
+    #[cfg(test)]
+    pub(crate) fn contents(&self) -> BTreeMap<Id, u64> {
+        assert_eq!(self.terms.len(), self.index.len());
+        assert!(self.unsettled.is_empty());
+        let mut out = BTreeMap::new();
+        self.terms.for_each(|id, term| {
+            assert_eq!(self.lookup(term.as_ref().unwrap()), Some(id as Id));
+            let uses = self.uses.get(id).map_or(0, |n| n.unwrap().get());
+            assert!(
+                uses > 0 || id < self.constants as usize,
+                "{term:?} has no use"
+            );
+            out.insert(id as Id, uses);
+        });
+        assert_eq!(self.uses.len(), out.values().filter(|n| **n > 0).count());
+        self.free.scan(&[], &mut |k, _| {
+            assert!(k[0] + 1 < self.next && !out.contains_key(&k[0]));
+            true
+        });
+        assert_eq!(out.len() + self.free.len(), self.bound());
+        out
+    }
+
+    /// Assigns IDs from `next` on, as if terms had all the others.
+    #[cfg(test)]
+    pub(crate) fn skip_to(&mut self, next: Id) {
+        self.next = next;
     }
 }
 
@@ -559,11 +691,8 @@ mod tests {
 
     #[test]
     fn interning_is_persistent() {
-        let mut d = Dict::new();
+        let mut d = Dict::new(&[Term::from("a"), Term::Int(1)]).unwrap();
         let mut copies = 0;
-        let a = d.intern(Term::from("a"), &mut copies).unwrap();
-        let one = d.intern(Term::Int(1), &mut copies).unwrap();
-        assert_eq!((a, one), (0, 1));
         let snapshot = d.clone();
         let x = d.intern(Term::Float(1.0), &mut copies).unwrap();
         assert_eq!(x, 2);

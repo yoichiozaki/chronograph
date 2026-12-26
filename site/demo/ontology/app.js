@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
+import { formatValue } from "../../playground/values.js";
 import { curie, EQUIVALENT_CLASS, MAIN, numeric, parseLiteral, SH, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
@@ -181,7 +182,7 @@ function derivation(steps, datalog = false) {
     const rule = datalog ? (s.kind === "rule" ? s.text : s.kind) : s.rule;
     const note = rules?.get(s.rule)?.note ?? rules?.get(String(s.rule).replace(/^class:/, ""))?.note;
     const text = datalog
-      ? h("span", { class: "mono" }, `${s.relation}(${s.fact.map((x) => (typeof x === "string" ? curie(x, studio.prefixes) : String(x))).join(", ")})`)
+      ? h("span", { class: "mono" }, `${s.relation}(${s.fact.map((x) => (typeof x === "string" ? curie(x, studio.prefixes) : formatValue(x))).join(", ")})`)
       : factText(s);
     return h(
       "li",
@@ -839,7 +840,7 @@ function cell(x) {
   }
   if (typeof x === "number" || typeof x === "bigint") return fmt(x, Number.isInteger(Number(x)) ? 0 : 3);
   if (typeof x === "boolean") return String(x);
-  return h("span", { class: "mono small" }, JSON.stringify(x, (_, v) => (typeof v === "bigint" ? v.toString() : v)));
+  return x instanceof Float64 ? formatValue(x) : h("span", { class: "mono small" }, formatValue(x));
 }
 
 function queryResult(result) {
@@ -859,13 +860,14 @@ function queryResult(result) {
 }
 
 function watchFeed(w) {
+  const rows = (list) => list.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : formatValue(x))).join(" · ")).join("\n") || "–";
   return h(
     "div",
     { class: "box" },
     h("h3", {}, `Watched query on ${w.branch}`),
     h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
-      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), f.added.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", f.removed.map((r) => r.map((x) => (typeof x === "string" ? studio.name(x) : String(x))).join(" · ")).join("\n") || "–", ms(f.ms)]), [5])
+      ? table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added), rows(f.removed), ms(f.ms)]), [5])
       : null,
   );
 }

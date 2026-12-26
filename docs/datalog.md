@@ -61,8 +61,8 @@ far(X) :- deg(X, N), N >= 2, M = N * 2 + 1, M != 7.
 - **Atoms** `r(t1, …, tn)` take variables, `_` and constants (`r` alone has no arguments).
   Relation names start with a lowercase letter, and a relation has one arity. Heads are atoms of
   relations the program defines (by facts or rules); the [snapshot relations](#snapshot-relations)
-  cannot be heads. `not`, `true`, `false` and the names of the functions and tests below are
-  reserved.
+  cannot be heads, except that a program may define a relation `quad` of its own, which then hides
+  the snapshot's. `not`, `true`, `false` and the names of the functions and tests below are reserved.
 - **Body literals**, separated by commas:
   - atoms, and negated atoms `!r(…)` or `not r(…)`;
   - comparisons `=`, `!=`, `<`, `<=`, `>`, `>=` between expressions; `X = expression` assigns `X`
@@ -70,7 +70,8 @@ far(X) :- deg(X, N), N >= 2, M = N * 2 + 1, M != 7.
   - the string tests `starts_with(S, P)`, `ends_with(S, P)` and `contains(S, P)`, which can be
     negated (`!contains(S, P)`);
   - aggregates `V = count : { body }`, `V = sum E : { body }`, `V = min E : { body }` and
-    `V = max E : { body }`, whose body is a list of literals like a rule's.
+    `V = max E : { body }`, whose body is a list of literals like a rule's and `E` any expression
+    over its variables (`S = sum (W + 1) * 2 : { edge(X, _, W) }`).
 - **Expressions**: variables, constants, `+ - * / %` on integers (`/` and `%` truncate toward
   zero), unary minus, parentheses, and the functions `strlen(S)` (in characters), `concat(S, …)`
   (one or more strings), `substr(S, start, length)` (in characters, from 0), `lower(S)`,
@@ -88,6 +89,7 @@ lists and maps (as whole values, which equality compares exactly).
 | `edge(U, V)`, `edge(U, V, W)` | every edge, with its weight; in a [multigraph](semantics.md#multigraphs) the projected edge and its weight |
 | `pedge(U, V, K)`, `pedge(U, V, K, W)` | the parallel edges of a multigraph, by key, with their weight (none in a simple graph) |
 | `triple(S, P, O)` | `pedge(S, O, P)`: a multigraph read as RDF triples |
+| `quad(S, P, O, G)` | the same edges with the key split into the predicate `P` and the name `G` of the graph that holds the triple, `""` for the default graph (see [RDF](rdf.md#the-mapping)) |
 | `attr(N, K, X)` | node `N` has attribute `K` with value `X` |
 | `eattr(U, V, K, X)` | the edge has attribute `K` with value `X` (in a multigraph, the projected edge's attributes: parallel key ↦ record, see [multigraphs](semantics.md#multigraphs)) |
 | `pattr(U, V, K, A, X)` | the parallel edge `K` has attribute `A` with value `X` |
@@ -120,6 +122,28 @@ types = [o for s, p, o in owl.relation("t") if s == "ex:tom" and p.endswith("#ty
 assert types == ["ex:Animal", "ex:Cat", "ex:Mammal"]
 ```
 
+- **Named graphs.** The key of a triple in a [named graph](rdf.md#the-mapping) is the predicate, a
+  space and the node ID of the graph's name. `triple` returns the key as it is, so a predicate
+  written as a constant finds the default graph only. `quad(S, P, O, G)` splits it, so rules can
+  select a graph, join within one, or keep counts and totals per graph. `G` is the name's node ID
+  (the IRI, `_:b` for a blank node) or `""`, the name of no graph, for the default graph. The key that
+  `pattr` takes is `concat(P, " ", G)` in a named graph and `P` in the default graph.
+
+```python
+from chronograph import rdf
+
+sources = rdf.parse("""PREFIX : <urn:>
+:x :says :a .   :g1 { :x :says :a , :b . :y :says :a }   :g2 { :y :says :c }""", "trig")
+statements = cg.datalog(sources, """
+size(G, N) :- quad(_, _, _, G), N = count : { quad(_, <urn:says>, _, G) }.
+single(S, O, G) :- quad(S, <urn:says>, O, G), N = count : { quad(S, <urn:says>, O, _) }, N = 1.
+""", policy="dynamic")
+assert statements.relation("size") == [("", 1), ("urn:g1", 3), ("urn:g2", 1)]
+assert statements.relation("single") == [
+    ("urn:x", "urn:b", "urn:g1"), ("urn:y", "urn:a", "urn:g1"), ("urn:y", "urn:c", "urn:g2"),
+]
+```
+
 ## Semantics
 
 - **Sets and fixpoints.** Relations are sets of facts, and the result is the least fixpoint of
@@ -131,15 +155,17 @@ assert types == ["ex:Animal", "ex:Cat", "ex:Mammal"]
   booleans (`false < true`); they are false for other pairs. Arithmetic is exact: an overflow, a
   division by zero, or an operand or function argument of the wrong type gives no value, and a
   literal with an expression without a value is false (so `X = 1 / 0` and `X != 1 / 0` both
-  are). No wrapped or rounded result is ever derived.
+  are). That includes the string tests, whose arguments must be strings: neither
+  `contains(5, "x")` nor `!contains(5, "x")` holds. No wrapped or rounded result is ever derived.
 - **Aggregates.** The variables of an aggregate's body that also occur outside every aggregate of
   the rule are its group variables; they must be bound before it. The aggregate ranges over the
   distinct assignments of the body's other variables (anonymous ones included): `count` counts
   them; `sum` adds the integer values of `E` (0 for a group without matches); `min` and `max`
   take the smallest and largest value in the order of values below (no value for a group without
-  matches). A `sum` that overflows or meets a value that is not an integer, and a `min` or `max`
-  that meets an expression without a value, have no value; a rule whose aggregate has no value
-  derives nothing for that group.
+  matches). A `sum` is exact in whatever order the values are added: only the total has to fit 128
+  bits, not the sums on the way to it. A `sum` whose total does not fit or that meets a value that
+  is not an integer, and a `min` or `max` that meets an expression without a value, have no value;
+  a rule whose aggregate has no value derives nothing for that group.
 - **Safety.** Every variable of a head, a negated atom, a test, a comparison or an aggregate's
   group must be bound by a positive atom, an assignment or an aggregate.
 - **Errors.** Syntax errors, unsafe rules, arity mismatches and negation or aggregation through
@@ -201,7 +227,9 @@ Policies:
   program has neither negation nor aggregates and no commit on the way deletes a fact of a
   snapshot relation the program reads (a removed node or edge, a changed weight, attribute or
   label); otherwise the index rebuilds with the reason, for example
-  `edge ("b", "c") removed in version … (snapshot facts deleted)`.
+  `edge ("b", "c") removed in version … (snapshot facts deleted)`. Only the facts count: a `label`
+  attribute that goes while `labels` still lists the same label deletes no `label` fact, and
+  removing an edge without attributes no `eattr` fact.
 - `"dynamic"` maintains every change incrementally.
 
 Under both policies, an update whose work would exceed its budget — half the work of the last
@@ -224,7 +252,7 @@ abandoned update, both):
 |---|---|
 | `mode`, `reason` | `"build"`, `"incremental"` or `"rebuild"`; the rebuild reason or `None` |
 | `version_steps` | commits between the previous version and the target (0 for a build) |
-| `changed_facts` | snapshot facts of the relations the program reads inserted or deleted by those commits |
+| `changed_facts` | snapshot facts of the relations the program reads that differ between the two versions, also when the index rebuilds (0 for a build) |
 | `inserted_facts`, `deleted_facts` | derived facts added and removed (every derived fact for a build) |
 | `overdeleted_facts`, `rederived_facts` | recursive facts deleted because no derivation from lower ranks was left, and those of them put back by rederivation |
 | `derivations` | rule instances (matches of a rule body) enumerated |
@@ -248,10 +276,12 @@ and a step lists the steps of its premises by index:
 
 The other literals of the rule (negated atoms, comparisons, tests, aggregates) hold for the
 bindings. A derivation is well-founded: in a recursive stratum it uses only premises of lower
-ranks, so premise indexes are always larger than the step's own and every path ends at snapshot
-facts or program facts. Among the instances that qualify, the first rule in program order and its
-smallest bindings (in the order of values) are chosen. Explanations of the same fact may differ
-between an updated index and a fresh evaluation, since ranks do; both are valid.
+ranks, and every path ends at snapshot facts or program facts. A step comes before the steps of all
+its premises, one that several steps share after the last of them, so the indexes in `premises` are
+always larger than the step's own, and the list read backwards derives every fact from facts it has
+met. Among the instances that qualify, the first rule in program order and its smallest bindings (in
+the order of values) are chosen. Explanations of the same fact may differ between an updated index
+and a fresh evaluation, since ranks do; both are valid.
 
 ```python
 steps = d.explain("reach", ("a", "c"))
@@ -260,6 +290,10 @@ assert steps is not None and [(s["relation"], s["fact"]) for s in steps] == [
 assert steps[0]["kind"] == "rule" and steps[0]["text"] == "reach(X, Z) :- reach(X, Y), edge(Y, Z)."
 assert steps[0]["bindings"] == {"X": "a", "Y": "b", "Z": "c"} and steps[0]["premises"] == [1, 2]
 assert d2.explain("reach", ("a", "c")) is None
+
+shared = cg.datalog(v1, "r(1).  r(2) :- r(1).  r(3) :- r(1), r(2).").explain("r", (3,))
+assert shared is not None
+assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [2]), ((1,), [])]
 ```
 
 ## Costs and limits
@@ -276,6 +310,16 @@ assert d2.explain("reach", ("a", "c")) is None
   hold up most of a transitive closure deletes and rechecks most facts. The budget bounds the
   work wasted before such an update rebuilds.
 - Counting stores one count per non-recursive fact, and ranks one integer per recursive fact.
+- An index holds every value once, and only while a fact of its version or the program holds it: a
+  replaced attribute value or a computed one goes with the last version that has it. An index that
+  follows a stream without end (moved along at every
+  [`without_history`](semantics.md#endless-histories-without_history)) stays as large as its facts.
+  It takes at most 2³² − 1 different values.
+- Parentheses, function calls and signs nest at most 128 levels deep, and a body (of a rule or an
+  aggregate) holds at most 128 atoms, negated atoms and aggregates; a program beyond that is a
+  syntax error with the position where it passes the limit. Everything else may have any length:
+  the terms of a sum, the arguments of `concat`, the comparisons, tests and assignments of a body.
+  Give a longer join a relation for a part of its atoms.
 - [Performance](performance.md#incremental-datalog-05) has measurements.
 
 ## WebAssembly
@@ -289,8 +333,10 @@ The [WebAssembly protocol](wasm.md) has an index kind and two operations:
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 
-Facts are arrays of values in the protocol's encoding (`$int` for integers outside JavaScript's
-safe range). Program errors carry the position as a UTF-16 offset.
+Facts are arrays of values in the protocol's encoding: `$int` tags for integers outside
+JavaScript's safe range (`BigInt` in the wrapper) and `$float` tags for integral floats (`Float64`),
+also inside lists and maps, so that `1` and `1.0` stay two values and a fact that was read can be sent
+back to `index_read` and `explain`. Program errors carry the position as a UTF-16 offset.
 
 ## Rust
 

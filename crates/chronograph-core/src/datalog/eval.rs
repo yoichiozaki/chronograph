@@ -15,7 +15,7 @@ use super::compile::{
 };
 use super::edb::{self, Cell, TermFact, Used};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
-use super::term::{Dict, Id, Term, UNDEFINED};
+use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
 
 /// The facts of one relation: the tuples in their natural column order with a payload (the
@@ -162,7 +162,6 @@ pub(crate) struct Counters {
     pub(crate) deleted: u64,
     pub(crate) overdeleted: u64,
     pub(crate) rederived: u64,
-    pub(crate) changed_facts: u64,
     pub(crate) copies: u64,
 }
 
@@ -170,6 +169,8 @@ pub(crate) struct Counters {
 pub(crate) enum Stop {
     /// An update exceeded its work budget: the caller rebuilds.
     Budget,
+    /// No ID is left for another value.
+    Full,
     Fail(Error),
 }
 
@@ -177,6 +178,19 @@ impl From<Error> for Stop {
     fn from(e: Error) -> Self {
         Stop::Fail(e)
     }
+}
+
+impl From<Full> for Stop {
+    fn from(_: Full) -> Self {
+        Stop::Full
+    }
+}
+
+/// The error of an evaluation that needs more values than there are IDs.
+pub(crate) fn too_many_values() -> Error {
+    Error::LimitExceeded(format!(
+        "a Datalog index holds at most {UNDEFINED} distinct values"
+    ))
 }
 
 pub(crate) type R<T> = std::result::Result<T, Stop>;
@@ -317,15 +331,14 @@ fn call(f: Func, args: &[Term]) -> Option<Term> {
     })
 }
 
-fn test(t: TestFn, a: &Term, b: &Term) -> bool {
-    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
-        return false;
-    };
-    match t {
+/// Whether a string test holds; `None` if an argument is not a string.
+fn test(t: TestFn, a: &Term, b: &Term) -> Option<bool> {
+    let (a, b) = (a.as_str()?, b.as_str()?);
+    Some(match t {
         TestFn::StartsWith => a.starts_with(b),
         TestFn::EndsWith => a.ends_with(b),
         TestFn::Contains => a.contains(b),
-    }
+    })
 }
 
 /// The value of an expression, `None` if undefined (an operation on values of the wrong type,
@@ -338,7 +351,13 @@ fn eval(dict: &Dict, e: &Expr, b: &[Id]) -> Option<Term> {
             Term::Int(i) => i.checked_neg().map(Term::Int),
             _ => None,
         },
-        Expr::Bin(op, x, y) => arith(*op, &eval(dict, x, b)?, &eval(dict, y, b)?),
+        Expr::Chain(first, rest) => {
+            let mut value = eval(dict, first, b)?;
+            for (op, e) in rest {
+                value = arith(*op, &value, &eval(dict, e, b)?)?;
+            }
+            Some(value)
+        }
         Expr::Call(f, args) => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
@@ -407,69 +426,82 @@ impl<'a> Ctx<'a> {
     }
 
     /// Runs `steps[k..]` with bindings `b`, calling `emit` for every complete match; returns
-    /// `false` if `emit` stopped the enumeration.
-    fn run(&mut self, steps: &[Step], k: usize, b: &mut [Id], emit: &mut Emit<'_>) -> R<bool> {
-        let Some(step) = steps.get(k) else {
-            self.c.derivations += 1;
-            return emit(self.dict, b);
-        };
+    /// `false` if `emit` stopped the enumeration. Recurses once per scan: filters, of which a body
+    /// may have any number, run in a loop.
+    fn run(&mut self, steps: &[Step], mut k: usize, b: &mut [Id], emit: &mut Emit<'_>) -> R<bool> {
         let prog: &'a Program = self.prog;
-        match step {
-            Step::Scan {
+        while let Some(step) = steps.get(k) {
+            let Step::Scan {
                 lit,
                 rel,
                 index,
                 prefix,
                 rest,
-            } => {
-                let r = self.rel(*lit, *rel);
-                let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
-                let order: &[usize] = &prog.rels[*rel].indexes[*index];
-                let limit = self
-                    .ranks
-                    .filter(|(rels, _)| rels[*rel])
-                    .map(|(_, max)| max);
-                let mut out: R<bool> = Ok(true);
-                let mut natural = Vec::new();
-                r.scan(*index, &key, &mut |t, meta| {
-                    if let Err(e) = self.tick(1) {
-                        out = Err(e);
-                        return false;
+            } = step
+            else {
+                if !self.holds(step, b)? {
+                    return Ok(true);
+                }
+                k += 1;
+                continue;
+            };
+            let r = self.rel(*lit, *rel);
+            let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
+            let order: &[usize] = &prog.rels[*rel].indexes[*index];
+            let limit = self
+                .ranks
+                .filter(|(rels, _)| rels[*rel])
+                .map(|(_, max)| max);
+            let mut out: R<bool> = Ok(true);
+            let mut natural = Vec::new();
+            r.scan(*index, &key, &mut |t, meta| {
+                if let Err(e) = self.tick(1) {
+                    out = Err(e);
+                    return false;
+                }
+                if let Some(max) = limit {
+                    let m = meta.unwrap_or_else(|| {
+                        natural.clear();
+                        natural.resize(t.len(), 0);
+                        for (j, &c) in order.iter().enumerate() {
+                            natural[c] = t[j];
+                        }
+                        r.facts.get(&natural).copied().unwrap_or(u64::MAX)
+                    });
+                    if m >= max {
+                        return true;
                     }
-                    if let Some(max) = limit {
-                        let m = meta.unwrap_or_else(|| {
-                            natural.clear();
-                            natural.resize(t.len(), 0);
-                            for (j, &c) in order.iter().enumerate() {
-                                natural[c] = t[j];
+                }
+                for (j, col) in rest.iter().enumerate() {
+                    let v = t[key.len() + j];
+                    match col {
+                        Col::Bind(x) => b[*x as usize] = v,
+                        Col::Check(x) => {
+                            if b[*x as usize] != v {
+                                return true;
                             }
-                            r.facts.get(&natural).copied().unwrap_or(u64::MAX)
-                        });
-                        if m >= max {
-                            return true;
                         }
                     }
-                    for (j, col) in rest.iter().enumerate() {
-                        let v = t[key.len() + j];
-                        match col {
-                            Col::Bind(x) => b[*x as usize] = v,
-                            Col::Check(x) => {
-                                if b[*x as usize] != v {
-                                    return true;
-                                }
-                            }
-                        }
+                }
+                match self.run(steps, k + 1, b, emit) {
+                    Ok(true) => true,
+                    other => {
+                        out = other;
+                        false
                     }
-                    match self.run(steps, k + 1, b, emit) {
-                        Ok(true) => true,
-                        other => {
-                            out = other;
-                            false
-                        }
-                    }
-                });
-                out
-            }
+                }
+            });
+            return out;
+        }
+        self.c.derivations += 1;
+        emit(self.dict, b)
+    }
+
+    /// Whether a step other than a scan holds for the bindings; binds the variable of an
+    /// assignment or an aggregate.
+    fn holds(&mut self, step: &Step, b: &mut [Id]) -> R<bool> {
+        Ok(match step {
+            Step::Scan { .. } => unreachable!("scans enumerate"),
             Step::Neg {
                 lit,
                 rel,
@@ -479,11 +511,7 @@ impl<'a> Ctx<'a> {
                 let r = self.rel(*lit, *rel);
                 let key: Vec<Id> = prefix.iter().map(|a| arg_value(a, b)).collect();
                 self.tick(1)?;
-                if r.has_prefix(*index, &key) {
-                    Ok(true)
-                } else {
-                    self.run(steps, k + 1, b, emit)
-                }
+                !r.has_prefix(*index, &key)
             }
             Step::Agg {
                 lit,
@@ -496,56 +524,37 @@ impl<'a> Ctx<'a> {
                 let r = self.rel(*lit, *rel);
                 let key: Vec<Id> = key.iter().map(|v| b[*v as usize]).collect();
                 self.tick(1)?;
-                match group_value(r, &key).or(prog.aggs[*agg].default) {
-                    None | Some(UNDEFINED) => Ok(true),
+                match group_value(r, &key).or(self.prog.aggs[*agg].default) {
+                    None | Some(UNDEFINED) => false,
+                    Some(v) if *out_bound => b[*out as usize] == v,
                     Some(v) => {
-                        if *out_bound {
-                            if b[*out as usize] != v {
-                                return Ok(true);
-                            }
-                        } else {
-                            b[*out as usize] = v;
-                        }
-                        self.run(steps, k + 1, b, emit)
+                        b[*out as usize] = v;
+                        true
                     }
                 }
             }
             Step::Test { neg, test: t, args } => {
+                // Without two strings the test is neither true nor false: its negation fails too.
                 let holds = match (eval(self.dict, &args[0], b), eval(self.dict, &args[1], b)) {
                     (Some(x), Some(y)) => test(*t, &x, &y),
-                    _ => false,
+                    _ => None,
                 };
-                if holds != *neg {
-                    self.run(steps, k + 1, b, emit)
-                } else {
-                    Ok(true)
-                }
+                holds == Some(!*neg)
             }
-            Step::Cmp { op, lhs, rhs } => {
-                if compare(self.dict, *op, lhs, rhs, b) {
-                    self.run(steps, k + 1, b, emit)
-                } else {
-                    Ok(true)
-                }
-            }
+            Step::Cmp { op, lhs, rhs } => compare(self.dict, *op, lhs, rhs, b),
             Step::Assign { var, expr } => {
                 let id = match expr {
-                    Expr::Var(v) => Some(b[*v as usize]),
-                    Expr::Const(c) => Some(*c),
+                    Expr::Var(v) => b[*v as usize],
+                    Expr::Const(c) => *c,
                     _ => match eval(self.dict, expr, b) {
-                        Some(t) => Some(self.dict.intern(t, &mut self.c.copies)?),
-                        None => None,
+                        Some(t) => self.dict.intern(t, &mut self.c.copies)?,
+                        None => return Ok(false),
                     },
                 };
-                match id {
-                    Some(v) => {
-                        b[*var as usize] = v;
-                        self.run(steps, k + 1, b, emit)
-                    }
-                    None => Ok(true),
-                }
+                b[*var as usize] = id;
+                true
             }
-        }
+        })
     }
 
     /// The change entries of a literal: `(values, sign)` with the values its delta plan binds
@@ -601,10 +610,34 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// An exact sum of `i128` values, `low + wraps · 2^128`: no intermediate result is lost, so only
+/// the total has to fit 128 bits, whatever the order of the additions (which follows the order in
+/// which an index met the values, and so differs between an updated and a fresh one).
+#[derive(Clone, Copy, Default)]
+struct ExactSum {
+    low: i128,
+    wraps: i64,
+}
+
+impl ExactSum {
+    fn add(&mut self, x: i128) {
+        let (low, wrapped) = self.low.overflowing_add(x);
+        self.low = low;
+        if wrapped {
+            self.wraps += if x < 0 { -1 } else { 1 };
+        }
+    }
+
+    fn total(self) -> Option<i128> {
+        (self.wraps == 0).then_some(self.low)
+    }
+}
+
 /// An aggregate's running value.
 enum Acc {
     Count(u64),
-    Sum(Option<i128>),
+    /// `None` once a value was undefined or not an integer.
+    Sum(Option<ExactSum>),
     Best {
         min: bool,
         best: Option<Term>,
@@ -616,7 +649,7 @@ impl Acc {
     fn new(f: AggFn) -> Self {
         match f {
             AggFn::Count => Acc::Count(0),
-            AggFn::Sum => Acc::Sum(Some(0)),
+            AggFn::Sum => Acc::Sum(Some(ExactSum::default())),
             AggFn::Min | AggFn::Max => Acc::Best {
                 min: f == AggFn::Min,
                 best: None,
@@ -629,12 +662,10 @@ impl Acc {
     fn add(&mut self, v: Option<Term>) {
         match self {
             Acc::Count(n) => *n += 1,
-            Acc::Sum(s) => {
-                *s = match (*s, v) {
-                    (Some(s), Some(Term::Int(x))) => s.checked_add(x),
-                    _ => None,
-                }
-            }
+            Acc::Sum(sum) => match (sum.as_mut(), v) {
+                (Some(s), Some(Term::Int(x))) => s.add(x),
+                _ => *sum = None,
+            },
             Acc::Best {
                 min,
                 best,
@@ -658,11 +689,13 @@ impl Acc {
         }
     }
 
-    fn finish(self, dict: &mut Dict, copies: &mut u64) -> Result<Id> {
+    fn finish(self, dict: &mut Dict, copies: &mut u64) -> std::result::Result<Id, Full> {
         Ok(match self {
             Acc::Count(n) => dict.intern(Term::Int(i128::from(n)), copies)?,
-            Acc::Sum(Some(s)) => dict.intern(Term::Int(s), copies)?,
-            Acc::Sum(None) => UNDEFINED,
+            Acc::Sum(s) => match s.and_then(ExactSum::total) {
+                Some(total) => dict.intern(Term::Int(total), copies)?,
+                None => UNDEFINED,
+            },
             Acc::Best {
                 best: Some(b),
                 undefined: false,
@@ -706,12 +739,8 @@ fn stratum_size(store: &Store, stratum: &Stratum) -> u64 {
 /// Evaluates the program on `s` from scratch.
 pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
     let prog = env.prog;
-    let mut dict = Dict::new();
-    for t in &prog.consts {
-        dict.intern(t.clone(), &mut 0)?;
-    }
     let mut store = Store {
-        dict,
+        dict: Dict::new(&prog.consts)?,
         rels: prog.rels.iter().map(Rel::new).collect(),
         next_rank: 0,
     };
@@ -742,6 +771,16 @@ pub(crate) fn evaluate(env: &mut Env<'_>, s: &Snapshot) -> R<Store> {
         limit_facts(env.limits, done)?;
     }
     env.c.inserted = done;
+    let mut uses = vec![0u64; store.dict.bound()];
+    for r in &store.rels {
+        r.facts.scan(&[], &mut |t, _| {
+            for id in t.iter().filter(|id| **id != UNDEFINED) {
+                uses[*id as usize] += 1;
+            }
+            true
+        });
+    }
+    store.dict.settle_all(&uses);
     Ok(store)
 }
 
@@ -762,7 +801,7 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
     let names = s.names();
     let mut cache: Vec<Id> = vec![UNDEFINED; s.state().bound];
     let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
-    let mut failure: Option<Error> = None;
+    let mut failure: Option<Full> = None;
     let dict = &mut store.dict;
     let copies = &mut env.c.copies;
     edb::all_facts(s, used, &mut |facts| {
@@ -805,7 +844,7 @@ fn node_id(
     names: &NamesView,
     h: Handle,
     copies: &mut u64,
-) -> Result<Id> {
+) -> std::result::Result<Id, Full> {
     let slot = &mut cache[h as usize];
     if *slot == UNDEFINED {
         *slot = dict.intern(Term::Str(names.arc(h)), copies)?;
@@ -1028,7 +1067,6 @@ pub(crate) fn update(
             .is_some()
         {
             chg[r].push((ids, -1));
-            env.c.changed_facts += 1;
         }
     }
     for (b, terms) in inserted {
@@ -1043,7 +1081,6 @@ pub(crate) fn update(
             .is_none()
         {
             chg[r].push((ids, 1));
-            env.c.changed_facts += 1;
         }
     }
     let mut done = 0u64;
@@ -1062,6 +1099,14 @@ pub(crate) fn update(
         done += stratum_size(&new, stratum);
         limit_facts(env.limits, done)?;
     }
+    // `chg` holds the net changes of every stored relation.
+    let mut uses: BTreeMap<Id, i64> = BTreeMap::new();
+    for (t, sign) in chg.iter().flatten() {
+        for id in t.iter().filter(|id| **id != UNDEFINED) {
+            *uses.entry(*id).or_default() += i64::from(*sign);
+        }
+    }
+    new.dict.settle(uses, &mut env.c.copies);
     Ok(new)
 }
 
@@ -1444,12 +1489,57 @@ pub(crate) enum RawKind {
     },
 }
 
+impl RawStep {
+    fn premises(&self) -> &[usize] {
+        match &self.kind {
+            RawKind::Rule { premises, .. } => premises,
+            _ => &[],
+        }
+    }
+}
+
+/// Numbers the steps of a derivation, found breadth first, so that each comes before its premises
+/// even if several steps share one. Where that leaves a choice, the step found first comes first,
+/// so a derivation without shared facts stays in breadth-first order.
+fn premises_last(steps: Vec<RawStep>) -> Vec<RawStep> {
+    // How often steps without a place use each step.
+    let mut uses = vec![0usize; steps.len()];
+    for &p in steps.iter().flat_map(RawStep::premises) {
+        uses[p] += 1;
+    }
+    let mut place = vec![0; steps.len()];
+    let mut order = Vec::with_capacity(steps.len());
+    let mut ready = BTreeSet::from([0]);
+    while let Some(i) = ready.pop_first() {
+        place[i] = order.len();
+        order.push(i);
+        for &p in steps[i].premises() {
+            uses[p] -= 1;
+            if uses[p] == 0 {
+                ready.insert(p);
+            }
+        }
+    }
+    let mut steps: Vec<Option<RawStep>> = steps.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|i| {
+            let mut step = steps[i].take().expect("every step has one place");
+            if let RawKind::Rule { premises, .. } = &mut step.kind {
+                premises.iter_mut().for_each(|p| *p = place[*p]);
+            }
+            step
+        })
+        .collect()
+}
+
 /// A derivation of `tuple` (a fact of `rel` in `store`) down to snapshot facts and program
 /// facts, each fact explained once: for a derived fact, the first rule (in program order) with
 /// an instance that derives it, and among its instances the one whose bindings are smallest in
 /// the order of terms. In a recursive stratum only instances whose premises in the stratum have
-/// a lower rank than the fact qualify, which makes the derivation well-founded. `dict` is a
-/// scratch copy of the store's dictionary (rules may compute values).
+/// a lower rank than the fact qualify, which makes the derivation well-founded. Every step comes
+/// before the steps of its premises. `dict` is a scratch copy of the store's dictionary (rules may
+/// compute values).
 pub(crate) fn explain(
     prog: &Program,
     store: &Store,
@@ -1531,6 +1621,7 @@ pub(crate) fn explain(
             match run {
                 Ok(_) => {}
                 Err(Stop::Fail(e)) => return Err(e),
+                Err(Stop::Full) => return Err(too_many_values()),
                 Err(Stop::Budget) => unreachable!("explanations have no budget"),
             }
             if let Some(b) = best {
@@ -1567,5 +1658,5 @@ pub(crate) fn explain(
             premises,
         };
     }
-    Ok(steps)
+    Ok(premises_last(steps))
 }
