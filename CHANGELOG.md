@@ -279,6 +279,8 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - `avg` is the float nearest to the exact mean. Three values of the size of the largest float
+    overflowed to an infinity, and rounding could change the last digits.
   - An aggregate in `ORDER BY` reads the rows before the projection, in `query` as in standing
     queries: `RETURN m AS n, count(*) ORDER BY sum(n.v)` read the column `n` in `query` and the
     variable `n` in a standing query, so that pages differed. A name that only a column has is an

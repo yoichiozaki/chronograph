@@ -184,8 +184,9 @@ Function names are case-insensitive. `range(a, b, step)` lists `a`, `a + step`, 
 the direction of `step` (`range(2, 1)` and `range(1, 2, -1)` are `[]`). Its arguments must be
 integers (`null` is an error too), and a range of more than 10,000,000 values is an error. `sum`
 adds integers exactly (an integer result outside 64 bits is an error) and returns a float when
-any value is a float; `avg` returns a float computed from the exact integer total (`avg` of
-`2^62 + 1` and `-2^62` is `0.5`) and never overflows on finite values. A global aggregate over
+any value is a float; `avg` is the float nearest to the exact mean of its values, whatever their
+order and size (`avg` of `2^62 + 1` and `-2^62` is `0.5`; finite values never give an infinity,
+which only infinities and NaN among the values do). A global aggregate over
 no rows returns one row (`count(*) = 0`, `sum = 0`, `avg`, `min`, `max = null`, `collect = []`).
 Aggregates need the groups of a projection: they are allowed in the items of `RETURN` and `WITH`
 and in their `ORDER BY`, not inside each other, and nowhere else (property maps of patterns,

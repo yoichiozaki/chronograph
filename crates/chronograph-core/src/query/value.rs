@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use super::syntax::{BinOp, MAX_DEPTH};
 use crate::attrs::{Attrs, Value};
+use crate::bigint::BigInt;
 use crate::error::{Error, Result};
+use crate::rational::Rational;
 
 /// A value during evaluation: attribute values plus nodes and edges, identified by the node
 /// numbers of the graph view being read (see [`super::view::GraphView`]); an edge is `(tail,
@@ -152,6 +154,82 @@ pub(crate) fn float_to_int(f: f64) -> Option<i64> {
     (-TWO_POW_63..TWO_POW_63)
         .contains(&f)
         .then(|| f.trunc() as i64)
+}
+
+/// The sum of `values`, all numbers. Integers are added exactly (an i128 holds any realistic
+/// number of i64 values), floats on their own, so that integer cancellation is never lost to
+/// rounding.
+pub(crate) fn sum(values: &[V]) -> Result<V> {
+    let mut ints: i128 = 0;
+    let mut floats = None;
+    for v in values {
+        match v {
+            V::Int(i) => {
+                let total = ints.checked_add(i128::from(*i));
+                ints = total.ok_or_else(|| err("sum() overflows"))?;
+            }
+            V::Float(x) => floats = Some(floats.unwrap_or(0.0) + x),
+            _ => unreachable!("numbers only"),
+        }
+    }
+    match floats {
+        Some(floats) => Ok(V::Float(ints as f64 + floats)),
+        None => i64::try_from(ints)
+            .map(V::Int)
+            .map_err(|_| err("sum() overflows 64-bit integers")),
+    }
+}
+
+/// The arithmetic mean of `values`, all numbers: the float nearest to the exact mean, whatever
+/// their order and size. Infinities and NaN among them give what adding those gives. `None`
+/// without values.
+pub(crate) fn mean(values: &[V]) -> Option<f64> {
+    // The sums of the integers m of the values m * 2^e, by e. An m has at most 64 bits, so an
+    // i128 holds any realistic number of them.
+    let mut sums: BTreeMap<i64, i128> = BTreeMap::new();
+    let mut unbounded = None;
+    for v in values {
+        let (m, e) = match v {
+            V::Int(i) => (*i, 0),
+            V::Float(x) if x.is_finite() => scaled(*x),
+            V::Float(x) => {
+                unbounded = Some(unbounded.unwrap_or(0.0) + x);
+                continue;
+            }
+            _ => unreachable!("numbers only"),
+        };
+        *sums.entry(e).or_default() += i128::from(m);
+    }
+    if values.is_empty() || unbounded.is_some() {
+        return unbounded;
+    }
+    let least = sums.keys().next().copied().unwrap_or(0);
+    let total = sums.iter().fold(BigInt::zero(), |total, (e, m)| {
+        &total + &BigInt::from(*m).shl((e - least) as u64)
+    });
+    let count = BigInt::from(values.len());
+    let (total, count) = if least < 0 {
+        (total, count.shl(least.unsigned_abs()))
+    } else {
+        (total.shl(least as u64), count)
+    };
+    Rational::new(total, count).ok().map(|mean| mean.to_f64())
+}
+
+/// A finite float as `m * 2^e`, with an odd `m` or 0.
+fn scaled(x: f64) -> (i64, i64) {
+    let bits = x.to_bits();
+    let (exponent, fraction) = ((bits >> 52) & 0x7ff, bits & ((1 << 52) - 1));
+    let (m, e) = match exponent {
+        0 => (fraction, -1074),
+        _ => (fraction | 1 << 52, exponent as i64 - 1075),
+    };
+    if m == 0 {
+        return (0, 0);
+    }
+    let zeros = m.trailing_zeros();
+    let m = (m >> zeros) as i64;
+    (if x < 0.0 { -m } else { m }, e + i64::from(zeros))
 }
 
 /// Exact order of an integer and a float (NaN after every number).

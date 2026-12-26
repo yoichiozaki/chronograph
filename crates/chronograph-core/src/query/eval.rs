@@ -9,7 +9,7 @@ use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Quantifier};
 use super::value::{
     Key, Slots, V, attrs_map, bool_or_null, cmp_with, combined, decides, equal, err, float_to_int,
-    has_label, labels, negated, related, truth,
+    has_label, labels, mean, negated, related, sum, truth,
 };
 use super::view::GraphView;
 use crate::attrs::Value;
@@ -902,56 +902,16 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 .max_by(|a, b| self.order(a, b))
                 .unwrap_or(V::Null),
             "sum" | "avg" => {
-                // Integers are added exactly (an i128 holds any realistic number of i64 values),
-                // floats on their own, so that integer cancellation is never lost to rounding.
-                let mut ints: i128 = 0;
-                let mut floats = 0.0;
-                let mut any_float = false;
-                for v in &values {
-                    match v {
-                        V::Int(i) => {
-                            ints = ints
-                                .checked_add(i128::from(*i))
-                                .ok_or_else(|| err(format!("{name}() overflows")))?;
-                        }
-                        V::Float(f) => {
-                            any_float = true;
-                            floats += f;
-                        }
-                        other => {
-                            return Err(err(format!(
-                                "{name}() needs numbers, got a {}",
-                                other.type_name()
-                            )));
-                        }
-                    }
+                let number = |v: &V| matches!(v, V::Int(_) | V::Float(_));
+                if let Some(other) = values.iter().find(|v| !number(v)) {
+                    return Err(err(format!(
+                        "{name}() needs numbers, got a {}",
+                        other.type_name()
+                    )));
                 }
-                if name == "avg" {
-                    if values.is_empty() {
-                        return Ok(V::Null);
-                    }
-                    let n = values.len() as f64;
-                    let mean = (ints as f64 + floats) / n;
-                    let finite = values
-                        .iter()
-                        .all(|v| !matches!(v, V::Float(f) if !f.is_finite()));
-                    if mean.is_finite() || !finite {
-                        V::Float(mean)
-                    } else {
-                        // The total of finite values overflowed: add the values divided by n.
-                        let scaled: f64 = values
-                            .iter()
-                            .map(|v| match v {
-                                V::Float(f) => f / n,
-                                _ => 0.0,
-                            })
-                            .sum();
-                        V::Float(ints as f64 / n + scaled)
-                    }
-                } else if any_float {
-                    V::Float(ints as f64 + floats)
-                } else {
-                    V::Int(i64::try_from(ints).map_err(|_| err("sum() overflows 64-bit integers"))?)
+                match name {
+                    "sum" => sum(&values)?,
+                    _ => mean(&values).map_or(V::Null, V::Float),
                 }
             }
             _ => unreachable!("aggregate names are checked"),

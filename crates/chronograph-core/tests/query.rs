@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chronograph_core::{Error, Graph, QueryResult, Snapshot, Value, execute, query};
+use chronograph_core::{Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query};
 use common::Rng;
 
 fn run(s: &Snapshot, text: &str) -> QueryResult {
@@ -1021,6 +1021,46 @@ fn averages_are_exact_for_integers_and_do_not_overflow() {
         panic!("avg is a float")
     };
     assert!(nan.is_nan());
+    // The mean of equal values is that value, whatever their number.
+    for x in [f64::MAX, -f64::MAX, 0.1, f64::MIN_POSITIVE, 5e-324, -3.0] {
+        for n in [1, 2, 3, 9, 11, 100] {
+            assert_eq!(
+                avg(&vec![Value::Float(x); n]),
+                Value::Float(x),
+                "{n} x {x:e}"
+            );
+        }
+    }
+    // The nearest float to the exact mean of any numbers in any order, within their range.
+    let mut rng = Rng::new(330);
+    for case in 0..400 {
+        let kind = rng.below(4);
+        let xs: Vec<Value> = (0..1 + rng.below(12))
+            .map(|_| match kind {
+                0 => Value::Int(rng.next_u64() as i64),
+                1 => Value::Float(*rng.pick(&[f64::MAX, -f64::MAX, 1e308, 1.0, -1e-300])),
+                2 if rng.below(2) == 0 => Value::Int(rng.below(1_000) as i64 - 500),
+                // Any finite float, or decimal fractions.
+                2 => Value::Float((rng.below(2_000) as f64 - 1_000.0) / 100.0),
+                _ => Value::Float(f64::from_bits(rng.next_u64() & !(1 << 62))),
+            })
+            .collect();
+        let exact = |x: &Value| match x {
+            Value::Int(i) => Rational::from(*i),
+            Value::Float(x) => Rational::from_f64(*x).unwrap(),
+            _ => unreachable!(),
+        };
+        let total = xs.iter().fold(Rational::zero(), |t, x| &t + &exact(x));
+        let mean = total.checked_div(&Rational::from(xs.len())).unwrap();
+        let expected = Value::Float(mean.to_f64());
+        assert_eq!(avg(&xs), expected, "case {case}: {xs:?}");
+        let mut reversed = xs.clone();
+        reversed.reverse();
+        assert_eq!(avg(&reversed), expected, "case {case}: {xs:?}");
+        let (low, high) = (xs.iter().map(exact).min(), xs.iter().map(exact).max());
+        assert!(low.unwrap() <= mean && mean <= high.unwrap());
+        assert!(mean.to_f64().is_finite());
+    }
     // DISTINCT, ignored nulls and empty groups.
     let mut g = Graph::directed();
     for (id, x) in [("a", Some(1)), ("b", Some(1)), ("c", Some(2)), ("d", None)] {

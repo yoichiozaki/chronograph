@@ -6,7 +6,9 @@ from __future__ import annotations
 import os
 import random
 import statistics
+import sys
 import unittest
+from fractions import Fraction
 from typing import Any
 
 import chronograph as cg
@@ -307,6 +309,34 @@ class Semantics(unittest.TestCase):
             g.add_node("no value")
             with self.subTest(xs=xs):
                 self.assertEqual(cg.query(g.commit(), "MATCH (n) RETURN avg(n.x)").value(), statistics.mean(xs))
+        # The nearest float to the exact mean, also in a standing query that an update moves.
+        top = sys.float_info.max
+        rng = random.Random(330)
+        groups: list[list[int | float]] = [[x] * n for x in (top, -top, 0.1, 5e-324) for n in (2, 3, 9, 11)]
+        groups += [[top, top, -top], [top, -top, 1e-300], [top, -top, top, 3], [2**63 - 1, 1e300, -1e300, 0.5]]
+        for _ in range(60):
+            n = rng.randrange(1, 9)
+            groups.append(
+                [
+                    rng.choice([rng.randrange(-(2**63), 2**63), rng.uniform(-1, 1) * 10.0 ** rng.randrange(-300, 300)])
+                    for _ in range(n)
+                ]
+            )
+        text = "MATCH (n) RETURN avg(n.x)"
+        for xs in groups:
+            g = cg.Graph()
+            for i, x in enumerate(xs):
+                g.add_node(str(i), {"x": x})
+            s = g.commit()
+            g.add_node("one more", {"x": xs[0]})
+            t = g.commit()
+            standing = cg.standing_query(s, text)
+            for snapshot, values, moved in ((s, xs, standing), (t, [*xs, xs[0]], standing.at(t))):
+                exact = float(sum(map(Fraction, values)) / len(values))
+                with self.subTest(xs=values):
+                    self.assertEqual(cg.query(snapshot, text).value(), exact)
+                    self.assertEqual(moved.result.value(), exact)
+                    self.assertTrue(float(min(values)) <= exact <= float(max(values)))
 
 
 if __name__ == "__main__":
