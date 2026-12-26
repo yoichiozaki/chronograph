@@ -5,9 +5,9 @@ use chronograph_core::algorithms::generators::{
     balanced_tree, barbell_graph, caveman_graph, complete_bipartite_graph, complete_graph,
     complete_multipartite_graph, cycle_graph, empty_graph, full_rary_tree, gnm_random_graph,
     gnp_random_graph, grid_2d_graph, havel_hakimi_graph, hypercube_graph, ladder_graph,
-    lollipop_graph, planted_partition_graph, random_geometric_graph, random_labeled_tree,
-    random_regular_graph, random_tournament, star_graph, stochastic_block_model, turan_graph,
-    watts_strogatz_graph,
+    lollipop_graph, newman_watts_strogatz_graph, path_graph, planted_partition_graph,
+    powerlaw_cluster_graph, random_geometric_graph, random_labeled_tree, random_regular_graph,
+    random_tournament, star_graph, stochastic_block_model, turan_graph, watts_strogatz_graph,
 };
 use chronograph_core::{Error, Snapshot};
 
@@ -84,11 +84,12 @@ fn geometric_graphs_join_points_two_narrow_cells_apart() {
 }
 
 /// Impossible sizes once wrapped to empty graphs or panicked while reserving memory; they must
-/// raise size errors before anything is enumerated.
+/// raise size errors before anything is enumerated. One version holds `2^32 - 2` nodes, one less
+/// than a lineage has names for.
 #[test]
 fn impossible_sizes_raise_size_errors() {
     let big = usize::MAX;
-    let beyond = u32::MAX as usize + 1;
+    let beyond = u32::MAX as usize;
     let zeros = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
     let capacity: Vec<(&str, Result<Snapshot, Error>)> = vec![
         ("bipartite", complete_bipartite_graph(1, big)),
@@ -103,6 +104,7 @@ fn impossible_sizes_raise_size_errors() {
         ),
         ("empty", empty_graph(1 << 63, false)),
         ("empty", empty_graph(beyond, true)),
+        ("path", path_graph(beyond, false)),
         ("cycle", cycle_graph(beyond, false)),
         ("star", star_graph(big)),
         ("star", star_graph(beyond - 1)),
@@ -116,6 +118,14 @@ fn impossible_sizes_raise_size_errors() {
         ("gnm", gnm_random_graph(beyond, 0, 0, false)),
         ("regular", random_regular_graph(2, beyond, 0)),
         ("tournament", random_tournament(beyond, 0)),
+        ("tree", random_labeled_tree(beyond, 0)),
+        ("cluster", powerlaw_cluster_graph(beyond, 1, 0.5, 0)),
+        ("small world", watts_strogatz_graph(beyond, 0, 0.5, 0)),
+        (
+            "small world",
+            newman_watts_strogatz_graph(beyond, 0, 0.5, 0),
+        ),
+        ("geometric", random_geometric_graph(beyond, 0.0, 0)),
     ];
     for (what, result) in capacity {
         assert_eq!(result.unwrap_err(), Error::CapacityExceeded, "{what}");
@@ -123,7 +133,7 @@ fn impossible_sizes_raise_size_errors() {
     let edges: Vec<(&str, Result<Snapshot, Error>)> = vec![
         ("tournament", random_tournament(1 << 31, 0)),
         ("complete", complete_graph(1 << 31, false)),
-        ("complete", complete_graph(u32::MAX as usize, true)),
+        ("complete", complete_graph(beyond - 1, true)),
         ("gnm", gnm_random_graph(1 << 31, 1 << 60, 0, true)),
         ("gnp", gnp_random_graph(1 << 31, 0.5, 0, false)),
         ("bipartite", complete_bipartite_graph(1 << 31, 1 << 30)),
@@ -136,10 +146,16 @@ fn impossible_sizes_raise_size_errors() {
             "block model",
             stochastic_block_model(&[1 << 31], &[vec![1.0]], 0, false),
         ),
+        ("geometric", random_geometric_graph(1 << 31, 0.5, 0)),
+        ("geometric", random_geometric_graph(1 << 31, 9.0, 0)),
     ];
     for (what, result) in edges {
         assert_eq!(result.unwrap_err(), Error::Overflow("edge count"), "{what}");
     }
+    assert_eq!(
+        planted_partition_graph(big, 0, 0.5, 0.1, 0).unwrap_err(),
+        Error::Overflow("number of blocks")
+    );
     // Nodes counted in a degree sequence are bounded by its length; an empty clique family
     // returns at once however many cliques are asked for.
     assert_eq!(caveman_graph(big, 0).unwrap().node_count(), 0);

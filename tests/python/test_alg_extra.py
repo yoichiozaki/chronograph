@@ -760,6 +760,20 @@ class OperatorTests(OracleCase):
             alg.is_isomorphic(alg.cartesian_product(gen.path_graph(3), gen.path_graph(4)), gen.grid_2d_graph(3, 4))
         )
 
+    def test_impossible_products_raise_size_errors(self) -> None:
+        # More pairs of nodes than a version holds, or more edges than any memory.
+        many = gen.empty_graph(70_000)
+        for product in (
+            alg.cartesian_product,
+            alg.tensor_product,
+            alg.strong_product,
+            alg.lexicographic_product,
+        ):
+            with self.assertRaises(cg.LimitExceededError):
+                product(many, many)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.lexicographic_product(gen.complete_graph(300), gen.empty_graph(300_000))
+
     def test_contraction_quotient_and_relabeling(self) -> None:
         for seed in range(4):
             directed = seed % 2 == 1
@@ -926,6 +940,7 @@ class GeneratorTests(OracleCase):
             lambda: gen.complete_bipartite_graph(1, 2**64 - 1),
             lambda: gen.stochastic_block_model([2**64 - 1, 1], [[0, 0], [0, 0]]),
             lambda: gen.empty_graph(2**63),
+            lambda: gen.empty_graph(2**32 - 1),
             lambda: gen.random_tournament(2**31),
             lambda: gen.complete_graph(2**31),
             lambda: gen.star_graph(2**64 - 1),

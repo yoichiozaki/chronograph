@@ -11,11 +11,16 @@
 //! wins, as in NetworkX). The others create or merge nodes and edges and return graphs without
 //! attributes. A multigraph is read through its projection, so its nodes keep their
 //! attributes but its edges do not.
+//!
+//! Products, line graphs and complements can be far larger than their operands. Their sizes are
+//! checked before anything is built: more nodes than one version can hold (`2^32 - 2`) give
+//! [`Error::CapacityExceeded`], and nodes or edges that cannot be allocated [`Error::Overflow`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
+use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
 use super::{new_snapshot, require_directed, require_undirected};
 use crate::attrs::Attrs;
@@ -205,6 +210,7 @@ pub fn ego_graph(
 /// that are not adjacent (ordered pairs if directed); self-loops are dropped.
 pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
+    edges_fit(complement_edges(&g))?;
     let mut edges = Vec::new();
     for u in 0..g.n() {
         let start = if g.directed { 0 } else { u + 1 };
@@ -215,6 +221,19 @@ pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
         }
     }
     new_snapshot(g.directed, &g.ids, &edges, "complement")
+}
+
+/// The number of edges that are not self-loops.
+fn plain_edges(g: &Frozen) -> u128 {
+    (g.edges - (0..g.n()).filter(|&v| g.has_self_loop(v)).count()) as u128
+}
+
+/// The number of edges of the complement.
+fn complement_edges(g: &Frozen) -> u128 {
+    let n = g.n() as u128;
+    let pairs = n * n.saturating_sub(1);
+    let pairs = if g.directed { pairs } else { pairs / 2 };
+    pairs - plain_edges(g)
 }
 
 /// The directed graph with every edge reversed (attributes kept).
@@ -311,6 +330,7 @@ pub fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 pub fn disjoint_union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
+    nodes_sum(ga.n(), gb.n())?;
     let mut nodes: Vec<AttrNode> = Vec::new();
     let mut edges: Vec<AttrEdge> = Vec::new();
     for (prefix, s, g) in [("0-", a, &ga), ("1-", b, &gb)] {
@@ -419,6 +439,8 @@ fn pair_id(u: &str, v: &str, separator: &str) -> Arc<str> {
 /// directed: when the head of one is the tail of the other). Weights 1.
 pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     let g = snapshot.frozen();
+    nodes(g.edges)?;
+    edges_fit(line_graph_edges(&g))?;
     let list = g.edge_list();
     let ids: Vec<Arc<str>> = list
         .iter()
@@ -457,6 +479,20 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     new_snapshot(g.directed, &ids, &edges, "line graph")
 }
 
+/// The number of edges of the line graph: a pair of edges for each node that they share (if
+/// directed, of an arc into it and an arc out of it).
+fn line_graph_edges(g: &Frozen) -> u128 {
+    let pairs = |v| {
+        let d = g.out(v).len() as u128;
+        if g.directed {
+            g.inc(v).len() as u128 * d
+        } else {
+            d * d.saturating_sub(1) / 2
+        }
+    };
+    (0..g.n()).map(pairs).sum()
+}
+
 /// The k-th power: an edge (weight 1) between distinct nodes at hop distance at most `k`
 /// (undirected graphs).
 pub fn power(snapshot: &Snapshot, k: u128) -> Result<Snapshot> {
@@ -485,21 +521,36 @@ enum Product {
     Lexicographic,
 }
 
+/// The number of edges of a product, without those that self-loops add.
+fn product_edges(a: &Frozen, b: &Frozen, kind: Product) -> u128 {
+    let (na, nb) = (a.n() as u128, b.n() as u128);
+    let (ea, eb) = (plain_edges(a), plain_edges(b));
+    let cartesian = ea * nb + na * eb;
+    let tensor = ea * eb * if a.directed { 1 } else { 2 };
+    match kind {
+        Product::Cartesian => cartesian,
+        Product::Tensor => tensor,
+        Product::Strong => cartesian + tensor,
+        Product::Lexicographic => (ea * nb).saturating_mul(nb).saturating_add(na * eb),
+    }
+}
+
 fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let directed = ga.directed;
-    let id = |x: usize, y: usize| pair_id(&ga.ids[x], &gb.ids[y], separator);
-    let mut ids = Vec::new();
-    for x in 0..ga.n() {
-        for y in 0..gb.n() {
-            ids.push(id(x, y));
-        }
+    let (na, nb) = (ga.n(), gb.n());
+    let n = nodes_product(na, nb)?;
+    edges_fit(product_edges(&ga, &gb, kind))?;
+    let mut ids: Vec<Arc<str>> = room(n as u128, "node count")?;
+    // Node `(x, y)` is number `x * nb + y`.
+    let id = |x: usize, y: usize| x * nb + y;
+    for x in &ga.ids {
+        ids.extend(gb.ids.iter().map(|y| pair_id(x, y, separator)));
     }
-    let mut edges: BTreeMap<(Arc<str>, Arc<str>), u64> = BTreeMap::new();
-    let mut add = |u: Arc<str>, v: Arc<str>| {
-        let k = if directed || u <= v { (u, v) } else { (v, u) };
-        edges.insert(k, 1);
+    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut add = |u: usize, v: usize| {
+        edges.insert(if directed || u <= v { (u, v) } else { (v, u) });
     };
     let arcs = |g: &Frozen| -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -512,19 +563,19 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
         out
     };
     let (aa, ab) = (arcs(&ga), arcs(&gb));
-    let cartesian = |add: &mut dyn FnMut(Arc<str>, Arc<str>)| {
+    let cartesian = |add: &mut dyn FnMut(usize, usize)| {
         for &(x1, x2) in &aa {
-            for y in 0..gb.n() {
+            for y in 0..nb {
                 add(id(x1, y), id(x2, y));
             }
         }
-        for x in 0..ga.n() {
+        for x in 0..na {
             for &(y1, y2) in &ab {
                 add(id(x, y1), id(x, y2));
             }
         }
     };
-    let tensor = |add: &mut dyn FnMut(Arc<str>, Arc<str>)| {
+    let tensor = |add: &mut dyn FnMut(usize, usize)| {
         for &(x1, x2) in &aa {
             for &(y1, y2) in &ab {
                 add(id(x1, y1), id(x2, y2));
@@ -540,20 +591,23 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
         }
         Product::Lexicographic => {
             for &(x1, x2) in &aa {
-                for y1 in 0..gb.n() {
-                    for y2 in 0..gb.n() {
+                for y1 in 0..nb {
+                    for y2 in 0..nb {
                         add(id(x1, y1), id(x2, y2));
                     }
                 }
             }
-            for x in 0..ga.n() {
+            for x in 0..na {
                 for &(y1, y2) in &ab {
                     add(id(x, y1), id(x, y2));
                 }
             }
         }
     }
-    let edges: Edges = edges.into_iter().map(|((u, v), w)| (u, v, w)).collect();
+    let edges: Edges = edges
+        .into_iter()
+        .map(|(u, v)| (ids[u].clone(), ids[v].clone(), 1))
+        .collect();
     new_snapshot(directed, &ids, &edges, "product")
 }
 
@@ -694,4 +748,48 @@ pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> 
         .map(|(u, v, w)| (names[u].clone(), names[v].clone(), w, attrs.edge(u, v)))
         .collect();
     attributed_snapshot(g.directed, &nodes, &edges, "relabel")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rng::Rng;
+    use super::*;
+
+    #[test]
+    fn sizes_are_known_in_advance() {
+        let mut rng = Rng::new(456);
+        let mut random = |directed: bool, loops: bool| {
+            let n = 1 + rng.below(6) as usize;
+            let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let mut g = Graph::new(directed);
+            g.add_nodes(names.iter().map(String::as_str)).unwrap();
+            for u in 0..n {
+                for v in if directed { 0 } else { u }..n {
+                    if (u != v || loops) && rng.below(2) == 0 {
+                        g.add_edge(&names[u], &names[v], 1).unwrap();
+                    }
+                }
+            }
+            g.commit("random")
+        };
+        let size = |made: Result<Snapshot>| made.unwrap().edge_count() as u128;
+        for round in 0..200 {
+            let (directed, loops) = (round % 2 == 0, round % 4 < 2);
+            let (a, b) = (random(directed, loops), random(directed, loops));
+            let (ga, gb) = (a.frozen(), b.frozen());
+            assert_eq!(size(complement(&a)), complement_edges(&ga));
+            assert_eq!(size(line_graph(&a, ",")), line_graph_edges(&ga));
+            for kind in [
+                Product::Cartesian,
+                Product::Tensor,
+                Product::Strong,
+                Product::Lexicographic,
+            ] {
+                let made = size(product(&a, &b, kind, ","));
+                let known = product_edges(&ga, &gb, kind);
+                // Self-loops add edges, but nothing that fits is refused.
+                assert!(made == known || (loops && made > known), "{round}");
+            }
+        }
+    }
 }

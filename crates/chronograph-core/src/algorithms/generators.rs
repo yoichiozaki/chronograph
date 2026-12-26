@@ -4,8 +4,8 @@
 //! library's seeded generator: the same seed gives the same graph on every platform (not the
 //! same graph as NetworkX for the same seed).
 //!
-//! Sizes are checked before anything is enumerated: more nodes than one lineage can hold
-//! (`2^32 - 1`), including node counts whose computation overflows, give
+//! Sizes are checked before anything is enumerated: more nodes than one version can hold
+//! (`2^32 - 2`), including node counts whose computation overflows, give
 //! [`Error::CapacityExceeded`], and a calculated number of edges that cannot be allocated gives
 //! [`Error::Overflow`].
 
@@ -15,8 +15,7 @@ use std::sync::Arc;
 use super::new_snapshot;
 use super::rng::Rng;
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
-use crate::symbols::MAX_HANDLES;
+use crate::graph::{MAX_LIVE_NODES, Snapshot};
 
 type Edges = Vec<(Arc<str>, Arc<str>, u64)>;
 
@@ -24,28 +23,28 @@ fn name(i: usize) -> Arc<str> {
     i.to_string().into()
 }
 
-/// `n` as a node count: `CapacityExceeded` beyond the handles of one lineage.
-fn nodes(n: usize) -> Result<usize> {
-    if n <= MAX_HANDLES {
+/// `n` as a node count: `CapacityExceeded` beyond the nodes of one version.
+pub(super) fn nodes(n: usize) -> Result<usize> {
+    if n <= MAX_LIVE_NODES {
         Ok(n)
     } else {
         Err(Error::CapacityExceeded)
     }
 }
 
-/// The node count `a + b`, `CapacityExceeded` if it overflows or exceeds one lineage.
-fn nodes_sum(a: usize, b: usize) -> Result<usize> {
+/// The node count `a + b`, `CapacityExceeded` if it overflows or exceeds one version.
+pub(super) fn nodes_sum(a: usize, b: usize) -> Result<usize> {
     nodes(a.checked_add(b).ok_or(Error::CapacityExceeded)?)
 }
 
-/// The node count `a * b`, `CapacityExceeded` if it overflows or exceeds one lineage.
-fn nodes_product(a: usize, b: usize) -> Result<usize> {
+/// The node count `a * b`, `CapacityExceeded` if it overflows or exceeds one version.
+pub(super) fn nodes_product(a: usize, b: usize) -> Result<usize> {
     nodes(a.checked_mul(b).ok_or(Error::CapacityExceeded)?)
 }
 
 /// An empty vector with room for `len` items, reserved fallibly: `Overflow(what)` if that
 /// much memory cannot be reserved (instead of a capacity panic or an aborted process).
-fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
+pub(super) fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
     let len = usize::try_from(len).map_err(|_| Error::Overflow(what))?;
     let mut out = Vec::new();
     out.try_reserve_exact(len)
@@ -53,9 +52,16 @@ fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
     Ok(out)
 }
 
+/// A copy of `value` for each of `n` nodes, reserved fallibly.
+fn per_node<T: Clone>(n: usize, value: T) -> Result<Vec<T>> {
+    let mut out = room(n as u128, "node count")?;
+    out.resize(n, value);
+    Ok(out)
+}
+
 /// `Overflow` unless the list of `count` edges can be allocated, checked before work
 /// proportional to `count` starts.
-fn edges_fit(count: u128) -> Result<()> {
+pub(super) fn edges_fit(count: u128) -> Result<()> {
     room::<(Arc<str>, Arc<str>, u64)>(count, "edge count").map(drop)
 }
 
@@ -179,9 +185,8 @@ pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
         return Err(Error::InvalidArgument("r must satisfy 1 <= r <= n".into()));
     }
     nodes(n)?;
-    let sizes: Vec<usize> = (0..r)
-        .map(|i| n / r + usize::from(i >= r - n % r))
-        .collect();
+    let mut sizes = room(r as u128, "node count")?;
+    sizes.extend((0..r).map(|i| n / r + usize::from(i >= r - n % r)));
     complete_multipartite_graph(&sizes)
 }
 
@@ -304,7 +309,7 @@ pub fn balanced_tree(r: usize, h: usize) -> Result<Snapshot> {
             (r.checked_pow(exp).ok_or_else(too_large)? - 1) / (r - 1)
         }
     };
-    if n > MAX_HANDLES {
+    if n > MAX_LIVE_NODES {
         return Err(too_large());
     }
     full_rary_tree(r, n)
@@ -586,7 +591,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
     }
     edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     for j in 1..=k / 2 {
         for u in 0..n {
             let v = (u + j) % n;
@@ -636,7 +641,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     // The lattice edges and at most one shortcut each.
     edges_fit(2 * nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     let mut lattice = Vec::new();
     for j in 1..=k / 2 {
         for u in 0..n {
@@ -841,6 +846,7 @@ pub fn planted_partition_graph(
     p_out: f64,
     seed: u64,
 ) -> Result<Snapshot> {
+    room::<f64>(l as u128 * l as u128, "number of blocks")?;
     let p: Vec<Vec<f64>> = (0..l)
         .map(|i| (0..l).map(|j| if i == j { p_in } else { p_out }).collect())
         .collect();
@@ -856,8 +862,13 @@ pub fn random_geometric_graph(n: usize, radius: f64, seed: u64) -> Result<Snapsh
             "radius must be nonnegative, got {radius}"
         )));
     }
+    // The expected number of edges: two random points of the square are this likely to be within
+    // `r <= 1` of each other, and little likelier for a larger radius.
+    let r = radius.min(1.0);
+    let near = r * r * (std::f64::consts::PI - 8.0 * r / 3.0 + r * r / 2.0);
+    edges_fit((near * pair_count(nodes(n)?, false) as f64) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut pos = room(nodes(n)? as u128, "node count")?;
+    let mut pos = room(n as u128, "node count")?;
     pos.extend((0..n).map(|_| (rng.unit(), rng.unit())));
     build(
         false,
@@ -923,10 +934,10 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
     if n <= 2 {
         return path_graph(n, false);
     }
-    nodes(n)?;
+    let mut degree = per_node(nodes(n)?, 1usize)?;
     let mut rng = Rng::new(seed);
-    let code: Vec<usize> = (0..n - 2).map(|_| rng.below(n as u64) as usize).collect();
-    let mut degree = vec![1usize; n];
+    let mut code: Vec<usize> = room(n as u128 - 2, "node count")?;
+    code.extend((0..n - 2).map(|_| rng.below(n as u64) as usize));
     for &c in &code {
         degree[c] += 1;
     }

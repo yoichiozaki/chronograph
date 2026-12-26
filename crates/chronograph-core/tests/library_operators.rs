@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chronograph_core::algorithms::generators::{complete_graph, empty_graph, star_graph};
 use chronograph_core::algorithms::{
-    compose, connected_double_edge_swap, disjoint_union, double_edge_swap, edge_subgraph,
-    ego_graph, is_connected, lattice_reference, omega, quotient_graph, random_reference,
-    relabel_nodes, reverse, sigma, subgraph, to_directed, union,
+    cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
+    double_edge_swap, edge_subgraph, ego_graph, is_connected, lattice_reference,
+    lexicographic_product, line_graph, omega, quotient_graph, random_reference, relabel_nodes,
+    reverse, sigma, strong_product, subgraph, tensor_product, to_directed, union,
 };
 use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
 
@@ -410,5 +412,39 @@ fn double_swaps_keep_degrees_and_weights_with_self_loops() {
                 assert_eq!(t.edge_count(), s.edge_count());
             }
         }
+    }
+}
+
+/// A product of two modest graphs can have more nodes than a version holds, or more edges than
+/// memory does. Both were once found out by filling the memory.
+#[test]
+fn impossible_products_raise_size_errors() {
+    type Operator = fn(&Snapshot, &Snapshot, &str) -> Result<Snapshot, Error>;
+    let products: [Operator; 4] = [
+        cartesian_product,
+        tensor_product,
+        strong_product,
+        lexicographic_product,
+    ];
+    let many = empty_graph(70_000, false).unwrap();
+    for product in products {
+        let err = product(&many, &many, ",").unwrap_err();
+        assert_eq!(err, Error::CapacityExceeded);
+    }
+    let edges = Error::Overflow("edge count");
+    let (dense, more) = (
+        complete_graph(300, false).unwrap(),
+        empty_graph(300_000, false).unwrap(),
+    );
+    assert_eq!(
+        lexicographic_product(&dense, &more, ",").unwrap_err(),
+        edges
+    );
+    // Two terabytes: nothing refuses them where the system promises memory that it does not have,
+    // as macOS does.
+    if Vec::<u8>::new().try_reserve_exact(1 << 40).is_err() {
+        assert_eq!(complement(&more).unwrap_err(), edges);
+        let star = star_graph(300_000).unwrap();
+        assert_eq!(line_graph(&star, ",").unwrap_err(), edges);
     }
 }

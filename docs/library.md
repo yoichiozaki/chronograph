@@ -421,9 +421,9 @@ their attributes, its edges do not.
 
 `chronograph.generators` returns new snapshots with nodes `"0"`, `"1"`, ... (except
 `grid_2d_graph`'s `"i,j"`, `hypercube_graph`'s bit strings and the named datasets). Sizes are
-checked before anything is built: more than `2**32 - 1` nodes, or an edge count that cannot be
-allocated, raises `LimitExceededError`. Deterministic families equal their NetworkX namesakes
-edge for edge:
+checked before anything is built: more than `2**32 - 2` nodes, or an edge count that cannot be
+allocated, raises `LimitExceededError` (as in the products, complements and line graphs above).
+Deterministic families equal their NetworkX namesakes edge for edge:
 
 - Classic: `empty_graph`, `complete_graph`, `cycle_graph`, `path_graph`, `star_graph`,
   `wheel_graph`, `complete_bipartite_graph`, `complete_multipartite_graph`, `turan_graph`,
