@@ -1149,6 +1149,130 @@ fn edge_attribute_batches_rebuild_each_owner_bucket_once() {
     }
 }
 
+/// Edges and weights changed in one batch, and nodes removed in one, rebuild every bucket of a
+/// remaining node once, whatever the number of changes at it.
+#[test]
+fn batches_at_a_hub_rebuild_its_buckets_once() {
+    use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};
+    let n = 1000usize;
+    for (directed, multi) in [(true, false), (false, false), (true, true), (false, true)] {
+        let ids: Vec<String> = (0..=n).map(|i| format!("leaf{i:04}")).collect();
+        let mut g = if multi {
+            Graph::new_multi(directed)
+        } else {
+            Graph::new(directed)
+        };
+        g.add_node("hub").unwrap();
+        g.add_nodes(&ids).unwrap();
+        // A star with a path through its leaves, every edge with attributes.
+        let spokes = ids.iter().map(|x| ("hub", x.as_str(), 3));
+        let path = ids.windows(2).map(|x| (x[0].as_str(), x[1].as_str(), 1));
+        let edges: Vec<(&str, &str, u64)> = spokes.chain(path).collect();
+        let k = [("k", Value::Int(1))];
+        if multi {
+            g.add_parallel_edges(
+                edges
+                    .iter()
+                    .map(|&(u, v, w)| (u, v, Some("e"), w, k.clone())),
+            )
+            .unwrap();
+        } else {
+            g.add_edges(edges.iter().copied()).unwrap();
+            g.set_edge_attrs(edges.iter().map(|&(u, v, _)| (u, v, "k", Value::Int(1))))
+                .unwrap();
+        }
+        let base = g.commit("base");
+        let written = |w: &Graph| {
+            let s = w.storage_stats();
+            (s.buckets_rebuilt, s.bucket_entries_written)
+        };
+        take(&WRITTEN);
+        let mut w = base.branch();
+        w.remove_nodes(&ids[1..]).unwrap();
+        // The hub keeps its edge to the first leaf, which loses the edge to the second one.
+        assert_eq!(take(&WRITTEN), 1);
+        assert_eq!(written(&w), if directed { (2, 1) } else { (2, 2) });
+        let tip = w.commit("pruned");
+        assert_eq!((tip.node_count(), tip.edge_count()), (2, 1));
+        let removed = diff(&base, &tip).unwrap();
+        assert_eq!(
+            (removed.removed_nodes.len(), removed.removed_edges.len()),
+            (n, 2 * n)
+        );
+        assert_eq!(removed.edge_attr_changes.len(), 2 * n);
+        let mut back = tip.branch();
+        back.apply_diff(&removed.inverse()).unwrap();
+        assert_eq!(back.commit("base").to_bytes(), base.to_bytes());
+        assert_eq!(tip.parent().unwrap().to_bytes(), base.to_bytes());
+        if multi {
+            continue;
+        }
+        // Half of the spokes: the hub's bucket once (its remaining entries), each leaf's once.
+        let half = || ids.iter().step_by(2).map(|x| ("hub", x.as_str()));
+        let leaves = half().count() as u64;
+        let mut w = base.branch();
+        w.remove_edges(half()).unwrap();
+        let (rebuilt, entries) = written(&w);
+        assert_eq!(rebuilt, leaves + 1);
+        assert!(entries <= n as u64 + 2 * leaves, "{entries}");
+        let mut w = base.branch();
+        w.set_weights(half().map(|(u, v)| (u, v, 9))).unwrap();
+        let (rebuilt, entries) = written(&w);
+        assert_eq!(rebuilt, leaves + 1);
+        assert!(entries <= n as u64 + 1 + 3 * leaves, "{entries}");
+    }
+}
+
+#[test]
+fn removed_node_batches_match_a_model() {
+    use std::collections::BTreeSet;
+    let mut rng = 3;
+    for round in 0..60 {
+        let directed = round % 2 == 0;
+        let ids: Vec<String> = (0..12).map(|i| format!("{:02}", i * 5 % 12)).collect();
+        let mut g = Graph::new(directed);
+        g.add_nodes(&ids).unwrap();
+        let mut edges = BTreeMap::new();
+        for _ in 0..50 {
+            let (u, v) = (
+                splitmix(&mut rng) as usize % 12,
+                splitmix(&mut rng) as usize % 12,
+            );
+            let (u, v) = if directed || ids[u] <= ids[v] {
+                (u, v)
+            } else {
+                (v, u)
+            };
+            edges.insert((ids[u].clone(), ids[v].clone()), splitmix(&mut rng) % 9);
+        }
+        g.add_edges(edges.iter().map(|((u, v), &w)| (u.as_str(), v.as_str(), w)))
+            .unwrap();
+        let base = g.commit("base");
+        let doomed: BTreeSet<String> = (0..1 + splitmix(&mut rng) % 8)
+            .map(|_| ids[splitmix(&mut rng) as usize % 12].clone())
+            .collect();
+        let nodes: BTreeSet<String> = ids
+            .iter()
+            .filter(|n| !doomed.contains(*n))
+            .cloned()
+            .collect();
+        g.remove_nodes(doomed.iter().rev()).unwrap();
+        let tip = g.commit("fewer nodes");
+        let mut left = edges.clone();
+        left.retain(|(u, v), _| nodes.contains(u) && nodes.contains(v));
+        assert_matches_model(&tip, &left, &nodes);
+        assert_eq!(
+            diff(&base, &tip).unwrap().removed_edges.len(),
+            edges.len() - left.len()
+        );
+        assert_matches_model(
+            &tip.parent().unwrap(),
+            &edges,
+            &ids.iter().cloned().collect(),
+        );
+    }
+}
+
 #[test]
 fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
     use crate::graph::work::{EDGE_ATTR_ENTRIES_WRITTEN as WRITTEN, take};

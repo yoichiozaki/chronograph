@@ -976,7 +976,7 @@ impl Graph {
 
     /// Removes nodes and all their incident edges atomically: every ID must exist and appear
     /// once, otherwise nothing changes (first error in input order: `NodeNotFound`, then
-    /// `DuplicateNode`).
+    /// `DuplicateNode`). Whatever the batch removes at a remaining node is removed in one step.
     pub fn remove_nodes<I, S>(&mut self, ids: I) -> Result<()>
     where
         I: IntoIterator<Item = S>,
@@ -1002,11 +1002,55 @@ impl Graph {
         if let Some(e) = first_error {
             return Err(e);
         }
-        for id in ids {
-            self.remove_node(id)
-                .expect("validated node removal cannot fail");
-        }
+        self.drop_nodes(&handles);
         Ok(())
+    }
+
+    /// Removes the (distinct) nodes `nodes` with their incident edges and the attributes of
+    /// both, recording everything. Each bucket of a remaining node is rebuilt once.
+    fn drop_nodes(&mut self, nodes: &[Handle]) {
+        let directed = self.lineage.directed;
+        let gone: HashSet<Handle> = nodes.iter().copied().collect();
+        let mut edges = Vec::new();
+        let mut ops = Vec::new();
+        for &h in nodes {
+            let entry = self
+                .state
+                .entry(h)
+                .cloned()
+                .expect("validated node present");
+            for a in entry.out.view() {
+                let key = self.key(h, a.node);
+                if !gone.contains(&a.node) {
+                    ops.push((a.node, directed, h, BucketOp::Remove));
+                } else if key.0 != h {
+                    continue; // an undirected edge that the other end lists as its own
+                }
+                self.note_edge(key, Some(a.weight()), None);
+                edges.push(key);
+            }
+            // Arcs from other removed nodes are in the lists of those.
+            for a in entry.inc.view() {
+                if !gone.contains(&a.node) {
+                    ops.push((a.node, false, h, BucketOp::Remove));
+                    self.note_edge((a.node, h), Some(a.weight()), None);
+                    edges.push((a.node, h));
+                }
+            }
+        }
+        let names = self.lineage.symbols.view();
+        self.state.edge_count -= edges.len();
+        self.apply_bucket_ops(ops, &names);
+        self.drop_edge_attrs(edges);
+        for &h in nodes {
+            self.drop_node_attrs(h);
+            let mut copies = CopyStats::default();
+            self.state
+                .nodes
+                .set(h as usize, NodeEntry::vacant(), &mut copies);
+            self.storage.trie_nodes_copied += copies.copied;
+            self.note_node(h, true, false);
+        }
     }
 
     /// Removes edges atomically: every edge must exist and appear once (for undirected graphs
@@ -1024,15 +1068,16 @@ impl Graph {
             .map(|(u, v)| (u.as_ref(), v.as_ref()))
             .collect();
         let resolved = self.resolve_existing_edges(&edges)?;
-        let names = self.lineage.symbols.view();
         let mut keys = Vec::with_capacity(resolved.len());
+        let mut ops = Vec::with_capacity(2 * resolved.len());
         for (hu, hv, w) in resolved {
-            self.unlink(hu, hv, &names);
-            self.state.edge_count -= 1;
             let key = self.key(hu, hv);
+            push_edge_ops(&mut ops, self.lineage.directed, key, BucketOp::Remove);
             self.note_edge(key, Some(w), None);
             keys.push(key);
         }
+        self.state.edge_count -= keys.len();
+        self.apply_bucket_ops(ops, &self.names_view());
         self.drop_edge_attrs(keys);
         Ok(())
     }
@@ -1050,14 +1095,24 @@ impl Graph {
             .iter()
             .map(|(u, v, _)| (u.as_ref(), v.as_ref()))
             .collect();
-        let resolved = self.resolve_existing_edges(&edges)?;
-        let names = self.lineage.symbols.view();
-        for ((hu, hv, old), (_, _, weight)) in resolved.into_iter().zip(&owned) {
-            self.reweigh(hu, hv, *weight, &names);
-            let key = self.key(hu, hv);
-            self.note_edge(key, Some(old), Some(*weight));
+        let mut changes = self.resolve_existing_edges(&edges)?;
+        for (change, (_, _, weight)) in changes.iter_mut().zip(&owned) {
+            let old = std::mem::replace(&mut change.2, *weight);
+            self.note_edge(self.key(change.0, change.1), Some(old), Some(*weight));
         }
+        self.reweigh_all(&changes);
         Ok(())
+    }
+
+    /// Rewrites the weights of distinct existing edges `(u, v, weight)`, each bucket once.
+    pub(crate) fn reweigh_all(&mut self, edges: &[(Handle, Handle, u64)]) {
+        let mut ops = Vec::with_capacity(2 * edges.len());
+        for &(u, v, weight) in edges {
+            let op = BucketOp::Reweigh(weight);
+            push_edge_ops(&mut ops, self.lineage.directed, (u, v), op);
+            self.state.weight_bound = self.state.weight_bound.max(weight);
+        }
+        self.apply_bucket_ops(ops, &self.names_view());
     }
 
     /// Resolves a batch of existing edges to `(u, v, current weight)`, reporting the first
@@ -1102,37 +1157,7 @@ impl Graph {
     /// yields an isolated node without attributes; removed edges are never resurrected.
     pub fn remove_node(&mut self, id: &str) -> Result<()> {
         let h = self.resolve(id)?;
-        let names = self.lineage.symbols.view();
-        let entry = self.state.entry(h).cloned().expect("resolved node present");
-        let mut keys = Vec::with_capacity(entry.out.len() + entry.inc.len());
-        for a in entry.out.view() {
-            if a.node != h {
-                let incoming = self.lineage.directed;
-                self.bucket_remove(a.node, h, incoming, &names);
-            }
-            let key = self.key(h, a.node);
-            self.note_edge(key, Some(a.weight()), None);
-            keys.push(key);
-        }
-        if self.lineage.directed {
-            for a in entry.inc.view() {
-                if a.node != h {
-                    self.bucket_remove(a.node, h, false, &names);
-                    self.note_edge((a.node, h), Some(a.weight()), None);
-                    keys.push((a.node, h));
-                }
-            }
-        }
-        let removed = keys.len();
-        self.drop_edge_attrs(keys);
-        self.drop_node_attrs(h);
-        let mut copies = CopyStats::default();
-        self.state
-            .nodes
-            .set(h as usize, NodeEntry::vacant(), &mut copies);
-        self.storage.trie_nodes_copied += copies.copied;
-        self.state.edge_count -= removed;
-        self.note_node(h, true, false);
+        self.drop_nodes(&[h]);
         Ok(())
     }
 
@@ -1787,12 +1812,7 @@ impl Graph {
                 (Some(w), Some(_)) => BucketOp::Reweigh(w),
                 (None, None) => continue,
             };
-            ops.push((c.u, false, c.v, op));
-            if directed {
-                ops.push((c.v, true, c.u, op));
-            } else if c.u != c.v {
-                ops.push((c.v, false, c.u, op));
-            }
+            push_edge_ops(&mut ops, directed, (c.u, c.v), op);
         }
         self.apply_bucket_ops(ops, names);
         for group in delta.node_attrs().chunk_by(|a, b| a.node == b.node) {
@@ -1840,38 +1860,58 @@ impl Graph {
     }
 
     /// Applies insertions, removals and reweights to adjacency buckets, rebuilding each touched
-    /// bucket once. `ops` holds `(owner, incoming bucket?, neighbor, operation)` in any order and
-    /// at most once per bucket and neighbor; removals and reweights name present entries,
-    /// insertions absent ones.
-    fn apply_bucket_ops(
-        &mut self,
-        mut ops: Vec<(Handle, bool, Handle, BucketOp)>,
-        names: &NamesView,
-    ) {
+    /// bucket once. `ops` come in any order and at most once per bucket and neighbor; removals and
+    /// reweights name present entries, insertions absent ones.
+    fn apply_bucket_ops(&mut self, mut ops: Vec<NeighborOp>, names: &NamesView) {
         if ops.is_empty() {
             return;
         }
-        let order = self.neighbor_order(ops.len());
-        match &order {
-            NeighborOrder::Ranks(ranks) => {
-                ops.sort_unstable_by_key(|&(o, incoming, n, _)| (o, incoming, ranks[n as usize]));
-            }
-            NeighborOrder::Names => ops.sort_unstable_by(|x, y| {
-                (x.0, x.1)
-                    .cmp(&(y.0, y.1))
-                    .then_with(|| names.get(x.2).cmp(names.get(y.2)))
-            }),
-        }
+        ops.sort_unstable_by_key(|&(owner, incoming, n, _)| (owner, incoming, n));
+        let same = |a: &NeighborOp, b: &NeighborOp| (a.0, a.1) == (b.0, b.1);
+        // Only changes of the same bucket need an order among neighbors.
+        let sorted = ops
+            .chunk_by(same)
+            .map(<[_]>::len)
+            .filter(|&n| n > 1)
+            .sum::<usize>();
+        let order = self.neighbor_order(sorted);
         let before = |x: Handle, y: Handle| match &order {
             NeighborOrder::Ranks(ranks) => ranks[x as usize] < ranks[y as usize],
             NeighborOrder::Names => names.get(x) < names.get(y),
         };
         let mut changes = Vec::new();
-        for group in ops.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        for group in ops.chunk_by_mut(same) {
+            match &order {
+                _ if group.len() == 1 => {}
+                NeighborOrder::Ranks(ranks) => {
+                    group.sort_unstable_by_key(|op| ranks[op.2 as usize])
+                }
+                NeighborOrder::Names => {
+                    group.sort_unstable_by(|x, y| names.get(x.2).cmp(names.get(y.2)));
+                }
+            }
             changes.clear();
             changes.extend(group.iter().map(|&(_, _, n, op)| (n, op)));
             self.change_bucket(group[0].0, group[0].1, &changes, before);
         }
+    }
+}
+
+/// A change of one entry of a bucket: `(owner, incoming bucket?, neighbor, operation)`.
+type NeighborOp = (Handle, bool, Handle, BucketOp);
+
+/// Adds what `op` on the edge `(u, v)` does to the buckets of its ends.
+fn push_edge_ops(
+    ops: &mut Vec<NeighborOp>,
+    directed: bool,
+    (u, v): (Handle, Handle),
+    op: BucketOp,
+) {
+    ops.push((u, false, v, op));
+    if directed {
+        ops.push((v, true, u, op));
+    } else if u != v {
+        ops.push((v, false, u, op));
     }
 }
 

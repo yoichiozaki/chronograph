@@ -282,6 +282,9 @@ Versioned knowledge graphs, live queries and exact optimization
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+- `remove_nodes`, `remove_edges` and `set_weights` rewrite every adjacency list and attribute bucket
+  once per batch, like the other batches. Removing `n` neighbors of a hub copied the attributes of
+  its remaining edges `n` times (#277).
 - Work on a small version no longer grows with what other branches of its lineage hold. A batch of
   edges ranks only the IDs up to the version's own largest handle, by extending the cached table;
   the library's view of a version that uses few of them sorts and indexes its own nodes only

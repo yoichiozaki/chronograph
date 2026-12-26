@@ -104,8 +104,8 @@ graph (diffs, merges, histories, serialization and digests include them).
   `NodeNotFoundError` / `EdgeNotFoundError`.
 - **Storage.** Attribute maps are immutable and shared between versions: an edit replaces the map
   of the edited node (or the edge-attribute bucket of one endpoint) and shares everything else, so
-  branching stays `O(1)` and unchanged maps are never copied. A batch (including removing a node,
-  its edges and their attributes, and loading a snapshot) rebuilds each touched edge-attribute
+  branching stays `O(1)` and unchanged maps are never copied. A batch (including removing nodes
+  with their edges and attributes, and loading a snapshot) rebuilds each touched edge-attribute
   bucket once.
 - Weights stay separate from attributes: weights are the exact integers the indexes use;
   attributes hold free-form data such as labels, float costs or timestamps.

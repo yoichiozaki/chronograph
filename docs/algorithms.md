@@ -42,8 +42,10 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
   per-bucket sorts for large batches. `add_nodes` into an empty version builds the node trie
   bottom-up in one pass.
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
-  whole batch first (lookups, existence, duplicates by radix sort, first error in input order) and
-  then apply the single-edit procedure per element.
+  whole batch first (lookups, existence, duplicates by radix sort, first error in input order),
+  then collect the changes of every bucket, each edge once also when both its ends are removed, and
+  rewrite each touched adjacency and attribute bucket once. Neighbors are put in order only where
+  a bucket has several changes. Undoing a commit, for time travel, takes the same path.
 - **Batches of parallel edges** (`add_parallel_edges`) validate the edges in input order against a
   plan per connected pair: the records the pair has, those added so far, their smallest weight
   and where to go on looking for an unused automatic key. Applying it writes each pair's record
@@ -73,7 +75,7 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 | `add_edge` / `remove_edge` / `set_weight` | `O(h + c(u) + c(v))` plus `O(log d)` comparisons |
 | `remove_node(x)` | `O(Σ over incident edges (h + c(neighbor)))` |
 | `add_edges` (`k` edges) | `O(k log k + Σ touched bucket sizes + touched nodes · h)` |
-| `remove_edges` / `set_weights` (`k` edges) | `O(k (h + c))` after `O(k)` validation |
+| `remove_edges` / `set_weights` (`k` edges), `remove_nodes` (`k` incident edges) | `O(k log k + Σ touched bucket sizes + touched nodes · h)` |
 | `add_parallel_edges` (`k` edges) | `O(k log k + records of the touched pairs + Σ touched bucket sizes)` |
 | `apply_diff` (`K` entries) | `O(K)` validation lookups + incident scans of removed nodes + the batch costs above |
 | `commit` | `O(p log p)` for `p` pending keys |

@@ -400,17 +400,18 @@ impl Graph {
     /// smallest), then every pair's records, each owner's attribute bucket once.
     fn apply_pairs(&mut self, mut pairs: Vec<PairPlan>, names: &NamesView) {
         let mut new_edges: Vec<(Handle, Handle, u64)> = Vec::new();
+        let mut cheaper: Vec<(Handle, Handle, u64)> = Vec::new();
         for p in &pairs {
-            let (u, v) = p.ends;
             match p.before {
-                None => new_edges.push((u, v, p.least)),
+                None => new_edges.push((p.ends.0, p.ends.1, p.least)),
                 Some((w, _)) if p.least < w => {
-                    self.reweigh(u, v, p.least, names);
+                    cheaper.push((p.edge.0, p.edge.1, p.least));
                     self.note_edge(p.edge, Some(w), Some(p.least));
                 }
                 Some(_) => {}
             }
         }
+        self.reweigh_all(&cheaper);
         self.insert_edges(&new_edges, names);
         pairs.sort_unstable_by_key(|p| p.edge);
         for owner in pairs.chunk_by_mut(|a, b| a.edge.0 == b.edge.0) {
