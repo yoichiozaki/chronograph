@@ -876,6 +876,25 @@ check("exact rationals cross as p/q strings", () => {
   }
 });
 
+/** Settings that only the prototype holds. */
+class Settings extends null {
+  get directed() {
+    return false;
+  }
+  get edits() {
+    return [{ op: "add_node", id: "a" }];
+  }
+}
+/** Objects that inherit their settings: sent as own properties, nothing would be left of them. */
+const inheriting = () => [
+  Object.create(Settings.prototype),
+  Object.assign(Object.create(Settings.prototype), { message: "m" }),
+  Object.create({ directed: false }),
+  Object.create(Object.assign(Object.create(null), { directed: false })),
+  Object.create(Object.assign(Object.create(null), { directed: false, constructor: Object })),
+  runInNewContext("Object.create((class extends null { get directed() { return false; } }).prototype)"),
+];
+
 check("create() reports unknown options instead of ignoring them", () => {
   const before = cg.call("handles").snapshots;
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
@@ -885,7 +904,7 @@ check("create() reports unknown options instead of ignoring them", () => {
   assert.throws(() => cg.call("create", new Map([["op", "commit"]])), TypeError);
   // Options in a container that cannot hold them would otherwise be lost without a word.
   const { snapshot: s } = cg.create();
-  for (const options of [false, true, 42, 5n, "directed", null, [], [["directed", false]], Symbol("x"), () => {}, new Set(["directed"]), new Date(0), new (class { directed = false; })()]) {
+  for (const options of [false, true, 42, 5n, "directed", null, [], [["directed", false]], Symbol("x"), () => {}, new Set(["directed"]), new Date(0), new (class { directed = false; })(), ...inheriting()]) {
     assert.throws(() => cg.create(options), TypeError);
     assert.throws(() => cg.call("info", options), TypeError);
   }
@@ -930,11 +949,13 @@ check("create() reports unknown options instead of ignoring them", () => {
 });
 
 check("values without an exact form are refused, not emptied", () => {
-  for (const value of [new Set([1, 2]), new Date(0), /abc/, new Uint8Array([1]), new WeakMap(), new Error("x"), Promise.resolve(1), Object(1), Object("ab"), new URL("http://a"), new (class A { x = 1; })()]) {
+  for (const value of [new Set([1, 2]), new Date(0), /abc/, new Uint8Array([1]), new WeakMap(), new Error("x"), Promise.resolve(1), Object(1), Object("ab"), new URL("http://a"), new (class A { x = 1; })(), ...inheriting()]) {
     for (const holder of [value, [value], { a: value }, { a: [{ b: value }] }, new Map([["a", value]])]) assert.throws(() => encode(holder), TypeError);
     assert.throws(() => cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value }]), TypeError);
   }
   for (const value of [Symbol("x"), () => {}]) assert.throws(() => encode({ a: value }), TypeError);
+  assert.throws(() => encode(Object.create({ a: 1 })), { message: "cannot encode an object that inherits from another one" });
+  assert.throws(() => encode(Object.create(Settings.prototype)), { message: "cannot encode a Settings" });
   assert.deepEqual(encode([undefined, { a: undefined, b: null }]), [null, { b: null }]);
   assert.deepEqual(encode(runInNewContext("({ a: [1, { b: 2 }] })")), { a: [1, { b: 2 }] });
   assert.deepEqual(encode(runInNewContext("[new Map([['a', new Map([['$int', 1]])]])]")), [{ a: { $map: { $int: 1 } } }]);

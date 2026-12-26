@@ -88,25 +88,35 @@ export const float = (value) => new Float64(value);
 function kindOf(value) {
   if (value === null || value === undefined) return String(value);
   if (Array.isArray(value)) return "an array";
-  const name = typeof value === "object" ? value.constructor?.name || "object" : typeof value;
+  const name = typeof value === "object" ? value.constructor?.name : typeof value;
+  if (!name || name === "Object") return "an object that inherits from another one";
   return `${/^[aeio]/i.test(name) ? "an" : "a"} ${name}`;
 }
 
-/** Whether `value` is an object like `{...}` or `Object.create(null)`, of any realm (a frame's
- * Object.prototype is another object, but nothing is above it either). */
+const sourceOf = (f) => Function.prototype.toString.call(f);
+const OBJECT_SOURCE = sourceOf(Object);
+
+/** Whether `value` is an object like `{...}` or `Object.create(null)`, of any realm: everything it
+ * holds is its own. The Object.prototype of a frame is another object. Its constructor tells it from
+ * the prototype of a `class ... extends null`, which has nothing above it either, but from which an
+ * instance may inherit what it is asked for. */
 function isPlain(value) {
   if (value === null || typeof value !== "object") return false;
   const prototype = Object.getPrototypeOf(value);
-  return prototype === null || Object.getPrototypeOf(prototype) === null;
+  if (prototype === null || prototype === Object.prototype) return true;
+  if (Object.getPrototypeOf(prototype) !== null || !Object.hasOwn(prototype, "constructor")) return false;
+  const { constructor } = prototype;
+  return typeof constructor === "function" && constructor.prototype === prototype && sourceOf(constructor) === OBJECT_SOURCE;
 }
 
 /** Whether `value` is an instance of this built-in class, of any realm: the classes of a frame or of
  * a Node.js context are other ones, but their instances have the same tag. */
 const isA = (value, builtin, name) => value instanceof builtin || Object.prototype.toString.call(value) === `[object ${name}]`;
 
-/** The protocol's form of a plain object or a Map with string keys; entries that are undefined
- * are left out. Anything else is a TypeError: a Set or a Date would arrive empty, and an instance
- * of a class without what makes it one. */
+/** The protocol's form of a plain object (its own enumerable properties, as in JSON.stringify) or a
+ * Map with string keys; entries that are undefined are left out. Anything else is a TypeError: a Set
+ * or a Date would arrive empty, and an instance of a class, or an object that inherits from another
+ * one, without what its prototype holds. */
 function encodeRecord(value, what) {
   const plain = isPlain(value);
   if (!plain && !isA(value, Map, "Map")) throw new TypeError(`${what} ${kindOf(value)}`);
