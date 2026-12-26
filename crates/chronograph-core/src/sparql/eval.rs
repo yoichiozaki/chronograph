@@ -3,7 +3,7 @@
 //!
 //! The order of solutions is deterministic: it depends only on the query, its parameters and
 //! the content of the data (never on hash order, node handles or threads). A basic graph
-//! pattern is matched triple by triple in a fixed order chosen from the bound positions,
+//! pattern is matched triple by triple in an order chosen from the bound positions and the data,
 //! reading adjacency (sorted by node ID) and edge keys (sorted); joins keep the order of their
 //! left side and, within one left solution, of their right side; groups appear in the order of
 //! their first solution.
@@ -83,6 +83,10 @@ pub(crate) struct Settings {
     /// The most solutions any operator may hold (`None`: no limit).
     pub(crate) max_solutions: Option<u64>,
 }
+
+/// The score of a triple pattern with a constant predicate and two unbound ends (see
+/// [`Eval::next_atom`]).
+const SCAN: u64 = 2 << 48;
 
 pub(crate) struct Eval<'a> {
     pub(crate) store: &'a mut Store,
@@ -442,54 +446,64 @@ impl<'a> Eval<'a> {
 
     // ----- basic graph patterns -----
 
-    /// The solutions of a basic graph pattern that extend `seed`.
+    /// The solutions of a basic graph pattern that extend `seed`, matching one atom after the
+    /// other (see [`Eval::next_atom`]).
     pub(crate) fn bgp(&mut self, atoms: &[Atom], seed: Row) -> Result<Vec<Row>> {
-        let order = self.order_atoms(atoms, &seed);
-        let mut current = vec![seed];
-        for &k in &order {
-            let mut next = Vec::new();
-            for row in &current {
-                self.extend_atom(&atoms[k], row, &mut next)?;
-                self.check_size(next.len())?;
-            }
-            current = next;
-            if current.is_empty() {
-                break;
-            }
-        }
-        Ok(current)
-    }
-
-    /// A matching order: repeatedly the atom expected to match the fewest triples given the
-    /// variables bound by the atoms before it (both ends bound; then one end bound, by the
-    /// number of neighbors of that end; then the predicate alone, by its triples; then paths
-    /// and unbound patterns), ties in written order. Every estimate depends only on the content,
-    /// so the order of solutions does too.
-    fn order_atoms(&mut self, atoms: &[Atom], seed: &Row) -> Vec<usize> {
         let mut bound: HashSet<Slot> = (0..self.slots)
-            .filter(|&s| self.lookup(seed, s).is_bound())
+            .filter(|&s| self.lookup(&seed, s).is_bound())
             .collect();
         let mut left: Vec<usize> = (0..atoms.len()).collect();
-        let mut order = Vec::with_capacity(atoms.len());
-        while !left.is_empty() {
-            let mut best = 0;
-            let mut best_score = u64::MAX;
-            for (i, &k) in left.iter().enumerate() {
-                let score = self.score(&atoms[k], &bound, seed);
-                if score < best_score {
-                    best_score = score;
-                    best = i;
-                }
-            }
-            let k = left.remove(best);
-            for t in atoms[k].terms() {
+        let mut current = vec![seed.clone()];
+        while !left.is_empty() && !current.is_empty() {
+            let i = self.next_atom(atoms, &left, &bound, &seed);
+            let atom = &atoms[left.remove(i)];
+            for t in atom.terms() {
                 if let PTerm::Var(s) = t {
                     bound.insert(s);
                 }
             }
-            order.push(k);
+            let mut next = Vec::new();
+            for row in &current {
+                self.extend_atom(atom, row, &mut next)?;
+                self.check_size(next.len())?;
+            }
+            current = next;
         }
-        order
+        Ok(current)
+    }
+
+    /// The position in `left` of the atom to match next: the one expected to match the fewest
+    /// triples given the variables that are `bound` (both ends bound; then one end bound, by the
+    /// number of neighbors of that end; then the predicate alone, by its triples; then paths and
+    /// unbound patterns), the first in written order among equals. Every estimate depends only
+    /// on the content of the data, so the order of solutions does too.
+    fn next_atom(
+        &mut self,
+        atoms: &[Atom],
+        left: &[usize],
+        bound: &HashSet<Slot>,
+        seed: &Row,
+    ) -> usize {
+        let scores = left.iter().map(|&k| self.score(&atoms[k], bound, seed));
+        let scores: Vec<u64> = scores.collect();
+        let best = *scores.iter().min().expect("an atom is left");
+        let equal: Vec<usize> = (0..left.len()).filter(|&i| scores[i] == best).collect();
+        if best != SCAN || equal.len() == 1 {
+            return equal[0];
+        }
+        // The next atom reads the index of the data in any case, so its counts cost nothing more
+        // than building it now, and the choice is the same if it exists already.
+        let graph = self.graph.clone();
+        let mut fewest = (u64::MAX, equal[0]);
+        for i in equal {
+            if let Atom::Triple(t) = &atoms[left[i]]
+                && let PTerm::Const(p) = t.p
+            {
+                let count = self.store.predicate_count(p, &graph);
+                fewest = fewest.min((count, i));
+            }
+        }
+        fewest.1
     }
 
     /// The expected matches of `t` at one end of a triple pattern: the number of neighbors of
@@ -507,13 +521,13 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn score(&mut self, atom: &Atom, bound: &HashSet<Slot>, seed: &Row) -> u64 {
+    /// The class of an atom, then the expected matches, then the bound positions.
+    fn score(&self, atom: &Atom, bound: &HashSet<Slot>, seed: &Row) -> u64 {
         const MAX: u64 = (1 << 40) - 1;
         let is_bound = |t: &PTerm| match t {
             PTerm::Const(_) => true,
             PTerm::Var(s) => bound.contains(s),
         };
-        // The class of the atom, then an estimate, then the bound positions.
         let rank =
             |class: u64, estimate: u64, sub: u64| (class << 48) | (estimate.min(MAX) << 4) | sub;
         match atom {
@@ -527,13 +541,8 @@ impl<'a> Eval<'a> {
                     self.end_estimate(t.o, seed, false),
                     if p { 2 } else { 4 },
                 ),
-                (false, true, false) => {
-                    let count = match t.p {
-                        PTerm::Const(p) => self.store.predicate_count(p),
-                        PTerm::Var(_) => MAX,
-                    };
-                    rank(2, count, 0)
-                }
+                (false, true, false) if matches!(t.p, PTerm::Const(_)) => SCAN,
+                (false, true, false) => rank(2, MAX, 0),
                 (false, false, false) => rank(4, 0, 0),
             },
             Atom::Path(s, _, o) => {

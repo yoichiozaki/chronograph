@@ -445,17 +445,21 @@ impl Store {
         }
     }
 
-    /// The number of triples with predicate `p` (any graph) if the index exists, else a
-    /// large constant (so that building the index is not forced just to estimate).
-    pub(crate) fn predicate_count(&self, p: Tid) -> u64 {
-        let index = match &self.snapshot {
-            Some(s) => s.inner.sparql.get().cloned(),
-            None => self.local.get().cloned(),
+    /// The number of triples with predicate `p` in the graphs `sel` (an upper bound: a merge may
+    /// have some of them twice, and annotations are counted for all graphs). It comes from the
+    /// index, whether that existed before or not.
+    pub(crate) fn predicate_count(&self, p: Tid, sel: &GraphSel) -> u64 {
+        let index = self.index();
+        let pred = self.id(p);
+        let count = |key: &str| index.by_key.get(key).map_or(0, Vec::len);
+        let edges: usize = match sel {
+            GraphSel::Default => count(pred),
+            GraphSel::Named(g) => count(&format!("{pred} {g}")),
+            GraphSel::Union(gs) => gs.iter().map(|g| count(&format!("{pred} {g}"))).sum(),
         };
-        match index {
-            Some(i) => i.by_key.get(self.id(p)).map_or(0, |l| l.len() as u64),
-            None => 1 << 20,
-        }
+        let annotations = index.annotations.as_ref().ok();
+        let annotations = annotations.and_then(|a| a.by_pred.get(pred));
+        (edges + annotations.map_or(0, Vec::len)) as u64
     }
 
     /// Calls `f(subject, predicate, object, graph)` for every quad of the graphs `sel` that

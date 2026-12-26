@@ -142,8 +142,9 @@ they become a snapshot.
 ### Order and determinism
 
 Without `ORDER BY` the order of solutions is still deterministic: it depends only on the query,
-its options and the content of the snapshot, not on its history, on the platform or on hash
-seeds, so two snapshots with the same content digest give the same rows in the same order.
+its options and the content of the snapshot, not on its history, on earlier queries, on the
+platform or on hash seeds, so two snapshots with the same content digest give the same rows in
+the same order.
 `ORDER BY` is stable, and orders terms of different kinds as: unbound, blank nodes, IRIs,
 numbers, booleans, date-times, dates, strings, language-tagged strings, other literals, triple
 terms. In a grouped query it takes the `SAMPLE` of a variable that is not grouped. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and

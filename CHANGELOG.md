@@ -293,6 +293,9 @@ Versioned knowledge graphs, live queries and exact optimization
     `(p?/q?)+` does not match a term outside the graph to itself.
   - A negated property set gives a pair of nodes once, however many predicates link it:
     `?x !:p ?y` had one solution per triple, which inflated counts.
+  - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
+    from it, is the same for the first query on a snapshot and for later ones. The estimates that
+    order a join came from an index only if an earlier query had built it.
   - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
     of `p/q` paths, which are not variables, do not tell solutions apart.
 

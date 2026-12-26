@@ -67,6 +67,70 @@ fn results_depend_only_on_content() {
 }
 
 #[test]
+fn the_order_of_solutions_does_not_depend_on_earlier_queries() {
+    // The first query on a snapshot has no index yet. Joining from the rarer predicate gives
+    // another order than joining from the first one.
+    let doc = "PREFIX : <http://example.org/>
+        :a :p :z . :b :p :y . :c :p :x . :z :q 1 . :y :q 1 .
+        :g { :a :p :z . :b :p :y . :c :p :x . :z :q 1 . :y :q 1 }
+        :h { :d :p :w . :w :q 1 . :a :p :y }";
+    let annotated = "PREFIX : <http://example.org/>
+        :a :p :z {| :since 1 ; :by :m |} . :b :p :y {| :since 1 ; :by :m |} . :c :p :x {| :since 1 |} .";
+    let join = "?x :p ?o . ?o :q ?v";
+    let annotations =
+        "?r :since ?v . ?r :by ?w . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?x";
+    for (doc, format, query) in [
+        (doc, Format::TriG, format!("SELECT ?x {{ {join} }} LIMIT 1")),
+        (doc, Format::TriG, format!("SELECT ?x ?o {{ {join} }}")),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT (SAMPLE(?x) AS ?s) (GROUP_CONCAT(STR(?x)) AS ?all) {{ {join} }}"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT ?x {{ {join} }} ORDER BY ?v"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT * {{ ?s :q ?v OPTIONAL {{ {join} }} }}"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT ?g ?x {{ GRAPH ?g {{ {join} }} }}"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT ?x FROM :g FROM :h {{ {join} }}"),
+        ),
+        (
+            annotated,
+            Format::Turtle,
+            format!("SELECT ?x {{ {annotations} }}"),
+        ),
+    ] {
+        let query = format!("PREFIX : <http://example.org/> {query}");
+        let cold = select(&parse(doc, format), &query);
+        assert!(!cold.is_empty(), "{query}");
+        let s = parse(doc, format);
+        std::thread::scope(|scope| {
+            let queries: Vec<_> = (0..4).map(|_| scope.spawn(|| select(&s, &query))).collect();
+            for q in queries {
+                assert_eq!(q.join().unwrap(), cold, "{query}, four at once");
+            }
+        });
+        assert_eq!(select(&s, &query), cold, "{query}, again");
+        let warm = parse(doc, format);
+        select(&warm, "SELECT * { GRAPH ?g { ?s ?p ?o } ?s ?p ?o }");
+        assert_eq!(select(&warm, &query), cold, "{query}, after another one");
+    }
+}
+
+#[test]
 fn annotations_are_queried_as_their_reifier_triples() {
     let s = parse(DOC, Format::Turtle);
     let rows = select(
