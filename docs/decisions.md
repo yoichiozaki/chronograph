@@ -1974,3 +1974,37 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+107. **What a user has not changed is not sent, and one thing is taken for one thing only (0.5, second
+    review of the Playground and the WebAssembly build).** Four of its findings had one cause: a form, a
+    staged edit and a list kept copies of an edge from the time when it was picked. The others were
+    about values that the wrapper or the protocol took for something else.
+    - **Staged edits are operations that are applied anew.** Each holds the names that it is about and
+      what the user changed, down to single attributes, and the list is applied to the head whenever the
+      list or the head changes. Complete edits exist only at that moment, for the commit. So unstaging an
+      edit, a merge and a revert need no code that corrects others: there is nothing to correct. Rejected:
+      refreshing the copies in each of the four places (the next feature that moves the head would be the
+      fifth), and complete edits that are adjusted when another one goes (which part of them the user
+      meant is lost by then).
+    - **An edit that has lost what it is about is marked, not dropped.** It stays with the reason, and
+      nothing is committed until the user unstages it. Edits are found out that way where the page needs
+      the state anyway, for parallel edges. For all others the engine stays the judge, when it gets them
+      together: rules that are written twice drift apart.
+    - **A generated key is settled when the edge is staged**, by the engine's rule. If it were settled
+      by the commit, unstaging one new edge would give its number to the next one, and an edit of the
+      first would change the second.
+    - **The form shows the edge that it names**, on the head with the staged edits, until the user writes
+      into a field. "Set" makes the edge what the form shows, so nobody has to know what was written and
+      what was filled in, and the edit keeps the difference. Rejected: comparing with what the form showed
+      at first (a value could then be visible in the form, be "set", and not arrive).
+    - **The page reads the notation that it writes**: JSON, and `NaN`, `Infinity` and `-Infinity`, which
+      JSON lacks. Rejected: strings or tags for these numbers in the forms (a second notation, and a
+      string that looks like one could not be told apart).
+    - **A tagged number is a number everywhere.** `{"$int": "3"}` where an object belongs is refused like
+      `3`. Rejected: refusing it for attributes only (parameters, arguments and maps by node ID are read
+      by the same function, and had the same defect).
+    - **Changes of a part keep the rest, in the protocol as well.** `set_parallel_edge` takes the weight,
+      the attributes or both, as in Python. That a missing part means "none" can be seen in no request.
+    - **Plain objects are recognized by what they inherit**, which is nothing or an `Object.prototype`, of
+      any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
+      frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
+      read through its own iteration, because proxies and drafts keep their entries elsewhere.

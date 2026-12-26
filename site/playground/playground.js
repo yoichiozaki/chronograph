@@ -893,7 +893,7 @@ function model() {
     const { nodes: added, pairs } = staged();
     for (const [id, attrs] of added) if (!nodes.has(id)) nodes.set(id, { id, attrs, state: "staged" });
     for (const [key, { u, v, edges: between }] of pairs) {
-      if (edges.has(key) || between.size === 0) continue;
+      if (edges.has(key) || between.size === 0 || !nodes.has(u) || !nodes.has(v)) continue;
       const [weight] = [...between.values()].map((e) => e.weight).sort(compareValues);
       edges.set(key, { u, v, weight, attrs: {}, state: "staged", label: least(weight, between.size) });
     }

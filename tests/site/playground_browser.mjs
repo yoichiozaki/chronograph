@@ -5,15 +5,16 @@
 // It works the page through its own controls, with the real engine: IDs and keys that a form could
 // change on the way (spaces, line breaks, quotes), numbers that a display could change (infinities,
 // -0, 1.0), files that arrive late or not at all, the live index, the picture of loops, opposite
-// arcs and flows, the parallel edges of a multigraph, and everything again from the keyboard alone,
-// with names and roles. What a commit holds is read back from the file that the page offers for
+// arcs and flows, the parallel edges of a multigraph, edits that are staged, unstaged, committed,
+// reverted and merged in any order, and everything again from the keyboard alone, with names and
+// roles. What a commit holds is read back from the file that the page offers for
 // download, by an engine of its own. The functions for values, shapes and marks have tests of
 // their own (tests/wasm/playground.mjs).
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { load } from "../../site/playground/chronograph.js";
-import { formatValue } from "../../site/playground/values.js";
+import { formatValue, parseJson } from "../../site/playground/values.js";
 import { browserChecks } from "./browser.mjs";
 
 const site = process.argv[2] ?? "build/site";
@@ -81,6 +82,196 @@ const HELPERS = `
   HTMLAnchorElement.prototype.click = function () { if (!this.download) click.call(this); };
 `;
 
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Edits of a multigraph: each holds what the user changed and nothing else, whatever is staged,
+ * unstaged, committed, reverted or merged around it, and the form shows the edge as it is. */
+async function staging({ evaluate, check }, { engine, saved }) {
+  const form = () => evaluate(`Object.fromEntries(["u", "v", "key", "weight", "attrs"].map((name) => [name, $("#form-edge").elements[name].value]))`);
+  const pick = (key) => evaluate(`all("#parallel button").find((e) => e.textContent === ${JSON.stringify(key)}).click()`);
+  const edgeForm = (button, values) => evaluate(`act.submit("#form-edge", "${button}", ${JSON.stringify(values)})`);
+  const fare = (value, key = "rail") => evaluate(`act.submit("#form-attr", "set", { kind: "edge", u: "a", v: "b", parallel: "${key}", key: "fare", value: "${value}" })`);
+  const unstage = (i) => evaluate(`all("#pending button")[${i}].click()`);
+  const list = () => evaluate(`({ edges: all("#parallel li").map((e) => e.textContent), staged: all("#pending li").map((e) => e.firstChild.textContent), why: all("#pending .why").map((e) => e.textContent) })`);
+  const railway = async (attrs = { fare: 11 }) => {
+    await evaluate(`act.open("rail.cgs", [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_parallel_edge", u: "a", v: "b", key: "rail", weight: 10, attrs: ${JSON.stringify(attrs)} }], { multigraph: true })`);
+    await evaluate(`$("#tab-edit").click(); act.submit("#form-branch", "", { name: "spare" }); $("#branch").value = "main"; $("#branch").dispatchEvent(new Event("change"))`);
+    await evaluate(`for (const name of ["u", "v", "key"]) { const f = $("#form-edge").elements[name]; f.value = { u: "a", v: "b", key: "" }[name]; f.dispatchEvent(new Event("input", { bubbles: true })); }`);
+  };
+  const held = async () => (await saved()).parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)]);
+  await railway({ fare: 5 });
+  await pick("rail");
+  await fare(99);
+  const followed = await form();
+  await edgeForm("set", { weight: "20" });
+  const two = await list();
+  await evaluate("act.commit()");
+  check("a new weight sent from a form that was filled before keeps a staged attribute", followed.attrs === '{"fare": 99}' && same(two.staged, ["~ edge (a → b [rail]).fare = 99", "~ weight a → b [rail] = 20"]) && same(await held(), [["rail", 20, '{"fare": 99}']]), JSON.stringify([followed, two, await held()]));
+  await edgeForm("set", { attrs: '{"seats": 3}' });
+  await edgeForm("set", { weight: "21", attrs: "" });
+  await evaluate("act.commit()");
+  const replaced = await held();
+  await edgeForm("set", { attrs: "{}" });
+  const nothing = await evaluate(`act.submit("#form-edge", "set", { weight: "21", attrs: "{}" }), $("#status").textContent`);
+  const bad = await evaluate(`["9007199254740993", "[1]"].map((attrs, i) => { act.submit(i ? "#form-edge" : "#form-node", i ? "set" : "add", i ? { attrs } : { node: "n", attrs }); return $("#status").textContent; })`);
+  await evaluate("act.commit()");
+  check("the attributes as a whole can still be replaced, kept with an empty field, and removed with {}", same([replaced, await held()], [[["rail", 21, '{"seats": 3}']], [["rail", 21, "{}"]]]) && nothing.startsWith("there is nothing to set") && same(bad, ["9007199254740993", "[1]"].map((x) => `Attributes must be a JSON object, not ${x}`)), JSON.stringify([replaced, await held(), nothing, bad]));
+  const orders = [];
+  for (const first of ["weight", "fare"]) {
+    for (const taken of [0, 1]) {
+      await railway();
+      await pick("rail");
+      for (const what of first === "weight" ? ["weight", "fare"] : ["fare", "weight"]) await (what === "weight" ? edgeForm("set", { weight: "23" }) : fare(41));
+      await unstage(taken);
+      const shown = [(await form()).weight, (await form()).attrs];
+      await evaluate("act.commit()");
+      orders.push([(first === "weight") === (taken === 0) ? "fare" : "weight", ...(await held())[0].slice(1), ...shown]);
+    }
+  }
+  check("an edit that is unstaged leaves nothing behind, in either order", orders.every(([left, ...rest]) => same(rest, left === "fare" ? [10, '{"fare": 41}', "10", '{"fare": 41}'] : [23, '{"fare": 11}', "23", '{"fare": 11}'])), JSON.stringify(orders));
+
+  await railway();
+  await pick("rail");
+  await edgeForm("set", { weight: "20" });
+  await evaluate("act.commit()");
+  await evaluate(`$("#revert").click()`);
+  const reverted = [(await list()).edges, (await form()).weight, (await held())[0][1]];
+  await evaluate(`$("#branch").value = "spare"; $("#branch").dispatchEvent(new Event("change"))`);
+  await edgeForm("set", { weight: "30", attrs: '{"fare": 12}' });
+  await evaluate("act.commit()");
+  await evaluate(`$("#branch").value = "main"; $("#branch").dispatchEvent(new Event("change"))`);
+  const before = await form();
+  await evaluate(`$("#merge").click()`);
+  const merged = [(await list()).edges, await form()];
+  await pick("rail");
+  check("after a revert, a checkout and a merge the list and the form show the graph as it is", same(reverted, [['rail 10 {"fare": 11}'], "10", 10]) && before.weight === "10" && same(merged, [['rail 30 {"fare": 12}'], { u: "a", v: "b", key: "rail", weight: "30", attrs: '{"fare": 12}' }]) && same(await form(), merged[1]) && same(await held(), [["rail", 30, '{"fare": 12}']]), JSON.stringify([reverted, before, merged]));
+
+  await edgeForm("add", { key: "", weight: "7", attrs: "" });
+  await pick("1");
+  await edgeForm("set", { weight: "8" });
+  await fare(1, "1");
+  await unstage(0);
+  const lost = await list();
+  const refused = await evaluate("act.commit()");
+  const none = await held();
+  await unstage(0);
+  await unstage(0);
+  await fare(13);
+  const accepted = await evaluate("act.commit()");
+  check("edits of an edge that is not staged any more are marked with the reason, and not committed", same(lost.why, Array(2).fill("no edge with the key 1 connects a and b")) && lost.edges.length === 1 && refused === "Nothing was committed. no edge with the key 1 connects a and b" && same(none, [["rail", 30, '{"fare": 12}']]) && accepted.startsWith("Committed") && same(await held(), [["rail", 30, '{"fare": 13}']]), JSON.stringify([lost, refused, none, accepted]));
+  await evaluate(`act.sample("empty"); for (const node of ["a", "n1", "n12"]) act.submit("#form-node", "add", { node, attrs: "" }); act.submit("#form-edge", "add", { u: "a", v: "n1", weight: "7" }); act.submit("#form-edge", "set", { u: "n1", v: "n12", weight: "9" })`);
+  const missing = await evaluate("act.commit()");
+  const why = (await list()).why;
+  await unstage(4);
+  await evaluate("act.commit()");
+  const typed = await evaluate(`["n", "n1", "n12", "n1"].map((v) => { const f = $("#form-edge").elements; f.v.value = v; f.u.value = "a"; f.v.dispatchEvent(new Event("input", { bubbles: true })); return f.weight.value; })`);
+  const written = await evaluate(`(() => { const f = $("#form-edge").elements; f.weight.value = "5"; f.weight.dispatchEvent(new Event("input", { bubbles: true })); act.submit("#form-node", "add", { node: "n2" }); f.v.value = "n12"; f.v.dispatchEvent(new Event("input", { bubbles: true })); const kept = f.weight.value; act.submit("#form-edge", "add"); act.commit(); return [kept, $("#status").textContent.slice(0, 9)]; })()`);
+  const content = await saved();
+  check("the edit that the engine refuses has its reason in the list", missing.startsWith("Nothing was committed. EdgeNotFoundError") && why.length === 1 && missing.endsWith(why[0]), JSON.stringify([missing, why]));
+  check("a name that is passed while typing leaves no weight behind, and what is written stays until it is staged", same(typed, ["9", "7", "9", "7"]) && same(written, ["5", "Committed"]) && same(content.edges.map((e) => [e.u, e.v, e.weight]), [["a", "n1", 7], ["a", "n12", 5]]), JSON.stringify([typed, written, content.edges]));
+
+  // Whatever is staged, unstaged, committed, reverted, merged and checked out: the page shows and
+  // saves what the other engine makes of the same edits when it gets them one by one.
+  const start = [..."abc"].map((id) => ({ op: "add_node", id })).concat([["a", "b", "rail", 10, { fare: 11 }], ["a", "b", "air", 1, { fare: 20, seats: 2 }], ["b", "c", "rail", 3, {}]].map(([u, v, key, weight, attrs]) => ({ op: "add_parallel_edge", u, v, key, weight, attrs })));
+  await evaluate(`act.open("random.cgs", ${JSON.stringify(start)}, { multigraph: true })`);
+  await evaluate(`$("#tab-edit").click(); act.submit("#form-branch", "", { name: "other" })`);
+  const twin = { branch: "other", staged: [], heads: {} };
+  twin.heads.main = twin.heads.other = engine.create({ multigraph: true, edits: start });
+  const between = (rec, u, v) => engine.call("content", { snapshot: rec.snapshot, typed: true }).parallel.filter((e) => e.u === u && e.v === v);
+  /** The head of the branch with the staged edits, and the places of those that cannot be applied. */
+  const applied = () => {
+    let at = twin.heads[twin.branch];
+    const out = [];
+    twin.staged.forEach(({ u, v, key, change }, i) => {
+      const edit = change(between(at, u, v).find((e) => e.key === key));
+      if (edit) at = engine.commit(at.snapshot, [{ u, v, key, ...edit }]);
+      else out.push(i);
+    });
+    return { at, out };
+  };
+  const without = (attrs, name) => Object.fromEntries(Object.entries(attrs).filter(([k]) => k !== name));
+  const sorted = (attrs) => formatValue(Object.fromEntries(Object.entries(attrs).sort(([a], [b]) => (a < b ? -1 : 1))));
+  let seed = 1;
+  const next = (n) => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31;
+    return Math.floor((seed / 2 ** 31) * n);
+  };
+  const counts = {};
+  let wrong = null;
+  for (let step = 0; step < 400 && !wrong; step++) {
+    const [u, v] = [["a", "b"], ["b", "c"]][next(2)];
+    const before = applied();
+    const now = between(before.at, u, v);
+    const edge = now[next(now.length)];
+    const [weight, name, value] = [next(6), ["fare", "seats", "x"][next(3)], ["1", "1.0", "-Infinity", '"x"'][next(4)]];
+    const names = `$("#form-edge").elements.u.value = "${u}"; $("#form-edge").elements.v.value = "${v}"; $("#form-edge").elements.key.value = ""; $("#form-edge").elements.v.dispatchEvent(new Event("input", { bubbles: true }));`;
+    const picked = edge && `all("#parallel button").find((e) => e.textContent === "${edge.key}").click();`;
+    const attr = (button) => `act.submit("#form-attr", "${button}", ${JSON.stringify({ key: name, value })});`;
+    const edits = {
+      add: () => [`act.submit("#form-edge", "add", { key: "", weight: "${weight}", attrs: "" });`, { key: String([...Array(99).keys()].find((n) => n >= now.length && now.every((e) => e.key !== String(n)))), change: (e) => (e ? null : { op: "add_parallel_edge", weight }) }],
+      remove: () => [`${picked} act.submit("#form-edge", "remove");`, { change: (e) => e && { op: "remove_parallel_edge" } }],
+      weight: () => weight !== Number(edge.weight) && [`${picked} act.submit("#form-edge", "set", { weight: "${weight}" });`, { change: (e) => e && { op: "set_parallel_edge", weight } }],
+      set: () => [picked + attr("set"), { change: (e) => e && { op: "set_parallel_edge", attrs: { ...e.attrs, [name]: parseJson(value) } } }],
+      unset: () => Object.hasOwn(edge.attrs, name) && [picked + attr("remove"), { change: (e) => (e && Object.hasOwn(e.attrs, name) ? { op: "set_parallel_edge", attrs: without(e.attrs, name) } : null) }],
+      // The whole map: the edit is about the one attribute that is another one now.
+      attrs: () => !(Object.hasOwn(edge.attrs, name) && formatValue(edge.attrs[name]) === value) && [`${picked} act.submit("#form-edge", "set", ${JSON.stringify({ attrs: formatValue({ ...edge.attrs, [name]: parseJson(value) }) })});`, { change: (e) => e && { op: "set_parallel_edge", attrs: { ...e.attrs, [name]: parseJson(value) } } }],
+    };
+    let kind = ["add", "remove", "weight", "weight", "set", "set", "unset", "attrs", "attrs", "unstage", "unstage", "commit", "commit", "revert", "merge", "checkout"][next(16)];
+    // Most of what cannot be applied is taken out soon, or there would be few commits.
+    const stuck = before.out.length > 0 && next(2) > 0;
+    if (stuck) kind = "unstage";
+    let script = "";
+    const head = twin.heads[twin.branch];
+    if (kind in edits) {
+      const made = kind === "add" || edge ? edits[kind]() : null;
+      if (!made) continue;
+      script = made[0];
+      twin.staged.push({ u, v, key: edge?.key, ...made[1] });
+    } else if (kind === "unstage") {
+      if (!twin.staged.length) continue;
+      const i = stuck ? before.out[next(before.out.length)] : next(twin.staged.length);
+      script = `all("#pending button")[${i}].click();`;
+      twin.staged.splice(i, 1);
+    } else if (kind === "commit") {
+      script = "act.commit();";
+      const { at, out } = applied();
+      if (out.length) kind = "refusal";
+      else {
+        // One version for all of them, as on the page.
+        twin.heads[twin.branch] = engine.call("apply_diff", { snapshot: head.snapshot, diff: engine.diff(head.snapshot, at.snapshot) });
+        twin.staged = [];
+      }
+    } else if (kind === "revert") {
+      if (!head.parent) continue;
+      script = `$("#revert").click();`;
+      twin.heads[twin.branch] = engine.call("revert", { snapshot: head.snapshot, version: head.version });
+    } else if (kind === "checkout") {
+      twin.branch = twin.branch === "main" ? "other" : "main";
+      script = `$("#branch").value = "${twin.branch}"; $("#branch").dispatchEvent(new Event("change"));`;
+    } else {
+      const from = twin.branch === "main" ? "other" : "main";
+      script = `$("#merge-from").value = "${from}"; $("#merge").click();`;
+      try {
+        twin.heads[twin.branch] = engine.merge(head.snapshot, twin.heads[from].snapshot);
+      } catch (e) {
+        if (e.name !== "MergeConflictError") throw e;
+        kind = "conflict";
+      }
+    }
+    counts[kind] = (counts[kind] ?? 0) + 1;
+    const { at, out } = applied();
+    if (out.length) counts.marked = (counts.marked ?? 0) + 1;
+    const expected = between(at, u, v).map((e) => `${e.key} ${e.weight} ${sorted(e.attrs)}`).sort();
+    const shown = await evaluate(`(() => { ${names} ${script} ${names} return { edges: all("#parallel li").map((e) => e.textContent), staged: $("#pending").children.length, marked: all("#pending li").map((e, i) => (e.className === "failed" ? i : -1)).filter((i) => i >= 0), status: $("#status").textContent, forms: all("#parallel button").map((e) => { e.click(); const f = $("#form-edge").elements; return [f.key.value, f.weight.value, f.attrs.value].join(" "); }) }; })()`);
+    const plain = (texts) => texts.map((line) => line.replace(/\{.*/, (attrs) => sorted(parseJson(attrs)))).sort();
+    const right = same(plain(shown.edges), expected) && same(plain(shown.forms), expected) && shown.staged === twin.staged.length && same(shown.marked, out);
+    const file = right && ["commit", "refusal", "revert", "merge"].includes(kind) ? (await saved()).parallel : null;
+    const { parallel } = engine.call("content", { snapshot: twin.heads[twin.branch].snapshot, typed: true });
+    if (!right || (file && formatValue(file) !== formatValue(parallel))) wrong = { step, kind, script, expected, out, shown, file: file && formatValue(file), engine: formatValue(parallel) };
+  }
+  check("staging, unstaging, commits, reverts, merges and checkouts in any order agree with the engine", !wrong && ["add", "remove", "weight", "set", "unset", "attrs", "unstage", "commit", "refusal", "revert", "merge", "conflict", "checkout", "marked"].every((kind) => counts[kind] >= 3), JSON.stringify(wrong ?? counts));
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -91,7 +282,6 @@ await browserChecks(page, async (t) => {
     engine.release([snapshot]);
     return content;
   };
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const centre = (element) => evaluate(`(() => { const e = ${element}; e.scrollIntoView({ block: "center" }); const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
   const press = async (at) => {
     await t.mouse("mousePressed", ...at);
@@ -501,6 +691,8 @@ await browserChecks(page, async (t) => {
   await evaluate("act.commit()");
   content = await saved();
   check("a new weight leaves infinities and the bits of a NaN as they are", heavier !== undefined && same(content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)]), [["rail", 40, '{"fare": 123, "neg": -Infinity, "odd": [NaN(0xfff8000000000001)], "one": 1.0, "ratio": Infinity, "unknown": NaN, "zero": -0.0}']]), JSON.stringify([failure, content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)])]));
+
+  await staging(t, { engine, saved });
 
   // --- A cycle is marked with the edge that closes it.
   const cycle = (edges) => evaluate(`(async () => {
