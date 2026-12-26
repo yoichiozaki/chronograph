@@ -7,21 +7,23 @@
 //! on a blank reifier become the parallel edge's attributes.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use super::ATTRIBUTE_NAMESPACE;
-use super::dataset::{for_each_blank_in_id, labels_apart};
+use super::dataset::{Labelled, for_each_blank_in_id, labels_apart};
 use super::iri;
-use super::lex::Interner;
-use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
+use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple, write_node_id};
 use super::xsd;
 use crate::attrs::{Attrs, Value};
+use crate::bulk::{Content, Edge, text_order};
 use crate::diff::{Composed, compose_all};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::{decode_record, record};
 use crate::sha256::{Sha256, hex};
-use crate::symbols::{Handle, NamesView};
+use crate::symbols::{Handle, Name, NamesView};
 use crate::version::path_from_lca;
 
 fn invalid(msg: String) -> Error {
@@ -210,10 +212,17 @@ fn value_to_literal(v: &Value) -> std::result::Result<Literal, String> {
     Ok(lit)
 }
 
-/// The quads of a dataset with the annotations folded into attributes.
-pub(crate) type Folded = Vec<(Quad, Option<Arc<Attrs>>)>;
+/// The annotations of a dataset that become attributes. Positions are those of
+/// [`Labelled::position`].
+#[derive(Default)]
+struct Folds {
+    /// The quads that the attributes stand for, in order.
+    removed: Vec<usize>,
+    /// The quads with attributes, in order.
+    annotated: Vec<(usize, Arc<Attrs>)>,
+}
 
-/// Folds annotations into attributes. `quads` is sorted and without duplicates.
+/// Folds annotations into attributes.
 ///
 /// A blank node `r` is folded into the attributes of the triple `s p o` of graph `g` when: `r`
 /// occurs only as a subject, in `g` only (never as an object, inside a triple term or as a graph
@@ -222,84 +231,69 @@ pub(crate) type Folded = Vec<(Quad, Option<Arc<Attrs>>)>;
 /// least one such triple; and no other blank node satisfies all this for the same triple. The
 /// attributes are the literal values (see [`literal_to_value`]) keyed by
 /// [`iri_to_key`] of the predicates.
-pub(crate) fn fold(quads: Vec<Quad>) -> Folded {
+fn fold(quads: &Labelled<'_>) -> Folds {
     let mut elsewhere: HashSet<Arc<str>> = HashSet::new();
-    let mut as_subject: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
-    for (i, q) in quads.iter().enumerate() {
-        if let Term::BlankNode(b) = &q.subject {
-            as_subject.entry(b.label_arc().clone()).or_default().push(i);
-        }
+    for q in &quads.blank {
         mark_blanks(&q.object, &mut elsewhere);
         if let Some(g) = &q.graph {
             mark_blanks(g, &mut elsewhere);
         }
     }
-    let reifies = |q: &Quad| q.predicate.as_str() == RDF_REIFIES;
-    let mut candidates: HashMap<usize, Vec<(Vec<usize>, Attrs)>> = HashMap::new();
-    for (label, rows) in &as_subject {
-        if elsewhere.contains(label) {
-            continue;
-        }
-        let graph = &quads[rows[0]].graph;
-        if rows.iter().any(|&i| quads[i].graph != *graph) {
-            continue;
-        }
-        let mut target: Option<&Triple> = None;
-        let mut attrs = Attrs::new();
-        let mut ok = true;
-        for &i in rows {
-            let q = &quads[i];
-            match (&q.object, reifies(q)) {
-                (Term::Triple(t), true) if target.is_none() => target = Some(t),
-                (Term::Literal(l), false) => {
-                    let key: Arc<str> = iri_to_key(q.predicate.as_str()).into();
-                    if attrs.insert(key, literal_to_value(l)).is_some() {
-                        ok = false;
-                    }
-                }
-                _ => ok = false,
-            }
-            if !ok {
-                break;
-            }
-        }
-        let Some(t) = target else { continue };
-        if !ok || attrs.is_empty() {
-            continue;
-        }
-        let asserted = Quad {
-            subject: t.subject().clone(),
-            predicate: t.predicate().clone(),
-            object: t.object().clone(),
-            graph: graph.clone(),
-        };
-        if let Ok(at) = quads.binary_search(&asserted) {
-            candidates
-                .entry(at)
-                .or_default()
-                .push((rows.clone(), attrs));
+    // The quads of a subject follow each other.
+    let mut candidates: HashMap<usize, Vec<(Range<usize>, Attrs)>> = HashMap::new();
+    let mut next = quads.ground.len();
+    for rows in quads.blank.chunk_by(|a, b| a.subject == b.subject) {
+        let at = next..next + rows.len();
+        next = at.end;
+        if let Term::BlankNode(b) = &rows[0].subject
+            && !elsewhere.contains(b.label_arc())
+            && let Some((asserted, attrs)) = annotation(rows)
+            && let Some(annotated) = quads.position(&asserted)
+        {
+            candidates.entry(annotated).or_default().push((at, attrs));
         }
     }
-    let mut removed = vec![false; quads.len()];
-    let mut annotations: HashMap<usize, Arc<Attrs>> = HashMap::new();
-    for (at, mut list) in candidates {
+    let mut folds = Folds::default();
+    for (annotated, mut list) in candidates {
         if list.len() == 1 {
             let (rows, attrs) = list.pop().expect("one candidate");
-            for r in rows {
-                removed[r] = true;
-            }
-            annotations.insert(at, Arc::new(attrs));
+            folds.removed.extend(rows);
+            folds.annotated.push((annotated, Arc::new(attrs)));
         }
     }
-    quads
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !removed[*i])
-        .map(|(i, q)| {
-            let attrs = annotations.remove(&i);
-            (q, attrs)
-        })
-        .collect()
+    folds.removed.sort_unstable();
+    folds.annotated.sort_unstable_by_key(|a| a.0);
+    folds
+}
+
+/// The triple that `rows`, all the quads of one subject, annotate with attributes and nothing else.
+fn annotation(rows: &[Quad]) -> Option<(Quad, Attrs)> {
+    let graph = &rows[0].graph;
+    let mut target: Option<&Triple> = None;
+    let mut attrs = Attrs::new();
+    for q in rows {
+        if q.graph != *graph {
+            return None;
+        }
+        match (&q.object, q.predicate.as_str() == RDF_REIFIES) {
+            (Term::Triple(t), true) if target.is_none() => target = Some(t),
+            (Term::Literal(l), false) => {
+                let key: Arc<str> = iri_to_key(q.predicate.as_str()).into();
+                if attrs.insert(key, literal_to_value(l)).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let t = target.filter(|_| !attrs.is_empty())?;
+    let asserted = Quad {
+        subject: t.subject().clone(),
+        predicate: t.predicate().clone(),
+        object: t.object().clone(),
+        graph: graph.clone(),
+    };
+    Some((asserted, attrs))
 }
 
 /// Adds the labels of the blank nodes in `t`, also of those inside triple terms.
@@ -375,16 +369,6 @@ pub(crate) fn standardize_apart(a: &Snapshot, b: &Snapshot) -> HashMap<Arc<str>,
     labels_apart(&labels, &taken)
 }
 
-/// The parallel edges from one subject to one object: `(subject, object, [(key, record)])`.
-pub(crate) type EdgeRecords = (Arc<str>, Arc<str>, Vec<(Arc<str>, Value)>);
-
-/// What a snapshot holding RDF contains: its nodes and, per `(subject, object)` pair, the
-/// parallel-edge records keyed by edge key.
-pub(crate) struct Content {
-    pub(crate) nodes: Vec<Arc<str>>,
-    pub(crate) edges: Vec<EdgeRecords>,
-}
-
 /// The record of a parallel edge of weight 1 without attributes, shared by all of them.
 fn plain_record() -> Value {
     static PLAIN: OnceLock<Value> = OnceLock::new();
@@ -393,71 +377,146 @@ fn plain_record() -> Value {
         .clone()
 }
 
-pub(crate) fn content(folded: Folded) -> Content {
-    let mut ids = Interner::default();
-    let node_id = |t: &Term, ids: &mut Interner| -> Arc<str> {
-        match t {
-            Term::Iri(i) => i.as_arc().clone(),
-            _ => ids.intern(&t.to_node_id()),
+/// Numbers for strings, in the order in which they come first.
+#[derive(Default)]
+struct Numbers {
+    of: HashMap<Arc<str>, u32>,
+    names: Vec<Arc<str>>,
+    /// Numbers by the address of the text, for strings that outlive the numbering. The parsers
+    /// make one string of all mentions of an IRI, which then need not be hashed again and again.
+    at: HashMap<usize, u32, BuildHasherDefault<AddressHasher>>,
+}
+
+/// Spreads addresses, which are no secret and nothing an input can choose.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only addresses are hashed")
+    }
+
+    fn write_usize(&mut self, address: usize) {
+        self.0 = (address as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+impl Numbers {
+    fn number(&mut self, name: &impl Name) -> u32 {
+        if let Some(&n) = self.of.get(name.as_ref()) {
+            return n;
+        }
+        let n = self.names.len() as u32;
+        self.names.push(name.share());
+        self.of.insert(self.names[n as usize].clone(), n);
+        n
+    }
+
+    /// The number of a string that is not dropped before the numbering ends.
+    fn number_shared(&mut self, name: &Arc<str>) -> u32 {
+        let address = Arc::as_ptr(name).cast::<u8>() as usize;
+        if let Some(&n) = self.at.get(&address) {
+            return n;
+        }
+        let n = self.number(name);
+        self.at.insert(address, n);
+        n
+    }
+}
+
+/// What a snapshot of `quads` holds: a node for every subject and object, and an edge for every pair
+/// of them with a triple, whose attributes are the parallel-edge records by edge key.
+pub(crate) fn content(quads: &Labelled<'_>) -> Content {
+    let folds = fold(quads);
+    let mut removed = folds.removed.into_iter().peekable();
+    let mut annotated = folds.annotated.into_iter().peekable();
+    // The records of parallel edges with attributes, after the plain one.
+    let mut records = vec![plain_record()];
+    let (mut ids, mut keys) = (Numbers::default(), Numbers::default());
+    // Mostly at least two triples per node: then the table need not grow and hash everything again.
+    ids.of.reserve(quads.ground.len() / 2);
+    let mut text = String::new();
+    let mut node = |t: &Term, text: &mut String| match t {
+        Term::Iri(i) => ids.number_shared(i.as_arc()),
+        _ => {
+            text.clear();
+            write_node_id(text, t);
+            ids.number(&text.as_str())
         }
     };
-    // Nodes get dense numbers first; edges are then sorted by number pairs, not by strings.
-    let mut number: HashMap<Arc<str>, u32> = HashMap::new();
-    let mut nodes: Vec<Arc<str>> = Vec::new();
-    let mut numbered = |id: Arc<str>| -> u32 {
-        *number.entry(id).or_insert_with_key(|id| {
-            nodes.push(id.clone());
-            (nodes.len() - 1) as u32
-        })
-    };
-    let mut rows: Vec<(u32, u32, Arc<str>, Value)> = Vec::with_capacity(folded.len());
-    for (q, attrs) in folded {
-        let s = numbered(node_id(&q.subject, &mut ids));
-        let o = numbered(node_id(&q.object, &mut ids));
-        let key: Arc<str> = match &q.graph {
-            None => q.predicate.as_arc().clone(),
+    // Subject, object, key and record, all by number: sorting them takes no strings.
+    let mut rows: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(quads.ground.len());
+    let mut subject: Option<(&Term, u32)> = None;
+    for (i, q) in quads.iter().enumerate() {
+        if removed.next_if_eq(&i).is_some() {
+            continue;
+        }
+        let s = match subject {
+            Some((term, s)) if *term == q.subject => s,
+            _ => node(&q.subject, &mut text),
+        };
+        subject = Some((&q.subject, s));
+        let o = node(&q.object, &mut text);
+        let key = match &q.graph {
+            None => keys.number_shared(q.predicate.as_arc()),
             Some(g) => {
-                let g = node_id(g, &mut ids);
-                ids.intern(&edge_key(q.predicate.as_str(), Some(&g)))
+                text.clear();
+                text.push_str(q.predicate.as_str());
+                text.push(' ');
+                write_node_id(&mut text, g);
+                keys.number(&text.as_str())
             }
         };
-        let rec = match attrs {
-            Some(a) if !a.is_empty() => record(1, a),
-            _ => plain_record(),
-        };
-        rows.push((s, o, key, rec));
-    }
-    drop(number);
-    // Renumber in node ID order, so that the edge order is the order of the IDs.
-    let mut order: Vec<u32> = (0..nodes.len() as u32).collect();
-    order.sort_unstable_by(|&a, &b| nodes[a as usize].cmp(&nodes[b as usize]));
-    let mut rank = vec![0u32; nodes.len()];
-    for (r, &i) in order.iter().enumerate() {
-        rank[i as usize] = r as u32;
-    }
-    let sorted_nodes: Vec<Arc<str>> = order.iter().map(|&i| nodes[i as usize].clone()).collect();
-    for row in &mut rows {
-        row.0 = rank[row.0 as usize];
-        row.1 = rank[row.1 as usize];
-    }
-    rows.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-    let mut edges: Vec<EdgeRecords> = Vec::new();
-    let mut last = None;
-    for (s, o, key, rec) in rows {
-        if last == Some((s, o)) {
-            edges.last_mut().expect("an edge").2.push((key, rec));
-        } else {
-            let (u, v) = (
-                sorted_nodes[s as usize].clone(),
-                sorted_nodes[o as usize].clone(),
-            );
-            edges.push((u, v, vec![(key, rec)]));
-            last = Some((s, o));
+        let mut r = 0;
+        if let Some((_, attrs)) = annotated.next_if(|a| a.0 == i) {
+            r = records.len() as u32;
+            records.push(record(1, attrs));
         }
+        rows.push((s, o, key, r));
     }
+    // Number the nodes again in the order of their IDs.
+    let Numbers { mut of, names, .. } = ids;
+    let order = text_order(&names);
+    let mut place = vec![0u32; names.len()];
+    for (i, &n) in order.iter().enumerate() {
+        place[n as usize] = i as u32;
+    }
+    for row in &mut rows {
+        (row.0, row.1) = (place[row.0 as usize], place[row.1 as usize]);
+    }
+    for n in of.values_mut() {
+        *n = place[*n as usize];
+    }
+    rows.sort_unstable();
+    // Most pairs have one triple without annotation. Those with the same key share one map.
+    let mut plain: Vec<Option<Arc<Attrs>>> = vec![None; keys.names.len()];
+    let entry = |row: &(u32, u32, u32, u32)| {
+        let (key, record) = (&keys.names[row.2 as usize], &records[row.3 as usize]);
+        (key.clone(), record.clone())
+    };
+    let edges = rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).map(|pair| {
+        let attrs = match pair {
+            [row] if row.3 == 0 => plain[row.2 as usize]
+                .get_or_insert_with(|| Arc::new(Attrs::from([entry(row)])))
+                .clone(),
+            _ => Arc::new(pair.iter().map(entry).collect()),
+        };
+        Edge {
+            u: pair[0].0,
+            v: pair[0].1,
+            weight: 1,
+            attrs: Some(attrs),
+        }
+    });
     Content {
-        nodes: sorted_nodes,
-        edges,
+        edges: edges.collect(),
+        nodes: order.iter().map(|&n| names[n as usize].clone()).collect(),
+        node_attrs: Vec::new(),
+        positions: Some(of),
     }
 }
 
@@ -524,27 +583,23 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
     let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
     let mut set_records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
     let mut kept_pairs: HashSet<(&str, &str)> = HashSet::with_capacity(target.edges.len());
-    for (u, v, records) in &target.edges {
-        let pair = (&**u, &**v);
-        kept_pairs.insert(pair);
-        match current_edges.get(&pair) {
+    for e in &target.edges {
+        let (u, v) = (&*target.nodes[e.u as usize], &*target.nodes[e.v as usize]);
+        let records = e.attrs.as_deref().expect("every edge has records");
+        kept_pairs.insert((u, v));
+        match current_edges.get(&(u, v)) {
             None => {
                 added_pairs.push((u, v, 1));
-                set_records.extend(
-                    records
-                        .iter()
-                        .map(|(k, r)| (&**u, &**v, k.clone(), r.clone())),
-                );
+                set_records.extend(records.iter().map(|(k, r)| (u, v, k.clone(), r.clone())));
             }
             Some((weight, have)) => {
-                let want: HashMap<&str, &Value> = records.iter().map(|(k, r)| (&**k, r)).collect();
                 for k in have.keys() {
-                    if !want.contains_key(&**k) {
+                    if !records.contains_key(k) {
                         removed_records.push((u, v, k.clone()));
                     }
                 }
                 for (k, r) in records {
-                    if have.get(&**k) != Some(r) {
+                    if have.get(k) != Some(r) {
                         set_records.push((u, v, k.clone(), r.clone()));
                     }
                 }

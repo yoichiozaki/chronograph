@@ -489,10 +489,9 @@ impl Term {
 
     /// The node ID of this term (see the [module documentation](crate::rdf)).
     pub fn to_node_id(&self) -> String {
-        match self {
-            Term::Iri(i) => i.as_str().to_string(),
-            _ => self.to_ntriples(),
-        }
+        let mut out = String::new();
+        write_node_id(&mut out, self);
+        out
     }
 
     /// The canonical N-Triples form of this term.
@@ -727,6 +726,14 @@ pub(crate) fn write_term(out: &mut String, t: &Term) {
             write_term(out, &t.object);
             out.push_str(" )>>");
         }
+    }
+}
+
+/// Appends the node ID of a term.
+pub(crate) fn write_node_id(out: &mut String, t: &Term) {
+    match t {
+        Term::Iri(i) => out.push_str(i.as_str()),
+        _ => write_term(out, t),
     }
 }
 

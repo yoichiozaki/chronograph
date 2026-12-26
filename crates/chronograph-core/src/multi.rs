@@ -42,9 +42,12 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
+use crate::bulk::Content;
 use crate::diff::GraphDiff;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target};
@@ -130,6 +133,48 @@ pub(crate) fn fresh_key(records: &Attrs) -> Arc<str> {
     }
 }
 
+/// The parallel edges without attributes that a batch added lately: the last one of each hash. Edges
+/// with the same key and weight share the key, the record and the map of a pair without another
+/// edge. In an import that names no keys, or whose keys are relations, those are most of them.
+struct Plain(Vec<Option<PlainEdge>>);
+
+struct PlainEdge {
+    key: Arc<str>,
+    weight: u64,
+    record: Value,
+    /// The records of a pair that this edge alone connects.
+    alone: Arc<Attrs>,
+}
+
+impl Plain {
+    /// For a batch of `n` edges.
+    fn new(n: usize) -> Plain {
+        Plain((0..n.min(1024)).map(|_| None).collect())
+    }
+
+    fn edge(&mut self, key: &str, weight: u64) -> &PlainEdge {
+        let mut hasher = DefaultHasher::new();
+        (key, weight).hash(&mut hasher);
+        let slot = hasher.finish() as usize % self.0.len();
+        let slot = &mut self.0[slot];
+        if slot
+            .as_ref()
+            .is_some_and(|e| (&*e.key, e.weight) != (key, weight))
+        {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| {
+            let (key, record) = (Arc::<str>::from(key), record(weight, empty_attrs()));
+            PlainEdge {
+                alone: Arc::new(Attrs::from([(key.clone(), record.clone())])),
+                key,
+                weight,
+                record,
+            }
+        })
+    }
+}
+
 /// What a batch of new parallel edges does to one pair of nodes.
 struct PairPlan {
     /// The endpoints as the batch first named them, and the canonical edge key.
@@ -137,6 +182,9 @@ struct PairPlan {
     edge: (Handle, Handle),
     /// The projected weight and the records before the batch (`None`: no edge connects the pair).
     before: Option<(u64, Arc<Attrs>)>,
+    /// The records added, as long as they are the shared map of a [`PlainEdge`].
+    alone: Option<Arc<Attrs>>,
+    /// The records added otherwise.
     added: Attrs,
     /// The smallest weight added.
     least: u64,
@@ -145,27 +193,42 @@ struct PairPlan {
 }
 
 impl PairPlan {
-    fn has(&self, key: &str) -> bool {
-        self.added.contains_key(key)
-            || self
-                .before
-                .as_ref()
-                .is_some_and(|(_, records)| records.contains_key(key))
+    /// Every record of the pair so far.
+    fn records(&self) -> [&Attrs; 3] {
+        static NONE: Attrs = Attrs::new();
+        [
+            self.before.as_ref().map_or(&NONE, |(_, records)| records),
+            self.alone.as_deref().unwrap_or(&NONE),
+            &self.added,
+        ]
     }
 
-    /// The key that [`fresh_key`] would pick now. The number of parallel edges and the keys in use
-    /// only grow during a batch: whatever the last search found taken still is, so this one goes
-    /// on where that ended.
-    fn next_key(&mut self) -> Arc<str> {
-        let count = self.before.as_ref().map_or(0, |(_, r)| r.len()) + self.added.len();
+    fn has(&self, key: &str) -> bool {
+        self.records().iter().any(|r| r.contains_key(key))
+    }
+
+    /// Makes `key` the one that [`fresh_key`] would pick now. The number of parallel edges and the
+    /// keys in use only grow during a batch: whatever the last search found taken still is, so this
+    /// one goes on where that ended.
+    fn next_key(&mut self, key: &mut String) {
+        let count: usize = self.records().iter().map(|r| r.len()).sum();
         self.automatic = self.automatic.max(count as u64);
         loop {
-            let key = self.automatic.to_string();
+            key.clear();
+            write!(key, "{}", self.automatic).expect("strings take any text");
             self.automatic += 1;
-            if !self.has(&key) {
-                return key.into();
+            if !self.has(key) {
+                return;
             }
         }
+    }
+
+    /// Adds a record that [`PairPlan::has`] does not have yet.
+    fn add(&mut self, key: Arc<str>, record: Value) {
+        if let Some(one) = self.alone.take() {
+            self.added = Arc::unwrap_or_clone(one);
+        }
+        self.added.insert(key, record);
     }
 }
 
@@ -185,27 +248,37 @@ where
             });
         }
     }
-    Ok(Arc::new(out))
+    Ok(if out.is_empty() {
+        empty_attrs()
+    } else {
+        Arc::new(out)
+    })
 }
 
-/// Checks the multigraph invariants of decoded content (`edges` as decoded): every edge carries
-/// at least one parallel edge, every attribute of an edge is a record, and the edge's weight is
-/// the smallest parallel weight.
-pub(crate) fn check_projection(g: &Graph, edges: &[(&str, &str, u64)]) -> Result<()> {
-    for &(u, v, w) in edges {
+/// Checks the multigraph invariants of decoded content: every edge carries at least one parallel
+/// edge, every attribute of an edge is a record, and the edge's weight is the smallest parallel
+/// weight.
+pub(crate) fn check_projection(content: &Content) -> Result<()> {
+    for e in &content.edges {
+        let ends = || {
+            let id = |position: u32| &content.nodes[position as usize];
+            format!("({:?}, {:?})", id(e.u), id(e.v))
+        };
         let mut least = None::<u64>;
-        for (key, value) in g.edge_attrs(u, v)?.iter() {
+        for (key, value) in e.attrs.iter().flat_map(|a| a.iter()) {
             let (weight, _) = decode_record(value).ok_or_else(|| {
                 Error::InvalidFormat(format!(
-                    "multigraph edge ({u:?}, {v:?}): attribute {key:?} is not a parallel edge"
+                    "multigraph edge {}: attribute {key:?} is not a parallel edge",
+                    ends()
                 ))
             })?;
             least = Some(least.map_or(weight, |l| l.min(weight)));
         }
-        if least != Some(w) {
+        if least != Some(e.weight) {
             return Err(Error::InvalidFormat(format!(
-                "multigraph edge ({u:?}, {v:?}) has weight {w}, not the smallest weight of its \
-                 parallel edges"
+                "multigraph edge {} has weight {}, not the smallest weight of its parallel edges",
+                ends(),
+                e.weight
             )));
         }
     }
@@ -343,9 +416,12 @@ impl Graph {
             .collect();
         let known = self.lineage.symbols.lookup_many(&ends);
         let names = self.names_view();
+        let connected = self.state.edge_count > 0;
         let mut pairs: Vec<PairPlan> = Vec::new();
-        let mut position: HashMap<(Handle, Handle), usize> = HashMap::new();
+        let mut position: HashMap<(Handle, Handle), usize> = HashMap::with_capacity(rest.len());
         let mut keys: Vec<Arc<str>> = Vec::with_capacity(rest.len());
+        let mut plain = Plain::new(rest.len());
+        let mut automatic = String::new();
         for (i, (key, weight, attrs)) in rest.into_iter().enumerate() {
             let (u, v) = (ends[2 * i], ends[2 * i + 1]);
             let end = |j: usize| {
@@ -358,7 +434,8 @@ impl Graph {
             let at = match position.entry(edge) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
-                    let before = self.state.edge_weight(hu, hv, &names).map(|w| {
+                    let weight = connected.then(|| self.state.edge_weight(hu, hv, &names));
+                    let before = weight.flatten().map(|w| {
                         let records = self.state.edge_attr_map(edge);
                         (w, records.cloned().unwrap_or_else(empty_attrs))
                     });
@@ -366,6 +443,7 @@ impl Graph {
                         ends: (hu, hv),
                         edge,
                         before,
+                        alone: None,
                         added: Attrs::new(),
                         least: u64::MAX,
                         automatic: 0,
@@ -374,7 +452,7 @@ impl Graph {
                 }
             };
             let pair = &mut pairs[at];
-            let key: Arc<str> = match key {
+            let key: &str = match &key {
                 Some(k) if pair.has(k.as_ref()) => {
                     return Err(Error::ParallelEdgeExists {
                         u: u.into(),
@@ -382,14 +460,28 @@ impl Graph {
                         key: k.as_ref().into(),
                     });
                 }
-                Some(k) => k.as_ref().into(),
-                None => pair.next_key(),
+                Some(k) => k.as_ref(),
+                None => {
+                    pair.next_key(&mut automatic);
+                    &automatic
+                }
             };
-            let value = record(weight, collect_attrs(attrs, u, v)?);
-            check_value(&value)?;
+            let attrs = collect_attrs(attrs, u, v)?;
             pair.least = pair.least.min(weight);
-            pair.added.insert(key.clone(), value);
-            keys.push(key);
+            if attrs.is_empty() {
+                let edge = plain.edge(key, weight);
+                keys.push(edge.key.clone());
+                if pair.records().iter().all(|r| r.is_empty()) {
+                    pair.alone = Some(edge.alone.clone());
+                } else {
+                    pair.add(edge.key.clone(), edge.record.clone());
+                }
+            } else {
+                let value = record(weight, attrs);
+                check_value(&value)?;
+                keys.push(key.into());
+                pair.add(keys[i].clone(), value);
+            }
         }
         self.apply_pairs(pairs, &names);
         Ok(keys)
@@ -417,21 +509,24 @@ impl Graph {
         for owner in pairs.chunk_by_mut(|a, b| a.edge.0 == b.edge.0) {
             let mut maps = Vec::with_capacity(owner.len());
             for p in &mut *owner {
-                let added = std::mem::take(&mut p.added);
-                for (key, value) in &added {
+                let added = match p.alone.take() {
+                    Some(shared) => shared,
+                    None => Arc::new(std::mem::take(&mut p.added)),
+                };
+                for (key, value) in added.iter() {
                     self.note_edge_attr(p.edge, key.clone(), None, Some(value.clone()));
                 }
                 let records = match p.before.take() {
                     Some((_, records)) => {
                         let mut records = Arc::unwrap_or_clone(records);
-                        records.extend(added);
-                        records
+                        records.extend(Arc::unwrap_or_clone(added));
+                        Arc::new(records)
                     }
                     None => added,
                 };
                 #[cfg(test)]
                 crate::graph::work::add(&crate::graph::work::EDGE_ATTRS_WRITTEN, records.len());
-                maps.push((p.edge.1, Some(Arc::new(records))));
+                maps.push((p.edge.1, Some(records)));
             }
             self.write_edge_attrs_of(owner[0].edge.0, &maps);
         }

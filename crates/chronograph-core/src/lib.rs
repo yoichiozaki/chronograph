@@ -67,6 +67,7 @@ pub mod algorithms;
 mod analytics;
 mod attrs;
 mod bigint;
+mod bulk;
 mod codec;
 mod connectivity;
 mod cores;

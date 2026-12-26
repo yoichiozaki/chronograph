@@ -471,14 +471,14 @@ pub struct Graph {
     /// `None` for a workspace without parent (nothing to diff against).
     pending: Option<Pending>,
     dirty: bool,
-    storage: StorageStats,
+    pub(crate) storage: StorageStats,
     /// Set while the multigraph layer edits the projected edges of a multigraph lineage, which
     /// the public edge methods refuse otherwise (see `multi`).
     pub(crate) unlocked: bool,
     /// The version a merge brings in, recorded by the next commit (`VersionMeta::merged`).
     pub(crate) merging: Option<Arc<VersionMeta>>,
     /// Inside a transaction, its claims on the IDs it interned.
-    claims: Option<Claims>,
+    pub(crate) claims: Option<Claims>,
 }
 
 impl fmt::Debug for Graph {
@@ -673,7 +673,12 @@ impl Graph {
         }
     }
 
-    fn note_node(&mut self, h: Handle, before: bool, after: bool) {
+    /// Whether edits are recorded one by one, for a change set relative to the parent version.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn note_node(&mut self, h: Handle, before: bool, after: bool) {
         self.dirty = true;
         if let Some(p) = &mut self.pending {
             p.node(h, before, after);
@@ -692,7 +697,7 @@ impl Graph {
         }
     }
 
-    fn note_node_attr(
+    pub(crate) fn note_node_attr(
         &mut self,
         h: Handle,
         key: Arc<str>,

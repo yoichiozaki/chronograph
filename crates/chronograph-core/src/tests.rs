@@ -1586,6 +1586,206 @@ fn a_union_of_rdf_graphs_lists_scattered_nodes_in_id_order() {
     assert_eq!(rows(&s), rows(&compact));
 }
 
+/// What a version holds, as [`Graph::fill`] takes it.
+fn content_of(s: &Snapshot) -> bulk::Content {
+    let nodes = s.nodes();
+    let at = |id: &Arc<str>| nodes.binary_search(id).unwrap() as u32;
+    let some = |a: Arc<Attrs>| (!a.is_empty()).then_some(a);
+    let edge = |(u, v, weight): &(Arc<str>, Arc<str>, u64)| bulk::Edge {
+        u: at(u),
+        v: at(v),
+        weight: *weight,
+        attrs: some(s.edge_attrs(u, v).unwrap()),
+    };
+    let node_attrs = |(i, id): (u32, &Arc<str>)| Some((i, some(s.node_attrs(id).unwrap())?));
+    bulk::Content {
+        node_attrs: (0..).zip(&nodes).filter_map(node_attrs).collect(),
+        edges: s.edges().iter().map(edge).collect(),
+        positions: None,
+        nodes,
+    }
+}
+
+/// Makes `content` with the edits that [`Graph::fill`] replaces.
+fn add_content(g: &mut Graph, c: &bulk::Content) {
+    let id = |i: u32| c.nodes[i as usize].clone();
+    let ends = |e: &bulk::Edge| (id(e.u), id(e.v));
+    g.unlocked(|g| {
+        g.add_nodes(&c.nodes)?;
+        g.add_edges(c.edges.iter().map(|e| (id(e.u), id(e.v), e.weight)))?;
+        g.set_node_attrs(c.node_attrs.iter().flat_map(|(i, attrs)| {
+            let entry = |(k, x): (&Arc<str>, &Value)| (id(*i), k.clone(), x.clone());
+            attrs.iter().map(entry).collect::<Vec<_>>()
+        }))?;
+        g.set_edge_attrs(c.edges.iter().flat_map(|e| {
+            let (u, v) = ends(e);
+            let entry = |(k, x): (&Arc<str>, &Value)| (u.clone(), v.clone(), k.clone(), x.clone());
+            let attrs = e.attrs.iter().flat_map(|a| a.iter());
+            attrs.map(entry).collect::<Vec<_>>()
+        }))
+    })
+    .unwrap();
+}
+
+/// Up to 300 nodes with a hub, self-loops, a heavy weight, and attributes on some elements.
+fn some_version(rng: &mut u64, directed: bool, multi: bool) -> Snapshot {
+    let n = 2 + splitmix(rng) % 300;
+    let ids = scrambled_ids(n as usize);
+    let mut g = Graph::with_lineage(version::Lineage::with_kind(directed, multi));
+    g.add_nodes(&ids).unwrap();
+    for i in 0..3 * n {
+        let any = splitmix(rng) % n;
+        let (u, v) = (if i < n { 0 } else { any }, splitmix(rng) % n);
+        let (u, v) = (&ids[u as usize], &ids[v as usize]);
+        let weight = if i == 7 { u64::MAX } else { splitmix(rng) % 9 };
+        let attrs = [("k", Value::Int((splitmix(rng) % 3) as i64))];
+        let attrs = &attrs[..(splitmix(rng) % 2) as usize];
+        if multi {
+            g.add_parallel_edges([(u, v, None::<&str>, weight, attrs.to_vec())])
+                .unwrap();
+        } else if !g.has_edge(u, v) {
+            g.add_edge_with_attrs(u, v, weight, attrs.to_vec()).unwrap();
+        }
+        if i % 5 == 0 {
+            g.set_node_attr(u, "k", 1).unwrap();
+            g.set_node_attr(v, "j", i as i64).unwrap();
+        }
+    }
+    g.commit("")
+}
+
+#[test]
+fn a_version_filled_in_one_pass_is_the_one_that_edits_make() {
+    let mut rng = 5;
+    let nothing = Graph::directed().commit("");
+    for round in 0..64 {
+        let (directed, multi) = (round % 2 == 0, round % 4 < 2);
+        let source = some_version(&mut rng, directed, multi);
+        let mut content = content_of(&source);
+        if round % 3 == 0 {
+            content.positions = Some(content.nodes.iter().cloned().zip(0..).collect());
+        }
+        let start = || {
+            let mut g = Graph::with_lineage(version::Lineage::with_kind(directed, multi));
+            let before = match round / 4 % 4 {
+                // A new lineage, and one with a version to compare with.
+                0 => return (None, g),
+                1 => g.commit("nothing"),
+                // Other branches have interned IDs, in an order of their own.
+                2 => {
+                    let nothing = g.commit("nothing");
+                    let theirs = content.nodes.iter().rev().step_by(2);
+                    let mut other = nothing.branch();
+                    other.add_nodes(theirs).unwrap();
+                    other.add_node("other").unwrap();
+                    nothing
+                }
+                // The same content, whose nodes are removed.
+                _ => {
+                    add_content(&mut g, &content);
+                    g.commit("the same")
+                }
+            };
+            let mut g = before.branch();
+            g.remove_nodes(before.nodes()).unwrap();
+            (Some(before), g)
+        };
+        let ((root, mut filled), (other_root, mut edited)) = (start(), start());
+        let before = filled.storage_stats();
+        if round % 5 == 0 {
+            filled.transaction(|g| g.fill(content.clone())).unwrap();
+        } else {
+            filled.fill(content.clone()).unwrap();
+        }
+        add_content(&mut edited, &content);
+        // Every entry and every trie node is written once.
+        let written = filled.storage_stats();
+        let loops = content.edges.iter().filter(|e| e.u == e.v).count();
+        let entries = 2 * content.edges.len() - if directed { 0 } else { loops };
+        assert_eq!(
+            written.bucket_entries_written - before.bucket_entries_written,
+            entries as u64
+        );
+        let tries = {
+            let s = &filled.state;
+            s.nodes.node_count() + s.node_attrs.node_count() + s.edge_attrs.node_count()
+        };
+        assert_eq!(
+            written.trie_nodes_created - before.trie_nodes_created,
+            tries
+        );
+
+        // Later versions copy and share the same parts.
+        let versions = |g: &mut Graph| {
+            let (hub, leaf) = (&content.nodes[0], &content.nodes[content.nodes.len() / 2]);
+            let first = g.commit("filled");
+            g.remove_node(leaf).unwrap();
+            let second = g.commit("without a node");
+            g.add_node(leaf).unwrap();
+            if multi {
+                g.add_parallel_edge(leaf, hub, None, 3, NO_ATTRS).unwrap();
+            } else {
+                g.add_edge(leaf, hub, 3).unwrap();
+                g.set_edge_attr(leaf, hub, "k", 1).unwrap();
+            }
+            g.set_node_attr(hub, "k", 5).unwrap();
+            [first, second, g.commit("with it again")]
+        };
+        let (a, b) = (versions(&mut filled), versions(&mut edited));
+        let copy = source.branch().commit("filled");
+        assert_eq!(a[0].to_bytes(), copy.to_bytes());
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            let same = |f: &dyn Fn(&Snapshot) -> String| {
+                assert_eq!(f(x), f(y), "round {round}, version {i}");
+            };
+            same(&|s| s.commit_id().to_string());
+            same(&|s| format!("{:?}", (s.state().bound, s.state().weight_bound)));
+            same(&|s| {
+                format!(
+                    "{:?}",
+                    s.nodes().iter().map(|n| handle(s, n)).collect::<Vec<_>>()
+                )
+            });
+            same(&|s| format!("{:?}", s.storage_footprint(&nothing)));
+        }
+        for i in 1..a.len() {
+            let own = |v: &[Snapshot]| v[i].storage_footprint(&v[i - 1]);
+            assert_eq!(own(&a), own(&b), "round {round}, version {i}");
+        }
+        // The change sets are the same, down to their size.
+        if let (Some(root), Some(other)) = (root, other_root) {
+            let changes = diff(&root, &a[0]).unwrap();
+            assert_eq!(changes, diff(&other, &b[0]).unwrap(), "round {round}");
+            assert_eq!(changes.is_empty(), round / 4 % 4 == 3);
+            let size = |s: &Snapshot| s.meta().delta.heap_bytes();
+            assert_eq!(size(&a[0]), size(&b[0]));
+        }
+    }
+}
+
+#[test]
+fn a_failed_transaction_takes_back_a_filled_version() {
+    let empty = Graph::new_multi(true).commit("empty");
+    let symbols = &empty.inner.lineage.symbols;
+    let load = |g: &mut Graph, text: &str| {
+        rdf::load_into(g, text, rdf::Format::NTriples, &Default::default())
+    };
+    let mut w = empty.branch();
+    let failed = w.transaction(|g| {
+        load(g, "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:b> .")?;
+        assert_eq!((g.node_count(), g.edge_count()), (3, 2));
+        g.add_node("urn:b")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("urn:b".into())));
+    assert_eq!((w.node_count(), w.edge_count(), symbols.len()), (0, 0, 0));
+    assert!(!w.has_uncommitted_edits());
+    // The next document takes the handles that became free.
+    load(&mut w, "<urn:x> <urn:p> <urn:y> .").unwrap();
+    let s = w.commit("loaded");
+    assert_eq!((s.nodes().len(), s.state().bound, symbols.len()), (2, 2, 2));
+    assert_eq!(diff(&empty, &s).unwrap().len(), 4);
+}
+
 #[test]
 fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
     use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};

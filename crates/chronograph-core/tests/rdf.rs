@@ -87,6 +87,30 @@ fn every_triple_is_a_parallel_edge_keyed_by_its_predicate() {
 }
 
 #[test]
+fn edges_with_the_same_predicate_share_their_attributes() {
+    // The first two follow each other: how far a reader looks back is not promised.
+    let doc = ":a :p :b , :c . :b :q :d . :d :p :a ; :q :a . :d :p :c {| a:x 1 |} .";
+    let s = ttl(doc);
+    let copy = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    for s in [&s, &copy] {
+        let map = |u: &str, v: &str| s.edge_attrs(&ex(u), &ex(v)).unwrap();
+        assert!(Arc::ptr_eq(&map("a", "b"), &map("a", "c")));
+        // Another predicate, two of them, an annotation.
+        for (u, v) in [("b", "d"), ("d", "a"), ("d", "c")] {
+            assert!(!Arc::ptr_eq(&map("a", "b"), &map(u, v)), "{u} {v}");
+        }
+        // An edit of one edge does not show at the others.
+        let mut w = s.branch();
+        let key = ex("p");
+        w.set_parallel_edge(&ex("a"), &ex("b"), &key, 1, [("k", Value::Int(1))])
+            .unwrap();
+        let other = w.commit("").parallel_edge(&ex("a"), &ex("c"), &key);
+        assert!(other.unwrap().attrs.is_empty());
+        assert_eq!(s.to_bytes(), ttl(doc).to_bytes());
+    }
+}
+
+#[test]
 fn named_graphs_are_qualified_edge_keys_of_one_snapshot() {
     let doc =
         format!("PREFIX : <{EX}>\n:a :p :b .\n:g1 {{ :a :p :b . :a :q :c }}\n_:g {{ :a :p :b }}\n");

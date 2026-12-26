@@ -16,7 +16,7 @@ use common::Rng;
 const IDS: [&str; 4] = ["a", "b", "c", "d"];
 const KEYS: [&str; 3] = ["x", "y", "z"];
 
-/// Parallel edges by (canonical pair, key): weight and one integer attribute.
+/// Parallel edges by (canonical pair, key): weight and one integer attribute, 0 for none.
 type MultiModel = BTreeMap<(String, String, String), (u64, i64)>;
 
 fn pair(directed: bool, u: &str, v: &str) -> (String, String) {
@@ -28,7 +28,8 @@ fn pair(directed: bool, u: &str, v: &str) -> (String, String) {
 }
 
 fn attrs(tag: i64) -> Vec<(&'static str, Value)> {
-    vec![("tag", Value::Int(tag))]
+    let tagged = (tag != 0).then_some(("tag", Value::Int(tag)));
+    tagged.into_iter().collect()
 }
 
 fn observed(s: &Snapshot) -> MultiModel {
@@ -36,7 +37,8 @@ fn observed(s: &Snapshot) -> MultiModel {
         .unwrap()
         .into_iter()
         .map(|e| {
-            let tag = e.attrs.get("tag").and_then(Value::as_i64).unwrap();
+            let tag = e.attrs.get("tag").map_or(0, |t| t.as_i64().unwrap());
+            assert_eq!(e.attrs.len(), usize::from(tag != 0));
             (
                 (e.u.to_string(), e.v.to_string(), e.key.to_string()),
                 (e.weight, tag),
@@ -355,6 +357,42 @@ fn a_rejected_batch_reports_its_first_invalid_edge_and_changes_nothing() {
     );
 }
 
+#[test]
+fn equal_parallel_edges_of_an_import_share_their_records() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(IDS).unwrap();
+    // The first two follow each other: how far a reader looks back is not promised.
+    g.add_parallel_edges([
+        ("a", "b", Some("x"), 1, attrs(0)),
+        ("a", "c", Some("x"), 1, attrs(0)),
+        ("c", "a", Some("x"), 2, attrs(0)),
+        ("d", "a", Some("x"), 1, attrs(3)),
+        ("d", "b", Some("x"), 1, attrs(0)),
+        ("d", "b", Some("y"), 1, attrs(0)),
+    ])
+    .unwrap();
+    let s = g.commit("import");
+    let copy = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    for s in [&s, &copy] {
+        let map = |u: &str, v: &str| s.edge_attrs(u, v).unwrap();
+        assert!(Arc::ptr_eq(&map("a", "b"), &map("a", "c")));
+        for (u, v) in [("c", "a"), ("d", "a"), ("d", "b")] {
+            assert!(!Arc::ptr_eq(&map("a", "b"), &map(u, v)), "{u} {v}");
+        }
+        // Changing one of them leaves the others as they are.
+        let mut model = observed(s);
+        let mut w = s.branch();
+        w.set_parallel_edge("a", "b", "x", 4, attrs(2)).unwrap();
+        w.add_parallel_edge("a", "c", None, 5, attrs(0)).unwrap();
+        w.remove_parallel_edge("d", "b", "x").unwrap();
+        model.insert(("a".into(), "b".into(), "x".into()), (4, 2));
+        model.insert(("a".into(), "c".into(), "1".into()), (5, 0));
+        model.remove(&("d".into(), "b".into(), "x".into()));
+        check(&w.commit("changed"), &model);
+        assert_eq!(s.to_bytes(), copy.to_bytes());
+    }
+}
+
 /// Three-way rule per parallel edge; `None` if some parallel edge conflicts.
 fn three_way(base: &MultiModel, ours: &MultiModel, theirs: &MultiModel) -> Option<MultiModel> {
     let mut keys: Vec<_> = base
@@ -548,8 +586,7 @@ fn history_operations_work_on_parallel_edges() {
 }
 
 fn record(weight: u64, tag: i64) -> Value {
-    let mut inner = Attrs::new();
-    inner.insert("tag".into(), Value::Int(tag));
+    let inner: Attrs = attrs(tag).into_iter().map(|(k, x)| (k.into(), x)).collect();
     let mut m = Attrs::new();
     m.insert("attrs".into(), Value::Map(Arc::new(inner)));
     m.insert("weight".into(), Value::Int(weight as i64));
