@@ -29,8 +29,10 @@ use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::multi::{decode_record, record};
-use crate::rdf::dataset::{Component, components, parse_stable_label, quad_labels, stable_label};
-use crate::rdf::mapping::{content, edge_key, fold_unless, plain_record, reifier, split_key};
+use crate::rdf::dataset::{
+    Component, Labelled, components, parse_stable_label, quad_labels, stable_label,
+};
+use crate::rdf::mapping::{content_unless, edge_key, plain_record, reifier, split_key};
 use crate::rdf::{Iri, Quad, RDF_REIFIES, Term, Triple, default_work_limit, iri};
 use crate::symbols::Handle;
 
@@ -443,21 +445,23 @@ impl<'a> Region<'a> {
         let more = heavy.clone().chain(foreign.clone());
         let more: HashSet<&Term> = more.map(|e| &e.quad.subject).collect();
         let taken: HashSet<&Quad> = foreign.clone().map(|e| &e.quad).collect();
-        let new = content(fold_unless(quads, |reifier, triple| {
+        let new = content_unless(&Labelled::as_they_are(&quads), |reifier, triple| {
             more.contains(reifier)
                 || taken.contains(triple)
                 || matches!(reifier, Term::BlankNode(b) if self.carriers.contains(b.label()))
-        }));
+        });
 
         // Triples with a weight or with other attributes have the labels they had.
         let weights: HashMap<&Edge, u64> = heavy.map(|e| (&e.edge, e.weight)).collect();
         let foreign: HashSet<&Edge> = foreign.map(|e| &e.edge).collect();
         let mut held: HashSet<Edge> = HashSet::new();
         let mut edits = Edits::new();
-        for (s, o, records) in new.edges {
-            for (key, mut rec) in records {
-                let old = self.store.src.record(&s, &o, &key);
-                let edge = (s.clone(), o.clone(), key);
+        for e in &new.edges {
+            let (s, o) = (&new.nodes[e.u as usize], &new.nodes[e.v as usize]);
+            for (key, rec) in e.attrs.iter().flat_map(|records| records.iter()) {
+                let old = self.store.src.record(s, o, key);
+                let edge = (s.clone(), o.clone(), key.clone());
+                let mut rec = rec.clone();
                 if let Some(&weight) = weights.get(&edge) {
                     rec = record(weight, decode_record(&rec).expect("a record").1);
                 }

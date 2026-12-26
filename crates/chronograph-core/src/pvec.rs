@@ -63,6 +63,21 @@ impl<S, const L: usize> Branch<S, L> {
     }
 }
 
+/// The branches above `nodes`, which come with their positions in their level, in order.
+fn parents<S, N, const L: usize>(
+    nodes: Vec<(usize, Arc<N>)>,
+    branch: impl Fn([Option<Arc<N>>; FANOUT]) -> Branch<S, L>,
+) -> Vec<(usize, Arc<Branch<S, L>>)> {
+    let mut nodes = nodes.into_iter().peekable();
+    let mut out = Vec::with_capacity(nodes.len().div_ceil(FANOUT));
+    while let Some(&(i, _)) = nodes.peek() {
+        let first = i & !MASK;
+        let kids = std::array::from_fn(|k| nodes.next_if(|n| n.0 == first + k).map(|n| n.1));
+        out.push((i >> BITS, Arc::new(branch(kids))));
+    }
+    out
+}
+
 /// Index arithmetic of a trie whose leaves hold `L` slots.
 struct Geometry<const L: usize>;
 
@@ -319,6 +334,38 @@ impl<S: Slot, const L: usize> PVec<S, L> {
             .pop()
             .flatten()
             .unwrap_or_else(|| Arc::new(Branch::empty(height)));
+        PVec { root, height, len }
+    }
+
+    /// Builds a trie from its occupied slots, `(index, value)` with strictly increasing indices, in
+    /// `O(slots)` however far apart they are. The trie is as high as its last slot needs, as if the
+    /// slots had been set one by one.
+    pub(crate) fn from_sorted(slots: impl IntoIterator<Item = (usize, S)>) -> Self {
+        let mut rest = slots.into_iter().peekable();
+        let mut len = 0;
+        let mut leaves: Vec<(usize, Arc<Leaf<S, L>>)> = Vec::new();
+        while let Some(&(i, _)) = rest.peek() {
+            debug_assert!(leaves.last().is_none_or(|l| l.0 < i / L), "sorted slots");
+            let first = i - Geometry::<L>::slot(i);
+            let slots = std::array::from_fn(|j| match rest.next_if(|s| s.0 == first + j) {
+                Some((_, value)) => {
+                    len += 1;
+                    value
+                }
+                None => S::vacant(),
+            });
+            leaves.push((i / L, Arc::new(Leaf { slots })));
+        }
+        let mut level = parents(leaves, Branch::Leaves);
+        let mut height = 1;
+        while level.last().is_some_and(|last| last.0 > 0) {
+            level = parents(level, Branch::Inner);
+            height += 1;
+        }
+        let root = match level.pop() {
+            Some((_, root)) => root,
+            None => Arc::new(Branch::empty(1)),
+        };
         PVec { root, height, len }
     }
 
@@ -1006,6 +1053,50 @@ mod tests {
             assert_eq!(a.len(), b.len());
             assert!(a.iter().eq(b.iter()));
         }
+    }
+
+    #[test]
+    fn from_sorted_matches_setting_every_slot() {
+        fn check<const L: usize>() {
+            let mut state = 0x9E37_79B9_7F4A_7C15u64;
+            for (n, gap) in [
+                (0, 1),
+                (1, 1),
+                (1, 70_000),
+                (40, 1),
+                (3_000, 1),
+                (900, 7),
+                (60, 5_000),
+            ] {
+                let mut next = 0;
+                let items: Vec<(usize, Option<usize>)> = (0..n)
+                    .map(|i| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1);
+                        next += 1 + (state >> 33) as usize % gap;
+                        (next - 1, Some(i))
+                    })
+                    .collect();
+                let built: PVec<Option<usize>, L> = PVec::from_sorted(items.iter().copied());
+                let mut one_by_one: PVec<Option<usize>, L> = PVec::new();
+                for &(i, x) in &items {
+                    one_by_one.set(i, x, &mut CopyStats::default());
+                }
+                assert!(built.iter().eq(one_by_one.iter()), "L = {L}, {n} slots");
+                assert!(built.iter().map(|(i, x)| (i, *x)).eq(items));
+                assert_eq!((built.len(), built.height), (n, one_by_one.height));
+                // Equal leaves at equal places: later versions share what they would have shared.
+                assert_eq!(
+                    built.leaf_sharing(&built).0,
+                    one_by_one.leaf_sharing(&one_by_one).0
+                );
+                assert_eq!(built.to_dense(next), one_by_one.to_dense(next));
+            }
+        }
+        check::<2>();
+        check::<8>();
+        check::<32>();
     }
 
     #[test]

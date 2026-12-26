@@ -378,7 +378,7 @@ time zones.
 ## Performance
 
 On a generated dataset of 1,090,000 triples (200,000 entities with types, labels, values, links,
-blank nodes and annotations), parsing N-Triples runs at about 1.3 million triples per second
-into quads and 0.22 million into a snapshot, and serializing a snapshot at about 0.7 million;
-Turtle is a little slower. Building the snapshot (stable labels, folding, and the bulk build of
-the multigraph) dominates. See [the measurements](performance.md#rdf-interchange-05).
+blank nodes and annotations), building the snapshot (stable labels, folding and the multigraph)
+takes about as long as reading N-Triples or Turtle into quads: 2.4 s for both together on a loaded
+machine. `Snapshot.from_bytes` loads the same snapshot in 0.5 s. See [the
+measurements](performance.md#rdf-interchange-05).

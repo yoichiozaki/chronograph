@@ -822,6 +822,15 @@ fn version_2_rejects_every_malformed_attribute_section() {
             vec![1, 0, 1, 1, b'k', 7, 2, 1, b'b', 3, 2, 1, b'a', 3, 2, 0],
         ),
         ("null attribute", vec![1, 0, 1, 1, b'k', 0, 0]),
+        // What a value may be, the attributes of an element may not, also if it came first.
+        (
+            "empty attribute list after an empty map value",
+            vec![2, 0, 1, 1, b'k', 7, 0, 1, 0, 0],
+        ),
+        (
+            "null attribute after the same map as a value",
+            vec![2, 0, 1, 1, b'k', 7, 1, 1, b'j', 0, 1, 1, 1, b'j', 0, 0],
+        ),
         ("unknown tag", vec![1, 0, 1, 1, b'k', 8, 0]),
         ("invalid UTF-8 key", vec![1, 0, 1, 1, 0xff, 3, 2, 0]),
         (

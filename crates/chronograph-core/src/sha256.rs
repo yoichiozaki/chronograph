@@ -106,7 +106,11 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 
 /// Lowercase hexadecimal rendering of a digest.
 pub(crate) fn hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let digit = |d: u8| char::from(b"0123456789abcdef"[usize::from(d)]);
+    digest
+        .iter()
+        .flat_map(|b| [digit(b >> 4), digit(b & 15)])
+        .collect()
 }
 
 #[cfg(test)]

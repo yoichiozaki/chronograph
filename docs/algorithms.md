@@ -39,6 +39,14 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
   touched blocks of a chunked bucket: `O(k log k + Σ touched bucket sizes)` for `k` edges, `O(k +
   bound + Σ touched bucket sizes)` plus per-bucket sorts for large batches. `add_nodes` into an
   empty version builds the node trie bottom-up in one pass.
+- **A version that comes as a whole** (`Snapshot.from_bytes`, `rdf.parse`, `rdf.load_into` for a
+  workspace without nodes) is written from the leaves up, in one pass over its nodes, edges and
+  attributes in ID order: `O(n + m)`, without a lookup, search or sort per edge. A new lineage gives
+  the nodes their handles in that order, so its table of ID ranks is known from the start. The tries
+  and buckets are those that the edits would have made. Equal attribute maps of the source become
+  one allocation, as far as that shows without a search: per predicate in RDF, among the last
+  maps read in a file, per key and weight in `add_parallel_edges`. A document for a workspace that
+  has nodes is compared with it in one walk along both, in ID order.
 - **Batch removals and reweights** (`remove_nodes`, `remove_edges`, `set_weights`) validate the
   whole batch first (lookups, existence, duplicates by radix sort, first error in input order),
   then collect the changes of every bucket, each edge once also when both its ends are removed, and
@@ -147,8 +155,8 @@ hashing of the encoded bytes, once; then `O(1)`.
 `to_bytes` sorts the node IDs (`O(n log n)`), writes them, then writes every edge with the binary
 searched indexes of its endpoints (`O(m log n)`) and a table-driven CRC-32: `O(n log n + m log n +
 bytes)`. `from_bytes` checks the checksum first, then parses with every declared count bounded by
-the remaining input before allocation, and builds the graph through the bulk `add_nodes` /
-`add_edges` paths: `O(bytes + n + m)` plus graph construction. See [the format](format.md).
+the remaining input before allocation, and writes the version in one pass: `O(bytes + n + m)`. See
+[the format](format.md).
 
 ## Traversals
 

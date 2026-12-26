@@ -35,9 +35,11 @@
 //! counts (each declared element must fit in the remaining input), rejects trailing bytes and
 //! reports [`Error::InvalidFormat`]; it never panics on malformed input.
 
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, MAX_VALUE_DEPTH, Value};
+use crate::bulk::{Content, Edge};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::version::Lineage;
@@ -239,11 +241,24 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Attribute maps read lately, the last one of each hash (see [`Reader::shared_attrs`]).
+    /// Empty for a reader that does not look for equal ones.
+    recent: Vec<Option<RecentMap<'a>>>,
 }
+
+/// An attribute map with its level and encoding.
+type RecentMap<'a> = (usize, &'a [u8], Arc<Attrs>);
+
+/// The number of maps that a reader keeps in [`Reader::recent`].
+const RECENT_MAPS: usize = 4096;
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Reader { data, pos: 0 }
+        Reader {
+            data,
+            pos: 0,
+            recent: Vec::new(),
+        }
     }
 
     /// The next `n` bytes as they are.
@@ -314,6 +329,59 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
+    /// [`Reader::attrs`] for an element (`depth` 0) or a value of its map (1). Equal maps become one
+    /// where they do not lie too far apart: most edges of an RDF graph have the map of a single
+    /// predicate, and every parallel edge without attributes the same record. Equal maps have equal
+    /// encodings, so none has to be built to find that out.
+    fn shared_attrs(&mut self, depth: usize) -> Result<Arc<Attrs>> {
+        let start = self.pos;
+        let mut ahead = Reader::new(self.data);
+        ahead.pos = start;
+        // What cannot be skipped cannot be read, which reports the reason.
+        if self.recent.is_empty() || ahead.skip_attrs(depth).is_err() {
+            return Ok(Arc::new(self.attrs(depth, depth == 0)?));
+        }
+        let encoding = &self.data[start..ahead.pos];
+        let mut hasher = DefaultHasher::new();
+        hasher.write(encoding);
+        let slot = hasher.finish() as usize % self.recent.len();
+        if let Some((level, bytes, map)) = &self.recent[slot]
+            && (*level, *bytes) == (depth, encoding)
+        {
+            self.pos = ahead.pos;
+            return Ok(map.clone());
+        }
+        let map = Arc::new(self.attrs(depth, depth == 0)?);
+        self.recent[slot] = Some((depth, encoding, map.clone()));
+        Ok(map)
+    }
+
+    /// Moves past an attribute map that nests in `depth` others.
+    fn skip_attrs(&mut self, depth: usize) -> Result<()> {
+        for _ in 0..self.count("attribute count", 2)? {
+            self.bytes("attribute key")?;
+            self.skip_value(depth)?;
+        }
+        Ok(())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<()> {
+        match self.byte("attribute value")? {
+            0..=2 => {}
+            3 => drop(self.varint("integer attribute")?),
+            4 => drop(self.raw(8, "float attribute")?),
+            5 => drop(self.bytes("string attribute")?),
+            6 if depth < MAX_VALUE_DEPTH => {
+                for _ in 0..self.count("list length", 1)? {
+                    self.skip_value(depth + 1)?;
+                }
+            }
+            7 if depth < MAX_VALUE_DEPTH => self.skip_attrs(depth + 1)?,
+            _ => return Err(invalid("an attribute value that cannot be read")),
+        }
+        Ok(())
+    }
+
     /// An attribute map; `nonempty` for the maps of nodes and edges (empty maps are not stored).
     fn attrs(&mut self, depth: usize, nonempty: bool) -> Result<Attrs> {
         // An entry needs at least two bytes: a key length and a value tag.
@@ -369,16 +437,18 @@ impl<'a> Reader<'a> {
                 }
                 Value::List(items.into())
             }
+            7 if depth == 0 => Value::Map(self.shared_attrs(1)?),
             7 => Value::Map(Arc::new(self.attrs(depth + 1, false)?)),
             tag => return Err(invalid(format!("unknown attribute value tag {tag}"))),
         })
     }
 
     /// One attribute section: `(index, attributes)` with strictly increasing indices `< limit`.
-    fn section(&mut self, what: &str, limit: usize) -> Result<Vec<(usize, Attrs)>> {
+    fn section(&mut self, what: &str, limit: usize) -> Result<Vec<(usize, Arc<Attrs>)>> {
         // An entry needs at least four bytes: index, count, key length and value tag.
         let k = self.count(what, 4)?;
-        let mut out: Vec<(usize, Attrs)> = Vec::with_capacity(k);
+        self.recent = vec![None; k.min(RECENT_MAPS)];
+        let mut out: Vec<(usize, Arc<Attrs>)> = Vec::with_capacity(k);
         for _ in 0..k {
             let i = self.varint(what)?;
             if i >= limit as u64 {
@@ -390,7 +460,7 @@ impl<'a> Reader<'a> {
                     "{what} indices are not strictly increasing"
                 )));
             }
-            out.push((i, self.attrs(0, true)?));
+            out.push((i, self.shared_attrs(0)?));
         }
         Ok(out)
     }
@@ -438,10 +508,8 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     if crc32(body) != stored {
         return Err(invalid("checksum mismatch (corrupted or truncated input)"));
     }
-    let mut r = Reader {
-        data: body,
-        pos: HEADER,
-    };
+    let mut r = Reader::new(body);
+    r.pos = HEADER;
     let message = r.text("commit message")?.to_owned();
     let timestamp = if flags & FLAG_TIMESTAMP != 0 {
         Some(unzigzag(r.varint("timestamp")?))
@@ -453,7 +521,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
     if !crate::graph::live_nodes_fit(0, n) {
         return Err(Error::CapacityExceeded);
     }
-    let mut nodes: Vec<&str> = Vec::with_capacity(n);
+    let mut nodes: Vec<Arc<str>> = Vec::with_capacity(n);
     for _ in 0..n {
         let id = r.text("node ID")?;
         if id.is_empty() {
@@ -465,11 +533,11 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
         {
             return Err(invalid("node IDs are not in strictly increasing order"));
         }
-        nodes.push(id);
+        nodes.push(id.into());
     }
     let directed = flags & FLAG_DIRECTED != 0;
     let m = r.count("edge count", 3)?;
-    let mut edges: Vec<(&str, &str, u64)> = Vec::with_capacity(m);
+    let mut edges: Vec<Edge> = Vec::with_capacity(m);
     let mut previous: Option<(u64, u64)> = None;
     for _ in 0..m {
         let u = r.varint("edge tail")?;
@@ -485,7 +553,12 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
             return Err(invalid("edges are not in strictly increasing order"));
         }
         previous = Some((u, v));
-        edges.push((nodes[u as usize], nodes[v as usize], w));
+        edges.push(Edge {
+            u: u as u32,
+            v: v as u32,
+            weight: w,
+            attrs: None,
+        });
     }
     let (node_attrs, edge_attrs) = if flags & FLAG_ATTRIBUTES != 0 {
         let node_attrs = r.section("node attribute section", n)?;
@@ -505,23 +578,21 @@ pub(crate) fn decode(data: &[u8]) -> Result<Decoded> {
             r.remaining()
         )));
     }
-    let multi = flags & FLAG_MULTIGRAPH != 0;
-    let mut g = Graph::with_lineage(Lineage::with_kind(directed, multi));
-    g.unlocked = true;
-    g.add_nodes(nodes.iter().copied())?;
-    g.add_edges(edges.iter().copied())?;
-    g.set_node_attrs(node_attrs.into_iter().flat_map(|(i, attrs)| {
-        let id = nodes[i];
-        attrs.into_iter().map(move |(k, v)| (id, k, v))
-    }))?;
-    g.set_edge_attrs(edge_attrs.into_iter().flat_map(|(i, attrs)| {
-        let (u, v, _) = edges[i];
-        attrs.into_iter().map(move |(k, value)| (u, v, k, value))
-    }))?;
-    g.unlocked = false;
-    if multi {
-        crate::multi::check_projection(&g, &edges)?;
+    for (i, attrs) in edge_attrs {
+        edges[i].attrs = Some(attrs);
     }
+    let content = Content {
+        nodes,
+        node_attrs: node_attrs.into_iter().map(|(i, a)| (i as u32, a)).collect(),
+        edges,
+        positions: None,
+    };
+    let multi = flags & FLAG_MULTIGRAPH != 0;
+    if multi {
+        crate::multi::check_projection(&content)?;
+    }
+    let mut g = Graph::with_lineage(Lineage::with_kind(directed, multi));
+    g.fill(content)?;
     Ok((g, message, timestamp))
 }
 

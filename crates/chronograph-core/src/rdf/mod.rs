@@ -76,6 +76,7 @@ mod view;
 mod writer;
 pub mod xsd;
 
+use crate::bulk::Content;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 
@@ -200,9 +201,12 @@ pub fn parse_dataset(text: &str, format: Format, base: Option<&str>) -> Result<D
 }
 
 /// The snapshot content of a dataset: stable blank node labels, annotations folded.
-pub(crate) fn content_of(dataset: Dataset, work_limit: Option<u64>) -> Result<mapping::Content> {
-    let labelled = dataset::with_stable_labels(dataset.into_quads(), work_limit)?;
-    Ok(mapping::content(mapping::fold(labelled)))
+pub(crate) fn content_of(
+    dataset: impl std::borrow::Borrow<Dataset>,
+    work_limit: Option<u64>,
+) -> Result<Content> {
+    let quads = dataset::Labelled::new(dataset.borrow().quads(), work_limit)?;
+    Ok(mapping::content(&quads))
 }
 
 /// Parses a document into the root snapshot of a new lineage (a directed multigraph; see the
@@ -222,13 +226,21 @@ pub fn parse(
 /// new lineage.
 pub fn from_dataset(dataset: &Dataset, work_limit: Option<u64>, message: &str) -> Result<Snapshot> {
     let mut g = Graph::new_multi(true);
-    replace_dataset(&mut g, dataset.clone(), work_limit)?;
+    replace_dataset(&mut g, dataset, work_limit)?;
     Ok(g.commit(message))
 }
 
 /// Makes `dataset` the content of a workspace, changing only what differs. All or nothing.
-fn replace_dataset(graph: &mut Graph, dataset: Dataset, work_limit: Option<u64>) -> Result<()> {
-    mapping::replace_content(graph, &content_of(dataset, work_limit)?)
+fn replace_dataset(
+    graph: &mut Graph,
+    dataset: impl std::borrow::Borrow<Dataset>,
+    work_limit: Option<u64>,
+) -> Result<()> {
+    let content = content_of(dataset, work_limit)?;
+    if graph.node_count() == 0 {
+        return graph.fill(content);
+    }
+    mapping::replace_content(graph, &content)
 }
 
 /// Replaces the working state of `graph` (a directed multigraph) with the content of a

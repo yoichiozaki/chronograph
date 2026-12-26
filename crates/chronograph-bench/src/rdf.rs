@@ -12,6 +12,11 @@
 //! annotation folding and the bulk build of the multigraph) and serializing that snapshot back
 //! (`serialize`). The two snapshots must have equal content digests, and each must survive its
 //! own round trip; this is checked outside the timed blocks.
+//!
+//! The same snapshot is also built in other ways (`builds`): from the snapshot format
+//! (`from_bytes`), as an import of its parallel edges into a new multigraph (`add_nodes` and
+//! `add_parallel_edges`) and by loading the N-Triples document into a branch of a version that
+//! lacks every hundredth of its lines (`load_into`, which changes only what differs).
 
 use std::time::Instant;
 
@@ -19,7 +24,10 @@ use chronograph_core::rdf::{
     self, Dataset, Format, Iri, Literal, ParseOptions, Prefixes, Quad, RDF_REIFIES, RDF_TYPE, Term,
     Triple, xsd,
 };
+use chronograph_core::{Graph, Snapshot};
 use serde_json::{Value, json};
+
+use crate::memory;
 
 const EX: &str = "http://example.org/";
 
@@ -105,6 +113,51 @@ fn median(mut xs: Vec<f64>) -> f64 {
     xs[xs.len() / 2]
 }
 
+/// Times `reps` runs of `build`, whose results must equal `expected`.
+fn timed(reps: usize, expected: &Snapshot, build: impl Fn() -> Snapshot) -> Value {
+    let mut times = Vec::new();
+    for _ in 0..reps {
+        let t = Instant::now();
+        let s = build();
+        times.push(seconds(t));
+        assert_eq!(s.content_digest(), expected.content_digest());
+    }
+    json!({ "seconds": times, "median_s": median(times.clone()) })
+}
+
+/// Times the other ways to build `s`, the snapshot of the N-Triples document `text`.
+fn builds(s: &Snapshot, text: &str, reps: usize) -> Value {
+    let options = ParseOptions::default();
+    let bytes = s.to_bytes();
+    let nodes = s.nodes();
+    let edges = s.parallel_edges().expect("a multigraph");
+    let older: Vec<&str> = text
+        .split_inclusive('\n')
+        .enumerate()
+        .filter(|(i, _)| i % 100 != 99)
+        .map(|(_, line)| line)
+        .collect();
+    let older = rdf::parse(&older.concat(), Format::NTriples, &options, "").expect("fewer lines");
+    json!({
+        "from_bytes": timed(reps, s, || Snapshot::from_bytes(&bytes).expect("the bytes of a snapshot")),
+        "add_parallel_edges": timed(reps, s, || {
+            let mut g = Graph::new_multi(true);
+            g.add_nodes(&nodes).expect("distinct nodes");
+            g.add_parallel_edges(edges.iter().map(|e| {
+                let attrs = e.attrs.iter().map(|(k, x)| (&**k, x.clone()));
+                (&*e.u, &*e.v, Some(&*e.key), e.weight, attrs)
+            }))
+            .expect("distinct keys");
+            g.commit("")
+        }),
+        "load_into_older": timed(reps, s, || {
+            let mut g = older.branch();
+            rdf::load_into(&mut g, text, Format::NTriples, &options).expect("the same document");
+            g.commit("")
+        }),
+    })
+}
+
 /// Runs the benchmark: `rdf [--entities N] [--rep N] [--out FILE]`.
 pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
     let (mut entities, mut reps, mut out) = (200_000usize, 3usize, None);
@@ -131,21 +184,26 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
         .expect("prefix");
     let mut results = Vec::new();
     let mut digests = Vec::new();
+    let mut others = Value::Null;
     for format in [Format::NTriples, Format::Turtle] {
         let text = rdf::write(&data, format, &prefixes).map_err(|e| e.to_string())?;
         let (mut quads_s, mut parse_s, mut write_s) = (Vec::new(), Vec::new(), Vec::new());
-        let mut snapshot = None;
+        let mut snapshot: Option<Snapshot> = None;
         let mut written = String::new();
+        let mut held = 0;
         for _ in 0..reps {
             let t = Instant::now();
             let ds = rdf::parse_dataset(&text, format, None).map_err(|e| e.to_string())?;
             quads_s.push(seconds(t));
             assert_eq!(ds.len(), data.len());
             drop(ds);
+            drop(snapshot.take());
+            let before = memory::live();
             let t = Instant::now();
             let s = rdf::parse(&text, format, &ParseOptions::default(), "")
                 .map_err(|e| e.to_string())?;
             parse_s.push(seconds(t));
+            held = memory::live() - before;
             let t = Instant::now();
             written = rdf::serialize(&s, format, &prefixes).map_err(|e| e.to_string())?;
             write_s.push(seconds(t));
@@ -158,6 +216,9 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
             return Err(format!("{format:?} round trip changed the snapshot"));
         }
         digests.push(s.content_digest_hex());
+        if format == Format::NTriples {
+            others = builds(&s, &text, reps);
+        }
         let n = data.len() as f64;
         let (q, p, w) = (
             median(quads_s.clone()),
@@ -170,6 +231,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
             "triples": data.len(),
             "nodes": s.node_count(),
             "edges": s.edge_count(),
+            "snapshot_heap_bytes": held,
             "parse_quads_s": quads_s, "parse_snapshot_s": parse_s, "serialize_s": write_s,
             "median_parse_quads_s": q, "median_parse_snapshot_s": p, "median_serialize_s": w,
             "parse_quads_triples_per_s": n / q, "parse_snapshot_triples_per_s": n / p,
@@ -189,6 +251,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
             "generate_s": generate,
             "digest": digests[0],
             "results": results,
+            "builds": others,
         }),
         out,
     ))

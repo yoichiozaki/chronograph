@@ -2376,32 +2376,53 @@ over the loopback now costs about as much as copying between directories.
 
 ## RDF interchange (0.5)
 
-Throughput of the [RDF](rdf.md) parsers and serializers on a dataset generated in code
-(`chronograph-bench rdf`, `crates/chronograph-bench/src/rdf.rs`):
-200,000 entities, each with a type (100 classes), a language-tagged label, an integer value and
-two links to other entities; every tenth entity has an address (a blank node with two literal
-properties) and every twentieth link an annotation with two literal values. That is 1,090,000
-triples; the snapshot has 442,077 nodes and 1,060,000 parallel edges (the 10,000 annotations are
-folded into edge attributes). Each format was timed three times in one process: parsing the
-document into quads (`parse_dataset`), parsing it into a snapshot (`parse`: quads, stable blank
-node labels, annotation folding and the bulk build of the multigraph) and serializing that
-snapshot (`serialize`). Outside the timed blocks the benchmark checks that both formats give the
-same snapshot (content digest `030d6cb4…`) and that each written document reads back as the same
-snapshot. Intel Core i7-12700K, Windows 11, release build, 2026-12-22, raw output in
-`build/rdf-bench-200k-final.json`; other builds were running on the machine at the same time, so
-the numbers are indicative.
+[RDF](rdf.md) documents and snapshots of a dataset generated in code (`chronograph-bench rdf`,
+`crates/chronograph-bench/src/rdf.rs`): every entity has a type (100 classes), a language-tagged
+label, an integer value and two links to other entities; every tenth entity has an address (a blank
+node with two literal properties) and every twentieth link an annotation with two literal values.
+20,000 entities are 109,000 triples. 200,000 entities are 1,090,000 triples, which give a snapshot of
+442,077 nodes and 1,060,000 parallel edges (the 10,000 annotations are folded into edge attributes).
 
-| Format | Document | Parse to quads | Parse to snapshot | Serialize |
-|---|---:|---:|---:|---:|
-| N-Triples | 108.9 MB | 0.847 s (1.29 M triples/s, 128 MB/s) | 4.854 s (0.22 M triples/s) | 1.603 s (0.68 M triples/s) |
-| Turtle | 28.0 MB | 1.144 s (0.95 M triples/s, 24.5 MB/s) | 4.894 s (0.22 M triples/s) | 1.876 s (0.58 M triples/s) |
+The benchmark times reading a document into quads (`parse_dataset`) and into a snapshot (`parse`),
+writing that snapshot (`serialize`), and the other ways to the same snapshot: from its bytes
+(`Snapshot::from_bytes`), as an import of its nodes and keyed parallel edges (`add_nodes`,
+`add_parallel_edges`), and as a new release over a version without one line in a hundred
+(`load_into`). Outside the timed blocks it checks that all of them give the same snapshot (content
+digest `030d6cb4…` for the large one, as before) and that each written document reads back as it.
 
-Medians of three runs (N-Triples: 0.847 / 1.035 / 0.840 s, 4.303 / 4.891 / 4.854 s and
-1.713 / 1.522 / 1.603 s; Turtle: 1.160 / 1.037 / 1.144 s, 5.135 / 4.894 / 4.496 s and
-1.898 / 1.862 / 1.876 s). Reading the syntax is a fifth of the time it takes to build a snapshot;
-the rest is preparing the content (node IDs, stable labels, folding) and the bulk build of the
-multigraph with one attribute record per parallel edge, the same path that `Snapshot.from_bytes`
-uses.
+A version of a new lineage was made with the calls that edit one. It is now written in one pass over
+its sorted content ([decision 100](decisions.md)), with the same handles, tries and buckets, and equal
+attribute maps are one allocation. Before (commit 6007fa5) and after, on an Intel Core i7-12700K with
+Windows 11, release builds, 2026-12-26: medians of 25 runs for the small dataset (5 processes of
+each build in turn, 5 runs each) and of 6 for the large one (3 processes, 2 runs each). Other work
+loaded the machine to 70–100 %, so the ratios say more than the times.
+
+| 109,000 triples | Before | After | |
+|---|---:|---:|---:|
+| N-Triples to quads | 0.106 s | 0.079 s | not changed |
+| N-Triples to a snapshot | 0.512 s | 0.151 s | 3.4× |
+| Turtle to a snapshot | 0.473 s | 0.167 s | 2.8× |
+| bytes to a snapshot | 0.352 s | 0.040 s | 8.8× |
+| import of nodes and parallel edges | 0.146 s | 0.085 s | 1.7× |
+| new release over an old one | 0.380 s | 0.232 s | 1.6× |
+| heap bytes of the snapshot | 71.7 MB | 14.5 MB | 4.9× |
+
+| 1,090,000 triples | Before | After | |
+|---|---:|---:|---:|
+| N-Triples (108.9 MB) to quads | 1.38 s | 1.31 s | not changed |
+| Turtle (28.0 MB) to quads | 1.87 s | 1.91 s | not changed |
+| N-Triples to a snapshot | 7.35 s | 2.40 s | 3.1× |
+| Turtle to a snapshot | 8.64 s | 2.97 s | 2.9× |
+| bytes to a snapshot | 6.69 s | 0.51 s | 13× |
+| import of nodes and parallel edges | 3.40 s | 1.52 s | 2.2× |
+| new release over an old one | 7.60 s | 2.75 s | 2.8× |
+| snapshot to N-Triples | 2.61 s | 2.36 s | not changed |
+| snapshot to Turtle | 3.27 s | 3.34 s | not changed |
+| heap bytes of the snapshot | 710.9 MB | 152.5 MB | 4.7× |
+
+Reading the syntax was a fifth of `parse` and is now half of it. The rest is numbering the terms and
+sorting their node IDs, the stable labels, folding, and writing the tries and buckets; bytes have the
+content in order, so they need only the last step.
 
 RDFC-1.0 work depends on the structure, not the size: blank nodes that differ in their own
 triples, like the 20,000 addresses here, need no Hash N-Degree Quads at all. For indistinguishable
