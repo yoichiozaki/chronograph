@@ -75,7 +75,8 @@ class ValidationResult(NamedTuple):
 
 
 class ShaclStats(TypedDict):
-    """The counters of :attr:`Validator.stats`."""
+    """The counters of :attr:`Validator.stats`. ``inserted_results`` and ``removed_results`` are the
+    results that the version and the previous one do not have in common, as multisets."""
 
     mode: Literal["build", "incremental", "rebuild"]
     reason: str | None

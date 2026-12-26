@@ -2,7 +2,7 @@
 //! fresh validation of every version, and targeted cases for paths, targets, the class
 //! hierarchy, policies, budgets, statistics, sharing, named graphs, reports and errors.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::rdf::{self, Dataset, Format, ParseOptions, Quad};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
@@ -68,6 +68,25 @@ fn check_equal_to_fresh(v: &Validator, what: &str) {
     assert_eq!(v.focus_node_count(), fresh.focus_node_count(), "{what}");
     assert_eq!(v.conforms(), fresh.conforms(), "{what}");
     assert_eq!(v.result_count(), fresh.result_count(), "{what}");
+}
+
+/// The counters of an update against a count of the results of both versions.
+fn check_counters(before: &Validator, after: &Validator, what: &str) {
+    let mut change: BTreeMap<ValidationResult, i64> = BTreeMap::new();
+    for r in after.results().iter() {
+        *change.entry(r.clone()).or_default() += 1;
+    }
+    for r in before.results().iter() {
+        *change.entry(r.clone()).or_default() -= 1;
+    }
+    let gained: i64 = change.values().filter(|n| **n > 0).sum();
+    let lost: i64 = change.values().filter(|n| **n < 0).sum();
+    let st = after.stats();
+    assert_eq!(
+        (st.inserted_results as i64, st.removed_results as i64),
+        (gained, -lost),
+        "{what}: {st:?}"
+    );
 }
 
 const RICH: &str = r#"
@@ -287,7 +306,9 @@ fn random_histories_match_fresh_validation() {
             let mut next = Vec::new();
             for v in &validators[parent] {
                 let moved = v.at(&snap).expect("at");
-                check_equal_to_fresh(&moved, &format!("history {history} step {step}"));
+                let what = format!("history {history} step {step}");
+                check_equal_to_fresh(&moved, &what);
+                check_counters(v, &moved, &what);
                 match moved.mode() {
                     UpdateMode::Incremental => incremental += 1,
                     UpdateMode::Rebuild => {
@@ -588,6 +609,69 @@ fn statistics_count_the_work_of_an_update() {
     assert!(matches!(v3.at(&mid), Err(Error::NotDescendant { .. })));
     let other = Graph::new_multi(true).commit("other");
     assert!(matches!(v2.at(&other), Err(Error::UnrelatedLineage)));
+}
+
+#[test]
+fn counters_report_only_the_results_that_changed() {
+    let s = shapes(
+        "ex:Many sh:targetNode ex:a ; sh:path ex:p ; sh:minCount 3 .
+         ex:Before sh:targetNode ex:a ; sh:path ex:start ; sh:lessThan ex:end .
+         ex:Typed sh:targetNode ex:a ; sh:class ex:C .
+         ex:One sh:targetClass ex:T1 ; sh:property ex:Shared .
+         ex:Two sh:targetClass ex:T2 ; sh:property ex:Shared .
+         ex:Shared sh:path ex:name ; sh:minCount 1 .",
+    );
+    // The value 9 of ex:start is not less than two values of ex:end: two equal results.
+    let first = "ex:a ex:p 1 , 2 ; ex:start 9 ; ex:end 3 , 4 . ex:x a ex:T1 .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, first);
+    let v1 = Validator::build(&g.commit("v1"), &s).unwrap();
+    assert_eq!(summary(&v1).len(), 5);
+    // What changes, the results gained and lost, and which policies rebuild (the conservative one
+    // after removals, both when the subclasses of ex:C change).
+    let changes = [
+        // Too few values before and after.
+        ("ex:p 1 , 2", "ex:p 1", (0, 0), [true, false]),
+        // No instance of ex:C before and after.
+        (
+            "ex:x a ex:T1 .",
+            "ex:x a ex:T1 . ex:D rdfs:subClassOf ex:C .",
+            (0, 0),
+            [true, true],
+        ),
+        // One of the two equal results goes, or both.
+        ("ex:end 3 , 4", "ex:end 3 , 10", (0, 1), [true, false]),
+        ("ex:end 3 , 4", "ex:end 10 , 11", (0, 2), [true, false]),
+        // The result of the shared property shape passes from ex:One to ex:Two.
+        ("a ex:T1", "a ex:T2", (0, 0), [true, false]),
+        // One result for another one.
+        (
+            "ex:p 1 , 2",
+            "ex:p 1 , 2 , 3 ; a ex:T1",
+            (1, 1),
+            [false, false],
+        ),
+    ];
+    for (old, new, counters, rebuilds) in changes {
+        let mut b = v1.snapshot().branch();
+        load(&mut b, &first.replace(old, new));
+        let target = b.commit(new);
+        for (policy, rebuilds) in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic]
+            .into_iter()
+            .zip(rebuilds)
+        {
+            let v2 = v1.with_policy(policy).at(&target).unwrap();
+            let st = v2.stats();
+            assert_eq!(
+                (st.inserted_results, st.removed_results),
+                counters,
+                "{new}: {st:?}"
+            );
+            assert_eq!(st.mode == UpdateMode::Rebuild, rebuilds, "{new}: {st:?}");
+            check_equal_to_fresh(&v2, new);
+            check_counters(&v1, &v2, new);
+        }
+    }
 }
 
 #[test]

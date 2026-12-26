@@ -277,6 +277,9 @@ Versioned knowledge graphs, live queries and exact optimization
   of parameters that have only one, values of the wrong type (`sh:class "Person"`,
   `sh:message 1`), property paths with a list of one member or several operators. Shapes that no
   target leads to and deactivated shapes are checked like the others, for recursion as well.
+- **`inserted_results` and `removed_results` count the results that changed** also when a SHACL
+  validator rebuilds: a rebuild reported every old result as removed and every new one as
+  inserted.
 
 ## 0.4.0 — unreleased
 

@@ -231,7 +231,7 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 | `changed_triples` | triples of the data graph added or removed between the two versions (net) |
 | `affected_focus_nodes` | candidates: (shape, focus node) pairs whose targets or reads the change touches |
 | `validated_focus_nodes` | (shape, focus node) pairs validated: the candidates that are focus nodes in the target, or every pair for a build |
-| `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse (every result for a build) |
+| `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse, as multisets: a result that stays counts in neither, whether the version was updated or rebuilt (every result for a build) |
 | `search_steps` | (node, state) pairs the dependency searches visited |
 | `work` | work units: adjacency entries the validation and the searches examined, plus search steps |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |

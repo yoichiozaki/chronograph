@@ -281,7 +281,7 @@ impl ValidationReport {
 }
 
 /// Counters describing how one [`Validator`] version was produced. For a rebuild after an
-/// abandoned update they add up both.
+/// abandoned update the counters of work add up both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShaclStats {
@@ -298,9 +298,10 @@ pub struct ShaclStats {
     pub affected_focus_nodes: u64,
     /// (shape, focus node) pairs validated: every pair for a build.
     pub validated_focus_nodes: u64,
-    /// Results the version has and the previous one had not (all of them for a build).
+    /// Results the version has and the previous one had not, as multisets, whether it was
+    /// updated or rebuilt (all of them for a build).
     pub inserted_results: u64,
-    /// Results the previous version had and this one has not.
+    /// Results the previous version had and this one has not, likewise.
     pub removed_results: u64,
     /// (node, state) pairs visited by the dependency searches.
     pub search_steps: u64,
@@ -387,6 +388,67 @@ impl Store {
         } else {
             self.results.insert(&k, entries.into(), copies);
         }
+    }
+
+    /// The results that `self` and the `old` store do not have in common.
+    fn churn(&self, old: &Store) -> Churn {
+        let mut churn = Churn::default();
+        self.results.scan(&[], &mut |k, bucket| {
+            for (f, after) in bucket.iter() {
+                churn.add(old.get(k[0] as usize, f).map_or(&[], |r| r), after);
+            }
+            true
+        });
+        old.results.scan(&[], &mut |k, bucket| {
+            for (f, before) in bucket.iter() {
+                if self.get(k[0] as usize, f).is_none() {
+                    churn.add(before, &[]);
+                }
+            }
+            true
+        });
+        churn
+    }
+}
+
+/// The results that two versions do not have in common, collected from the (root shape, focus
+/// node) pairs.
+#[derive(Default)]
+struct Churn {
+    gained: Vec<ValidationResult>,
+    lost: Vec<ValidationResult>,
+}
+
+impl Churn {
+    /// Adds the difference of two sorted multisets; returns whether there is one.
+    fn add(&mut self, before: &[ValidationResult], after: &[ValidationResult]) -> bool {
+        let known = self.gained.len() + self.lost.len();
+        let (mut i, mut j) = (0, 0);
+        while i < before.len() || j < after.len() {
+            let order = match (before.get(i), after.get(j)) {
+                (Some(b), Some(a)) => b.cmp(a),
+                (Some(_), None) => Ordering::Less,
+                _ => Ordering::Greater,
+            };
+            if order == Ordering::Less {
+                self.lost.push(before[i].clone());
+            } else if order == Ordering::Greater {
+                self.gained.push(after[j].clone());
+            }
+            i += usize::from(order != Ordering::Greater);
+            j += usize::from(order != Ordering::Less);
+        }
+        self.gained.len() + self.lost.len() > known
+    }
+
+    /// The numbers of results gained and lost. A result that one pair lost and another one gained
+    /// (root shapes can share a property shape) is in both versions, so it counts as neither.
+    fn counts(mut self) -> (u64, u64) {
+        self.gained.sort();
+        self.lost.sort();
+        let mut net = Churn::default();
+        net.add(&self.lost, &self.gained);
+        (net.gained.len() as u64, net.lost.len() as u64)
     }
 }
 
@@ -626,8 +688,7 @@ impl Validator {
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
         stats.validated_focus_nodes += store.focus_count;
-        stats.inserted_results = store.result_count;
-        stats.removed_results = self.inner.store.result_count;
+        (stats.inserted_results, stats.removed_results) = store.churn(&self.inner.store).counts();
         stats.work += work;
         stats.copied_blocks = 0;
         Ok(self.derive(target, store, stats, work))
@@ -721,6 +782,7 @@ impl Validator {
         stats.search_steps = found.steps;
         stats.affected_focus_nodes = found.pairs.len() as u64;
         let mut store = inner.store.clone();
+        let mut churn = Churn::default();
         let mut copies = 0;
         for (i, f) in &found.pairs {
             let root = c.roots[*i];
@@ -733,11 +795,7 @@ impl Validator {
                 Vec::new()
             };
             results.sort();
-            let before: &[ValidationResult] = inner.store.get(*i, f).map_or(&[], |r| r);
-            let (gained, lost) = multiset_difference(&results, before);
-            stats.inserted_results += gained;
-            stats.removed_results += lost;
-            if gained + lost > 0 {
+            if churn.add(inner.store.get(*i, f).map_or(&[], |r| r), &results) {
                 store.set(*i, f, results, &mut copies);
             }
             store.focus_count = store.focus_count - u64::from(was) + u64::from(is);
@@ -747,6 +805,7 @@ impl Validator {
                 return self.rebuild(target, stats, reason);
             }
         }
+        (stats.inserted_results, stats.removed_results) = churn.counts();
         stats.work = search + old.work + new.work;
         stats.copied_blocks = copies;
         Ok(self.derive(target, store, stats, inner.fresh_work))
@@ -856,28 +915,6 @@ impl Validator {
     pub fn stats(&self) -> &ShaclStats {
         &self.inner.stats
     }
-}
-
-/// `(|a \ b|, |b \ a|)` for sorted multisets.
-fn multiset_difference(a: &[ValidationResult], b: &[ValidationResult]) -> (u64, u64) {
-    let (mut i, mut j, mut only_a, mut only_b) = (0, 0, 0u64, 0u64);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => {
-                only_a += 1;
-                i += 1;
-            }
-            Ordering::Greater => {
-                only_b += 1;
-                j += 1;
-            }
-            Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    (only_a + (a.len() - i) as u64, only_b + (b.len() - j) as u64)
 }
 
 /// Validates the default graph of `data` against `shapes` once.
