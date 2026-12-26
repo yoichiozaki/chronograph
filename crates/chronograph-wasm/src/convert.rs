@@ -103,7 +103,7 @@ impl From<Error> for ApiError {
             }
             Error::SourceMissing(n) => ("SourceMissingError", vec![("node", Json::Str(n.clone()))]),
             Error::SinkMissing(n) => ("SinkMissingError", vec![("node", Json::Str(n.clone()))]),
-            Error::SourceMismatch { .. } | Error::DirectionMismatch => {
+            Error::SourceMismatch { .. } | Error::DirectionMismatch | Error::IndexMismatch(_) => {
                 ("IndexMismatchError", vec![])
             }
             Error::ParallelEdgeExists { u, v, key } => (

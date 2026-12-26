@@ -1,5 +1,6 @@
 //! Expressions and the function library (sections 17.2–17.5): effective boolean values, the
-//! operator mapping, the built-in functions, casts, and the order of `ORDER BY`.
+//! operator mapping, the built-in functions, casts, and the order of `ORDER BY`. The operators and
+//! functions of triple terms and base directions are those of SPARQL 1.2.
 //!
 //! Errors inside expressions follow the specification: they make a filter false, leave a
 //! `BIND` variable unbound and are skipped by `COUNT`. A few conditions are not expression
@@ -10,15 +11,19 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::algebra::CExpr;
+use super::Boxed as Result;
+use super::algebra::{CExpr, Exists};
 use super::ast::{ArithOp, Builtin, CmpOp};
-use super::eval::Eval;
+use super::change::new_label;
+use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
-use super::store::{Store, Tid};
-use crate::error::{Error, Result};
+use super::pipeline::Cursor;
+use super::store::{Store, Tid, triple_id, triple_parts};
+use crate::error::Error;
 use crate::rdf::{
-    BaseDirection, Literal, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, is_language_tag, xsd,
+    BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
+    is_language_tag, xsd,
 };
 
 /// Why an expression has no value.
@@ -27,11 +32,11 @@ pub(crate) enum Fail {
     /// An expression error (a type error, an unbound variable, ...).
     Expr,
     /// An error that aborts the query.
-    Hard(Error),
+    Hard(Box<Error>),
 }
 
-impl From<Error> for Fail {
-    fn from(e: Error) -> Fail {
+impl From<Box<Error>> for Fail {
+    fn from(e: Box<Error>) -> Fail {
         Fail::Hard(e)
     }
 }
@@ -40,6 +45,13 @@ type Er<T> = std::result::Result<T, Fail>;
 
 fn bad<T>() -> Er<T> {
     Err(Fail::Expr)
+}
+
+/// A triple term that no snapshot could hold.
+pub(crate) fn too_deep() -> Error {
+    Error::LimitExceeded(format!(
+        "a triple term nested more than {MAX_NESTING} levels deep"
+    ))
 }
 
 /// A value: a term of the store, or a computed one.
@@ -54,6 +66,8 @@ pub(crate) enum Val {
     Num(Num),
     /// Another literal: lexical form and datatype.
     Lit(String, Arc<str>),
+    /// A triple term, by its node ID.
+    Triple(String),
 }
 
 impl Val {
@@ -199,6 +213,7 @@ pub(crate) fn view<'a>(store: &'a Store, v: &'a Val) -> View<'a> {
             dt: Cow::Borrowed(dt),
             lang: None,
         }),
+        Val::Triple(id) => View::Triple(Cow::Borrowed(id)),
     }
 }
 
@@ -228,6 +243,7 @@ fn node_id(v: &Val) -> Option<String> {
         Val::Bool(b) => lit(if *b { "true" } else { "false" }, Some(xsd::BOOLEAN), None),
         Val::Num(n) => lit(&n.lexical(), Some(n.datatype()), None),
         Val::Lit(lex, dt) => lit(lex, Some(dt), None),
+        Val::Triple(id) => id.clone(),
     })
 }
 
@@ -250,13 +266,17 @@ enum Typed {
     Date(xsd::Value),
     /// A literal of another datatype or an ill-typed one: only identical terms are equal.
     Opaque,
-    /// Not a literal.
+    /// A triple term, by its node ID.
+    Triple(String),
+    /// An IRI or a blank node.
     Resource,
 }
 
 fn typed(v: &View<'_>) -> Typed {
-    let View::Lit(l) = v else {
-        return Typed::Resource;
+    let l = match v {
+        View::Lit(l) => l,
+        View::Triple(id) => return Typed::Triple(id.to_string()),
+        View::Iri(_) | View::Blank(_) => return Typed::Resource,
     };
     if let Some(lang) = &l.lang {
         return Typed::Lang(l.lex.to_string(), lang.to_string());
@@ -289,6 +309,45 @@ fn typed(v: &View<'_>) -> Typed {
     }
 }
 
+/// `A = B` for values of the supported datatypes; `same` says whether they are the same term, which
+/// decides for all others.
+fn equal_values(a: Typed, b: Typed, same: impl FnOnce() -> bool) -> Er<bool> {
+    match (a, b) {
+        (Typed::Num(x), Typed::Num(y)) => Ok(Num::compare(&x, &y) == Some(Ordering::Equal)),
+        (Typed::Str(x), Typed::Str(y)) => Ok(x == y),
+        (Typed::Lang(x, lx), Typed::Lang(y, ly)) => Ok(x == y && lx == ly),
+        (Typed::Bool(x), Typed::Bool(y)) => Ok(x == y),
+        (Typed::DateTime(x), Typed::DateTime(y)) | (Typed::Date(x), Typed::Date(y)) => {
+            xsd::equal(&x, &y).ok_or(Fail::Expr)
+        }
+        (Typed::Triple(x), Typed::Triple(y)) => equal_triples(&x, &y),
+        (Typed::Resource | Typed::Triple(_), _) | (_, Typed::Resource | Typed::Triple(_)) => {
+            Ok(same())
+        }
+        (Typed::Opaque, _) | (_, Typed::Opaque) => {
+            if same() {
+                Ok(true)
+            } else {
+                bad()
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+/// `A = B` for triple terms, given by their node IDs: `=` on each of their parts, joined by `&&`
+/// (section 17.3 of SPARQL 1.2), so an object that cannot be compared matters only if the subjects
+/// and the predicates are equal.
+fn equal_triples(mut a: &str, mut b: &str) -> Er<bool> {
+    while let (Some(x), Some(y)) = (triple_parts(a), triple_parts(b)) {
+        if x[..2] != y[..2] {
+            return Ok(false);
+        }
+        (a, b) = (x[2], y[2]);
+    }
+    equal_values(typed(&decode(a)), typed(&decode(b)), || a == b)
+}
+
 /// The order of `ORDER BY`, `MIN` and `MAX` on one term, computed once per term.
 #[derive(Clone, Debug)]
 pub(crate) enum SortKey {
@@ -303,7 +362,8 @@ pub(crate) enum SortKey {
     Str(String),
     Lang(String, String),
     Other(String, String),
-    Triple(String),
+    /// Triple terms by subject, then predicate, then object.
+    Triple(Box<(SortKey, String, SortKey)>),
 }
 
 /// A number as an exact value, for a total order.
@@ -364,8 +424,10 @@ pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering
     match (a, b) {
         (SortKey::Blank(x), SortKey::Blank(y))
         | (SortKey::Iri(x), SortKey::Iri(y))
-        | (SortKey::Str(x), SortKey::Str(y))
-        | (SortKey::Triple(x), SortKey::Triple(y)) => x.cmp(y),
+        | (SortKey::Str(x), SortKey::Str(y)) => x.cmp(y),
+        (SortKey::Triple(x), SortKey::Triple(y)) => compare_keys(Some(&x.0), Some(&y.0))
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| compare_keys(Some(&x.2), Some(&y.2))),
         (SortKey::Num(x, dx, lx), SortKey::Num(y, dy, ly)) => {
             x.cmp(y).then_with(|| dx.cmp(dy)).then_with(|| lx.cmp(ly))
         }
@@ -412,7 +474,14 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
     match v {
         View::Blank(b) => SortKey::Blank(b.to_string()),
         View::Iri(i) => SortKey::Iri(i.to_string()),
-        View::Triple(t) => SortKey::Triple(t.to_string()),
+        View::Triple(t) => match triple_parts(t) {
+            Some([s, p, o]) => SortKey::Triple(Box::new((
+                key_of(&decode(s), s),
+                p.to_owned(),
+                key_of(&decode(o), o),
+            ))),
+            None => SortKey::Other(String::new(), id.to_string()),
+        },
         View::Lit(l) => match typed(v) {
             Typed::Num(n) => SortKey::Num(exact(&n), l.dt.to_string(), l.lex.to_string()),
             Typed::Bool(b) => SortKey::Bool(b, l.lex.to_string()),
@@ -420,15 +489,16 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
             Typed::Date(x) => SortKey::Date(instant(&x), l.lex.to_string()),
             Typed::Str(s) => SortKey::Str(s),
             Typed::Lang(s, lang) => SortKey::Lang(s, lang),
-            Typed::Opaque | Typed::Resource => SortKey::Other(l.dt.to_string(), id.to_string()),
+            _ => SortKey::Other(l.dt.to_string(), id.to_string()),
         },
     }
 }
 
-/// Basic language range matching (RFC 4647 section 3.3.1), case-insensitive.
+/// Basic language range matching (RFC 4647 section 3.3.1), case-insensitive. No range matches the
+/// empty tag, and the empty range no tag.
 fn lang_matches(tag: &str, range: &str) -> bool {
-    if range == "*" {
-        return !tag.is_empty();
+    if tag.is_empty() || range.is_empty() || range == "*" {
+        return !tag.is_empty() && !range.is_empty();
     }
     let (tag, range) = (tag.to_ascii_lowercase(), range.to_ascii_lowercase());
     tag == range || (tag.starts_with(&range) && tag.as_bytes().get(range.len()) == Some(&b'-'))
@@ -448,7 +518,7 @@ fn encode_for_uri(s: &str) -> String {
 
 impl Eval<'_> {
     /// The value of `e` in `row`.
-    pub(crate) fn expr(&mut self, e: &CExpr, row: &[Tid]) -> Er<Val> {
+    pub(crate) fn expr(&mut self, e: &CExpr, row: &Row) -> Er<Val> {
         match e {
             CExpr::Var(s) => {
                 let t = self.lookup(row, *s);
@@ -456,113 +526,119 @@ impl Eval<'_> {
             }
             CExpr::Const(t) => Ok(Val::Id(*t)),
             CExpr::Bound(s) => Ok(Val::Bool(self.lookup(row, *s).is_bound())),
-            CExpr::Or(a, b) => {
-                let x = self.expr(a, row).and_then(|v| self.ebv(&v));
-                if matches!(x, Err(Fail::Hard(_))) {
-                    return x.map(Val::Bool);
-                }
-                if matches!(x, Ok(true)) {
-                    return Ok(Val::Bool(true));
-                }
-                let y = self.expr(b, row).and_then(|v| self.ebv(&v));
-                match (x, y) {
-                    (_, Err(Fail::Hard(e))) => Err(Fail::Hard(e)),
-                    (_, Ok(true)) => Ok(Val::Bool(true)),
-                    (Ok(false), Ok(false)) => Ok(Val::Bool(false)),
-                    _ => bad(),
-                }
-            }
-            CExpr::And(a, b) => {
-                let x = self.expr(a, row).and_then(|v| self.ebv(&v));
-                if matches!(x, Err(Fail::Hard(_))) {
-                    return x.map(Val::Bool);
-                }
-                if matches!(x, Ok(false)) {
-                    return Ok(Val::Bool(false));
-                }
-                let y = self.expr(b, row).and_then(|v| self.ebv(&v));
-                match (x, y) {
-                    (_, Err(Fail::Hard(e))) => Err(Fail::Hard(e)),
-                    (_, Ok(false)) => Ok(Val::Bool(false)),
-                    (Ok(true), Ok(true)) => Ok(Val::Bool(true)),
-                    _ => bad(),
-                }
-            }
-            CExpr::Not(a) => {
-                let v = self.expr(a, row)?;
-                Ok(Val::Bool(!self.ebv(&v)?))
-            }
-            CExpr::Cmp(op, a, b) => {
-                let x = self.expr(a, row)?;
-                let y = self.expr(b, row)?;
-                self.compare(*op, &x, &y).map(Val::Bool)
-            }
-            CExpr::In(a, list, negated) => {
-                let x = self.expr(a, row)?;
-                let mut error = false;
-                for item in list {
-                    match self.expr(item, row).and_then(|y| self.equal(&x, &y)) {
-                        Ok(true) => return Ok(Val::Bool(!negated)),
-                        Ok(false) => {}
-                        Err(Fail::Expr) => error = true,
-                        Err(hard) => return Err(hard),
-                    }
-                }
-                if error {
-                    bad()
-                } else {
-                    Ok(Val::Bool(*negated))
-                }
-            }
-            CExpr::Arith(op, a, b) => {
-                let x = self.expr(a, row)?;
-                let y = self.expr(b, row)?;
-                let (Some(x), Some(y)) = (self.num(&x), self.num(&y)) else {
-                    return bad();
-                };
-                let op = match op {
-                    ArithOp::Add => NumOp::Add,
-                    ArithOp::Sub => NumOp::Sub,
-                    ArithOp::Mul => NumOp::Mul,
-                    ArithOp::Div => NumOp::Div,
-                };
-                Num::op(op, &x, &y).map(Val::Num).ok_or(Fail::Expr)
-            }
-            CExpr::Neg(a) => {
-                let x = self.expr(a, row)?;
-                self.num(&x).map(|n| Val::Num(n.neg())).ok_or(Fail::Expr)
-            }
-            CExpr::Plus(a) => {
-                let x = self.expr(a, row)?;
-                self.num(&x).map(Val::Num).ok_or(Fail::Expr)
-            }
-            CExpr::Exists(op, negated) => {
-                let mut merged = if self.subst.is_empty() {
-                    vec![super::store::UNBOUND; self.slots]
-                } else {
-                    self.subst.clone()
-                };
-                for (m, &t) in merged.iter_mut().zip(row) {
-                    if t.is_bound() {
-                        *m = t;
-                    }
-                }
-                let saved = std::mem::replace(&mut self.subst, merged);
-                let rows = self.eval(op);
-                self.subst = saved;
-                Ok(Val::Bool(rows?.is_empty() == *negated))
-            }
+            CExpr::Or(args) => self.connective(args, row, true),
+            CExpr::And(args) => self.connective(args, row, false),
+            CExpr::Not(a) => self
+                .expr(a, row)
+                .and_then(|v| self.ebv(&v))
+                .map(|b| Val::Bool(!b)),
+            CExpr::Cmp(op, a, b) => self.comparison(*op, a, b, row),
+            CExpr::In(a, list, negated) => self.membership(a, list, *negated, row),
+            CExpr::Arith(a, rest) => self.arithmetic(a, rest, row),
+            CExpr::Neg(a) => self.number(a, row).map(|n| Val::Num(n.neg())),
+            CExpr::Plus(a) => self.number(a, row).map(Val::Num),
+            CExpr::Exists(e) => self.exists(e, row).map(Val::Bool),
             CExpr::Unknown => bad(),
-            CExpr::Cast(dt, a) => {
-                let x = self.expr(a, row)?;
-                self.cast(dt, &x)
-            }
+            CExpr::Cast(dt, a) => self.expr(a, row).and_then(|x| self.cast(dt, &x)),
             CExpr::Builtin(b, args) => self.builtin(*b, args, row),
         }
     }
 
+    fn comparison(&mut self, op: CmpOp, a: &CExpr, b: &CExpr, row: &Row) -> Er<Val> {
+        let x = self.expr(a, row)?;
+        let y = self.expr(b, row)?;
+        self.compare(op, &x, &y).map(Val::Bool)
+    }
+
+    /// `a IN (list)` or, `negated`, `a NOT IN (list)`.
+    fn membership(&mut self, a: &CExpr, list: &[CExpr], negated: bool, row: &Row) -> Er<Val> {
+        let x = self.expr(a, row)?;
+        let mut error = false;
+        for item in list {
+            match self.expr(item, row).and_then(|y| self.equal(&x, &y)) {
+                Ok(true) => return Ok(Val::Bool(!negated)),
+                Ok(false) => {}
+                Err(Fail::Expr) => error = true,
+                Err(hard) => return Err(hard),
+            }
+        }
+        if error { bad() } else { Ok(Val::Bool(negated)) }
+    }
+
+    fn number(&mut self, e: &CExpr, row: &Row) -> Er<Num> {
+        let v = self.expr(e, row)?;
+        self.num(&v).ok_or(Fail::Expr)
+    }
+
+    fn arithmetic(&mut self, a: &CExpr, rest: &[(ArithOp, CExpr)], row: &Row) -> Er<Val> {
+        let mut x = self.expr(a, row)?;
+        for (op, b) in rest {
+            let y = self.expr(b, row)?;
+            x = self.calculate(*op, &x, &y)?;
+        }
+        Ok(x)
+    }
+
+    fn calculate(&self, op: ArithOp, x: &Val, y: &Val) -> Er<Val> {
+        let (Some(x), Some(y)) = (self.num(x), self.num(y)) else {
+            return bad();
+        };
+        let op = match op {
+            ArithOp::Add => NumOp::Add,
+            ArithOp::Sub => NumOp::Sub,
+            ArithOp::Mul => NumOp::Mul,
+            ArithOp::Div => NumOp::Div,
+        };
+        Num::op(op, &x, &y).map(Val::Num).ok_or(Fail::Expr)
+    }
+
+    /// The value of `EXISTS`: whether its pattern has a solution with the variables bound in
+    /// `row` (and around it) replaced by their values.
+    fn exists(&mut self, e: &Exists, row: &Row) -> Er<bool> {
+        let mut merged = if self.subst.is_empty() {
+            vec![super::store::UNBOUND; self.slots]
+        } else {
+            self.subst.clone()
+        };
+        for (m, &t) in merged.iter_mut().zip(row.iter()) {
+            if t.is_bound() {
+                *m = t;
+            }
+        }
+        for &(outer, inner) in &e.same {
+            merged[inner] = merged[outer];
+        }
+        let subst = std::mem::replace(&mut self.subst, merged);
+        let eager = std::mem::replace(&mut self.eager, e.stateful);
+        let found = Cursor::new(&e.pattern).any(self);
+        self.subst = subst;
+        self.eager = eager;
+        Ok(found? != e.negated)
+    }
+
+    /// `||` (`decisive` is true) or `&&` (false) with the three-valued logic of section 17.2:
+    /// the first operand with the decisive value decides; without one, an error is the result
+    /// if any operand raised one.
+    fn connective(&mut self, args: &[CExpr], row: &Row, decisive: bool) -> Er<Val> {
+        let mut error = false;
+        for a in args {
+            match self.expr(a, row).and_then(|v| self.ebv(&v)) {
+                Ok(b) if b == decisive => return Ok(Val::Bool(decisive)),
+                Ok(_) => {}
+                Err(Fail::Expr) => error = true,
+                Err(hard) => return Err(hard),
+            }
+        }
+        if error {
+            bad()
+        } else {
+            Ok(Val::Bool(!decisive))
+        }
+    }
+
     /// The effective boolean value of `e` in `row`: `false` on an expression error.
-    pub(crate) fn ebv_of(&mut self, e: &CExpr, row: &[Tid]) -> Result<bool> {
+    pub(crate) fn ebv_of(&mut self, e: &CExpr, row: &mut Row) -> Result<bool> {
+        self.begin(row);
         match self.expr(e, row).and_then(|v| self.ebv(&v)) {
             Ok(b) => Ok(b),
             Err(Fail::Expr) => Ok(false),
@@ -571,7 +647,8 @@ impl Eval<'_> {
     }
 
     /// The value of `e` as a term ID, `None` on an expression error.
-    pub(crate) fn value_tid(&mut self, e: &CExpr, row: &[Tid]) -> Result<Option<Tid>> {
+    pub(crate) fn value_tid(&mut self, e: &CExpr, row: &mut Row) -> Result<Option<Tid>> {
+        self.begin(row);
         match self.expr(e, row) {
             Ok(v) => Ok(Some(self.intern_val(v))),
             Err(Fail::Expr) => Ok(None),
@@ -704,8 +781,13 @@ impl Eval<'_> {
     /// (different value spaces are unequal), other terms by identity; two different literals
     /// of which one has an unsupported datatype (or an ill-typed form) are an error.
     fn equal(&mut self, a: &Val, b: &Val) -> Er<bool> {
+        // A term equals itself unless its value is NaN ("NaN"^^xsd:double and ^^xsd:float), also as
+        // the object of a triple term.
         if let (Val::Id(x), Val::Id(y)) = (a, b)
             && x == y
+            && !["\"NaN\"^^", "<<("]
+                .iter()
+                .any(|start| self.store.id(*x).starts_with(start))
         {
             return Ok(true);
         }
@@ -713,23 +795,26 @@ impl Eval<'_> {
             let (va, vb) = (view(self.store, a), view(self.store, b));
             (typed(&va), typed(&vb))
         };
-        match (ta, tb) {
-            (Typed::Num(x), Typed::Num(y)) => Ok(Num::compare(&x, &y) == Some(Ordering::Equal)),
-            (Typed::Str(x), Typed::Str(y)) => Ok(x == y),
-            (Typed::Lang(x, lx), Typed::Lang(y, ly)) => Ok(x == y && lx == ly),
-            (Typed::Bool(x), Typed::Bool(y)) => Ok(x == y),
-            (Typed::DateTime(x), Typed::DateTime(y)) | (Typed::Date(x), Typed::Date(y)) => {
-                xsd::equal(&x, &y).ok_or(Fail::Expr)
-            }
-            (Typed::Resource, _) | (_, Typed::Resource) => Ok(self.same_term(a, b)),
-            (Typed::Opaque, _) | (_, Typed::Opaque) => {
-                if self.same_term(a, b) {
-                    Ok(true)
-                } else {
-                    bad()
-                }
-            }
-            _ => Ok(false),
+        equal_values(ta, tb, || self.same_term(a, b))
+    }
+
+    /// `TRIPLE(s, p, o)`: an expression error if RDF has no such triple term.
+    fn triple_value(&self, parts: &[Val]) -> Er<Val> {
+        let id = |v: &Val| match v {
+            Val::Id(t) => self.store.id(*t).to_owned(),
+            other => node_id(other).expect("a computed value"),
+        };
+        let [s, p, o] = [id(&parts[0]), id(&parts[1]), id(&parts[2])];
+        let mut levels = 0;
+        let mut inner = &*o;
+        while let Some([_, _, o]) = triple_parts(inner) {
+            levels += 1;
+            inner = o;
+        }
+        match triple_id([&s, &p, &o]) {
+            Some(_) if levels >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
+            Some(id) => Ok(Val::Triple(id)),
+            None => bad(),
         }
     }
 
@@ -764,18 +849,8 @@ impl Eval<'_> {
         })
     }
 
-    fn next_random(&mut self) -> u64 {
-        // xorshift64*
-        let mut x = self.rng;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
     fn uuid(&mut self) -> String {
-        let (a, b) = (self.next_random(), self.next_random());
+        let (a, b) = (self.random.next(), self.random.next());
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&a.to_be_bytes());
         bytes[8..].copy_from_slice(&b.to_be_bytes());
@@ -794,6 +869,10 @@ impl Eval<'_> {
 
     /// A fresh blank node label that nothing in the store uses.
     pub(crate) fn fresh_blank(&mut self) -> Arc<str> {
+        if self.settings.update {
+            self.bnodes += 1;
+            return new_label("sparql", self.bnodes);
+        }
         loop {
             self.bnodes += 1;
             let label = format!("sparql{}", self.bnodes);
@@ -803,59 +882,64 @@ impl Eval<'_> {
         }
     }
 
-    fn builtin(&mut self, b: Builtin, args: &[CExpr], row: &[Tid]) -> Er<Val> {
-        // Functional forms evaluate their arguments themselves.
+    fn builtin(&mut self, b: Builtin, args: &[CExpr], row: &Row) -> Er<Val> {
         match b {
-            Builtin::Coalesce => {
-                for a in args {
-                    match self.expr(a, row) {
-                        Ok(v) => return Ok(v),
-                        Err(Fail::Expr) => {}
-                        Err(hard) => return Err(hard),
-                    }
-                }
-                return bad();
-            }
+            // The functional forms evaluate their arguments themselves.
+            Builtin::Coalesce => self.coalesce(args, row),
             Builtin::If => {
-                let c = self.expr(&args[0], row)?;
-                return if self.ebv(&c)? {
-                    self.expr(&args[1], row)
-                } else {
-                    self.expr(&args[2], row)
-                };
+                let c = self.expr(&args[0], row).and_then(|c| self.ebv(&c))?;
+                self.expr(&args[if c { 1 } else { 2 }], row)
             }
-            Builtin::Bnode if args.is_empty() => {
-                return Ok(Val::Blank(self.fresh_blank()));
+            _ if args.is_empty() => self.generate(b),
+            Builtin::Bnode => {
+                let v = self.expr(&args[0], row)?;
+                match self.simple(&v) {
+                    Some(s) => Ok(Val::Blank(self.blank_for(row.scope(), s))),
+                    None => bad(),
+                }
             }
-            Builtin::Rand => {
-                let x = (self.next_random() >> 11) as f64 / (1u64 << 53) as f64;
-                return Ok(Val::Num(Num::Double(x)));
+            _ => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.expr(a, row)?);
+                }
+                self.apply(b, &vals)
             }
-            Builtin::Now => {
-                return match &self.settings.now {
-                    Some(l) => Ok(Val::Lit(l.lexical().to_string(), xsd::DATE_TIME.into())),
-                    None => Err(Fail::Hard(Error::InvalidArgument(
+        }
+    }
+
+    fn coalesce(&mut self, args: &[CExpr], row: &Row) -> Er<Val> {
+        for a in args {
+            match self.expr(a, row) {
+                Err(Fail::Expr) => {}
+                decided => return decided,
+            }
+        }
+        bad()
+    }
+
+    /// The functions without arguments.
+    fn generate(&mut self, b: Builtin) -> Er<Val> {
+        Ok(match b {
+            Builtin::Bnode => Val::Blank(self.fresh_blank()),
+            Builtin::Rand => Val::Num(Num::Double(
+                (self.random.next() >> 11) as f64 / (1u64 << 53) as f64,
+            )),
+            Builtin::Now => match &self.settings.now {
+                Some(l) => Val::Lit(l.lexical().to_string(), xsd::DATE_TIME.into()),
+                None => {
+                    return Err(Fail::Hard(Box::new(Error::InvalidArgument(
                         "NOW() needs the time of the query: pass the `now` option (Chronograph \
                          never reads a clock)"
                             .into(),
-                    ))),
-                };
-            }
-            Builtin::Uuid => {
-                let u = self.uuid();
-                return Ok(Val::Iri(format!("urn:uuid:{u}").into()));
-            }
-            Builtin::StrUuid => {
-                let u = self.uuid();
-                return Ok(Val::Str(u, None));
-            }
-            _ => {}
-        }
-        let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            vals.push(self.expr(a, row)?);
-        }
-        self.apply(b, &vals)
+                    ))));
+                }
+            },
+            Builtin::Uuid => Val::Iri(format!("urn:uuid:{}", self.uuid()).into()),
+            Builtin::StrUuid => Val::Str(self.uuid(), None),
+            Builtin::Concat => Val::Str(String::new(), None),
+            _ => unreachable!("the parser checks the number of arguments"),
+        })
     }
 
     fn apply(&mut self, b: Builtin, v: &[Val]) -> Er<Val> {
@@ -904,12 +988,6 @@ impl Eval<'_> {
                 }
                 _ => bad(),
             },
-            Bnode => {
-                let Some(s) = self.simple(&v[0]) else {
-                    return bad();
-                };
-                Ok(Val::Blank(self.blank_for(&s)))
-            }
             Abs | Ceil | Floor | Round => {
                 let Some(n) = self.num(&v[0]) else {
                     return bad();
@@ -1070,6 +1148,53 @@ impl Eval<'_> {
             IsBlank => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Blank(_)))),
             IsLiteral => Ok(Val::Bool(matches!(view(self.store, &v[0]), View::Lit(_)))),
             IsNumeric => Ok(Val::Bool(self.num(&v[0]).is_some())),
+            LangDir => match view(self.store, &v[0]) {
+                View::Lit(l) => {
+                    let direction = l.lang.as_deref().and_then(|t| t.split_once("--"));
+                    let direction = direction.map_or("", |(_, d)| d);
+                    Ok(Val::Str(direction.to_owned(), None))
+                }
+                _ => bad(),
+            },
+            HasLang | HasLangDir => {
+                let View::Lit(l) = view(self.store, &v[0]) else {
+                    return Ok(Val::Bool(false));
+                };
+                let tag = l.lang.as_deref();
+                Ok(Val::Bool(
+                    tag.is_some_and(|t| b == HasLang || t.contains("--")),
+                ))
+            }
+            StrLangDir => {
+                let (Some(s), Some(tag), Some(direction)) =
+                    (self.simple(&v[0]), self.simple(&v[1]), self.simple(&v[2]))
+                else {
+                    return bad();
+                };
+                if !is_language_tag(&tag) || BaseDirection::parse(&direction).is_none() {
+                    return bad();
+                }
+                let tag = format!("{}--{direction}", tag.to_ascii_lowercase());
+                Ok(Val::Str(s, Some(tag.into())))
+            }
+            Triple => self.triple_value(v),
+            Subject | Predicate | Object => {
+                let View::Triple(id) = view(self.store, &v[0]) else {
+                    return bad();
+                };
+                let [s, p, o] = triple_parts(&id).ok_or(Fail::Expr)?;
+                let part = match b {
+                    Subject => s,
+                    Predicate => p,
+                    _ => o,
+                };
+                let part = part.to_owned();
+                Ok(Val::Id(self.store.intern_id(&part)))
+            }
+            IsTriple => Ok(Val::Bool(matches!(
+                view(self.store, &v[0]),
+                View::Triple(_)
+            ))),
             Regex => {
                 let (Some((text, _)), Some(pattern)) = (self.string_lit(&v[0]), self.simple(&v[1]))
                 else {
@@ -1111,17 +1236,22 @@ impl Eval<'_> {
                     Err(_) => bad(),
                 }
             }
-            Coalesce | If | Rand | Now | Uuid | StrUuid => unreachable!("evaluated lazily"),
+            Coalesce | If | Bnode | Rand | Now | Uuid | StrUuid => {
+                unreachable!("not functions of their arguments' values alone")
+            }
         }
     }
 
-    /// `BNODE(str)`: the same blank node for the same string within one solution.
-    fn blank_for(&mut self, s: &str) -> Arc<str> {
-        if let Some(b) = self.bnode_labels.get(s) {
+    /// `BNODE(str)`: "distinct blank nodes for different simple literals, and the same blank
+    /// node for calls with the same simple literal within expressions for one solution mapping"
+    /// (section 17.4.2.9).
+    fn blank_for(&mut self, scope: u64, s: String) -> Arc<str> {
+        let key = (scope, s);
+        if let Some(b) = self.bnode_labels.get(&key) {
             return b.clone();
         }
         let b = self.fresh_blank();
-        self.bnode_labels.insert(s.to_string(), b.clone());
+        self.bnode_labels.insert(key, b.clone());
         b
     }
 
@@ -1245,7 +1375,8 @@ impl Eval<'_> {
                     let s = collapse(&l.lex);
                     let parsed = match dt {
                         xsd::DECIMAL | xsd::INTEGER => Dec::parse(s).map(Num::Dec),
-                        _ => Num::parse(s, xsd::DOUBLE),
+                        // Not through a double, which would round twice.
+                        _ => Num::parse(s, dt),
                     };
                     match parsed {
                         Some(n) if dt != xsd::INTEGER || Num::parse(s, xsd::INTEGER).is_some() => n,

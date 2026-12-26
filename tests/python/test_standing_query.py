@@ -30,6 +30,12 @@ QUERIES = [
     "MATCH (a)--(b) WHERE a.k > 0 RETURN count(*) AS n, min(b.k) AS low, avg(a.k) AS mean",
     "MATCH (a) MATCH (a)-->(b) WHERE degree(b) > 1 RETURN a, labels(a) AS l, b",
     "MATCH (a) OPTIONAL MATCH (a)-->(b:A) RETURN a, b",
+    "MATCH (a)-->(b) RETURN b AS a, count(*) AS n ORDER BY sum(a.k), id(a) LIMIT 2",
+    "MATCH (a)-[p*1..2]-(b) WHERE b.k > 1 RETURN a, b, [r IN p | weight(r)] AS w",
+    "MATCH (a)-->(b) WITH b, count(*) AS n WHERE n > 1 OPTIONAL MATCH (b)-->(c) RETURN b, n, collect(c) AS cs",
+    "MATCH (a) UNWIND [a.k, 1] AS k WITH a, k ORDER BY k DESC, a LIMIT 4 MATCH (a)-->(b) RETURN a, k, b",
+    "MATCH (a:A) RETURN a UNION MATCH (a)<--(b:A) RETURN a",
+    "MATCH (a) WHERE NOT (a)-->() RETURN a",
 ]
 
 
@@ -218,13 +224,17 @@ class StandingQueryTest(unittest.TestCase):
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b"])
         base = g.commit("")
-        sq = cg.standing_query(base, "MATCH (a)-[*1..2]->(b) RETURN a, b", policy="dynamic")
+        sq = cg.standing_query(base, "MATCH (a) WHERE (a)-->() RETURN a", policy="dynamic")
         self.assertFalse(sq.maintained)
         w = base.branch()
         w.add_edge("a", "b", 1)
         moved = sq.at(w.commit(""))
-        self.assertEqual((moved.mode, moved.result.rows), ("rebuild", (("a", "b"),)))
-        self.assertIn("variable-length relationship", moved.stats["reason"] or "")
+        self.assertEqual((moved.mode, moved.result.rows), ("rebuild", (("a",),)))
+        self.assertIn("a pattern predicate or an EXISTS subquery", moved.stats["reason"] or "")
+        # The matcher of standing queries recurses once per step, so long patterns are recomputed.
+        long = cg.standing_query(base, "MATCH (a)" + "-->()" * 5_000 + " RETURN count(*) AS n", policy="dynamic")
+        self.assertFalse(long.maintained)
+        self.assertEqual(long.at(moved.snapshot).result.rows, ((0,),))
 
     def test_errors(self) -> None:
         g = cg.Graph(directed=True)
@@ -236,6 +246,8 @@ class StandingQueryTest(unittest.TestCase):
         self.assertEqual(cm.exception.position, 9)
         with self.assertRaises(cg.QuerySyntaxError):
             cg.standing_query(base, "CREATE (a)")
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "nested more than 128 levels deep"):
+            cg.standing_query(base, "MATCH (a) RETURN " + "(" * 5_000 + "a" + ")" * 5_000)
         with self.assertRaises(cg.InvalidValueError):
             cg.standing_query(base, "RETURN $missing")
         with self.assertRaises(cg.InvalidValueError):

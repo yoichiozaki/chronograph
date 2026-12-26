@@ -133,6 +133,72 @@ fn reimports_remove_dropped_triples_between_kept_nodes() {
     );
 }
 
+/// Whatever a workspace holds, also what RDF has no place for, a document replaces it with the
+/// smallest change set, and what stays is not written again.
+#[test]
+fn a_document_replaces_random_content_with_the_smallest_change() {
+    use crate::{Value, diff, diff_by_content};
+    use std::sync::Arc;
+    let mut rng = Rng(77);
+    let options = ParseOptions::default();
+    let mut kept = 0;
+    for round in 0..120 {
+        let n = 1 + rng.below(9);
+        let id = |i: u64| format!("urn:n{}", i * 7 % 10);
+        let mut g = Graph::new_multi(true);
+        if round % 3 == 0 {
+            // Handles in an order of their own, and some that no node uses.
+            g.add_nodes((0..40).rev().map(|i| format!("urn:n{i}")))
+                .unwrap();
+            g = g.commit("").branch();
+            let all = g.commit("").nodes();
+            g.remove_nodes(all).unwrap();
+        }
+        g.add_nodes((0..n).map(id)).unwrap();
+        for _ in 0..rng.below(3 * n) {
+            let (u, v) = (id(rng.below(n)), id(rng.below(n)));
+            let (key, w) = (format!("urn:p{}", rng.below(3)), 1 + rng.below(5) / 4);
+            let attrs = [("k", Value::Int(rng.below(2) as i64))];
+            let attrs = attrs[..(rng.below(5) / 4) as usize].to_vec();
+            let _ = g.add_parallel_edge(&u, &v, Some(&key), w, attrs);
+        }
+        if rng.below(3) == 0 {
+            g.set_node_attr(&id(rng.below(n)), "color", "red").unwrap();
+        }
+        let before = g.commit("before");
+        // Triples of the workspace and others, between its nodes and others.
+        let mut document: String = (0..rng.below(2 * n))
+            .map(|_| {
+                let (u, v, p) = (id(rng.below(n + 1)), id(rng.below(n + 1)), rng.below(4));
+                format!("<{u}> <urn:p{p}> <{v}> .\n")
+            })
+            .collect();
+        for e in before.parallel_edges().unwrap() {
+            if rng.below(3) > 0 {
+                document += &format!("<{}> <{}> <{}> .\n", e.u, e.key, e.v);
+            }
+        }
+        let mut w = before.branch();
+        load_into(&mut w, &document, Format::NTriples, &options).unwrap();
+        let after = w.commit("");
+        let fresh = snap(&document, Format::NTriples);
+        assert_eq!(after.to_bytes(), fresh.to_bytes(), "round {round}");
+        let change = diff(&before, &after).unwrap();
+        assert_eq!(change, diff_by_content(&before, &fresh).unwrap());
+        for (u, v, _) in after.edges() {
+            let now = after.edge_attrs(&u, &v).unwrap();
+            if before.has_edge(&u, &v) && *before.edge_attrs(&u, &v).unwrap() == *now {
+                assert!(Arc::ptr_eq(&before.edge_attrs(&u, &v).unwrap(), &now));
+                kept += 1;
+            }
+        }
+        // Nothing is left to do for the same document.
+        load_into(&mut w, &document, Format::NTriples, &options).unwrap();
+        assert!(!w.has_uncommitted_edits(), "round {round}");
+    }
+    assert!(kept > 100, "{kept}");
+}
+
 #[test]
 fn appended_blank_nodes_are_new_ones() {
     // The document uses the label that the workspace gave to its blank node.

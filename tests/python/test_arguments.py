@@ -31,6 +31,14 @@ try:
     import networkx as nx
 except ImportError:  # pragma: no cover - depends on the environment
     nx = None
+try:
+    import pyarrow as pa
+except ImportError:  # pragma: no cover - depends on the environment
+    pa = None
+try:
+    import rdflib
+except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
+    rdflib = None  # type: ignore[assignment]
 
 PAGES = generator().collect()
 """The public names of every module, with their signatures."""
@@ -86,10 +94,14 @@ def module(name: str) -> ModuleType:
 
 
 def calls() -> Iterator[Call]:
-    """Every public function, constructor and method, once per overload."""
+    """Every public function, constructor and method, once per overload, if what it needs is installed."""
     for page in PAGES:
         prefix = "" if page.name == "chronograph" else f"{page.name}."
         for entry in page.entries:
+            if (pa is None and entry.name in ("from_arrow", "to_arrow")) or (
+                rdflib is None and entry.name in ("from_rdflib", "to_rdflib")
+            ):
+                continue
             shown = getattr(module(page.name), entry.name)
             # Dataclasses keep what they are given, and the constructors of the classes that wrap
             # a native object are for the package only.
@@ -201,6 +213,9 @@ class Arguments(unittest.TestCase):
         elif isinstance(node, ast.Constant):
             if not leaf:
                 yield node.value
+        elif ast.unparse(node) == "rdflib.Graph":  # not the Graph of this package
+            if not leaf:
+                yield rdflib.Graph()
         else:
             name = node.attr if isinstance(node, ast.Attribute) else ast.unparse(node)
             if name in VALUES:
@@ -240,7 +255,7 @@ class Arguments(unittest.TestCase):
             for i, item in enumerate(items) if leaf else ():
                 for bad in self.values(item, leaf, wrong):
                     yield tuple(bad if i == j else self.make(other) for j, other in enumerate(items))
-        elif ast.unparse(node) == "list[str | int]":
+        elif ast.unparse(node) in ("list[str | int]", "list[str | int | Mapping[str, AttrInput] | None]"):
             return  # an edge as a list, which a tuple stands for as well
         elif name in ("Iterable", "Sequence", "list", "tuple", "Iterator"):
             yield from ([item] for item in self.values(items[0], leaf, wrong))
@@ -254,11 +269,14 @@ class Arguments(unittest.TestCase):
         """The call with the required arguments, one of which (or an optional one) has ``value``."""
         positional: list[Any] = []
         keywords: dict[str, Any] = {}
+        source: object = None
         for p in call.parameters:
-            # Text needs a format, although a path does not.
-            if p is not replaced and not p.required and not (call.module == "rdf" and p.name == "format"):
+            # Text needs a format, although a path does not and a snapshot takes none.
+            formatted = call.module == "rdf" and p.name == "format" and type(source) is not cg.Snapshot
+            if p is not replaced and not p.required and not formatted:
                 continue
             chosen = value if p is replaced else self.argument(p)
+            source = chosen if p.name == "source" else source
             if p.kind != "keyword" and p.required:
                 positional.append(chosen)
             else:
@@ -475,6 +493,7 @@ SIMPLE: dict[str, Any] = {
     "bytes": b"a",
     "object": "a",
     "Any": "a",
+    "ArrowStream": pa and pa.table({"source": ["a"], "target": ["b"], "id": ["a"]}),
     "Hashable": "a",
     "Decimal": decimal.Decimal(1),
     "date": datetime.date(2026, 1, 1),

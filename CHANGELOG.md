@@ -46,6 +46,15 @@ Versioned knowledge graphs, live queries and exact optimization
   update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
+- **Triple terms and annotations in SPARQL** ([docs](docs/sparql.md#triple-terms-and-annotations);
+  [decision 95](docs/decisions.md)): what SPARQL 1.2 adds for RDF 1.2, after its working draft of
+  22 December 2026. Patterns, templates and update data can have triple terms `<<( s p o )>>`, reified
+  triples `<< s p o ~ r >>` and annotations `s p o ~ r {| p o |}` with variables in every part, so a query
+  can join on the subject or object of an annotated triple. New functions: `TRIPLE`, `SUBJECT`,
+  `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `STRLANGDIR`, `hasLANG` and `hasLANGDIR`. Triple terms are
+  equal if their parts are, and `ORDER BY` sorts them by their parts. Queries of SPARQL 1.1 keep their
+  answers. The 271 W3C tests of SPARQL 1.2 are vendored and pass, one of them with the values of SPARQL
+  1.1 (#450).
 - **Incremental Datalog** ([docs/datalog.md](docs/datalog.md); [decision 65](docs/decisions.md)):
   `cg.datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)` evaluates
   rules with recursion, stratified negation, aggregates (`count`, `sum`, `min`, `max`),
@@ -118,6 +127,14 @@ Versioned knowledge graphs, live queries and exact optimization
   `execute`, `ExecuteResult`, `UpdateCounters`; WebAssembly: the `execute` operation (a child
   snapshot with the statement applied, its rows and counters) and `execute(...)` in the
   JavaScript wrapper.
+- **Lookups by property and label in Cypher** ([query language](docs/query.md#results-and-errors);
+  [decision 98](docs/decisions.md)): `query` and `execute` find the start of a pattern by its ID, a
+  label, the value of a property, an `IN` list, a range or a prefix, and search a pattern from its
+  other end where that is cheaper, instead of trying every node. The indexes behind this come about
+  by themselves: the first lookup builds one, and it then follows writes, commits and branches as a
+  persistent tree. Rows, their order and errors are unchanged. On 20,000 nodes a lookup takes 5 to
+  30 µs instead of 2 to 35 ms, and merging 1,000 rows 2.5 ms instead of 1.9 s
+  ([measurements](docs/performance.md#lookups-by-property-and-label)) (#269).
 - `cg.query` (and `execute`) read with `WITH` (projection, aggregation, `WHERE`, `ORDER BY`,
   `SKIP`, `LIMIT`), `UNWIND`, `OPTIONAL MATCH`, `UNION` and `UNION ALL`, `CASE`, list
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
@@ -126,6 +143,10 @@ Versioned knowledge graphs, live queries and exact optimization
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
   `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
   others with reasons; a reference interpreter on map models checks random statements.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
+  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
+  others with reasons; a scenario that expects an error passes only with that error, in the phase
+  the TCK names. A reference interpreter on map models checks random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -133,18 +154,20 @@ Versioned knowledge graphs, live queries and exact optimization
   `version_id`, `snapshot`, `text`, `params`) whose `at(target)` evaluates only the matches that
   involve changed elements — delta queries seeded at every changed node and edge and every step of
   the patterns, in the style of Delta Generic Join — and whose `result` always equals `cg.query`
-  on the version, row for row and in order, errors included. Maintained: `MATCH` with
-  fixed-length patterns, `WHERE`, and `RETURN` with `DISTINCT`, aggregates (`count` and integer
-  `sum` through counts, the others recomputed for the groups whose matches changed), `ORDER BY`,
-  `SKIP` and `LIMIT`, across node, edge, weight, attribute, label and degree changes; other
-  constructs are evaluated from scratch on every version, with the reason. `changes(other)` and
+  on the version, row for row and in order, errors included. Every clause that reads is maintained
+  (#269; [decision 98](docs/decisions.md)): `MATCH` and `OPTIONAL MATCH` with relationships of fixed
+  and variable length, `WHERE`, `UNWIND`, `WITH` and `RETURN` with `DISTINCT`, aggregates (`count`
+  and integer `sum` through counts, the others recomputed for the groups whose matches changed),
+  `ORDER BY`, `SKIP` and `LIMIT`, `UNION` and `UNION ALL`, across node, edge, weight, attribute, label
+  and degree changes. Queries with pattern predicates or `EXISTS` are evaluated from scratch on
+  every version, with the reason. `changes(other)` and
   `timeline(versions)` return `QueryChanges` change feeds (added and removed rows, a multiset
   difference) between any two versions. Results live in persistent B+ trees shared between
   versions; updates follow the conservative and dynamic policies and a work budget like the other
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. Eleven mutation controls for the delta rules and change feeds.
+  operations. 19 mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
@@ -166,17 +189,17 @@ Versioned knowledge graphs, live queries and exact optimization
   `scripts/bench_ontology_studio.mjs` measures the pipeline
   ([performance](docs/performance.md#ontology-studio-05)).
 - **`revert` undoes commits that a merge brought in**
-  ([corrections](docs/semantics.md#corrections-rebase-amend-and-revert);
-  [decision 73](docs/decisions.md); #268). A merge commit records the version it merged (in
-  memory; its single parent, ancestry and commit ID are unchanged), and `revert(snapshot,
-  version_id)` accepts every commit that `snapshot` contains: itself, an ancestor, or a commit in
-  the history of a version merged into it or into one of its ancestors, recursively. It applies
-  the inverse of the commit's own changes, `diff(commit, parent)`, with the three-way rule, as
-  for an ancestor; finding the commit visits each contained version newer than it once. `rebase`
-  and `amend` replay merge commits with their records. The Ontology Studio's undo is now plain
-  `revert` and offers exactly the commits it accepts. A property test on random histories with
-  merges checks `revert` against `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the cost
-  ([performance](docs/performance.md#revert-of-merged-commits-05)).
+  ([corrections](docs/semantics.md#corrections-rebase-amend-and-revert); [decision
+  73](docs/decisions.md); #268). A merge commit records the version it merged (its single parent and
+  its ancestry are unchanged), and `revert(snapshot, version_id)` accepts every commit that
+  `snapshot` contains: itself, an ancestor, or a commit in the history of a version merged into it
+  or into one of its ancestors, recursively. It applies the inverse of the commit's own changes,
+  `diff(commit, parent)`, with the three-way rule, as for an ancestor; finding the commit visits
+  each contained version newer than it once. `rebase` and `amend` replay merge commits with their
+  records. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
+  accepts. A property test on random histories with merges checks `revert` against
+  `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
+  cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
 - **The Resilience Lab plays its simulation along a time axis**
   ([docs](docs/resilience-lab.md#watching-it); [decision 74](docs/decisions.md);
   [#270](https://github.com/yoichiozaki/chronograph/issues/270)). The page opens on a replay of
@@ -228,6 +251,29 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SPARQL results as XML, CSV and TSV** ([docs](docs/sparql.md#results-formats)): `to_xml`, `to_csv`
   and `to_tsv` beside `to_json` in Rust and Python, `format` of `sparql_query` in WebAssembly. All
   524 vendored W3C tests pass now, those of the CSV format included.
+- **What changed between two versions of an index**
+  ([semantics](docs/semantics.md#differences-between-two-versions-of-an-index); [decision
+  93](docs/decisions.md)): `diff(other)`, which `Paths` had, on `Components`, `StrongComponents`,
+  `Triangles`, `CoreNumbers`, `MaxFlow`, `SpanningForest`, `Dominators` and `LocalIndex` (Python and
+  Rust; `components_changes` in WebAssembly). It lists the nodes, or the forest's edges, that two
+  versions of an index answer differently for, siblings included, and reads only the parts that they
+  do not share. The components have names for this: `representative(u)`, the smallest ID in the
+  node's component (#460).
+- **Change feeds of rules, shapes and ontologies**: `changes(other)`, which standing queries had, on
+  `Datalog` ([docs](docs/datalog.md#what-changed-between-two-versions)), `shacl.Validator`
+  ([docs](docs/shacl.md#new-and-resolved-violations)) and `ontology.Reasoner`
+  ([docs](docs/ontology.md#reasoning)), in Python, Rust and WebAssembly (`datalog_changes`,
+  `shacl_changes`, `ontology_changes`): the facts, the validation results, and the entailed triples,
+  unsatisfiable classes and inconsistencies that appear and disappear between two versions, for the
+  cost of what changed (#449).
+- **SHACL validation of what an ontology entails**
+  ([docs](docs/shacl.md#validating-what-an-ontology-entails)): `shacl.validator` takes an
+  `ontology.Reasoner` as well as a snapshot (Rust `Validator::from_reasoner`; `reasoner` instead of
+  `snapshot` in WebAssembly), so that `sh:targetClass`, `sh:class` and every path see the types and
+  triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
+  constructs of its profile. The results equal a validation of the materialized snapshot, which is not
+  made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
+  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -235,10 +281,35 @@ Versioned knowledge graphs, live queries and exact optimization
   calls of `add_parallel_edge` for one pair copy its parallel edges `k` times. `from_edges(...,
   multigraph=True)`, `from_networkx` of a multigraph, `CREATE` in Cypher and runs of
   `add_parallel_edge` edits in WebAssembly use it (#302, #390).
+- **Data frames, Arrow tables and rdflib graphs** ([tables](docs/python-api.md#tables-and-data-frames),
+  [rdflib](docs/rdf.md#rdflib-graphs); [decision 94](docs/decisions.md)): `cg.from_arrow(edges,
+  nodes=None, ...)` builds a snapshot from data frames of Polars and pandas, PyArrow tables and readers
+  and DuckDB relations. Booleans, integers, floats, strings, dictionary-encoded columns, lists, structs
+  and maps become attributes, multigraphs take their keys from a column, and errors name the row and
+  the column. `cg.to_arrow(snapshot)` returns the edges and the nodes as PyArrow tables, which give the
+  same content back. No cell becomes a Python object ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).
+  `rdf.from_rdflib(graph)` and `rdf.to_rdflib(snapshot, *, dataset=False)` convert rdflib's `Graph` and
+  `Dataset` without a detour by text. PyArrow (18 or newer) and rdflib stay optional (#444).
 - **Alignment on public data**: `scripts/alignment_eval.py` scores `ontology.align` on the anatomy and
   conference tracks of the Ontology Alignment Evaluation Initiative
   ([results](docs/performance.md#ontology-reasoning-alignment-and-repair-05)): F1 0.857 and 0.657 at the
   default options.
+- **Read-only tokens and a health endpoint** ([replication over
+  HTTP](docs/semantics.md#replication-over-http);
+  [#446](https://github.com/yoichiozaki/chronograph/issues/446)):
+  `Repository.serve(read_token=...)` (`--read-token-env` on the command line; Rust
+  `RepositoryServer::start_with` with `ServerOptions`) gives replicas and other readers a token
+  that cannot write, and `GET /healthz` tells load balancers, without a token, whether the server
+  is ready.
+- **Garbage collection of repositories** ([garbage
+  collection](docs/semantics.md#garbage-collection); [decision 85](docs/decisions.md);
+  [#443](https://github.com/yoichiozaki/chronograph/issues/443)): `Repository.gc` and
+  `python -m chronograph gc PATH` delete the commits that no ref reaches, such as those of deleted
+  refs, while other threads and processes go on reading and writing. They keep what is younger than
+  a minimum age (an hour by default), report the commits and bytes freed, and have a dry run.
+  `compact_ref(name, *, keep_last=0)` shortens the history of a ref to a root and its last commits,
+  which get new commit IDs, so that a collection can delete the older ones. Rust: `Repository::gc`
+  with `GcOptions` and `GcReport`, and `Repository::compact_ref`.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -252,8 +323,41 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- Imports with attributes are faster: `set_node_attributes` and `set_edge_attributes` (Rust
+  `set_node_attrs`, `set_edge_attrs`) look up an edge once for all its attributes in a batch
+  ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).
+- An update of a `MaxFlow` index shares every block of the cut's source side in which nothing changes
+  with the previous version; it copied the whole side whenever the flow changed.
+- Rust: `StandingQuery::changes` returns the new `Error::IndexMismatch` for another query, formerly
+  `Error::InvalidArgument`.
+- **A repository keeps both sides of a merge** ([semantics](docs/semantics.md#repositories);
+  [format](docs/format.md#repositories); [decision 97](docs/decisions.md);
+  [#461](https://github.com/yoichiozaki/chronograph/issues/461), #269). The commit of a merge names
+  the version it merged, whose history is stored, copied and kept with it. So `revert` undoes what a
+  merge brought in after a reload, in every clone and over HTTP. `log` lists the merged commits,
+  with the new `CommitInfo.merged`, and `is_ancestor` finds them. A ref can move to every commit
+  that holds its own through a merge: `push` accepts `merge(local, remote_tip)`, too, and `publish`
+  replays nothing that the tip has merged. **The commit ID of a merge covers both histories, so it
+  is another one than in 0.4**, and 0.4 cannot read such merges: update every program that shares a
+  repository. All other commits keep their IDs, and merges that 0.4 stored load as the ordinary
+  commits they were. Rust: `CommitInfo` is `#[non_exhaustive]`.
+- **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
+  `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
+  early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
+  three triple patterns with 200,000 solutions took 0.03 ms instead of 1.1 s
+  ([performance](docs/performance.md#sparql-05)). The order of solutions is what it was, so a `LIMIT` gives
+  the same ones. `max_solutions` bounds what a step produces, so a query that stops in time does not reach
+  it. A `SERVICE` without `SILENT` is an error whatever the data is; in an `EXISTS` that was never
+  evaluated it went unnoticed.
 - A version keeps less: the metadata of a commit that changes one weight takes 221 bytes instead of
   270 (64-bit Rust, only the newest snapshot held).
+- **Snapshots are built in one pass** ([performance](docs/performance.md#rdf-interchange-05);
+  [decision 100](docs/decisions.md)): `rdf.parse`, `rdf.load_into` for an empty workspace and
+  `Snapshot.from_bytes` write the tries and buckets of a new version once, from sorted content, instead of
+  editing an empty one, and equal attribute maps share their memory. On 1,090,000 triples `parse` takes a
+  third of the time (2.4 s instead of 7.4 s), `from_bytes` a thirteenth (0.5 s instead of 6.7 s),
+  and the snapshot 153 MB instead of 711 MB. `add_parallel_edges` (2.2 times as fast) and a new release
+  over an old one (2.8 times) gain as well. Digests, files, change sets and sharing are the same (#269).
 - The query engine is a planner and a pipeline of operators over a graph view (see the module
   documentation of `chronograph_core::query`). Read semantics are unchanged; the measured
   queries that read the graph took 0.50–1.04 times as long as before, and the fixed cost per
@@ -270,10 +374,9 @@ Versioned knowledge graphs, live queries and exact optimization
   the result is returned. A floating-point simplex finds a basis, whose exact solution proves the
   answer or leads to another basis, so that an exact answer takes about as long as a floating-point
   one from HiGHS ([decision 96](docs/decisions.md), #269). Where that gets stuck, the exact simplex
-  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp` (`LinearProgram`,
-  `Goal`, `Relation`,
-  `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with `verify`) on the new std-only
-  `BigInt` and `Rational`.
+  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp`
+  (`LinearProgram`, `Goal`, `Relation`, `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with
+  `verify`) on the new std-only `BigInt` and `Rational`.
 - **Scenarios of a linear program** ([scenarios](docs/linear-programming.md#scenarios)): an
   `algorithms.LinearProgram` can be changed (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`,
   `add_constraint`) and solved again from the `basis` of an earlier result, which takes a few pivots
@@ -287,8 +390,8 @@ Versioned knowledge graphs, live queries and exact optimization
   several commodities through the shared edge capacities, exactly, by column generation with
   exact pricing. It returns a `MulticommodityFlowResult` with flows per commodity and a
   certificate (edge lengths and potentials). One commodity gives exactly
-  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes 0.2 s.
-  Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
+  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes
+  0.2 s. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
   MulticommodityFlow, MulticommodityStats, RationalEdge}`.
 - WebAssembly: the `linear_program` operation and the `multicommodity_flow` library function,
   with rationals as `"p/q"` strings ([WebAssembly](docs/wasm.md#protocol)).
@@ -306,6 +409,23 @@ Versioned knowledge graphs, live queries and exact optimization
 - The Python test suite compares the exact solvers with SciPy's HiGHS, pinned in
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
+
+### Fixed
+
+- **Appending RDF** (`rdf.append_into`, `rdf_append` in WebAssembly) costs what the document holds: a
+  person with a name in 0.1 ms on a workspace of a million triples instead of 1.5 s, because the whole
+  workspace was read each time. It leaves alone what RDF does not see (weights, attributes of nodes,
+  isolated nodes), like SPARQL updates; such a workspace was refused.
+- **IDs of ontology work**: `ontology.repair` keeps no ID of the second ontology in the lineage of
+  the first, which it only reads, and an `ontology.integrate` that exceeds the limits of reasoning
+  takes its IDs back, like every other failed operation (#294, #370). With a limit of one step, a
+  failed integration left 56 IDs where there had been 5.
+- **Arguments that had no effect**: `rdf.canonicalize` and `shacl.Shapes` refuse `format` and `base`
+  with a snapshot, and `rdf.triples` refuses a `graph` that cannot name one instead of finding no
+  triple in it.
+- **WebAssembly**: the protocol lacked three of the histories: `node_attr_history`,
+  `edge_attr_history` and `parallel_edge_history`.
+- The site shows a bar in the code of a table (`a|b`) without the backslash of the Markdown source.
 
 ### Fixed
 
@@ -596,10 +716,10 @@ Versioned knowledge graphs, live queries and exact optimization
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
-- Dynamic `connectivity` updates search for another way around a removed edge from the cheaper end.
-  Which end of an edge between a hub and a leaf was searched first depended on the order in which
-  other branches had interned the two, so the same removal cost two adjacency entries or a rebuild
-  (#295).
+- Dynamic `connectivity` and `strong_components` updates search for another way around a removed
+  edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
+  the hub, and then rebuild, where two entries are enough; whether they did depended on the order
+  in which other branches had interned the two (#295).
 - `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
   an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
   one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and
@@ -629,6 +749,142 @@ Versioned knowledge graphs, live queries and exact optimization
   histogram costs only the change. It says now that a commit which changes a degree copies one
   entry per distinct degree, with an example, and how to split a state that grows with the graph
   (#291).
+
+### Fixed
+
+- **Query language** ([decision 83](docs/decisions.md)):
+  - Text nested more than 128 levels deep is a `QuerySyntaxError` at the level that is too many;
+    a few thousand parentheses, lists or `NOT`s used to end the process with a stack overflow, in
+    `query`, `execute` and `standing_query`. So did long chains of operators, clauses and
+    relationships, which now have no limit, and lists nested by thousands of clauses, which are
+    an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
+    longer take twice as long with every level.
+  - `DELETE` takes lists of nodes and relationships, as documented: collected ones, the trail of a
+    variable-length relationship, or lists written there. An expression that can never give an
+    element is an error before the statement runs.
+  - What an iteration of `FOREACH` deletes is `null` in the iterations and rows after it. A later
+    `SET` brought a deleted node back without its attributes, and a variable of a deleted
+    relationship named the one created after it between the same nodes.
+  - `MERGE (a)-[:T {weight: 3}]->(b)` matches an edge of weight 3. It looked for an attribute
+    called `weight`, so that running it again, or for two equal rows, created the pattern a second
+    time or failed with `EdgeExistsError`. A property `type` in `CREATE` and `MERGE` is refused
+    before the statement runs, not only when it creates something.
+  - Replacing the properties of one element with different maps in one `SET` (`SET n = v` on
+    several rows) is a conflict whatever the element has. If it had none of the properties, the
+    maps were merged into a record that no row asked for.
+  - `SET r = s` and `SET r += s` between relationships, or of one to itself, never change the edge
+    weight. If the edge had an ordinary attribute called `weight`, its value became the weight,
+    and `SET r = {...}` without a weight failed.
+  - `toInteger` truncates the decimal digits of a string. Strings with a decimal point, an
+    exponent or more than 64 bits went through a float: `toInteger('9007199254740993.0')` was one
+    less, `'9223372036854775807.0'` gave `null` and `'-9223372036854775809'` a number.
+  - `avg` is the float nearest to the exact mean. Three values of the size of the largest float
+    overflowed to an infinity, and rounding could change the last digits.
+  - An aggregate in `ORDER BY` reads the rows before the projection, in `query` as in standing
+    queries: `RETURN m AS n, count(*) ORDER BY sum(n.v)` read the column `n` in `query` and the
+    variable `n` in a standing query, so that pages differed. A name that only a column has is an
+    unknown variable there.
+  - `EXISTS { ... }` and pattern predicates inside a list comprehension or a quantifier read its
+    variable: `[x IN ns WHERE EXISTS { MATCH (x)-->() }]` tested whether any node of the graph has
+    a successor instead of `x`. A bare pattern is allowed in the `WHERE` of both, too.
+  - An aggregate where there are no groups (in the property map of a pattern, `UNWIND`, `SKIP`,
+    `LIMIT` or a clause that changes the graph) and an aggregate inside another one are errors
+    before the statement runs; they used to be accepted as long as no row reached them.
+  - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
+    else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
+    so even if the type is missing too.
+
+### Fixed
+
+- **Repositories and replication.** Deleting a ref that does not exist is a no-op also when its
+  name is a prefix of nested refs, instead of a file-system error (#290). A `publish` that loses a
+  race replays only the commits that the writer added to its base, compared by commit ID: it no
+  longer brings back what others removed from that base (#275), and it no longer creates a ref
+  again that was deleted meanwhile, but raises `RefConflictError` (#296). Ref names that differ
+  only in letter case no longer overwrite or delete each other on Windows and macOS: names are
+  compared exactly, and on every platform a ref cannot be created beside such a name (#447). Refs
+  in a directory that a repository only links to are listed, and on Windows, deleting one of them
+  no longer removes the link, which hid the others (#443). Cloning into a repository that exists
+  checks every ref before it moves the first one, so a ref that diverged no longer leaves the
+  others half updated (#293). Histories that lead round in circles, listed by a hostile server or
+  made of corrupted object headers, raise `SnapshotFormatError` instead of keeping `fetch`,
+  `clone_from`, `is_ancestor`, `push` or a server busy forever, and one transfer copies at most 2²⁴
+  commits (#427). `RemoteRepository` rejects URLs whose host holds control characters, spaces, a
+  query or a fragment, which it used to put into the `Host` header (#448). Its `timeout` holds for
+  a request as a whole, except for one second per KiB moved, so a server that keeps sending interim
+  responses or single bytes can no longer hold it; chunked answers are decoded, and conflicting
+  lengths and oversized answers are errors. A server gives up on clients that stall by the same
+  rule (#426). `python -m chronograph serve` no longer serves without a token when the variable
+  that `--token-env` names is not set or a token is empty: it exits with status 2, as it does
+  without a token on an address that other machines can reach, unless `--allow-no-token` is given;
+  the documentation says that pickles of a `RemoteRepository` contain its token (#442). A `push` of
+  a ref that cannot exist beside one of the server's (`a/b` beside `a`) says so, as with a local
+  repository, where it reported `HTTP 500`.
+
+### Fixed
+
+- **SPARQL texts cannot overflow the stack** ([docs](docs/sparql.md#queries)): queries and updates
+  that nest more than 128 levels are a `QuerySyntaxError` with the position instead of the end of
+  the process, and long chains (`1 + 1 + ...`, thousands of `OPTIONAL` blocks) cost no stack.
+- **SPARQL answers follow the Recommendation** in these cases, which two reviews found:
+  - `BNODE("x")` gives every solution its own blank node, also in aggregates, `GROUP BY` and
+    filters, and the same one in all expressions for one solution.
+  - `GROUP BY (?x + 1 AS ?k)` binds `?k` for the aggregates and the later keys (`SUM(?k)` was
+    unbound and `COUNT(?k)` zero).
+  - Names are checked: `AS ?x` is a `QuerySyntaxError` where `?x` is in scope in the pattern of a
+    grouped query, already projected, or assigned twice by `GROUP BY`, and so is a variable that
+    is not grouped in `HAVING`. Such queries gave empty results or two columns of one name.
+    `ORDER BY` samples a variable that is not grouped instead of ignoring it.
+  - `DESCRIBE *` describes the values of parameters, of a trailing `VALUES` and of
+    `GROUP BY (... AS ?k)` too: it stands for the same variables as `SELECT *`.
+  - `EXISTS` and `NOT EXISTS` give the values of the solution at hand to the variables of
+    subqueries too. A `SELECT` in the pattern ignored them, so the filter passed as soon as the
+    subquery had any solution.
+  - `<a> p* ?x` and `<a> p? ?x` match `<a>` itself also when `VALUES`, a parameter or another
+    pattern binds `?x`; the solution was lost if the graph does not have `<a>`. A sequence inside
+    `(p?/q?)+` does not match a term outside the graph to itself.
+  - A negated property set gives a pair of nodes once, however many predicates link it:
+    `?x !:p ?y` had one solution per triple, which inflated counts.
+  - Several `FROM` or `USING` graphs are merged as RDF defines it: a blank node that two of them
+    have becomes a different node for each. Patterns joined the graphs through it, and updates
+    inserted what followed from that.
+  - A dataset has each graph once and in name order: `USING NAMED :g USING NAMED :g` doubled the
+    solutions of an update, and with them the blank nodes it inserts. `FROM NAMED :none` does not
+    make a graph without triples exist.
+  - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
+    from it, is the same for the first query on a snapshot and for later ones. The estimates that
+    order a join came from an index only if an earlier query had built it.
+  - `CONSTRUCT` and `DESCRIBE` keep triples whose object is a triple term nested 64 levels deep,
+    the deepest that RDF documents may have.
+  - `AVG` over a group in which the variable is never bound is 0, as over an empty one; it was
+    unbound.
+  - `xsd:float("1.00000005960464478")` is the same number as the literal of that text; the cast
+    went through `xsd:double` and rounded twice.
+  - `ROUND` of an `xsd:double` or `xsd:float` is the nearest whole number: it added a half first,
+    which changed odd integers above 2⁵² and rounded 0.49999999999999994 up, and it keeps the
+    sign of negative zero.
+  - `NaN` is not equal to itself (`?x = ?x`, `!=`, `IN`, `NOT IN`); `sameTerm` still holds.
+  - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
+    of `p/q` paths, which are not variables, do not tell solutions apart.
+  - `langMatches("", "")` is false: no range matches the empty tag, and the empty range no tag.
+  - A dot is needed between two triples; `?s ?p ?o ?x ?y ?z` was read as two. A character beyond ASCII
+    where no name can start (`→`) is a `QuerySyntaxError`; it raised a `PanicException`.
+- **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
+  - An update that inserted or deleted a blank node or an annotation wrote the whole workspace anew
+    from its triples: every weight became 1, and attributes of nodes, nodes without triples and edges
+    that are no triples were lost. An update now writes what it changes and leaves everything else
+    alone, and costs accordingly: 2,000 new blank nodes in 1,090,000 triples took 5.6 s and take
+    0.2 s.
+  - An update that added or deleted one of several triples between two nodes left the weight of their
+    edge as it was, although that is the smallest of its parallel edges, and `Snapshot.from_bytes`
+    refused the bytes of such a version. Replacing the last triple of a node with attributes removed
+    the attributes.
+  - `UpdateResult` counted a quad that an operation deletes and inserts again if the update
+    involved blank nodes or annotations. It has the net effect of each operation in every case.
+  - `UUID()`, `STRUUID()` and `RAND()` began the sequence of the seed again in every operation, so
+    identifiers minted by several operations of one request were the same.
+  - `IRI("x")` was resolved against the last `BASE` of the request; it uses the one in effect for
+    its own operation, like `<x>`.
 
 ## 0.4.0 — unreleased
 

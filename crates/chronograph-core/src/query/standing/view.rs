@@ -3,9 +3,9 @@
 //! A handle means the same node in every version of a lineage, so values (nodes, edges) and
 //! match keys computed on one version stay valid on every other, and no dense adjacency has to
 //! be built for a version: reads go straight to the persistent node trie and adjacency
-//! buckets. Unlike the dense `SnapshotView` of queries, `nodes()` enumerates in handle order,
-//! and `Both` lists outgoing arcs before incoming ones: the standing matcher orders its matches
-//! by their keys, never by the order it finds them in.
+//! buckets. Unlike in the view of queries, `nodes()` enumerates in handle order, and `Both` lists
+//! outgoing arcs before incoming ones: the standing matcher orders its matches by their keys,
+//! never by the order it finds them in.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -13,19 +13,33 @@ use std::sync::Arc;
 use super::super::syntax::Dir;
 use super::super::view::GraphView;
 use crate::attrs::Attrs;
-use crate::graph::{GraphState, NODE_LEAF, NodeEntry};
+use crate::graph::{GraphState, NODE_LEAF, NodeEntry, Snapshot};
+use crate::lookup::{Index, Kind};
 use crate::pvec::Iter;
-use crate::symbols::NamesView;
+use crate::symbols::{NamesView, SymbolTable};
 
 /// One version read by handles (see the module documentation).
 pub(crate) struct HandleView<'a> {
     pub(crate) state: &'a GraphState,
     pub(crate) names: &'a NamesView,
+    pub(crate) symbols: &'a SymbolTable,
     pub(crate) directed: bool,
 }
 
 fn handle_of(entry: (usize, &NodeEntry)) -> u32 {
     entry.0 as u32
+}
+
+impl<'a> HandleView<'a> {
+    /// The version `s`, whose content is `state` (with the indexes that a query can use).
+    pub(crate) fn new(s: &'a Snapshot, state: &'a GraphState, names: &'a NamesView) -> Self {
+        HandleView {
+            state,
+            names,
+            symbols: &s.inner.lineage.symbols,
+            directed: s.is_directed(),
+        }
+    }
 }
 
 impl HandleView<'_> {
@@ -91,6 +105,19 @@ impl GraphView for HandleView<'_> {
     /// The nodes in handle order.
     fn nodes(&self) -> Self::Nodes<'_> {
         self.state.nodes.iter().map(handle_of)
+    }
+
+    #[inline]
+    fn node_count(&self) -> usize {
+        self.state.node_count()
+    }
+
+    fn find(&self, id: &str) -> Option<u32> {
+        self.symbols.lookup(id).filter(|&h| self.has_node(h))
+    }
+
+    fn index(&self, kind: &Kind) -> Option<&Index> {
+        self.state.lookups.get(kind)
     }
 
     #[inline]

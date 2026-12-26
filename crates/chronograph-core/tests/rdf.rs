@@ -87,6 +87,30 @@ fn every_triple_is_a_parallel_edge_keyed_by_its_predicate() {
 }
 
 #[test]
+fn edges_with_the_same_predicate_share_their_attributes() {
+    // The first two follow each other: how far a reader looks back is not promised.
+    let doc = ":a :p :b , :c . :b :q :d . :d :p :a ; :q :a . :d :p :c {| a:x 1 |} .";
+    let s = ttl(doc);
+    let copy = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+    for s in [&s, &copy] {
+        let map = |u: &str, v: &str| s.edge_attrs(&ex(u), &ex(v)).unwrap();
+        assert!(Arc::ptr_eq(&map("a", "b"), &map("a", "c")));
+        // Another predicate, two of them, an annotation.
+        for (u, v) in [("b", "d"), ("d", "a"), ("d", "c")] {
+            assert!(!Arc::ptr_eq(&map("a", "b"), &map(u, v)), "{u} {v}");
+        }
+        // An edit of one edge does not show at the others.
+        let mut w = s.branch();
+        let key = ex("p");
+        w.set_parallel_edge(&ex("a"), &ex("b"), &key, 1, [("k", Value::Int(1))])
+            .unwrap();
+        let other = w.commit("").parallel_edge(&ex("a"), &ex("c"), &key);
+        assert!(other.unwrap().attrs.is_empty());
+        assert_eq!(s.to_bytes(), ttl(doc).to_bytes());
+    }
+}
+
+#[test]
 fn named_graphs_are_qualified_edge_keys_of_one_snapshot() {
     let doc =
         format!("PREFIX : <{EX}>\n:a :p :b .\n:g1 {{ :a :p :b . :a :q :c }}\n_:g {{ :a :p :b }}\n");
@@ -817,12 +841,18 @@ fn failed_appends_change_nothing() {
     let s = g.commit("");
     assert!(s.has_edge("urn:a", "urn:b") && s.has_edge("urn:a", "urn:c"));
 
-    // Something that is not RDF cannot be merged with a document, and is not dropped.
+    // What RDF does not see stays as it is, beside new triples of the same nodes.
     let mut g = pending();
     g.add_node("urn:alone").unwrap();
-    let e = rdf::append_into(&mut g, "", Format::NTriples, &ParseOptions::default());
-    assert!(e.unwrap_err().to_string().contains("no triples"));
-    assert!(g.has_node("urn:alone"));
+    g.set_node_attr("urn:b", "level", 1).unwrap();
+    append(&mut g, "<urn:b> <urn:p> _:x .", Format::NTriples);
+    let s = g.commit("");
+    assert!(s.has_node("urn:alone"));
+    assert_eq!(
+        s.node_attrs("urn:b").unwrap().get("level"),
+        Some(&Value::Int(1))
+    );
+    assert_eq!(s.neighbors("urn:b").unwrap().len(), 1);
     let mut simple = Graph::directed();
     let e = rdf::append_into(&mut simple, "", Format::NTriples, &ParseOptions::default());
     assert_eq!(e, Err(Error::RequiresMultigraph));

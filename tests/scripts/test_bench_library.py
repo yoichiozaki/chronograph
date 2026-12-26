@@ -145,7 +145,8 @@ class Runs(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         for patcher in (
             mock.patch.object(bench_library, "ROOT", Path(tmp.name)),
-            mock.patch.object(bench_library.subprocess, "run", self.process),
+            # Only for the script: `platform` starts processes of its own on some systems.
+            mock.patch.object(bench_library, "subprocess", mock.Mock(run=self.process)),
             mock.patch.object(bench_library, "git_commit", return_value="0" * 40),
         ):
             patcher.start()

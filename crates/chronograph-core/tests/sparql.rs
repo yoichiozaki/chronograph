@@ -3,12 +3,12 @@
 //! against an independent model: the expected dataset, computed quad by quad and loaded
 //! through the RDF mapping, must have the same content digest as the updated workspace.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term};
+use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Error, Graph, Snapshot, Value};
+use chronograph_core::{Error, Graph, Snapshot, Value, diff};
 
 const EX: &str = "http://example.org/";
 
@@ -64,6 +64,70 @@ fn results_depend_only_on_content() {
         "SELECT ?l { ?d a <http://example.org/Disease> ; <http://example.org/label> ?l }",
     ] {
         assert_eq!(select(&a, q), select(&b, q), "{q}");
+    }
+}
+
+#[test]
+fn the_order_of_solutions_does_not_depend_on_earlier_queries() {
+    // The first query on a snapshot has no index yet. Joining from the rarer predicate gives
+    // another order than joining from the first one.
+    let doc = "PREFIX : <http://example.org/>
+        :a :p :z . :b :p :y . :c :p :x . :z :q 1 . :y :q 1 .
+        :g { :a :p :z . :b :p :y . :c :p :x . :z :q 1 . :y :q 1 }
+        :h { :d :p :w . :w :q 1 . :a :p :y }";
+    let annotated = "PREFIX : <http://example.org/>
+        :a :p :z {| :since 1 ; :by :m |} . :b :p :y {| :since 1 ; :by :m |} . :c :p :x {| :since 1 |} .";
+    let join = "?x :p ?o . ?o :q ?v";
+    let annotations =
+        "?r :since ?v . ?r :by ?w . ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?x";
+    for (doc, format, query) in [
+        (doc, Format::TriG, format!("SELECT ?x {{ {join} }} LIMIT 1")),
+        (doc, Format::TriG, format!("SELECT ?x ?o {{ {join} }}")),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT (SAMPLE(?x) AS ?s) (GROUP_CONCAT(STR(?x)) AS ?all) {{ {join} }}"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT ?x {{ {join} }} ORDER BY ?v"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT * {{ ?s :q ?v OPTIONAL {{ {join} }} }}"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT ?g ?x {{ GRAPH ?g {{ {join} }} }}"),
+        ),
+        (
+            doc,
+            Format::TriG,
+            format!("SELECT ?x FROM :g FROM :h {{ {join} }}"),
+        ),
+        (
+            annotated,
+            Format::Turtle,
+            format!("SELECT ?x {{ {annotations} }}"),
+        ),
+    ] {
+        let query = format!("PREFIX : <http://example.org/> {query}");
+        let cold = select(&parse(doc, format), &query);
+        assert!(!cold.is_empty(), "{query}");
+        let s = parse(doc, format);
+        std::thread::scope(|scope| {
+            let queries: Vec<_> = (0..4).map(|_| scope.spawn(|| select(&s, &query))).collect();
+            for q in queries {
+                assert_eq!(q.join().unwrap(), cold, "{query}, four at once");
+            }
+        });
+        assert_eq!(select(&s, &query), cold, "{query}, again");
+        let warm = parse(doc, format);
+        select(&warm, "SELECT * { GRAPH ?g { ?s ?p ?o } ?s ?p ?o }");
+        assert_eq!(select(&warm, &query), cold, "{query}, after another one");
     }
 }
 
@@ -236,6 +300,1068 @@ fn named_graphs_are_edge_keys() {
 }
 
 #[test]
+fn a_dataset_has_each_graph_once_in_name_order() {
+    let doc = "PREFIX : <http://example.org/> :g { :s :p :v } :b { :s :p :v . :t :p :v }";
+    let s = parse(doc, Format::TriG);
+    let ask = |q: &str| select(&s, &format!("PREFIX : <http://example.org/> {q}"));
+    let name = |n: &str| format!("<{EX}{n}>");
+    let named = "FROM NAMED :g FROM NAMED :none FROM NAMED :b FROM NAMED :g";
+    assert_eq!(
+        ask(&format!("SELECT ?g {named} {{ GRAPH ?g {{}} }}")),
+        [[name("b")], [name("g")]]
+    );
+    assert_eq!(
+        ask(&format!(
+            "SELECT ?g ?s {named} {{ GRAPH ?g {{ ?s :p :v }} }}"
+        )),
+        [
+            [name("b"), name("s")],
+            [name("b"), name("t")],
+            [name("g"), name("s")]
+        ]
+    );
+    // How many solutions a graph gives for the empty pattern: none if the dataset lacks it.
+    for (clause, graph, solutions) in [
+        ("", ":g", 1),
+        ("", ":none", 0),
+        (named, ":g", 1),
+        (named, ":none", 0),
+        ("FROM NAMED :g", ":b", 0),
+        ("FROM :g", ":g", 0),
+    ] {
+        let q = format!("SELECT ?x {clause} {{ GRAPH {graph} {{}} }}");
+        assert_eq!(ask(&q).len(), solutions, "{q}");
+    }
+    assert_eq!(ask("SELECT ?s FROM :g FROM :g { ?s :p :v }").len(), 1);
+    assert_eq!(ask("SELECT ?s FROM :none { ?s :p :v }").len(), 0);
+    // The clauses of an update are the same: a template has one blank node per solution.
+    let update = |clause: &str, pattern: &str| {
+        let mut g = s.branch();
+        let text = format!(
+            "PREFIX : <http://example.org/> INSERT {{ [] :event ?s }} {clause} WHERE {{ {pattern} }}"
+        );
+        let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+        (stats.inserted, g.commit("").content_digest())
+    };
+    for (once, more, pattern) in [
+        (
+            "USING NAMED :g",
+            "USING NAMED :g USING NAMED :none USING NAMED :g",
+            "GRAPH ?g { ?s :p :v }",
+        ),
+        ("USING :g", "USING :g USING :g", "?s :p :v"),
+        ("USING :g", "USING :none USING :g", "?s :p :v"),
+    ] {
+        assert_eq!(update(once, pattern).0, 1, "{once}");
+        assert_eq!(update(once, pattern), update(more, pattern), "{more}");
+    }
+}
+
+#[test]
+fn a_merge_does_not_share_blank_nodes() {
+    let prologue = "PREFIX : <http://example.org/> ";
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :g { _:a :p :x . _:a :knows _:b . _:b :p :b . :s :p :x }
+         :h { _:a :q :y . _:c :p :b . :s :p :x }",
+        Format::TriG,
+    );
+    let ask = |q: &str| {
+        let r = sparql::query(&s, &format!("{prologue}{q}"), &QueryOptions::default());
+        r.unwrap_or_else(|e| panic!("{q}: {e}")).boolean().unwrap()
+    };
+    let rows = |q: &str| select(&s, &format!("{prologue}{q}"));
+    // The node that both graphs have becomes two, but not within one graph or in the dataset.
+    assert!(!ask("ASK FROM :g FROM :h { ?a :p :x ; :q :y }"));
+    assert!(ask("ASK { GRAPH :g { ?a :p :x } GRAPH :h { ?a :q :y } }"));
+    assert!(ask(
+        "ASK FROM NAMED :g FROM NAMED :h { GRAPH :g { ?a :p :x } GRAPH :h { ?a :q :y } }"
+    ));
+    assert!(ask(
+        "ASK FROM :g FROM :h { ?a :p :x ; :knows ?b . ?b :p :b }"
+    ));
+    assert!(ask("ASK FROM :g FROM :h { ?a :p :x ; :knows/:p :b }"));
+    // Nor does the merge share it with a named graph; one graph is not a merge.
+    assert!(!ask(
+        "ASK FROM :g FROM :h FROM NAMED :g { ?a :knows ?b GRAPH :g { ?a :knows ?b } }"
+    ));
+    assert!(ask(
+        "ASK FROM :g FROM NAMED :g { ?a :knows ?b GRAPH :g { ?a :knows ?b } }"
+    ));
+    // Ground triples are the same in every graph; other blank nodes keep their labels.
+    assert_eq!(
+        rows("SELECT ?s FROM :g FROM :h { ?s :p :x FILTER(isIRI(?s)) }").len(),
+        1
+    );
+    assert_eq!(rows("SELECT * FROM :g FROM :h { ?s ?p ?o }").len(), 6);
+    assert_eq!(
+        rows("SELECT ?b FROM :g FROM :h { ?a :knows ?b }"),
+        rows("SELECT ?b { GRAPH :g { ?a :knows ?b } }")
+    );
+    let shared = rows("SELECT ?a { GRAPH :g { ?a :knows ?b } }");
+    let renamed = rows("SELECT ?a FROM :h FROM :g { { ?a :knows ?b } UNION { ?a :q :y } }");
+    let label = &shared[0][0];
+    assert_eq!(renamed, [[format!("{label}-1")], [format!("{label}-2")]]);
+    let described = format!("{prologue}DESCRIBE ?a FROM :g FROM :h {{ ?a :q :y }}");
+    let described = sparql::query(&s, &described, &QueryOptions::default()).unwrap();
+    assert_eq!(described.triples().unwrap().len(), 1);
+    // USING describes the same dataset, so nothing is inserted.
+    let mut g = s.branch();
+    let claim = |using: &str| {
+        format!("{prologue}INSERT {{ :claim :p :y }} {using} WHERE {{ ?a :p :x ; :q :y }}")
+    };
+    let stats = sparql::update(
+        &mut g,
+        &claim("USING :g USING :h"),
+        &UpdateOptions::default(),
+    );
+    assert_eq!(stats.unwrap().inserted, 0);
+}
+
+#[test]
+fn from_equals_the_merge_written_out() {
+    const REIFIES: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+    let iri = |n: &str| format!("<{EX}{n}>");
+    let run = |s: &Snapshot, clause: &str, pattern: &str| {
+        // One blank node per solution makes the solutions a graph, whose isomorphism is that of
+        // the multisets. The names of the blank nodes make it easy to find.
+        let q = format!(
+            "PREFIX : <{EX}> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+             CONSTRUCT {{ [] a :Solution ; :x ?x, ?m ; :y ?y, ?n ; :z ?z, ?o }} {clause}
+             WHERE {{ {pattern} OPTIONAL {{ ?x :name ?m }} OPTIONAL {{ ?y :name ?n }}
+                      OPTIONAL {{ ?z :name ?o }} }}"
+        );
+        let r = sparql::query(s, &q, &QueryOptions::default());
+        r.unwrap_or_else(|e| panic!("{q}: {e}"))
+            .to_dataset()
+            .unwrap()
+    };
+    let patterns = [
+        "?x :p ?y",
+        "?x ?y ?z",
+        "?x :p ?y . ?x :q ?z",
+        "?x :p ?y . ?y :q ?z",
+        "?x :p ?y . ?z :p ?y",
+        "?x :p+ ?y",
+        "?x (:p|^:q)* ?y",
+        "?x !(:p|:name) ?y",
+        "?x :p ?y OPTIONAL { ?y :q ?z }",
+        "?x :p ?y FILTER EXISTS { ?y :q ?x }",
+        "?x :p ?y MINUS { ?x :q ?z }",
+        "?x rdf:reifies ?y OPTIONAL { ?x :since ?z }",
+        "?x rdf:reifies ?y . ?z rdf:reifies ?y",
+        // Triple terms that the pattern takes apart, and those that it puts together.
+        "?x rdf:reifies <<( ?y ?w ?z )>>",
+        "?x rdf:reifies <<( ?y ?w ?z )>> . ?y :p ?v",
+        "?x :p ?y . ?z rdf:reifies <<( ?x :p ?y )>>",
+        "?x ?w ?y ~ ?z {| :since ?v |}",
+        "?x :q ?y . << ?y ?w ?z >> :since ?v",
+        "?x :p ?y FILTER NOT EXISTS { ?x :p ?y ~ [] }",
+        "?x ?w ?y BIND(TRIPLE(?x, ?w, ?y) AS ?t) ?z rdf:reifies ?t",
+        "?z rdf:reifies ?t BIND(SUBJECT(?t) AS ?x) ?x :q ?y",
+        "GRAPH ?z { ?x :p ?y }",
+        "?x :p ?y GRAPH ?z { ?x ?w ?y }",
+        "?x :p ?y GRAPH :k { ?y :q ?z }",
+    ];
+    let mut rng = Rng(322);
+    let mut found = 0;
+    for round in 0..40 {
+        let mut lines = BTreeSet::new();
+        for i in 0..12 {
+            let (a, b) = (iri("a"), iri("b"));
+            let ends = ["_:a", "_:b", "_:c", &a, &b];
+            let (from, to) = (rng.pick(&ends), rng.pick(&ends));
+            let predicate = iri(rng.pick(&["p", "q"]));
+            let name = rng.pick(&["g", "h", "k"]);
+            let graph = iri(name);
+            lines.insert(format!("{from} {predicate} {to} {graph} .\n"));
+            for blank in [from, to].into_iter().filter(|t| t.starts_with("_:")) {
+                lines.insert(format!(
+                    "{blank} {} \"{} {name}\" {graph} .\n",
+                    iri("name"),
+                    &blank[2..]
+                ));
+            }
+            if i % 4 == 0 {
+                // An annotation, or a reifier of a triple that the graph may not have.
+                let of = rng.pick(&[to, from]);
+                lines.insert(format!(
+                    "_:r{i} {REIFIES} <<( {from} {predicate} {of} )>> {graph} .\n"
+                ));
+                lines.insert(format!("_:r{i} {} \"{i}\" {graph} .\n", iri("since")));
+            }
+        }
+        let doc: String = lines.into_iter().collect();
+        let s = parse(&doc, Format::NQuads);
+        for (clause, named) in [
+            ("FROM :g FROM :h", &[][..]),
+            ("FROM :h FROM :g FROM NAMED :g FROM NAMED :k", &["g", "k"]),
+        ] {
+            let mut written = String::new();
+            for line in nquads(&s) {
+                for graph in ["g", "h"] {
+                    if let Some(triple) = line.strip_suffix(&format!(" {} .\n", iri(graph))) {
+                        written += &format!("{} .\n", triple.replace("_:", &format!("_:{graph}")));
+                    }
+                }
+                if named
+                    .iter()
+                    .any(|g| line.ends_with(&format!(" {} .\n", iri(g))))
+                {
+                    written += &line;
+                }
+            }
+            let written = parse(&written, Format::NQuads);
+            for pattern in patterns {
+                let (ours, expected) = (run(&s, clause, pattern), run(&written, "", pattern));
+                assert!(
+                    ours.is_isomorphic(&expected, &Default::default()).unwrap(),
+                    "round {round}: {pattern} {clause}\n{doc}"
+                );
+                found += usize::from(!expected.is_empty());
+            }
+        }
+    }
+    assert!(found > 1_000, "{found}");
+}
+
+// ----- triple terms (SPARQL 1.2) -----
+
+/// A part of a pattern: a variable (one that begins with `_:` is a blank node of the query), a
+/// term or a triple term.
+#[derive(Clone, Debug)]
+enum Part {
+    Var(String),
+    Term(Term),
+    Triple(Box<[Part; 3]>),
+}
+
+type Binding = BTreeMap<String, Term>;
+
+impl Part {
+    fn text(&self) -> String {
+        match self {
+            Part::Var(v) if v.starts_with("_:") => v.clone(),
+            Part::Var(v) => format!("?{v}"),
+            Part::Term(t) => t.to_string(),
+            Part::Triple(t) => {
+                let [s, p, o] = t.each_ref().map(Part::text);
+                format!("<<( {s} {p} {o} )>>")
+            }
+        }
+    }
+
+    /// Whether this is `t` for some values of the variables without one in `row`, which get them.
+    fn unify(&self, t: &Term, row: &mut Binding) -> bool {
+        match (self, t) {
+            (Part::Var(v), t) => row.entry(v.clone()).or_insert_with(|| t.clone()) == t,
+            (Part::Term(x), t) => x == t,
+            (Part::Triple(of), Term::Triple(t)) => {
+                let terms = [
+                    t.subject().clone(),
+                    t.predicate().clone().into(),
+                    t.object().clone(),
+                ];
+                of.iter().zip(&terms).all(|(p, t)| p.unify(t, row))
+            }
+            (Part::Triple(_), _) => false,
+        }
+    }
+
+    /// `t` itself, or something that it matches. A variable stands for one of the terms in `of`
+    /// where possible, so that most patterns have a solution.
+    fn of(rng: &mut Rng, t: &Term, of: &mut Vec<Term>) -> Part {
+        let names = ["a", "b", "c", "d", "e", "f", "_:x", "_:y"];
+        match t {
+            Term::Triple(t) if rng.below(4) > 0 => {
+                Part::Triple(Box::new(Part::of_triple(rng, t, of)))
+            }
+            Term::Iri(_) | Term::Literal(_) if rng.below(2) == 0 => Part::Term(t.clone()),
+            _ if rng.below(8) == 0 => Part::Var(rng.pick(&names).into()),
+            _ => {
+                let i = of.iter().position(|x| x == t).unwrap_or(of.len());
+                if i == of.len() {
+                    of.push(t.clone());
+                }
+                Part::Var(names[i % names.len()].into())
+            }
+        }
+    }
+
+    fn of_triple(rng: &mut Rng, t: &Triple, of: &mut Vec<Term>) -> [Part; 3] {
+        let subject = Part::of(rng, t.subject(), of);
+        let predicate = Part::of_predicate(rng, t.predicate());
+        [subject, predicate, Part::of(rng, t.object(), of)]
+    }
+
+    /// (No blank node stands for a predicate.)
+    fn of_predicate(rng: &mut Rng, p: &rdf::Iri) -> Part {
+        if rng.below(2) == 0 {
+            Part::Term(p.clone().into())
+        } else {
+            Part::Var(rng.pick(&["a", "p", "q", "r"]).into())
+        }
+    }
+}
+
+/// The solutions of triple patterns in `triples` that extend `row`, by trying every triple for
+/// every pattern.
+fn search(patterns: &[[Part; 3]], triples: &[Triple], row: &Binding, out: &mut Vec<Binding>) {
+    let Some(([s, p, o], rest)) = patterns.split_first() else {
+        out.push(row.clone());
+        return;
+    };
+    for t in triples {
+        let mut row = row.clone();
+        if s.unify(t.subject(), &mut row)
+            && p.unify(&t.predicate().clone().into(), &mut row)
+            && o.unify(t.object(), &mut row)
+        {
+            search(rest, triples, &row, out);
+        }
+    }
+}
+
+/// Triples with triple terms in triple terms, reifiers of asserted and of other triples, and
+/// annotations, in two graphs.
+fn triples_about_triples(rng: &mut Rng) -> String {
+    fn object(rng: &mut Rng, depth: usize) -> String {
+        if depth > 0 && rng.below(3) == 0 {
+            return format!("<<( {} )>>", triple(rng, depth - 1));
+        }
+        let simple = ["<urn:a>", "<urn:b>", "_:x", "\"1\"", "\"x\"@en--ltr"];
+        rng.pick(&simple).into()
+    }
+    fn triple(rng: &mut Rng, depth: usize) -> String {
+        let subject = rng.pick(&["<urn:a>", "<urn:b>", "_:x", "_:y"]);
+        let predicate = rng.pick(&["<urn:p>", "<urn:q>"]);
+        format!("{subject} {predicate} {}", object(rng, depth))
+    }
+    let mut doc = String::new();
+    for i in 0..10 {
+        let g = rng.pick(&["", "", "<urn:g>"]);
+        let t = triple(rng, 2);
+        if rng.below(3) > 0 {
+            doc += &format!("{t} {g} .\n");
+        }
+        if rng.below(2) == 0 {
+            let r = [format!("_:r{i}"), "_:s".into(), "<urn:r>".into()][rng.below(3)].clone();
+            doc += &format!("{r} {REIFIES} <<( {t} )>> {g} .\n");
+            for _ in 0..rng.below(3) {
+                let p = rng.pick(&["<urn:p>", "<urn:since>"]);
+                doc += &format!("{r} {p} {} {g} .\n", object(rng, 1));
+            }
+        }
+    }
+    doc
+}
+
+/// Statements that some of `triples` match, each in one of the ways to write it, and the triple
+/// patterns that they stand for.
+fn random_statements(rng: &mut Rng, triples: &[Triple]) -> (String, Vec<[Part; 3]>) {
+    let reifies = Part::Term(Term::iri(rdf::RDF_REIFIES).unwrap());
+    let (mut text, mut patterns) = (String::new(), Vec::new());
+    let mut terms = Vec::new();
+    for i in 0..1 + rng.below(3) {
+        let t = &triples[rng.below(triples.len())];
+        let way = rng.below(5);
+        let reified = match t.object() {
+            Term::Triple(of) if t.predicate().as_str() == rdf::RDF_REIFIES && way > 0 => of,
+            _ => {
+                let of = Part::of_triple(rng, t, &mut terms);
+                let [s, p, o] = of.each_ref().map(Part::text);
+                text += &format!("{s} {p} {o} . ");
+                patterns.push(of);
+                continue;
+            }
+        };
+        let of = Part::of_triple(rng, reified, &mut terms);
+        let [s, p, o] = of.each_ref().map(Part::text);
+        // A reifier without a name is a blank node of the query.
+        let named = rng.below(2) == 0;
+        let (r, name) = if named {
+            let r = Part::of(rng, t.subject(), &mut terms);
+            let name = format!("~ {}", r.text());
+            (r, name)
+        } else {
+            (Part::Var(format!("_:r{i}")), String::new())
+        };
+        let others = triples
+            .iter()
+            .filter(|x| x.subject() == t.subject() && *x != t);
+        let others: Vec<&Triple> = others.collect();
+        let about = (!others.is_empty()).then(|| {
+            let x = others[rng.below(others.len())];
+            [
+                Part::of_predicate(rng, x.predicate()),
+                Part::of(rng, x.object(), &mut terms),
+            ]
+        });
+        let more = about
+            .as_ref()
+            .map(|[p, o]| format!("{} {}", p.text(), o.text()));
+        patterns.push([
+            r.clone(),
+            reifies.clone(),
+            Part::Triple(Box::new(of.clone())),
+        ]);
+        patterns.extend(about.map(|[p, o]| [r, p, o]));
+        if way < 3 {
+            let more = more.unwrap_or_default();
+            text += &format!("<< {s} {p} {o} {name} >> {more} . ");
+        } else {
+            patterns.push(of);
+            text += &match more {
+                Some(more) => format!("{s} {p} {o} {name} {{| {more} |}} . "),
+                None if named => format!("{s} {p} {o} {name} . "),
+                None => format!("{s} {p} {o} ~ . "),
+            };
+        }
+    }
+    (text, patterns)
+}
+
+#[test]
+fn patterns_match_triple_terms_like_a_search_through_all_triples() {
+    let mut rng = Rng(450);
+    let (mut queries, mut found) = (0, 0);
+    for round in 0..700 {
+        let doc = triples_about_triples(&mut rng);
+        let s = parse(&doc, Format::NQuads);
+        let graph = ["", "", "<urn:g>"][rng.below(3)];
+        let name = (!graph.is_empty()).then(|| Term::iri("urn:g").unwrap());
+        let dataset = rdf::to_dataset(&s).unwrap().into_quads();
+        let quads = dataset.into_iter().filter(|q| q.graph() == name.as_ref());
+        let triples = quads.map(|q| {
+            let (s, p, o) = (q.subject(), q.predicate(), q.object());
+            Triple::new(s.clone(), p.clone(), o.clone()).unwrap()
+        });
+        let triples: Vec<Triple> = triples.collect();
+        if triples.is_empty() {
+            continue;
+        }
+        let (mut text, patterns) = random_statements(&mut rng, &triples);
+        if !graph.is_empty() {
+            text = format!("GRAPH {graph} {{ {text} }}");
+        }
+        // Values for two of the variables: terms that a query can name.
+        let terms = triples.iter().map(|t| t.object());
+        let terms: Vec<&Term> = terms.filter(|t| !t.to_string().contains("_:")).collect();
+        let values: Vec<Binding> = (0..3)
+            .map(|_| {
+                let mut row = Binding::new();
+                for v in ["a", "b"] {
+                    if !terms.is_empty() && rng.below(3) > 0 {
+                        row.insert(v.into(), terms[rng.below(terms.len())].clone());
+                    }
+                }
+                row
+            })
+            .collect();
+        let cell = |row: &Binding, v: &str| row.get(v).map_or("UNDEF".into(), Term::to_string);
+        let rows = values
+            .iter()
+            .map(|r| format!("({} {}) ", cell(r, "a"), cell(r, "b")));
+        let rows = format!("VALUES (?a ?b) {{ {}}}", rows.collect::<String>());
+
+        for (query, optional, exists) in [
+            (text.clone(), false, false),
+            (format!("{rows} OPTIONAL {{ {text} }}"), true, false),
+            (format!("{rows} FILTER EXISTS {{ {text} }}"), false, true),
+        ] {
+            let starts = if optional || exists {
+                values.clone()
+            } else {
+                vec![Binding::new()]
+            };
+            let mut expected = Vec::new();
+            for start in starts {
+                let mut matches = Vec::new();
+                search(&patterns, &triples, &start, &mut matches);
+                if exists && !matches.is_empty() || optional && matches.is_empty() {
+                    matches = vec![start];
+                }
+                expected.extend(matches);
+            }
+            for row in &mut expected {
+                row.retain(|v, _| !v.starts_with("_:"));
+            }
+            expected.sort();
+            let query = format!("SELECT * {{ {query} }}");
+            let r = sparql::query(&s, &query, &QueryOptions::default());
+            let r = r.unwrap_or_else(|e| panic!("{query}: {e}"));
+            let r = r.solutions().unwrap();
+            let solution = |row: &Vec<Option<Term>>| -> Binding {
+                let cells = r.variables().iter().zip(row);
+                cells
+                    .filter_map(|(v, t)| Some((v.clone(), t.clone()?)))
+                    .collect()
+            };
+            let mut got: Vec<Binding> = r.rows().iter().map(solution).collect();
+            got.sort();
+            assert_eq!(got, expected, "round {round}: {query}\n{doc}");
+            queries += 1;
+            found += usize::from(!optional && !expected.is_empty());
+        }
+    }
+    assert!(queries > 1_800 && found > 500, "{found} of {queries}");
+}
+
+#[test]
+fn shorthands_are_the_triples_they_stand_for() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :alice :age 34 {| :source :census ; :year 2020 |} ~ :r1 {| :source :guess |} .
+         :bob :age 27 . << :bob :age 28 ~ :r2 >> :source :guess .
+         :r3 :says <<( :bob :knows <<( :alice :age 34 )>> )>> .
+         :x a :T {| :source :census |} .",
+        Format::Turtle,
+    );
+    let prologue = "PREFIX : <http://example.org/>
+                    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+    for (short, long, solutions) in [
+        // Reified triples (section 4.2.4 of SPARQL 1.2) as subjects, as objects and alone.
+        (
+            "<< ?who :age ?age >> :source ?source",
+            "_:r rdf:reifies <<( ?who :age ?age )>> . _:r :source ?source",
+            3,
+        ),
+        (
+            "<< ?who :age ?age ~ ?r >> :source :guess",
+            "?r rdf:reifies <<( ?who :age ?age )>> . ?r :source :guess",
+            2,
+        ),
+        (
+            "<< ?who :age ?age ~ :r2 >>",
+            ":r2 rdf:reifies <<( ?who :age ?age )>>",
+            1,
+        ),
+        (
+            "<< ?who a ?c >> .",
+            "[] rdf:reifies <<( ?who rdf:type ?c )>>",
+            1,
+        ),
+        // Annotations: on a triple that must hold, unlike that of :r2.
+        (
+            "?who :age ?age {| :source ?source |}",
+            "?who :age ?age . _:r rdf:reifies <<( ?who :age ?age )>> . _:r :source ?source",
+            2,
+        ),
+        (
+            "?who :age ?age ~ ?r",
+            "?who :age ?age . ?r rdf:reifies <<( ?who :age ?age )>>",
+            2,
+        ),
+        (
+            "?who :age ?age {| :source ?x |} {| :source ?y |}",
+            "?who :age ?age . _:r rdf:reifies <<( ?who :age ?age )>> . _:r :source ?x .
+             _:s rdf:reifies <<( ?who :age ?age )>> . _:s :source ?y",
+            4,
+        ),
+        (
+            "?who :age ?age ~ ?r {| :source ?x |} ~ :r1 {| :source ?y |}",
+            "?who :age ?age . ?r rdf:reifies <<( ?who :age ?age )>> . ?r :source ?x .
+             :r1 rdf:reifies <<( ?who :age ?age )>> . :r1 :source ?y",
+            2,
+        ),
+        (
+            ":alice :age ?age ~ ?r ~ {| :year ?y |}",
+            ":alice :age ?age . ?r rdf:reifies <<( :alice :age ?age )>> .
+             _:s rdf:reifies <<( :alice :age ?age )>> . _:s :year ?y",
+            2,
+        ),
+        (
+            "?x a :T {| :source ?y |} , ?c",
+            "?x a :T . _:r rdf:reifies <<( ?x a :T )>> . _:r :source ?y . ?x a ?c",
+            1,
+        ),
+        // A path as the predicate of an annotation, and triple terms in triple terms.
+        (
+            "?who :age ?age {| (:source|:year) ?y |}",
+            "?who :age ?age . ?r rdf:reifies <<( ?who :age ?age )>> . ?r (:source|:year) ?y",
+            3,
+        ),
+        (
+            "?r :says <<( ?who ?knows <<( ?a ?p ?age )>> )>>",
+            "?r :says ?t FILTER(isTRIPLE(?t)) BIND(SUBJECT(?t) AS ?who)
+             BIND(PREDICATE(?t) AS ?knows) BIND(OBJECT(?t) AS ?o) BIND(SUBJECT(?o) AS ?a)
+             BIND(PREDICATE(?o) AS ?p) BIND(OBJECT(?o) AS ?age) FILTER(BOUND(?age))",
+            1,
+        ),
+    ] {
+        let rows = |pattern: &str| -> Vec<Vec<String>> {
+            let q = format!("{prologue} SELECT * {{ {pattern} }}");
+            let r = sparql::query(&s, &q, &QueryOptions::default());
+            let r = r.unwrap_or_else(|e| panic!("{q}: {e}"));
+            let r = r.solutions().unwrap();
+            let mut names: Vec<&String> = r.variables().iter().collect();
+            names.retain(|v| short.contains(&format!("?{v}")));
+            names.sort();
+            let cell = |i, v: &str| r.get(i, v).map_or("-".into(), Term::to_string);
+            let row = |i| {
+                names
+                    .iter()
+                    .map(|v| format!("{v}={}", cell(i, v)))
+                    .collect()
+            };
+            let mut rows: Vec<Vec<String>> = (0..r.len()).map(row).collect();
+            rows.sort();
+            rows
+        };
+        let got = rows(short);
+        assert_eq!(got, rows(long), "{short}");
+        assert_eq!(got.len(), solutions, "{short}: {got:?}");
+    }
+    // A subject that no triple can have makes a pattern without solutions, not an error.
+    for pattern in [
+        "<<( :bob :age 27 )>> ?p ?o",
+        "<<( ?s ?p ?o )>> ?q ?z",
+        "27 ?p ?o",
+        "?r rdf:reifies <<( 27 ?p ?o )>>",
+    ] {
+        let q = format!("{prologue} ASK {{ {pattern} }}");
+        let r = sparql::query(&s, &q, &QueryOptions::default());
+        let r = r.unwrap_or_else(|e| panic!("{q}: {e}"));
+        assert_eq!(r.boolean(), Some(false), "{pattern}");
+    }
+}
+
+#[test]
+fn paths_end_at_triple_terms() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :r :says <<( :a :b 1 )>> . :s :denies <<( :a :b 2 )>> . :x :p :y .",
+        Format::Turtle,
+    );
+    for (pattern, solutions) in [
+        // An alternative is a union, whose triple terms are matched after it.
+        ("?r (:says|:denies) <<( ?a ?b ?c )>>", 2),
+        (
+            "?r :says <<( ?a :b ?c )>> ; (:says|:denies) <<( :a ?b ?c )>>",
+            1,
+        ),
+        ("?r !:p <<( ?a ?b ?c )>>", 2),
+        // :r and the two terms themselves.
+        ("?r :says? <<( ?a ?b ?c )>>", 3),
+        ("?r :says* <<( :a :b 2 )>>", 1),
+        // A path of length zero leads from a term to itself, whether the data has it or not, also
+        // if the values of its parts come first.
+        ("<<( :x :b 3 )>> :says? <<( ?a ?b ?c )>>", 1),
+        ("?a :p :y . <<( :x :b 3 )>> :says? <<( ?a ?b ?c )>>", 1),
+        (
+            "VALUES (?a ?b ?c) { (:x :b 3) (:x :b 4) } <<( :x :b 3 )>> :says? <<( ?a ?b ?c )>>",
+            1,
+        ),
+    ] {
+        let q = format!("PREFIX : <http://example.org/> SELECT * {{ {pattern} }}");
+        let rows = select(&s, &q);
+        assert_eq!(rows.len(), solutions, "{pattern}: {rows:?}");
+    }
+}
+
+#[test]
+fn functions_take_triple_terms_and_base_directions() {
+    let s = parse("", Format::Turtle);
+    for (expression, expected) in [
+        // $t is a triple term, $n(x) one with the object x.
+        ("$t", "<<( <urn:s> <urn:p> \"o\" )>>"),
+        (
+            "<<( <urn:s> <urn:p> 'o' )>>",
+            "<<( <urn:s> <urn:p> \"o\" )>>",
+        ),
+        ("SUBJECT($t)", "<urn:s>"),
+        ("PREDICATE($t)", "<urn:p>"),
+        ("OBJECT($t)", "\"o\""),
+        ("OBJECT(OBJECT($n($t)))", "\"o\""),
+        ("isBLANK(SUBJECT(TRIPLE(BNODE(), <urn:p>, $t)))", "true"),
+        ("sameTerm($t, <<( <urn:s> <urn:p> 'o' )>>)", "true"),
+        ("isTRIPLE($t)", "true"),
+        ("isTRIPLE('<<( <urn:s> <urn:p> 1 )>>')", "false"),
+        ("isTRIPLE(<urn:s>)", "false"),
+        ("isTRIPLE(?none)", "-"),
+        (
+            "isIRI($t) || isBLANK($t) || isLITERAL($t) || isNUMERIC($t)",
+            "false",
+        ),
+        // The subject is an IRI or a blank node, the predicate an IRI; otherwise it is an error.
+        ("TRIPLE('s', <urn:p>, 'o')", "-"),
+        ("TRIPLE($t, <urn:p>, 'o')", "-"),
+        ("TRIPLE(<urn:s>, 'p', 'o')", "-"),
+        ("TRIPLE(<urn:s>, BNODE(), 'o')", "-"),
+        ("TRIPLE(<urn:s>, <urn:p>, ?none)", "-"),
+        ("<<( <urn:s> ?none 'o' )>>", "-"),
+        ("SUBJECT(<urn:s>)", "-"),
+        ("PREDICATE('p')", "-"),
+        ("OBJECT(BNODE())", "-"),
+        ("STR($t)", "-"),
+        ("!$t", "-"),
+        // `=` compares part by part; what cannot be compared matters if the rest is equal.
+        ("$n(1) = $n(1.0)", "true"),
+        ("$n(1) != $n(2)", "true"),
+        ("$n($n(1)) = $n($n(1.0))", "true"),
+        ("$n(1) = $n('1')", "false"),
+        ("$n('1'^^<urn:d>) = $n('2'^^<urn:d>)", "-"),
+        ("$n('1'^^<urn:d>) = $n('1'^^<urn:d>)", "true"),
+        (
+            "TRIPLE(<urn:x>, <urn:p>, '1'^^<urn:d>) = $n('2'^^<urn:d>)",
+            "false",
+        ),
+        ("$n(0e0/0) = $n(0e0/0)", "false"),
+        ("sameTerm($n(0e0/0), $n(0e0/0))", "true"),
+        ("$t = 'o'", "false"),
+        ("$t = <urn:s>", "false"),
+        ("$t IN (1, <urn:s>, $t)", "true"),
+        ("$t < $t", "-"),
+        // Base directions.
+        ("LANG('abc'@en--ltr)", "\"en\""),
+        ("LANGDIR('abc'@en--rtl)", "\"rtl\""),
+        ("LANGDIR('abc'@en)", "\"\""),
+        ("LANGDIR(1)", "\"\""),
+        ("LANGDIR(<urn:s>)", "-"),
+        ("LANGDIR($t)", "-"),
+        (
+            "hasLANG('abc'@en--ltr) && hasLANG('abc'@en) && hasLANGDIR('abc'@en--ltr)",
+            "true",
+        ),
+        (
+            "hasLANG('abc') || hasLANG(<urn:s>) || hasLANGDIR('abc'@en) || hasLANGDIR(1)",
+            "false",
+        ),
+        ("STRLANGDIR('abc', 'en', 'ltr')", "\"abc\"@en--ltr"),
+        ("STRLANGDIR('abc', 'en', 'LTR')", "-"),
+        ("STRLANGDIR('abc', 'en', '')", "-"),
+        ("STRLANGDIR('abc', '', 'ltr')", "-"),
+        ("STRLANGDIR('abc'@en, 'en', 'ltr')", "-"),
+        ("STRLANGDIR(123, 'en', 'ltr')", "-"),
+        ("sameTerm('abc'@EN--ltr, 'abc'@en--ltr)", "true"),
+        ("'abc'@en--ltr = 'abc'@en--ltr", "true"),
+        ("sameTerm('abc'@en--ltr, 'abc'@en--rtl)", "false"),
+        ("STR('abc'@en--ltr)", "\"abc\""),
+        (
+            "DATATYPE('abc'@en--ltr)",
+            "<http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>",
+        ),
+        ("SUBSTR('foobar'@en--ltr, 4)", "\"bar\"@en--ltr"),
+        ("CONCAT('foo'@en--ltr, 'bar'@en--ltr)", "\"foobar\"@en--ltr"),
+        ("CONCAT('foo'@en--ltr, 'bar'@en)", "\"foobar\""),
+        ("CONTAINS('abc'@en--ltr, 'b')", "true"),
+        ("CONTAINS('abc'@en--ltr, 'b'@en)", "-"),
+        // No range matches the empty tag, and the empty range no tag.
+        ("langMatches('en-GB', 'EN')", "true"),
+        ("langMatches('en', '')", "false"),
+        ("langMatches('', '')", "false"),
+        ("langMatches(LANG('abc'), '*')", "false"),
+        // Any number of `!`.
+        ("!!'x'", "true"),
+        ("!!!0", "true"),
+        ("!!!!0", "false"),
+        ("!!?none", "-"),
+    ] {
+        let t = "TRIPLE(<urn:s>, <urn:p>, 'o')";
+        let expression = expression.replace("$t", t);
+        let expression = expression.replace("$n(", "TRIPLE(<urn:s>, <urn:p>, ");
+        let expected = match expected {
+            "true" | "false" => format!("\"{expected}\"^^<boolean>"),
+            other => other.into(),
+        };
+        assert_eq!(value(&s, &expression), expected, "{expression}");
+    }
+    // A term that no snapshot can hold is an error of the query, not one of the expression, which
+    // `COALESCE` or an unbound variable would hide.
+    let nested = |n: usize| {
+        let bind = |i| format!("BIND(TRIPLE(<urn:s>, <urn:p>, ?t{}) AS ?t{i})", i - 1);
+        let binds: String = (1..=n).map(bind).collect();
+        format!("SELECT ?t{n} {{ VALUES ?t0 {{ 1 }} {binds} }}")
+    };
+    let deepest = &select(&s, &nested(64))[0][0];
+    assert_eq!(deepest.matches("<<(").count(), 64);
+    let r = sparql::query(&s, &nested(65), &QueryOptions::default());
+    assert!(matches!(r, Err(Error::LimitExceeded(_))), "{r:?}");
+}
+
+#[test]
+fn triple_terms_are_ordered_by_their_parts() {
+    // From the first to the last: by the subject, the predicate, then the object, each as if it
+    // were alone.
+    let ordered = [
+        "<urn:z>",
+        "'z'",
+        "<<( _:b <urn:p> 1 )>>",
+        "<<( <urn:s> <urn:a> 9 )>>",
+        "<<( <urn:s> <urn:p> <urn:o> )>>",
+        "<<( <urn:s> <urn:p> 9 )>>",
+        "<<( <urn:s> <urn:p> 10.0 )>>",
+        "<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> 9 )>> )>>",
+        "<<( <urn:s> <urn:p> <<( <urn:s> <urn:p> 10 )>> )>>",
+        "<<( <urn:s1> <urn:p> 1 )>>",
+    ];
+    let mut doc = String::new();
+    for (i, t) in ordered.iter().enumerate().rev() {
+        doc += &format!("<urn:x{i}> <urn:v> {t} .\n");
+    }
+    let s = parse(&doc, Format::Turtle);
+    let subjects = |order: &str| -> Vec<String> {
+        let q = format!("SELECT ?x {{ ?x <urn:v> ?v }} ORDER BY {order}(?v)");
+        select(&s, &q).concat()
+    };
+    let mut expected: Vec<String> = (0..ordered.len()).map(|i| format!("<urn:x{i}>")).collect();
+    assert_eq!(subjects("ASC"), expected);
+    expected.reverse();
+    assert_eq!(subjects("DESC"), expected);
+    let q = "SELECT ?x { { SELECT (MAX(?w) AS ?v) { ?y <urn:v> ?w } } ?x <urn:v> ?v }";
+    assert_eq!(select(&s, q), [["<urn:x9>"]]);
+}
+
+#[test]
+fn templates_make_triple_terms() {
+    let prologue = "PREFIX : <http://example.org/>
+                    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :a :p :b {| :since 1 |} . :a :p 2 . :c :q [ :p 3 ] .",
+        Format::Turtle,
+    );
+    for (query, expected) in [
+        (
+            "CONSTRUCT { << ?s ?p ?o >> :from :here } WHERE { ?s ?p ?o FILTER(isIRI(?s)) }",
+            "<< :a :p :b >> :from :here . << :a :p 2 >> :from :here .
+             << :c :q _:x >> :from :here .",
+        ),
+        (
+            "CONSTRUCT { ?s ?p ?o ~ ?r {| :year ?y |} } WHERE { ?s ?p ?o ~ ?r {| :since ?y |} }",
+            ":a :p :b {| :year 1 |} .",
+        ),
+        // The blank nodes of a template are new in every solution, also in triple terms.
+        (
+            "CONSTRUCT { _:x :says <<( _:x :p ?o )>> } WHERE { :a :p ?o }",
+            "_:1 :says <<( _:1 :p :b )>> . _:2 :says <<( _:2 :p 2 )>> .",
+        ),
+        // What is no triple term leaves out the triple that it is in, and only that one.
+        (
+            "CONSTRUCT { :x :says <<( ?o :p ?s )>> , <<( ?s ?o ?s )>> , <<( ?s :p ?none )>> , ?s }
+             WHERE { ?s :p ?o FILTER(isIRI(?s)) }",
+            ":x :says <<( :b :p :a )>> , <<( :a :b :a )>> , :a .",
+        ),
+        // The short form is the long one, and its blank nodes are new ones too.
+        (
+            "CONSTRUCT WHERE { ?s ?p ?o {| ?q ?z |} }",
+            ":a :p :b {| :since 1 |} . :a :p :b ~ _:other .",
+        ),
+        (
+            "CONSTRUCT WHERE { :c :q _:x . _:x :p ?o }",
+            ":c :q [ :p 3 ] .",
+        ),
+        (
+            "CONSTRUCT WHERE { ?s ?p [] }",
+            ":a :p [] , [] . :c :q [] . [] :p [] . [] :since [] ; rdf:reifies [] .",
+        ),
+    ] {
+        let q = format!("{prologue} {query}");
+        let r = sparql::query(&s, &q, &QueryOptions::default());
+        let got = r.unwrap_or_else(|e| panic!("{q}: {e}"));
+        let got = got.to_dataset().unwrap();
+        let expected = format!("{prologue} {expected}");
+        let expected = rdf::parse_dataset(&expected, Format::Turtle, None).unwrap();
+        assert!(
+            got.is_isomorphic(&expected, &Default::default()).unwrap(),
+            "{query}\n{}",
+            got.to_nquads()
+        );
+    }
+    // A template cannot make a term that no snapshot can hold.
+    let deep = "<<( <urn:s> <urn:p> ".repeat(64) + "1" + &" )>>".repeat(64);
+    let s = parse(&format!("<urn:a> <urn:b> {deep} ."), Format::Turtle);
+    let q = "CONSTRUCT { ?s ?p <<( ?s ?p ?o )>> } WHERE { ?s ?p ?o }";
+    let r = sparql::query(&s, q, &QueryOptions::default());
+    assert!(matches!(r, Err(Error::LimitExceeded(_))), "{r:?}");
+}
+
+#[test]
+fn errors_in_triple_terms_have_a_position() {
+    // (`§` marks where the error is reported.)
+    for (text, cause) in [
+        ("ASK { ?s ?p ?o ~ ?r §?q }", "expected '.'"),
+        ("ASK { ?s ?p ?o §?q ?r ?z }", "expected '.'"),
+        ("ASK { << ?s ?p ?o §; >> }", "expected '>>'"),
+        ("ASK { ?s <urn:p>/<urn:q> ?o §{| <urn:r> 1 |} }", "path"),
+        ("ASK { ?s <urn:p>* ?o §~ <urn:r> }", "path"),
+        ("ASK { ?s ?p ?o {| §|} }", "expected"),
+        ("ASK { ?s ?p <<( ?s §[] ?o )>> }", "expected"),
+        ("ASK { ?s ?p <<( ?s ?p §<< ?s ?p ?o >> )>> }", "expected"),
+        ("ASK { << ?s ?p §[ ?p ?o ] >> }", "expected"),
+        ("ASK { VALUES ?t { <<( §?s <urn:p> 1 )>> } }", "expected"),
+        (
+            "ASK { VALUES ?t { <<( <urn:s> <urn:p> §_:b )>> } }",
+            "expected",
+        ),
+        ("ASK { BIND(<<( §_:b ?p ?o )>> AS ?t) }", "expected"),
+        ("ASK { BIND(§<< ?s ?p ?o >> AS ?t) }", "expected"),
+        ("VERSION §\"1.3\" ASK {}", "version"),
+        ("VERSION §\"\"\"1.2\"\"\" ASK {}", "version"),
+        ("ASK { ?s ?p 'x'§@en--up }", "direction"),
+        ("ASK { ?s ?p §\u{2192} }", "unexpected character"),
+        ("ASK { ?s ?p <<( ?s ?p ?o §)}", "expected ')>>'"),
+        // An update cannot delete what a new blank node reifies: no such triple is there.
+        (
+            "DELETE { ?s ?p ?o §{| ?q ?z |} } WHERE { ?s ?p ?o }",
+            "~ ?r",
+        ),
+        ("DELETE DATA { §<< <urn:s> <urn:p> 1 >> <urn:q> 2 }", "~ ?r"),
+        ("DELETE WHERE { ?s ?p ?o §~ }", "~ ?r"),
+        (
+            "INSERT DATA { <urn:s> <urn:p> <<( <urn:s> <urn:p> §?o )>> }",
+            "variable",
+        ),
+    ] {
+        let at = text.find('§').unwrap();
+        let marked = text.replace('§', "");
+        let update = ["DELETE", "INSERT"].iter().any(|k| text.starts_with(k));
+        let r = if update {
+            Update::parse(&marked, None).map(|_| ())
+        } else {
+            Query::parse(&marked, None).map(|_| ())
+        };
+        match r {
+            Err(Error::QuerySyntax { message, position }) => {
+                assert_eq!(position, at, "{text}: {message}");
+                assert!(message.contains(cause), "{text}: {message}");
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    for text in [
+        "VERSION '1.2-basic' PREFIX : <urn:> VERSION \"1.1\" ASK {}",
+        "ASK { ?s ?p ?o~?r{|?q ?z|}~<urn:r>. ?r?p<<(?s?p?o)>> }",
+        "ASK { <<?s ?p 1>>?q<<<urn:s><urn:p><urn:o>>> }",
+        // Where an operator can stand, `<<` is `<` before an IRI, as in SPARQL 1.1.
+        "ASK { ?s ?p ?o FILTER(?o<<http://www.w3.org/2001/XMLSchema#integer>('5')) }",
+        "ASK { ?s ?p ?o FILTER(?o=<<(<urn:s> <urn:p> 1)>>) }",
+    ] {
+        let r = Query::parse(text, None);
+        assert!(r.is_ok(), "{text}: {r:?}");
+    }
+    // Triple terms nest as deep as in RDF.
+    let nested =
+        |n: usize, inner: &str| "<<( <urn:s> <urn:p> ".repeat(n) + inner + &" )>>".repeat(n);
+    for inner in ["1", "?x"] {
+        let r = Query::parse(&format!("ASK {{ ?s ?p {} }}", nested(64, inner)), None);
+        assert!(r.is_ok(), "{r:?}");
+        for text in [
+            format!("ASK {{ ?s ?p {} }}", nested(65, inner)),
+            format!("ASK {{ ?s ?p {} ~ ?r }}", nested(64, inner)),
+            format!("ASK {{ << ?s ?p {} >> }}", nested(64, inner)),
+        ] {
+            match Query::parse(&text, None) {
+                Err(Error::QuerySyntax { message, .. }) => {
+                    assert!(message.contains("64 levels"), "{message}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn no_text_stops_the_parser() {
+    let fragments = [
+        "ASK",
+        "SELECT",
+        "*",
+        "{",
+        "}",
+        "(",
+        ")",
+        "[",
+        "]",
+        "<<",
+        ">>",
+        "<<(",
+        ")>>",
+        "{|",
+        "|}",
+        "~",
+        "<urn:a>",
+        "?x",
+        "$",
+        "?",
+        "_:b",
+        "_:",
+        "a",
+        "a:b",
+        ":",
+        "'x'",
+        "\"",
+        "'''",
+        "\\",
+        "@en",
+        "@en--ltr",
+        "@",
+        "--",
+        "^",
+        "^^",
+        "1",
+        "1.",
+        "1e",
+        ".",
+        ",",
+        ";",
+        "|",
+        "||",
+        "&",
+        "&&",
+        "=",
+        "!",
+        "<",
+        ">",
+        "<=",
+        "+",
+        "-",
+        "/",
+        "%",
+        "#",
+        "\n",
+        "WHERE",
+        "FILTER",
+        "BIND",
+        "AS",
+        "INSERT",
+        "DATA",
+        "DELETE",
+        "VALUES",
+        "VERSION",
+        "é",
+        "→",
+        "\u{1F600}",
+        "\u{0}",
+        "\\u0041",
+        "\\uD800",
+    ];
+    let mut rng = Rng(12);
+    for _ in 0..20_000 {
+        let starts = ["", "ASK { ", "ASK { ?s ?p ", "INSERT DATA { ", "SELECT ("];
+        let mut text = String::from(rng.pick(&starts));
+        for _ in 0..rng.below(12) {
+            text += rng.pick(&fragments);
+            text += rng.pick(&["", " "]);
+        }
+        for position in [
+            Query::parse(&text, None).err(),
+            Update::parse(&text, None).err(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match position {
+                Error::QuerySyntax { position, .. } => {
+                    assert!(text.is_char_boundary(position), "{text:?}");
+                }
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn solutions_are_multisets_and_paths_follow_the_spec() {
     let s = parse(
         "PREFIX : <http://example.org/>
@@ -275,6 +1401,38 @@ fn solutions_are_multisets_and_paths_follow_the_spec() {
         ),
         [["<http://nowhere/>"]]
     );
+    // Whatever else binds the other end, or if EXISTS puts the constant there. A path between
+    // two variables matches only nodes of the graph to themselves.
+    let kept = |pattern: &str| {
+        let q = format!("PREFIX : <http://example.org/> SELECT * {{ {pattern} }}");
+        select(&s, &q).len()
+    };
+    for (path, values, solutions) in [
+        ("<urn:z> :p* ?x", "<urn:z>", 1),
+        ("<urn:z> :p? ?x", "<urn:z>", 1),
+        ("?x :p* <urn:z>", "<urn:z>", 1),
+        ("?x :p? <urn:z>", "<urn:z>", 1),
+        ("<urn:z> (:p|:q)* ?x", "<urn:z> :a UNDEF", 2),
+        ("7 (:p/:q)* ?x", "7", 1),
+        ("?x :p* ?x", "<urn:z> :a", 1),
+        ("?x :p* ?y", "<urn:z>", 0),
+        ("?y :p? ?x", "<urn:z> :a", 2),
+        // One step at least: the sequence meets in a variable, which <urn:z> is not a value of.
+        ("<urn:z> (:p?/:q?)+ ?x", "<urn:z>", 0),
+        ("?x (:p?/:q?/:r?)+ <urn:z>", "<urn:z>", 0),
+        ("<urn:z> (:p?/:q?)* ?x", "<urn:z>", 1),
+        (":a (:p?/:q?)+ ?x", ":a :d", 2),
+    ] {
+        let values = format!("VALUES ?x {{ {values} }}");
+        assert_eq!(kept(&format!("{values} {path}")), solutions, "{path}");
+        assert_eq!(kept(&format!("{path} {values}")), solutions, "{path}");
+        assert_eq!(kept(&format!("{{ {path} }} {values}")), solutions, "{path}");
+    }
+    let missing = "VALUES ?x { <urn:z> } FILTER EXISTS";
+    assert_eq!(kept(&format!("{missing} {{ ?x :p* ?y }}")), 1);
+    assert_eq!(kept(&format!("{missing} {{ ?y :p? ?x }}")), 1);
+    assert_eq!(kept(&format!("{missing} {{ ?x :p+ ?y }}")), 0);
+    assert_eq!(kept(&format!("{missing} {{ ?x (:p?/:q?)+ ?y }}")), 0);
     // Negated property sets, forward and inverse.
     assert_eq!(
         select(
@@ -290,6 +1448,34 @@ fn solutions_are_multisets_and_paths_follow_the_spec() {
         ),
         [["<http://example.org/d>"]]
     );
+    // They are sets: one solution per pair, however many predicates link it. An alternative is a
+    // union, also between the forward and the inverse predicates.
+    let s = parse(
+        "PREFIX : <http://example.org/> :a :p :b ; :q :b , :c ; :r :c . :b :p :a . :a :p :a .
+         :g { :a :p :b ; :q :b }",
+        Format::TriG,
+    );
+    let count = |pattern: &str| {
+        let q = format!("PREFIX : <http://example.org/> SELECT * {{ {pattern} }}");
+        select(&s, &q).len()
+    };
+    for (pattern, solutions) in [
+        (":a !:z :b", 1),
+        (":a !() ?x", 3),
+        ("?x !(:z|:q) ?y", 4),
+        ("?x !:p :c", 1),
+        (":b !^:z ?x", 1),
+        ("?x !^:z ?y", 4),
+        (":a !(:z|^:z) :b", 2),
+        (":a !(:z|^:z) :a", 2),
+        (":a (:p|:q) :b", 2),
+        (":a (!:z)+ ?x", 3),
+        (":c (!^:z)/(!:r) ?x", 3),
+        ("GRAPH ?g { ?x !:z ?y }", 1),
+        (":a !:p ?x . ?x !:p ?y", 0),
+    ] {
+        assert_eq!(count(pattern), solutions, "{pattern}");
+    }
     // Cycles terminate.
     assert_eq!(
         select(
@@ -297,7 +1483,7 @@ fn solutions_are_multisets_and_paths_follow_the_spec() {
             "PREFIX : <http://example.org/> SELECT ?x { :a (:p|:q)* ?x }"
         )
         .len(),
-        4
+        3
     );
 }
 
@@ -319,6 +1505,11 @@ fn options_bindings_seed_and_now() {
         r.solutions().unwrap().get(0, "s").unwrap().to_string(),
         "<http://example.org/a>"
     );
+    options
+        .bindings
+        .push(("?o".into(), Term::from(rdf::Literal::string("1"))));
+    let e = sparql::query(&s, "ASK {}", &options).unwrap_err();
+    assert!(e.to_string().contains("?o is bound twice"), "{e}");
     // RAND, UUID and STRUUID are deterministic sequences of the seed.
     let q = "SELECT (RAND() AS ?r) (STRUUID() AS ?u) {}";
     let run = |seed: u64| {
@@ -368,6 +1559,17 @@ fn errors_name_their_cause() {
     }
     assert!(q("SELECT * { SERVICE <http://example.org/sparql> { ?s ?p ?o } }").is_err());
     assert!(q("SELECT * { SERVICE SILENT <http://example.org/sparql> { ?s ?p ?o } }").is_ok());
+    // Also where no solution gets to it.
+    for text in [
+        "SELECT * { ?s <http://example.org/none> ?o SERVICE ?s { ?s ?p ?x } }",
+        "ASK { ?s ?p ?o FILTER NOT EXISTS { SERVICE ?s { ?s ?p ?x } } }",
+        "SELECT * { SERVICE ?s { ?s ?p ?x } } LIMIT 0",
+    ] {
+        match q(text) {
+            Err(Error::InvalidArgument(m)) => assert!(m.contains("SERVICE ?s"), "{m}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
     let limited = QueryOptions {
         max_solutions: Some(10),
         ..Default::default()
@@ -404,6 +1606,778 @@ fn errors_name_their_cause() {
         )
         .is_ok()
     );
+}
+
+/// Runs `f` on a thread with the stack of a WebAssembly instance, 1 MiB. A build without
+/// optimizations, whose stack frames are several times larger, must do with it too.
+fn on_a_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Texts that nest one construct: what comes before, what opens a level, the innermost part,
+/// what closes a level and what comes after; the levels before the repeated part, and those
+/// that one repetition adds.
+const NESTED: &[(&str, &str, &str, &str, &str, usize, usize)] = &[
+    ("SELECT * ", "{", "", "}", "", 0, 1),
+    ("SELECT * { ", "{ ", "", " } UNION {}", " }", 1, 1),
+    ("SELECT * { ", "OPTIONAL { ", "", " }", " }", 1, 1),
+    ("SELECT * { ", "MINUS { ", "", " }", " }", 1, 1),
+    ("SELECT * { ", "GRAPH ?g { ", "", " }", " }", 1, 1),
+    (
+        "SELECT * { ",
+        "{ SELECT ?x { ",
+        "VALUES ?x { 1 }",
+        " } }",
+        " }",
+        1,
+        2,
+    ),
+    (
+        "SELECT * { ",
+        "{ SELECT DISTINCT ?x { ",
+        "VALUES ?x { 1 }",
+        " } GROUP BY ?x HAVING (COUNT(*) > 0) ORDER BY SUM(?x) LIMIT 1 }",
+        " }",
+        1,
+        2,
+    ),
+    ("SELECT * { ", "FILTER EXISTS { ", "", " }", " }", 1, 1),
+    (
+        "SELECT * { ",
+        "FILTER(true && NOT EXISTS { ",
+        "",
+        " })",
+        " }",
+        1,
+        2,
+    ),
+    ("SELECT (", "(", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "!(", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "1 - 2 * (", "1", ")", " AS ?x) {}", 0, 1),
+    (
+        "SELECT (",
+        "true && 1 = 1 + (false || ",
+        "1",
+        ")",
+        " AS ?x) {}",
+        0,
+        1,
+    ),
+    ("SELECT (", "STR(", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "COALESCE(?u, ", "1", ")", " AS ?x) {}", 0, 1),
+    ("SELECT (", "IF(true, ", "1", ", 0)", " AS ?x) {}", 0, 1),
+    ("SELECT (", "1 IN (", "1", ")", " AS ?x) {}", 0, 1),
+    (
+        "SELECT (",
+        "<http://www.w3.org/2001/XMLSchema#string>(",
+        "1",
+        ")",
+        " AS ?x) {}",
+        0,
+        1,
+    ),
+    (
+        "ASK { <http://ex/a> ",
+        "(",
+        "<http://ex/p>",
+        ")",
+        " ?x }",
+        1,
+        1,
+    ),
+    (
+        "ASK { ?x ",
+        "^(<http://ex/q>?/",
+        "<http://ex/p>",
+        ")*",
+        " ?y }",
+        1,
+        1,
+    ),
+    (
+        "ASK { ?x ",
+        "(!<http://ex/q>|",
+        "<http://ex/p>",
+        ")+",
+        " ?y }",
+        1,
+        1,
+    ),
+    ("ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1),
+    ("ASK { ", "( ", "1", " )", " }", 1, 1),
+    (
+        "ASK { ",
+        "<< ",
+        "<http://ex/a>",
+        " <http://ex/p> 1 >>",
+        " }",
+        1,
+        1,
+    ),
+    (
+        "ASK { <http://ex/a> <http://ex/p> 1 ",
+        "{| <http://ex/p> 1 ",
+        "",
+        "|} ",
+        "}",
+        1,
+        1,
+    ),
+    (
+        "CONSTRUCT { ",
+        "[ <http://ex/p> ",
+        "1",
+        " ]",
+        " } WHERE {}",
+        0,
+        1,
+    ),
+];
+
+#[test]
+fn nesting_is_limited_to_128_levels() {
+    fn nested(t: &(&str, &str, &str, &str, &str, usize, usize), n: usize) -> String {
+        [t.0, &t.1.repeat(n), t.2, &t.3.repeat(n), t.4].concat()
+    }
+    on_a_small_stack(|| {
+        let s = parse(
+            "<http://ex/a> <http://ex/p> <http://ex/b> .",
+            Format::Turtle,
+        );
+        for t in NESTED {
+            let deepest = (128 - t.5) / t.6;
+            let text = nested(t, deepest);
+            let result = sparql::query(&s, &text, &QueryOptions::default());
+            assert!(result.is_ok(), "{text}: {result:?}");
+            for n in [deepest + 1, 5_000] {
+                let text = nested(t, n);
+                // The first delimiter beyond the limit.
+                let at = text
+                    .char_indices()
+                    .filter(|&(i, c)| {
+                        let opens = "({[".contains(c) || text[i..].starts_with("<< ");
+                        i >= t.0.len() && opens
+                    })
+                    .nth(128 - t.5)
+                    .unwrap()
+                    .0;
+                match sparql::query(&s, &text, &QueryOptions::default()) {
+                    Err(Error::QuerySyntax { message, position }) => {
+                        assert_eq!(message, "nested more than 128 levels deep", "{}", t.1);
+                        assert_eq!(position, at, "{}", t.1);
+                    }
+                    other => panic!("{}: {other:?}", t.1),
+                }
+            }
+        }
+        // The same parser reads updates.
+        let mut g = s.branch();
+        let update = |n: usize| {
+            format!(
+                "INSERT DATA {{ <http://ex/a> <http://ex/q> {}1{} }} ; INSERT {{}} WHERE {}{}",
+                "[ <http://ex/p> ".repeat(n),
+                " ]".repeat(n),
+                "{".repeat(n),
+                "}".repeat(n)
+            )
+        };
+        let stats = sparql::update(&mut g, &update(128), &UpdateOptions::default()).unwrap();
+        assert_eq!(stats.inserted, 129);
+        assert!(matches!(
+            sparql::update(&mut g, &update(129), &UpdateOptions::default()),
+            Err(Error::QuerySyntax { .. })
+        ));
+    });
+}
+
+#[test]
+fn long_texts_cost_no_stack() {
+    const N: usize = 100_000;
+    on_a_small_stack(|| {
+        let s = parse(
+            "<http://ex/a> <http://ex/p> <http://ex/b> .",
+            Format::Turtle,
+        );
+        let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let boolean = |b: bool| format!("\"{b}\"^^<http://www.w3.org/2001/XMLSchema#boolean>");
+        for (first, next, last, value) in [
+            ("1", " + 1", "", integer(N + 1)),
+            ("1", " +1", "", integer(N + 1)),
+            ("200000", " - 1", "", integer(N)),
+            ("1", " * 1", "", integer(1)),
+            ("", "!", "false", boolean(false)),
+            ("true", " && true", "", boolean(true)),
+            ("false", " || false", "", boolean(false)),
+            ("1 IN (1", ", 0", ")", boolean(true)),
+            ("STRLEN(CONCAT('a'", ", 'a'", "))", integer(N + 1)),
+        ] {
+            let text = format!("SELECT ({first}{}{last} AS ?x) {{}}", next.repeat(N));
+            assert_eq!(select(&s, &text), [[value]], "{next}");
+        }
+        for (element, solutions) in [
+            ("{} ", 1),
+            ("OPTIONAL {} ", 1),
+            ("MINUS { <http://ex/a> ?p ?o } ", 1),
+            ("VALUES ?x { 1 } ", 1),
+            ("FILTER(true) ", 1),
+            ("{} UNION ", N + 1),
+        ] {
+            let text = format!("SELECT * {{ {} {{}} }}", element.repeat(N));
+            assert_eq!(select(&s, &text).len(), solutions, "{element}");
+        }
+        let filters = "FILTER(true) ".repeat(N);
+        let text = format!("SELECT * {{ OPTIONAL {{ ?s ?p ?o {filters} }} }}");
+        assert_eq!(select(&s, &text).len(), 1);
+        // (All of them reify the same triple term.)
+        let reifiers = "~ <http://ex/r> {| <http://ex/p> 1 |} ".repeat(N / 10);
+        let text = format!("SELECT * {{ ?s ?p ?o {reifiers} }}");
+        assert_eq!(select(&s, &text).len(), 0);
+        let path = "<http://ex/p>|".repeat(N);
+        for (path, solutions) in [
+            (format!("({path}<http://ex/p>)"), N + 1),
+            (format!("({path}<http://ex/p>)+"), 1),
+            (format!("!({path}<http://ex/p>)"), 0),
+        ] {
+            let text = format!("SELECT * {{ <http://ex/a> {path} ?x }}");
+            assert_eq!(select(&s, &text).len(), solutions);
+        }
+        let mut g = s.branch();
+        let text = "INSERT DATA { <http://ex/a> <http://ex/p> 1 } ; ".repeat(1_000);
+        let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+        assert_eq!((stats.operations, stats.inserted), (1_000, 1));
+    });
+}
+
+#[test]
+fn a_blank_node_of_a_string_belongs_to_one_solution() {
+    let s = parse("", Format::Turtle);
+    let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let count = |q: &str| select(&s, q)[0][0].clone();
+    // One per solution, wherever the expression stands.
+    for q in [
+        "SELECT (COUNT(DISTINCT BNODE('k')) AS ?n) { VALUES ?x { 1 2 3 } }",
+        "SELECT (COUNT(DISTINCT IF(true, BNODE('k'), 0)) AS ?n) { VALUES ?x { 1 1 1 } }",
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) { VALUES ?x { 1 2 3 } BIND(BNODE('k') AS ?b) }",
+        "SELECT (COUNT(DISTINCT ?b) AS ?n) \
+         { { SELECT ?b { VALUES ?x { 1 2 3 } } GROUP BY (BNODE('k') AS ?b) } }",
+        "SELECT (COUNT(*) AS ?n) \
+         { VALUES ?x { 1 2 3 } BIND(BNODE('k') AS ?b) FILTER(BNODE('k') = ?b) }",
+        "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 2 3 } FILTER(BNODE('k') = BNODE('k')) \
+         FILTER(BNODE('k') != BNODE('j')) FILTER(BNODE() != BNODE()) }",
+    ] {
+        assert_eq!(count(q), integer(3), "{q}");
+    }
+    // The same one in every expression for a solution: BIND, FILTER, ORDER BY and SELECT.
+    let rows = select(
+        &s,
+        "SELECT ?a (BNODE('k') AS ?b) (BNODE('j') AS ?c) { VALUES ?x { 1 2 } \
+         BIND(BNODE('k') AS ?a) FILTER(isBlank(BNODE('k'))) } ORDER BY (BNODE('k') != ?a)",
+    );
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r[0] == r[1] && r[0] != r[2]));
+    assert!(rows[0][0] != rows[1][0] && rows[0][2] != rows[1][2]);
+    // Aggregates share the blank nodes of a solution of the group, but the group is another one.
+    let rows = select(
+        &s,
+        "SELECT (SAMPLE(BNODE('k')) AS ?a) (MIN(BNODE('k')) AS ?b) (BNODE('k') AS ?c) {}",
+    );
+    assert!(rows[0][0] == rows[0][1] && rows[0][0] != rows[0][2]);
+    // A join makes new solutions; the pattern of EXISTS has its own, and leaves the outer alone.
+    let rows = select(
+        &s,
+        "SELECT ?a (BNODE('k') AS ?b) \
+         { VALUES ?x { 1 2 } BIND(BNODE('k') AS ?a) VALUES ?y { 1 2 } }",
+    );
+    let distinct = |k: usize| rows.iter().map(|r| &r[k]).collect::<BTreeSet<_>>().len();
+    assert_eq!((rows.len(), distinct(0), distinct(1)), (4, 2, 4));
+    assert_eq!(
+        count(
+            "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 2 } BIND(BNODE('k') AS ?a) \
+             FILTER(EXISTS { BIND(BNODE('k') AS ?b) FILTER(?a != ?b) } && BNODE('k') = ?a) }"
+        ),
+        integer(2)
+    );
+}
+
+#[test]
+fn distinct_solutions_differ_in_a_variable_of_the_query() {
+    let s = parse(
+        "PREFIX : <http://example.org/> :a :p :b, :c . :b :q :d . :c :q :d . :l :list (1 2 2) .",
+        Format::Turtle,
+    );
+    let ask = |select: &str, pattern: &str| {
+        let q = format!("PREFIX : <http://example.org/> SELECT {select} {{ {pattern} }}");
+        self::select(&s, &q)
+    };
+    let number = |t: &str| t.split('"').nth(1).unwrap().parse::<usize>().unwrap();
+    let list = "?l :list/<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>* [ ?p 2 ]";
+    for (pattern, all, distinct) in [
+        // The middle of a sequence, a blank node and the cells of a list are not variables.
+        (":a :p/:q ?d", 2, 1),
+        ("[] :q ?d", 2, 1),
+        ("_:x :q ?d", 2, 1),
+        (list, 2, 1),
+        ("?s :q ?d", 2, 2),
+        // A variable counts even if only a subquery or an optional part binds it.
+        ("{ SELECT ?d { ?s :q ?d } }", 2, 1),
+        ("{ SELECT ?s ?d { ?s :q ?d } }", 2, 2),
+        ("[] :q ?d OPTIONAL { :a :p ?x }", 4, 2),
+        ("?s :q ?d FILTER EXISTS { [] :p ?s }", 2, 2),
+    ] {
+        assert_eq!(ask("*", pattern).len(), all, "{pattern}");
+        assert_eq!(ask("DISTINCT *", pattern).len(), distinct, "{pattern}");
+        let counts = ask("(COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?m)", pattern);
+        let counts = (number(&counts[0][0]), number(&counts[0][1]));
+        assert_eq!(counts, (all, distinct), "{pattern}");
+    }
+    let grouped = select(
+        &s,
+        "SELECT (COUNT(DISTINCT *) AS ?n) { [] ?p ?o } GROUP BY ?p HAVING (COUNT(*) > 1) ORDER BY ?p",
+    );
+    let grouped: Vec<usize> = grouped.iter().map(|r| number(&r[0])).collect();
+    assert_eq!(grouped, [2, 1, 2, 3], "p, q, rdf:first, rdf:rest");
+}
+
+/// `pattern` with each `@` replaced by a VALUES block of the bindings in `context`; `@-x` leaves
+/// out `x` (which the clause around it assigns).
+fn in_context(pattern: &str, context: &[(&str, &str)]) -> String {
+    let mut parts = pattern.split('@');
+    let mut out = parts.next().unwrap().to_string();
+    for part in parts {
+        let (without, rest) = part.split_once(' ').unwrap();
+        let context = context
+            .iter()
+            .filter(|(v, t)| *t != "-" && without != format!("-{v}"));
+        let (names, terms): (Vec<_>, Vec<_>) = context.map(|(v, t)| (format!("?{v}"), *t)).unzip();
+        out += &format!(
+            "VALUES ({}) {{ ({}) }} {rest}",
+            names.join(" "),
+            terms.join(" ")
+        );
+    }
+    out
+}
+
+#[test]
+fn exists_gives_its_solution_to_subqueries() {
+    let s = parse(
+        "PREFIX : <http://example.org/>
+         :a :p :b , :c ; :v 1 . :b :p :c ; :v 2 . :c :v 1 , 3 . :g1 { :a :p :a . :b :p :c }
+         :g2 { :c :p :a }",
+        Format::TriG,
+    );
+    let outer = "VALUES (?x ?n) { (:a 1) (:a 2) (:b 1) (:c 2) (:none 3) (UNDEF 2) (:b UNDEF) }
+                 OPTIONAL { ?x :p ?y }";
+    let prologue = "PREFIX : <http://example.org/>";
+    let rows = select(&s, &format!("{prologue} SELECT ?x ?n ?y {{ {outer} }}"));
+    assert_eq!(rows.len(), 11);
+    for pattern in [
+        // The projected variable is bound outside.
+        "{@ { SELECT ?x {@ ?x :p ?z } } }",
+        "{@ { SELECT ?x {@ VALUES ?x { :a :c } } } }",
+        "{@ { SELECT ?x ?n {@ VALUES (?x ?n) { (:a UNDEF) (UNDEF 2) } } } }",
+        "{@ { SELECT * {@ ?x :p ?z } VALUES ?z { :b } } }",
+        "{@ { SELECT ?x {@ ?x :p ?z } OFFSET 1 } }",
+        "{@ { SELECT DISTINCT ?x {@ ?z :p ?x } ORDER BY ?z LIMIT 1 } }",
+        // Aggregates over the solutions that agree with it; an alias is compared.
+        "{@ { SELECT ?x {@ ?x :p ?z } GROUP BY ?x HAVING (COUNT(*) > 1) } }",
+        "{@ { SELECT ?x (COUNT(*) AS ?m) {@ ?x :p ?z } GROUP BY ?x } FILTER(?m = ?n) }",
+        "{@ { SELECT (COUNT(*) AS ?n) {@-n ?x :p ?z } } }",
+        "{@ { SELECT ?x (?w + 1 AS ?n) {@-n ?x :v ?w } } }",
+        // A variable the subquery does not project, and one it only filters by.
+        "{@ { SELECT ?z {@ ?y :p ?z } } }",
+        "{@ { SELECT ?z {@ ?z :v ?w FILTER(?w > ?n) } } }",
+        "{@ { SELECT ?z {@ ?z :v ?w FILTER(BOUND(?y)) } } }",
+        // Subqueries in subqueries and in the other elements of a group.
+        "{@ { SELECT ?x {@ { SELECT ?x ?w {@ ?x :v ?w } } { SELECT ?w {@ ?y :v ?w } } } } }",
+        "{@ {@ { SELECT ?x {@ ?x :v ?n } } } UNION {@ ?y :v ?n } }",
+        "{@ ?x :p ?z OPTIONAL {@ { SELECT ?z ?w {@ ?z :v ?w FILTER(?w > ?n) } } } FILTER(!BOUND(?w)) }",
+        "{@ GRAPH ?g {@ { SELECT ?x ?z {@ ?x :p ?z } } } }",
+        "{@ GRAPH ?g {@ ?z :p ?w } GRAPH ?g { { SELECT ?w {@ ?x :p ?w } } } }",
+        "{@ ?z :v ?w FILTER EXISTS {@ { SELECT ?z {@ ?z :p ?y } } } FILTER(?w >= ?n) }",
+        "{@ ?x :v ?w FILTER NOT EXISTS {@ { SELECT ?w {@ ?z :v ?w } GROUP BY ?w HAVING (COUNT(?z) > 1) } } }",
+    ] {
+        // Section 17.4.1.4 of SPARQL 1.2: the pattern, whose every group starts with the
+        // solution at hand, has a solution.
+        let mut expected = Vec::new();
+        for row in &rows {
+            let context = [("x", &*row[0]), ("n", &*row[1]), ("y", &*row[2])];
+            let ask = format!("{prologue} ASK {}", in_context(pattern, &context));
+            let r = sparql::query(&s, &ask, &QueryOptions::default());
+            expected.push(
+                r.unwrap_or_else(|e| panic!("{ask}: {e}"))
+                    .boolean()
+                    .unwrap(),
+            );
+        }
+        let plain = in_context(&pattern.replace("@-n", "@"), &[]).replace("VALUES () { () }", "");
+        for (word, wanted) in [("EXISTS", true), ("NOT EXISTS", false)] {
+            let q = format!("{prologue} SELECT ?x ?n ?y {{ {outer} FILTER {word} {plain} }}");
+            let kept = rows.iter().zip(&expected).filter(|(_, e)| **e == wanted);
+            let kept: Vec<_> = kept.map(|(row, _)| row.clone()).collect();
+            assert_eq!(select(&s, &q), kept, "{q}");
+        }
+        assert!(
+            expected.contains(&true) && expected.contains(&false),
+            "{pattern}"
+        );
+    }
+    // A subquery as the whole pattern, and an assignment to a variable that is bound outside.
+    let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let is = |t: &str, names: &str| names.split(' ').any(|n| t == format!("<{EX}{n}>"));
+    type Keep<'a> = &'a dyn Fn(&[String]) -> bool;
+    let kept: [(&str, Keep<'_>); 4] = [
+        ("{ SELECT ?x { ?x :p ?z } }", &|r| is(&r[0], "a b")),
+        ("{ { SELECT (:a AS ?x) {} } }", &|r| is(&r[0], "a")),
+        ("{ BIND(1 + 1 AS ?n) }", &|r| r[1] == two || r[1] == "-"),
+        ("{ BIND(1 / 0 AS ?n) }", &|_| true),
+    ];
+    for (pattern, keep) in kept {
+        let q = format!("{prologue} SELECT ?x ?n ?y {{ {outer} FILTER EXISTS {pattern} }}");
+        let expected: Vec<_> = rows.iter().filter(|r| keep(r)).cloned().collect();
+        assert_eq!(select(&s, &q), expected, "{pattern}");
+    }
+}
+
+#[test]
+fn a_named_grouping_expression_is_assigned_before_grouping() {
+    let s = parse("", Format::Turtle);
+    let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+    let sums = "SELECT ?k (SUM(?k) AS ?s) (COUNT(?k) AS ?n) { VALUES ?x { 1 1 2 } } \
+                GROUP BY (?x + 1 AS ?k)";
+    assert_eq!(
+        select(&s, sums),
+        [
+            [integer(2), integer(4), integer(2)],
+            [integer(3), integer(3), integer(1)]
+        ]
+    );
+    // Section 11.2: the same as BIND at the end of the pattern and GROUP BY the variable.
+    for (select_clause, keys, bind, names, rest) in [
+        (
+            "?k (SUM(?k) AS ?s)",
+            "(?x + 1 AS ?k)",
+            "BIND(?x + 1 AS ?k)",
+            "?k",
+            "",
+        ),
+        (
+            "?k ?d (COUNT(*) AS ?n)",
+            "(?x + 1 AS ?k) (?k * 2 AS ?d)",
+            "BIND(?x + 1 AS ?k) BIND(?k * 2 AS ?d)",
+            "?k ?d",
+            "",
+        ),
+        // The key of an unbound input is an error, which groups as an unbound variable.
+        (
+            "?k (COUNT(?k) AS ?n) (COUNT(*) AS ?m)",
+            "(?y + 1 AS ?k)",
+            "BIND(?y + 1 AS ?k)",
+            "?k",
+            "",
+        ),
+        (
+            "?k (GROUP_CONCAT(?k) AS ?c)",
+            "(STR(?x) AS ?k) ?y",
+            "BIND(STR(?x) AS ?k)",
+            "?k ?y",
+            "HAVING (SUM(?x) > 1 && COUNT(?k) < 3) ORDER BY DESC(?k)",
+        ),
+    ] {
+        let values = "VALUES (?x ?y) { (1 1) (1 UNDEF) (2 1) (3 UNDEF) (1 1) }";
+        let named = format!("SELECT {select_clause} {{ {values} }} GROUP BY {keys} {rest}");
+        let bound = format!("SELECT {select_clause} {{ {values} {bind} }} GROUP BY {names} {rest}");
+        let rows = select(&s, &named);
+        assert_eq!(rows, select(&s, &bound), "{named}");
+        assert!(rows.len() > 1, "{named}");
+    }
+    // A key is evaluated once.
+    let rows = select(
+        &s,
+        "SELECT ?r (SAMPLE(?r) AS ?same) { VALUES ?x { 1 2 } } GROUP BY (STRUUID() AS ?r)",
+    );
+    assert!(rows.len() == 2 && rows.iter().all(|r| r[0] == r[1]));
+}
+
+#[test]
+fn names_are_assigned_once_and_grouping_hides_the_others() {
+    // `^` marks where the error is reported.
+    for text in [
+        // The names of SELECT must be new to the pattern, grouped or not, to VALUES and to the
+        // names of SELECT and GROUP BY before.
+        "SELECT (SUM(?x) AS ^?x) { VALUES ?x { 1 2 } }",
+        "SELECT (?x + 1 AS ^?x) { VALUES ?x { 1 2 } }",
+        "SELECT ?x (1 AS ^?x) {}",
+        "SELECT (1 AS ?x) (2 AS ^?x) {}",
+        "SELECT (1 AS ^?v) {} VALUES ?v { 2 }",
+        "SELECT (COUNT(*) AS ^?k) { ?s ?p ?o } GROUP BY (STR(?s) AS ?k)",
+        "SELECT * { { SELECT (MIN(?o) AS ^?o) { ?s ?p ?o } } }",
+        // So must those of GROUP BY.
+        "SELECT ?x { VALUES ?x { 1 2 } } GROUP BY (?x + 1 AS ^?x)",
+        "ASK { ?s ?p ?o } GROUP BY (STR(?s) AS ?k) (STR(?p) AS ^?k)",
+        // HAVING sees the grouped variables, not those of the pattern, of SELECT or of VALUES.
+        "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 2 } } HAVING ^(?x > 0)",
+        "SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(*) > 0) ^BOUND(?o)",
+        "SELECT ?s (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s HAVING ^(?n > 1)",
+        "SELECT ?s { ?s ?p ?o } GROUP BY ?s HAVING ^(?v > 1) VALUES ?v { 2 }",
+        "SELECT ^?o { ?s ?p ?o } GROUP BY ?s",
+        "SELECT (?s AS ?a) (?o AS ^?b) { ?s ?p ?o } GROUP BY ?s",
+        "SELECT * { VALUES (?x ?y ^?x) { (1 2 3) } }",
+    ] {
+        let at = text.find('^').unwrap();
+        match Query::parse(&text.replace('^', ""), None) {
+            Err(Error::QuerySyntax { position, .. }) => assert_eq!(position, at, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    assert!(Update::parse("DELETE WHERE { ?x ?p ?o }", None).is_ok());
+    let twice = "INSERT { ?x ?x ?x } WHERE { { SELECT (SUM(?x) AS ?x) { VALUES ?x { 1 } } } }";
+    assert!(Update::parse(twice, None).is_err());
+
+    let s = parse("", Format::Turtle);
+    let columns = |q: &str| {
+        let r =
+            sparql::query(&s, q, &QueryOptions::default()).unwrap_or_else(|e| panic!("{q}: {e}"));
+        r.solutions().unwrap().variables().join(" ")
+    };
+    // A variable may be projected again, and one that nothing binds too.
+    assert_eq!(
+        columns("SELECT ?y ?x ?x ?none { VALUES (?x ?y) { (1 2) } }"),
+        "y x none"
+    );
+    assert_eq!(columns("SELECT (1 AS ?x) ?x {}"), "x");
+    let pattern = "{ VALUES (?k ?o) { (1 3) (2 1) (3 2) (2 9) } }";
+    for (query, expected) in [
+        // Aggregates may be compared, and a name that only an aggregate mentions is new.
+        ("SELECT (COUNT(?o) AS ?n) { P } HAVING (SUM(?k) > 0)", "4"),
+        ("SELECT (COUNT(?q) AS ?q) { P }", "0"),
+        (
+            "SELECT ?k { P } GROUP BY ?k HAVING (?k > 1 && COUNT(*) < 2)",
+            "3",
+        ),
+        // Without grouping, HAVING is a FILTER.
+        ("SELECT ?o { P } HAVING (?o > 2)", "3 9"),
+        // The pattern of EXISTS has variables of its own.
+        (
+            "SELECT ?k { P } GROUP BY ?k HAVING EXISTS { VALUES ?o { 7 } FILTER(?o = 7) }",
+            "1 2 3",
+        ),
+        // ORDER BY samples what grouping hides, and sees the names of SELECT.
+        ("SELECT ?k { P } GROUP BY ?k ORDER BY ?o", "2 3 1"),
+        (
+            "SELECT ?k { P } GROUP BY ?k ORDER BY DESC(?o + SUM(?o)) ?k",
+            "2 1 3",
+        ),
+        (
+            "SELECT ?k (COUNT(*) AS ?n) { P } GROUP BY ?k ORDER BY DESC(?n) DESC(?k)",
+            "2 3 1",
+        ),
+    ] {
+        let rows = select(&s, &query.replace("{ P }", pattern));
+        let first: Vec<&str> = rows
+            .iter()
+            .map(|r| r[0].split('"').nth(1).unwrap())
+            .collect();
+        assert_eq!(first.join(" "), expected, "{query}");
+    }
+}
+
+#[test]
+fn operators_bind_as_in_the_grammar() {
+    // tests/python/test_sparql.py compares generated expressions with Python.
+    let s = parse("", Format::Turtle);
+    let value = |e: &str| {
+        let rows = select(&s, &format!("SELECT ({e} AS ?x) {{}}"));
+        rows[0][0].split('"').nth(1).unwrap().to_string()
+    };
+    for (expression, expected) in [
+        ("1 - 2 - 3", "-4"),
+        ("1 - (2 - 3)", "2"),
+        ("2 + 3 * 4 - 1", "13"),
+        ("8 / 2 / 2", "2.0"),
+        ("8 / (4 / 2)", "4.0"),
+        ("(1 + 2) * 3 * 2", "18"),
+        ("1 -2 -3", "-4"),
+        ("1 +2 *3", "7"),
+        ("-(2) * -3", "6"),
+        ("1 + 2 = 3 && 4 > 3 || false && false", "true"),
+        ("(true || true) && false", "false"),
+        ("!false && 2 IN (1, 1 + 1) && 3 NOT IN (1)", "true"),
+    ] {
+        assert_eq!(value(expression), expected, "{expression}");
+    }
+    for bad in [
+        "1 = 1 = 1",
+        "1 IN (1) = true",
+        "1 IN (1) + 1",
+        "1 = 1 IN (1)",
+    ] {
+        let e = Query::parse(&format!("SELECT ({bad} AS ?x) {{}}"), None);
+        assert!(matches!(e, Err(Error::QuerySyntax { .. })), "{bad}");
+    }
+}
+
+/// The value of an expression, as an N-Triples term without the namespace of XSD.
+fn value(s: &Snapshot, expression: &str) -> String {
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let q = format!("PREFIX xsd: <{xsd}> SELECT (({expression}) AS ?x) {{}}");
+    select(s, &q)[0][0].replace(&format!("^^<{xsd}"), "^^<")
+}
+
+#[test]
+fn a_string_casts_to_the_number_it_denotes() {
+    let s = parse("", Format::Turtle);
+    // On either side of the middle between two floats (1 and 1 + 2^-23, and around it for
+    // others), where a double in between would decide the other way; subnormals and limits.
+    for text in [
+        "1.00000005960464478",
+        "-1.00000005960464478",
+        "1.00000005960464477",
+        "1.000000059604644775390625",
+        "7.038531e-26",
+        "7.006492321624086e-46",
+        "3.4028235677973366e38",
+        "1e-60",
+        "INF",
+        "16777217",
+    ] {
+        for number in ["float", "double"] {
+            let cast = value(&s, &format!("xsd:{number}('{text}')"));
+            let same = value(
+                &s,
+                &format!("xsd:{number}('{text}') = '{text}'^^xsd:{number}"),
+            );
+            assert_eq!(same, "\"true\"^^<boolean>", "{text} is {cast}");
+            assert!(cast.ends_with(&format!("^^<{number}>")), "{cast}");
+        }
+    }
+    assert_eq!(
+        value(&s, "xsd:float(' 1.00000005960464478 ')"),
+        "\"1.0000001E0\"^^<float>"
+    );
+    // Numbers cast by value: a double, an exact decimal and an integer.
+    assert_eq!(
+        value(&s, "xsd:float(1.00000005960464478e0)"),
+        "\"1.0E0\"^^<float>"
+    );
+    assert_eq!(
+        value(&s, "xsd:float(1.00000005960464478)"),
+        "\"1.0000001E0\"^^<float>"
+    );
+    assert_eq!(value(&s, "xsd:float(16777217)"), "\"1.6777216E7\"^^<float>");
+}
+
+#[test]
+fn the_average_of_no_values_is_zero() {
+    let s = parse(
+        "PREFIX : <http://example.org/> :a a :Sensor ; :v 1, 2.0 . :b a :Sensor .",
+        Format::Turtle,
+    );
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    for (values, average) in [
+        ("", "integer 0"),
+        ("UNDEF UNDEF", "integer 0"),
+        ("1 2", "decimal 1.5"),
+        // The sum of a value and an error is an error, and so is a value that is not a number.
+        ("1 UNDEF", "-"),
+        ("'x'", "-"),
+        ("'x' UNDEF", "-"),
+        ("<http://example.org/a>", "-"),
+    ] {
+        for aggregate in ["AVG(?x)", "AVG(DISTINCT ?x)", "AVG(?x + 0)"] {
+            // Adding 0 to a value that is not a number is an error, like an unbound variable.
+            let average = match aggregate {
+                "AVG(?x + 0)" if !values.contains(['1', '2']) => "integer 0",
+                _ => average,
+            };
+            let q = format!("SELECT ({aggregate} AS ?a) {{ VALUES ?x {{ {values} }} }}");
+            let expected = average
+                .split_once(' ')
+                .map(|(t, v)| format!("\"{v}\"^^<{xsd}{t}>"));
+            assert_eq!(select(&s, &q), [[expected.unwrap_or("-".into())]], "{q}");
+        }
+    }
+    let grouped = "PREFIX : <http://example.org/> SELECT ?s (AVG(?v) AS ?a) (SUM(?v) AS ?t)
+                   { ?s a :Sensor OPTIONAL { ?s :v ?v } } GROUP BY ?s HAVING (AVG(?v) >= 0) ORDER BY ?s";
+    let rows = select(&s, grouped);
+    assert_eq!(
+        rows[0][1..],
+        [
+            format!("\"1.5\"^^<{xsd}decimal>"),
+            format!("\"3.0\"^^<{xsd}decimal>")
+        ]
+    );
+    assert_eq!(rows[1][1..], [format!("\"0\"^^<{xsd}integer>"), "-".into()]);
+}
+
+#[test]
+fn round_gives_the_nearest_whole_number() {
+    let s = parse("", Format::Turtle);
+    for (x, rounded) in [
+        ("4503599627370497E0", "\"4.503599627370497E15\"^^<double>"),
+        ("-4503599627370497E0", "\"-4.503599627370497E15\"^^<double>"),
+        ("0.49999999999999994E0", "\"0.0E0\"^^<double>"),
+        ("-0.0E0", "\"-0.0E0\"^^<double>"),
+        ("-0.5E0", "\"-0.0E0\"^^<double>"),
+        ("-2.5E0", "\"-2.0E0\"^^<double>"),
+        ("'8388609'^^xsd:float", "\"8.388609E6\"^^<float>"),
+        ("-2.5", "\"-2.0\"^^<decimal>"),
+        ("0.49999999999999999999999999999", "\"0.0\"^^<decimal>"),
+        ("7", "\"7\"^^<integer>"),
+    ] {
+        assert_eq!(value(&s, &format!("ROUND({x})")), rounded, "{x}");
+    }
+}
+
+#[test]
+fn nan_is_not_equal_to_itself() {
+    let s = parse(
+        "PREFIX : <http://example.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+         :f :v 'NaN'^^xsd:float . :d :v 'NaN'^^xsd:double . :e :v 1e0 . :o :v 'NaN'^^:other .",
+        Format::Turtle,
+    );
+    let tests =
+        "(?x = ?x AS ?eq) (?x != ?x AS ?ne) (?x IN (1, ?x) AS ?in) (?x NOT IN (?x, 1) AS ?out)
+                 (?x <= ?x AS ?le) (sameTerm(?x, ?x) AS ?same)";
+    for nans in [
+        "VALUES ?x { 'NaN'^^xsd:float 'NaN'^^xsd:double }",
+        "VALUES ?s { :f :d } ?s :v ?x",
+        "VALUES ?zero { 0e0 'INF'^^xsd:float } BIND(?zero - ?zero + 0e0 / 0e0 AS ?x)",
+    ] {
+        let q = format!(
+            "PREFIX : <http://example.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             SELECT {tests} {{ {nans} }}"
+        );
+        let truth: Vec<Vec<bool>> = select(&s, &q)
+            .iter()
+            .map(|r| r.iter().map(|t| t.starts_with("\"true\"")).collect())
+            .collect();
+        assert_eq!(
+            truth,
+            [[false, true, false, true, false, true]; 2],
+            "{nans}"
+        );
+    }
+    let names = |filter: &str| {
+        let q = format!(
+            "PREFIX : <http://example.org/> SELECT ?s {{ ?s :v ?x FILTER({filter}) }} ORDER BY ?s"
+        );
+        let rows = select(&s, &q);
+        rows.iter()
+            .map(|r| r[0][EX.len() + 1..].trim_end_matches('>').to_string())
+            .collect::<String>()
+    };
+    // Joins compare terms, and a term of an unknown datatype is equal to itself.
+    assert_eq!(
+        (names("?x != ?x"), names("?x = ?x")),
+        ("df".into(), "eo".into())
+    );
+    assert_eq!(select(&s, "SELECT * { ?s ?p ?x . ?t ?p ?x }").len(), 4);
 }
 
 #[test]
@@ -551,6 +2525,390 @@ fn describe_gives_concise_bounded_descriptions() {
     );
 }
 
+#[test]
+fn graphs_of_results_keep_every_object() {
+    for depth in [1, rdf::MAX_NESTING - 1, rdf::MAX_NESTING] {
+        let object = format!(
+            "{}<urn:o>{}",
+            "<<( <urn:s> <urn:p> ".repeat(depth),
+            " )>>".repeat(depth)
+        );
+        let s = parse(&format!("<urn:a> <urn:b> {object} .\n"), Format::NTriples);
+        for q in [
+            "CONSTRUCT WHERE { ?s ?p ?o }",
+            "DESCRIBE <urn:a>",
+            "DESCRIBE * { ?s ?p ?o }",
+        ] {
+            let r = sparql::query(&s, q, &QueryOptions::default()).unwrap();
+            assert_eq!(r.triples().unwrap().len(), 1, "{depth}: {q}");
+            let back = r.to_snapshot("back").unwrap();
+            assert_eq!(back.content_digest(), s.content_digest(), "{depth}: {q}");
+        }
+        let insert = "INSERT { ?s <urn:c> ?o } WHERE { ?s ?p ?o }";
+        let stats = sparql::update(&mut s.branch(), insert, &UpdateOptions::default()).unwrap();
+        assert_eq!(stats.inserted, 1, "{depth}");
+    }
+    // "If any such instantiation produces a triple containing ... an illegal RDF construct, such
+    // as a literal in subject or predicate position, then that triple is not included in the
+    // output RDF graph" (section 16.2).
+    let s = parse(
+        "<urn:a> <urn:b> 'x' . <urn:a> <urn:b> _:c .",
+        Format::Turtle,
+    );
+    for (template, triples) in [
+        ("?o ?p ?s", 1),
+        ("?s ?o ?s", 0),
+        ("?s ?s ?o", 2),
+        ("?s ?p ?none", 0),
+    ] {
+        let q = format!("CONSTRUCT {{ {template} }} WHERE {{ ?s ?p ?o }}");
+        let r = sparql::query(&s, &q, &QueryOptions::default()).unwrap();
+        assert_eq!(r.triples().unwrap().len(), triples, "{template}");
+    }
+}
+
+#[test]
+fn describe_all_covers_every_visible_variable() {
+    let s = parse(DOC, Format::Turtle);
+    let describe = |q: &str, params: &[(&str, &str)]| {
+        let options = QueryOptions {
+            bindings: params
+                .iter()
+                .map(|(v, n)| {
+                    (
+                        v.to_string(),
+                        rdf::Iri::new(&format!("{EX}{n}")).unwrap().into(),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let q = format!("PREFIX : <{EX}> DESCRIBE {q}");
+        let r = sparql::query(&s, &q, &options).unwrap_or_else(|e| panic!("{q}: {e}"));
+        let subjects: BTreeSet<String> = r
+            .triples()
+            .unwrap()
+            .iter()
+            .filter_map(|t| {
+                t.subject()
+                    .to_string()
+                    .strip_prefix(&format!("<{EX}"))?
+                    .strip_suffix('>')
+                    .map(str::to_string)
+            })
+            .collect();
+        subjects.into_iter().collect::<Vec<_>>().join(" ")
+    };
+    for (q, params, expected) in [
+        ("* { VALUES ?x { :flu } }", &[][..], "flu"),
+        ("* {} VALUES ?x { :flu }", &[], "flu"),
+        ("* {}", &[("x", "flu")], "flu"),
+        ("?x {}", &[("x", "flu")], "flu"),
+        // The pattern, VALUES (with UNDEF, and a resource again) and parameters together.
+        (
+            "* { ?d :causedBy :rhino } VALUES (?d ?x) { (:cold :virus) (UNDEF :cold) }",
+            &[("y", "orthomyxo")],
+            "cold orthomyxo virus",
+        ),
+        // Not the variables of a subquery, of blank nodes or of an EXISTS pattern.
+        ("* { { SELECT ?d { ?d :causedBy ?v } } }", &[], "cold flu"),
+        ("* { [] :causedBy ?v }", &[], "virus"),
+        (
+            "* { ?v :partOf [] FILTER EXISTS { ?d :causedBy ?v } }",
+            &[],
+            "virus",
+        ),
+        // After grouping, only the grouped variables have a value.
+        ("* { ?d :causedBy ?v } GROUP BY ?d", &[], "cold flu"),
+        (
+            "* { ?d :causedBy ?v } GROUP BY (?v AS ?w) VALUES ?x { :cold }",
+            &[],
+            "cold virus",
+        ),
+        ("* { ?d :causedBy ?v } HAVING (COUNT(*) > 1)", &[], ""),
+    ] {
+        assert_eq!(describe(q, params), expected, "{q}");
+    }
+}
+
+// ----- the order of solutions -----
+
+/// Random queries with every operator, whose variables meet often.
+struct Queries<'r> {
+    rng: &'r mut Rng,
+    /// The variables that `BIND` has assigned: each one is new.
+    assigned: usize,
+}
+
+impl Queries<'_> {
+    fn var(&mut self) -> &'static str {
+        self.rng.pick(&["?a", "?b", "?c", "?d"])
+    }
+
+    fn end(&mut self) -> &'static str {
+        match self.rng.below(6) {
+            0 => self.rng.pick(&["<urn:n0>", "<urn:n1>", "<urn:n2>"]),
+            _ => self.var(),
+        }
+    }
+
+    fn triple(&mut self) -> String {
+        let (s, o) = (self.end(), self.end());
+        let p = self.rng.pick(&["<urn:p>", "<urn:q>", "<urn:r>"]);
+        match self.rng.below(12) {
+            0 => format!("{s} ?v {o} . "),
+            1 => format!("{s} {p}+ {o} . "),
+            2 => format!("{s} {p}* {o} . "),
+            3 => format!("{s} (<urn:p>|^<urn:q>) {o} . "),
+            4 => format!("{s} !{p} {o} . "),
+            5 => format!("{s} (<urn:p>/<urn:q>?)+ {o} . "),
+            6 => format!("{s} {p} {o} {{| <urn:since> ?y |}} . "),
+            7 => format!("<< {s} {p} {o} >> ?w ?y . "),
+            _ => format!("{s} {p} {o} . "),
+        }
+    }
+
+    fn expression(&mut self) -> String {
+        let v = self.var();
+        match self.rng.below(9) {
+            0 => "RAND()".into(),
+            1 => "STRUUID()".into(),
+            2 => "BNODE()".into(),
+            3 => format!("BNODE(STR({v}))"),
+            4 => format!("COALESCE({v}, 'none')"),
+            5 => format!("IF(isBLANK({v}), 'blank', STRLEN(STR({v})))"),
+            6 => format!("TRIPLE({v}, <urn:p>, 1)"),
+            _ => format!("STR({v})"),
+        }
+    }
+
+    fn condition(&mut self, depth: usize) -> String {
+        let (v, w) = (self.var(), self.var());
+        match self.rng.below(9) {
+            0 => format!("{v} != {w}"),
+            1 => format!("isIRI({v})"),
+            2 => format!("BOUND({v})"),
+            3 => "RAND() < 0.7".into(),
+            4 => format!("STR({v}) < STR({w})"),
+            5 if depth > 0 => format!("NOT EXISTS {{ {} }}", self.group(depth - 1)),
+            _ if depth > 0 => format!("EXISTS {{ {} }}", self.group(depth - 1)),
+            _ => format!("{v} = {w} || isLITERAL({v})"),
+        }
+    }
+
+    fn element(&mut self, depth: usize) -> String {
+        let kind = self.rng.below(if depth > 0 { 14 } else { 6 });
+        match kind {
+            0..3 => self.triple(),
+            3 => format!("FILTER({}) ", self.condition(depth)),
+            4 => {
+                self.assigned += 1;
+                let name = self.assigned;
+                format!("BIND({} AS ?x{name}) ", self.expression())
+            }
+            5 => {
+                let (v, w) = [("?a", "?b"), ("?b", "?c"), ("?d", "?a")][self.rng.below(3)];
+                format!(
+                    "VALUES ({v} {w}) {{ (<urn:n0> UNDEF) (UNDEF 1) (<urn:n1> <urn:n0>) (UNDEF UNDEF) }} "
+                )
+            }
+            6 | 7 => format!("OPTIONAL {{ {} }} ", self.group(depth - 1)),
+            8 | 9 => {
+                let (a, b) = (self.group(depth - 1), self.group(depth - 1));
+                format!("{{ {a} }} UNION {{ {b} }} ")
+            }
+            10 => format!("MINUS {{ {} }} ", self.group(depth - 1)),
+            11 => {
+                let name = self.rng.pick(&["?g", "?g", "<urn:g>"]);
+                format!("GRAPH {name} {{ {} }} ", self.group(depth - 1))
+            }
+            _ => {
+                let group = self.group(depth - 1);
+                let distinct = self.rng.pick(&["", "DISTINCT "]);
+                let end =
+                    self.rng
+                        .pick(&["", "LIMIT 3", "LIMIT 4 OFFSET 2", "ORDER BY ?b LIMIT 5"]);
+                format!("{{ SELECT {distinct}?a ?b {{ {group} }} {end} }} ")
+            }
+        }
+    }
+
+    fn group(&mut self, depth: usize) -> String {
+        let first = self.triple();
+        let more = (0..self.rng.below(3)).map(|_| self.element(depth));
+        first + &more.collect::<String>()
+    }
+
+    fn query(&mut self) -> String {
+        let group = self.group(2);
+        let merge = self.rng.pick(&["", "", "", "FROM <urn:g> FROM <urn:h> "]);
+        match self.rng.below(12) {
+            0 => format!("ASK {merge}{{ {group} }}"),
+            1 => format!(
+                "SELECT ?a (COUNT(*) AS ?n) (SAMPLE(?b) AS ?s) {merge}{{ {group} }} GROUP BY ?a"
+            ),
+            2 => format!("SELECT DISTINCT ?a ?b {merge}{{ {group} }}"),
+            3 => format!("SELECT * {merge}{{ {group} }} ORDER BY ?b"),
+            4 | 5 => format!("SELECT * {merge}{{ {group} }} LIMIT 5 OFFSET 1"),
+            6 => format!("CONSTRUCT {{ ?a <urn:to> [ <urn:of> ?b ] }} {merge}WHERE {{ {group} }}"),
+            7 => format!("SELECT ?a ?b (BNODE() AS ?new) {merge}{{ {group} }} LIMIT 4"),
+            _ => format!("SELECT * {merge}{{ {group} }}"),
+        }
+    }
+}
+
+/// Sixty quads over a few nodes in three graphs, with annotations.
+fn dense_document(rng: &mut Rng) -> String {
+    let nodes = ["<urn:n0>", "<urn:n1>", "<urn:n2>", "<urn:n3>", "_:x", "_:y"];
+    let mut doc = String::new();
+    for i in 0..60 {
+        let (s, p) = (
+            rng.pick(&nodes),
+            rng.pick(&["<urn:p>", "<urn:q>", "<urn:r>"]),
+        );
+        let literal = rng.pick(&["1", "2", "\"n\"", "\"n\"@en"]);
+        let o = if p == "<urn:r>" {
+            literal
+        } else {
+            rng.pick(&nodes)
+        };
+        let note = if i % 5 == 0 {
+            "{| <urn:since> 7 |}"
+        } else {
+            ""
+        };
+        doc += &match rng.below(6) {
+            0 => format!("<urn:g> {{ {s} {p} {o} {note} }}\n"),
+            1 => format!("<urn:h> {{ {s} {p} {o} {note} }}\n"),
+            _ => format!("{s} {p} {o} {note} .\n"),
+        };
+    }
+    doc
+}
+
+/// The rows (or triples) of a result as text, in their order.
+fn in_order(r: &QueryResult) -> Vec<String> {
+    let cell = |t: &Option<Term>| t.as_ref().map_or("-".into(), Term::to_string);
+    match r {
+        QueryResult::Solutions(s) => {
+            let row = |r: &Vec<Option<Term>>| r.iter().map(cell).collect::<Vec<_>>().join(" ");
+            s.rows().iter().map(row).collect()
+        }
+        QueryResult::Boolean(b) => vec![b.to_string()],
+        QueryResult::Graph(g) => {
+            let triple = |t: &Triple| format!("{} {} {}", t.subject(), t.predicate(), t.object());
+            g.iter().map(triple).collect()
+        }
+    }
+}
+
+/// 64-bit FNV-1a.
+fn fnv(text: &str) -> u64 {
+    let step = |h: u64, b: u8| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+    text.bytes().fold(0xCBF2_9CE4_8422_2325, step)
+}
+
+#[test]
+fn the_order_of_solutions_is_the_one_of_evaluating_step_by_step() {
+    // Digests of the ordered results of 100 queries each, with the values of RAND(), STRUUID() and
+    // BNODE(). They were computed by the first evaluator, which made the table of all solutions
+    // of every operator before the next one started.
+    const DIGESTS: [u64; 20] = [
+        0x53E30B9FE99816C6,
+        0x521EF86544B470C9,
+        0xE5A771ECC53ED6FC,
+        0xE0A77BE9D2F2AFF9,
+        0x98C3EAC5D4F837A2,
+        0x2E1FB725EA6FA1AA,
+        0x1D809D80AC29C765,
+        0x87BF7BAC24DF2F95,
+        0x5F75B5AD545ABA97,
+        0x8D69D0CAD6399B88,
+        0x509C3DB3D0C665DF,
+        0xD2433FA65C17C93D,
+        0x1CFF58199272C3A2,
+        0x5BF2F3D43A84C91E,
+        0xE6C5FFE8F040459A,
+        0x11D9228E352DFF9B,
+        0x79EB7AD6C210769F,
+        0x1A0B668E925ADAED,
+        0x2FDB1699777DA7DB,
+        0xD1A1FC4C0528A32A,
+    ];
+    let options = QueryOptions {
+        seed: 7,
+        max_solutions: Some(200_000),
+        ..Default::default()
+    };
+    let mut rng = Rng(269);
+    let mut digests = Vec::new();
+    let (mut rows, mut nonempty) = (0, 0);
+    for _ in DIGESTS {
+        let mut text = String::new();
+        for i in 0..100 {
+            let s = parse(&dense_document(&mut rng), Format::TriG);
+            let mut queries = Queries {
+                rng: &mut rng,
+                assigned: 0,
+            };
+            let q = queries.query();
+            let r = sparql::query(&s, &q, &options).unwrap_or_else(|e| panic!("{q}: {e}"));
+            let r = in_order(&r);
+            rows += r.len();
+            nonempty += usize::from(!r.is_empty());
+            text += &format!("{i}\n{}\n", r.join("\n"));
+        }
+        digests.push(fnv(&text));
+    }
+    assert!(
+        rows > 25_000 && nonempty > 1_200,
+        "{rows} rows of {nonempty} queries"
+    );
+    assert_eq!(digests, DIGESTS);
+}
+
+#[test]
+fn stopping_early_gives_a_part_of_all_solutions() {
+    let mut rng = Rng(2690);
+    let options = QueryOptions {
+        seed: 3,
+        ..Default::default()
+    };
+    let mut nonempty = 0;
+    for _ in 0..600 {
+        let s = parse(&dense_document(&mut rng), Format::TriG);
+        let group = Queries {
+            rng: &mut rng,
+            assigned: 0,
+        }
+        .group(2);
+        let run = |q: &str| {
+            let r = sparql::query(&s, q, &options);
+            in_order(&r.unwrap_or_else(|e| panic!("{q}: {e}")))
+        };
+        let all = run(&format!("SELECT * {{ {group} }}"));
+        nonempty += usize::from(!all.is_empty());
+        for (offset, limit) in [
+            (0, 1),
+            (rng.below(4), 1 + rng.below(6)),
+            (all.len() / 2, all.len()),
+        ] {
+            let part = run(&format!(
+                "SELECT * {{ {group} }} LIMIT {limit} OFFSET {offset}"
+            ));
+            let expected: Vec<String> = all.iter().skip(offset).take(limit).cloned().collect();
+            assert_eq!(part, expected, "{group} LIMIT {limit} OFFSET {offset}");
+        }
+        let found = (!all.is_empty()).to_string();
+        assert_eq!(run(&format!("ASK {{ {group} }}")), [found], "{group}");
+        for (not, passes) in [("", !all.is_empty()), ("NOT ", all.is_empty())] {
+            let q = format!("SELECT * {{ VALUES ?one {{ 1 }} FILTER {not}EXISTS {{ {group} }} }}");
+            assert_eq!(run(&q).len(), usize::from(passes), "{q}");
+        }
+    }
+    assert!(nonempty > 300, "{nonempty}");
+}
+
 // ----- updates against a model -----
 
 fn digest_of_dataset(quads: &BTreeSet<String>) -> [u8; 32] {
@@ -582,7 +2940,11 @@ impl Rng {
     }
 
     fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
-        items[(self.next() % items.len() as u64) as usize]
+        items[self.below(items.len())]
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
     }
 }
 
@@ -654,8 +3016,10 @@ fn ground_updates_equal_loading_the_resulting_dataset() {
     }
 }
 
+const REIFIES: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>";
+
 fn reifies() -> &'static str {
-    "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>"
+    REIFIES
 }
 
 #[test]
@@ -706,6 +3070,20 @@ fn updates_with_blank_nodes_and_annotations_follow_the_mapping() {
             }),
         ),
         ("CLEAR DEFAULT", String::new()),
+        // The reifier that the first operation leaves is an annotation again after the second.
+        (
+            "PREFIX : <http://example.org/> DELETE DATA { :flu :causedBy :virus } ;
+             INSERT DATA { :flu :causedBy :virus }",
+            with(""),
+        ),
+        // The triple and its annotation, in another graph.
+        (
+            "MOVE DEFAULT TO <http://example.org/g>",
+            lines
+                .iter()
+                .map(|l| l.replace(" .\n", " <http://example.org/g> .\n"))
+                .collect(),
+        ),
     ];
     for (text, expected) in &cases {
         let mut g = base.branch();
@@ -750,6 +3128,806 @@ fn updates_with_blank_nodes_and_annotations_follow_the_mapping() {
     assert_eq!(named.graph_names().len(), 1);
     assert_eq!(named.len(), 2 * rdf::to_dataset(&base).unwrap().len());
 }
+
+#[test]
+fn an_update_changes_what_it_says_and_nothing_else() {
+    let update = |g: &mut Graph, text: &str| {
+        sparql::update(g, text, &UpdateOptions::default()).unwrap_or_else(|e| panic!("{text}: {e}"))
+    };
+    let none = || Vec::<(&str, Value)>::new();
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["urn:a", "urn:b", "urn:unused", "carol"])
+        .unwrap();
+    g.set_node_attr("urn:a", "v", 1).unwrap();
+    g.add_parallel_edge("urn:a", "urn:b", Some("urn:p"), 42, none())
+        .unwrap();
+    // This edge is no triple.
+    g.add_parallel_edge("urn:b", "carol", Some("knows"), 3, none())
+        .unwrap();
+    let start = g.commit("not only RDF");
+    let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let of_loading = |doc: &str| -> String {
+        let nodes = parse(doc, Format::Turtle).nodes();
+        nodes
+            .iter()
+            .find(|n| n.starts_with("_:"))
+            .unwrap()
+            .to_string()
+    };
+    let blank = of_loading("[] <urn:q> 1 .");
+    let forget = format!("DELETE WHERE {{ ?b <urn:q> {one} }}");
+    type Expected<'a> = (&'a str, Vec<&'a str>, Vec<&'a str>, Vec<[&'a str; 4]>);
+    // An update, the nodes it adds and removes, and the edges it changes: ends and weights.
+    let cases: Vec<Expected<'_>> = vec![
+        (
+            "INSERT DATA { [] <urn:q> 1 }",
+            vec![one, &blank],
+            vec![],
+            vec![[&blank, one, "-", "1"]],
+        ),
+        // The edge between two nodes has the smallest weight of its triples.
+        (
+            "INSERT DATA { <urn:a> <urn:q> <urn:b> }",
+            vec![],
+            vec![],
+            vec![["urn:a", "urn:b", "42", "1"]],
+        ),
+        (
+            "DELETE DATA { <urn:a> <urn:q> <urn:b> }",
+            vec![],
+            vec![],
+            vec![["urn:a", "urn:b", "1", "42"]],
+        ),
+        (
+            "DELETE { <urn:a> ?p ?o } INSERT { <urn:a> ?p <urn:c> } WHERE { <urn:a> ?p ?o }",
+            vec!["urn:c"],
+            vec![],
+            vec![["urn:a", "urn:b", "42", "-"], ["urn:a", "urn:c", "-", "1"]],
+        ),
+        // A node goes with its last triple, unless it has attributes.
+        (
+            "DELETE DATA { <urn:a> <urn:p> <urn:c> }",
+            vec![],
+            vec!["urn:c"],
+            vec![["urn:a", "urn:c", "1", "-"]],
+        ),
+        (
+            &forget,
+            vec![],
+            vec![one, &blank],
+            vec![[&blank, one, "1", "-"]],
+        ),
+    ];
+    let mut before = start.clone();
+    for (text, added, removed, edges) in cases {
+        update(&mut g, text);
+        let after = g.commit(text);
+        let d = diff(&before, &after).unwrap();
+        let strings = |ids: &[std::sync::Arc<str>]| -> Vec<String> {
+            ids.iter().map(|id| id.to_string()).collect()
+        };
+        assert_eq!(strings(&d.added_nodes), added, "{text}");
+        assert_eq!(strings(&d.removed_nodes), removed, "{text}");
+        let show = |w: Option<u64>| w.map_or("-".into(), |w| w.to_string());
+        let mut changed: Vec<[String; 4]> = Vec::new();
+        for (u, v, before, after) in (d.added_edges.iter().map(|(u, v, w)| (u, v, None, Some(*w))))
+            .chain(
+                d.removed_edges
+                    .iter()
+                    .map(|(u, v, w)| (u, v, Some(*w), None)),
+            )
+            .chain(
+                d.weight_changes
+                    .iter()
+                    .map(|(u, v, a, b)| (u, v, Some(*a), Some(*b))),
+            )
+        {
+            changed.push([u.to_string(), v.to_string(), show(before), show(after)]);
+        }
+        changed.sort();
+        assert_eq!(changed, edges, "{text}");
+        assert!(d.node_attr_changes.is_empty(), "{text}");
+        // As many parallel edges as edges, because each of them has or gets one triple only.
+        assert_eq!(d.edge_attr_changes.len(), edges.len(), "{text}");
+        // The version can be written and read again.
+        let copy = Snapshot::from_bytes(&after.to_bytes()).unwrap();
+        assert_eq!(copy.content_digest(), after.content_digest(), "{text}");
+        before = after;
+    }
+}
+
+/// Attributes that no annotation can stand for.
+fn tags() -> Vec<(&'static str, Value)> {
+    vec![("tags", Value::from(vec![Value::Int(1)]))]
+}
+
+#[test]
+fn blank_nodes_with_more_than_rdf_keep_their_labels() {
+    let doc = "<urn:a> <urn:p> [ <urn:q> \"1\" , [ <urn:p> \"2\" ] ] .";
+    let update = "INSERT { ?x <urn:q> <urn:a> } WHERE { <urn:a> <urn:p> ?x }";
+    let document = parse(doc, Format::Turtle);
+    let grown = |g: &mut Graph| {
+        sparql::update(g, update, &UpdateOptions::default()).unwrap();
+        g.commit("grown")
+    };
+    let end = |s: &Snapshot, u: &str| s.neighbors(u).unwrap()[0].0.to_string();
+    let x = end(&document, "urn:a");
+    let nodes = document.nodes();
+    let y = nodes.iter().find(|n| n.starts_with("_:") && ***n != *x);
+    let y = y.unwrap().to_string();
+    // Nothing but RDF: the labels of loading the result.
+    let result = parse(&doc.replace("\"1\"", "\"1\" , <urn:a>"), Format::Turtle);
+    let s = grown(&mut document.branch());
+    assert_eq!(s.content_digest(), result.content_digest());
+    assert!(!s.has_node(&x) && !s.has_node(&y));
+    // Something else at one of the two blank nodes, at a triple, or in a triple term.
+    type Add<'a> = &'a dyn Fn(&mut Graph) -> chronograph_core::Result<()>;
+    let term = format!("<<( {x} <urn:p> \"1\" )>>");
+    let additions: [(&str, Add<'_>); 6] = [
+        ("attribute", &|g| g.set_node_attr(&y, "v", 1)),
+        ("weight", &|g| {
+            g.set_parallel_edge(&x, "\"1\"", "urn:q", 7, Vec::<(&str, Value)>::new())
+        }),
+        ("attributes of a triple", &|g| {
+            g.set_parallel_edge(&x, "\"1\"", "urn:q", 1, tags())
+        }),
+        ("edge that is no triple", &|g| {
+            g.add_parallel_edge(&y, "urn:a", Some("knows"), 1, tags())
+                .map(|_| ())
+        }),
+        ("triple term without a triple", &|g| g.add_node(&term)),
+        ("name of a graph of such edges", &|g| {
+            let key = format!("knows {x}");
+            g.add_parallel_edge("urn:a", "urn:a", Some(&key), 1, tags())
+                .map(|_| ())
+        }),
+    ];
+    for (name, add) in additions {
+        let mut g = document.branch();
+        add(&mut g).unwrap();
+        let before = g.commit(name);
+        let d = diff(&before, &grown(&mut g)).unwrap();
+        let added: Vec<_> = d
+            .added_edges
+            .iter()
+            .map(|(u, v, w)| (&**u, &**v, *w))
+            .collect();
+        assert_eq!(added, [(&*x, "urn:a", 1)], "{name}");
+        // The edge and its triple.
+        assert_eq!(
+            (d.len(), d.edge_attr_changes.len()),
+            (2, 1),
+            "{name}: {d:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reifier_with_more_than_rdf_stays_a_node() {
+    let doc = format!("_:r {REIFIES} <<( <urn:a> <urn:p> <urn:b> )>> ; <urn:q> \"note\" .");
+    let document = parse(&doc, Format::Turtle);
+    let r = document
+        .nodes()
+        .iter()
+        .find(|n| n.starts_with("_:"))
+        .unwrap()
+        .to_string();
+    let assert_triple = "INSERT DATA { <urn:a> <urn:p> <urn:b> }";
+    let options = UpdateOptions::default();
+    // The note becomes an attribute of the triple as soon as that is asserted.
+    let mut g = document.branch();
+    sparql::update(&mut g, assert_triple, &options).unwrap();
+    let s = g.commit("folded");
+    let edge = s.parallel_edge("urn:a", "urn:b", "urn:p").unwrap();
+    assert_eq!(edge.attrs.get("urn:q"), Some(&Value::from("note")));
+    assert_eq!(s.nodes().len(), 2);
+    // An attribute has no attributes and no weight, so what has them stays what it is.
+    type Add<'a> = &'a dyn Fn(&mut Graph) -> chronograph_core::Result<()>;
+    let note = "\"note\"";
+    let additions: [Add<'_>; 3] = [
+        &|g| g.set_node_attr(&r, "v", 1),
+        &|g| g.set_parallel_edge(&r, note, "urn:q", 7, Vec::<(&str, Value)>::new()),
+        &|g| g.set_parallel_edge(&r, note, "urn:q", 1, tags()),
+    ];
+    for (i, add) in additions.into_iter().enumerate() {
+        let mut g = document.branch();
+        add(&mut g).unwrap();
+        let before = g.commit("more");
+        sparql::update(&mut g, assert_triple, &options).unwrap();
+        let after = g.commit("asserted");
+        let edge = after.parallel_edge("urn:a", "urn:b", "urn:p").unwrap();
+        assert!(edge.attrs.is_empty(), "{i}");
+        let d = diff(&before, &after).unwrap();
+        assert!(
+            d.removed_nodes.is_empty() && d.removed_edges.is_empty(),
+            "{i}"
+        );
+        assert!(
+            d.node_attr_changes.is_empty() && d.weight_changes.is_empty(),
+            "{i}"
+        );
+        assert_eq!(d.edge_attr_changes.len(), 1, "{i}");
+    }
+
+    // Neither does an annotation replace other attributes of its triple, nor do these disappear with
+    // the triple.
+    let doc = format!(
+        "<urn:a> <urn:p> <urn:b> . <urn:c> <urn:about> _:r .
+         _:r {REIFIES} <<( <urn:a> <urn:p> <urn:b> )>> ; <urn:q> \"note\" ."
+    );
+    let forget = "DELETE WHERE { <urn:c> <urn:about> ?r }";
+    for tagged in [false, true] {
+        let mut g = parse(&doc, Format::Turtle).branch();
+        if tagged {
+            g.set_parallel_edge("urn:a", "urn:b", "urn:p", 1, tags())
+                .unwrap();
+        }
+        g.commit("about");
+        sparql::update(&mut g, forget, &options).unwrap();
+        let s = g.commit("forgotten");
+        let edge = s.parallel_edge("urn:a", "urn:b", "urn:p").unwrap();
+        let keys: Vec<&str> = edge.attrs.keys().map(|k| &**k).collect();
+        assert_eq!(keys, [if tagged { "tags" } else { "urn:q" }]);
+        assert_eq!(s.nodes().iter().any(|n| n.starts_with("_:")), tagged);
+        let delete = sparql::update(&mut g, "DELETE DATA { <urn:a> <urn:p> <urn:b> }", &options);
+        match delete {
+            Err(Error::InvalidArgument(e)) if tagged => assert!(e.contains("\"tags\""), "{e}"),
+            r => assert!(r.is_ok() && !tagged, "{r:?}"),
+        }
+        assert_eq!(g.has_uncommitted_edits(), !tagged);
+    }
+}
+
+/// A quad of a template: variables, blank nodes, terms in the syntax of N-Triples and triple terms
+/// of these, and the name of the graph, empty for the default graph.
+type Template = [&'static str; 4];
+
+/// Patterns with templates for `DELETE` and `INSERT`.
+const PATTERNS: &[(&str, &[Template], &[Template])] = &[
+    (
+        "?s ?p ?o",
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?s", "?p", "\"1\"", ""],
+            ["?s", "<urn:p>", "?o", ""],
+        ],
+        &[
+            ["?s", "<urn:q>", "_:n", ""],
+            ["_:n", "<urn:p>", "?o", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+            ["_:n", "<urn:p>", "_:m", ""],
+            ["_:m", "<urn:p>", "_:n", ""],
+            ["?s", "<urn:p>", "\"1\"", ""],
+            ["?o", "<urn:q>", "?s", ""],
+            ["?s", "?p", "?o", ""],
+            ["?s", "?p", "?o", "<urn:g>"],
+            // An annotation of the triple, and new blank nodes inside a triple term.
+            ["_:n", REIFIES, "<<( ?s ?p ?o )>>", ""],
+            ["_:n", "<urn:q>", "\"note\"", ""],
+            ["?s", "<urn:q>", "<<( _:n <urn:p> _:m )>>", ""],
+        ],
+    ),
+    // Annotations and reified triples, written as such.
+    (
+        "?s ?p ?o ~ ?r {| ?q ?z |}",
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?r", REIFIES, "<<( ?s ?p ?o )>>", ""],
+            ["?r", "?q", "?z", ""],
+        ],
+        &[
+            ["?r", "?q", "?s", ""],
+            ["_:n", REIFIES, "<<( ?s ?p ?o )>>", ""],
+            ["_:n", "?q", "?z", ""],
+            ["?r", REIFIES, "<<( ?r ?q ?z )>>", ""],
+            ["?s", "<urn:q>", "\"noted\"", ""],
+        ],
+    ),
+    (
+        "<< ?s ?p ?o ~ ?r >> .",
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?r", REIFIES, "<<( ?s ?p ?o )>>", ""],
+        ],
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?s", "?p", "?r", ""],
+            ["?r", "<urn:q>", "\"note\"", ""],
+            ["?r", REIFIES, "<<( ?o ?p ?s )>>", ""],
+            ["?r", REIFIES, "<<( ?s ?p ?o )>>", "<urn:g>"],
+        ],
+    ),
+    (
+        "GRAPH ?g { ?s ?p ?o }",
+        &[["?s", "?p", "?o", "?g"], ["?s", "?p", "?o", ""]],
+        &[
+            ["?s", "?p", "?o", ""],
+            ["?g", "<urn:p>", "\"1\"", "?g"],
+            ["<urn:a>", "<urn:p>", "<urn:b>", "?g"],
+            ["?g", "<urn:q>", "?s", ""],
+            ["_:n", "<urn:p>", "?o", "?g"],
+        ],
+    ),
+    (
+        "?s ?p ?o . ?o ?q ?x",
+        &[["?s", "?p", "?o", ""], ["?o", "?q", "?x", ""]],
+        &[
+            ["?x", "<urn:p>", "?s", ""],
+            ["?s", "?q", "_:n", ""],
+            ["?o", "<urn:q>", "\"2\"", ""],
+        ],
+    ),
+    (
+        "?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t . ?r ?p ?o",
+        &[["?r", "?p", "?o", ""], ["?r", REIFIES, "?t", ""]],
+        &[
+            ["_:n", REIFIES, "?t", ""],
+            ["_:n", "<urn:q>", "\"copy\"", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+            ["?r", "<urn:p>", "\"more\"", ""],
+            ["?r", "<urn:q>", "\"note\"", ""],
+            ["<urn:a>", "<urn:q>", "?r", ""],
+            ["?r", "<urn:q>", "<urn:a>", ""],
+            ["?r", "?p", "?o", "<urn:g>"],
+            ["<urn:a>", "<urn:p>", "?t", ""],
+        ],
+    ),
+    (
+        "GRAPH ?g { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> ?t . ?r ?p ?o }",
+        &[["?r", "?p", "?o", "?g"], ["?r", REIFIES, "?t", "?g"]],
+        &[
+            ["_:n", REIFIES, "?t", "?g"],
+            ["_:n", "<urn:q>", "\"copy\"", "?g"],
+            ["?r", "?p", "?o", ""],
+            ["?r", REIFIES, "?t", ""],
+        ],
+    ),
+    (
+        "?s ?p ?o BIND(BNODE() AS ?n) BIND(BNODE('k') AS ?m)",
+        &[["?s", "?p", "?o", ""]],
+        &[
+            ["?n", "<urn:p>", "\"1\"", ""],
+            ["?s", "?p", "?o", "?n"],
+            ["<urn:a>", "<urn:p>", "<urn:b>", "?n"],
+            ["?n", "<urn:p>", "?m", ""],
+            ["?m", "<urn:p>", "?n", "?n"],
+            ["_:n", "<urn:p>", "?n", ""],
+        ],
+    ),
+    (
+        "<urn:a> <urn:p> ?o",
+        &[["<urn:a>", "<urn:p>", "?o", ""]],
+        &[
+            ["_:n", "<urn:p>", "?o", ""],
+            ["?o", "<urn:p>", "_:n", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+        ],
+    ),
+    // `INSERT DATA` and `DELETE DATA`.
+    (
+        "",
+        &[
+            ["<urn:a>", "<urn:p>", "<urn:a>", ""],
+            ["<urn:a>", "<urn:p>", "\"1\"", ""],
+            ["<urn:b>", "<urn:p>", "<urn:a>", ""],
+            ["<urn:a>", "<urn:q>", "\"2\"", "<urn:g>"],
+        ],
+        &[
+            ["<urn:a>", "<urn:p>", "<urn:a>", ""],
+            ["<urn:a>", "<urn:p>", "\"1\"", ""],
+            ["<urn:b>", "<urn:p>", "<urn:a>", ""],
+            ["_:n", "<urn:p>", "\"1\"", ""],
+            ["_:n", "<urn:p>", "_:m", ""],
+            ["_:m", "<urn:p>", "_:n", ""],
+            ["_:n", "<urn:q>", "<urn:a>", "<urn:g>"],
+            ["_:n", REIFIES, "<<( <urn:a> <urn:p> \"1\" )>>", ""],
+            ["_:n", "<urn:q>", "<<( _:m <urn:p> <urn:a> )>>", ""],
+        ],
+    ),
+];
+
+/// A dataset with blank nodes in every position, reifiers, and structures that are alike.
+fn random_document(rng: &mut Rng) -> String {
+    let node = |rng: &mut Rng| {
+        rng.pick(&[
+            "<urn:a>", "<urn:b>", "_:x", "_:y", "_:z", "_:u", "_:v", "_:w",
+        ])
+    };
+    let graph = |rng: &mut Rng| rng.pick(&["", "", "", "<urn:g>", "_:x", "_:g"]);
+    let mut doc = String::new();
+    for _ in 0..2 + rng.below(8) {
+        let (s, p, g) = (node(rng), rng.pick(&["<urn:p>", "<urn:q>"]), graph(rng));
+        let any = node(rng);
+        let o = rng.pick(&["\"1\"", "\"2\"", "<urn:a>", any]);
+        doc += &format!("{s} {p} {o} {g} .\n");
+        if rng.below(3) == 0 {
+            // A reifier of this triple or, now and then, of one that nobody asserts.
+            let r = rng.pick(&["_:r", "_:s", "_:t", "_:x", "<urn:r>"]);
+            let s = if rng.below(4) == 0 { node(rng) } else { s };
+            let g = if rng.below(5) == 0 { graph(rng) } else { g };
+            doc += &format!("{r} {REIFIES} <<( {s} {p} {o} )>> {g} .\n");
+            if rng.below(4) > 0 {
+                doc += &format!("{r} <urn:q> \"note\" {g} .\n");
+            }
+        }
+    }
+    let shape = rng.below(8);
+    for i in 0..1 + rng.below(4) {
+        doc += &match shape {
+            0 => format!("_:c{i} <urn:p> \"1\" .\n"),
+            1 => format!("_:c{i} <urn:p> _:d{i} .\n"),
+            2 => format!("<urn:a> <urn:p> <urn:b> _:c{i} .\n"),
+            3 => format!("_:c{i} <urn:p> _:d{i} .\n_:d{i} <urn:p> _:c{i} .\n"),
+            _ => String::new(),
+        };
+    }
+    doc
+}
+
+type Quads = BTreeSet<Quad>;
+
+/// A random update, and the quads that it deletes and inserts in `s`, whose dataset is `quads`:
+/// `None` if its pattern reads something that is not RDF.
+fn random_update(rng: &mut Rng, s: &Snapshot, quads: &Quads) -> (String, Option<(Quads, Quads)>) {
+    let iri = |id: &str| (!id.is_empty()).then(|| Term::iri(id).unwrap());
+    if rng.below(8) == 0 {
+        let kind = rng.pick(&["ADD", "COPY", "MOVE", "CLEAR"]);
+        let (from, to) = (rng.pick(&["", "urn:g"]), rng.pick(&["", "urn:g", "urn:h"]));
+        let of = |g: &str| {
+            let name = iri(g);
+            quads.iter().filter(move |q| q.graph() == name.as_ref())
+        };
+        let name = |g: &str| match g {
+            "" => "DEFAULT".to_string(),
+            g => format!("GRAPH <{g}>"),
+        };
+        if kind == "CLEAR" {
+            let text = format!("CLEAR SILENT {}", name(from));
+            return (text, Some((of(from).cloned().collect(), Quads::new())));
+        }
+        let text = format!("{kind} SILENT {} TO {}", name(from), name(to));
+        let (mut deleted, mut inserted) = (Quads::new(), Quads::new());
+        if from != to && (from.is_empty() || of(from).next().is_some()) {
+            deleted.extend(of(to).filter(|_| kind != "ADD").cloned());
+            deleted.extend(of(from).filter(|_| kind == "MOVE").cloned());
+            for q in of(from) {
+                let (s, p, o) = (
+                    q.subject().clone(),
+                    q.predicate().clone(),
+                    q.object().clone(),
+                );
+                inserted.insert(Quad::new(s, p, o, iri(to)).unwrap());
+            }
+        }
+        return (text, Some((deleted, inserted)));
+    }
+    let (pattern, delete, insert) = PATTERNS[rng.below(PATTERNS.len())];
+    let mut choose = |from: &[Template], most: usize| -> Vec<Template> {
+        let n = rng.below(most + 1);
+        (0..n).map(|_| from[rng.below(from.len())]).collect()
+    };
+    let (mut delete, insert) = (choose(delete, 2), choose(insert, 3));
+    let data = pattern.is_empty();
+    if data && !insert.is_empty() {
+        delete.clear();
+    }
+    let (offset, limit) = (rng.below(4), 1 + rng.below(3));
+    let group = format!("{{ SELECT * {{ {pattern} }} OFFSET {offset} LIMIT {limit} }}");
+    // The solutions come from a query, which other tests compare with rdflib.
+    let query = if data {
+        "SELECT * {}".to_string()
+    } else {
+        format!("SELECT * {{ {group} }}")
+    };
+    let solutions = sparql::query(s, &query, &QueryOptions::default()).ok();
+    let instances = |templates: &[Template]| -> Option<Quads> {
+        let rows = solutions.as_ref()?.solutions().unwrap();
+        let mut out = Quads::new();
+        for i in 0..rows.len() {
+            let simple = |t: &str| match t.split_at(1) {
+                ("?", name) => rows.get(i, name).cloned(),
+                ("_", _) => Some(Term::blank(&format!("new-{i}-{}", &t[2..])).unwrap()),
+                ("<", _) => iri(&t[1..t.len() - 1]),
+                _ => Some(Term::from_node_id(t).unwrap()),
+            };
+            let value = |t: &str| {
+                let Some(parts) = t.strip_prefix("<<( ") else {
+                    return simple(t);
+                };
+                let mut parts = parts.split(' ').map(simple);
+                let mut next = || parts.next().unwrap();
+                match (next(), next(), next()) {
+                    (Some(s), Some(Term::Iri(p)), Some(o)) => {
+                        Triple::new(s, p, o).ok().map(Term::from)
+                    }
+                    _ => None,
+                }
+            };
+            for [s, p, o, g] in templates {
+                let graph = if g.is_empty() { None } else { value(g) };
+                if let (Some(s), Some(Term::Iri(p)), Some(o)) = (value(s), value(p), value(o))
+                    && (g.is_empty() || graph.is_some())
+                {
+                    out.extend(Quad::new(s, p, o, graph));
+                }
+            }
+        }
+        Some(out)
+    };
+    let texts = |templates: &[Template]| -> String {
+        let quad = |[s, p, o, g]: &Template| match *g {
+            "" => format!("{s} {p} {o} . "),
+            g => format!("GRAPH {g} {{ {s} {p} {o} }} "),
+        };
+        templates.iter().map(quad).collect()
+    };
+    let text = match (data, delete.is_empty()) {
+        (true, true) => format!("INSERT DATA {{ {}}}", texts(&insert)),
+        (true, false) => format!("DELETE DATA {{ {}}}", texts(&delete)),
+        _ => format!(
+            "DELETE {{ {}}} INSERT {{ {}}} WHERE {{ {group} }}",
+            texts(&delete),
+            texts(&insert)
+        ),
+    };
+    let effect = instances(&delete).zip(instances(&insert));
+    (text, effect)
+}
+
+/// The ends and the key of a parallel edge.
+type EdgeId = [String; 3];
+
+fn edge_id(q: &Quad) -> EdgeId {
+    let graph = q
+        .graph()
+        .map_or(String::new(), |g| format!(" {}", g.to_node_id()));
+    let key = q.predicate().as_str().to_string() + &graph;
+    [q.subject().to_node_id(), q.object().to_node_id(), key]
+}
+
+/// The dataset of a version, and what RDF does not see of it.
+#[derive(Debug, Default)]
+struct Held {
+    quads: Quads,
+    attributes: BTreeMap<String, String>,
+    /// Weights other than 1.
+    weights: BTreeMap<EdgeId, u64>,
+    /// Edges that are no triples, and triples with attributes that are no annotation.
+    foreign: BTreeMap<EdgeId, String>,
+    /// Nodes without an edge.
+    lonely: BTreeSet<String>,
+}
+
+impl Held {
+    fn of(s: &Snapshot) -> Held {
+        let mut held = Held::default();
+        // The triples alone, which can be read as RDF.
+        let mut pure = Graph::new_multi(true);
+        for n in s.nodes() {
+            let attrs = s.node_attrs(&n).unwrap();
+            if !attrs.is_empty() {
+                held.attributes.insert(n.to_string(), format!("{attrs:?}"));
+            }
+            if s.out_degree(&n).unwrap() + s.in_degree(&n).unwrap() == 0 {
+                held.lonely.insert(n.to_string());
+            }
+        }
+        for e in s.parallel_edges().unwrap() {
+            let id = [e.u.to_string(), e.v.to_string(), e.key.to_string()];
+            let triple = e.key.contains(':');
+            let annotated = !e.attrs.values().any(|v| matches!(v, Value::List(_)));
+            if e.weight != 1 {
+                held.weights.insert(id.clone(), e.weight);
+            }
+            if !triple || !annotated {
+                held.foreign.insert(id, format!("{:?}", e.attrs));
+            }
+            if triple {
+                for n in [&e.u, &e.v] {
+                    if !pure.has_node(n) {
+                        pure.add_node(n).unwrap();
+                    }
+                }
+                let attrs = e.attrs.iter().filter(|_| annotated);
+                let attrs = attrs.map(|(k, v)| (k.clone(), v.clone()));
+                pure.add_parallel_edge(&e.u, &e.v, Some(&e.key), 1, attrs)
+                    .unwrap();
+            }
+        }
+        let dataset = rdf::to_dataset(&pure.commit("")).unwrap();
+        held.quads = dataset.into_quads().into_iter().collect();
+        held
+    }
+
+    /// The blank nodes that `quads` connect with something here that RDF does not see.
+    fn tied(&self, quads: &Quads) -> BTreeSet<String> {
+        let blanks = |text: &str| -> BTreeSet<String> {
+            let words = text.split(' ').filter(|w| w.starts_with("_:"));
+            words.map(str::to_string).collect()
+        };
+        let nodes = self.attributes.keys().chain(&self.lonely).cloned();
+        let edges = self.weights.keys().chain(self.foreign.keys());
+        let texts = nodes.chain(edges.map(|id| id.join(" ")));
+        let mut tied: BTreeSet<String> = texts.flat_map(|t| blanks(&t)).collect();
+        loop {
+            let quads = quads.iter().map(|q| blanks(&q.to_nquads()));
+            let more = quads.filter(|b| !b.is_disjoint(&tied) && !b.is_subset(&tied));
+            let more: Vec<String> = more.flatten().collect();
+            if more.is_empty() {
+                return tied;
+            }
+            tied.extend(more);
+        }
+    }
+}
+
+/// Adds what RDF does not see: attributes and weights here and there and nodes without triples;
+/// with `foreign` also edges that are no triples, and attributes that no literal can stand for.
+fn add_other_data(rng: &mut Rng, g: &mut Graph, foreign: bool) {
+    let s = g.commit("so far");
+    let (nodes, edges) = (s.nodes(), s.parallel_edges().unwrap());
+    for n in &nodes {
+        if rng.below(5) == 0 {
+            g.set_node_attr(n, "rank", rng.below(9) as i64).unwrap();
+        }
+    }
+    for e in &edges {
+        let attrs: Vec<(&str, Value)> = match rng.below(20) {
+            0 if foreign => vec![("tags", Value::from(vec![Value::Int(1)]))],
+            _ => e.attrs.iter().map(|(k, v)| (&**k, v.clone())).collect(),
+        };
+        let weight = [0, 2, 42, u64::MAX, e.weight, e.weight][rng.below(16).min(5)];
+        g.set_parallel_edge(&e.u, &e.v, &e.key, weight, attrs)
+            .unwrap();
+    }
+    if rng.below(3) == 0 {
+        let id = rng.pick(&["urn:unused", "carol", "_:lonely", "\"text\""]);
+        if !g.has_node(id) {
+            g.add_node(id).unwrap();
+        }
+        if foreign && !nodes.is_empty() {
+            let n = &nodes[rng.below(nodes.len())];
+            let since: &[(&str, Value)] = &[("since", Value::Int(1))];
+            let attrs = since[rng.below(2)..].to_vec();
+            // (Unless there is one already.)
+            let _ = g.add_parallel_edge(n, id, Some("knows"), 3, attrs);
+        }
+    }
+}
+
+/// Runs random updates on a random workspace. After each one it holds the dataset that the
+/// deleted and inserted quads give, and everything that RDF does not see is as it was. Without such
+/// data, it holds exactly what loading that dataset gives.
+fn check_random_updates(seed: u64, steps: usize, mixed: bool) -> usize {
+    let mut rng = Rng(seed);
+    let mut g = parse(&random_document(&mut rng), Format::NQuads).branch();
+    let mut changes = 0;
+    for step in 0..steps {
+        if mixed && step % 3 == 0 {
+            // (Patterns that read foreign data are errors, so most workspaces have none.)
+            add_other_data(&mut rng, &mut g, seed.is_multiple_of(4));
+        }
+        let before = g.commit("before");
+        let held = Held::of(&before);
+        let (text, effect) = random_update(&mut rng, &before, &held.quads);
+        let lines = |quads: &Quads| quads.iter().map(Quad::to_nquads).collect::<String>();
+        let shown = || format!("seed {seed}, step {step}: {text}\n{held:#?}");
+        let result = sparql::update(&mut g, &text, &UpdateOptions::default());
+        let stats = match (&effect, result) {
+            (Some(_), Ok(stats)) => stats,
+            (None, Ok(_)) => continue,
+            // An error comes from data that is not RDF, and changes nothing.
+            (_, Err(e)) => {
+                assert!(!held.foreign.is_empty(), "{e}\n{}", shown());
+                assert!(!g.has_uncommitted_edits(), "{}", shown());
+                continue;
+            }
+        };
+        let (deleted, inserted) = effect.unwrap();
+        let mut expected: Quads = held.quads.difference(&deleted).cloned().collect();
+        expected.extend(inserted);
+        let gone: Quads = held.quads.difference(&expected).cloned().collect();
+        let added = expected.difference(&held.quads).count();
+        assert_eq!(
+            (stats.deleted, stats.inserted),
+            (gone.len(), added),
+            "{}",
+            shown()
+        );
+        // (An equal blank node in the place of another one is no edit.)
+        let changed = !gone.is_empty() || added > 0;
+        assert!(changed || !g.has_uncommitted_edits(), "{}", shown());
+        changes += usize::from(changed);
+
+        let after = g.commit("after");
+        let now = Held::of(&after);
+        let dataset = |quads: &Quads| rdf::Dataset::from_quads(quads.iter().cloned());
+        assert!(
+            dataset(&now.quads)
+                .is_isomorphic(&dataset(&expected), &Default::default())
+                .unwrap(),
+            "{}\nexpected\n{}\ngot\n{}",
+            shown(),
+            lines(&expected),
+            lines(&now.quads)
+        );
+        let copy = Snapshot::from_bytes(&after.to_bytes());
+        let copy = copy.unwrap_or_else(|e| panic!("{e}\n{}", shown()));
+        assert_eq!(copy.content_digest(), after.content_digest());
+        if !mixed {
+            let loaded = rdf::from_dataset(&dataset(&now.quads), None, "loaded").unwrap();
+            let loaded_lines = lines(&Held::of(&loaded).quads);
+            assert_eq!(lines(&now.quads), loaded_lines, "{}", shown());
+            assert_eq!(
+                after.content_digest(),
+                loaded.content_digest(),
+                "{}",
+                shown()
+            );
+            continue;
+        }
+        assert_eq!(now.attributes, held.attributes, "{}", shown());
+        assert_eq!(now.foreign, held.foreign, "{}", shown());
+        let gone: BTreeSet<EdgeId> = gone.iter().map(edge_id).collect();
+        let mut weights = held.weights.clone();
+        weights.retain(|id, _| !gone.contains(id));
+        assert_eq!(now.weights, weights, "{}", shown());
+        for n in &held.lonely {
+            assert!(after.has_node(n), "{n} is gone: {}", shown());
+        }
+        for n in now.lonely.difference(&held.lonely) {
+            assert!(now.attributes.contains_key(n), "{n} is left: {}", shown());
+        }
+        // Blank nodes with such data, or connected to one, are the nodes they were. (A reifier that
+        // is the attributes of an edge has a label in queries only, `_:r…`.)
+        let mut tied = now.tied(&expected);
+        tied.retain(|b| !b.starts_with("_:r"));
+        for q in &expected {
+            if let Term::Triple(t) = q.object()
+                && q.predicate().to_string() == REIFIES
+            {
+                let (s, p, o) = (t.subject(), t.predicate(), t.object());
+                let graph = q.graph().cloned();
+                let q_annotated = Quad::new(s.clone(), p.clone(), o.clone(), graph).unwrap();
+                let id = edge_id(&q_annotated);
+                let edge = after.parallel_edge(&id[0], &id[1], &id[2]);
+                if edge.is_ok_and(|e| !e.attrs.is_empty()) && !now.foreign.contains_key(&id) {
+                    tied.remove(&q.subject().to_node_id());
+                }
+            }
+        }
+        for q in held.quads.intersection(&expected) {
+            let words = q.to_nquads();
+            let mut blanks = words.split(' ').filter(|w| w.starts_with("_:")).peekable();
+            if blanks.peek().is_some() && blanks.all(|b| tied.contains(b)) {
+                assert!(
+                    now.quads.contains(q),
+                    "{q:?} moved: {}\ngot\n{}",
+                    shown(),
+                    lines(&now.quads)
+                );
+            }
+        }
+    }
+    changes
+}
+
+#[test]
+fn random_updates_equal_loading_the_resulting_dataset() {
+    let changes: usize = (0..150)
+        .map(|seed| check_random_updates(seed, 8, false))
+        .sum();
+    assert!(changes > 500, "{changes}");
+}
+
+#[test]
+fn random_updates_leave_alone_what_rdf_does_not_see() {
+    let changes: usize = (0..150)
+        .map(|seed| check_random_updates(seed, 9, true))
+        .sum();
+    assert!(changes > 500, "{changes}");
+}
+
 #[test]
 fn a_failing_update_changes_nothing() {
     let base = parse(DOC, Format::Turtle);
@@ -777,25 +3955,32 @@ fn a_failing_update_changes_nothing() {
         &UpdateOptions::default(),
     )
     .unwrap();
-    // An attribute that no annotation can stand for is refused, not turned into triples.
-    let pending = || {
-        let mut g = base.branch();
-        let (flu, virus) = ("http://example.org/flu", "http://example.org/virus");
-        let attrs = [(rdf::RDF_REIFIES, Value::from("note"))];
-        g.set_parallel_edge(flu, virus, "http://example.org/causedBy", 1, attrs)
-            .unwrap();
-        g
-    };
-    let mut g = pending();
-    let e = sparql::update(
-        &mut g,
-        "INSERT DATA { [] <http://example.org/p> 2 }",
-        &UpdateOptions::default(),
+    // An attribute that no annotation can stand for stays beside an update that does not concern it,
+    // and whatever reads annotations is refused.
+    let (flu, virus) = ("http://example.org/flu", "http://example.org/virus");
+    let caused_by = "http://example.org/causedBy";
+    let attrs = [(rdf::RDF_REIFIES, Value::from("note"))];
+    let mut g = base.branch();
+    g.set_parallel_edge(flu, virus, caused_by, 1, attrs.clone())
+        .unwrap();
+    let options = UpdateOptions::default();
+    let insert = "INSERT DATA { [] <http://example.org/p> 2 }";
+    assert_eq!(
+        sparql::update(&mut g, insert, &options).unwrap().inserted,
+        1
     );
-    assert!(e.unwrap_err().to_string().contains("is reserved"));
     let after = g.commit("after");
-    let expected = pending().commit("expected");
-    assert_eq!(after.content_digest(), expected.content_digest());
+    let kept = after.parallel_edge(flu, virus, caused_by).unwrap();
+    assert!(
+        kept.attrs
+            .iter()
+            .map(|(k, v)| (&**k, v))
+            .eq(attrs.iter().map(|(k, v)| (*k, v)))
+    );
+    let read = format!("{insert} ; DELETE WHERE {{ ?s ?p ?o }}");
+    let e = sparql::update(&mut g, &read, &options);
+    assert!(e.unwrap_err().to_string().contains("is reserved"));
+    assert_eq!(g.commit("").content_digest(), after.content_digest());
     let e = sparql::query(&after, "SELECT * { ?s ?p ?o }", &QueryOptions::default());
     assert!(e.unwrap_err().to_string().contains("is reserved"));
 }
@@ -1021,6 +4206,194 @@ fn work_is_linear_in_the_items_of_a_request() {
         .map(|(name, _)| *name)
         .collect();
     assert!(quadratic.is_empty(), "{quadratic:?}");
+}
+
+#[test]
+fn stats_count_the_net_effect_of_each_operation() {
+    // Ground quads are changed in place; blank nodes and annotations take the other path.
+    for object in [":o", "[]", ":o {| :since 1 |}", "[ :q :r ] {| :since 1 |}"] {
+        let doc = format!(
+            "PREFIX : <http://example.org/> :s :p {object} . :g1 {{ :s :p {object} . :s :q 1, 2 }}
+             :g2 {{ :s :q 2, 3 }}"
+        );
+        let s = parse(&doc, Format::TriG);
+        let update = |text: &str| {
+            let mut g = s.branch();
+            let text = format!("PREFIX : <http://example.org/> {text}");
+            let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+            let changed = g.has_uncommitted_edits();
+            (
+                (stats.deleted, stats.inserted),
+                changed,
+                nquads(&g.commit("")),
+            )
+        };
+        let same = "DELETE { :s :p ?x } INSERT { :s :p ?x } WHERE { :s :p ?x }";
+        assert_eq!(update(same), ((0, 0), false, nquads(&s)), "{object}");
+        let graphs = "DELETE { GRAPH ?g { ?s ?p ?o } } INSERT { GRAPH ?g { ?s ?p ?o } } WHERE { GRAPH ?g { ?s ?p ?o } }";
+        assert_eq!(update(graphs), ((0, 0), false, nquads(&s)), "{object}");
+        // One more quad, inserted twice, and one that was not there to delete.
+        let more =
+            "DELETE { :s :p ?x . :s :none ?x } INSERT { :s :p ?x . :s :new 1 } WHERE { :s :p ?x }";
+        let (stats, changed, _) = update(more);
+        assert_eq!((stats, changed), ((0, 1), true), "{object}");
+        // Operations are summed, even when one undoes the other.
+        let undone =
+            "INSERT DATA { :s :new [] } ; DELETE { ?s ?p ?o } WHERE { ?s :new ?o ; ?p ?o }";
+        assert_eq!(update(undone).0, (1, 1), "{object}");
+        // Graphs that overlap, against the operations on sets of quads.
+        let before = nquads(&s);
+        for kind in ["ADD", "COPY", "MOVE"] {
+            for (from, to) in [
+                ("g1", "g2"),
+                ("g2", "g1"),
+                ("g1", ""),
+                ("", "g1"),
+                ("g1", "g1"),
+            ] {
+                let end = |graph: &str| match graph {
+                    "" => " .\n".to_string(),
+                    g => format!(" <{EX}{g}> .\n"),
+                };
+                let of = |graph: &str| -> Vec<&String> {
+                    let in_graph = |q: &&String| match graph {
+                        "" => !["g1", "g2"].iter().any(|g| q.ends_with(&end(g))),
+                        g => q.ends_with(&end(g)),
+                    };
+                    before.iter().filter(in_graph).collect()
+                };
+                let mut after = before.clone();
+                if from != to {
+                    let doomed = [("COPY", vec![to]), ("MOVE", vec![to, from])];
+                    let doomed = doomed
+                        .iter()
+                        .filter(|(k, _)| *k == kind)
+                        .flat_map(|(_, g)| g);
+                    for quad in doomed.flat_map(|g| of(g)) {
+                        after.remove(quad);
+                    }
+                    let source = of(from).into_iter();
+                    after.extend(
+                        source.map(|q| q.strip_suffix(&end(from)).unwrap().to_string() + &end(to)),
+                    );
+                }
+                let expected = (
+                    before.difference(&after).count(),
+                    after.difference(&before).count(),
+                );
+                let name = |g: &str| {
+                    if g.is_empty() {
+                        "DEFAULT".into()
+                    } else {
+                        format!(":{g}")
+                    }
+                };
+                let text = format!("{kind} {} TO {}", name(from), name(to));
+                assert_eq!(update(&text).0, expected, "{text} with {object}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_has_one_sequence_of_random_values() {
+    let mint = |function: &str| {
+        format!("INSERT {{ <urn:a> <urn:p> ?id }} WHERE {{ BIND({function} AS ?id) }}")
+    };
+    let run = |text: &str, seed: u64| {
+        let mut g = Graph::new_multi(true);
+        let options = UpdateOptions {
+            seed,
+            ..Default::default()
+        };
+        let inserted = sparql::update(&mut g, text, &options).unwrap().inserted;
+        (inserted, nquads(&g.commit("")))
+    };
+    // The seed 0x9E3779B97F4A7C15 gives the state from which the generator does not move.
+    for seed in [0, 7, u64::MAX, 0x9E37_79B9_7F4A_7C15] {
+        for functions in [
+            ["UUID()", "UUID()", "UUID()"],
+            ["STRUUID()", "STRUUID()", "STRUUID()"],
+            ["RAND()", "RAND()", "RAND()"],
+            ["STRUUID()", "STRAFTER(STR(UUID()), 'uuid:')", "STRUUID()"],
+        ] {
+            let text = functions.map(mint).join(" ; ");
+            let (inserted, quads) = run(&text, seed);
+            assert_eq!((inserted, quads.len()), (3, 3), "{text} with seed {seed}");
+            assert_eq!(run(&text, seed).1, quads, "{text} is reproducible");
+            assert_ne!(run(&text, seed ^ 1).1, quads, "{text} depends on the seed");
+        }
+        // Operations continue the sequence of one query.
+        let values = "SELECT (STRUUID() AS ?id) { VALUES ?x { 1 2 3 } }";
+        let options = QueryOptions {
+            seed,
+            ..Default::default()
+        };
+        let r = sparql::query(&parse("", Format::Turtle), values, &options).unwrap();
+        let once: BTreeSet<_> = r
+            .solutions()
+            .unwrap()
+            .rows()
+            .iter()
+            .map(|row| format!("<urn:a> <urn:p> {} .\n", row[0].as_ref().unwrap()))
+            .collect();
+        assert_eq!(
+            run(&[(); 3].map(|()| mint("STRUUID()")).join(" ; "), seed).1,
+            once
+        );
+    }
+}
+
+#[test]
+fn an_operation_resolves_iris_against_its_own_base() {
+    let operation = |prologue: &str, function: &str| {
+        format!(
+            "{prologue} INSERT {{ <s> <relative> <ref> ; <computed> ?x }} WHERE {{ BIND({function}('ref') AS ?x) }}"
+        )
+    };
+    let requests = [
+        operation("BASE <http://a.example/x/>", "IRI"),
+        operation("BASE <http://b.example/y/z>", "URI"),
+        // A relative BASE, resolved against the one before it, and an inherited one.
+        operation("BASE <deeper/> PREFIX : <urn:>", "IRI"),
+        operation("", "URI"),
+        "CLEAR SILENT GRAPH <g>".into(),
+        operation("BASE <http://c.example/>", "IRI"),
+    ];
+    for base in [None, Some("http://option.example/".to_string())] {
+        let options = UpdateOptions {
+            base: base.clone(),
+            ..Default::default()
+        };
+        let mut text = requests.join(" ;\n");
+        let mut subjects = vec![
+            "a.example/x/s",
+            "b.example/y/s",
+            "b.example/y/deeper/s",
+            "c.example/s",
+        ];
+        if base.is_some() {
+            text = format!("{} ;\n{text}", operation("", "IRI"));
+            subjects.push("option.example/s");
+        }
+        let mut g = Graph::new_multi(true);
+        sparql::update(&mut g, &text, &options).unwrap();
+        let s = g.commit("");
+        // Each token <ref> and each IRI("ref") name one IRI.
+        let q = "SELECT ?s { ?s ?p ?o . ?s ?q ?o FILTER(STRENDS(STR(?p), '/relative') && STRENDS(STR(?q), '/computed')) }";
+        let mut expected: Vec<_> = subjects.iter().map(|s| [format!("<http://{s}>")]).collect();
+        expected.sort();
+        let mut found = select(&s, q);
+        found.sort();
+        assert_eq!(found, expected, "{text}");
+        assert_eq!(nquads(&s).len(), 2 * subjects.len());
+    }
+    // The prologue after the last operation has no effect, and without a base there is no IRI.
+    let mut g = Graph::new_multi(true);
+    let text =
+        "INSERT { <urn:s> <urn:p> ?x } WHERE { BIND(IRI('ref') AS ?x) } ; BASE <http://a.example/>";
+    let stats = sparql::update(&mut g, text, &UpdateOptions::default()).unwrap();
+    assert_eq!(stats.inserted, 0);
 }
 
 #[test]

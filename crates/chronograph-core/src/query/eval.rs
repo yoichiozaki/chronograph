@@ -3,17 +3,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::analysis::{has_aggregate, is_aggregate};
+use super::analysis::{is_aggregate, misplaced_aggregate};
 use super::exec::{Program, Row};
+use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Quantifier};
 use super::value::{
-    Key, Order, Slots, V, arithmetic, attrs_map, bool_or_null, cmp_with, compare, equal, err,
-    float_to_int, has_label, labels, truth,
+    Key, Slots, V, attrs_map, bool_or_null, cmp_with, combined, decides, decimal_to_int, equal,
+    err, float_to_int, has_label, labels, mean, negated, related, sum, truth,
 };
 use super::view::GraphView;
+use crate::algorithms::portable;
 use crate::attrs::Value;
 use crate::error::Result;
 use std::cmp::Ordering;
+
+/// The rows of a group, where aggregates are allowed.
+pub(crate) type Group<'r> = Option<&'r [&'r Row]>;
 
 /// Evaluation context of one statement on one graph view.
 pub(crate) struct Cx<'a, G> {
@@ -53,34 +58,161 @@ impl<'r> Scope<'r> {
     /// The value of variable `name`: `Ok(None)` while it is unbound, `Err` if no such variable
     /// is in scope.
     #[inline]
-    pub(crate) fn lookup(&self, name: &str) -> Result<Option<V>> {
+    pub(crate) fn lookup(&self, name: &str) -> Result<Option<&'r V>> {
         let mut local = self.locals;
         while let Some(l) = local {
             if l.name == name {
-                return Ok(Some(l.value.clone()));
+                return Ok(Some(&l.value));
             }
             local = l.outer;
         }
         if let Some(v) = self.aliases.and_then(|a| a.get(name)) {
-            return Ok(Some(v.clone()));
+            return Ok(Some(v));
         }
         let slot = *self
             .slots
             .get(name)
             .ok_or_else(|| err(format!("unknown variable `{name}`")))?;
-        Ok(self.row.get(slot).and_then(Option::as_ref).cloned())
+        Ok(self.row.get(slot).and_then(Option::as_ref))
+    }
+
+    /// The value of the bound variable `name`.
+    pub(crate) fn value(&self, name: &str) -> Result<&'r V> {
+        self.lookup(name)?
+            .ok_or_else(|| err(format!("variable `{name}` is used before it is bound")))
     }
 }
 
-/// `Order::Is(o)` for an `Ordering` between two values sorted with `cmp_with`.
-fn ordering<G: GraphView>(view: &G, a: &V, b: &V) -> Ordering {
-    cmp_with(a, b, &|x, y| view.node_order(x, y))
+/// A chain of operators at work (an [`Expr::Chain`] or an [`Expr::Compare`]).
+struct Operands<'e> {
+    /// What the operands so far give; for comparisons the last of them, and at the end whether
+    /// all are related.
+    value: V,
+    /// For comparisons, whether the neighbors so far are related.
+    related: Option<bool>,
+    comparison: bool,
+    /// The operator before the operand that is evaluated now, unless that is the first one.
+    op: Option<BinOp>,
+    /// The operators and operands after it.
+    rest: &'e [(BinOp, Expr)],
+}
+
+impl<'e> Operands<'e> {
+    /// The start of the chain `e` and its first operand, if `e` is a chain.
+    fn of(e: &'e Expr) -> Option<(Self, &'e Expr)> {
+        let (first, rest) = match e {
+            Expr::Chain(first, rest) | Expr::Compare(first, rest) => (first, rest),
+            _ => return None,
+        };
+        let start = Operands {
+            value: V::Null,
+            related: Some(true),
+            comparison: matches!(e, Expr::Compare(..)),
+            op: None,
+            rest,
+        };
+        Some((start, first))
+    }
+
+    /// Whether no operand of this chain, which begins with `first`, has parts of its own.
+    fn flat(&self, first: &Expr) -> bool {
+        let simple = |e: &Expr| match e {
+            Expr::Prop(x, _) => matches!(**x, Expr::Var(_)),
+            _ => matches!(e, Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_)),
+        };
+        simple(first) && self.rest.iter().all(|(_, x)| simple(x))
+    }
+
+    /// Takes the value of the operand that was evaluated and returns the next one to evaluate,
+    /// or `None` once `value` is the value of the chain. An operand is skipped if the value
+    /// before it decides the result.
+    #[inline(never)]
+    fn take(&mut self, operand: V) -> Result<Option<&'e Expr>> {
+        let op = self.op.take();
+        if self.comparison {
+            match op.map_or(Some(true), |op| related(op, &self.value, &operand)) {
+                Some(true) => {}
+                Some(false) => {
+                    self.value = V::Bool(false);
+                    return Ok(None);
+                }
+                None => self.related = None,
+            }
+            self.value = operand;
+        } else {
+            self.value = match op {
+                None => operand,
+                Some(op) => {
+                    let before = std::mem::replace(&mut self.value, V::Null);
+                    combined(op, before, operand)?
+                }
+            };
+        }
+        while let Some(((op, next), rest)) = self.rest.split_first() {
+            self.rest = rest;
+            if self.comparison || !decides(*op, &self.value)? {
+                self.op = Some(*op);
+                return Ok(Some(next));
+            }
+        }
+        if self.comparison {
+            self.value = bool_or_null(self.related);
+        }
+        Ok(None)
+    }
+}
+
+/// `x[from..to]` on values.
+#[inline(never)]
+fn sliced(x: V, from: Option<V>, to: Option<V>) -> Result<V> {
+    match (x, from, to) {
+        (V::Null, ..) | (_, Some(V::Null), _) | (_, _, Some(V::Null)) => Ok(V::Null),
+        (V::List(items), from, to) => {
+            let len = items.len() as i64;
+            let at = |bound: Option<V>, default: i64| -> Result<usize> {
+                match bound {
+                    None => Ok(default as usize),
+                    Some(V::Int(k)) => Ok(if k < 0 { len + k } else { k }.clamp(0, len) as usize),
+                    Some(other) => Err(err(format!(
+                        "a list slice needs integer bounds, got a {}",
+                        other.type_name()
+                    ))),
+                }
+            };
+            let (from, to) = (at(from, 0)?, at(to, len)?);
+            Ok(V::List(items.get(from..to).unwrap_or(&[]).to_vec()))
+        }
+        (other, ..) => Err(err(format!("cannot slice a {}", other.type_name()))),
+    }
 }
 
 impl<'a, G: GraphView> Cx<'a, G> {
     /// The total order of `ORDER BY`, `min` and `max` (nodes in ID order).
     pub(crate) fn order(&self, a: &V, b: &V) -> Ordering {
-        ordering(self.view, a, b)
+        cmp_with(a, b, &|x, y| self.view.node_order(x, y))
+    }
+
+    /// Whether every condition is true for `row`.
+    pub(crate) fn holds(
+        &self,
+        conditions: &[Condition<'_>],
+        row: &[Option<V>],
+        slots: &Slots,
+    ) -> Result<bool> {
+        let scope = Scope::new(row, slots);
+        for c in conditions {
+            let holds = match c {
+                Condition::True(e) => truth(&self.eval(e, &scope, None)?, "WHERE")?,
+                Condition::Related(a, op, b) => {
+                    let a = self.eval(a, &scope, None)?;
+                    related(*op, &a, &self.eval(b, &scope, None)?)
+                }
+            };
+            if holds != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn to_value(&self, v: &V) -> Value {
@@ -107,163 +239,124 @@ impl<'a, G: GraphView> Cx<'a, G> {
     }
 
     /// The value of `e` in `scope`; `group` holds the rows of the group when aggregates are
-    /// allowed. The common cheap expressions are handled here, everything else out of line, so
-    /// that the recursion over small expressions stays cheap.
-    pub(crate) fn eval(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
+    /// allowed.
+    ///
+    /// This only dispatches. Every kind of expression with parts has a function of its own,
+    /// which evaluates the parts and leaves the work on their values to yet another function, and
+    /// none of them is inlined: so a level of nesting takes no more stack than its own kind
+    /// needs, instead of what all of them together need.
+    pub(crate) fn eval(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
         match e {
             Expr::Lit(value) => Ok(V::from_value(value)),
-            Expr::Var(name) => {
-                if scope.locals.is_none()
-                    && scope.aliases.is_none()
-                    && let Some(&slot) = scope.slots.get(name.as_str())
-                    && let Some(Some(v)) = scope.row.get(slot)
-                {
-                    return Ok(v.clone());
-                }
-                self.var(name, scope)
-            }
-            Expr::Prop(x, key) => {
-                let base = self.eval(x, scope, group)?;
-                let attrs = match &base {
-                    V::Node(n) => self.view.node_attrs(*n),
-                    V::Edge(u, w) => self.view.edge_attrs(*u, *w),
-                    _ => return self.prop_of_value(base, key),
-                };
-                Ok(attrs
-                    .and_then(|m| m.get(key.as_str()))
-                    .map_or(V::Null, V::from_value))
-            }
-            Expr::Binary(op, a, b) => self.binary(*op, a, b, scope, group),
-            _ => self.eval_other(e, scope, group),
-        }
-    }
-
-    /// A variable that is not a bound slot of the row: a comprehension variable, a column
-    /// alias, an unbound slot (an error) or an unknown name (an error).
-    #[inline(never)]
-    fn var(&self, name: &str, scope: &Scope<'_>) -> Result<V> {
-        match scope.lookup(name)? {
-            Some(v) => Ok(v),
-            None => Err(err(format!("variable `{name}` is used before it is bound"))),
-        }
-    }
-
-    /// `x.key` of a value that is not a node or a relationship.
-    #[inline(never)]
-    fn prop_of_value(&self, base: V, key: &str) -> Result<V> {
-        match base {
-            V::Null => Ok(V::Null),
-            V::Map(map) => Ok(map.get(key).cloned().unwrap_or(V::Null)),
-            other => Err(err(format!(
-                "cannot read property `{key}` of a {}",
-                other.type_name()
-            ))),
-        }
-    }
-
-    /// The expressions that `eval` does not handle itself.
-    #[inline(never)]
-    fn eval_other(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
-        let ev = |x: &Expr| self.eval(x, scope, group);
-        Ok(match e {
-            Expr::Lit(_) | Expr::Var(_) | Expr::Prop(..) | Expr::Binary(..) => {
-                return self.eval(e, scope, group);
-            }
-            Expr::Null => V::Null,
-            Expr::Param(name) => match self.params.get(name) {
-                Some(value) => V::from_value(value),
-                None => return Err(err(format!("missing parameter ${name}"))),
-            },
-            Expr::Index(x, i) => self.index(ev(x)?, ev(i)?)?,
-            Expr::Slice(x, from, to) => self.slice(x, from, to, scope, group)?,
-            Expr::List(items) => V::List(items.iter().map(ev).collect::<Result<_>>()?),
-            Expr::Map(items) => V::Map(
-                items
-                    .iter()
-                    .map(|(k, x)| Ok((Arc::from(k.as_str()), ev(x)?)))
-                    .collect::<Result<_>>()?,
-            ),
-            Expr::Neg(x) => match ev(x)? {
-                V::Null => V::Null,
-                V::Int(i) => V::Int(i.checked_neg().ok_or_else(|| err("integer overflow"))?),
-                V::Float(f) => V::Float(-f),
-                other => return Err(err(format!("cannot negate a {}", other.type_name()))),
-            },
-            Expr::Not(x) => bool_or_null(truth(&ev(x)?, "NOT")?.map(|b| !b)),
-            Expr::IsNull(x, negated) => V::Bool(matches!(ev(x)?, V::Null) != *negated),
-            Expr::HasLabels(x, wanted) => match ev(x)? {
-                V::Null => V::Null,
-                V::Node(n) => {
-                    let attrs = self.view.node_attrs(n);
-                    V::Bool(wanted.iter().all(|l| has_label(attrs, l)))
-                }
-                other => {
-                    return Err(err(format!(
-                        "a label test needs a node, got a {}",
-                        other.type_name()
-                    )));
-                }
-            },
-            Expr::Case { .. } => self.case(e, scope, group)?,
-            Expr::ListComp { .. } | Expr::Quantified { .. } => self.over_list(e, scope, group)?,
-            Expr::Exists(k) => V::Bool(super::exec::exists(self, *k, scope)?),
+            Expr::Null => Ok(V::Null),
+            Expr::Var(name) => self.var(name, scope),
+            Expr::Param(name) => self.param(name),
+            Expr::Prop(x, key) => self.prop(x, key, scope, group),
+            Expr::Index(x, i) => self.index(x, i, scope, group),
+            Expr::Slice(x, from, to) => self.slice(x, from.as_deref(), to.as_deref(), scope, group),
+            Expr::List(items) => self.list(items, scope, group),
+            Expr::Map(items) => self.map(items, scope, group),
+            Expr::Neg(x) => self.neg(x, scope, group),
+            Expr::Not(x) => self.not(x, scope, group),
+            Expr::Chain(..) | Expr::Compare(..) => self.operators(e, scope, group),
+            Expr::IsNull(x, negated) => self.is_null(x, *negated, scope, group),
+            Expr::HasLabels(x, wanted) => self.has_labels(x, wanted, scope, group),
             Expr::Call {
                 name,
                 distinct,
                 star,
                 args,
-            } => {
-                if is_aggregate(name) {
-                    let Some(rows) = group else {
-                        return Err(err(format!(
-                            "{name}() is an aggregate and is only allowed in RETURN, WITH and \
-                             ORDER BY"
-                        )));
-                    };
-                    return self.aggregate(name, *distinct, *star, args, rows, scope);
-                }
-                if *star || *distinct {
-                    return Err(err(format!("{name}() does not take * or DISTINCT")));
-                }
-                let values = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
-                self.function(name, values)?
+            } => self.call(name, *distinct, *star, args, scope, group),
+            Expr::Case { .. } => self.case(e, scope, group),
+            Expr::ListComp { .. } => self.comprehension(e, scope, group),
+            Expr::Quantified { .. } => self.quantified(e, scope, group),
+            Expr::Exists(k) => self.exists(*k, scope),
+        }
+    }
+
+    #[inline(never)]
+    fn var(&self, name: &str, scope: &Scope<'_>) -> Result<V> {
+        scope.value(name).cloned()
+    }
+
+    #[inline(never)]
+    fn param(&self, name: &str) -> Result<V> {
+        match self.params.get(name) {
+            Some(value) => Ok(V::from_value(value)),
+            None => Err(err(format!("missing parameter ${name}"))),
+        }
+    }
+
+    /// The value of `x`: a variable where it is, without a copy, anything else in `kept`.
+    fn read<'v>(
+        &self,
+        x: &Expr,
+        scope: &Scope<'v>,
+        group: Group<'_>,
+        kept: &'v mut V,
+    ) -> Result<&'v V> {
+        if let Expr::Var(name) = x {
+            return scope.value(name);
+        }
+        *kept = self.eval(x, scope, group)?;
+        Ok(kept)
+    }
+
+    /// `x.key`.
+    #[inline(never)]
+    fn prop(&self, x: &Expr, key: &str, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let mut kept = V::Null;
+        self.property(self.read(x, scope, group, &mut kept)?, key)
+    }
+
+    #[inline(never)]
+    fn property(&self, x: &V, key: &str) -> Result<V> {
+        let attrs = match x {
+            V::Node(n) => self.view.node_attrs(*n),
+            V::Edge(u, w) => self.view.edge_attrs(*u, *w),
+            V::Null => None,
+            V::Map(map) => return Ok(map.get(key).cloned().unwrap_or(V::Null)),
+            other => {
+                return Err(err(format!(
+                    "cannot read property `{key}` of a {}",
+                    other.type_name()
+                )));
             }
-        })
+        };
+        Ok(attrs
+            .and_then(|m| m.get(key))
+            .map_or(V::Null, V::from_value))
     }
 
     /// `x[i]`.
     #[inline(never)]
-    fn index(&self, x: V, i: V) -> Result<V> {
-        Ok(match (x, i) {
-            (V::Null, _) | (_, V::Null) => V::Null,
+    fn index(&self, x: &Expr, i: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let mut kept = V::Null;
+        let x = self.read(x, scope, group, &mut kept)?;
+        let i = self.eval(i, scope, group)?;
+        self.element(x, &i)
+    }
+
+    #[inline(never)]
+    fn element(&self, x: &V, i: &V) -> Result<V> {
+        match (x, i) {
+            (V::Null, _) | (_, V::Null) => Ok(V::Null),
             (V::List(items), V::Int(k)) => {
                 let len = items.len() as i64;
-                let k = if k < 0 { len + k } else { k };
-                if (0..len).contains(&k) {
+                let k = if *k < 0 { len + k } else { *k };
+                Ok(if (0..len).contains(&k) {
                     items[k as usize].clone()
                 } else {
                     V::Null
-                }
+                })
             }
-            (V::Map(map), V::Str(k)) => map.get(&k).cloned().unwrap_or(V::Null),
-            (V::Node(n), V::Str(k)) => self
-                .view
-                .node_attrs(n)
-                .and_then(|m| m.get(&*k))
-                .map_or(V::Null, V::from_value),
-            (V::Edge(u, w), V::Str(k)) => self
-                .view
-                .edge_attrs(u, w)
-                .and_then(|m| m.get(&*k))
-                .map_or(V::Null, V::from_value),
-            (a, b) => {
-                return Err(err(format!(
-                    "cannot index a {} with a {}",
-                    a.type_name(),
-                    b.type_name()
-                )));
-            }
-        })
+            (V::Map(_) | V::Node(_) | V::Edge(..), V::Str(key)) => self.property(x, key),
+            (x, i) => Err(err(format!(
+                "cannot index a {} with a {}",
+                x.type_name(),
+                i.type_name()
+            ))),
+        }
     }
 
     /// `x[from..to]`.
@@ -271,46 +364,139 @@ impl<'a, G: GraphView> Cx<'a, G> {
     fn slice(
         &self,
         x: &Expr,
-        from: &Option<Box<Expr>>,
-        to: &Option<Box<Expr>>,
+        from: Option<&Expr>,
+        to: Option<&Expr>,
         scope: &Scope<'_>,
-        group: Option<&[&Row]>,
+        group: Group<'_>,
     ) -> Result<V> {
-        let ev = |x: &Expr| self.eval(x, scope, group);
-        let list = ev(x)?;
-        let bound =
-            |b: &Option<Box<Expr>>| -> Result<Option<V>> { b.as_ref().map(|b| ev(b)).transpose() };
-        let (from, to) = (bound(from)?, bound(to)?);
-        Ok(match (list, from, to) {
-            (V::Null, ..) | (_, Some(V::Null), _) | (_, _, Some(V::Null)) => V::Null,
-            (V::List(items), from, to) => {
-                let len = items.len() as i64;
-                let at = |b: Option<V>, default: i64| -> Result<i64> {
-                    match b {
-                        None => Ok(default),
-                        Some(V::Int(k)) => Ok(if k < 0 { len + k } else { k }.clamp(0, len)),
-                        Some(other) => Err(err(format!(
-                            "a list slice needs integer bounds, got a {}",
-                            other.type_name()
-                        ))),
-                    }
-                };
-                let (a, b) = (at(from, 0)?, at(to, len)?);
-                if a >= b {
-                    V::List(Vec::new())
-                } else {
-                    V::List(items[a as usize..b as usize].to_vec())
+        let x = self.eval(x, scope, group)?;
+        let from = match from {
+            Some(e) => Some(self.eval(e, scope, group)?),
+            None => None,
+        };
+        let to = match to {
+            Some(e) => Some(self.eval(e, scope, group)?),
+            None => None,
+        };
+        sliced(x, from, to)
+    }
+
+    #[inline(never)]
+    fn list(&self, items: &[Expr], scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let mut out = Vec::with_capacity(items.len());
+        for x in items {
+            out.push(self.eval(x, scope, group)?.inner()?);
+        }
+        Ok(V::List(out))
+    }
+
+    #[inline(never)]
+    fn map(&self, items: &[(String, Expr)], scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let mut out = BTreeMap::new();
+        for (key, x) in items {
+            let value = self.eval(x, scope, group)?.inner()?;
+            out.insert(Arc::from(key.as_str()), value);
+        }
+        Ok(V::Map(out))
+    }
+
+    #[inline(never)]
+    fn neg(&self, x: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        negated(&self.eval(x, scope, group)?)
+    }
+
+    #[inline(never)]
+    fn not(&self, x: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let x = self.eval(x, scope, group)?;
+        Ok(bool_or_null(truth(&x, "NOT")?.map(|b| !b)))
+    }
+
+    /// The value of a chain of operators (`e` is one), from left to right.
+    ///
+    /// An operand is often another chain, of operators that bind tighter. The chains around it
+    /// wait in `outer` instead of on the stack, so that a level of nesting takes the same stack
+    /// whatever operators it has.
+    #[inline(never)]
+    fn operators(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let mut outer: Vec<Operands<'_>> = Vec::new();
+        let (mut chain, mut operand) = Operands::of(e).expect("called for chains");
+        loop {
+            // (A chain that nests no deeper is cheaper to evaluate by a call.)
+            if let Some((inner, first)) = Operands::of(operand)
+                && !inner.flat(first)
+            {
+                outer.push(std::mem::replace(&mut chain, inner));
+                operand = first;
+                continue;
+            }
+            let mut value = self.eval(operand, scope, group)?;
+            loop {
+                if let Some(next) = chain.take(value)? {
+                    operand = next;
+                    break;
+                }
+                value = std::mem::replace(&mut chain.value, V::Null);
+                match outer.pop() {
+                    Some(around) => chain = around,
+                    None => return Ok(value),
                 }
             }
-            (other, ..) => {
-                return Err(err(format!("cannot slice a {}", other.type_name())));
+        }
+    }
+
+    #[inline(never)]
+    fn is_null(&self, x: &Expr, negated: bool, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let x = self.eval(x, scope, group)?;
+        Ok(V::Bool(matches!(x, V::Null) != negated))
+    }
+
+    #[inline(never)]
+    fn has_labels(
+        &self,
+        x: &Expr,
+        wanted: &[String],
+        scope: &Scope<'_>,
+        group: Group<'_>,
+    ) -> Result<V> {
+        match self.eval(x, scope, group)? {
+            V::Null => Ok(V::Null),
+            V::Node(n) => {
+                let attrs = self.view.node_attrs(n);
+                Ok(V::Bool(wanted.iter().all(|l| has_label(attrs, l))))
             }
-        })
+            other => Err(err(format!(
+                "a label test needs a node, got a {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn call(
+        &self,
+        name: &str,
+        distinct: bool,
+        star: bool,
+        args: &[Expr],
+        scope: &Scope<'_>,
+        group: Group<'_>,
+    ) -> Result<V> {
+        if is_aggregate(name) {
+            return self.aggregate(name, distinct, star, args, scope, group);
+        }
+        if star || distinct {
+            return Err(err(format!("{name}() does not take * or DISTINCT")));
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for x in args {
+            values.push(self.eval(x, scope, group)?);
+        }
+        self.function(name, values)
     }
 
     /// `CASE` (`e` is one).
     #[inline(never)]
-    fn case(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
+    fn case(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
         let Expr::Case {
             operand,
             whens,
@@ -319,43 +505,62 @@ impl<'a, G: GraphView> Cx<'a, G> {
         else {
             unreachable!("called for CASE")
         };
-        let ev = |x: &Expr| self.eval(x, scope, group);
-        let subject = operand.as_ref().map(|o| ev(o)).transpose()?;
+        let subject = match operand {
+            Some(x) => Some(self.eval(x, scope, group)?),
+            None => None,
+        };
         for (when, then) in whens {
-            let w = ev(when)?;
+            let when = self.eval(when, scope, group)?;
             let hit = match &subject {
-                Some(s) => equal(s, &w) == Some(true),
-                None => truth(&w, "WHEN")? == Some(true),
+                Some(x) => equal(x, &when),
+                None => truth(&when, "WHEN")?,
             };
-            if hit {
-                return ev(then);
+            if hit == Some(true) {
+                return self.eval(then, scope, group);
             }
         }
         match default {
-            Some(d) => ev(d),
+            Some(x) => self.eval(x, scope, group),
             None => Ok(V::Null),
         }
     }
 
-    /// A list comprehension or a quantifier (`e` is one).
+    /// The elements of the list `x` that a comprehension or quantifier goes through, `None` for
+    /// null.
+    fn elements(
+        &self,
+        x: &Expr,
+        what: &str,
+        scope: &Scope<'_>,
+        group: Group<'_>,
+    ) -> Result<Option<Vec<V>>> {
+        match self.eval(x, scope, group)? {
+            V::Null => Ok(None),
+            V::List(items) => Ok(Some(items)),
+            other => Err(err(format!(
+                "{what} needs a list, got a {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// A list comprehension (`e` is one).
     #[inline(never)]
-    fn over_list(&self, e: &Expr, scope: &Scope<'_>, group: Option<&[&Row]>) -> Result<V> {
-        let (var, list, what) = match e {
-            Expr::ListComp { var, list, .. } => (var, list, "a list comprehension"),
-            Expr::Quantified { var, list, .. } => (var, list, "a quantifier"),
-            _ => unreachable!("called for list comprehensions and quantifiers"),
+    fn comprehension(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let Expr::ListComp {
+            var,
+            list,
+            filter,
+            map,
+        } = e
+        else {
+            unreachable!("called for list comprehensions")
         };
-        let items = match self.eval(list, scope, group)? {
-            V::Null => return Ok(V::Null),
-            V::List(items) => items,
-            other => {
-                return Err(err(format!(
-                    "{what} needs a list, got a {}",
-                    other.type_name()
-                )));
-            }
+        let Some(items) = self.elements(list, "a list comprehension", scope, group)? else {
+            return Ok(V::Null);
         };
-        let with = |item: V, f: &mut dyn FnMut(&Local<'_>, &Scope<'_>) -> Result<()>| {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
             let local = Local {
                 name: var,
                 value: item,
@@ -365,39 +570,50 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 locals: Some(&local),
                 ..*scope
             };
-            f(&local, &inner)
-        };
-        if let Expr::ListComp { filter, map, .. } = e {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                with(item, &mut |local, inner| {
-                    if let Some(f) = filter
-                        && truth(&self.eval(f, inner, group)?, "WHERE")? != Some(true)
-                    {
-                        return Ok(());
-                    }
-                    out.push(match map {
-                        Some(m) => self.eval(m, inner, group)?,
-                        None => local.value.clone(),
-                    });
-                    Ok(())
-                })?;
+            if let Some(f) = filter
+                && truth(&self.eval(f, &inner, group)?, "WHERE")? != Some(true)
+            {
+                continue;
             }
-            return Ok(V::List(out));
+            out.push(match map {
+                Some(x) => self.eval(x, &inner, group)?.inner()?,
+                None => local.value,
+            });
         }
-        let Expr::Quantified { kind, pred, .. } = e else {
-            unreachable!("matched above")
+        Ok(V::List(out))
+    }
+
+    /// A quantifier (`e` is one).
+    #[inline(never)]
+    fn quantified(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let Expr::Quantified {
+            kind,
+            var,
+            list,
+            pred,
+        } = e
+        else {
+            unreachable!("called for quantifiers")
+        };
+        let Some(items) = self.elements(list, "a quantifier", scope, group)? else {
+            return Ok(V::Null);
         };
         let (mut trues, mut falses, mut unknown) = (0usize, 0usize, false);
         for item in items {
-            with(item, &mut |_, inner| {
-                match truth(&self.eval(pred, inner, group)?, "WHERE")? {
-                    Some(true) => trues += 1,
-                    Some(false) => falses += 1,
-                    None => unknown = true,
-                }
-                Ok(())
-            })?;
+            let local = Local {
+                name: var,
+                value: item,
+                outer: scope.locals,
+            };
+            let inner = Scope {
+                locals: Some(&local),
+                ..*scope
+            };
+            match truth(&self.eval(pred, &inner, group)?, "WHERE")? {
+                Some(true) => trues += 1,
+                Some(false) => falses += 1,
+                None => unknown = true,
+            }
         }
         Ok(bool_or_null(match kind {
             Quantifier::Any if trues > 0 => Some(true),
@@ -411,90 +627,12 @@ impl<'a, G: GraphView> Cx<'a, G> {
         }))
     }
 
-    fn binary(
-        &self,
-        op: BinOp,
-        a: &Expr,
-        b: &Expr,
-        scope: &Scope<'_>,
-        group: Option<&[&Row]>,
-    ) -> Result<V> {
-        let ev = |x: &Expr| self.eval(x, scope, group);
-        match op {
-            BinOp::And | BinOp::Or | BinOp::Xor => {
-                let name = match op {
-                    BinOp::And => "AND",
-                    BinOp::Or => "OR",
-                    _ => "XOR",
-                };
-                let x = truth(&ev(a)?, name)?;
-                // Short-circuit like Kleene logic allows.
-                match (op, x) {
-                    (BinOp::And, Some(false)) => return Ok(V::Bool(false)),
-                    (BinOp::Or, Some(true)) => return Ok(V::Bool(true)),
-                    _ => {}
-                }
-                let y = truth(&ev(b)?, name)?;
-                Ok(bool_or_null(match op {
-                    BinOp::And => match (x, y) {
-                        (_, Some(false)) => Some(false),
-                        (Some(true), Some(true)) => Some(true),
-                        _ => None,
-                    },
-                    BinOp::Or => match (x, y) {
-                        (_, Some(true)) => Some(true),
-                        (Some(false), Some(false)) => Some(false),
-                        _ => None,
-                    },
-                    _ => x.zip(y).map(|(p, q)| p != q),
-                }))
-            }
-            BinOp::Eq => Ok(bool_or_null(equal(&ev(a)?, &ev(b)?))),
-            BinOp::Ne => Ok(bool_or_null(equal(&ev(a)?, &ev(b)?).map(|e| !e))),
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let o = compare(&ev(a)?, &ev(b)?);
-                Ok(bool_or_null(o.map(|o| match o {
-                    Order::Unordered => false,
-                    Order::Is(o) => match op {
-                        BinOp::Lt => o == Ordering::Less,
-                        BinOp::Le => o != Ordering::Greater,
-                        BinOp::Gt => o == Ordering::Greater,
-                        _ => o != Ordering::Less,
-                    },
-                })))
-            }
-            BinOp::In => {
-                let x = ev(a)?;
-                match ev(b)? {
-                    V::Null => Ok(V::Null),
-                    V::List(items) => {
-                        let mut unknown = false;
-                        for item in &items {
-                            match equal(&x, item) {
-                                Some(true) => return Ok(V::Bool(true)),
-                                None => unknown = true,
-                                Some(false) => {}
-                            }
-                        }
-                        Ok(if unknown { V::Null } else { V::Bool(false) })
-                    }
-                    other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
-                }
-            }
-            BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => match (ev(a)?, ev(b)?) {
-                (V::Str(x), V::Str(y)) => Ok(V::Bool(match op {
-                    BinOp::StartsWith => x.starts_with(&*y),
-                    BinOp::EndsWith => x.ends_with(&*y),
-                    _ => x.contains(&*y),
-                })),
-                _ => Ok(V::Null),
-            },
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                arithmetic(op, ev(a)?, ev(b)?)
-            }
-        }
+    #[inline(never)]
+    fn exists(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
+        super::exec::exists(self, k, scope).map(V::Bool)
     }
 
+    #[inline(never)]
     fn function(&self, name: &str, args: Vec<V>) -> Result<V> {
         let arity = |n: usize| -> Result<()> {
             if args.len() == n {
@@ -710,23 +848,14 @@ impl<'a, G: GraphView> Cx<'a, G> {
                     "floor" => f.floor(),
                     "round" => f.round(),
                     "sqrt" => f.sqrt(),
-                    "exp" => f.exp(),
-                    _ => f.ln(),
+                    "exp" => portable::exp(f),
+                    _ => portable::ln(f),
                 })
             }
             "tointeger" => match x {
                 V::Int(_) => x.clone(),
                 V::Float(f) => float_to_int(*f).map_or(V::Null, V::Int),
-                V::Str(s) => s.trim().parse::<i64>().map_or_else(
-                    |_| {
-                        s.trim()
-                            .parse::<f64>()
-                            .ok()
-                            .and_then(float_to_int)
-                            .map_or(V::Null, V::Int)
-                    },
-                    V::Int,
-                ),
+                V::Str(s) => decimal_to_int(s.trim()).map_or(V::Null, V::Int),
                 V::Bool(b) => V::Int(i64::from(*b)),
                 _ => V::Null,
             },
@@ -770,15 +899,20 @@ impl<'a, G: GraphView> Cx<'a, G> {
         })
     }
 
+    /// An aggregate over the rows of `group`.
+    #[inline(never)]
     fn aggregate(
         &self,
         name: &str,
         distinct: bool,
         star: bool,
         args: &[Expr],
-        rows: &[&Row],
         scope: &Scope<'_>,
+        group: Group<'_>,
     ) -> Result<V> {
+        let Some(rows) = group else {
+            return Err(misplaced_aggregate(name));
+        };
         if star {
             if name != "count" || !args.is_empty() {
                 return Err(err("only count(*) takes *"));
@@ -791,24 +925,33 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 args.len()
             )));
         }
-        if has_aggregate(&args[0]) {
-            return Err(err("aggregates cannot be nested"));
-        }
         let mut values = Vec::with_capacity(rows.len());
         for row in rows {
-            let inner = Scope { row, ..*scope };
+            // The rows before the projection, without its columns: one of the same name does not
+            // hide a variable here, as it does in the rest of an ORDER BY.
+            let inner = Scope {
+                row,
+                aliases: None,
+                ..*scope
+            };
             let v = self.eval(&args[0], &inner, None)?;
             if !matches!(v, V::Null) {
                 values.push(v);
             }
         }
+        self.aggregated(name, distinct, values)
+    }
+
+    /// The aggregate `name` of `values`, none of which is null.
+    #[inline(never)]
+    fn aggregated(&self, name: &str, distinct: bool, mut values: Vec<V>) -> Result<V> {
         if distinct {
             let mut seen = BTreeSet::new();
             values.retain(|v| seen.insert(Key(vec![v.clone()])));
         }
         Ok(match name {
             "count" => V::Int(values.len() as i64),
-            "collect" => V::List(values),
+            "collect" => V::List(values.into_iter().map(V::inner).collect::<Result<_>>()?),
             "min" => values
                 .into_iter()
                 .min_by(|a, b| self.order(a, b))
@@ -818,56 +961,16 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 .max_by(|a, b| self.order(a, b))
                 .unwrap_or(V::Null),
             "sum" | "avg" => {
-                // Integers are added exactly (an i128 holds any realistic number of i64 values),
-                // floats on their own, so that integer cancellation is never lost to rounding.
-                let mut ints: i128 = 0;
-                let mut floats = 0.0;
-                let mut any_float = false;
-                for v in &values {
-                    match v {
-                        V::Int(i) => {
-                            ints = ints
-                                .checked_add(i128::from(*i))
-                                .ok_or_else(|| err(format!("{name}() overflows")))?;
-                        }
-                        V::Float(f) => {
-                            any_float = true;
-                            floats += f;
-                        }
-                        other => {
-                            return Err(err(format!(
-                                "{name}() needs numbers, got a {}",
-                                other.type_name()
-                            )));
-                        }
-                    }
+                let number = |v: &V| matches!(v, V::Int(_) | V::Float(_));
+                if let Some(other) = values.iter().find(|v| !number(v)) {
+                    return Err(err(format!(
+                        "{name}() needs numbers, got a {}",
+                        other.type_name()
+                    )));
                 }
-                if name == "avg" {
-                    if values.is_empty() {
-                        return Ok(V::Null);
-                    }
-                    let n = values.len() as f64;
-                    let mean = (ints as f64 + floats) / n;
-                    let finite = values
-                        .iter()
-                        .all(|v| !matches!(v, V::Float(f) if !f.is_finite()));
-                    if mean.is_finite() || !finite {
-                        V::Float(mean)
-                    } else {
-                        // The total of finite values overflowed: add the values divided by n.
-                        let scaled: f64 = values
-                            .iter()
-                            .map(|v| match v {
-                                V::Float(f) => f / n,
-                                _ => 0.0,
-                            })
-                            .sum();
-                        V::Float(ints as f64 / n + scaled)
-                    }
-                } else if any_float {
-                    V::Float(ints as f64 + floats)
-                } else {
-                    V::Int(i64::try_from(ints).map_err(|_| err("sum() overflows 64-bit integers"))?)
+                match name {
+                    "sum" => sum(&values)?,
+                    _ => mean(&values).map_or(V::Null, V::Float),
                 }
             }
             _ => unreachable!("aggregate names are checked"),

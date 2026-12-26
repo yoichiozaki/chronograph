@@ -466,7 +466,7 @@ pub fn repair(
     options: &RepairOptions,
 ) -> Result<Repair> {
     let alignment = check_alignment(alignment)?;
-    let base = union(a, b, "ontologies")?;
+    let base = union(a, b)?;
     let datalog = options.datalog().with_policy(UpdatePolicy::Conservative);
     let r0 = Reasoner::build_with(&base, options.profile, datalog)?;
     let preexisting: BTreeSet<String> = r0.unsatisfiable_classes().into_iter().collect();

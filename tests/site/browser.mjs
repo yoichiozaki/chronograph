@@ -318,16 +318,24 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     await Promise.all(["Network", "Runtime", "Log", "Page", "Inspector"].map((domain) => cdp.send(`${domain}.enable`)));
     const evaluate = async (expression) => {
       const out = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-      if (out.exceptionDetails) throw new Error(`${expression}: ${out.exceptionDetails.exception?.description ?? out.exceptionDetails.text}`);
+      if (out.exceptionDetails) throw Object.assign(new Error(`${expression}: ${out.exceptionDetails.exception?.description ?? out.exceptionDetails.text}`), { inPage: true });
       return out.result.value;
     };
+    // An expression that fails is not true yet: what it reads can still be missing in the page.
     const until = async (expression, label, timeout = 60000) => {
       const t0 = Date.now();
+      let failure;
       while (Date.now() - t0 < timeout) {
-        if (await evaluate(expression)) return true;
+        failure = undefined;
+        try {
+          if (await evaluate(expression)) return true;
+        } catch (e) {
+          if (!e.inPage) throw e;
+          failure = e;
+        }
         await sleep(50);
       }
-      throw new Error(`timed out waiting for ${label}`);
+      throw new Error(`timed out waiting for ${label}`, { cause: failure });
     };
     const key = async (k, { shift = false } = {}) => {
       // Links and summaries follow Enter only when it carries its character.
@@ -362,7 +370,7 @@ export async function browserChecks({ name, site: directory, needs, size = [1366
     check("no request failed", failed.length + missing.length === 0, [...failed, ...missing.map((path) => `404 ${path}`)].join(", "));
     check("no script error", errors.length === 0, errors.join(" | "));
   } catch (e) {
-    check("the checks come to their end", false, String(e?.stack ?? e));
+    check("the checks come to their end", false, [e?.stack ?? e, e?.cause].filter(Boolean).join(" because of "));
   } finally {
     cdp?.pending.clear(); // nobody waits for these
     await close();

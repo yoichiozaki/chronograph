@@ -449,7 +449,8 @@ def render(source: str, out_root: Path, modules: list[api_reference.Module]) -> 
     text = re.sub(r"\]\(([^)\s]+)\)", lambda m: f"]({rewrite_link(m.group(1), source)})", text)
     text = re.sub(r'(<img src=")([^"]+)', lambda m: m.group(1) + rewrite_link(m.group(2), source), text)
     md = markdown.Markdown(extensions=["fenced_code", "tables", "toc", "sane_lists"])
-    body = md.convert(text)
+    # A cell of a table needs `\\|` for a bar, which this converter leaves as it is in code.
+    body = re.sub(r"<td\b.*?</td>", lambda m: m[0].replace("\\|", "|"), md.convert(text), flags=re.DOTALL)
     current = PAGES[source]
     heading = re.search(r"^#\s+(.+)$", text, re.M)
     name = heading.group(1) if heading else source

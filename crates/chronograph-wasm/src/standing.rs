@@ -104,16 +104,6 @@ pub(crate) fn run<'s>(
     match op {
         "standing_changes" => {
             let (q, other) = (standing("index")?, standing("other")?);
-            // The error class of the Python bindings, and of two indexes with different sources.
-            if q.text() != other.text() || q.params() != other.params() {
-                return Err(ApiError {
-                    name: "IndexMismatchError",
-                    ..ApiError::request(
-                        "standing_changes compares two versions of one standing query: the texts \
-                         or the parameters differ",
-                    )
-                });
-            }
             Ok(changes_json(&q.changes(other)?))
         }
         "standing_timeline" => {

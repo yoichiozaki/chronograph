@@ -1,13 +1,20 @@
 //! Durable repositories: content-addressed commit IDs, store and load across handles,
-//! compare-and-swap refs under contention, corruption detection and replication.
+//! compare-and-swap refs under contention, corruption detection, replication and the histories of
+//! merges.
 
 mod common;
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
-use chronograph_core::{CommitId, Error, Graph, Repository, Snapshot, Value, diff, merge};
+use chronograph_core::{
+    CommitId, Error, GcOptions, GcReport, Graph, Remote, RemoteRepository, Repository,
+    RepositoryServer, Snapshot, Value, VersionId, common_ancestor, diff, merge, merge_at, rebase,
+    revert,
+};
 use common::Rng;
 
 /// A fresh, empty directory under the system temporary directory, removed on drop.
@@ -288,6 +295,234 @@ fn concurrent_publishers_never_lose_updates() {
     assert_eq!(log[0].id, start_id);
 }
 
+type Edit = fn(&mut Graph);
+
+fn commit(on: &Snapshot, message: &str, edit: Edit) -> Snapshot {
+    let mut w = on.branch();
+    edit(&mut w);
+    w.commit(message)
+}
+
+/// Points `main` at `to`, whatever it holds.
+fn point_main(repo: &Repository, to: CommitId) {
+    let from = repo.get_ref("main").unwrap();
+    repo.update_ref("main", Some(to), from).unwrap();
+}
+
+#[test]
+fn a_stale_publish_never_replays_what_its_base_holds() {
+    let cases: [(&str, Edit, Edit); 4] = [
+        (
+            "node",
+            |g| g.add_node("b").unwrap(),
+            |g| g.remove_node("b").unwrap(),
+        ),
+        (
+            "weight",
+            |g| g.set_weight("a", "z", 5).unwrap(),
+            |g| g.set_weight("a", "z", 1).unwrap(),
+        ),
+        (
+            "node attribute",
+            |g| g.set_node_attr("a", "k", 1i64).unwrap(),
+            |g| g.remove_node_attr("a", "k").unwrap(),
+        ),
+        (
+            "edge attribute",
+            |g| g.set_edge_attr("a", "z", "k", 1i64).unwrap(),
+            |g| g.remove_edge_attr("a", "z", "k").unwrap(),
+        ),
+    ];
+    for (what, edit, undo) in cases {
+        let tmp = TempDir::new("stale");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "z"]).unwrap();
+        g.add_edge("a", "z", 1).unwrap();
+        let root = repo.publish("main", &g.commit("root"), None).unwrap();
+        // One change committed twice, for two refs: one commit ID, two versions.
+        repo.publish("draft", &commit(&root, "edit", edit), None)
+            .unwrap();
+        let base = repo
+            .publish("main", &commit(&root, "edit", edit), Some(root.commit_id()))
+            .unwrap();
+        let loaded = repo.checkout("main").unwrap();
+        assert_eq!(base.commit_id(), loaded.commit_id());
+        assert!(!base.same_version(&loaded));
+        // Another writer takes the change back while this one adds two commits to the base.
+        let undone = repo.store(&commit(&loaded, "undo", undo)).unwrap();
+        let mine = |on: &Snapshot| {
+            let first = commit(on, "mine 1", |g| g.add_node("c").unwrap());
+            commit(&first, "mine 2", |g| g.add_node("d").unwrap())
+        };
+        let expected = mine(&repo.load(undone).unwrap()).commit_id();
+        // Through this handle's versions, or those of another handle (another lineage).
+        let elsewhere = Repository::open(repo.path()).unwrap();
+        for start in [&base, &loaded, &elsewhere.load(base.commit_id()).unwrap()] {
+            // The base may also be named by an older commit.
+            for named in [&base, &root] {
+                point_main(&repo, undone);
+                let out = repo
+                    .publish("main", &mine(start), Some(named.commit_id()))
+                    .unwrap();
+                assert_eq!(out.commit_id(), expected, "{what}");
+                let fresh = Repository::open(repo.path()).unwrap();
+                assert_eq!(fresh.get_ref("main").unwrap(), Some(expected));
+                assert_eq!(
+                    fresh.checkout("main").unwrap().content_digest(),
+                    out.content_digest()
+                );
+                // The result belongs to the lineage that this handle loads.
+                assert!(out.same_lineage(&repo.checkout("main").unwrap()));
+            }
+        }
+        // Without a shared commit there is nothing to replay on.
+        let unrelated = Graph::directed().commit("unrelated");
+        assert!(matches!(
+            repo.publish("main", &unrelated, Some(root.commit_id())),
+            Err(Error::UnrelatedLineage)
+        ));
+    }
+}
+
+/// A history of node attributes as plain data: `(message, node -> (before, after))` per commit.
+/// Two of them are one commit exactly when they are equal.
+#[derive(Clone, Debug, PartialEq)]
+struct History(Vec<(&'static str, Changes)>);
+
+type Changes = BTreeMap<&'static str, (Option<i64>, Option<i64>)>;
+
+impl History {
+    fn root() -> History {
+        History(vec![("root", Changes::new())])
+    }
+
+    fn values(&self) -> BTreeMap<&'static str, Option<i64>> {
+        let all = self.0.iter().flat_map(|(_, changes)| changes);
+        all.map(|(&node, &(_, after))| (node, after)).collect()
+    }
+
+    /// Commits `changes`, or nothing if one conflicts: a change applies where the value is the one it
+    /// starts from, and is done already where the value is its result.
+    fn commit(&mut self, message: &'static str, changes: &Changes) -> Option<()> {
+        let held = self.values();
+        let mut net = Changes::new();
+        for (&node, &(before, after)) in changes {
+            let now = held.get(node).copied().flatten();
+            if now != after {
+                if now != before {
+                    return None;
+                }
+                net.insert(node, (now, after));
+            }
+        }
+        self.0.push((message, net));
+        Some(())
+    }
+
+    /// What a publish of `self` on the commit that its first `base` commits make leaves in a ref that
+    /// holds `tip`: `None` for a conflict.
+    fn published_on(&self, tip: &History, base: usize) -> Option<History> {
+        let shared = tip.0.iter().zip(&self.0).take_while(|(x, y)| x == y);
+        let own = shared.count().max(base);
+        let mut out = tip.clone();
+        for (message, changes) in &self.0[own..] {
+            out.commit(message, changes)?;
+        }
+        Some(out)
+    }
+
+    /// The first `n` commits.
+    fn first(&self, n: usize) -> History {
+        History(self.0[..n].to_vec())
+    }
+
+    /// The history as a snapshot of a new lineage.
+    fn build(&self) -> Snapshot {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b"]).unwrap();
+        let mut last = g.commit(self.0[0].0);
+        for (message, changes) in &self.0[1..] {
+            for (node, (_, after)) in changes {
+                match after {
+                    Some(v) => g.set_node_attr(node, "v", *v).unwrap(),
+                    None => g.remove_node_attr(node, "v").unwrap(),
+                }
+            }
+            last = g.commit(message);
+        }
+        last
+    }
+}
+
+/// Publishes from random versions, stale or not, some of them built independently with equal
+/// commits, while the ref also moves back: the ref holds what the model says, commit by commit.
+#[test]
+fn stale_publishes_match_a_model_of_histories() {
+    let (mut replays, mut conflicts) = (0, 0);
+    for seed in 0..3 {
+        let tmp = TempDir::new("model");
+        let path = tmp.path("r");
+        let repo = Repository::init(&path).unwrap();
+        let mut rng = Rng::new(seed);
+        let mut tip = History::root();
+        let first = repo.publish("main", &tip.build(), None).unwrap();
+        // Versions a writer may start from, in several lineages, with their histories.
+        let mut known = vec![(first, tip.clone())];
+        for _ in 0..60 {
+            let (mut mine, start) = rng.pick(&known).clone();
+            let mut model = start.clone();
+            for _ in 0..1 + rng.below(3) {
+                let node = *rng.pick(&["a", "b"]);
+                let before = model.values().get(node).copied().flatten();
+                let after = *rng.pick(&[None, Some(1), Some(2)]);
+                let message = *rng.pick(&["x", "y"]);
+                let mut w = mine.branch();
+                match after {
+                    Some(v) => w.set_node_attr(node, "v", v).unwrap(),
+                    None if before.is_some() => w.remove_node_attr(node, "v").unwrap(),
+                    None => {}
+                }
+                mine = w.commit(message);
+                model
+                    .commit(message, &Changes::from([(node, (before, after))]))
+                    .unwrap();
+            }
+            assert_eq!(mine.commit_id(), model.build().commit_id());
+            // The base is where the writer started, or an older commit.
+            let base = 1 + rng.below(start.0.len() as u64) as usize;
+            let base_id = start.first(base).build().commit_id();
+            let result = repo.publish("main", &mine, Some(base_id));
+            match (result, model.published_on(&tip, base)) {
+                (Ok(out), Some(expected)) => {
+                    assert_eq!(out.commit_id(), expected.build().commit_id());
+                    replays += usize::from(expected != model);
+                    tip = expected;
+                    known.push((out, tip.clone()));
+                }
+                (Err(Error::ReplayConflict { .. }), None) => conflicts += 1,
+                (result, expected) => panic!("seed {seed}: {result:?}, not {expected:?}"),
+            }
+            let id = tip.build().commit_id();
+            assert_eq!(repo.get_ref("main").unwrap(), Some(id));
+            match rng.below(4) {
+                0 => known.push((repo.load(id).unwrap(), tip.clone())),
+                1 => {
+                    let other = Repository::open(&path).unwrap();
+                    known.push((other.load(id).unwrap(), tip.clone()));
+                }
+                2 => known.push((tip.build(), tip.clone())),
+                _ => {
+                    // The other writers withdraw some commits.
+                    tip = tip.first(1 + rng.below(tip.0.len() as u64) as usize);
+                    point_main(&repo, tip.build().commit_id());
+                }
+            }
+        }
+    }
+    assert!(replays > 30 && conflicts > 10, "{replays} {conflicts}");
+}
+
 #[test]
 fn corruption_is_detected() {
     let tmp = TempDir::new("corrupt");
@@ -336,6 +571,66 @@ fn corruption_is_detected() {
         Repository::open(tmp.path("r")),
         Err(Error::Io { .. })
     ));
+}
+
+/// Writes the object of a commit `id` whose header names `parent`: a corrupted one, because its
+/// content does not match its ID.
+fn forge(repo: &Repository, id: &str, parent: &str) -> CommitId {
+    let mut bytes = b"CHRCOMIT\x01\x00\x01".to_vec();
+    bytes.extend((0..32).map(|i| u8::from_str_radix(&parent[2 * i..2 * i + 2], 16).unwrap()));
+    let dir = repo.path().join("objects").join(&id[..2]);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(&id[2..]), bytes).unwrap();
+    id.parse().unwrap()
+}
+
+#[test]
+fn corrupted_headers_that_lead_in_circles_are_detected() {
+    let tmp = TempDir::new("circles");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let root = repo.store(&Graph::directed().commit("root")).unwrap();
+    let other = Repository::init(tmp.path("other")).unwrap();
+    let id = |shape: usize, k: usize| format!("{shape:032x}{k:032x}");
+    let mut shape = 0;
+    for tail in 0..6 {
+        for length in 1..8 {
+            // Commits 0, 1, ... each on the next one, and the last one on commit `tail`.
+            shape += 1;
+            let last = tail + length - 1;
+            for k in 0..=last {
+                let parent = if k == last { tail } else { k + 1 };
+                forge(&repo, &id(shape, k), &id(shape, parent));
+            }
+            let first: CommitId = id(shape, 0).parse().unwrap();
+            let failures = [
+                repo.is_ancestor(root, first).map(|_| ()),
+                repo.remote_chain(first, 16).map(|_| ()),
+                // On the way there, whatever the page size.
+                repo.remote_chain(first, last + 1).map(|_| ()),
+                {
+                    point_main(&repo, first);
+                    repo.push(&other, "main").map(|_| ())
+                },
+                repo.clone_to(tmp.path("copy")).map(|_| ()),
+                repo.update_ref("next", Some(root), None).and_then(|()| {
+                    // Moving a ref asks for the ancestry, too.
+                    let moved = repo.remote_fast_forward("next", first).map(|_| ());
+                    repo.update_ref("next", None, Some(root))?;
+                    moved
+                }),
+            ];
+            for (i, failure) in failures.into_iter().enumerate() {
+                assert!(
+                    matches!(&failure, Err(Error::InvalidFormat(m)) if m.contains("leads back")),
+                    "tail {tail}, length {length}, call {i}: {failure:?}"
+                );
+            }
+            // A commit before the circle is found all the same.
+            let last: CommitId = id(shape, last).parse().unwrap();
+            assert!(repo.is_ancestor(last, first).unwrap());
+        }
+    }
+    assert_eq!(other.refs().unwrap(), []);
 }
 
 #[test]
@@ -421,6 +716,19 @@ fn counter(s: &Snapshot) -> i64 {
     }
 }
 
+/// Adds 1 to the counter in ref `name`, and creates what is missing.
+fn count(repo: &Repository, name: &str) -> Snapshot {
+    repo.update(name, |tip| {
+        let mut g = tip.map_or_else(Graph::directed, |t| t.branch());
+        if !g.has_node("counter") {
+            g.add_node("counter")?;
+        }
+        g.set_node_attr("counter", "value", tip.map_or(0, counter) + 1)?;
+        Ok::<_, Error>(g.commit("count"))
+    })
+    .unwrap()
+}
+
 #[test]
 fn concurrent_updates_are_serializable() {
     let dir = TempDir::new("update");
@@ -478,6 +786,21 @@ fn update_creates_refs_skips_no_ops_and_rejects_foreign_versions() {
         .update("new", |tip| Ok::<_, Error>(tip.unwrap().clone()))
         .unwrap();
     assert_eq!(same.commit_id(), created.commit_id());
+    // Commits count, not versions: another handle's version of the tip is the tip, too.
+    let twin = Repository::open(repo.path())
+        .unwrap()
+        .checkout("new")
+        .unwrap();
+    assert!(!twin.same_lineage(&created));
+    repo.update("new", |_| Ok::<_, Error>(twin.clone()))
+        .unwrap();
+    assert_eq!(repo.get_ref("new").unwrap(), Some(created.commit_id()));
+    let grown = commit(&twin, "grown", |g| g.add_node("w").unwrap());
+    repo.update("new", |_| Ok::<_, Error>(grown.clone()))
+        .unwrap();
+    assert_eq!(repo.get_ref("new").unwrap(), Some(grown.commit_id()));
+    repo.update_ref("new", Some(created.commit_id()), Some(grown.commit_id()))
+        .unwrap();
     // A version that does not descend from the tip is rejected, and the ref is unchanged.
     let sibling = {
         let mut w = repo.load(created.commit_id()).unwrap().branch();
@@ -632,6 +955,65 @@ fn relative_paths_are_resolved_when_a_handle_is_created() {
 }
 
 #[test]
+fn a_clone_into_an_existing_repository_moves_all_refs_or_none() {
+    let tmp = TempDir::new("clone-all");
+    let origin = Repository::init(tmp.path("origin")).unwrap();
+    let root = Graph::directed().commit("root");
+    let id = |s: &Snapshot| Some(s.commit_id());
+    let add = |repo: &Repository, name: &str, message: &str| {
+        let tip = repo.checkout(name).unwrap();
+        let next = commit(&tip, message, |_| {});
+        repo.publish(name, &next, id(&tip)).unwrap().commit_id()
+    };
+    for name in ["a", "b", "c"] {
+        origin.publish(name, &root, None).unwrap();
+    }
+    let copy = origin.clone_to(tmp.path("copy")).unwrap();
+    // `a` and `c` could move, but `b` diverged.
+    let new_a = add(&origin, "a", "new a");
+    let new_b = add(&origin, "b", "new b");
+    let new_c = add(&origin, "c", "new c");
+    let local = add(&copy, "b", "local b");
+    let before = copy.refs().unwrap();
+    for _ in 0..2 {
+        match origin.clone_to(tmp.path("copy")) {
+            Err(Error::NotFastForward { name, current, new }) => assert_eq!(
+                (name, current, new),
+                ("b".to_string(), local.to_string(), new_b.to_string())
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(copy.refs().unwrap(), before);
+    }
+    // Once `b` is resolved, the same call completes the copy.
+    copy.update_ref("b", Some(root.commit_id()), Some(local))
+        .unwrap();
+    origin.clone_to(tmp.path("copy")).unwrap();
+    assert_eq!(
+        copy.refs().unwrap(),
+        [("a", new_a), ("b", new_b), ("c", new_c)].map(|(n, i)| (n.to_string(), i))
+    );
+    // A name that cannot be created here keeps the others back, too.
+    let later = add(&origin, "a", "later a");
+    for (theirs, ours) in [("x", "x/y"), ("z/y", "z"), ("Main", "main")] {
+        origin.publish(theirs, &root, None).unwrap();
+        copy.publish(ours, &root, None).unwrap();
+        assert!(
+            matches!(
+                origin.clone_to(tmp.path("copy")),
+                Err(Error::Io { .. } | Error::InvalidArgument(_))
+            ),
+            "{theirs}"
+        );
+        assert_eq!(copy.get_ref("a").unwrap(), Some(new_a), "{theirs}");
+        copy.update_ref(ours, None, id(&root)).unwrap();
+        origin.clone_to(tmp.path("copy")).unwrap();
+        assert_eq!(copy.get_ref("a").unwrap(), Some(later), "{theirs}");
+        copy.update_ref("a", Some(new_a), Some(later)).unwrap();
+    }
+}
+
+#[test]
 fn clones_use_the_lock_timeout_of_the_destination_handle() {
     let tmp = TempDir::new("clone-lock");
     let source = Repository::init(tmp.path("source"))
@@ -710,12 +1092,161 @@ fn nested_ref_directories_do_not_outlive_their_refs() {
         repo.update_ref("crew", Some(a), None),
         Err(Error::Io { .. })
     ));
+    // The name of a directory of refs is no ref: deleting it is a no-op that keeps the refs in
+    // it, and expecting a commit there is a conflict.
+    let before = repo.refs().unwrap();
+    for name in ["crew", "crew/y"] {
+        repo.update_ref(name, None, None).unwrap();
+        assert!(matches!(
+            repo.update_ref(name, None, Some(a)),
+            Err(Error::RefConflict { actual: None, .. })
+        ));
+    }
+    assert_eq!(repo.refs().unwrap(), before);
+    for name in ["crew.lock", "crew/y.lock"] {
+        assert!(!refs.join(name).exists(), "{name}");
+    }
     repo.update_ref("crew/y/z", None, Some(a)).unwrap();
     assert!(refs.join("crew").is_dir() && !refs.join("crew").join("y").exists());
     assert_eq!(
         repo.refs().unwrap(),
         [("crew/x".to_string(), a), ("team".to_string(), a)]
     );
+}
+
+#[test]
+fn names_that_differ_only_in_case_never_share_a_ref() {
+    let tmp = TempDir::new("case");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let refs = tmp.path("r").join("refs");
+    let versions = history(13, 3);
+    let ids: Vec<CommitId> = versions.iter().map(|s| repo.store(s).unwrap()).collect();
+    repo.update_ref("main", Some(ids[0]), None).unwrap();
+    repo.update_ref("Team/Alpha", Some(ids[1]), None).unwrap();
+    let before = repo.refs().unwrap();
+    assert_eq!(
+        before,
+        [
+            ("Team/Alpha".to_string(), ids[1]),
+            ("main".to_string(), ids[0])
+        ]
+    );
+    for (name, beside, held) in [
+        ("MAIN", "\"main\"", ids[0]),
+        ("Main", "\"main\"", ids[0]),
+        ("MAIN/x", "\"main\"", ids[0]),
+        ("Team/ALPHA", "\"Team/Alpha\"", ids[1]),
+        ("team/Alpha", "\"Team\"", ids[1]),
+        ("team/beta", "\"Team\"", ids[1]),
+        ("TEAM", "\"Team\"", ids[1]),
+    ] {
+        // It is no ref, although the file of the other may open under this name.
+        assert_eq!(repo.get_ref(name).unwrap(), None, "{name}");
+        assert!(matches!(repo.checkout(name), Err(Error::RefNotFound(_))));
+        for new in [None, Some(ids[2])] {
+            let stale = repo.update_ref(name, new, Some(held));
+            assert!(
+                matches!(stale, Err(Error::RefConflict { actual: None, .. })),
+                "{name}: {stale:?}"
+            );
+        }
+        repo.update_ref(name, None, None).unwrap();
+        // It cannot be created on any file system.
+        let created = [
+            repo.update_ref(name, Some(ids[2]), None),
+            repo.publish(name, &versions[2], None).map(|_| ()),
+            repo.update(name, |_| Ok::<_, Error>(versions[2].clone()))
+                .map(|_| ()),
+        ];
+        for result in created {
+            match result {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains(beside), "{name}: {m}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        assert_eq!(repo.refs().unwrap(), before, "{name}");
+    }
+    // The refused names left no directory and no lock.
+    let mut left: Vec<_> = std::fs::read_dir(&refs)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["Team", "main"]);
+    // Names that differ in more than case are other names, and a deleted ref frees its own.
+    repo.update_ref("Team/Alphabet", Some(ids[2]), None)
+        .unwrap();
+    repo.update_ref("main", None, Some(ids[0])).unwrap();
+    repo.update_ref("MAIN", Some(ids[1]), None).unwrap();
+    assert_eq!(repo.get_ref("main").unwrap(), None);
+    // So does an empty directory left behind.
+    std::fs::create_dir_all(refs.join("Crew").join("Deep")).unwrap();
+    repo.update_ref("crew/x", Some(ids[0]), None).unwrap();
+    let names: Vec<String> = repo.refs().unwrap().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["MAIN", "Team/Alpha", "Team/Alphabet", "crew/x"]);
+    // The lock file of ref `x` cannot become a ref in another spelling.
+    assert!(matches!(
+        repo.update_ref("x.LOCK", Some(ids[0]), None),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+/// Where a file system tells case apart, earlier versions could create refs whose names differ only in
+/// case: they stay separate refs that can be read, moved and deleted.
+#[test]
+fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
+    let tmp = TempDir::new("both-cases");
+    let refs = tmp.path("r").join("refs");
+    if cfg!(windows) {
+        // An empty directory of NTFS can be told to tell case apart.
+        std::fs::create_dir_all(&refs).unwrap();
+        let _ = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&refs)
+            .arg("enable")
+            .output();
+    }
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(14, 3);
+    let ids: Vec<CommitId> = versions.iter().map(|s| repo.store(s).unwrap()).collect();
+    std::fs::write(refs.join("main"), format!("{}\n", ids[0])).unwrap();
+    std::fs::write(refs.join("MAIN"), format!("{}\n", ids[1])).unwrap();
+    if std::fs::read_dir(&refs).unwrap().count() == 1 {
+        return; // This file system ignores case: the two cannot both exist.
+    }
+    let both = |upper, lower| [("MAIN".to_string(), upper), ("main".to_string(), lower)];
+    assert_eq!(repo.refs().unwrap(), both(ids[1], ids[0]));
+    assert_eq!(repo.get_ref("main").unwrap(), Some(ids[0]));
+    assert_eq!(
+        repo.checkout("MAIN").unwrap().commit_id(),
+        versions[1].commit_id()
+    );
+    repo.update_ref("main", Some(ids[2]), Some(ids[0])).unwrap();
+    assert_eq!(repo.refs().unwrap(), both(ids[1], ids[2]));
+    assert!(matches!(
+        repo.update_ref("main", Some(ids[0]), None),
+        Err(Error::RefConflict {
+            actual: Some(_),
+            ..
+        })
+    ));
+    repo.update_ref("main", None, Some(ids[2])).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("MAIN".to_string(), ids[1])]);
+    // Once it is gone, it cannot come back beside the other.
+    assert!(matches!(
+        repo.update_ref("main", Some(ids[0]), None),
+        Err(Error::InvalidArgument(_))
+    ));
+    // Both cannot be copied: the copy may be on a file system that ignores case.
+    std::fs::write(refs.join("main"), format!("{}\n", ids[0])).unwrap();
+    match repo.clone_to(tmp.path("copy")) {
+        Err(Error::InvalidArgument(m)) => {
+            assert!(m.contains("\"MAIN\" and \"main\""), "{m}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let copy = Repository::open(tmp.path("copy")).unwrap();
+    assert_eq!(copy.refs().unwrap(), []);
 }
 
 #[test]
@@ -823,4 +1354,1276 @@ fn head_is_the_clean_workspace_version() {
     assert!(g.head().is_none());
     let branched = v1.branch();
     assert_eq!(branched.head().unwrap().version_id(), v1.version_id());
+}
+
+fn object_file(repo: &Repository, id: CommitId) -> PathBuf {
+    let hex = id.to_string();
+    repo.path().join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+fn set_modified(file: &Path, time: SystemTime) {
+    let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// Every file below `dir` with its content and time.
+fn files(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            out.insert(path.clone(), (std::fs::read(&path).unwrap(), time));
+        }
+    }
+    out
+}
+
+/// Collects without a minimum age.
+fn collect(repo: &Repository) -> Result<GcReport, Error> {
+    repo.gc(&GcOptions::new().with_min_age(Duration::ZERO))
+}
+
+/// The commit made on `on` by adding a node named `message`.
+fn grow(on: &Snapshot, message: &str) -> Snapshot {
+    let mut g = on.branch();
+    g.add_node(message).unwrap();
+    g.commit(message)
+}
+
+/// `main` with two commits, and `trial` with two more on the first of them.
+fn main_and_trial(repo: &Repository) -> ([Snapshot; 2], [Snapshot; 2]) {
+    let root = Graph::directed().commit("root");
+    let main = [root.clone(), grow(&root, "main")];
+    repo.publish("main", &main[1], None).unwrap();
+    let first = grow(&root, "first");
+    let trial = [first.clone(), grow(&first, "second")];
+    repo.publish("trial", &trial[1], None).unwrap();
+    (main, trial)
+}
+
+#[test]
+fn garbage_collection_deletes_what_no_ref_reaches() {
+    let tmp = TempDir::new("gc");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    // Nothing to do in an empty repository.
+    assert_eq!(collect(&repo).unwrap(), GcReport::default());
+    let (main, trial) = main_and_trial(&repo);
+    let [first, second] = trial.each_ref().map(Snapshot::commit_id);
+    let all = GcOptions::new().with_min_age(Duration::ZERO);
+    let nothing = collect(&repo).unwrap();
+    assert_eq!((nothing.reachable, nothing.recent), (4, 0));
+    assert_eq!((nothing.removed.len(), nothing.freed_bytes), (0, 0));
+
+    repo.update_ref("trial", None, Some(second)).unwrap();
+    // The ref let go of its commits just now.
+    let young = repo.gc(&GcOptions::new()).unwrap();
+    assert_eq!((young.reachable, young.recent), (2, 2));
+    assert!(young.removed.is_empty());
+    // Commits can be kept by their IDs, together with their histories.
+    let kept = repo.gc(&all.clone().with_keep([second])).unwrap();
+    assert_eq!((kept.reachable, kept.removed.len()), (4, 0));
+    // A dry run says what would happen, and changes nothing.
+    let before = files(repo.path());
+    let sizes = [first, second].map(|id| std::fs::metadata(object_file(&repo, id)).unwrap().len());
+    let preview = repo.gc(&all.clone().with_dry_run(true)).unwrap();
+    let mut removed = vec![first, second];
+    removed.sort();
+    assert_eq!((preview.reachable, preview.recent), (2, 0));
+    assert_eq!((&preview.removed, preview.dry_run), (&removed, true));
+    assert_eq!(preview.freed_bytes, sizes.iter().sum::<u64>());
+    assert_eq!(files(repo.path()), before);
+    let without_second = repo.gc(&all.clone().with_keep([first])).unwrap();
+    assert_eq!(without_second.removed, [second]);
+    assert_eq!(without_second.freed_bytes, sizes[1]);
+    assert!(repo.contains(first) && !repo.contains(second));
+    let rest = repo.gc(&all).unwrap();
+    assert_eq!((rest.reachable, rest.recent), (2, 0));
+    assert_eq!((rest.removed, rest.freed_bytes), (vec![first], sizes[0]));
+
+    // They are gone, for the handle that remembered them, too; everything else is there.
+    for repo in [&repo, &Repository::open(repo.path()).unwrap()] {
+        for id in [first, second] {
+            assert!(!repo.contains(id));
+            assert!(matches!(repo.load(id), Err(Error::CommitNotFound(_))));
+            assert!(matches!(repo.log(id), Err(Error::CommitNotFound(_))));
+        }
+        let tip = repo.checkout("main").unwrap();
+        assert_eq!(tip.commit_id(), main[1].commit_id());
+        assert_eq!(repo.log(tip.commit_id()).unwrap().len(), 2);
+    }
+    let left: Vec<PathBuf> = files(repo.path()).into_keys().collect();
+    let mut expected = vec![
+        repo.path().join("CHRONOGRAPH-REPOSITORY"),
+        repo.path().join("refs").join("main"),
+    ];
+    expected.extend(main.iter().map(|s| object_file(&repo, s.commit_id())));
+    expected.sort();
+    assert_eq!(left, expected);
+    // What was deleted can be stored again.
+    repo.publish("trial", &trial[1], None).unwrap();
+    assert_eq!(repo.log(second).unwrap().len(), 3);
+    assert_eq!(collect(&repo).unwrap().reachable, 4);
+}
+
+#[test]
+fn garbage_collection_goes_by_the_age_of_the_newest_commit() {
+    let tmp = TempDir::new("gc-age");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ([root, _], [first, second]) = main_and_trial(&repo);
+    let (first, second) = (first.commit_id(), second.commit_id());
+    let snapshot = grow(&root, "lone");
+    let lone = repo.store(&snapshot).unwrap();
+    repo.update_ref("trial", None, Some(second)).unwrap();
+    let hour = Duration::from_secs(3600);
+    let hours_ago = |n: u32| SystemTime::now() - n * hour;
+    set_modified(&object_file(&repo, first), hours_ago(30));
+    set_modified(&object_file(&repo, second), hours_ago(3));
+    set_modified(&object_file(&repo, lone), hours_ago(30));
+    let older_than = |n: u32, dry: bool| {
+        repo.gc(&GcOptions::new().with_min_age(n * hour).with_dry_run(dry))
+            .unwrap()
+    };
+    // The young commit keeps the old one that it builds on, but not the one beside it.
+    let preview = older_than(24, true);
+    assert_eq!((preview.recent, preview.removed), (2, vec![lone]));
+    // Stored again, it is young. Whoever may not change the file, as in a repository that several
+    // users share, puts an equal one in its place.
+    let file = object_file(&repo, lone);
+    if cfg!(unix) {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+    repo.store(&snapshot).unwrap();
+    assert_eq!(older_than(24, true).recent, 3);
+    set_modified(&file, hours_ago(30));
+    assert_eq!(older_than(24, false).removed, [lone]);
+    assert_eq!(older_than(2, true).removed.len(), 2);
+    // A time in the future, from a clock that goes ahead, is young unless nothing is.
+    set_modified(&object_file(&repo, second), SystemTime::now() + 24 * hour);
+    assert_eq!(older_than(2, false).recent, 2);
+    let mut removed = vec![first, second];
+    removed.sort();
+    assert_eq!(older_than(0, false).removed, removed);
+}
+
+#[test]
+fn garbage_collection_deletes_nothing_when_something_that_stays_is_damaged() {
+    let tmp = TempDir::new("gc-damage");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let ([root, main], [first, second]) = main_and_trial(&repo);
+    repo.update_ref("trial", None, Some(second.commit_id()))
+        .unwrap();
+    let ids = [&root, &main, &first, &second].map(Snapshot::commit_id);
+    let file = |id: CommitId| object_file(&repo, id);
+    let fails = |options: &GcOptions, what: &str| {
+        let before = files(&path);
+        for dry in [false, true] {
+            let error = repo.gc(&options.clone().with_dry_run(dry)).unwrap_err();
+            assert!(error.to_string().contains(what), "{error}");
+        }
+        assert_eq!(files(&path), before, "{what}");
+    };
+    let all = GcOptions::new().with_min_age(Duration::ZERO);
+    // One bit of the root's content, which the walk along the parents does not look at.
+    let whole = std::fs::read(file(ids[0])).unwrap();
+    let mut damaged = whole.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(file(ids[0]), damaged).unwrap();
+    fails(&all, &format!("{} is corrupted", ids[0]));
+    std::fs::remove_file(file(ids[0])).unwrap();
+    fails(&all, &ids[0].to_string());
+    std::fs::write(file(ids[0]), whole).unwrap();
+    // A ref that cannot be read, and refs that are not there at all.
+    let refs = path.join("refs");
+    std::fs::write(refs.join("other"), "no commit").unwrap();
+    fails(&all, "\"other\" is corrupted");
+    std::fs::remove_file(refs.join("other")).unwrap();
+    std::fs::rename(&refs, path.join("moved")).unwrap();
+    fails(&all, "refs");
+    std::fs::rename(path.join("moved"), &refs).unwrap();
+    // A commit to keep that is not stored.
+    let unknown = history(3, 1)[0].commit_id();
+    fails(&all.clone().with_keep([unknown]), &unknown.to_string());
+    // A damaged commit that would only stay for its age; it can be deleted all the same.
+    std::fs::write(file(ids[3]), b"CHRCOMIT").unwrap();
+    fails(&GcOptions::new(), &format!("{} is corrupted", ids[3]));
+    // Files that are no objects are nobody's business.
+    let others = [
+        path.join("objects").join("README"),
+        file(ids[2]).with_extension("bak"),
+    ];
+    for other in &others {
+        std::fs::write(other, b"x").unwrap();
+    }
+    let mut removed = ids[2..].to_vec();
+    removed.sort();
+    assert_eq!(collect(&repo).unwrap().removed, removed);
+    assert!(others.iter().all(|other| other.exists()));
+    assert_eq!(repo.log(ids[1]).unwrap().len(), 2);
+}
+
+#[test]
+fn one_garbage_collection_runs_at_a_time() {
+    let tmp = TempDir::new("gc-lock");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let repo = repo.with_lock_timeout(Duration::from_millis(50));
+    let (_, [_, second]) = main_and_trial(&repo);
+    repo.update_ref("trial", None, Some(second.commit_id()))
+        .unwrap();
+    let lock = repo.path().join("gc.lock");
+    std::fs::write(&lock, "12345\n").unwrap();
+    match collect(&repo) {
+        Err(Error::Locked(path)) => assert_eq!(Path::new(&path), lock),
+        other => panic!("{other:?}"),
+    }
+    // A dry run and the writers do not care.
+    let all = GcOptions::new().with_min_age(Duration::ZERO);
+    assert_eq!(repo.gc(&all.with_dry_run(true)).unwrap().removed.len(), 2);
+    repo.publish("other", &grow(&second, "third"), None)
+        .unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(collect(&repo).unwrap().reachable, 5);
+    assert!(!lock.exists());
+}
+
+/// Refs and objects may live in a directory that the repository only links to.
+#[test]
+fn garbage_collection_sees_what_is_behind_a_link() {
+    let link = |to: &Path, at: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([at, to])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    let tmp = TempDir::new("gc-link");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let (_, trial) = main_and_trial(&repo);
+    let shared = tmp.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let entry = repo.path().join("refs").join("shared");
+    link(&shared, &entry);
+    let [first, second] = trial.map(|s| s.commit_id());
+    for (name, id) in [("shared/first", first), ("shared/second", second)] {
+        repo.update_ref(name, Some(id), None).unwrap();
+    }
+    repo.update_ref("trial", None, Some(second)).unwrap();
+    assert_eq!(files(&shared).len(), 2);
+    let names = || -> Vec<String> { repo.refs().unwrap().into_iter().map(|(n, _)| n).collect() };
+    assert_eq!(names(), ["main", "shared/first", "shared/second"]);
+    let dir = object_file(&repo, second);
+    let dir = dir.parent().unwrap();
+    std::fs::rename(dir, tmp.path("objects")).unwrap();
+    link(&tmp.path("objects"), dir);
+    assert_eq!(collect(&repo).unwrap().reachable, 4);
+    // The link stays, whatever is deleted behind it.
+    for (name, id, left) in [("shared/first", first, 1), ("shared/second", second, 0)] {
+        repo.update_ref(name, None, Some(id)).unwrap();
+        assert_eq!((files(&shared).len(), names().len()), (left, left + 1));
+        assert!(entry.exists());
+        let removed = if left == 0 { 2 } else { 0 };
+        assert_eq!(collect(&repo).unwrap().removed.len(), removed);
+    }
+    assert_eq!(files(&tmp.path("objects")).len(), 0);
+}
+
+/// Writers, readers and collections without a minimum age, all at once: no update is lost, and no
+/// ref ever points at a history that is not there.
+#[test]
+fn everybody_can_work_during_garbage_collections() {
+    let tmp = TempDir::new("gc-stress");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    let rounds = 40;
+    let writers = 3;
+    /// Stops the loops below, also when a worker fails.
+    struct Finish<'a>(&'a AtomicBool);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let done = AtomicBool::new(false);
+    let open = || {
+        Repository::open(&path)
+            .unwrap()
+            .with_lock_timeout(Duration::from_secs(60))
+    };
+    let removed = std::thread::scope(|s| {
+        let finish = Finish(&done);
+        let collectors: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let repo = open();
+                    let mut removed = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        removed += collect(&repo).unwrap().removed.len();
+                    }
+                    removed
+                })
+            })
+            .collect();
+        let reader = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                // A fresh handle reads everything from the disk.
+                match open().checkout("counter") {
+                    Ok(_) | Err(Error::RefNotFound(_)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        let workers: Vec<_> = (0..writers)
+            .map(|worker| {
+                let tmp = &tmp;
+                s.spawn(move || {
+                    let repo = open();
+                    let own = format!("own/{worker}");
+                    // A repository of its own, and a ref that it copies to the shared one.
+                    let mine = Repository::init(tmp.path(&format!("{worker}"))).unwrap();
+                    let copied = format!("copied/{worker}");
+                    let mut tips: [Option<Snapshot>; 2] = [None, None];
+                    for round in 0..rounds {
+                        // Everybody counts in one ref ...
+                        count(&repo, "counter");
+                        // ... and has refs of its own that come and go. Their commits are garbage
+                        // in between, and the next ones build on them.
+                        let next = [(&own, &tips[0]), (&copied, &tips[1])].map(|(name, tip)| {
+                            let message = format!("{name} {round}");
+                            match tip {
+                                Some(tip) => grow(tip, &message),
+                                None => Graph::directed().commit(&message),
+                            }
+                        });
+                        let held = repo.get_ref(&own).unwrap();
+                        let published = repo.publish(&own, &next[0], held).unwrap();
+                        let held = mine.get_ref(&copied).unwrap();
+                        mine.update_ref(&copied, Some(mine.store(&next[1]).unwrap()), held)
+                            .unwrap();
+                        if round % 8 == 0 {
+                            // Another history, which is no fast-forward.
+                            let held = repo.get_ref(&copied).unwrap();
+                            repo.update_ref(&copied, None, held).unwrap();
+                        }
+                        if round % 2 == 0 {
+                            mine.push(&repo, &copied).unwrap();
+                        } else {
+                            repo.pull(&mine, &copied).unwrap();
+                        }
+                        let next = [published, next[1].clone()];
+                        for (name, version) in [&own, &copied].into_iter().zip(&next) {
+                            let log = repo.log(version.commit_id()).unwrap();
+                            assert_eq!(log.len(), version.depth() as usize + 1);
+                            if round % 3 != 0 {
+                                repo.update_ref(name, None, Some(version.commit_id()))
+                                    .unwrap();
+                            }
+                        }
+                        // Now and then they start anew, and nobody needs the old ones again.
+                        tips = if round % 8 == 7 {
+                            [None, None]
+                        } else {
+                            next.map(Some)
+                        };
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        drop(finish);
+        reader.join().unwrap();
+        collectors
+            .into_iter()
+            .map(|c| c.join().unwrap())
+            .sum::<usize>()
+    });
+    let last = collect(&repo).unwrap();
+    assert_eq!(last.recent, 0);
+    assert!(removed + last.removed.len() > 0);
+    let fresh = Repository::open(&path).unwrap();
+    assert_eq!(counter(&fresh.checkout("counter").unwrap()), 120);
+    let mut reached = 0;
+    for (_, id) in fresh.refs().unwrap() {
+        fresh.load(id).unwrap();
+        reached += fresh.log(id).unwrap().len();
+    }
+    assert_eq!(reached, last.reachable);
+    let objects = files(&path.join("objects"));
+    assert_eq!(objects.len(), reached, "{:?}", objects.keys());
+}
+
+#[test]
+fn a_compacted_ref_keeps_its_content_and_its_last_commits() {
+    let tmp = TempDir::new("compact");
+    for seed in 0..12 {
+        let versions = history(seed, 9);
+        let tip = versions.last().unwrap();
+        for keep in [0, 1, 4, 7, 8, 100] {
+            let repo = Repository::init(tmp.path(&format!("{seed} {keep}"))).unwrap();
+            repo.publish("main", tip, None).unwrap();
+            // The version from which the kept commits start becomes the root.
+            let cut = versions.len() - 1 - keep.min(versions.len() - 1);
+            let compacted = repo.compact_ref("main", keep).unwrap();
+            let id = compacted.commit_id();
+            assert_eq!(repo.get_ref("main").unwrap(), Some(id));
+            assert_eq!(id == tip.commit_id(), cut == 0, "IDs stand for histories");
+            // Read back from the objects alone.
+            let fresh = Repository::open(repo.path()).unwrap();
+            let log = fresh.log(id).unwrap();
+            assert_eq!(log.len(), versions.len() - cut);
+            for (info, version) in log.iter().zip(&versions[cut..]) {
+                // Content, message and time.
+                let loaded = fresh.load(info.id).unwrap().to_bytes();
+                if info.parent.is_some() {
+                    assert_eq!(loaded, version.to_bytes());
+                } else {
+                    assert_eq!(loaded, version.without_history().to_bytes());
+                }
+            }
+            // Only now can the old commits go.
+            let report = collect(&repo).unwrap();
+            assert_eq!(report.reachable, versions.len() - cut);
+            assert_eq!(
+                report.removed.len(),
+                if cut == 0 { 0 } else { versions.len() }
+            );
+            // Doing it again changes nothing.
+            assert_eq!(repo.compact_ref("main", keep).unwrap().commit_id(), id);
+        }
+    }
+    let repo = Repository::init(tmp.path("none")).unwrap();
+    assert!(matches!(
+        repo.compact_ref("main", 0),
+        Err(Error::RefNotFound(_))
+    ));
+}
+
+#[test]
+fn a_compacted_ref_is_another_history() {
+    let tmp = TempDir::new("compact-others");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ([_, main], [_, second]) = main_and_trial(&repo);
+    let merged = merge(&main, &second, "merge").unwrap();
+    let old = repo
+        .publish("main", &merged, Some(main.commit_id()))
+        .unwrap()
+        .commit_id();
+    let copy = repo.clone_to(tmp.path("copy")).unwrap();
+    let compacted = repo.compact_ref("main", 1).unwrap();
+    assert_eq!(compacted.message(), "merge");
+    assert!(diff(&merged, &compacted).unwrap().is_empty());
+    // The other ref keeps the commits it reaches; the old tip is no longer among them.
+    let report = collect(&repo).unwrap();
+    assert_eq!((report.reachable, report.removed.len()), (2 + 3, 2));
+    // Work based on the old history does not get in, neither here nor from a copy.
+    let stale = repo.publish("main", &grow(&merged, "stale"), Some(old));
+    assert!(matches!(stale, Err(Error::UnrelatedLineage)), "{stale:?}");
+    assert!(matches!(
+        copy.push(&repo, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    assert!(matches!(
+        copy.pull(&repo, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    copy.update_ref("main", None, Some(old)).unwrap();
+    assert_eq!(copy.pull(&repo, "main").unwrap(), compacted.commit_id());
+    // Work goes on from the new tip.
+    let next = grow(&repo.checkout("main").unwrap(), "next");
+    repo.publish("main", &next, Some(compacted.commit_id()))
+        .unwrap();
+    assert_eq!(repo.log(next.commit_id()).unwrap().len(), 3);
+}
+
+/// Compacting is an update like any other: it does not undo what others publish meanwhile.
+#[test]
+fn compacting_loses_no_concurrent_update() {
+    let tmp = TempDir::new("compact-race");
+    let path = tmp.path("r");
+    let repo = Repository::init(&path).unwrap();
+    count(&repo, "main");
+    std::thread::scope(|s| {
+        let compactor = s.spawn(|| {
+            let repo = Repository::open(&path).unwrap();
+            for _ in 0..40 {
+                let tip = repo.compact_ref("main", 2).unwrap();
+                assert!(repo.log(tip.commit_id()).unwrap().len() <= 3);
+                collect(&repo).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            s.spawn(|| {
+                let repo = Repository::open(&path).unwrap();
+                for _ in 0..40 {
+                    count(&repo, "main");
+                }
+            });
+        }
+        compactor.join().unwrap();
+    });
+    let tip = repo.checkout("main").unwrap();
+    assert_eq!(counter(&tip), 121);
+    assert!(repo.compact_ref("main", 0).unwrap().depth() == 0);
+}
+
+/// Three versions: a base with the nodes a, b and c, and two branches of it that add the edges
+/// (a, b) and (b, c).
+fn two_branches() -> [Snapshot; 3] {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let base = g.commit("base");
+    let ours = commit(&base, "ours", |g| g.add_edge("a", "b", 1).unwrap());
+    let theirs = commit(&base, "theirs", |g| g.add_edge("b", "c", 1).unwrap());
+    [base, ours, theirs]
+}
+
+fn fresh(repo: &Repository) -> Repository {
+    Repository::open(repo.path()).unwrap()
+}
+
+/// The reproduction of issue #461: the repository learns of `theirs` only through the merge, and
+/// whoever loads the merge knows it only from the repository.
+#[test]
+fn what_a_merge_brought_in_can_be_reverted_after_a_reload() {
+    let tmp = TempDir::new("merged");
+    let [_, ours, theirs] = two_branches();
+    let merged = merge(&ours, &theirs, "merge").unwrap();
+    let undone = revert(&merged, theirs.version_id(), "undo").unwrap();
+    assert_eq!(undone.edges(), [("a".into(), "b".into(), 1)]);
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    repo.publish("main", &merged, None).unwrap();
+    let copy = repo.clone_to(tmp.path("copy")).unwrap();
+    for stored in [&repo, &copy] {
+        for theirs_first in [true, false] {
+            let handle = fresh(stored);
+            if theirs_first {
+                handle.load(theirs.commit_id()).unwrap();
+            }
+            let tip = handle.checkout("main").unwrap();
+            let side = handle.load(theirs.commit_id()).unwrap();
+            assert_eq!(side.to_bytes(), theirs.to_bytes());
+            let again = revert(&tip, side.version_id(), "undo").unwrap();
+            assert_eq!(again.commit_id(), undone.commit_id());
+        }
+    }
+    // The handle that stored the merge remembers the versions that it was given.
+    let side = repo.load(theirs.commit_id()).unwrap();
+    assert!(side.same_version(&theirs));
+    assert_eq!(side.to_bytes(), theirs.to_bytes());
+}
+
+/// The IDs in this test were recorded with a build that did not keep what a merge merged.
+#[test]
+fn only_the_objects_of_merges_have_a_new_format() {
+    let tmp = TempDir::new("format-2");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let [base, ours, theirs] = two_branches();
+    let merged = merge(&ours, &theirs, "merge").unwrap();
+    // To such a build, a merge was a commit with these changes.
+    let plain = commit(&ours, "merge", |g| g.add_edge("b", "c", 1).unwrap());
+    assert_eq!(
+        [&base, &ours, &theirs, &plain].map(|s| s.commit_id().to_string()),
+        [
+            "2f327e1f6b03b2d70eb6cdb055da763080206f28f192f6af31b73816fbae5644",
+            "e4ab7e9699efd79364c6545904052ed58a5fa47fdeec26294ab5060f5a64034f",
+            "9464d10a777748be2b91d5622a7afa5d67d07b2a4f4ce8f83f4d614c47b30f05",
+            "2ee36409e6e0f982fe28f352404e201c01b264941f28cc302b5b7038995e65fd",
+        ]
+    );
+    let object = |s: &Snapshot| {
+        let id = repo.store(s).unwrap();
+        std::fs::read(object_file(&repo, id)).unwrap()
+    };
+    let (old, new) = (object(&plain), object(&merged));
+    let ours = ours.commit_id();
+    assert_eq!(old[..11], *b"CHRCOMIT\x01\x00\x01");
+    assert_eq!(old[11..43], *ours.as_bytes());
+    let mut expected = b"CHRCOMIT\x02\x00\x02".to_vec();
+    expected.extend(ours.as_bytes());
+    expected.extend(theirs.commit_id().as_bytes());
+    expected.extend(&old[43..]);
+    assert_eq!(new, expected);
+    // The old object still loads, and nobody knows what was merged there.
+    let handle = fresh(&repo);
+    let loaded = handle.load(plain.commit_id()).unwrap();
+    assert_eq!(loaded.to_bytes(), merged.to_bytes());
+    let side = handle.load(theirs.commit_id()).unwrap();
+    assert!(matches!(
+        revert(&loaded, side.version_id(), "undo"),
+        Err(Error::NotInHistory { .. })
+    ));
+    let links = |id| handle.log(id).unwrap().pop().map(|c| (c.parent, c.merged));
+    assert_eq!(links(plain.commit_id()), Some((Some(ours), None)));
+    assert_eq!(
+        links(merged.commit_id()),
+        Some((Some(ours), Some(theirs.commit_id())))
+    );
+}
+
+/// A version, with the numbers of the versions that the test made it on and merged into it.
+struct Made {
+    version: Snapshot,
+    parent: Option<usize>,
+    merged: Option<usize>,
+}
+
+impl Made {
+    fn id(&self) -> CommitId {
+        self.version.commit_id()
+    }
+
+    fn links(&self) -> impl Iterator<Item = usize> {
+        [self.parent, self.merged].into_iter().flatten()
+    }
+}
+
+/// A random history of about `steps` commits: on any version, merges of any two versions (of
+/// merges, of ancestors, back and forth), and branches with merges that are rebased.
+fn merged_history(rng: &mut Rng, steps: usize) -> Vec<Made> {
+    let ids = ["a", "b", "c", "d"];
+    let mut g = Graph::new(rng.below(2) == 0);
+    g.add_nodes(ids).unwrap();
+    let mut made = vec![Made {
+        version: g.commit_at("root", 0).unwrap(),
+        parent: None,
+        merged: None,
+    }];
+    while made.len() < steps {
+        let i = made.len();
+        // Mostly recent versions, so that the histories get deep.
+        let mut any = || {
+            let last = i as u64;
+            (last - 1 - rng.below(last.min(6)).max(rng.below(last) / 3)) as usize
+        };
+        let (from, other) = (any(), any());
+        match rng.below(8) {
+            0..4 => {
+                let mut w = made[from].version.branch();
+                for _ in 0..1 + rng.below(3) {
+                    let (u, v) = (*rng.pick(&ids), *rng.pick(&ids));
+                    let _ = match rng.below(9) {
+                        0 => w.add_node(u),
+                        1 => w.remove_node(u),
+                        2..5 => w.add_edge(u, v, rng.below(3)),
+                        5 => w.remove_edge(u, v),
+                        6 => w.set_weight(u, v, rng.below(3)),
+                        7 => w.set_edge_attr(u, v, &format!("e{}", rng.below(4)), 1i64),
+                        _ => w.set_node_attr(u, &format!("n{}", rng.below(4)), rng.below(2) as i64),
+                    };
+                }
+                made.push(Made {
+                    version: w.commit(&format!("commit {i}")),
+                    parent: Some(from),
+                    merged: None,
+                });
+            }
+            4..7 => {
+                let (ours, theirs) = (&made[from].version, &made[other].version);
+                let message = format!("merge {i}");
+                let version = match rng.below(2) {
+                    0 => merge(ours, theirs, &message),
+                    _ => merge_at(ours, theirs, &message, i as i64),
+                };
+                match version {
+                    Ok(version) => made.push(Made {
+                        version,
+                        parent: Some(from),
+                        merged: Some(other),
+                    }),
+                    Err(Error::MergeConflict(_) | Error::InvalidArgument(_)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            _ => {
+                // The commits since the common ancestor, made again on `other`.
+                let line = |mut v: usize| {
+                    let mut line = vec![v];
+                    while let Some(parent) = made[v].parent {
+                        line.push(parent);
+                        v = parent;
+                    }
+                    line
+                };
+                let onto = line(other);
+                let mut path = line(from);
+                path.retain(|v| !onto.contains(v));
+                match rebase(&made[from].version, &made[other].version) {
+                    Ok(tip) => {
+                        let mut parent = other;
+                        let new = tip.timeline().split_off(onto.len());
+                        assert_eq!(new.len(), path.len());
+                        for (&(id, ..), old) in new.iter().zip(path.into_iter().rev()) {
+                            made.push(Made {
+                                version: tip.ancestor(id).unwrap(),
+                                parent: Some(parent),
+                                merged: made[old].merged,
+                            });
+                            parent = made.len() - 1;
+                        }
+                    }
+                    Err(Error::ReplayConflict { .. } | Error::InvalidArgument(_)) => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+    made
+}
+
+/// What the history of version `v` holds, in the order that `log` promises: the history of its
+/// parent, then that of the version it merged, then `v`, and every commit where it comes first.
+fn holds(made: &[Made], v: usize) -> Vec<usize> {
+    fn visit(made: &[Made], v: usize, seen: &mut HashSet<CommitId>, out: &mut Vec<usize>) {
+        if seen.insert(made[v].id()) {
+            for link in made[v].links() {
+                visit(made, link, seen, out);
+            }
+            out.push(v);
+        }
+    }
+    let mut out = Vec::new();
+    visit(made, v, &mut HashSet::new(), &mut out);
+    out
+}
+
+/// The commits that are stored, by their files.
+fn stored(repo: &Repository) -> BTreeSet<CommitId> {
+    let objects = repo.path().join("objects");
+    let names = files(&objects).into_keys().map(|file| {
+        let name = file.strip_prefix(&objects).unwrap().to_string_lossy();
+        name.replace(['/', '\\'], "").parse().unwrap()
+    });
+    names.collect()
+}
+
+/// What `revert` does, comparable across lineages.
+fn undo(tip: &Snapshot, version: VersionId) -> Result<Snapshot, String> {
+    revert(tip, version, "undo").map_err(|e| match e {
+        Error::NotInHistory { .. } => "not in the history".into(),
+        Error::InvalidArgument(_) => "the root".into(),
+        Error::MergeConflict(conflicts) => format!("{conflicts:?}"),
+        other => panic!("{other}"),
+    })
+}
+
+/// Random histories are moved between two repositories, by directory and over HTTP, while refs
+/// change, handles forget and collections run. At every step the repositories hold exactly the
+/// commits, and move exactly the refs, that the bookkeeping of the test asks for, and what they
+/// load behaves like the versions in memory.
+#[test]
+fn merges_match_a_model_of_histories() {
+    let [
+        mut merges,
+        mut of_merges,
+        mut undone,
+        mut conflicts,
+        mut refused,
+        mut diverged,
+    ] = [0; 6];
+    for seed in 0..12 {
+        let mut rng = Rng::new(461 + seed);
+        let made = merged_history(&mut rng, 32);
+        let held: Vec<Vec<usize>> = (0..made.len()).map(|v| holds(&made, v)).collect();
+        // By their IDs: a commit that is rebased onto its own parent is the same commit.
+        let ids = |v: usize| held[v].iter().map(|&c| made[c].id());
+        let holds = |v: usize, c: usize| ids(v).any(|id| id == made[c].id());
+        let merged = made.iter().filter_map(|m| Some((m.parent?, m.merged?)));
+        for (parent, theirs) in merged {
+            merges += 1;
+            let is_merge = |v: usize| made[v].merged.is_some();
+            of_merges += usize::from(is_merge(parent) || is_merge(theirs));
+        }
+        let tmp = TempDir::new("merges");
+        let repos = ["here", "there"].map(|name| Repository::init(tmp.path(name)).unwrap());
+        let server = RepositoryServer::start(fresh(&repos[1]), "127.0.0.1:0", None).unwrap();
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        // The refs of each repository, and the commits that it stores.
+        let mut refs: [BTreeMap<&str, usize>; 2] = Default::default();
+        let mut objects: [BTreeSet<CommitId>; 2] = Default::default();
+        for step in 0..40 {
+            let context = format!("seed {seed}, step {step}");
+            let name = *rng.pick(&["main", "x", "y"]);
+            let at = rng.below(2) as usize;
+            match rng.below(8) {
+                0..3 => {
+                    let v = rng.below(made.len() as u64) as usize;
+                    let id = repos[at].store(&made[v].version).unwrap();
+                    let old = repos[at].get_ref(name).unwrap();
+                    repos[at].update_ref(name, Some(id), old).unwrap();
+                    refs[at].insert(name, v);
+                    objects[at].extend(ids(v));
+                }
+                k @ 3..7 => {
+                    // From one to the other: fast-forward or not at all, but the commits arrive.
+                    let to = if k < 5 { 1 } else { 0 };
+                    let moved = match k {
+                        3 => repos[0].push(&repos[1], name),
+                        4 => repos[0].push(&remote, name),
+                        5 => repos[0].pull(&repos[1], name),
+                        _ => repos[0].pull(&remote, name),
+                    };
+                    let Some(&new) = refs[1 - to].get(name) else {
+                        assert!(matches!(moved, Err(Error::RefNotFound(_))), "{context}");
+                        continue;
+                    };
+                    objects[to].extend(ids(new));
+                    let old = refs[to].get(name).copied();
+                    if old.is_none_or(|old| holds(new, old)) {
+                        assert_eq!(moved.unwrap(), made[new].id(), "{context}");
+                        refs[to].insert(name, new);
+                    } else {
+                        assert!(
+                            matches!(moved, Err(Error::NotFastForward { .. })),
+                            "{context}: {moved:?}"
+                        );
+                        diverged += 1;
+                    }
+                }
+                _ => {
+                    let reached: BTreeSet<CommitId> =
+                        refs[at].values().flat_map(|&v| ids(v)).collect();
+                    let report = collect(&repos[at]).unwrap();
+                    let removed = objects[at].difference(&reached).copied();
+                    assert_eq!(report.removed, removed.collect::<Vec<_>>(), "{context}");
+                    assert_eq!((report.reachable, report.recent), (reached.len(), 0));
+                    objects[at] = reached;
+                    if rng.below(2) == 0 {
+                        repos[at].forget();
+                    }
+                }
+            }
+            for (repo, objects) in repos.iter().zip(&objects) {
+                assert_eq!(stored(repo), *objects, "{context}");
+            }
+            // Through a handle that remembers some of it.
+            let Some(&tip) = refs[at].values().next() else {
+                continue;
+            };
+            let c = *rng.pick(&held[tip]);
+            let mut order = [tip, c];
+            rng.shuffle(&mut order);
+            let loads = order.map(|v| repos[at].load(made[v].id()).unwrap());
+            for (v, loaded) in order.into_iter().zip(&loads) {
+                assert_eq!(loaded.commit_id(), made[v].id(), "{context}");
+                assert_eq!(loaded.to_bytes(), made[v].version.to_bytes(), "{context}");
+            }
+            let [a, b] = &loads;
+            let (loaded, side) = if order[0] == tip { (a, b) } else { (b, a) };
+            let expected = undo(&made[tip].version, made[c].version.version_id());
+            let actual = undo(loaded, side.version_id());
+            assert_eq!(
+                actual.as_ref().map(Snapshot::commit_id),
+                expected.as_ref().map(Snapshot::commit_id),
+                "{context}"
+            );
+            undone += usize::from(actual.is_ok() && !side.is_ancestor_of(loaded));
+            conflicts += usize::from(actual.is_err());
+        }
+        server.stop();
+        for (repo, refs) in repos.iter().zip(&refs) {
+            let handle = fresh(repo);
+            for (name, &tip) in refs {
+                let log = handle.log(made[tip].id()).unwrap();
+                let entry = |c: usize| {
+                    let (version, link) =
+                        (&made[c].version, |v: Option<usize>| v.map(|v| made[v].id()));
+                    let time = version.timestamp();
+                    let links = (link(made[c].parent), link(made[c].merged));
+                    (made[c].id(), links, version.message().to_string(), time)
+                };
+                let expected: Vec<_> = held[tip].iter().map(|&c| entry(c)).collect();
+                let actual: Vec<_> = (log.into_iter())
+                    .map(|c| (c.id, (c.parent, c.merged), c.message, c.timestamp))
+                    .collect();
+                assert_eq!(actual, expected, "seed {seed}, {name}");
+                let tip_version = handle.checkout(name).unwrap();
+                for _ in 0..8 {
+                    let c = rng.below(made.len() as u64) as usize;
+                    let id = made[c].id();
+                    if !handle.contains(id) {
+                        continue;
+                    }
+                    let inside = holds(tip, c);
+                    assert_eq!(handle.is_ancestor(id, made[tip].id()).unwrap(), inside);
+                    let version = handle.load(id).unwrap().version_id();
+                    let refusal = undo(&tip_version, version).err();
+                    assert_eq!(refusal == Some("not in the history".into()), !inside);
+                    refused += usize::from(!inside);
+                }
+            }
+        }
+    }
+    let counts = [merges, of_merges, undone, conflicts, refused, diverged];
+    eprintln!("merges, of merges, undone, conflicts, refused, diverged: {counts:?}");
+    assert!(counts.iter().all(|&n| n > 20), "{counts:?}");
+}
+
+/// A change that is committed twice is one commit with two versions. Whatever a handle was given
+/// first, the versions that it loads contain each other, and share ancestors, as their commits do.
+#[test]
+fn versions_with_equal_commits_load_as_one() {
+    let tmp = TempDir::new("twins");
+    let root = Graph::directed().commit("root");
+    let [a, b] = [(), ()].map(|()| grow(&root, "twin"));
+    assert!(a.commit_id() == b.commit_id() && !a.same_version(&b));
+    let (x, y) = (grow(&a, "x"), grow(&b, "y"));
+    let joined = merge(&x, &y, "joined").unwrap();
+    let direct = merge(&a, &b, "direct").unwrap();
+    let all = [&a, &b, &x, &y, &joined, &direct];
+    for (n, first) in [&joined, &direct, &x, &y, &a, &b].into_iter().enumerate() {
+        let repo = Repository::init(tmp.path(&n.to_string())).unwrap();
+        for version in [first].into_iter().chain(all) {
+            repo.store(version).unwrap();
+        }
+        // What was given first is there as it was given, unless its two sides go on from two
+        // versions of one commit.
+        let loaded = repo.load(first.commit_id()).unwrap();
+        assert!(loaded.same_lineage(first) && loaded.to_bytes() == first.to_bytes());
+        assert_eq!(loaded.same_version(first), first.message() != "joined");
+        let [twin, x, y] = [&a, &x, &y].map(|v| repo.load(v.commit_id()).unwrap());
+        assert_eq!(common_ancestor(&x, &y), Ok(twin.version_id()));
+        for tip in all {
+            for commit in all {
+                let held = repo.is_ancestor(commit.commit_id(), tip.commit_id());
+                let version = repo.load(commit.commit_id()).unwrap().version_id();
+                let undone = undo(&repo.load(tip.commit_id()).unwrap(), version);
+                let what = format!("{} on {}, {n}", commit.message(), tip.message());
+                assert_eq!(undone.is_ok(), held.unwrap(), "{what}: {undone:?}");
+            }
+        }
+    }
+}
+
+/// The last commits are made again with the branches that began after the new root; branches that
+/// began before it leave nothing but their changes.
+#[test]
+fn a_compacted_ref_keeps_the_branches_that_began_after_its_root() {
+    let (mut kept, mut dropped, mut undone) = (0, 0, 0);
+    for seed in 0..10 {
+        let mut rng = Rng::new(97 + seed);
+        let made = merged_history(&mut rng, 30);
+        let tip = made.len() - 1;
+        for keep in [0, 1, 3, 6] {
+            let parent = |v: &usize| made[*v].parent;
+            let cut = std::iter::successors(Some(tip), parent).nth(keep);
+            let Some(cut) = cut.filter(|&v| made[v].parent.is_some()) else {
+                continue; // Nothing comes before the last commits.
+            };
+            let within = |&v: &usize| std::iter::successors(Some(v), parent).any(|a| a == cut);
+            let short: Vec<Made> = (0..made.len())
+                .map(|v| Made {
+                    version: made[v].version.clone(),
+                    parent: made[v].parent.filter(within).filter(|_| v != cut),
+                    merged: made[v].merged.filter(within).filter(|_| v != cut),
+                })
+                .collect();
+            let expected = holds(&short, tip);
+
+            let tmp = TempDir::new("compact-merges");
+            let repo = Repository::init(tmp.path("r")).unwrap();
+            repo.publish("main", &made[tip].version, None).unwrap();
+            let id = repo.compact_ref("main", keep).unwrap().commit_id();
+            let handle = fresh(&repo);
+            let log = handle.log(id).unwrap();
+            assert_eq!(log.len(), expected.len(), "seed {seed}, keep {keep}");
+            let new = |v: usize| {
+                let equal = |&c: &usize| made[c].id() == made[v].id();
+                log[expected.iter().position(equal).unwrap()].id
+            };
+            let compacted = handle.load(id).unwrap();
+            for (info, &v) in log.iter().zip(&expected) {
+                assert_eq!(info.message, made[v].version.message());
+                assert_eq!(info.parent, short[v].parent.map(new));
+                assert_eq!(info.merged, short[v].merged.map(new));
+                let version = handle.load(info.id).unwrap();
+                assert_eq!(version.content_digest(), made[v].version.content_digest());
+                if v == cut {
+                    assert_eq!(info.timestamp, version.without_history().timestamp());
+                    continue;
+                }
+                assert_eq!(info.timestamp, made[v].version.timestamp());
+                kept += usize::from(info.merged.is_some());
+                dropped += usize::from(info.merged.is_none() && made[v].merged.is_some());
+                // Every commit can still be undone, as before.
+                let content = |r: Result<Snapshot, String>| r.map(|s| s.content_digest());
+                let before = content(undo(&made[tip].version, made[v].version.version_id()));
+                let after = content(undo(&compacted, version.version_id()));
+                assert_eq!(after, before, "seed {seed}, keep {keep}");
+                undone += usize::from(after.is_ok() && !version.is_ancestor_of(&compacted));
+            }
+            // Nothing of the old history is needed any more.
+            collect(&repo).unwrap();
+            assert_eq!(stored(&repo), log.iter().map(|c| c.id).collect());
+        }
+    }
+    let counts = [kept, dropped, undone];
+    assert!(counts.iter().all(|&n| n > 5), "{counts:?}");
+}
+
+/// A version of the same commit in this lineage or, if `other`, in the one of another handle.
+fn version_of(repo: &Repository, version: &Snapshot, other: bool) -> Snapshot {
+    let id = repo.store(version).unwrap();
+    if other {
+        fresh(repo).load(id).unwrap()
+    } else {
+        version.clone()
+    }
+}
+
+/// What a tip has merged is in its history: a publish neither replays it nor brings back what
+/// others have taken back since.
+#[test]
+fn a_publish_never_replays_what_the_tip_has_merged() {
+    for other in [false, true] {
+        let tmp = TempDir::new("publish-held");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let root = Graph::directed().commit("root");
+        let base = Some(repo.publish("main", &root, None).unwrap().commit_id());
+        let first = grow(&root, "first");
+        let main = merge(&grow(&root, "main"), &first, "merge").unwrap();
+        let without = commit(&main, "without", |g| g.remove_node("first").unwrap());
+        let tip = repo.publish("main", &without, base).unwrap();
+        // The writer of the first commit goes on, and still believes that `main` is at the root.
+        let second = grow(&version_of(&repo, &first, other), "second");
+        let out = repo.publish("main", &second, base).unwrap();
+        assert_eq!(out.parent().unwrap().commit_id(), tip.commit_id());
+        assert!(out.has_node("second") && !out.has_node("first"));
+    }
+}
+
+#[test]
+fn a_merge_that_is_replayed_records_the_same_commit() {
+    for other in [false, true] {
+        let tmp = TempDir::new("publish-merge");
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let root = Graph::directed().commit("root");
+        let base = Some(repo.publish("main", &root, None).unwrap().commit_id());
+        let side = grow(&root, "side");
+        let mine = merge(&grow(&root, "mine"), &side, "merge").unwrap();
+        let mine = version_of(&repo, &mine, other);
+        repo.publish("main", &grow(&root, "theirs"), base).unwrap();
+        let out = repo.publish("main", &mine, base).unwrap();
+        for handle in [&repo, &fresh(&repo)] {
+            let log = handle.log(out.commit_id()).unwrap();
+            let messages: Vec<&str> = log.iter().map(|c| c.message.as_str()).collect();
+            assert_eq!(messages, ["root", "theirs", "mine", "side", "merge"]);
+            assert_eq!(log[4].merged, Some(side.commit_id()));
+            let version = handle.load(side.commit_id()).unwrap().version_id();
+            let undone = undo(&handle.checkout("main").unwrap(), version).unwrap();
+            assert_eq!(undone.nodes(), ["mine".into(), "theirs".into()]);
+        }
+        // The version that `publish` returns is the one that the handle loads.
+        assert!(repo.checkout("main").unwrap().same_version(&out));
+    }
+}
+
+/// A merge holds both sides, whichever of them is its parent, so a ref at either one can move to
+/// it.
+#[test]
+fn a_ref_can_move_to_a_merge_of_its_commit() {
+    let tmp = TempDir::new("both-sides");
+    let [here, there] = ["here", "there"].map(|n| Repository::init(tmp.path(n)).unwrap());
+    let root = Graph::directed().commit("root");
+    let (ours, theirs) = (grow(&root, "ours"), grow(&root, "theirs"));
+    here.publish("main", &ours, None).unwrap();
+    there.publish("main", &theirs, None).unwrap();
+    let third = there.clone_to(tmp.path("third")).unwrap();
+    assert!(matches!(
+        here.push(&there, "main"),
+        Err(Error::NotFastForward { .. })
+    ));
+    // What was fetched is merged into the local work, which stays the parent.
+    let fetched = here.load(here.fetch(&there, "main").unwrap()).unwrap();
+    let merged = merge(&here.checkout("main").unwrap(), &fetched, "merge").unwrap();
+    // The writer took the local ref for older than it is: there is nothing to replay all the same.
+    let base = Some(root.commit_id());
+    let published = here.publish("main", &merged, base).unwrap();
+    let id = merged.commit_id();
+    assert_eq!(published.commit_id(), id);
+    assert_eq!(here.push(&there, "main").unwrap(), id);
+    assert_eq!(third.pull(&there, "main").unwrap(), id);
+    assert!(there.is_ancestor(theirs.commit_id(), id).unwrap());
+    // Not the other way round, and not beside it.
+    assert!(!there.is_ancestor(id, theirs.commit_id()).unwrap());
+    there.publish("side", &grow(&theirs, "side"), None).unwrap();
+    here.publish("side", &merged, None).unwrap();
+    assert!(matches!(
+        here.push(&there, "side"),
+        Err(Error::NotFastForward { .. })
+    ));
+    // An update may merge the tip that it was given, but not leave it out.
+    let own = grow(&root, "own");
+    let update = |edit: fn(&Snapshot, &Snapshot) -> Snapshot| {
+        repo_update(&there, |tip| {
+            edit(&there.load(own.commit_id()).unwrap(), tip)
+        })
+    };
+    there.store(&own).unwrap();
+    let updated = update(|own, tip| merge(own, tip, "update").unwrap()).unwrap();
+    assert_eq!(updated.nodes().len(), 3);
+    assert_eq!(there.get_ref("main").unwrap(), Some(updated.commit_id()));
+    let error = update(|own, _| merge(own, &own.parent().unwrap(), "lost").unwrap()).unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument(_)), "{error:?}");
+}
+
+/// Updates `main`, which exists.
+fn repo_update(repo: &Repository, edit: impl Fn(&Snapshot) -> Snapshot) -> Result<Snapshot, Error> {
+    repo.update("main", |tip| Ok(edit(tip.unwrap())))
+}
+
+/// Writes the object of a merge `id` whose header names `parent` and `merged`: a corrupted one.
+fn forge_merge(repo: &Repository, id: CommitId, parent: CommitId, merged: CommitId) {
+    let links = [parent, merged].map(|link| *link.as_bytes()).concat();
+    let file = object_file(repo, id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, [b"CHRCOMIT\x02\x00\x02".as_slice(), &links].concat()).unwrap();
+}
+
+/// Random headers of merges, some of which lead back to themselves. That two of them lead to the
+/// same commit is no circle.
+#[test]
+fn circles_through_merged_versions_are_detected() {
+    let tmp = TempDir::new("merged-circles");
+    let mut rng = Rng::new(1);
+    let mut counts = [0; 2];
+    for shape in 0..60 {
+        let repo = Repository::init(tmp.path(&format!("{shape}"))).unwrap();
+        let root = repo.store(&Graph::directed().commit("root")).unwrap();
+        let stranger = repo.store(&Graph::directed().commit("stranger")).unwrap();
+        // Up to 13 commits fit on the first page of a transfer; 40 do not.
+        let n = if shape % 10 == 0 {
+            40
+        } else {
+            2 + rng.below(12) as usize
+        };
+        let id = |k: usize| format!("{k:064x}").parse::<CommitId>().unwrap();
+        let target = |k: usize| if k < n { id(k) } else { root };
+        let mut links: Vec<[usize; 2]> = (0..n)
+            .map(|k| [(); 2].map(|()| k + 1 + rng.below((n - k) as u64) as usize))
+            .collect();
+        if rng.below(2) == 0 {
+            let k = rng.below(n as u64) as usize;
+            links[k][rng.below(2) as usize] = rng.below(k as u64 + 1) as usize;
+        }
+        for (k, &[parent, merged]) in links.iter().enumerate() {
+            forge_merge(&repo, id(k), target(parent), target(merged));
+        }
+        // The model: every commit that commit 0 leads to, and whether one leads back to itself.
+        let reach = |from: usize| {
+            let (mut seen, mut next) = (BTreeSet::new(), vec![from]);
+            while let Some(k) = next.pop() {
+                for link in links.get(k).into_iter().flatten() {
+                    if seen.insert(*link) {
+                        next.push(*link);
+                    }
+                }
+            }
+            seen
+        };
+        let reached = reach(0);
+        let mut visited: Vec<usize> = reached.iter().copied().chain([0]).collect();
+        visited.sort();
+        visited.dedup();
+        let circle = visited.iter().any(|&k| reach(k).contains(&k));
+        counts[usize::from(circle)] += 1;
+        let context = format!("{n}: {links:?}");
+        let leads_back = |e: &Error, words: &[&str]| match e {
+            Error::InvalidFormat(m) => words.iter().any(|w| m.contains(w)),
+            _ => false,
+        };
+        let found = repo.is_ancestor(stranger, id(0));
+        repo.update_ref("next", Some(stranger), None).unwrap();
+        let moved = repo.remote_fast_forward("next", id(0));
+        let listed = repo.remote_chain(id(0), 64);
+        repo.update_ref("bad", Some(id(0)), None).unwrap();
+        let other = Repository::init(tmp.path("other")).unwrap();
+        let pushed = repo.push(&other, "bad").unwrap_err();
+        if circle {
+            for error in [found.unwrap_err(), moved.unwrap_err()] {
+                assert!(leads_back(&error, &["leads back"]), "{context}: {error:?}");
+            }
+            assert!(
+                leads_back(&listed.unwrap_err(), &["leads back"]),
+                "{context}"
+            );
+            let words = ["leads back", "comes twice"];
+            assert!(leads_back(&pushed, &words), "{context}: {pushed:?}");
+        } else {
+            assert!(!found.unwrap(), "{context}");
+            assert!(
+                matches!(moved, Err(Error::NotFastForward { .. })),
+                "{context}"
+            );
+            assert_eq!(listed.unwrap().len(), visited.len(), "{context}");
+            assert!(repo.is_ancestor(root, id(0)).unwrap(), "{context}");
+            // Only the contents are wrong then.
+            assert!(
+                leads_back(&pushed, &["does not match its ID"]),
+                "{pushed:?}"
+            );
+        }
+    }
+    assert!(counts.iter().all(|&n| n > 10), "{counts:?}");
+}
+
+/// A load goes along two lines of descent, and what the handle remembers can change in between: all
+/// the time here, so a load that began again from nothing would never end.
+#[test]
+fn merges_load_while_their_handle_forgets() {
+    let tmp = TempDir::new("forgetful");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let mut main = Graph::directed().commit("root");
+    let mut sides = Vec::new();
+    for k in 0..6 {
+        let side = grow(&main, &format!("side {k}"));
+        main = merge(&grow(&main, &format!("main {k}")), &side, "merge").unwrap();
+        sides.push(side.commit_id());
+    }
+    let tip = repo.publish("main", &main, None).unwrap().commit_id();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let loaders: Vec<_> = (0..3)
+            .map(|k| {
+                let (repo, sides) = (&repo, &sides);
+                s.spawn(move || {
+                    let mut rng = Rng::new(k);
+                    let mut together = 0;
+                    for _ in 0..150 {
+                        let mut ids = [tip, *rng.pick(sides)];
+                        rng.shuffle(&mut ids);
+                        let loads = ids.map(|id| repo.load(id).unwrap());
+                        let [a, b] = &loads;
+                        if a.same_lineage(b) {
+                            let (merged, side) = if ids[0] == tip { (a, b) } else { (b, a) };
+                            undo(merged, side.version_id()).unwrap();
+                            together += 1;
+                        }
+                    }
+                    together
+                })
+            })
+            .collect();
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                repo.forget();
+                std::thread::yield_now();
+            }
+        });
+        let together: usize = loaders.into_iter().map(|l| l.join().unwrap()).sum();
+        done.store(true, Ordering::Relaxed);
+        assert!(together > 0);
+    });
 }

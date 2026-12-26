@@ -2376,32 +2376,66 @@ over the loopback now costs about as much as copying between directories.
 
 ## RDF interchange (0.5)
 
-Throughput of the [RDF](rdf.md) parsers and serializers on a dataset generated in code
-(`chronograph-bench rdf`, `crates/chronograph-bench/src/rdf.rs`):
-200,000 entities, each with a type (100 classes), a language-tagged label, an integer value and
-two links to other entities; every tenth entity has an address (a blank node with two literal
-properties) and every twentieth link an annotation with two literal values. That is 1,090,000
-triples; the snapshot has 442,077 nodes and 1,060,000 parallel edges (the 10,000 annotations are
-folded into edge attributes). Each format was timed three times in one process: parsing the
-document into quads (`parse_dataset`), parsing it into a snapshot (`parse`: quads, stable blank
-node labels, annotation folding and the bulk build of the multigraph) and serializing that
-snapshot (`serialize`). Outside the timed blocks the benchmark checks that both formats give the
-same snapshot (content digest `030d6cb4…`) and that each written document reads back as the same
-snapshot. Intel Core i7-12700K, Windows 11, release build, 2026-12-22, raw output in
-`build/rdf-bench-200k-final.json`; other builds were running on the machine at the same time, so
-the numbers are indicative.
+[RDF](rdf.md) documents and snapshots of a dataset generated in code (`chronograph-bench rdf`,
+`crates/chronograph-bench/src/rdf.rs`): every entity has a type (100 classes), a language-tagged
+label, an integer value and two links to other entities; every tenth entity has an address (a blank
+node with two literal properties) and every twentieth link an annotation with two literal values.
+20,000 entities are 109,000 triples. 200,000 entities are 1,090,000 triples, which give a snapshot of
+442,077 nodes and 1,060,000 parallel edges (the 10,000 annotations are folded into edge attributes).
 
-| Format | Document | Parse to quads | Parse to snapshot | Serialize |
-|---|---:|---:|---:|---:|
-| N-Triples | 108.9 MB | 0.847 s (1.29 M triples/s, 128 MB/s) | 4.854 s (0.22 M triples/s) | 1.603 s (0.68 M triples/s) |
-| Turtle | 28.0 MB | 1.144 s (0.95 M triples/s, 24.5 MB/s) | 4.894 s (0.22 M triples/s) | 1.876 s (0.58 M triples/s) |
+The benchmark times reading a document into quads (`parse_dataset`) and into a snapshot (`parse`),
+writing that snapshot (`serialize`), and the other ways to the same snapshot: from its bytes
+(`Snapshot::from_bytes`), as an import of its nodes and keyed parallel edges (`add_nodes`,
+`add_parallel_edges`), and as a new release over a version without one line in a hundred
+(`load_into`). Outside the timed blocks it checks that all of them give the same snapshot (content
+digest `030d6cb4…` for the large one, as before) and that each written document reads back as it.
 
-Medians of three runs (N-Triples: 0.847 / 1.035 / 0.840 s, 4.303 / 4.891 / 4.854 s and
-1.713 / 1.522 / 1.603 s; Turtle: 1.160 / 1.037 / 1.144 s, 5.135 / 4.894 / 4.496 s and
-1.898 / 1.862 / 1.876 s). Reading the syntax is a fifth of the time it takes to build a snapshot;
-the rest is preparing the content (node IDs, stable labels, folding) and the bulk build of the
-multigraph with one attribute record per parallel edge, the same path that `Snapshot.from_bytes`
-uses.
+A version of a new lineage was made with the calls that edit one. It is now written in one pass over
+its sorted content ([decision 100](decisions.md)), with the same handles, tries and buckets, and equal
+attribute maps are one allocation. Before (commit 6007fa5) and after, on an Intel Core i7-12700K with
+Windows 11, release builds, 2026-12-26: medians of 25 runs for the small dataset (5 processes of
+each build in turn, 5 runs each) and of 6 for the large one (3 processes, 2 runs each). Other work
+loaded the machine to 70–100 %, so the ratios say more than the times.
+
+| 109,000 triples | Before | After | |
+|---|---:|---:|---:|
+| N-Triples to quads | 0.106 s | 0.079 s | not changed |
+| N-Triples to a snapshot | 0.512 s | 0.151 s | 3.4× |
+| Turtle to a snapshot | 0.473 s | 0.167 s | 2.8× |
+| bytes to a snapshot | 0.352 s | 0.040 s | 8.8× |
+| import of nodes and parallel edges | 0.146 s | 0.085 s | 1.7× |
+| new release over an old one | 0.380 s | 0.232 s | 1.6× |
+| heap bytes of the snapshot | 71.7 MB | 14.5 MB | 4.9× |
+
+| 1,090,000 triples | Before | After | |
+|---|---:|---:|---:|
+| N-Triples (108.9 MB) to quads | 1.38 s | 1.31 s | not changed |
+| Turtle (28.0 MB) to quads | 1.87 s | 1.91 s | not changed |
+| N-Triples to a snapshot | 7.35 s | 2.40 s | 3.1× |
+| Turtle to a snapshot | 8.64 s | 2.97 s | 2.9× |
+| bytes to a snapshot | 6.69 s | 0.51 s | 13× |
+| import of nodes and parallel edges | 3.40 s | 1.52 s | 2.2× |
+| new release over an old one | 7.60 s | 2.75 s | 2.8× |
+| snapshot to N-Triples | 2.61 s | 2.36 s | not changed |
+| snapshot to Turtle | 3.27 s | 3.34 s | not changed |
+| heap bytes of the snapshot | 710.9 MB | 152.5 MB | 4.7× |
+
+Reading the syntax was a fifth of `parse` and is now half of it. The rest is numbering the terms and
+sorting their node IDs, the stable labels, folding, and writing the tries and buckets; bytes have the
+content in order, so they need only the last step.
+
+Adding documents to a branch of the large snapshot (`append_into`; medians of 3 runs, 2026-12-27, the
+same machine, again under load) costs what the documents hold. Every append used to read and compare
+the whole workspace, which took 1.5 to 1.9 s on a similar one of 1,040,000 triples:
+
+| Document | Time |
+|---|---:|
+| a person: a blank node with a name and a link from an entity | 60 ms |
+| a second one, now that the workspace has an index of its blank nodes | 0.05 ms |
+| a dataset of a hundredth of the size (10,900 triples) | 149 ms |
+| the adverse case: all 1,090,000 triples to a workspace that has one | 8.3 s |
+
+In the last case nearly everything is new, and `parse` reads the same document in 1.8 s.
 
 RDFC-1.0 work depends on the structure, not the size: blank nodes that differ in their own
 triples, like the 20,000 addresses here, need no Hash N-Degree Quads at all. For indistinguishable
@@ -2451,7 +2485,12 @@ sessions share it, so the numbers are indicative.
 |---|---:|---:|
 | `DELETE { ?e ex:value ?v } INSERT { ?e ex:value ?w } WHERE { ?e a ex:Class7 ; ex:value ?v BIND(?v + 1 AS ?w) }` | 2,000 / 2,000 | 38.5 ms |
 | `INSERT DATA` of 1,000 triples | 0 / 1,000 | 8.2 ms |
-| `INSERT { ?e ex:note [ ex:text "checked" ] } WHERE { ?e a ex:Class7 }` | 0 / 4,000 | 5.61 s |
+| `INSERT { ?e ex:note [ ex:text "checked" ] } WHERE { ?e a ex:Class7 }` | 0 / 4,000 | 0.22 s |
+| `INSERT DATA { [] ex:text "second" }`, not the first such update of the workspace | 0 / 1 | 0.08 ms |
+
+The last two rows were measured on 2026-12-26 (`build/sparql-bench-final2.json`), after updates with
+blank nodes had been rewritten, while other builds kept the processor 30 to 100 % busy. Four runs gave
+0.18 to 0.25 s and 0.06 to 0.09 ms; most other rows took 1.1 to 2 times as long as in the tables.
 
 Patterns with a bound end read adjacency lists, so stars and chains cost 4–6 µs per solution,
 and selective queries a few milliseconds. Two stars joined on a value are planned through the
@@ -2459,9 +2498,39 @@ value (its incoming edges) rather than through the second class, which has 2,000
 because triple patterns are ordered by the degree of their bound ends; a closure between two
 bound nodes stops when it reaches the end. (In a development run before these two changes, on the
 same machine, the join took 1.25 s for two classes without a common value and the `ASK` 0.97 s;
-that run's output was not kept.) Ground updates edit the parallel edges they touch; an update that
-creates blank nodes re-derives the RDF mapping of the whole workspace (stable labels and folding),
-which costs about as much as building the snapshot.
+that run's output was not kept.) Updates edit the parallel edges they touch. The first one that
+involves a blank node or an annotation also reads every node ID and edge key of the workspace, for an
+index of blank nodes. That is most of the 0.22 s, and the next such update starts from that index.
+Before, every update that created blank nodes derived the RDF mapping of the whole workspace again,
+which cost about as much as building the snapshot: 5.61 s in the first run, and 6.5 to 7.9 s with the
+load of the second.
+
+**Stopping early** (#269). The runs above are of an engine that computed all solutions of a pattern
+before it looked at `LIMIT` or `ASK`. Now an operator computes the solutions that it is asked for
+([decision 95](decisions.md)). Seven queries that need a part of their solutions joined the benchmark, and
+the programs with the engine before and after the change ran in turns on the same data: before, after,
+after, before, and the same again, with three repetitions each time, so every number is the median of 12.
+Same machine, 2026-12-27, raw output in `build/sparql-early-1-before.json` to
+`build/sparql-early-8-before.json`. Other builds kept the processor 34 to 100 % busy, so both programs ran
+on the performance cores with a raised priority, and the numbers are indicative.
+
+| Query | Before | After |
+|---|---:|---:|
+| `SELECT ?e ?l { ?e ex:label ?l } LIMIT 10` | 31.1 ms | 0.02 ms |
+| `SELECT ?a ?d { ?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d } LIMIT 10` | 1,118 ms | 0.03 ms |
+| `SELECT DISTINCT ?c { ?e a ?c } LIMIT 5` | 41.8 ms | 0.01 ms |
+| `ASK { ?a ex:linksTo ?b . ?b ex:linksTo ?c . ?c ex:related ?d }` | 1,071 ms | 0.01 ms |
+| `ASK { e:0 (ex:linksTo\|ex:related)+ ?x }` | 844 ms | 0.01 ms |
+| `?e ex:value 7 FILTER EXISTS { ?e ex:linksTo+ ?x }` (`COUNT`; `EXISTS` runs 200 times) | 2,979 ms | 0.62 ms |
+| `?e a ex:Class7 FILTER EXISTS { ?r ex:source "generator" }` (`COUNT`; 2,000 times) | 10,026 ms | 2.66 ms |
+
+How many quads such queries read does not depend on the machine: tests of the engine count them, ten for
+`LIMIT 10` of one triple pattern, three for the `ASK` of a chain of three. The eleven queries of the first
+table have nothing to stop for. They took 0.46 (annotations) to 0.93 times as long as before, since a
+pattern is matched in one row that is filled and cleared instead of a table of rows for each triple
+pattern. Counting the triples of a predicate, where next to nothing happens per solution but passing it
+on, took longer: 22 ms instead of 17 ms (median of 4). Updates took 0.93 to 1.00 times as long.
+[Stopping early](sparql.md#stopping-early) lists what still reads everything first.
 
 ## Incremental Datalog (0.5)
 
@@ -2754,11 +2823,61 @@ of three processes of 11 runs; each run starts from a fresh `branch()`):
 | `MATCH (n:A) WHERE n.x < 10 DETACH DELETE n` | 668 nodes, 6,577 edges | 18.6 ms |
 | `UNWIND range(0, 999) AS i MERGE (n:M {k: i % 100})` | 100 nodes | 711 ms |
 
-The same `MATCH ... RETURN` as a query on the snapshot took 2.4 ms: a statement that reads the
-graph first builds the dense adjacency of its workspace, about 2.5 ms here, which a snapshot
-builds once and caches. A statement that only creates does not read it. `MERGE` matches its
-pattern against the whole graph for every row (there are no indexes), so the 1,000 rows above
-scan 20,000 nodes each; for large imports, prefer the batch methods of `Graph`.
+The same `MATCH ... RETURN` as a query on the snapshot took 2.4 ms: a statement that read the
+graph first built the dense adjacency of its workspace, about 2.5 ms here, which a snapshot
+builds once and caches. `MERGE` matched its pattern against the whole graph for every row, so the
+1,000 rows above scanned 20,000 nodes each. Neither is so any more, as the next section shows.
+
+### Lookups by property and label
+
+Since issue #269, a pattern that asks for an ID, a label, or a value or range of values of a
+property finds its nodes through [indexes that follow the versions](query.md#results-and-errors),
+and a statement reads the persistent state of its version directly until it has read so much
+that building the dense adjacency costs less. Measured with the `query_lookups` example, which uses
+only the public interface, compiled against the commit the work started from (`927a4a6`) and
+against the new engine with the release settings of the workspace: 20,000 nodes and 100,000 random
+arcs from a fixed seed, every node with a `label` (`A`, `B`, `C`, and one in 1,000 `Rare`), `x`
+(0 to 99), a unique integer `k` and a unique string `mail`. Before and after ran alternately, three
+processes each, and the table gives the medians of their results; every process reports the median
+over 7 batches of at least 10 ms (*warm*), and over the first run on each of five versions, one
+edit apart (*next version*). The last column is one run of the new engine on a graph ten times as
+large. Intel Core i7-12700K, Windows 11, Rust 1.100.1 `x86_64-pc-windows-gnu`, 2026-12-26; other
+builds kept the machine about 70% busy, so the numbers are indicative.
+
+| Query (µs) | Warm: before | after | Next version: before | after | 200,000 nodes, warm |
+|---|---:|---:|---:|---:|---:|
+| `MATCH (n) WHERE id(n) = $id RETURN n.x` | 3,160 | 6.5 | 6,273 | 7.5 | 7.1 |
+| `MATCH (n {mail: $mail}) RETURN n` | 2,684 | 4.8 | 4,976 | 4.3 | 5.6 |
+| `MATCH (n) WHERE n.mail IN $mails RETURN n` (10) | 10,518 | 16.4 | 12,981 | 13.2 | 20.5 |
+| `MATCH (n) WHERE n.k >= $lo AND n.k < $hi RETURN count(*)` (100) | 3,550 | 30.3 | 6,922 | 21.4 | 39.2 |
+| `MATCH (n:Rare) RETURN n` (19; 211 in the large graph) | 1,912 | 9.0 | 4,411 | 8.1 | 67.6 |
+| `MATCH (a {mail: $mail})-->(b)-->(c) RETURN count(*)` | 2,677 | 11.2 | 5,584 | 14.1 | 16.8 |
+| `MATCH (a)-[:R]->(b {mail: $mail}) RETURN a` | 35,034 | 10.3 | 46,695 | 14.6 | 10.2 |
+| `MATCH (n:A) RETURN n LIMIT 1` | 4.4 | 5.6 | 2,480 | 6.8 | 5.6 |
+| `MATCH (n:A) WHERE n.x > 50 RETURN count(*)` (3,247) | 2,740 | 2,378 | 5,164 | 2,168 | 24,125 |
+| `MATCH (a:A)-[r:R]->(b:B) WHERE weight(r) < 5 RETURN count(*)` | 19,581 | 17,596 | 20,884 | 19,355 | 253,406 |
+| `MATCH (a)-->(b)-->(c)-->(a) RETURN count(*)` | 194,751 | 155,709 | 174,723 | 162,941 | 3,000,189 |
+
+| Statement on a new branch (ms) | Before | After | 200,000 nodes |
+|---|---:|---:|---:|
+| `MATCH (n {mail: $mail}) SET n.x = 1` | 6.5 | 0.017 | 0.016 |
+| `UNWIND range(0, 999) AS i MERGE (n:M {k: i % 100})` | 1,908 | 2.5 | 2.5 |
+| `UNWIND range(0, 999) AS i MERGE (n:N {key: i})` | 2,654 | 6.8 | 9.2 |
+| `UNWIND range(0, 999) AS i MATCH (a {k: i}), (b {k: i + 1}) CREATE (a)-[:NEXT]->(c)-[:NEXT]->(b)` | 6,514 | 7.7 | 14.7 |
+| `MATCH (n:A) WHERE n.x < 10 DETACH DELETE n` | 24.9 | 26.2 | 573 |
+| `UNWIND range(1, 10000) AS i CREATE (:N {i: i})` | 41.1 | 51.3 | 94.6 |
+| 1,000 × `MERGE (n:N {key: $i}) ON CREATE SET n.v = 1 ON MATCH SET n.v = n.v + 1` in a row | 5,808 | 19.0 | 23.6 |
+
+- **Lookups cost what they find**, also on a version that was never queried before: 100 to 3,400
+  times less than trying the 20,000 nodes, and the same on a graph ten times as large.
+- **The first lookup of a lineage builds its index**: 4.0 ms for `k`, 5.0 ms for `mail` and 6.1 ms for
+  the labels of 20,000 nodes, about what the first query of a version took before (5.1 to 5.4 ms).
+  Later versions take the index over with the changes since.
+- **Queries that read most of the graph take as long as before.** Without a lookup, a query that
+  follows the relationships of every node builds the dense adjacency at once; one that cannot be
+  told beforehand starts over on it, and costs at most about twice as much, once per version.
+- **Writes keep the indexes up to date**: 10,000 created nodes cost 1 µs more each on a workspace with
+  four indexes.
 
 ## Exact linear programs and multicommodity flows (0.5)
 
@@ -2959,6 +3078,47 @@ running on the machine, so the times are indicative. The raw output is under the
   an arc (or, for the label-filtered query, changes a label), which costs an evaluation like the
   build.
 
+### Every clause that reads
+
+Since issue #269, standing queries also maintain `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION` and
+relationships of variable length, which made `at` evaluate the query from scratch before. The same
+example on the same graph, compiled against the commit the work started from (`927a4a6`) and
+against the new engine; before and after ran alternately, three processes each, and the table gives
+the medians of their results (each a median over 5 scenarios). *Cold* is the first fresh `query` on the
+target with the new engine. 2026-12-26, otherwise as above; other builds kept the machine about 65%
+busy.
+
+| Query | Rows | Batch | `at` before (ms) | after (ms) | Cold query (ms) | Cold / after | Delta | Changed | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `MATCH (a:A) OPTIONAL MATCH (a)-[r]->(b:B) WHERE weight(r) > 5 RETURN a, b` | 4,502 | 1 | 10.5 | 0.067 | 6.1 | 90× | 0 | 0 | 2 |
+| | | 10 | 9.1 | 0.104 | 5.6 | 54× | 0 | 0 | 37 |
+| | | 100 | 8.6 | 0.399 | 7.0 | 18× | 12 | 12 | 687 |
+| `MATCH (a:A) UNWIND [1, 5, 9] AS w MATCH (a)-[r]->(b) WHERE weight(r) = w RETURN a, w, b` | 7,011 | 1 | 20.7 | 0.085 | 27.1 | 318× | 0 | 0 | 2 |
+| | | 10 | 19.1 | 0.123 | 27.0 | 219× | 2 | 1 | 68 |
+| | | 100 | 24.1 | 0.429 | 28.9 | 67× | 20 | 10 | 1,086 |
+| `MATCH (a:A)-->(b) WITH b, count(*) AS n WHERE n > 2 MATCH (b)-->(c:B) RETURN b, n, c` | 1,662 | 1 | 23.1 | 0.096 | 19.6 | 205× | 0 | 0 | 5 |
+| | | 10 | 24.5 | 0.238 | 18.1 | 76× | 4 | 1 | 66 |
+| | | 100 | 21.4 | 0.954 | 19.7 | 21× | 77 | 16 | 1,050 |
+| `MATCH ()-->(b) WITH b, count(*) AS n ORDER BY n DESC, b LIMIT 100 MATCH (b)-->(c) RETURN b, n, collect(c) AS cs` | 100 | 1 | 81.6 | 0.104 | 63.5 | 611× | 1 | 0 | 5 |
+| | | 10 | 85.5 | 0.325 | 61.6 | 190× | 10 | 0 | 50 |
+| | | 100 | 78.3 | 1.453 | 58.6 | 40× | 105 | 4 | 490 |
+| `MATCH (a:A)-->(b:B) RETURN a, b UNION MATCH (a:A)<--(b:B) RETURN a, b` | 7,769 | 1 | 23.6 | 0.067 | 16.9 | 252× | 0 | 0 | 4 |
+| | | 10 | 21.7 | 0.171 | 19.3 | 113× | 1 | 1 | 50 |
+| | | 100 | 20.0 | 0.684 | 15.9 | 23× | 22 | 22 | 1,076 |
+| `MATCH (a:A)-[*2..3]->(b:B) RETURN a, count(DISTINCT b) AS reach` | 4,166 | 1 | 158.3 | 0.185 | 161.9 | 875× | 10 | 4 | 163 |
+| | | 10 | 191.0 | 0.888 | 154.5 | 174× | 39 | 32 | 1,705 |
+| | | 100 | 174.8 | 10.024 | 169.6 | 17× | 601 | 563 | 25,854 |
+
+- One edit costs 0.07 to 0.19 ms instead of a full evaluation: 150 to 860 times less than before.
+  What grows with the batch is the work of the delta queries; for a relationship of variable
+  length, that is the number of trails through each changed arc.
+- The builds of these queries take 1.1 to 2.9 times as long as before (24.8 ms instead of 15.7 ms with
+  `UNWIND`, 53.2 ms instead of 18.6 ms from the filtered groups), because they keep the rows and
+  matches of every stage. The first or second update makes up for it.
+- The queries that were maintained before do the same work with the same counts. An update takes 2 µs
+  more for planning the stages, and up to 10% more in batches (measured on 5,000 nodes with 400 runs
+  of each update).
+
 ## Ontology Studio (0.5)
 
 The [Ontology Studio](ontology-studio.md)'s pipeline and interactive steps on its bundled data
@@ -3108,6 +3268,51 @@ ignored `build/bench-revert/`.
   history's tip took 0.75 ms against 0.40 ms, because it now also frees the 4,000 side commits,
   which the base freed earlier with their snapshots.
 
+## Tables and rdflib graphs (0.5)
+
+`scripts/bench_interop.py` does the same task in several ways. The edges are 1,000,000 random ones
+between 100,000 nodes in a PyArrow table with `source`, `target` and `weight`, once as they are and
+once with three more columns (one of three strings, an integer and a float), which become
+attributes. *The rows of the table* are tuples of what `to_pylist()` gives for each column, made
+within the measured time; *a list of tuples* exists before. The triples are an rdflib `Graph` of
+200,000 random ones, a tenth of them with blank nodes. Before anything is timed, all ways of a task
+must give the same content digest or the same columns. Medians and ranges of 5 repetitions in
+changing order, in one process on the performance cores, with the garbage collector off inside the
+timed calls. Windows 11, Intel Core i7-12700K, CPython 3.13.2, PyArrow 26.0.1, rdflib 7.6.0,
+2026-12-27; other builds took about three quarters of the processor time, so the times are
+indicative. The raw output is under the ignored `build/bench/`.
+
+| Task | Way | ms (range) | Compared with the first |
+|---|---|---:|---:|
+| edges in | `from_arrow(table)` | 856 (695–1,089) |  |
+|  | `from_edges` with the rows of the table | 2,271 (2,036–2,681) | 2.7× |
+|  | `from_edges` with a list of tuples | 1,892 (1,726–2,636) | 2.2× |
+| edges in, 3 attributes | `from_arrow(table)` | 3,034 (2,677–4,313) |  |
+|  | `from_edges` with the rows of the table | 7,598 (7,046–8,531) | 2.5× |
+|  | `from_edges` with a list of tuples | 6,039 (5,339–6,423) | 2.0× |
+| parallel edges in, 3 attributes | `from_arrow(table)` | 3,359 (2,883–4,186) |  |
+|  | `from_edges` with the rows of the table | 6,734 (6,591–7,009) | 2.0× |
+|  | `from_edges` with a list of tuples | 5,122 (4,420–6,229) | 1.5× |
+| edges out | `to_arrow(snapshot)` | 249 (214–286) |  |
+|  | a table of the rows of `edges()` | 569 (527–632) | 2.3× |
+| edges out, 3 attributes | `to_arrow(snapshot)` | 1,040 (954–1,123) |  |
+|  | a table of the rows of `edges()` | 1,832 (1,742–1,998) | 1.8× |
+| triples in | `rdf.from_rdflib(graph)` | 1,375 (1,310–1,401) |  |
+|  | `rdf.parse` of the N-Triples that rdflib writes | 1,697 (1,611–1,839) | 1.2× |
+| triples out | `rdf.to_rdflib(snapshot)` | 1,822 (1,692–1,920) |  |
+|  | rdflib parsing `rdf.serialize(snapshot)` | 3,714 (3,512–3,913) | 2.0× |
+
+- A table saves the objects of its rows and their conversion. What is left is the graph itself, which
+  all ways build alike: the more of it there is per row, the smaller the difference.
+- The attributes of a batch are now set with one lookup per edge ([decision 94](decisions.md)), for
+  every importer. `from_edges` with the list of tuples with three attributes took 5.8 s (5.2–7.6)
+  against 8.5 s (6.9–9.2) with the wheel of the commit before (6007fa5), in five processes each that
+  took turns. Without attributes the two did not differ beyond the noise.
+- `from_rdflib` saves the text, but not what `parse` does after reading it: labels of the blank nodes
+  by content and the multigraph. In a separate run, reading the terms of 220,000 triples took
+  0.47 of 1.6 s, half of it in rdflib's own iteration.
+- `to_rdflib` spends most of its time in rdflib, which stores one triple after the other.
+
 ## Reproduce
 
 ```bash
@@ -3152,6 +3357,8 @@ python scripts/bench_library.py --report build/bench/my-library
 cargo test --release --locked -p chronograph-core --test remote -- --ignored --nocapture
 # Incremental Datalog: fresh evaluation vs at() on transitive closure and same generation:
 cargo run --release --locked -p chronograph-core --example datalog_updates           # add -- --quick for the small graphs
+# Queries and statements with lookups by ID, label and property (it also builds in older checkouts, for the times before):
+cargo run --release --locked -p chronograph-core --example query_lookups             # add -- --quick for 2,000 nodes, -- --large for 200,000
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
 # SHACL: fresh validation vs at() on 131,364 generated triples (both policies):
@@ -3163,6 +3370,8 @@ python scripts/alignment_eval.py              # OAEI tracks; needs the installed
 python scripts/bench_linear_programs.py --large --repeat 9 --out build/linear-programs.json   # --quick for the small ones only
 # RDF interchange: 1,090,000 generated triples through the N-Triples and Turtle parsers and writers:
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
+# Arrow tables against tuples, rdflib graphs against text (installed wheel, pyarrow and rdflib in the same environment):
+python scripts/bench_interop.py --edges 1000000 --triples 200000 --reps 5
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:
 target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sparql-bench.json
 # Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:

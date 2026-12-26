@@ -1,25 +1,31 @@
-//! The W3C SPARQL 1.1 test suite (the vendored subset in `tests/data/w3c-sparql`): syntax tests
-//! for queries and updates, query evaluation tests (results in the XML, JSON and TSV results
-//! formats, graphs in Turtle), update evaluation tests and tests of the CSV results format.
+//! The W3C SPARQL 1.1 and SPARQL 1.2 test suites (the vendored subsets in `tests/data/w3c-sparql`):
+//! syntax tests for queries and updates, query evaluation tests (results in the XML, JSON and TSV
+//! results formats, graphs in Turtle), update evaluation tests and tests of the CSV results format.
 //!
 //! Every test listed in a manifest runs, and the run fails if one fails or if the numbers of
 //! tests of each kind change. The result of every query evaluation test is also written in the
 //! XML, JSON and TSV formats and read back.
 //!
+//! One test of SPARQL 1.2 expects something else than SPARQL 1.1 defines, see `not_as_in_1_1`.
+//!
 //! The harness reads manifests and data with Chronograph's own RDF parsers (verified by the
-//! W3C RDF suites), and the results formats with small readers below. Solutions are compared
-//! as multisets, up to a renaming of blank nodes; graphs by RDFC-1.0 isomorphism.
+//! W3C RDF suites), and the results formats with small readers below. Results of `SELECT` must
+//! have the variables that the expected document declares, whatever the solutions bind;
+//! solutions are compared as multisets, up to a renaming of blank nodes; graphs by RDFC-1.0
+//! isomorphism.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use chronograph_core::rdf::{
-    self, BlankNode, CanonicalOptions, Dataset, Format, Iri, Literal, Quad, Term, xsd,
+    self, BaseDirection, BlankNode, CanonicalOptions, Dataset, Format, Iri, Literal, Quad, Term,
+    Triple, xsd,
 };
 use chronograph_core::sparql::{Query, QueryOptions, QueryResult, Update, UpdateOptions};
 use chronograph_core::{Graph, Snapshot};
 
 const BASE: &str = "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/";
+const BASE_12: &str = "https://w3c.github.io/rdf-tests/sparql/sparql12/";
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const QT: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-query#";
 const UT: &str = "http://www.w3.org/2009/sparql/tests/test-update#";
@@ -61,15 +67,25 @@ const SUITES: &[&str] = &[
     "update-silent",
 ];
 
-fn data_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/w3c-sparql/sparql11")
-}
+const SUITES_12: &[&str] = &[
+    "codepoint-escapes",
+    "eval-triple-terms",
+    "expression",
+    "grouping",
+    "lang-basedir",
+    "rdf11",
+    "syntax",
+    "syntax-triple-terms-negative",
+    "syntax-triple-terms-positive",
+    "version",
+];
 
 fn path_of(iri: &str) -> PathBuf {
-    let rel = iri
-        .strip_prefix(BASE)
-        .unwrap_or_else(|| panic!("{iri} is not in the test suite"));
-    data_dir().join(rel)
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/w3c-sparql");
+    [(BASE, "sparql11"), (BASE_12, "sparql12")]
+        .into_iter()
+        .find_map(|(base, dir)| Some(data.join(dir).join(iri.strip_prefix(base)?)))
+        .unwrap_or_else(|| panic!("{iri} is not in the test suite"))
 }
 
 fn read(iri: &str) -> String {
@@ -85,8 +101,8 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn load(dir: &str) -> (Manifest, String) {
-        let iri = format!("{BASE}{dir}/manifest.ttl");
+    fn load(base: &str, dir: &str) -> (Manifest, String) {
+        let iri = format!("{base}{dir}/manifest.ttl");
         let ds = rdf::parse_dataset(&read(&iri), Format::Turtle, Some(&iri)).expect("manifest");
         let mut by_subject: HashMap<Term, Vec<(String, Term)>> = HashMap::new();
         for q in ds.quads() {
@@ -433,19 +449,57 @@ fn parse_json(text: &str) -> Json {
 
 type Row = BTreeMap<String, Term>;
 
+/// The variables of a result set, in the order of its header, and its solutions.
+#[derive(Debug, Clone, PartialEq)]
+struct Table {
+    variables: Vec<String>,
+    rows: Vec<Row>,
+}
+
 #[derive(Debug)]
 enum Expected {
-    Solutions(Vec<Row>),
+    Solutions(Table),
     Boolean(bool),
     Graph(Dataset),
 }
 
-fn literal(lex: &str, datatype: Option<&str>, lang: Option<&str>) -> Term {
+fn literal(lex: &str, datatype: Option<&str>, lang: Option<&str>, dir: Option<&str>) -> Term {
     Term::Literal(match (lang, datatype) {
-        (Some(l), _) => Literal::lang(lex, l).unwrap(),
+        (Some(l), _) => match dir {
+            None => Literal::lang(lex, l).unwrap(),
+            Some(d) => Literal::dir_lang(lex, l, BaseDirection::parse(d).unwrap()).unwrap(),
+        },
         (None, Some(dt)) if dt != xsd::STRING => Literal::typed(lex, dt).unwrap(),
         _ => Literal::string(lex),
     })
+}
+
+fn triple(s: Term, p: Term, o: Term) -> Term {
+    let Term::Iri(p) = p else {
+        panic!("the predicate {p} is not an IRI")
+    };
+    Term::from(Triple::new(s, p, o).unwrap())
+}
+
+fn srx_term(v: &Element) -> Term {
+    match v.local() {
+        "uri" => Term::iri(&v.text()).unwrap(),
+        "bnode" => Term::blank(v.text().trim()).unwrap(),
+        "literal" => literal(
+            &v.text(),
+            v.attr("datatype"),
+            v.attr("xml:lang"),
+            v.attr("its:dir"),
+        ),
+        "triple" => {
+            let part = |name: &str| {
+                let part = v.elements().find(|e| e.local() == name).expect(name);
+                srx_term(part.elements().next().expect("a value"))
+            };
+            triple(part("subject"), part("predicate"), part("object"))
+        }
+        other => panic!("unknown SRX value {other}"),
+    }
 }
 
 fn srx(text: &str) -> Expected {
@@ -453,6 +507,12 @@ fn srx(text: &str) -> Expected {
     if let Some(b) = root.elements().find(|e| e.local() == "boolean") {
         return Expected::Boolean(b.text().trim() == "true");
     }
+    let head = root.elements().find(|e| e.local() == "head").expect("head");
+    let variables = head
+        .elements()
+        .filter(|e| e.local() == "variable")
+        .map(|e| e.attr("name").expect("a variable name").to_string())
+        .collect();
     let results = root
         .elements()
         .find(|e| e.local() == "results")
@@ -462,29 +522,29 @@ fn srx(text: &str) -> Expected {
         let mut row = Row::new();
         for b in r.elements().filter(|e| e.local() == "binding") {
             let name = b.attr("name").unwrap().to_string();
-            let v = b.elements().next().expect("a value");
-            let t = match v.local() {
-                "uri" => Term::iri(&v.text()).unwrap(),
-                "bnode" => Term::blank(v.text().trim()).unwrap(),
-                "literal" => literal(&v.text(), v.attr("datatype"), v.attr("xml:lang")),
-                other => panic!("unknown SRX value {other}"),
-            };
-            row.insert(name, t);
+            row.insert(name, srx_term(b.elements().next().expect("a value")));
         }
         rows.push(row);
     }
-    Expected::Solutions(rows)
+    Expected::Solutions(Table { variables, rows })
 }
 
 fn srj_term(v: &Json) -> Term {
-    let value = v.get("value").unwrap().str();
-    match v.get("type").unwrap().str() {
+    let kind = v.get("type").unwrap().str();
+    let value = v.get("value").unwrap();
+    if kind == "triple" {
+        let part = |name: &str| srj_term(value.get(name).expect(name));
+        return triple(part("subject"), part("predicate"), part("object"));
+    }
+    let value = value.str();
+    match kind {
         "uri" => Term::iri(value).unwrap(),
         "bnode" => Term::blank(value).unwrap(),
         "literal" | "typed-literal" => literal(
             value,
             v.get("datatype").map(Json::str),
             v.get("xml:lang").map(Json::str),
+            v.get("its:dir").map(Json::str),
         ),
         other => panic!("unknown SRJ type {other}"),
     }
@@ -495,9 +555,13 @@ fn srj(text: &str) -> Expected {
     if let Some(Json::Bool(b)) = j.get("boolean") {
         return Expected::Boolean(*b);
     }
+    let Some(Json::Arr(vars)) = j.get("head").and_then(|h| h.get("vars")) else {
+        panic!("no variables")
+    };
     let Some(Json::Arr(bindings)) = j.get("results").and_then(|r| r.get("bindings")) else {
         panic!("no bindings")
     };
+    let variables = vars.iter().map(|v| v.str().to_string()).collect();
     let rows = bindings
         .iter()
         .map(|b| match b {
@@ -508,7 +572,7 @@ fn srj(text: &str) -> Expected {
             _ => panic!("a binding is an object"),
         })
         .collect();
-    Expected::Solutions(rows)
+    Expected::Solutions(Table { variables, rows })
 }
 
 /// A term in the TSV results format (Turtle syntax), read through the Turtle parser.
@@ -525,27 +589,25 @@ fn tsv_term(cell: &str) -> Term {
 
 fn tsv(text: &str) -> Expected {
     let mut lines = text.lines();
-    let header: Vec<String> = lines
+    // A result set without variables has an empty header line.
+    let variables: Vec<String> = lines
         .next()
         .unwrap()
         .split('\t')
+        .filter(|v| !v.is_empty())
         .map(|v| v.trim_start_matches(['?', '$']).to_string())
         .collect();
     let mut rows = Vec::new();
     for line in lines {
-        // With one variable an empty line is a solution that leaves it unbound.
-        if line.is_empty() && header.len() != 1 {
-            continue;
-        }
         let mut row = Row::new();
-        for (v, cell) in header.iter().zip(line.split('\t')) {
+        for (v, cell) in variables.iter().zip(line.split('\t')) {
             if !cell.is_empty() {
                 row.insert(v.clone(), tsv_term(cell));
             }
         }
         rows.push(row);
     }
-    Expected::Solutions(rows)
+    Expected::Solutions(Table { variables, rows })
 }
 
 /// The lines of a CSV document (RFC 4180, with LF or CRLF).
@@ -607,20 +669,26 @@ fn formats_round_trip(result: &QueryResult) -> Result<(), String> {
             Err(format!("{b} came back as {xml:?} and {json:?}"))
         };
     }
-    let rows = rows_of(result).expect("solutions");
+    let table = table_of(result).expect("solutions");
     let tsv = tsv(&text(result.to_tsv())?);
     for (format, read) in [("XML", xml), ("JSON", json), ("TSV", tsv)] {
         match read {
-            Expected::Solutions(got) if got == rows => {}
-            got => return Err(format!("{format}: wrote {rows:?}\n read {got:?}")),
+            Expected::Solutions(got) if got == table => {}
+            got => return Err(format!("{format}: wrote {table:?}\n read {got:?}")),
         }
     }
     let lines = csv(&text(result.to_csv())?);
-    if lines.len() != rows.len() + 1 {
+    if lines.len() != table.rows.len() + 1 {
         return Err(format!(
             "CSV: {} lines for {} rows",
             lines.len(),
-            rows.len()
+            table.rows.len()
+        ));
+    }
+    if lines[0].join(",") != table.variables.join(",") {
+        return Err(format!(
+            "CSV: the header {:?} is not {:?}",
+            lines[0], table.variables
         ));
     }
     Ok(())
@@ -672,6 +740,13 @@ fn result_set(ds: &Dataset) -> Option<Expected> {
     if let Some(Term::Literal(b)) = props(set, &format!("{RS}boolean")).first() {
         return Some(Expected::Boolean(b.lexical() == "true"));
     }
+    let variables = props(set, &format!("{RS}resultVariable"))
+        .iter()
+        .map(|v| match v {
+            Term::Literal(l) => l.lexical().to_string(),
+            other => panic!("rs:resultVariable {other}"),
+        })
+        .collect();
     let mut rows = Vec::new();
     for sol in props(set, &format!("{RS}solution")) {
         let mut row = Row::new();
@@ -688,7 +763,7 @@ fn result_set(ds: &Dataset) -> Option<Expected> {
         }
         rows.push(row);
     }
-    Some(Expected::Solutions(rows))
+    Some(Expected::Solutions(Table { variables, rows }))
 }
 
 // ----- data -----
@@ -728,7 +803,7 @@ fn rdf_xml(text: &str, base: &str) -> Vec<Quad> {
             } else if let Some(n) = p.attr("rdf:nodeID") {
                 Term::blank(n).unwrap()
             } else {
-                literal(&p.text(), p.attr("rdf:datatype"), p.attr("xml:lang"))
+                literal(&p.text(), p.attr("rdf:datatype"), p.attr("xml:lang"), None)
             };
             out.push(Quad::new(subject.clone(), predicate, object, None).unwrap());
         }
@@ -741,6 +816,11 @@ fn relabel(t: &Term, prefix: &str) -> Term {
         Term::BlankNode(b) => {
             Term::BlankNode(BlankNode::new(&format!("{prefix}{}", b.label())).unwrap())
         }
+        Term::Triple(t) => triple(
+            relabel(t.subject(), prefix),
+            Term::Iri(t.predicate().clone()),
+            relabel(t.object(), prefix),
+        ),
         other => other.clone(),
     }
 }
@@ -792,20 +872,64 @@ fn snapshot_of(quads: Vec<Quad>) -> Snapshot {
 
 // ----- comparison -----
 
-fn rows_of(result: &QueryResult) -> Option<Vec<Row>> {
+fn table_of(result: &QueryResult) -> Option<Table> {
     let s = result.solutions()?;
-    Some(
-        s.rows()
+    let rows = s
+        .rows()
+        .iter()
+        .map(|r| {
+            assert_eq!(
+                r.len(),
+                s.variables().len(),
+                "a value or a gap per variable"
+            );
+            s.variables()
+                .iter()
+                .zip(r)
+                .filter_map(|(v, t)| t.clone().map(|t| (v.clone(), t)))
+                .collect()
+        })
+        .collect();
+    Some(Table {
+        variables: s.variables().to_vec(),
+        rows,
+    })
+}
+
+/// Whether the variables of a query have no order: "If SELECT * is used, the order of the names
+/// is undefined" (SPARQL Query Results XML Format, 2.3.1); otherwise they are in the order of the
+/// `SELECT` clause.
+fn selects_all(query: &str) -> bool {
+    let text = query.to_ascii_uppercase();
+    let mut words = text.split_whitespace().skip_while(|w| *w != "SELECT");
+    words
+        .find(|w| !matches!(*w, "SELECT" | "DISTINCT" | "REDUCED"))
+        .is_some_and(|w| w.starts_with('*'))
+}
+
+/// Why `actual` is not the result set `expected`: another header, other solutions or (with
+/// `ordered`) another order of solutions.
+fn compare_tables(actual: &Table, expected: &Table, ordered: bool) -> Result<(), String> {
+    let unique: BTreeSet<&String> = actual.variables.iter().collect();
+    if actual.variables != expected.variables || unique.len() != actual.variables.len() {
+        return Err(format!(
+            "expected the variables {:?}, got {:?}",
+            expected.variables, actual.variables
+        ));
+    }
+    let (got, rows) = (&actual.rows, &expected.rows);
+    if !same_solutions(got, rows) {
+        return Err(format!("expected {rows:?}\n got {got:?}"));
+    }
+    if ordered
+        && !rows
             .iter()
-            .map(|r| {
-                s.variables()
-                    .iter()
-                    .zip(r)
-                    .filter_map(|(v, t)| t.clone().map(|t| (v.clone(), t)))
-                    .collect()
-            })
-            .collect(),
-    )
+            .zip(got)
+            .all(|(e, a)| same_solutions(std::slice::from_ref(a), std::slice::from_ref(e)))
+    {
+        return Err(format!("order differs: expected {rows:?}\n got {got:?}"));
+    }
+    Ok(())
 }
 
 fn term_matches(
@@ -827,6 +951,11 @@ fn term_matches(
             }
         }
         (Term::Literal(x), Term::Literal(y)) => a == b || same_value(x, y),
+        (Term::Triple(x), Term::Triple(y)) => {
+            term_matches(x.subject(), y.subject(), map, rev)
+                && x.predicate() == y.predicate()
+                && term_matches(x.object(), y.object(), map, rev)
+        }
         _ => a == b,
     }
 }
@@ -944,9 +1073,26 @@ fn graph_data(m: &Manifest, node: &Term, pred_data: &str, pred_graph: &str, ut: 
     quads
 }
 
+/// The solutions of a test of SPARQL 1.2 as SPARQL 1.1 defines them, where the two differ: the
+/// Recommendation gives a language-tagged string the effective boolean value of a string, and an
+/// ill-typed boolean `false`; for the draft both are errors.
+fn not_as_in_1_1(query: &str, solutions: &mut Table) {
+    if !query.ends_with("/expression/not-not.rq") {
+        return;
+    }
+    let boolean = |value: &str| literal(value, Some(xsd::BOOLEAN), None, None);
+    for (v, ebv) in [
+        (literal("a", None, Some("en"), None), boolean("true")),
+        (boolean("z"), boolean("false")),
+    ] {
+        let row = solutions.rows.iter_mut().find(|r| r["v"] == v).unwrap();
+        assert_eq!(row.insert("ebv".into(), ebv), None, "the draft has changed");
+    }
+}
+
 fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> Result<(), String> {
-    match kind {
-        "PositiveSyntaxTest11" | "NegativeSyntaxTest11" => {
+    match kind.trim_end_matches("11") {
+        "PositiveSyntaxTest" | "NegativeSyntaxTest" => {
             let iri = iri_of(action);
             let parsed = Query::parse(&read(iri), Some(iri));
             match (kind.starts_with("Positive"), parsed) {
@@ -955,7 +1101,7 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                 _ => Ok(()),
             }
         }
-        "PositiveUpdateSyntaxTest11" | "NegativeUpdateSyntaxTest11" => {
+        "PositiveUpdateSyntaxTest" | "NegativeUpdateSyntaxTest" => {
             let iri = iri_of(action);
             let parsed = Update::parse(&read(iri), Some(iri));
             match (kind.starts_with("Positive"), parsed) {
@@ -1005,23 +1151,20 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                         Err(format!("expected {b}, got {actual:?}"))
                     }
                 }
-                Expected::Solutions(rows) => {
-                    let got = rows_of(&actual)
+                Expected::Solutions(mut table) => {
+                    let mut got = table_of(&actual)
                         .ok_or_else(|| format!("expected solutions, got {actual:?}"))?;
-                    if !same_solutions(&got, &rows) {
-                        return Err(format!("expected {rows:?}\n got {got:?}"));
+                    not_as_in_1_1(qi, &mut table);
+                    let text = read(qi);
+                    // An RDF result set has a set of variables.
+                    if want.ends_with(".ttl") || selects_all(&text) {
+                        got.variables.sort();
+                        table.variables.sort();
                     }
                     // With ORDER BY the sequence matters too: each solution must match the one
                     // at the same position (the expected files list them in order).
-                    let ordered = read(qi).to_ascii_uppercase().contains("ORDER BY");
-                    if ordered
-                        && !rows.iter().zip(&got).all(|(e, a)| {
-                            same_solutions(std::slice::from_ref(a), std::slice::from_ref(e))
-                        })
-                    {
-                        return Err(format!("order differs: expected {rows:?}\n got {got:?}"));
-                    }
-                    Ok(())
+                    let ordered = text.to_ascii_uppercase().contains("ORDER BY");
+                    compare_tables(&got, &table, ordered)
                 }
                 Expected::Graph(ds) => {
                     let got = result_graph(&actual)
@@ -1082,11 +1225,12 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
     }
 }
 
-#[test]
-fn w3c_sparql11_suite() {
+/// Runs the tests that the manifests in the directories `dirs` list, whose base is `base`, and
+/// returns how many there are of each kind. All must pass.
+fn run_suites(title: &str, base: &str, dirs: &[&str]) -> Vec<(String, usize)> {
     let mut report = Report::default();
-    for dir in SUITES {
-        let (m, manifest_iri) = Manifest::load(dir);
+    for dir in dirs {
+        let (m, manifest_iri) = Manifest::load(base, dir);
         let manifest = Term::iri(&manifest_iri).unwrap();
         let entries: Vec<Term> = m
             .objects(&manifest, &format!("{MF}entries"))
@@ -1124,7 +1268,7 @@ fn w3c_sparql11_suite() {
     }
     let total: usize = report.counts.values().map(|c| c.0).sum();
     let passed: usize = report.counts.values().map(|c| c.1).sum();
-    eprintln!("W3C SPARQL 1.1: {passed} of {total} tests pass");
+    eprintln!("W3C {title}: {passed} of {total} tests pass");
     for (k, (n, p)) in &report.counts {
         eprintln!("  {k}: {p} of {n}");
     }
@@ -1136,16 +1280,24 @@ fn w3c_sparql11_suite() {
         "{} tests fail",
         report.failures.len()
     );
-    // The numbers of tests of each kind, also counted independently with rdflib (see
-    // tests/python/test_sparql.py).
-    let counts: Vec<(&str, usize)> = report
-        .counts
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.0))
-        .collect();
+    assert_eq!(passed, total);
+    let counts = report.counts.into_iter();
+    counts.map(|(kind, (n, _))| (kind, n)).collect()
+}
+
+fn counts(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
+    let owned = expected.iter().map(|&(kind, n)| (kind.to_string(), n));
+    owned.collect()
+}
+
+// The numbers of tests of each kind are also counted independently with rdflib (see
+// tests/python/test_sparql.py).
+
+#[test]
+fn w3c_sparql11_suite() {
     assert_eq!(
-        counts,
-        [
+        run_suites("SPARQL 1.1", BASE, SUITES),
+        counts(&[
             ("CSVResultFormatTest", 4),
             ("NegativeSyntaxTest11", 49),
             ("NegativeUpdateSyntaxTest11", 13),
@@ -1153,7 +1305,64 @@ fn w3c_sparql11_suite() {
             ("PositiveUpdateSyntaxTest11", 42),
             ("QueryEvaluationTest", 254),
             ("UpdateEvaluationTest", 94),
-        ]
+        ])
     );
-    assert_eq!((total, passed), (524, 524));
+}
+
+#[test]
+fn w3c_sparql12_suite() {
+    assert_eq!(
+        run_suites("SPARQL 1.2", BASE_12, SUITES_12),
+        counts(&[
+            ("NegativeSyntaxTest", 81),
+            ("NegativeUpdateSyntaxTest", 2),
+            ("PositiveSyntaxTest", 102),
+            ("PositiveUpdateSyntaxTest", 18),
+            ("QueryEvaluationTest", 65),
+            ("UpdateEvaluationTest", 3),
+        ])
+    );
+}
+
+/// The harness itself: solutions that bind the expected values under another header are not the
+/// expected result, whether the document is empty or not.
+#[test]
+fn results_with_other_variables_fail() {
+    let read = |file: &str| match expected(&format!("{BASE}{file}")) {
+        Expected::Solutions(t) => t,
+        other => panic!("not solutions: {other:?}"),
+    };
+    let data = snapshot_of(load(&format!("{BASE}csv-tsv-res/data.ttl"), None, 0));
+    let run = |projection: &str, pattern: &str| {
+        let q = format!("SELECT {projection} WHERE {{ {pattern} }} ORDER BY ?s ?p ?o");
+        let q = Query::parse(&q, None).unwrap();
+        table_of(&q.run(&data, &QueryOptions::default()).unwrap()).unwrap()
+    };
+    for (file, pattern, right, wrong) in [
+        (
+            "aggregates/agg-empty-group-max-1.srx",
+            "FILTER(false)",
+            "?x ?max",
+            ["?wrong", "?x", "?max ?x", "?x ?max ?extra"],
+        ),
+        (
+            "csv-tsv-res/csvtsv01.tsv",
+            "?s ?p ?o",
+            "?s ?p ?o",
+            ["?s ?p (?o AS ?x)", "?s ?p", "?o ?s ?p", "?s ?p ?o ?extra"],
+        ),
+    ] {
+        let want = read(file);
+        assert_eq!(compare_tables(&run(right, pattern), &want, true), Ok(()));
+        for projection in wrong {
+            let e = compare_tables(&run(projection, pattern), &want, true).unwrap_err();
+            assert!(e.contains("expected the variables"), "{projection}: {e}");
+        }
+    }
+    // A name twice in the header, as in no valid result set.
+    let twice = Table {
+        variables: vec!["x".into(), "x".into()],
+        rows: vec![],
+    };
+    assert!(compare_tables(&twice, &twice, false).is_err());
 }

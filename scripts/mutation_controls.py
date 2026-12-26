@@ -2,23 +2,30 @@
 """Deliberate mutation controls, run in a disposable copy of the sources.
 
 Each mutation re-introduces one realistic defect and must be caught by one specific named test
-(``crates/chronograph-core/tests/controls.rs``, the replication tests in
+(``crates/chronograph-core/tests/controls.rs``, the repositories in
+``crates/chronograph-core/tests/repository.rs``, the replication tests in
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
 ``crates/chronograph-core/tests/without_history.rs``, Datalog's values in
-``crates/chronograph-core/tests/datalog.rs``, the core crate's unit tests (storage,
-arithmetic, RDF, ontologies), or the WebAssembly crate's unit tests). The
+``crates/chronograph-core/tests/datalog.rs``, SPARQL in
+``crates/chronograph-core/tests/sparql.rs``, the core crate's unit tests (storage,
+arithmetic, RDF, SPARQL, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
 
 POSIX:       python3 scripts/mutation_controls.py
 PowerShell:  python scripts\\mutation_controls.py
+
+``--shard 2/4`` runs the second of four parts, as the jobs of CI do, and ``--match sparql`` only the
+mutations whose name, file or test contains the text.
 """
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,13 +46,18 @@ class Mutation:
     package: str = "chronograph-core"
     target: str = "controls"
 
+    def binary(self) -> list[str]:
+        """The command that runs every test of the test binary."""
+        target = ["--lib"] if self.target == "lib" else ["--test", self.target]
+        return ["cargo", "test", "--locked", "-p", self.package, *target]
+
     def command(self) -> list[str]:
-        binary = ["--lib"] if self.target == "lib" else ["--test", self.target]
-        return ["cargo", "test", "--locked", "-p", self.package, *binary, "--", "--exact", self.test]
+        return [*self.binary(), "--", "--exact", self.test]
 
 
 SSSP = "crates/chronograph-core/src/sssp.rs"
 CONN = "crates/chronograph-core/src/connectivity.rs"
+DSU = "crates/chronograph-core/src/dsu.rs"
 MERGE = "crates/chronograph-core/src/merge.rs"
 STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
@@ -60,12 +72,17 @@ DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
+GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
 QUERY = "crates/chronograph-core/src/query/matcher.rs"
 QUERY_UPDATE = "crates/chronograph-core/src/query/update.rs"
 QUERY_STORE = "crates/chronograph-core/src/query/store.rs"
 QUERY_API = "crates/chronograph-core/src/query/mod.rs"
+QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
+QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
+QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
 WASM_API = "crates/chronograph-wasm/src/api.rs"
@@ -79,6 +96,7 @@ ISOMORPHISM = "crates/chronograph-core/src/algorithms/isomorphism.rs"
 STATS = "crates/chronograph-core/src/algorithms/stats.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
+DATALOG_CHANGES = "crates/chronograph-core/src/datalog/changes.rs"
 DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
@@ -98,6 +116,13 @@ SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
+SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
+SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
+SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
+SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
+SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
+SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
+SHACL_DATA = "crates/chronograph-core/src/shacl/data.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
@@ -203,6 +228,22 @@ MUTATIONS = [
         "                        #[allow(unreachable_patterns)]\n"
         "                        Reach::Disconnected => {",
         "dynamic_connectivity_detects_a_disconnecting_removal",
+    ),
+    Mutation(
+        "a search around a removed edge starts at its first end, however long its list is",
+        CONN,
+        "        let next = usize::from(after[1] < after[0]);",
+        "        let next = usize::from(false && after[1] < after[0]);",
+        "a_removal_costs_the_same_whatever_other_branches_interned",
+        target="dynamic_connectivity",
+    ),
+    Mutation(
+        "a difference of components reads the larger one of two components that share a renamed node",
+        DSU,
+        "if size(new, y) < size(old, x) {",
+        "if size(new, y) > size(old, x) {",
+        "tests::differences_after_one_edge_read_little_of_indexes_of_a_large_graph",
+        target="lib",
     ),
     Mutation(
         "merge drops edges left dangling by a removed node (no node-in-use check)",
@@ -369,16 +410,19 @@ MUTATIONS = [
     Mutation(
         "a query binds the same edge twice in one MATCH",
         QUERY,
-        "                        if self.used.contains(&(tail, head))\n"
-        "                            || !self.edge_fits(rel, tail, head, row)?",
-        "                        if false\n                            || !self.edge_fits(rel, tail, head, row)?",
+        "                    if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {\n"
+        "                        continue;\n                    }\n"
+        "                    let Some(bound) = bind(",
+        "                    if !self.edge_fits(rel, edge, row)? {\n"
+        "                        continue;\n                    }\n"
+        "                    let Some(bound) = bind(",
         "query_relationships_are_used_once",
     ),
     Mutation(
         "variable-length patterns stop at their minimum length",
         QUERY,
-        "            if max.is_none_or(|m| len < m) {",
-        "            if max.is_none_or(|m| len < m) && len < min {",
+        "                if t.max.is_none_or(|max| (t.path.len() as u64) < max) {",
+        "                if t.max.is_none_or(|max| (t.path.len() as u64) < max.min(t.min)) {",
         "query_variable_length_reaches_the_maximum",
     ),
     Mutation(
@@ -391,25 +435,84 @@ MUTATIONS = [
     Mutation(
         "DELETE removes a node that keeps relationships without DETACH",
         QUERY_UPDATE,
-        "                    } else if !edges.contains(&e) {",
-        "                    } else if false && !edges.contains(&e) {",
+        "            } else if !edges.contains(&e) {",
+        "            } else if false && !edges.contains(&e) {",
         "execute_delete_needs_detach_for_connected_nodes",
+    ),
+    Mutation(
+        "copying a relationship writes its attribute `weight` to the edge weight",
+        QUERY_UPDATE,
+        "                            Elem::Edge(..) => e.kept(),",
+        "                            Elem::Edge(..) => &[TYPE],",
+        "execute_relationship_copies_keep_the_weight",
     ),
     Mutation(
         "MERGE matches only the nodes that existed before the clause (rows miss earlier creations)",
         QUERY_STORE,
-        "            .filter(|&v| self.node_alive(v))\n            .peekable();",
-        "            .filter(|&v| self.node_alive(v) && v < self.base_n)\n            .peekable();",
+        "        self.reindex(v, Some(&attrs));\n        self.nodes.insert(v, Some(Arc::new(attrs)));\n"
+        "        self.counters.nodes_created += 1;",
+        "        self.nodes.insert(v, Some(Arc::new(attrs)));\n        self.counters.nodes_created += 1;",
         "execute_merge_sees_the_rows_before",
+    ),
+    Mutation(
+        "the iterations of FOREACH keep the elements that an earlier one deleted",
+        QUERY_UPDATE,
+        "            if store.deletions() > current {",
+        "            if false && store.deletions() > current {",
+        "execute_foreach_iterations_forget_deleted_nodes",
+    ),
+    Mutation(
+        "a deleted relationship is mistaken for the one created after it between the same nodes",
+        QUERY_UPDATE,
+        "        V::Edge(a, b) if store.edge_deleted_since((*a, *b), since) => *v = V::Null,",
+        "        V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
+        "execute_recreated_relationships_are_other_ones",
+    ),
+    Mutation(
+        "MERGE looks for the weight that it creates among the attributes",
+        QUERY_UPDATE,
+        "            weights: true,",
+        "            weights: false,",
+        "execute_merge_matches_the_edge_weight",
     ),
     Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
-        "    let results = update::run(&mut store, &program, params)?;",
-        "    let results = update::run(&mut store, &program, params);\n"
-        "    store.apply(graph)?;\n"
-        "    let results = results?;",
+        "    let results = results?;\n    let rows = {",
+        "    store.apply(graph)?;\n    let results = results?;\n    let rows = {",
         "execute_errors_leave_the_workspace_unchanged",
+    ),
+    Mutation(
+        "a lookup keeps a statement from the nodes on which an earlier condition raises an error",
+        QUERY_SEEK,
+        "            if found.is_empty() && !self.sure_condition(c) {",
+        "            if false && found.is_empty() && !self.sure_condition(c) {",
+        "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "the lookup indexes of a workspace miss its writes",
+        GRAPH,
+        "        if !self.state.lookups.is_empty() {\n            let names",
+        "        if false && !self.state.lookups.is_empty() {\n            let names",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "a version takes over the lookup index of an ancestor without the changes since",
+        LOOKUP,
+        "        for meta in path.into_iter().rev() {",
+        "        for meta in path.into_iter().take(0) {",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
+    ),
+    Mutation(
+        "the lookup index kept for a version has the uncommitted changes of a workspace",
+        LOOKUP,
+        "                    before: &since,",
+        "                    before: none,",
+        "lookup::tests::indexes_follow_every_history",
+        target="lib",
     ),
     Mutation(
         "generated node IDs do not skip the IDs in use",
@@ -417,6 +520,20 @@ MUTATIONS = [
         "            if !self.id_taken(&id) {",
         "            if true || !self.id_taken(&id) {",
         "execute_generated_ids_skip_taken_ones",
+    ),
+    Mutation(
+        "an aggregate in ORDER BY reads the column that hides its variable",
+        QUERY_EVAL,
+        "                aliases: None,\n                ..*scope\n",
+        "                ..*scope\n",
+        "query_columns_do_not_hide_variables_from_aggregates",
+    ),
+    Mutation(
+        "a statement may nest deeper than the stack is sure to hold",
+        QUERY_SYNTAX,
+        "        if depth <= MAX_DEPTH {",
+        "        if depth <= 2 * MAX_DEPTH {",
+        "query_nesting_is_limited",
     ),
     Mutation(
         "the PageRank index gives an added node no residual (teleport and dangling share)",
@@ -491,17 +608,25 @@ MUTATIONS = [
     Mutation(
         "a repository stores a received object whose parent it lacks (history gap)",
         REPO,
-        "            && !self.contains(parent)\n",
-        "            && false && !self.contains(parent)\n",
+        "            links.iter().try_for_each(|link| self.require(link))\n",
+        "            links.iter().try_for_each(|_| Ok(()))\n",
         "malformed_and_hostile_requests_are_rejected",
         target="remote",
     ),
     Mutation(
         "a repository server accepts any token",
         REMOTE,
-        "        if !same_secret(given.as_bytes(), expected.as_bytes()) {",
-        "        if false && !same_secret(given.as_bytes(), expected.as_bytes()) {",
+        "    if access == Access::Nothing && head.path != HEALTH {",
+        "    if false && access == Access::Nothing && head.path != HEALTH {",
         "tokens_are_enforced",
+        target="remote",
+    ),
+    Mutation(
+        "a token that allows reading only can write",
+        REMOTE,
+        "    if action.writes() && access != Access::Write {",
+        "    if false && action.writes() && access != Access::Write {",
+        "read_tokens_read_and_cannot_write",
         target="remote",
     ),
     Mutation(
@@ -519,9 +644,156 @@ MUTATIONS = [
     Mutation(
         "replication trusts the history a remote lists",
         REPO,
-        "            if parent != expected {",
-        "            if false && parent != expected {",
+        "            if found.get(&c) != Some(&Found::Missing(links)) {",
+        "            if false && found.get(&c) != Some(&Found::Missing(links)) {",
         "a_dishonest_history_listing_is_detected",
+        target="remote",
+    ),
+    Mutation(
+        "a client accepts a history listing that names a commit twice",
+        REPO,
+        "        if page.insert(c, links).is_some() {",
+        "        if page.insert(c, links).is_some() && false {",
+        "listings_that_lead_in_circles_are_detected",
+        target="remote",
+    ),
+    Mutation(
+        "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
+        REMOTE,
+        "        self.stream.set_read_timeout(Some(self.left()?))?;",
+        "        self.stream.set_read_timeout(Some(self.wait))?;",
+        "servers_that_stall_are_given_up",
+        target="remote",
+    ),
+    Mutation(
+        "the host of a remote URL may hold any character (header injection)",
+        REMOTE,
+        "            if h.is_empty() || !h.bytes().all(allowed) {",
+        "            if h.is_empty() || false && !h.bytes().all(allowed) {",
+        "remote::tests::urls_parse_strictly",
+        target="lib",
+    ),
+    Mutation(
+        "a publish that loses a race compares versions, not commits (removed content comes back)",
+        REPO,
+        "                if known_id(line[back]) == known_id(version) {",
+        "                if std::ptr::eq(line[back], version) {",
+        "a_stale_publish_never_replays_what_its_base_holds",
+        target="repository",
+    ),
+    Mutation(
+        "a publish creates a ref again that was deleted meanwhile",
+        REPO,
+        "                        None if base.is_none() => snapshot.clone(),",
+        "                        None if true || base.is_none() => snapshot.clone(),",
+        "repo::tests::a_publish_that_loses_races_adds_its_own_commits_only",
+        target="lib",
+    ),
+    Mutation(
+        "a ref is created beside one whose name differs only in letter case",
+        REPO,
+        "                    && found.eq_ignore_ascii_case(part)\n",
+        "                    && false && found.eq_ignore_ascii_case(part)\n",
+        "names_that_differ_only_in_case_never_share_a_ref",
+        target="repository",
+    ),
+    Mutation(
+        "a clone moves refs before it has checked all of them",
+        REPO,
+        "            let check = || self.check_fast_forward(name, *id);",
+        "            let check = || self.get_ref(name);",
+        "a_clone_into_an_existing_repository_moves_all_refs_or_none",
+        target="repository",
+    ),
+    Mutation(
+        "a garbage collection does not wait for writers that have begun (an object loses its history)",
+        GC,
+        "        report.temporary_files = self.settle(now)?;",
+        "        report.temporary_files = 0;",
+        "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection does not look at the refs again (a ref loses its commit)",
+        GC,
+        '        step("gc: settled");\n'
+        "        for (_, id) in self.refs()? {\n"
+        "            report.reachable += kept.add(id)?;\n"
+        "        }\n",
+        '        step("gc: settled");\n',
+        "repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection does not check the commits that stay",
+        GC,
+        "            links_in(c, &repo.read_checked(c)?).map(Some)",
+        "            repo.links_of(c).map(Some)",
+        "garbage_collection_deletes_nothing_when_something_that_stays_is_damaged",
+        target="repository",
+    ),
+    Mutation(
+        "a stored merge does not name the version it merged (nobody can revert that after a reload)",
+        REPO,
+        "        merged: meta.merged.as_deref().map(known_id),",
+        "        merged: None,",
+        "what_a_merge_brought_in_can_be_reverted_after_a_reload",
+        target="repository",
+    ),
+    Mutation(
+        "a repository stores a merge without the version it merged",
+        REPO,
+        "            links.iter().try_for_each(|link| self.require(link))\n",
+        "            links.parent.map_or(Ok(()), |link| self.require(link))\n",
+        "repo::tests::malformed_merges_are_rejected",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection deletes what was merged",
+        GC,
+        "            links_in(c, &repo.read_checked(c)?).map(Some)",
+        "            links_in(c, &repo.read_checked(c)?).map(|l| Some(super::Links { merged: None, ..l }))",
+        "merges_match_a_model_of_histories",
+        target="repository",
+    ),
+    Mutation(
+        "a ref cannot move to a merge that has its commit on the merged side",
+        REPO,
+        "        let mut next: VecDeque<CommitId> = links.iter().collect();",
+        "        let mut next: VecDeque<CommitId> = links.parent.into_iter().collect();",
+        "a_ref_can_move_to_a_merge_of_its_commit",
+        target="repository",
+    ),
+    Mutation(
+        "a publish replays what the tip has merged (removed content comes back)",
+        REPO,
+        "            branches.extend(version.merged.as_deref());\n",
+        "",
+        "a_publish_never_replays_what_the_tip_has_merged",
+        target="repository",
+    ),
+    Mutation(
+        "a handle remembers a merge although it loads another version of what was merged",
+        REPO,
+        "is_none_or(|link| as_itself(link) || within(link))",
+        "is_none_or(|link| as_itself(link) || within(link) || true)",
+        "versions_with_equal_commits_load_as_one",
+        target="repository",
+    ),
+    Mutation(
+        "a load begins again whenever its handle forgets versions (it need not end)",
+        REPO,
+        "        let mut objects = HashMap::new();\n        loop {\n",
+        "        loop {\n            let mut objects = HashMap::new();\n",
+        "repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
+        target="lib",
+    ),
+    Mutation(
+        "a server lists merged versions to clients that do not know them",
+        REMOTE,
+        '            ("GET", Some(id)) if !head.knows_merges =>',
+        '            ("GET", Some(id)) if false && !head.knows_merges =>',
+        "listings_name_merged_versions_to_clients_that_know_them",
         target="remote",
     ),
     Mutation(
@@ -779,6 +1051,14 @@ MUTATIONS = [
         target="datalog",
     ),
     Mutation(
+        "Datalog change feeds take the numbers of values in two versions for the values",
+        DATALOG_CHANGES,
+        "Some(same) if same == term => Some(id),",
+        "Some(_) => Some(id),",
+        "datalog::tests::the_dictionary_holds_the_values_of_the_facts",
+        target="lib",
+    ),
+    Mutation(
         "RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path",
         RDF_CANON,
         "if !f.skipped && f.chosen.as_ref().is_none_or(|(c, _)| f.path < *c) {",
@@ -844,9 +1124,9 @@ MUTATIONS = [
     ),
     Mutation(
         "an appended document shares the blank nodes of the workspace that have its labels",
-        RDF_DATASET,
-        "        if !clashes.is_empty() {",
-        "        if false {",
+        SPARQL_CHANGE,
+        'Term::blank_unchecked(format!("new {label}").into())',
+        "Term::blank_unchecked(label.clone())",
         "rdf::tests::appended_blank_nodes_are_new_ones",
         target="lib",
     ),
@@ -901,41 +1181,95 @@ MUTATIONS = [
     Mutation(
         "a standing query looks for the matches an update loses in the target version",
         STANDING_API,
-        "        let first = Search::new(\n            &old_cx,",
-        "        let first = Search::new(\n            &new_cx,",
+        "                let mut sides = [&old_cx, &new_cx].map(|cx| Side {",
+        "                let mut sides = [&new_cx, &new_cx].map(|cx| Side {",
         "standing_lost_matches_are_found_on_the_previous_version",
     ),
     Mutation(
         "a standing query seeds delta queries at changed nodes only (changed edges seed nothing)",
         STANDING,
-        "            for &(a, b) in &changed.edges {",
-        "            for &(a, b) in changed.edges.iter().take(0) {",
+        "        for &(a, b) in &changed.edges {",
+        "        for &(a, b) in changed.edges.iter().take(0) {",
         "standing_new_edges_between_existing_nodes_seed_matches",
     ),
     Mutation(
         "a standing query's prefixes may bind changed edges (a match with two changed edges counts twice)",
         STANDING,
-        "        if changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
-        "        if false && changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
+        "        if self.changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
+        "        if false && self.changed.edge(view.key(edge.0, edge.1)) {\n            return false;",
         "standing_a_triangle_closed_by_two_new_edges_counts_once",
     ),
     Mutation(
         "a standing query's edge seeds may start at a changed node (a new node and its edge count twice)",
         STANDING,
-        "            if changed.node(cur) {\n                return Ok(());",
-        "            if false && changed.node(cur) {\n                return Ok(());",
+        "            if self.changed.node(cur) {\n                return Ok(());",
+        "            if false && self.changed.node(cur) {\n                return Ok(());",
         "standing_a_new_node_and_its_edges_count_once",
     ),
     Mutation(
         "a standing query seeds an undirected edge in one orientation only",
         STANDING,
-        "                    if tail != head {\n"
-        "                        seed(self, head, tail)?;\n                    }\n"
-        "                    continue;",
-        "                    if false && tail != head {\n"
-        "                        seed(self, head, tail)?;\n                    }\n"
-        "                    continue;",
+        "        _ => vec![edge, back],",
+        "        _ => vec![edge],",
         "standing_undirected_edges_seed_both_orientations",
+    ),
+    Mutation(
+        "clauses that a changed element is not connected to may bind other changed ones before it",
+        STANDING,
+        "            if clean\n                && (self.changed.edge(view.key(edge.0, edge.1))\n"
+        "                    || step.new",
+        "            if false && clean\n                && (self.changed.edge(view.key(edge.0, edge.1))\n"
+        "                    || step.new",
+        "standing_unconnected_patterns_count_two_changes_once",
+    ),
+    Mutation(
+        "a standing query keeps the row of nulls of an OPTIONAL MATCH that gets a match",
+        STANDING,
+        "                if search.matches_unchanged(k, prefix)? {",
+        "                if true || search.matches_unchanged(k, prefix)? {",
+        "standing_optional_matches_trade_places_with_their_row_of_nulls",
+    ),
+    Mutation(
+        "a standing query goes on from a row of nulls that only one version has",
+        STANDING,
+        "                || k < self.clean && self.touched.contains(&self.key(start))",
+        "                || false",
+        "standing_a_row_of_nulls_of_one_version_is_no_prefix_in_the_other",
+    ),
+    Mutation(
+        "a changed edge seeds variable-length relationships as their first hop only",
+        STANDING,
+        "        let before = (0, max.map(|max| max - 1));",
+        "        let before = (0, Some(0));",
+        "standing_trails_change_with_an_edge_in_their_middle",
+    ),
+    Mutation(
+        "a standing query overlooks a change of a node in the middle of a trail that it holds",
+        STANDING,
+        "            let min = if held { 1 } else { min.max(1) };",
+        "            let min = min.max(1);",
+        "standing_held_trails_change_with_a_node_in_their_middle",
+    ),
+    Mutation(
+        "a stage of a standing query overlooks the rows that others push off the page before it",
+        STANDING_STATE,
+        "page.outside(other, &moved, order)) {",
+        "page.outside(other, &moved, order).into_iter().take(0)) {",
+        "standing_a_page_hands_on_the_rows_that_others_shift",
+    ),
+    Mutation(
+        "a row of a standing query stays in place when the row that it goes on from moves",
+        STANDING_STATE,
+        "            same_place(&a.0, &b.0) && rows(&a.1, &b.1).is_eq()",
+        "            rows(&a.1, &b.1).is_eq()",
+        "standing_rows_move_with_the_rows_they_go_on_from",
+    ),
+    Mutation(
+        "a standing query searches a row that an update touched for changed elements once more",
+        STANDING_STATE,
+        "            if fits && !self.gained.contains(&a.at.at) {",
+        "            if fits {",
+        "standing_a_touched_row_goes_on_once",
     ),
     Mutation(
         "a standing query ignores attribute and label changes of nodes",
@@ -1021,8 +1355,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, target, &path, graphs)",
-        "first_removal(c, target, &path, graphs).filter(|_| false)",
+        "first_removal(c, to, &path, graphs)",
+        "first_removal(c, to, &path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -1062,6 +1396,143 @@ MUTATIONS = [
         "= store.churn(&self.inner.store).counts();",
         "= (store.result_count, self.inner.store.result_count);",
         "counters_report_only_the_results_that_changed",
+        target="shacl",
+    ),
+    Mutation(
+        "a SPARQL text may nest deeper than the stack is sure to hold",
+        SPARQL_PARSER,
+        "        if self.depth == MAX_NESTING {",
+        "        if self.depth == MAX_NESTING + 1 {",
+        "nesting_is_limited_to_128_levels",
+        target="sparql",
+    ),
+    Mutation(
+        "the first SPARQL query on a snapshot joins in another order than the next one",
+        SPARQL_STORE,
+        "        let index = self.index();\n        let pred = self.id(p);\n",
+        "        let Some(index) = self.snapshot.as_ref().and_then(|s| s.inner.sparql.get()) else {\n"
+        "            return 1;\n        };\n        let pred = self.id(p);\n",
+        "the_order_of_solutions_does_not_depend_on_earlier_queries",
+        target="sparql",
+    ),
+    Mutation(
+        "graphs of FROM share their blank nodes (a union instead of the RDF merge)",
+        SPARQL_STORE,
+        "        self.merge = (named.contains(&true) || !shared.is_empty()).then(|| Merge {",
+        "        self.merge = (false && !shared.is_empty()).then(|| Merge {",
+        "a_merge_does_not_share_blank_nodes",
+        target="sparql",
+    ),
+    Mutation(
+        "a subquery in EXISTS does not see the solution at hand",
+        SPARQL_ALGEBRA,
+        "        if !self.exists.is_empty() {\n            self.correlate(scope);",
+        "        if false && !self.exists.is_empty() {\n            self.correlate(scope);",
+        "exists_gives_its_solution_to_subqueries",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL query computes all solutions although LIMIT, ASK or EXISTS needs a part of them",
+        SPARQL_EVAL,
+        "        self.eager = stateful(op);",
+        "        self.eager = true || stateful(op);",
+        "sparql::pipeline::tests::nothing_is_read_that_the_answer_does_not_need",
+        target="lib",
+    ),
+    Mutation(
+        "the functions RAND, STRUUID and BNODE are called as solutions are asked for, not step by step",
+        SPARQL_EVAL,
+        "        self.eager = stateful(op);",
+        "        self.eager = false && stateful(op);",
+        "the_order_of_solutions_is_the_one_of_evaluating_step_by_step",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
+        SPARQL_STORE,
+        "        if !object {",
+        "        if false && !object {",
+        "patterns_match_triple_terms_like_a_search_through_all_triples",
+        target="sparql",
+    ),
+    Mutation(
+        "a triple term that a SPARQL query puts together misses the blank nodes that a merge has renamed",
+        SPARQL_STORE,
+        "            match self.restore_blanks(&term, i)? {",
+        "            match Some(term) {",
+        "from_equals_the_merge_written_out",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update renames blank nodes with attributes (the attributes are lost)",
+        SPARQL_CHANGE,
+        "            if carries {\n",
+        "            if false && carries {\n",
+        "blank_nodes_with_more_than_rdf_keep_their_labels",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update gives the triples around a new one the weight 1",
+        SPARQL_CHANGE,
+        "                if let Some(&weight) = weights.get(&edge) {",
+        "                if let Some(&weight) = weights.get(&edge).filter(|_| false) {",
+        "blank_nodes_with_more_than_rdf_keep_their_labels",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update removes a node with attributes together with its last triple",
+        SPARQL_CHANGE,
+        "lost.get(n) == Some(&degree) && g.state.node_attr_map(h).is_none()",
+        "lost.get(n) == Some(&degree)",
+        "an_update_changes_what_it_says_and_nothing_else",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update leaves the weight between two nodes as it was before their triples changed",
+        SPARQL_CHANGE,
+        "                if w != g.weight(s, o)? {",
+        "                if false && w != g.weight(s, o)? {",
+        "an_update_changes_what_it_says_and_nothing_else",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update leaves a gap in the numbers of equal blank node structures",
+        SPARQL_CHANGE,
+        "            if family.components.len() < family.free.len() {",
+        "            if false && family.components.len() < family.free.len() {",
+        "random_updates_equal_loading_the_resulting_dataset",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL update finds the blank nodes in triple terms and names of graphs of an older version",
+        SPARQL_PLACES,
+        "        places.move_to(src);\n",
+        "        if src.state.places.is_none() {\n            places.move_to(src);\n        }\n",
+        "sparql::places::tests::a_moved_index_equals_a_new_one",
+        target="lib",
+    ),
+    Mutation(
+        "a validator of entailments ignores the triples that are not entailed any more",
+        SHACL_API,
+        "        .changed_triples(new)?\n        .into_iter()\n",
+        "        .changed_triples(new)?\n        .into_iter()\n        .filter(|(_, is_new)| *is_new)\n",
+        "validations_of_entailments_equal_those_of_materialized_snapshots",
+        target="shacl",
+    ),
+    Mutation(
+        "a validator of entailments takes a literal that has a class by entailment for a focus node",
+        SHACL_DATA,
+        "        out.retain(|s| is_rdf(s, p));\n",
+        "",
+        "validations_of_entailments_equal_those_of_materialized_snapshots",
+        target="shacl",
+    ),
+    Mutation(
+        "a validator of entailments looks at every node whose types change",
+        SHACL_API,
+        "true => classes.contains(&ch.o),",
+        "true => !classes.is_empty(),",
+        "updates_of_entailed_validations_follow_the_changed_entailments",
         target="shacl",
     ),
     Mutation(
@@ -1281,6 +1752,14 @@ MUTATIONS = [
         "symbols::tests::rank_tables_follow_handles_that_change_their_identifier",
         target="lib",
     ),
+    Mutation(
+        "the table of ID ranks reaches beyond the handles in use",
+        SYMBOLS,
+        "        ranks.valid = ranks.valid.min(self.next);\n",
+        "",
+        "symbols::tests::a_rank_table_ends_with_the_handles_in_use",
+        target="lib",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
@@ -1299,71 +1778,58 @@ def failed(output: str, test: str) -> bool:
     return f"test {test} ... FAILED" in output
 
 
-def main() -> int:
+def selected(shard: str = "1/1", match: str = "") -> list[int]:
+    """The indexes of the mutations of part ``K/N`` whose name, file or test contains ``match``."""
+    part, _, parts = shard.partition("/")
+    k, n = int(part), int(parts)
+    if not 1 <= k <= n:
+        raise ValueError(f"no part {k} of {n}")
+    return [
+        i
+        for i, m in enumerate(MUTATIONS)
+        if i % n == k - 1 and any(match.lower() in text.lower() for text in (m.name, m.file, m.test))
+    ]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deliberate defects that one named test each must catch.")
+    parser.add_argument("--shard", default="1/1", metavar="K/N", help="only part K of N (default: %(default)s)")
+    parser.add_argument("--match", default="", metavar="TEXT", help="only names, files and tests that contain TEXT")
+    args = parser.parse_args(argv)
+    try:
+        chosen = selected(args.shard, args.match)
+    except ValueError as e:
+        parser.error(f"--shard {args.shard}: {e}")
+    if not chosen:
+        parser.error("no mutation is selected")
     env, note = verify.toolchain_environment()
     runner = verify.Runner("mutation-controls", env, note)
     tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
     try:
-        return run_mutants(runner, env, tmp)
+        return run_mutants(runner, env, tmp, chosen)
     finally:
         verify.remove_temp(tmp)
 
 
-def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
+def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: Sequence[int]) -> int:
     copy_sources(tmp)
     runner.extra["disposable_copy"] = str(tmp)
+    runner.extra["selected"] = f"{len(chosen)} of {len(MUTATIONS)}"
     env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"))
-    base = runner.run(
-        "baseline: control tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "controls"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_wasm = runner.run(
-        "baseline: WebAssembly protocol tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-wasm", "--lib"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_remote = runner.run(
-        "baseline: replication tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "remote"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_history = runner.run(
-        "baseline: tests of new histories pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "without_history"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_datalog = runner.run(
-        "baseline: Datalog tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "datalog"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_shacl = runner.run(
-        "baseline: SHACL tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "shacl"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
-    base_lib = runner.run(
-        "baseline: core unit tests pass on the unmodified copy",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "--lib"],
-        cwd=tmp,
-        env=env,
-        parse=verify.cargo_test_counts,
-    )
+    binaries = {(m.package, m.target): m.binary() for m in (MUTATIONS[i] for i in chosen)}
+    runner.extra["baselines"] = {
+        f"{package} {target}": runner.run(
+            f"baseline: tests of {package} ({target}) pass on the unmodified copy",
+            command,
+            cwd=tmp,
+            env=env,
+            parse=verify.cargo_test_counts,
+        ).status
+        for (package, target), command in binaries.items()
+    }
     results = []
-    for i, m in enumerate(MUTATIONS):
+    for i in chosen:
+        m = MUTATIONS[i]
         path = tmp / m.file
         original = path.read_text(encoding="utf-8").replace("\r\n", "\n")
         if original.count(m.old) != 1:
@@ -1416,13 +1882,6 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path) -> int:
         finally:
             path.write_text(original, encoding="utf-8")
     runner.extra["mutations"] = results
-    runner.extra["baseline"] = base.status
-    runner.extra["baseline_wasm"] = base_wasm.status
-    runner.extra["baseline_remote"] = base_remote.status
-    runner.extra["baseline_history"] = base_history.status
-    runner.extra["baseline_datalog"] = base_datalog.status
-    runner.extra["baseline_shacl"] = base_shacl.status
-    runner.extra["baseline_lib"] = base_lib.status
     return runner.finish()
 
 

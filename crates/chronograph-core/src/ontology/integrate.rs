@@ -74,29 +74,33 @@ fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
 /// have the label of another blank node of `a` (see [`standardize_apart`]).
 fn quads_to_add(a: &Snapshot, b: &Snapshot) -> Result<Records> {
     RdfView::new(a)?;
-    let quads = RdfView::new(b)?.quads();
     let labels = standardize_apart(a, b);
-    let new = |id: &str| -> Arc<str> {
+    records(b, |id| {
         let relabelled = (!labels.is_empty()).then(|| relabel_id(id, &labels));
         relabelled.flatten().map_or_else(|| id.into(), Arc::from)
-    };
-    Ok(quads
-        .into_iter()
-        .map(|q| {
-            let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
-            let rec = record(1, q.annotations().clone());
-            (new(q.subject()), new(q.object()), key.into(), rec)
-        })
-        .collect())
+    })
 }
 
-/// The RDF merge of two snapshots that hold RDF: a branch of `a` with every quad of `b` added (a
-/// quad in both keeps the annotations of `a`), committed with `message`. Blank nodes stay apart
-/// as [`integrate`] keeps them.
-pub(crate) fn union(a: &Snapshot, b: &Snapshot, message: &str) -> Result<Snapshot> {
-    let mut g = a.branch();
-    add_records(&mut g, quads_to_add(a, b)?)?;
-    Ok(g.commit(message))
+/// The quads of `s` with their nodes renamed.
+fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
+    let quads = RdfView::new(s)?.quads().into_iter();
+    let quads = quads.map(|q| {
+        let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
+        let rec = record(1, q.annotations().clone());
+        (new(q.subject()), new(q.object()), key.into(), rec)
+    });
+    Ok(quads.collect())
+}
+
+/// The RDF merge of two snapshots that hold RDF: the quads of `a` and those of `b` (a quad in both
+/// keeps the annotations of `a`). Blank nodes stay apart as [`integrate`] keeps them. The merge has
+/// a lineage of its own, so that of `a` does not keep the IDs of `b` for work that only reads it.
+pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let mut items = records(a, |id| id.into())?;
+    items.extend(quads_to_add(a, b)?);
+    let mut g = Graph::new_multi(true);
+    add_records(&mut g, items)?;
+    Ok(g.commit("ontologies"))
 }
 
 /// Options of [`integrate`].
@@ -299,12 +303,15 @@ pub fn integrate(
         .collect();
         items.push((s.into(), o.into(), p.into(), record(1, Arc::new(attrs))));
     }
-    let mut g = a.branch();
-    add_records(&mut g, items)?;
-    let snapshot = g.commit(&options.message);
     let reasoning = &options.repair_options;
-    let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
-    let (taxonomy, mut report) = taxonomy(&reasoner, a, b)?;
+    // As a transaction: if the limits of reasoning are too tight, `a`'s lineage forgets the new IDs.
+    let (snapshot, reasoner, taxonomy, mut report) = a.branch().transaction(|g| {
+        add_records(g, items)?;
+        let snapshot = g.commit(&options.message);
+        let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
+        let (taxonomy, report) = taxonomy(&reasoner, a, b)?;
+        Ok((snapshot, reasoner, taxonomy, report))
+    })?;
     report.triples = snapshot.parallel_edge_count()?;
     report.correspondences = alignment.len();
     report.removed = repaired.as_ref().map_or(0, |r| r.removed.len());

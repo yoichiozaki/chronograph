@@ -1,11 +1,13 @@
-"""SPARQL 1.1: queries over snapshots that hold RDF, and updates of workspaces.
+"""SPARQL 1.1 with the triple terms and annotations of SPARQL 1.2: queries over snapshots that
+hold RDF, and updates of workspaces.
 
 Queries read the RDF mapping of :mod:`chronograph.rdf` directly: terms are node IDs (an IRI as
-it is, ``_:label`` for a blank node, the canonical N-Triples form of a literal), named graphs
-are the graph part of edge keys, and annotations stored as edge attributes are queried as the
-reifier triples :func:`chronograph.rdf.serialize` writes for them. Without ``ORDER BY`` the
-order of solutions is still deterministic: it depends only on the query, its options and the
-content of the snapshot. See ``docs/sparql.md``.
+it is, ``_:label`` for a blank node, the canonical N-Triples form of a literal or a triple term),
+named graphs are the graph part of edge keys, and annotations stored as edge attributes are queried
+as the reifier triples :func:`chronograph.rdf.serialize` writes for them
+(``?s ?p ?o {| :source ?x |}`` matches both). Without ``ORDER BY`` the order of solutions is still
+deterministic: it depends only on the query, its options and the content of the snapshot. See
+``docs/sparql.md``.
 
 Example::
 
@@ -93,8 +95,9 @@ class Solutions:
     def to_csv(self) -> str:
         """The solutions in the SPARQL 1.1 CSV format: a header line with the variables, then
         one line per solution, every line ending in CRLF. Values are plain strings: IRIs and
-        lexical forms without datatype or language, ``_:label`` for a blank node, nothing for an
-        unbound variable. The format cannot tell them apart; :meth:`to_tsv` can."""
+        lexical forms without datatype or language, ``_:label`` for a blank node,
+        ``<<( s p "o" )>>`` for a triple term, nothing for an unbound variable. The format cannot
+        tell them apart; :meth:`to_tsv` can."""
         lines = [self.variables, *(["" if t is None else _plain(t) for t in row] for row in self.rows)]
         return "".join(",".join(map(_csv_field, line)) + "\r\n" for line in lines)
 
@@ -158,8 +161,9 @@ QueryResult: TypeAlias = Solutions | bool | Triples
 
 @dataclass(frozen=True)
 class UpdateResult:
-    """What an update request changed: the operations it ran and the quads (triples in a graph)
-    it removed and added."""
+    """What an update request changed: the operations it ran, and the quads (triples in a graph)
+    that each of them removed from the dataset and added to it, summed over the operations. A quad
+    that one operation deletes and inserts again counts as neither."""
 
     operations: int
     deleted: int
@@ -202,11 +206,22 @@ def _json_term(node_id: str) -> dict[str, Any]:
 def _plain(node_id: str) -> str:
     """A term as a string of the CSV format."""
     t = rdf.term(node_id)
-    return t.value if t.kind == "literal" else node_id
+    if t.kind != "triple":
+        return t.value if t.kind == "literal" else node_id
+    # The parts are fields of their own, and a literal is always in quotation marks there. A triple term
+    # inside is not quoted again: `<<( )>>` holds it together.
+    assert t.subject is not None and t.predicate is not None and t.object is not None
+    kind, text = rdf.term(t.object).kind, _plain(t.object)
+    last = _quoted(text) if kind == "literal" else text if kind == "triple" else _csv_field(text)
+    return f"<<( {_csv_field(t.subject)} {_csv_field(t.predicate)} {last} )>>"
+
+
+def _quoted(text: str) -> str:
+    return '"' + text.replace('"', '""') + '"'
 
 
 def _csv_field(text: str) -> str:
-    return '"' + text.replace('"', '""') + '"' if re.search('[",\r\n]', text) else text
+    return _quoted(text) if re.search('[",\r\n]', text) else text
 
 
 _BARE = {
@@ -286,7 +301,7 @@ def query(
     seed: int = 0,
     max_solutions: int | None = None,
 ) -> QueryResult:
-    """Runs a SPARQL 1.1 query on a snapshot that holds RDF (a directed multigraph, see
+    """Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
     :mod:`chronograph.rdf`).
 
     ``params`` binds variables (names without ``?``) before evaluation: their values form the
@@ -295,8 +310,9 @@ def query(
     ``base`` resolves relative IRIs. ``now`` is the value of ``NOW()`` (Chronograph never reads
     a clock, so ``NOW()`` without it is an error); a naive :class:`~datetime.datetime` has no
     time zone. ``seed`` makes ``RAND()``, ``UUID()`` and ``STRUUID()`` reproducible sequences.
-    ``max_solutions`` bounds the solutions any step may hold
-    (:class:`~chronograph.LimitExceededError` beyond it).
+    ``max_solutions`` bounds the solutions any step may produce
+    (:class:`~chronograph.LimitExceededError` beyond it); a step stops when ``LIMIT``, ``ASK`` or
+    ``EXISTS`` needs no more.
 
     Returns :class:`Solutions` (``SELECT``), ``bool`` (``ASK``) or :class:`Triples`
     (``CONSTRUCT``, ``DESCRIBE``). :class:`~chronograph.QuerySyntaxError` (with ``.position``,
@@ -352,15 +368,17 @@ def update(
     seed: int = 0,
     max_solutions: int | None = None,
 ) -> UpdateResult:
-    """Runs a SPARQL 1.1 Update request on a workspace that holds RDF (a directed multigraph),
+    """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
     all or nothing: on error ``graph`` and its pending changes are unchanged. Each operation
     reads the workspace as the operations before it left it. Supported: ``INSERT DATA``,
     ``DELETE DATA``, ``DELETE WHERE``, ``DELETE`` / ``INSERT ... WHERE`` (with ``WITH`` and
     ``USING``), ``CLEAR``, ``DROP``, ``CREATE``, ``ADD``, ``MOVE`` and ``COPY``; ``LOAD`` is
-    refused (it would fetch a document) unless ``SILENT``. The workspace stays under the RDF
-    mapping: blank nodes get the labels loading the resulting dataset would give, and
-    annotations fold into edge attributes where they can. Options and errors as for
-    :func:`query`."""
+    refused (it would fetch a document) unless ``SILENT``. The triples of the workspace stay under
+    the RDF mapping: blank nodes get the labels loading the resulting dataset would give, and
+    annotations fold into edge attributes where they can. Everything that RDF does not see stays as
+    it is: weights, attributes of nodes, nodes without triples and edges whose key is not a
+    predicate IRI; a blank node with such data, or connected to one that has some, keeps its label.
+    Options and errors as for :func:`query`."""
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     operations, deleted, inserted = _sparql_update(graph, text, base, now, seed, max_solutions)

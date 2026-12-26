@@ -1,7 +1,7 @@
 //! Bindings of the incremental Datalog engine: ``Datalog`` and ``datalog()``.
 
 use chronograph_core as core;
-use core::datalog::{Datalog, DatalogOptions, DatalogStats, StepKind, Term};
+use core::datalog::{Datalog, DatalogChanges, DatalogOptions, DatalogStats, StepKind, Term};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -46,6 +46,14 @@ fn tuple_to_py<'py>(py: Python<'py>, t: &[Term]) -> PyResult<Bound<'py, PyTuple>
         .map(|x| term_to_py(py, x))
         .collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, items)
+}
+
+fn facts_to_py<'py>(py: Python<'py>, facts: &[Vec<Term>]) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for f in facts {
+        list.append(tuple_to_py(py, f)?)?;
+    }
+    Ok(list)
 }
 
 /// A value of a fact given from Python: `bool`, `int` (any size up to 128 bits), `float`,
@@ -171,11 +179,17 @@ impl PyDatalog {
     fn relation<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
         let (me, name) = (self.inner.clone(), name.to_string());
         let facts = py.detach(move || me.relation(&name)).py()?;
-        let list = PyList::empty(py);
-        for f in &facts {
-            list.append(tuple_to_py(py, f)?)?;
-        }
-        Ok(list)
+        facts_to_py(py, &facts)
+    }
+
+    /// The facts that appear (``added``) and disappear (``removed``) from this version to
+    /// ``other``, relation by relation, as DatalogChanges. ``other`` must be a version of the same
+    /// program (IndexMismatchError otherwise) in the same lineage (LineageError): a descendant, an
+    /// ancestor or a sibling. The cost follows the facts that at() changed between the two.
+    fn changes(&self, py: Python<'_>, other: PyRef<'_, PyDatalog>) -> PyResult<PyDatalogChanges> {
+        let (a, b) = (self.inner.clone(), other.inner.clone());
+        let inner = py.detach(move || a.changes(&b)).py()?;
+        Ok(PyDatalogChanges { inner })
     }
 
     /// Number of facts of a relation the program defines.
@@ -271,6 +285,53 @@ impl PyDatalog {
     }
 }
 
+/// The facts that appeared and disappeared between two versions of a program's materialization
+/// (see Datalog.changes()). ``added`` and ``removed`` have an entry for every relation that the
+/// program defines: {name: facts}, sorted like Datalog.relation() (a new dict on every access).
+#[pyclass(name = "DatalogChanges", module = "chronograph", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyDatalogChanges {
+    inner: DatalogChanges,
+}
+
+#[pymethods]
+impl PyDatalogChanges {
+    /// The version the changes lead to.
+    #[getter]
+    fn version_id(&self) -> String {
+        self.inner.version_id.to_string()
+    }
+
+    /// The facts of the newer version that the older one lacks.
+    #[getter]
+    fn added<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, facts) in &self.inner.added {
+            d.set_item(&**name, facts_to_py(py, facts)?)?;
+        }
+        Ok(d)
+    }
+
+    /// The facts of the older version that the newer one lacks.
+    #[getter]
+    fn removed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (name, facts) in &self.inner.removed {
+            d.set_item(&**name, facts_to_py(py, facts)?)?;
+        }
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        let [added, removed] = [&self.inner.added, &self.inner.removed]
+            .map(|m| m.values().map(Vec::len).sum::<usize>());
+        format!(
+            "DatalogChanges(version_id='{}', added={added}, removed={removed})",
+            self.inner.version_id
+        )
+    }
+}
+
 /// Evaluates a Datalog program on a snapshot and returns an index that follows versions with
 /// at(). QuerySyntaxError (with .position) for a malformed, unsafe or unstratifiable program;
 /// LimitExceededError when the evaluation would derive more than ``max_facts`` facts or spend
@@ -295,9 +356,10 @@ pub(crate) fn datalog(
         .map_err(|(text, e)| program_err(&text, e))
 }
 
-/// Adds ``Datalog`` and ``datalog`` to the extension module.
+/// Adds ``Datalog``, ``DatalogChanges`` and ``datalog`` to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatalog>()?;
+    m.add_class::<PyDatalogChanges>()?;
     m.add_function(wrap_pyfunction!(datalog, m)?)?;
     Ok(())
 }

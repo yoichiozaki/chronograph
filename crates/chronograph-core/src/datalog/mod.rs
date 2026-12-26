@@ -89,6 +89,7 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+mod changes;
 mod compile;
 mod edb;
 mod eval;
@@ -96,6 +97,7 @@ mod syntax;
 mod term;
 pub(crate) mod tree;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -105,9 +107,12 @@ use crate::rdf::Graphs;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::{VersionId, descendant_path};
 
-use compile::{Program, RelId};
-use eval::{Counters, Env, Limits, RawKind, Stop, Store};
+use compile::{Program, RelId, RelInfo};
+use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
+use term::Dict;
 
+pub(crate) use changes::Comparison;
+pub use changes::DatalogChanges;
 pub use term::Term;
 
 /// Options of a [`Datalog`] index, inherited by every version derived with [`Datalog::at`].
@@ -261,6 +266,41 @@ pub enum StepKind {
         /// Steps of the facts of the body's positive atoms, all later than this one.
         premises: Vec<usize>,
     },
+}
+
+/// The facts of one relation in one version, for the indexes of this crate that read what a program
+/// derives. The values are IDs of the version.
+#[derive(Clone, Copy)]
+pub(crate) struct Facts<'a> {
+    dict: &'a Dict,
+    rel: &'a Rel,
+    info: &'a RelInfo,
+}
+
+impl<'a> Facts<'a> {
+    /// The ID of a string, if a fact holds it.
+    pub(crate) fn id(&self, s: &str) -> Option<u32> {
+        self.dict.lookup_str(s)
+    }
+
+    /// The string that has an ID; `None` for a value of another type.
+    pub(crate) fn string(&self, id: u32) -> Option<&'a Arc<str>> {
+        match self.dict.term(id) {
+            Term::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Visits the facts that begin with `prefix` when their columns are put in the order `order`,
+    /// sorted in that order. The program's plans must use the order.
+    pub(crate) fn scan(&self, order: &[usize], prefix: &[u32], mut f: impl FnMut(&[u32])) {
+        let index = self.info.indexes.iter().position(|o| o == order);
+        let index = index.expect("a column order of the program's plans");
+        self.rel.scan(index, prefix, &mut |fact, _| {
+            f(fact);
+            true
+        });
+    }
 }
 
 struct Inner {
@@ -476,6 +516,81 @@ impl Datalog {
             }
             Err(Stop::Fail(e)) => Err(e),
         }
+    }
+
+    /// The facts that appeared (`added`) and disappeared (`removed`) from this version to `other`,
+    /// relation by relation. `other` must be a version of the same program (`IndexMismatch`
+    /// otherwise; options may differ) in the same lineage (`UnrelatedLineage`): any version,
+    /// sibling or ancestor. Cost: the nodes of the relations' trees that the two versions do not
+    /// share, so it follows the changes between a version and one that [`Datalog::at`] made from
+    /// it, and the facts of both when one of them was rebuilt.
+    ///
+    /// ```
+    /// use chronograph_core::Graph;
+    /// use chronograph_core::datalog::{Datalog, Term};
+    ///
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["a", "b", "c"])?;
+    /// g.add_edge("a", "b", 1)?;
+    /// let program = "reach(X, Y) :- edge(X, Y).  reach(X, Z) :- reach(X, Y), edge(Y, Z).";
+    /// let before = Datalog::build(&g.commit("v1"), program)?;
+    /// g.add_edge("b", "c", 1)?;
+    /// let after = before.at(&g.commit("v2"))?;
+    /// let feed = before.changes(&after)?;
+    /// let fact = |x: &str, y: &str| vec![Term::from(x), Term::from(y)];
+    /// assert_eq!(feed.added["reach"], [fact("a", "c"), fact("b", "c")]);
+    /// assert!(feed.removed["reach"].is_empty());
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn changes(&self, other: &Datalog) -> Result<DatalogChanges> {
+        let mut compared = self.compared(other)?;
+        let (mut added, mut removed) = (BTreeMap::new(), BTreeMap::new());
+        for (name, &rel) in &self.inner.program.defined {
+            let mut sides = [Vec::new(), Vec::new()];
+            compared.relation(rel, |dict, fact, is_new| {
+                let terms = fact.iter().map(|id| dict.term(*id).clone());
+                sides[usize::from(is_new)].push(terms.collect::<Vec<Term>>());
+            });
+            let [mut gone, mut new] = sides;
+            gone.sort_unstable();
+            new.sort_unstable();
+            let name: Arc<str> = name.as_str().into();
+            removed.insert(name.clone(), gone);
+            added.insert(name, new);
+        }
+        Ok(DatalogChanges {
+            version_id: other.version_id(),
+            added,
+            removed,
+        })
+    }
+
+    /// The number of a relation that the program defines, for [`Comparison::relation`].
+    pub(crate) fn relation_id(&self, name: &str) -> Option<usize> {
+        self.inner.program.defined.get(name).copied()
+    }
+
+    /// The facts of a relation by its number.
+    pub(crate) fn facts(&self, relation: usize) -> Facts<'_> {
+        Facts {
+            dict: &self.inner.store.dict,
+            rel: &self.inner.store.rels[relation],
+            info: &self.inner.program.rels[relation],
+        }
+    }
+
+    /// The comparison of the facts of two versions of one program in one lineage.
+    pub(crate) fn compared<'a>(&'a self, other: &'a Datalog) -> Result<Comparison<'a>> {
+        let (a, b) = (&self.inner, &other.inner);
+        if !a.snapshot.same_lineage(&b.snapshot) {
+            return Err(Error::UnrelatedLineage);
+        }
+        if a.program.text != b.program.text || a.program.graphs != b.program.graphs {
+            return Err(Error::IndexMismatch(
+                "they materialize different programs".into(),
+            ));
+        }
+        Ok(Comparison::new(&a.store, &b.store))
     }
 
     /// The same index with another update policy for future [`Datalog::at`] calls. `O(1)`.
@@ -727,6 +842,26 @@ mod tests {
         }
     }
 
+    /// Both ways, `changes` lists the facts that `relation` lists for one of the versions only.
+    fn check_changes(a: &Datalog, b: &Datalog) -> usize {
+        let mut listed = 0;
+        for (old, new) in [(a, b), (b, a)] {
+            let feed = old.changes(new).unwrap();
+            assert_eq!(feed.version_id, new.version_id());
+            for (name, _) in old.relations() {
+                let (was, is) = (old.relation(&name).unwrap(), new.relation(&name).unwrap());
+                let mut added = is.clone();
+                added.retain(|fact| was.binary_search(fact).is_err());
+                assert_eq!(feed.added[&name], added, "{name}");
+                let mut removed = was;
+                removed.retain(|fact| is.binary_search(fact).is_err());
+                assert_eq!(feed.removed[&name], removed, "{name}");
+                listed += added.len() + removed.len();
+            }
+        }
+        listed
+    }
+
     /// Joins, recursion, negation and aggregates, with values that rules compute, some only to
     /// drop them again.
     const VALUES: &str = r#"
@@ -768,8 +903,10 @@ mod tests {
                 _ => g.set_node_attr(x, "v", step as i64),
             };
             let mut s = g.commit("");
-            d = d.at(&s).unwrap();
+            let next = d.at(&s).unwrap();
+            let before = std::mem::replace(&mut d, next);
             check(&d);
+            check_changes(&before, &d);
             rebuilds += u32::from(d.mode() == UpdateMode::Rebuild);
             if below(8) == 0 {
                 s = s.without_history();
@@ -791,9 +928,47 @@ mod tests {
                 assert_eq!(old.relation(&r).unwrap(), *facts);
             }
         }
+        // IDs mean other values in versions far apart, and values have other IDs in them.
+        for (i, (a, _)) in siblings.iter().enumerate() {
+            for (b, _) in &siblings[i + 1..] {
+                assert!(check_changes(a, b) > 0);
+            }
+            assert!(check_changes(a, &dynamic(d.snapshot(), VALUES)) > 0);
+        }
         // After 400 versions the IDs are those of a few.
         let ids = d.inner.store.dict.bound();
         assert!(ids < 200, "{ids} IDs");
+    }
+
+    #[test]
+    fn changes_read_the_nodes_that_versions_do_not_share() {
+        use crate::graph::work::{DIFF_WORK, take};
+        let mut g = Graph::directed();
+        let ids: Vec<String> = (0..10_000).map(|i| format!("v{i:05}")).collect();
+        g.add_nodes(&ids).unwrap();
+        let steps = ids.windows(2).map(|w| (w[0].as_str(), w[1].as_str(), 1));
+        g.add_edges(steps).unwrap();
+        let base = g.commit("path");
+        let program = "two(X, Z) :- edge(X, Y), edge(Y, Z).  end(X) :- node(X), !edge(X, _).";
+        let index = dynamic(&base, program);
+        let children = [(10, 20), (5_000, 1), (9_999, 0)].map(|(u, v): (usize, usize)| {
+            let mut w = base.branch();
+            w.add_edge(&ids[u], &ids[v], 1).unwrap();
+            index.at(&w.commit("one edge")).unwrap()
+        });
+        let versions: Vec<&Datalog> = std::iter::once(&index).chain(&children).collect();
+        for (i, a) in versions.iter().enumerate() {
+            for (j, b) in versions.iter().enumerate() {
+                take(&DIFF_WORK);
+                let feed = a.changes(b).unwrap();
+                let read = take(&DIFF_WORK);
+                assert_eq!(feed.added["two"].is_empty(), i == j || j == 0, "{i} {j}");
+                assert!(
+                    read <= 1_000 && (i != j || read == 0),
+                    "read {read} of 20,000 facts"
+                );
+            }
+        }
     }
 
     #[test]

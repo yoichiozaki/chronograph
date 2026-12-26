@@ -284,6 +284,14 @@ class Pages(unittest.TestCase):
                 out.add((target, fragment))
         return out
 
+    def test_a_bar_in_a_table_has_no_backslash(self) -> None:
+        shown = 0
+        for page in sorted(self.out.rglob("*.html")):
+            for cell in re.findall(r"<td\b.*?</td>", page.read_text(encoding="utf-8"), re.DOTALL):
+                self.assertNotIn("\\|", cell, page.name)
+                shown += "|" in cell
+        self.assertGreater(shown, 3)
+
     def test_every_link_leads_somewhere(self) -> None:
         ids = {name: set(re.findall(r' id="([^"]+)"', text)) for name, text in self.pages.items()}
         self.assertGreater(len(self.pages), 40)

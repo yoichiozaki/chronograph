@@ -868,6 +868,83 @@ fn multigraphs_keep_parallel_edges() {
     );
     assert_eq!(name(&e), "ParallelEdgeNotFoundError");
     assert_eq!(text(e.at("key")), "car");
+    let later = handle(&ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{h},"edits":[
+                {{"op":"set_parallel_edge","u":"a","v":"b","key":"bus","weight":5,"attrs":{{"delay":2.0}}}},
+                {{"op":"remove_parallel_edge","u":"a","v":"b","key":"train"}}]}}"#
+        ),
+    ));
+    let states = |s: &mut Session, key: &str, more: &str| {
+        let request = format!(
+            r#"{{"op":"parallel_edge_history","snapshot":{later},"u":"a","v":"b","key":"{key}"{more}}}"#
+        );
+        let Json::Arr(changes) = ok(s, &request) else {
+            panic!("an array");
+        };
+        let of = |c: &Json| (c.at("before").to_text(), c.at("after").to_text());
+        changes.iter().map(of).collect::<Vec<_>>()
+    };
+    let first = r#"{"weight":7,"attrs":{"line":"9"}}"#.to_string();
+    let second = |x: &str| format!(r#"{{"weight":5,"attrs":{{"delay":{x}}}}}"#);
+    for (more, x) in [
+        ("", "2.0"),
+        (r#","typed":true"#, r#"{"$float":"0x4000000000000000"}"#),
+    ] {
+        assert_eq!(
+            states(&mut s, "bus", more),
+            [("null".into(), first.clone()), (first.clone(), second(x))]
+        );
+    }
+    let train = r#"{"weight":3,"attrs":{}}"#.to_string();
+    assert_eq!(
+        states(&mut s, "train", ""),
+        [("null".into(), train.clone()), (train, "null".into())]
+    );
+    assert_eq!(states(&mut s, "car", ""), []);
+}
+
+#[test]
+fn attributes_have_histories() {
+    let mut s = Session::new();
+    let first = handle(&ok(
+        &mut s,
+        r#"{"op":"create","edits":[
+            {"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_edge","u":"a","v":"b","weight":1},
+            {"op":"set_node_attr","id":"a","key":"level","value":1},
+            {"op":"set_edge_attr","u":"a","v":"b","key":"rate","value":0.5}]}"#,
+    ));
+    let last = handle(&ok(
+        &mut s,
+        &format!(
+            r#"{{"op":"commit","parent":{first},"edits":[
+                {{"op":"set_node_attr","id":"a","key":"level","value":2.0}},
+                {{"op":"remove_edge","u":"a","v":"b"}}]}}"#
+        ),
+    ));
+    let mut states = |request: &str| {
+        let request = format!(r#"{{"snapshot":{last},{request}}}"#);
+        let Json::Arr(changes) = ok(&mut s, &request) else {
+            panic!("an array");
+        };
+        let of = |c: &Json| {
+            format!(
+                "{} -> {}",
+                c.at("before").to_text(),
+                c.at("after").to_text()
+            )
+        };
+        changes.iter().map(of).collect::<Vec<_>>()
+    };
+    let level = r#""op":"node_attr_history","id":"a","key":"level""#;
+    assert_eq!(states(level), ["null -> 1", "1 -> 2.0"]);
+    let typed = r#"1 -> {"$float":"0x4000000000000000"}"#;
+    assert_eq!(states(&format!(r#"{level},"typed":true"#))[1], typed);
+    let rate = r#""op":"edge_attr_history","u":"a","v":"b","key":"rate""#;
+    assert_eq!(states(rate), ["null -> 0.5", "0.5 -> null"]);
+    assert_eq!(states(&rate.replace("rate", "none")).len(), 0);
 }
 
 #[test]

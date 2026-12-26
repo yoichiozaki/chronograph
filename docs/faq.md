@@ -204,7 +204,20 @@ work runs with the interpreter detached; free-threaded CPython (3.14t, 3.15t) is
 **Large imports are slow or use a lot of memory.** Use `add_nodes` / `add_edges` (or
 `from_edges`) with an iterable instead of one call per edge (one native call per batch). Each batch
 is materialized in memory before it is applied atomically, so pass bounded chunks (for example
-1,000,000 edges per call) for very large imports.
+1,000,000 edges per call) for very large imports. If the data is in a table already, `from_arrow`
+reads it without a Python object per value.
+
+**How do I load a CSV or Parquet file, a database query or a data frame?** Read it with a library
+that makes tables and pass the table on: `cg.from_arrow(pl.read_csv("edges.csv"))`,
+`cg.from_arrow(pyarrow.parquet.read_table("edges.parquet"), source="from", target="to")`,
+`cg.from_arrow(duckdb.sql("SELECT ..."))`. `cg.to_arrow(snapshot)` leads back
+([tables and data frames](python-api.md#tables-and-data-frames)).
+
+**`from_arrow` says that a column must hold integers, not double.** Weights are exact integers, and
+pandas turns integers into floats as soon as a value is missing. Convert the column to the pandas type
+`Int64`, or fill the gaps (`df["weight"].fillna(1).astype("int64")`). Real-valued weights can be an
+attribute (`weight=None`), which several algorithms read as costs
+([fractional and negative costs](library.md#fractional-and-negative-costs)).
 
 **Which module did I import?** `python -c "import chronograph._native as n; print(n.__file__)"` shows
 the extension that was loaded. The distribution name is `chronograph-vg`; an unrelated package

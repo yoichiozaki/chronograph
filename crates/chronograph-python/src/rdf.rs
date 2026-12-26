@@ -1,14 +1,16 @@
 //! Bindings of the RDF interchange used by `chronograph.rdf`: parsing, imports, serialization,
-//! canonicalization, quads and term helpers. The documented API is the Python module; these
-//! functions are its native half.
+//! canonicalization, quads, the terms of rdflib and term helpers. The documented API is the Python
+//! module; these functions are its native half.
+
+use std::collections::HashMap;
 
 use chronograph_core as core;
 use core::rdf::{
-    self, BaseDirection, CanonicalOptions, Format, Graphs, HashAlgorithm, Literal, ParseOptions,
-    Prefixes, RdfView, Term, TermRef, Triple,
+    self, BaseDirection, CanonicalOptions, Dataset, Format, Graphs, HashAlgorithm, Iri, Literal,
+    ParseOptions, Prefixes, Quad, RdfView, Term, TermRef, Triple,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyString, PyTuple};
 
 use crate::{PyGraph, PySnapshot, arg, buffer_bytes, to_py_err};
 
@@ -233,6 +235,197 @@ fn _rdf_quads(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<Q
     .map_err(rdf_err)
 }
 
+/// Reads the terms of an rdflib graph: strings of the three classes `(URIRef, BNode, Literal)`.
+struct TermReader<'py> {
+    classes: (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>),
+    /// The IRIs read so far, which are checked once and share their text.
+    iris: HashMap<String, Iri>,
+    /// The blank nodes read so far. Any string is a label in rdflib, so they get new ones, which are
+    /// not seen outside: a snapshot labels its blank nodes by their content.
+    blanks: HashMap<String, Term>,
+}
+
+/// Why something in an rdflib graph is not RDF, or an exception from reading it.
+enum Unread {
+    NotRdf(String),
+    Raised(PyErr),
+}
+
+impl From<PyErr> for Unread {
+    fn from(e: PyErr) -> Unread {
+        Unread::Raised(e)
+    }
+}
+
+impl From<core::Error> for Unread {
+    fn from(e: core::Error) -> Unread {
+        Unread::NotRdf(match e {
+            core::Error::InvalidArgument(why) => why,
+            other => other.to_string(),
+        })
+    }
+}
+
+/// The characters of a string of any class.
+fn chars<'a>(text: &'a Bound<'_, PyAny>) -> Result<&'a str, Unread> {
+    let text = text.cast::<PyString>().map_err(PyErr::from)?;
+    text.to_str()
+        .map_err(|_| Unread::NotRdf("a string has an unpaired surrogate".into()))
+}
+
+impl TermReader<'_> {
+    fn iri(&mut self, text: &str) -> Result<Iri, Unread> {
+        if let Some(iri) = self.iris.get(text) {
+            return Ok(iri.clone());
+        }
+        let iri = Iri::new(text)?;
+        self.iris.insert(text.to_owned(), iri.clone());
+        Ok(iri)
+    }
+
+    fn term(&mut self, term: &Bound<'_, PyAny>) -> Result<Term, Unread> {
+        if term.is_instance(&self.classes.0)? {
+            return Ok(Term::Iri(self.iri(chars(term)?)?));
+        }
+        if term.is_instance(&self.classes.1)? {
+            let label = chars(term)?;
+            if let Some(blank) = self.blanks.get(label) {
+                return Ok(blank.clone());
+            }
+            let blank = Term::blank(&format!("b{}", self.blanks.len()))?;
+            self.blanks.insert(label.to_owned(), blank.clone());
+            return Ok(blank);
+        }
+        if !term.is_instance(&self.classes.2)? {
+            let why = format!(
+                "{} is neither an IRI nor a blank node nor a literal",
+                term.repr()?
+            );
+            return Err(Unread::NotRdf(why));
+        }
+        let (language, datatype) = (term.getattr("language")?, term.getattr("datatype")?);
+        let text = chars(term)?;
+        Ok(Term::Literal(if !language.is_none() {
+            Literal::lang(text, chars(&language)?)?
+        } else if !datatype.is_none() {
+            Literal::typed(text, chars(&datatype)?)?
+        } else {
+            Literal::string(text)
+        }))
+    }
+
+    /// The quad of a tuple `(subject, predicate, object, graph)`, whose last item is `None` or
+    /// missing for the default graph.
+    fn quad(&mut self, quad: &Bound<'_, PyTuple>) -> Result<Quad, Unread> {
+        let subject = self.term(&quad.get_item(0)?)?;
+        let Term::Iri(predicate) = self.term(&quad.get_item(1)?)? else {
+            return Err(Unread::NotRdf("the predicate is not an IRI".into()));
+        };
+        let object = self.term(&quad.get_item(2)?)?;
+        let name = quad.iter().nth(3).filter(|name| !name.is_none());
+        let graph = name.map(|name| self.term(&name)).transpose()?;
+        Ok(Quad::new(subject, predicate, object, graph)?)
+    }
+}
+
+/// The snapshot of the RDF that rdflib holds. `quads` yields tuples of terms (see
+/// [`TermReader::quad`]), whose classes are `classes`.
+#[pyfunction]
+#[pyo3(signature = (quads, classes, message="", work_limit=None))]
+fn _rdf_from_terms(
+    py: Python<'_>,
+    quads: &Bound<'_, PyAny>,
+    classes: (Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>),
+    message: &str,
+    #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+) -> PyResult<PySnapshot> {
+    let mut reader = TermReader {
+        classes,
+        iris: HashMap::new(),
+        blanks: HashMap::new(),
+    };
+    let mut read: Vec<Quad> = Vec::new();
+    for quad in quads.try_iter()? {
+        let quad = quad?.cast_into::<PyTuple>()?;
+        read.push(match reader.quad(&quad) {
+            Ok(quad) => quad,
+            Err(Unread::Raised(e)) => return Err(e),
+            Err(Unread::NotRdf(why)) => {
+                return Err(invalid(format!("{} is not RDF: {why}", quad.repr()?)));
+            }
+        });
+    }
+    let message = message.to_owned();
+    let inner = py
+        .detach(move || rdf::from_dataset(&Dataset::from_quads(read), work_limit, &message))
+        .map_err(rdf_err)?;
+    Ok(PySnapshot { inner })
+}
+
+/// A term for rdflib: `(kind, text, language tag, datatype)`, the last `None` for a plain string.
+type PlainTerm = (&'static str, String, Option<String>, Option<String>);
+/// The positions of the subject, the predicate, the object and the graph in a list of terms.
+type PlainQuad = (usize, usize, usize, Option<usize>);
+
+/// The RDF that a snapshot holds, sorted, for rdflib: every term once, and the quads. A
+/// `InvalidArgument` error for what RDF 1.1, and so rdflib, does not have.
+fn plain_terms(s: &core::Snapshot) -> core::Result<(Vec<PlainTerm>, Vec<PlainQuad>)> {
+    let refused = |what: &str, term: &Term| {
+        let term = term.to_ntriples();
+        core::Error::InvalidArgument(format!("rdflib holds RDF 1.1, which has no {what} {term}"))
+    };
+    let dataset = rdf::to_dataset(s)?;
+    let mut terms: Vec<PlainTerm> = Vec::new();
+    let mut known: HashMap<Term, usize> = HashMap::new();
+    let mut number = |term: &Term| -> core::Result<usize> {
+        if let Some(&at) = known.get(term) {
+            return Ok(at);
+        }
+        terms.push(match term {
+            Term::Iri(iri) => ("iri", iri.as_str().to_owned(), None, None),
+            Term::BlankNode(b) => ("blank", b.label().to_owned(), None, None),
+            Term::Literal(l) => {
+                if l.direction().is_some() {
+                    return Err(refused("string with a base direction, such as", term));
+                }
+                let language = l.language().map(str::to_owned);
+                let plain = language.is_some() || l.datatype() == rdf::xsd::STRING;
+                let datatype = (!plain).then(|| l.datatype().to_owned());
+                ("literal", l.lexical().to_owned(), language, datatype)
+            }
+            Term::Triple(_) => {
+                let what =
+                    "triple terms (the annotations of triples are written with them), such as";
+                return Err(refused(what, term));
+            }
+        });
+        known.insert(term.clone(), terms.len() - 1);
+        Ok(terms.len() - 1)
+    };
+    let mut quads = Vec::with_capacity(dataset.len());
+    for q in dataset.quads() {
+        let predicate = Term::Iri(q.predicate().clone());
+        let graph = q.graph().map(&mut number).transpose()?;
+        quads.push((
+            number(q.subject())?,
+            number(&predicate)?,
+            number(q.object())?,
+            graph,
+        ));
+    }
+    Ok((terms, quads))
+}
+
+/// See [`plain_terms`].
+#[pyfunction]
+fn _rdf_to_terms(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+) -> PyResult<(Vec<PlainTerm>, Vec<PlainQuad>)> {
+    let s = snapshot.inner.clone();
+    py.detach(move || plain_terms(&s)).map_err(rdf_err)
+}
+
 /// `(kind, value, datatype, language, direction, subject, predicate, object)`.
 type TermTuple = (
     &'static str,
@@ -394,6 +587,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_quads, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_from_terms, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_to_terms, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_term, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_iri, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_blank, m)?)?;

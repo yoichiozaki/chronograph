@@ -49,7 +49,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::diff::compose;
+use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::pvec::{CopyStats, PVec};
@@ -1052,6 +1052,17 @@ impl CoreNumbers {
             .collect();
         out.sort_unstable();
         out
+    }
+
+    /// The nodes whose core number differs from `self` to `other`: `(node, old, new)` for the
+    /// nodes of both versions, sorted by ID. The indexes may describe any two versions of one
+    /// lineage (siblings included); `UnrelatedLineage` otherwise. Cost: the regions of the
+    /// per-node trie that the indexes do not share (all of it when one was rebuilt).
+    pub fn diff(&self, other: &CoreNumbers) -> Result<Vec<ValueChange<u32>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        changed_values((&a.snapshot, &a.nodes), (&b.snapshot, &b.nodes), |e| {
+            e.copied().flatten().map_or(0, |e| e.core)
+        })
     }
 
     /// Version this index describes.

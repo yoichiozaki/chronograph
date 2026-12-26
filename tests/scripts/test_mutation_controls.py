@@ -1,6 +1,6 @@
 """Self-tests of scripts/mutation_controls.py: every mutation still applies, and its test exists.
 
-The mutations themselves take most of an hour and run in the full profile only. Whoever changes the
+The mutations themselves take more than an hour and run in the full profile only. Whoever changes the
 code that one of them replaces, or renames the test that catches it, learns that here instead."""
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from mutation_controls import MUTATIONS, ROOT
+from mutation_controls import MUTATIONS, ROOT, selected
 
 
 class Mutations(unittest.TestCase):
@@ -28,6 +28,17 @@ class Mutations(unittest.TestCase):
                 files = sorted((crate / "src").rglob("*.rs")) if m.target == "lib" else [crate / f"tests/{m.target}.rs"]
                 test = re.compile(rf"\bfn {re.escape(m.test.rsplit('::', 1)[-1])}\(")
                 self.assertTrue(any(test.search(f.read_text(encoding="utf-8")) for f in files), m.test)
+
+    def test_parts_and_texts_select_mutations(self) -> None:
+        everything = list(range(len(MUTATIONS)))
+        self.assertEqual(selected(), everything)
+        self.assertEqual(sorted(i for k in (1, 2, 3) for i in selected(f"{k}/3")), everything)
+        matching = selected(match="SYMBOLS.rs")
+        self.assertEqual({MUTATIONS[i].file.rsplit("/")[-1] for i in matching}, {"symbols.rs"})
+        self.assertEqual(selected(match="no such mutation"), [])
+        for shard in ("0/4", "5/4", "1/0", "4", "a/b"):
+            with self.subTest(shard), self.assertRaises(ValueError):
+                selected(shard)
 
     def test_the_documentation_lists_them(self) -> None:
         text = (ROOT / "docs" / "verification.md").read_text(encoding="utf-8")

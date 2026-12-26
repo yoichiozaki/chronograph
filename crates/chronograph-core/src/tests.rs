@@ -1416,6 +1416,61 @@ fn rebuilding_an_ancestor_rebuilds_each_bucket_once() {
     }
 }
 
+/// From a descendant, an ancestor or a version on another branch, whatever was changed on the way.
+#[test]
+fn any_version_is_rebuilt_from_any_other_one_of_its_history() {
+    let ids = ["a", "b", "c", "d", "e"];
+    let mut rng = 461;
+    for round in 0..12 {
+        let (directed, multi) = (round % 2 == 0, round % 3 == 2);
+        let mut g = if multi {
+            Graph::new_multi(directed)
+        } else {
+            Graph::new(directed)
+        };
+        g.add_nodes(&ids[..3]).unwrap();
+        let mut versions = vec![g.commit("root")];
+        for i in 0..24 {
+            let mut draw = |n: usize| splitmix(&mut rng) as usize % n;
+            let mut w = versions[draw(versions.len())].branch();
+            for _ in 0..1 + draw(4) {
+                let (u, v, x) = (ids[draw(5)], ids[draw(5)], draw(5));
+                let _ = match draw(9) {
+                    0 => w.add_node(u),
+                    1 => w.remove_node(u),
+                    2..5 if multi => {
+                        let attrs = [("k", Value::Int(x as i64))];
+                        w.add_parallel_edge(u, v, None, x as u64, attrs).map(drop)
+                    }
+                    2..5 => w.add_edge(u, v, x as u64),
+                    5 if multi => w.remove_parallel_edge(u, v, "0"),
+                    5 => w.remove_edge(u, v),
+                    6 => w.set_weight(u, v, x as u64),
+                    7 => w.set_edge_attr(u, v, "k", x as i64),
+                    _ => w.set_node_attr(u, "k", x as i64),
+                };
+            }
+            if draw(3) == 0 {
+                // A handle that the versions on other branches do not reach.
+                w.add_node(&format!("new {i}")).unwrap();
+            }
+            versions.push(w.commit(&i.to_string()));
+        }
+        let state = |s: &Snapshot| {
+            let g = s.state();
+            (g.bound, g.weight_bound, s.node_count(), s.edge_count())
+        };
+        for from in &versions {
+            for to in &versions {
+                let rebuilt = from.rewind(&to.inner.meta);
+                assert!(rebuilt.same_version(to));
+                assert_eq!(rebuilt.to_bytes(), to.to_bytes(), "round {round}");
+                assert_eq!(state(&rebuilt), state(to), "round {round}");
+            }
+        }
+    }
+}
+
 #[test]
 fn sparse_node_insertions_into_an_empty_version_build_no_dense_array() {
     use crate::graph::work::{DENSE_NODE_SLOTS as SLOTS, take};
@@ -1584,6 +1639,206 @@ fn a_union_of_rdf_graphs_lists_scattered_nodes_in_id_order() {
     let rows = |s: &Snapshot| sparql::query(s, text, &Default::default()).unwrap();
     assert_eq!(rows(&s).solutions().unwrap().len(), 4);
     assert_eq!(rows(&s), rows(&compact));
+}
+
+/// What a version holds, as [`Graph::fill`] takes it.
+fn content_of(s: &Snapshot) -> bulk::Content {
+    let nodes = s.nodes();
+    let at = |id: &Arc<str>| nodes.binary_search(id).unwrap() as u32;
+    let some = |a: Arc<Attrs>| (!a.is_empty()).then_some(a);
+    let edge = |(u, v, weight): &(Arc<str>, Arc<str>, u64)| bulk::Edge {
+        u: at(u),
+        v: at(v),
+        weight: *weight,
+        attrs: some(s.edge_attrs(u, v).unwrap()),
+    };
+    let node_attrs = |(i, id): (u32, &Arc<str>)| Some((i, some(s.node_attrs(id).unwrap())?));
+    bulk::Content {
+        node_attrs: (0..).zip(&nodes).filter_map(node_attrs).collect(),
+        edges: s.edges().iter().map(edge).collect(),
+        positions: None,
+        nodes,
+    }
+}
+
+/// Makes `content` with the edits that [`Graph::fill`] replaces.
+fn add_content(g: &mut Graph, c: &bulk::Content) {
+    let id = |i: u32| c.nodes[i as usize].clone();
+    let ends = |e: &bulk::Edge| (id(e.u), id(e.v));
+    g.unlocked(|g| {
+        g.add_nodes(&c.nodes)?;
+        g.add_edges(c.edges.iter().map(|e| (id(e.u), id(e.v), e.weight)))?;
+        g.set_node_attrs(c.node_attrs.iter().flat_map(|(i, attrs)| {
+            let entry = |(k, x): (&Arc<str>, &Value)| (id(*i), k.clone(), x.clone());
+            attrs.iter().map(entry).collect::<Vec<_>>()
+        }))?;
+        g.set_edge_attrs(c.edges.iter().flat_map(|e| {
+            let (u, v) = ends(e);
+            let entry = |(k, x): (&Arc<str>, &Value)| (u.clone(), v.clone(), k.clone(), x.clone());
+            let attrs = e.attrs.iter().flat_map(|a| a.iter());
+            attrs.map(entry).collect::<Vec<_>>()
+        }))
+    })
+    .unwrap();
+}
+
+/// Up to 300 nodes with a hub, self-loops, a heavy weight, and attributes on some elements.
+fn some_version(rng: &mut u64, directed: bool, multi: bool) -> Snapshot {
+    let n = 2 + splitmix(rng) % 300;
+    let ids = scrambled_ids(n as usize);
+    let mut g = Graph::with_lineage(version::Lineage::with_kind(directed, multi));
+    g.add_nodes(&ids).unwrap();
+    for i in 0..3 * n {
+        let any = splitmix(rng) % n;
+        let (u, v) = (if i < n { 0 } else { any }, splitmix(rng) % n);
+        let (u, v) = (&ids[u as usize], &ids[v as usize]);
+        let weight = if i == 7 { u64::MAX } else { splitmix(rng) % 9 };
+        let attrs = [("k", Value::Int((splitmix(rng) % 3) as i64))];
+        let attrs = &attrs[..(splitmix(rng) % 2) as usize];
+        if multi {
+            g.add_parallel_edges([(u, v, None::<&str>, weight, attrs.to_vec())])
+                .unwrap();
+        } else if !g.has_edge(u, v) {
+            g.add_edge_with_attrs(u, v, weight, attrs.to_vec()).unwrap();
+        }
+        if i % 5 == 0 {
+            g.set_node_attr(u, "k", 1).unwrap();
+            g.set_node_attr(v, "j", i as i64).unwrap();
+        }
+    }
+    g.commit("")
+}
+
+#[test]
+fn a_version_filled_in_one_pass_is_the_one_that_edits_make() {
+    let mut rng = 5;
+    let nothing = Graph::directed().commit("");
+    for round in 0..64 {
+        let (directed, multi) = (round % 2 == 0, round % 4 < 2);
+        let source = some_version(&mut rng, directed, multi);
+        let mut content = content_of(&source);
+        if round % 3 == 0 {
+            content.positions = Some(content.nodes.iter().cloned().zip(0..).collect());
+        }
+        let start = || {
+            let mut g = Graph::with_lineage(version::Lineage::with_kind(directed, multi));
+            let before = match round / 4 % 4 {
+                // A new lineage, and one with a version to compare with.
+                0 => return (None, g),
+                1 => g.commit("nothing"),
+                // Other branches have interned IDs, in an order of their own.
+                2 => {
+                    let nothing = g.commit("nothing");
+                    let theirs = content.nodes.iter().rev().step_by(2);
+                    let mut other = nothing.branch();
+                    other.add_nodes(theirs).unwrap();
+                    other.add_node("other").unwrap();
+                    nothing
+                }
+                // The same content, whose nodes are removed.
+                _ => {
+                    add_content(&mut g, &content);
+                    g.commit("the same")
+                }
+            };
+            let mut g = before.branch();
+            g.remove_nodes(before.nodes()).unwrap();
+            (Some(before), g)
+        };
+        let ((root, mut filled), (other_root, mut edited)) = (start(), start());
+        let before = filled.storage_stats();
+        if round % 5 == 0 {
+            filled.transaction(|g| g.fill(content.clone())).unwrap();
+        } else {
+            filled.fill(content.clone()).unwrap();
+        }
+        add_content(&mut edited, &content);
+        // Every entry and every trie node is written once.
+        let written = filled.storage_stats();
+        let loops = content.edges.iter().filter(|e| e.u == e.v).count();
+        let entries = 2 * content.edges.len() - if directed { 0 } else { loops };
+        assert_eq!(
+            written.bucket_entries_written - before.bucket_entries_written,
+            entries as u64
+        );
+        let tries = {
+            let s = &filled.state;
+            s.nodes.node_count() + s.node_attrs.node_count() + s.edge_attrs.node_count()
+        };
+        assert_eq!(
+            written.trie_nodes_created - before.trie_nodes_created,
+            tries
+        );
+
+        // Later versions copy and share the same parts.
+        let versions = |g: &mut Graph| {
+            let (hub, leaf) = (&content.nodes[0], &content.nodes[content.nodes.len() / 2]);
+            let first = g.commit("filled");
+            g.remove_node(leaf).unwrap();
+            let second = g.commit("without a node");
+            g.add_node(leaf).unwrap();
+            if multi {
+                g.add_parallel_edge(leaf, hub, None, 3, NO_ATTRS).unwrap();
+            } else {
+                g.add_edge(leaf, hub, 3).unwrap();
+                g.set_edge_attr(leaf, hub, "k", 1).unwrap();
+            }
+            g.set_node_attr(hub, "k", 5).unwrap();
+            [first, second, g.commit("with it again")]
+        };
+        let (a, b) = (versions(&mut filled), versions(&mut edited));
+        let copy = source.branch().commit("filled");
+        assert_eq!(a[0].to_bytes(), copy.to_bytes());
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            let same = |f: &dyn Fn(&Snapshot) -> String| {
+                assert_eq!(f(x), f(y), "round {round}, version {i}");
+            };
+            same(&|s| s.commit_id().to_string());
+            same(&|s| format!("{:?}", (s.state().bound, s.state().weight_bound)));
+            same(&|s| {
+                format!(
+                    "{:?}",
+                    s.nodes().iter().map(|n| handle(s, n)).collect::<Vec<_>>()
+                )
+            });
+            same(&|s| format!("{:?}", s.storage_footprint(&nothing)));
+        }
+        for i in 1..a.len() {
+            let own = |v: &[Snapshot]| v[i].storage_footprint(&v[i - 1]);
+            assert_eq!(own(&a), own(&b), "round {round}, version {i}");
+        }
+        // The change sets are the same, down to their size.
+        if let (Some(root), Some(other)) = (root, other_root) {
+            let changes = diff(&root, &a[0]).unwrap();
+            assert_eq!(changes, diff(&other, &b[0]).unwrap(), "round {round}");
+            assert_eq!(changes.is_empty(), round / 4 % 4 == 3);
+            let size = |s: &Snapshot| s.meta().delta.heap_bytes();
+            assert_eq!(size(&a[0]), size(&b[0]));
+        }
+    }
+}
+
+#[test]
+fn a_failed_transaction_takes_back_a_filled_version() {
+    let empty = Graph::new_multi(true).commit("empty");
+    let symbols = &empty.inner.lineage.symbols;
+    let load = |g: &mut Graph, text: &str| {
+        rdf::load_into(g, text, rdf::Format::NTriples, &Default::default())
+    };
+    let mut w = empty.branch();
+    let failed = w.transaction(|g| {
+        load(g, "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:b> .")?;
+        assert_eq!((g.node_count(), g.edge_count()), (3, 2));
+        g.add_node("urn:b")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("urn:b".into())));
+    assert_eq!((w.node_count(), w.edge_count(), symbols.len()), (0, 0, 0));
+    assert!(!w.has_uncommitted_edits());
+    // The next document takes the handles that became free.
+    load(&mut w, "<urn:x> <urn:p> <urn:y> .").unwrap();
+    let s = w.commit("loaded");
+    assert_eq!((s.nodes().len(), s.state().bound, symbols.len()), (2, 2, 2));
+    assert_eq!(diff(&empty, &s).unwrap().len(), 4);
 }
 
 #[test]
@@ -2587,6 +2842,11 @@ fn every_error_has_a_binding_class_and_a_specific_message() {
             InvalidValue,
             "different directions",
         ),
+        (
+            Error::IndexMismatch("different sinks".into()),
+            InvalidValue,
+            "indexes do not match: different sinks",
+        ),
         (Error::RequiresDirected, InvalidValue, "directed graphs"),
         (
             Error::NotAcyclic {
@@ -3454,6 +3714,147 @@ fn a_reused_cut_grows_by_path_copying() {
         assert_eq!(grown.source_side().len(), 2_002);
         for (y, _) in &siblings {
             assert_eq!(grown.on_source_side(y).unwrap(), x == y);
+        }
+    }
+}
+
+/// Compares an index of `base` with the ones moved to its children, both ways, and those with each
+/// other: the number of changes listed, and the most work that one difference took.
+fn index_differences<I, C>(
+    base: Result<I>,
+    children: &[Snapshot],
+    at: impl Fn(&I, &Snapshot) -> Result<I>,
+    diff: impl Fn(&I, &I) -> Result<Vec<C>>,
+) -> (usize, usize) {
+    use crate::graph::work::{DIFF_WORK, take};
+    let mut all = vec![base.unwrap()];
+    for child in children {
+        all.push(at(&all[0], child).unwrap());
+    }
+    let (mut changes, mut work) = (0, 0);
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            take(&DIFF_WORK);
+            changes += diff(a, b).unwrap().len();
+            let read = take(&DIFF_WORK);
+            assert!(
+                i != j || read == 0,
+                "an index shares everything with itself"
+            );
+            work = work.max(read);
+        }
+    }
+    (changes, work)
+}
+
+#[test]
+fn differences_after_one_edge_read_little_of_indexes_of_a_large_graph() {
+    let n = 10_000;
+    let ids: Vec<String> = (0..n).map(|i| format!("n{i:05}")).collect();
+    let id = |i: usize| ids[i].as_str();
+    let policy = UpdatePolicy::Dynamic;
+    // A tree with four children per node; behind its last leaf p and q, which end a flow.
+    let mut g = Graph::undirected();
+    g.add_nodes(&ids).unwrap();
+    g.add_nodes(["p", "q", "single"]).unwrap();
+    g.add_edges((1..n).map(|i| (id((i - 1) / 4), id(i), 5)))
+        .unwrap();
+    g.add_edges([(id(n - 1), "p", 2), ("p", "q", 3)]).unwrap();
+    let base = g.commit("tree");
+    let child = |edit: &dyn Fn(&mut Graph) -> Result<()>| {
+        let mut w = base.branch();
+        edit(&mut w).unwrap();
+        w.commit("one edge")
+    };
+    let children = [
+        child(&|w| w.add_edge(id(9_001), id(9_002), 1)), // two leaves of one parent
+        child(&|w| w.add_edge(id((7_000 - 5) / 16), id(7_000), 1)), // a leaf and its grandparent
+        child(&|w| w.add_edge(id(123), "single", 1)),
+        child(&|w| w.set_weight(id(n - 1), "p", 4)),
+    ];
+    let options = SsspOptions::new().with_policy(policy);
+    let weak = ConnectivityOptions::new().with_policy(policy);
+    let paths = ShortestPaths::build_with(&base, id(0), options);
+    let paths = index_differences(paths, &children, ShortestPaths::at, ShortestPaths::diff);
+    let tree = Dominators::build_with(&base, id(0), policy);
+    let tree = index_differences(tree, &children, Dominators::at, Dominators::diff);
+    let flow = MaxFlow::build_with(&base, id(0), "q", policy);
+    let flow = index_differences(flow, &children, MaxFlow::at, MaxFlow::diff);
+    let components = Components::build_with(&base, weak);
+    let components = index_differences(components, &children, Components::at, Components::diff);
+    let forest = SpanningForest::build_with(&base, policy);
+    let forest = index_differences(forest, &children, SpanningForest::at, SpanningForest::diff);
+    let triangles = Triangles::build_with(&base, policy);
+    let triangles = index_differences(triangles, &children, Triangles::at, Triangles::diff);
+    let cores = CoreNumbers::build_with(&base, policy);
+    let cores = index_differences(cores, &children, CoreNumbers::at, CoreNumbers::diff);
+    // Rings of 100 nodes, two of them with an arc to a third: an arc back merges two rings.
+    let mut g = Graph::directed();
+    g.add_nodes(&ids).unwrap();
+    g.add_edges((0..n).map(|i| (id(i), id(i / 100 * 100 + (i + 1) % 100), 1)))
+        .unwrap();
+    g.add_edges([(id(300), id(7_000), 1), (id(500), id(7_000), 1)])
+        .unwrap();
+    let base = g.commit("rings");
+    let children = [300, 500].map(|v| {
+        let mut w = base.branch();
+        w.add_edge(id(7_000), id(v), 1).unwrap();
+        w.commit("one arc")
+    });
+    let rings = StrongComponents::build_with(&base, policy);
+    let rings = index_differences(
+        rings,
+        &children,
+        StrongComponents::at,
+        StrongComponents::diff,
+    );
+    for (what, (changes, work)) in [
+        ("paths", paths),
+        ("dominators", tree),
+        ("flow", flow),
+        ("components", components),
+        ("forest", forest),
+        ("triangles", triangles),
+        ("cores", cores),
+        ("strong", rings),
+    ] {
+        let read = format!("{what}: {changes} changes, {work} slots and entries read");
+        assert!(changes > 0 && (1..=1_000).contains(&work), "{read}");
+    }
+}
+
+#[test]
+fn changes_of_a_validation_read_little_of_many_results() {
+    use crate::graph::work::{DIFF_WORK, take};
+    use crate::shacl::{Shapes, Validator};
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix : <http://ex/> .
+        :S sh:targetClass :P ; sh:property [ sh:path :name ; sh:minCount 1 ] .";
+    let shapes = Shapes::parse(shapes, rdf::Format::Turtle, None).unwrap();
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["http://ex/P", "\"name\""]).unwrap();
+    let ids: Vec<String> = (0..5_000).map(|i| format!("http://ex/n{i}")).collect();
+    g.add_nodes(&ids).unwrap();
+    let none = std::iter::empty::<(&str, Value)>;
+    for id in &ids {
+        g.add_parallel_edge(id, "http://ex/P", Some(rdf::RDF_TYPE), 1, none())
+            .unwrap();
+    }
+    let base = Validator::build(&g.commit("no names"), &shapes).unwrap();
+    let children = [7, 4_321].map(|i: usize| {
+        let mut w = base.snapshot().branch();
+        w.add_parallel_edge(&ids[i], "\"name\"", Some("http://ex/name"), 1, none())
+            .unwrap();
+        base.at(&w.commit("one name")).unwrap()
+    });
+    let versions = [&base, &children[0], &children[1]];
+    for (i, a) in versions.into_iter().enumerate() {
+        for (j, b) in versions.into_iter().enumerate() {
+            take(&DIFF_WORK);
+            let feed = a.changes(b).unwrap();
+            let read = take(&DIFF_WORK);
+            let named = |k: usize| usize::from(k > 0 && i != j);
+            assert_eq!((feed.added.len(), feed.removed.len()), (named(i), named(j)));
+            assert!(read <= 300, "read {read} of 5,000 results");
         }
     }
 }

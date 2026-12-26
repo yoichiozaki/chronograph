@@ -1457,9 +1457,33 @@ fn assert_same_facts(x: &Reasoner, y: &Reasoner, what: &str) {
     assert_eq!(x.inconsistencies(), y.inconsistencies(), "{what}");
 }
 
+/// `changes` between two versions, both ways, lists what `triples`, `unsatisfiable_classes` and
+/// `inconsistencies` list for one of them only. Returns the number of changes.
+fn assert_changes(a: &Reasoner, b: &Reasoner, what: &str) -> usize {
+    fn only<T: Clone + Ord>(of: &[T], not: &[T]) -> Vec<T> {
+        let gone = |x: &&T| not.binary_search(x).is_err();
+        of.iter().filter(gone).cloned().collect()
+    }
+    let all = |r: &Reasoner| (r.triples(), r.unsatisfiable_classes(), r.inconsistencies());
+    let mut changes = 0;
+    for (old, new) in [(a, b), (b, a)] {
+        let (was, is) = (all(old), all(new));
+        let feed = old.changes(new).unwrap();
+        for (side, of, not) in [(&feed.added, &is, &was), (&feed.removed, &was, &is)] {
+            assert_eq!(side.triples, only(&of.0, &not.0), "{what}");
+            assert_eq!(side.unsatisfiable_classes, only(&of.1, &not.1), "{what}");
+            assert_eq!(side.inconsistencies, only(&of.2, &not.2), "{what}");
+        }
+        assert_eq!(feed.version_id, new.version_id());
+        changes += feed.added.unsatisfiable_classes.len() + feed.added.inconsistencies.len();
+    }
+    changes
+}
+
 #[test]
 fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     let mut updates = [0u32; 3];
+    let mut changes = 0;
     for seed in 0..10u64 {
         for profile in [Profile::Rdfs, Profile::OwlRl] {
             let mut rng = Rng::new(1000 + seed);
@@ -1490,11 +1514,26 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
                         g.remove_parallel_edge(&s, &o, &p).unwrap();
                     }
                 }
+                // A sibling of the next version.
+                let mut other = tip.branch();
+                let (s, p, o) = random_triple(&mut rng);
+                put(&mut other, &s, &p, &o);
+                let sibling = dynamic.at(&other.commit("sibling")).unwrap();
                 tip = g.commit("step");
                 let fresh = Reasoner::build(&tip, profile).unwrap();
+                let parents = (dynamic.clone(), conservative.clone());
                 dynamic = dynamic.at(&tip).unwrap();
                 conservative = conservative.at(&tip).unwrap();
                 let what = format!("seed {seed} {profile:?} step {step}");
+                for (old, new) in [
+                    (&parents.0, &dynamic),
+                    (&parents.1, &conservative),
+                    (&sibling, &dynamic),
+                    (&from_root, &dynamic),
+                    (&sibling, &fresh),
+                ] {
+                    changes += assert_changes(old, new, &what);
+                }
                 assert_same(&dynamic, &fresh, &format!("{what} dynamic"));
                 assert_same(&conservative, &fresh, &format!("{what} conservative"));
                 assert_same(
@@ -1510,6 +1549,50 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     }
     // The histories exercise incremental updates under both policies and rebuilds.
     assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
+    assert!(
+        changes > 50,
+        "{changes} classes and inconsistencies changed"
+    );
+}
+
+#[test]
+fn changes_after_one_triple_read_little_of_many_entailments() {
+    use crate::graph::work::{DIFF_WORK, take};
+    let mut g = Graph::new_multi(true);
+    for i in 1..500 {
+        let (class, above) = (id(&format!(":C{i}")), id(&format!(":C{}", i / 2)));
+        put(&mut g, &class, &id("rdfs:subClassOf"), &above);
+    }
+    for i in 0..2_000 {
+        put(
+            &mut g,
+            &id(&format!(":i{i}")),
+            &id("rdf:type"),
+            &id(&format!(":C{}", i % 500)),
+        );
+    }
+    let base = g.commit("a tree of classes with instances");
+    let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let r = Reasoner::build_with(&base, profile, options).unwrap();
+        let mut w = r.snapshot().branch();
+        put(&mut w, &id(":new"), &id("rdf:type"), &id(":C100"));
+        let next = r.at(&w.commit("one instance")).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        let mut other = r.snapshot().branch();
+        other
+            .remove_parallel_edge(&id(":i7"), &id(":C7"), &id("rdf:type"))
+            .unwrap();
+        let other = r.at(&other.commit("one instance less")).unwrap();
+        for (a, b) in [(&r, &next), (&next, &r), (&other, &next)] {
+            take(&DIFF_WORK);
+            let feed = a.changes(b).unwrap();
+            let read = take(&DIFF_WORK);
+            assert!(!feed.added.triples.is_empty() || !feed.removed.triples.is_empty());
+            assert!(read < 2_000, "read {read} of {} facts", r.fact_count());
+        }
+        assert!(r.fact_count() > 10_000);
+    }
 }
 
 /// The names of the graphs in the tests of selections (`None` is the default graph).
@@ -1652,6 +1735,20 @@ fn moves_are_checked_and_leave_the_reasoner_unchanged() {
     let r = reason(&s, Profile::OwlRl);
     let other = snapshot(&[(":A", "rdfs:subClassOf", ":B")], &[]);
     assert!(matches!(r.at(&other), Err(crate::Error::UnrelatedLineage)));
+    let foreign = r.changes(&reason(&other, Profile::OwlRl));
+    assert!(matches!(foreign, Err(crate::Error::UnrelatedLineage)));
+    let named = Graphs::named("urn:g").unwrap();
+    let options = DatalogOptions::new();
+    for other in [
+        reason(&s, Profile::Rdfs),
+        Reasoner::build_on(&s, &named, Profile::OwlRl, options).unwrap(),
+    ] {
+        let e = r.changes(&other).unwrap_err();
+        assert!(
+            matches!(&e, crate::Error::IndexMismatch(m) if m.contains("profiles")),
+            "{e}"
+        );
+    }
     let mut g = s.branch();
     add(&mut g, ":B", "rdfs:subClassOf", ":C");
     let child = g.commit("child");
@@ -2023,7 +2120,7 @@ fn classes(names: &[&str], disjoint: &[(&str, &str)], edges: &[(&str, &str)]) ->
 /// Whether the union plus the kept correspondences leaves no class unsatisfiable that the
 /// union alone leaves satisfiable.
 fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
-    let mut g = integrate::union(a, b, "").unwrap().branch();
+    let mut g = integrate::union(a, b).unwrap().branch();
     let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     for c in kept {
         let (s, p, o) = c.triple(Vocabulary::Owl);
@@ -2051,7 +2148,7 @@ fn unions_add_each_new_triple_once_in_linear_time() {
         };
         let expected = parse((0..n).map(both).collect());
         let start = Instant::now();
-        let union = integrate::union(&a, &b, "").unwrap();
+        let union = integrate::union(&a, &b).unwrap();
         let elapsed = start.elapsed();
         assert_eq!(union.content_digest(), expected.content_digest());
         elapsed
@@ -2595,6 +2692,31 @@ fn integration_reasons_within_the_limits_of_its_options() {
     }
 }
 
+#[test]
+fn a_lineage_keeps_only_the_ids_of_the_ontologies_integrated_into_it() {
+    let a = classes(&[":A", ":B"], &[], &[(":A", ":B")]);
+    let b = classes(&[":Y", ":Z"], &[(":Y", ":Z")], &[]);
+    let alignment = [eq(":A", ":Z", 1.0), eq(":B", ":Y", 0.5)];
+    let symbols = &a.inner.lineage.symbols;
+    let own = symbols.len();
+    // A repair only reads the ontologies, whether it succeeds or not, and an integration that
+    // exceeds the limits of reasoning takes the new IDs back.
+    let out = repair(&a, &b, &alignment, &RepairOptions::new()).unwrap();
+    assert_eq!((out.removed.len(), symbols.len()), (1, own));
+    let tight = RepairOptions::new().with_max_work(10);
+    assert!(repair(&a, &b, &alignment, &tight).is_err());
+    for repaired in [true, false] {
+        let options = IntegrateOptions::new()
+            .with_repair_options(tight)
+            .with_repair(repaired);
+        assert!(integrate(&a, &b, &alignment, &options).is_err());
+        assert_eq!(symbols.len(), own);
+    }
+    let out = integrate(&a, &b, &alignment, &IntegrateOptions::new()).unwrap();
+    assert_eq!(symbols.len(), out.snapshot.node_count());
+    assert!(symbols.len() > own);
+}
+
 fn blank_nodes(s: &Snapshot) -> usize {
     crate::rdf::to_dataset(s).unwrap().blank_node_count()
 }
@@ -2670,7 +2792,7 @@ fn blank_nodes_of_two_ontologies_stay_apart() {
     ]
     .concat();
     let types: Vec<_> = labels.iter().map(|l| (&**l, "rdf:type", ":P")).collect();
-    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]), "");
+    let twice = super::integrate::union(&snapshot(&types, &[]), &snapshot(&types, &[]));
     assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
 }
 
@@ -2724,7 +2846,7 @@ fn unions_are_rdf_merges() {
             g.commit("")
         };
         let (a, b) = (version(&x), version(&y));
-        let merged = super::integrate::union(&a, &b, "").unwrap();
+        let merged = super::integrate::union(&a, &b).unwrap();
         // The documents have no label in common, so together they are their RDF merge.
         let expected = parse_dataset(&format!("{core}{x}{y}"), Format::TriG, None).unwrap();
         let actual = to_dataset(&merged).unwrap();
@@ -2734,8 +2856,11 @@ fn unions_are_rdf_merges() {
         // The labels are those of a parsed snapshot, and nothing of `a` changed.
         let again = crate::rdf::from_dataset(&actual, None, "").unwrap();
         assert_eq!(again.content_digest(), merged.content_digest());
-        let change = crate::diff(&a, &merged).unwrap();
-        assert!(change.removed_nodes.is_empty() && change.removed_edges.is_empty());
+        let view = crate::rdf::RdfView::new(&merged).unwrap();
+        for q in crate::rdf::RdfView::new(&a).unwrap().quads() {
+            let kept = view.annotations(q.subject(), q.predicate(), q.object(), q.graph());
+            assert_eq!(kept.as_ref(), Some(q.annotations()), "{q:?}");
+        }
         relabelled += crate::rdf::mapping::standardize_apart(&a, &b).len();
     }
     assert!(relabelled > 100, "{relabelled}");
