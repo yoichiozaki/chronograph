@@ -56,7 +56,9 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
 - **Control.** Play and pause, half to four times the speed, and a time axis to drag. With the
   keyboard, on the axis: ← and → step from change to change, Page Up and Page Down move by a tenth,
   Home and End go to the ends, and Space plays and pauses. A click on an entry of the list goes to
-  its day.
+  its day. The 2,000 rows of the *Events* view are one stop for Tab, the selected event; ↑ and ↓,
+  Page Up and Page Down, Home and End select another one, and its replay, its details and the address
+  of the page go with it.
 - **Less motion.** Nothing moves while the replay is paused. If the system asks for reduced
   motion, no replay starts by itself and the dots stand still. On a small screen a replay waits
   until the map is in view.

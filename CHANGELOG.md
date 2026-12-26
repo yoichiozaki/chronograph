@@ -281,6 +281,8 @@ Versioned knowledge graphs, live queries and exact optimization
   keep their language, direction and datatype on display and numbers all their digits, where
   `"test"@en` and `"test"@ja` looked the same and 0.0001 like zero; *Exact values* shows an answer in
   full (#414).
+- **Resilience Lab.** The 2,000 rows of the Events view are one stop for Tab instead of 2,000, and the
+  arrow keys start from the row that has the focus (#399).
 
 ## 0.4.0 — unreleased
 

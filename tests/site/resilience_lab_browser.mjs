@@ -140,6 +140,42 @@ await browserChecks(page, async (t) => {
   await until(`window.lab.player.playing && window.lab.player.timeline.id === ${typhoon}`, "the chosen event to play");
   check("choosing an event plays it", (await evaluate(`location.hash`)) === `#events/${typhoon}`);
 
+  // The list of events is one stop for Tab; within it the arrow keys move, and the focus, the
+  // selection, the details and the address stay together.
+  await load("events");
+  const events = () => evaluate(`(() => {
+    const list = document.getElementById("event-list"), rows = [...list.children], at = document.activeElement;
+    const selected = rows.filter((r) => r.getAttribute("aria-selected") === "true");
+    const [frame, row] = [list, selected[0]].map((e) => e?.getBoundingClientRect());
+    return {
+      count: rows.length, stops: rows.filter((r) => r.tabIndex === 0).length, index: rows.indexOf(selected[0]), selected: selected.length,
+      focused: rows.indexOf(at), on: at.id || at.dataset.kind || at.tagName, detail: document.querySelector("#event-detail .muted")?.textContent.match(/#(\\d+)/)?.[1], id: selected[0]?.dataset.event,
+      hash: location.hash, listed: Number(document.getElementById("event-count")?.textContent.replace(",", "")), visible: Boolean(row) && row.top >= frame.top - 1 && row.bottom <= frame.bottom + 1,
+    };
+  })()`);
+  const together = (s, index = s.index) => s.selected === 1 && s.stops === 1 && s.index === index && s.focused === index && s.detail === s.id && s.hash === `#events/${s.id}`;
+  const all = report.events.rows.length;
+  await evaluate(`document.getElementById("loss-only").focus()`);
+  await key("Tab");
+  const entered = await events();
+  check("Tab enters the list at the selected event", entered.count === all && together(entered, 0), JSON.stringify(entered));
+  await key("Tab");
+  const left = await events();
+  check("and leaves it with the next step", left.focused === -1 && left.on === "zoom-event", JSON.stringify(left));
+  await evaluate(`document.querySelector("#event-list [tabindex='0']").focus()`);
+  const path = [];
+  for (const [name, index] of [["ArrowDown", 1], ["ArrowDown", 2], ["ArrowUp", 1], ["End", all - 1], ["ArrowDown", all - 1], ["PageUp", all - 11], ["Home", 0], ["ArrowUp", 0], ["PageDown", 10]]) {
+    await key(name);
+    const s = await events();
+    path.push([name, together(s, index) && s.visible, s.index, s.focused, s.detail === s.id, s.visible]);
+  }
+  check("the keys move focus, selection and details together", path.every(([, ok]) => ok), JSON.stringify(path));
+  const chosen = (await events()).id;
+  await evaluate(`window.lab.player.pause(); window.lab.player.seek(1)`);
+  await press("#loss-only");
+  const losing = await events();
+  check("a filter that keeps the event leaves its replay alone", losing.listed < all && losing.count === losing.listed && losing.stops === 1 && losing.id === chosen && losing.visible && (await player("clock")) === 1, JSON.stringify(losing));
+
   // The network's history and the plan, step by step.
   await load("history/0");
   await evaluate(`document.getElementById("strip").focus()`);

@@ -1062,13 +1062,8 @@ import * as T from "./timeline.js";
   }
 
   function renderEvents() {
-    const list = filteredEvents();
-    // The details, the map and the URL show a listed event: keep the selection while the filters
-    // keep it, otherwise select the first listed event, or none when no event passes the filters.
-    if (!list.some((e) => e.id === S.event)) S.event = list.length ? list[0].id : null;
-    const maxLoss = Math.max(1, ...list.map((e) => e.unserved));
     const kindButtons = ["all", ...KINDS]
-      .map((k) => `<button data-kind="${k}" aria-pressed="${S.kind === k}">${k === "all" ? "All" : KIND_LABEL[k]}</button>`)
+      .map((k) => `<button type="button" data-kind="${k}">${k === "all" ? "All" : KIND_LABEL[k]}</button>`)
       .join("");
     panel.innerHTML = `
       <div class="box">
@@ -1079,40 +1074,65 @@ import * as T from "./timeline.js";
             <option value="loss">largest loss on the day</option><option value="lost">most lost pallet-days</option>
             <option value="gain">largest gain from the plan</option>
             <option value="severity">severity</option><option value="id">event number</option></select>
-          <button id="loss-only" aria-pressed="${S.lossOnly}">with loss only</button></div>
-        <div class="event-list" id="event-list" role="listbox" aria-label="Events">
-          ${list
-            .map(
-              (e) => `<button class="event-row ${e.kind}${e.id === S.event ? " active" : ""}" data-event="${e.id}" role="option" aria-selected="${e.id === S.event}" title="${esc(e.label)}">
-              <span class="muted">#${e.id}</span>
-              <span class="label">${esc(e.label)}</span><span class="loss bar-cell"><i style="width:${(e.unserved / maxLoss) * 100}%"></i><span>${fmt(e.unserved)}</span></span></button>`,
-            )
-            .join("")}
-        </div>
-        <p class="muted small">${fmt(list.length)} events · loss in unserved pallets/day · ↑/↓ to step through</p>
+          <button type="button" id="loss-only">with loss only</button></div>
+        <div class="event-list" id="event-list" role="listbox" aria-label="Events"></div>
+        <p class="muted small"><span id="event-count"></span> events · loss in unserved pallets/day · ↑/↓, Page Up/Down, Home and End to step through</p>
       </div>
       <div id="event-detail"></div>`;
     $("sort").value = S.sort;
-    $("sort").addEventListener("change", (e) => ((S.sort = e.target.value), renderEvents()));
-    $("loss-only").addEventListener("click", () => ((S.lossOnly = !S.lossOnly), renderEvents()));
-    for (const b of panel.querySelectorAll("[data-kind]")) b.addEventListener("click", () => ((S.kind = b.dataset.kind), renderEvents()));
+    $("sort").addEventListener("change", (e) => ((S.sort = e.target.value), listEvents()));
+    $("loss-only").addEventListener("click", () => ((S.lossOnly = !S.lossOnly), listEvents()));
+    for (const b of panel.querySelectorAll("[data-kind]")) b.addEventListener("click", () => ((S.kind = b.dataset.kind), listEvents()));
     const box = $("event-list");
     box.addEventListener("click", (e) => {
       const row = e.target.closest("[data-event]");
       if (row) selectEvent(Number(row.dataset.event));
     });
     box.addEventListener("keydown", (e) => {
-      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      const rows = [...box.children], i = rows.indexOf(e.target.closest("[data-event]"));
+      const next = { ArrowDown: i + 1, ArrowUp: i - 1, PageDown: i + 10, PageUp: i - 10, Home: 0, End: rows.length - 1 }[e.key];
+      if (next === undefined || i < 0) return;
       e.preventDefault();
-      const rows = [...box.querySelectorAll("[data-event]")];
-      const i = rows.findIndex((r) => Number(r.dataset.event) === S.event);
-      const next = rows[Math.min(rows.length - 1, Math.max(0, i + (e.key === "ArrowDown" ? 1 : -1)))];
-      if (next) next.focus(), selectEvent(Number(next.dataset.event));
+      const row = rows[Math.min(rows.length - 1, Math.max(0, next))];
+      selectEvent(Number(row.dataset.event));
+      row.focus();
     });
-    const active = box.querySelector(".active");
-    if (active) active.scrollIntoView({ block: "nearest" });
-    if (S.event == null) showNoEvent();
+    listEvents();
+  }
+
+  // Fills the list with the events that pass the filters; the controls around it stay as they are.
+  function listEvents() {
+    const list = filteredEvents();
+    // The details, the map and the URL show a listed event: keep the selection while the filters
+    // keep it, otherwise select the first listed event, or none when no event passes the filters.
+    const kept = list.some((e) => e.id === S.event);
+    if (!kept) S.event = list.length ? list[0].id : null;
+    for (const b of panel.querySelectorAll("[data-kind]")) b.setAttribute("aria-pressed", String(b.dataset.kind === S.kind));
+    $("loss-only").setAttribute("aria-pressed", String(S.lossOnly));
+    const maxLoss = Math.max(1, ...list.map((e) => e.unserved));
+    $("event-list").innerHTML = list
+      .map(
+        (e) => `<button type="button" class="event-row ${e.kind}" data-event="${e.id}" role="option" tabindex="-1" title="${esc(e.label)}">
+          <span class="muted">#${e.id}</span>
+          <span class="label">${esc(e.label)}</span><span class="loss bar-cell"><i style="width:${(e.unserved / maxLoss) * 100}%"></i><span>${fmt(e.unserved)}</span></span></button>`,
+      )
+      .join("");
+    $("event-count").textContent = fmt(list.length);
+    if (S.event == null) return showNoEvent();
+    // An event that stays goes on with its replay.
+    if (kept && $("event-detail").firstChild) markEvent(S.event);
     else selectEvent(S.event);
+    $("event-list").querySelector(".active").scrollIntoView({ block: "nearest" });
+  }
+
+  // Marks the selected event. It is the one stop of the list on the way through the page with Tab.
+  function markEvent(id) {
+    for (const r of $("event-list").children) {
+      const on = Number(r.dataset.event) === id;
+      r.classList.toggle("active", on);
+      r.setAttribute("aria-selected", String(on));
+      r.tabIndex = on ? 0 : -1;
+    }
   }
 
   // No event passes the filters: nothing is selected, so no details or overlay are shown.
@@ -1128,11 +1148,7 @@ import * as T from "./timeline.js";
 
   function selectEvent(id) {
     S.event = id;
-    for (const r of document.querySelectorAll("#event-list [data-event]")) {
-      const on = Number(r.dataset.event) === id;
-      r.classList.toggle("active", on);
-      r.setAttribute("aria-selected", String(on));
-    }
+    markEvent(id);
     history.replaceState(null, "", `#events/${id}`);
     const e = eventById.get(id);
     const det = D.events.details[String(id)];
