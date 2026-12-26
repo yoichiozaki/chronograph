@@ -1279,3 +1279,34 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+91. **The parts of a demo's page tell one story.** The review of the three demos found pages that
+    contradicted themselves: routes of the past beside a counter of the present, a branch that had moved
+    beside the version before, versions that were counted and could not be opened, figures that were
+    zero for some formats only. In each case two parts of the page derived the same thing in two ways.
+    - **Constellation numbers its versions.** A moment stands for the last version of its microsecond, and
+      changes share microseconds. The worker writes down in 11 bytes what made each version, and
+      `as_of` and `parent` lead from there to it. Rejected: a handle for every version (half a million
+      snapshots); a clock with more digits (the model has none to give); the engine's version
+      identifiers (they are opaque, and a history that was cut has others); saying "moments" instead
+      (one version per change is what the page is about).
+    - **A route table that is refreshed every 15 seconds is a function of the version.** It is due at
+      multiples of 15 seconds of the network's time and is computed from scratch, because a table that
+      followed the changes can keep another of two equally fast routes. The log says what it is worth at
+      a version. Routes, counter, globe and timeline read that one table. Rejected: a recording of
+      what was on display (nothing for the time before the mode was chosen) and exact routes with the
+      counter hidden (the comparison is what the mode is for).
+    - **The Ontology Studio records a commit whole or not at all.** All indexes follow first; then
+      history, branch and indexes change in one step. A watched query that cannot follow ends there with
+      its reason, and the commit stands: the data are as asked for, and only the query fails on them.
+      Rejected: taking the commit back (nobody asked for that) and keeping a query that is behind (its
+      rows would look current).
+    - **What is made for the display has an owner.** The studio, not the page, holds the answer on display
+      and lets go of it; what a computation needs only for itself is released on every way out. The test
+      lets each call to the engine fail once and counts what is left.
+    - **Values look like what they are.** Literals have quotes and their language, direction or datatype,
+      numbers all their digits, and a switch shows an answer exactly. Rejected: exact terms everywhere
+      (nobody reads tables of IRIs).
+    - **The keyboard keeps its place.** A long list is one stop for Tab. A view is drawn anew after an
+      action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
+      tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
+      updating views in place (much more code for the same effect) and pages of their own for phones.
