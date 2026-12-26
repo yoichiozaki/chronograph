@@ -46,7 +46,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::attrs::Value;
+use crate::attrs::{Value, check_value};
 use crate::diff::{GraphDiff, diff};
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
@@ -942,9 +942,19 @@ fn ball(snapshot: &Snapshot, seeds: &[Handle], radius: usize, out: &mut HashSet<
     }
 }
 
+/// `value`, if an attribute could hold it or it is null (no value for the node).
+fn storable<E: From<Error>>(value: Value) -> std::result::Result<Value, E> {
+    if !value.is_null() {
+        check_value(&value)?;
+    }
+    Ok(value)
+}
+
 impl LocalIndex {
     /// Builds the index: `f(snapshot, node)` for every node, which must depend only on the graph
-    /// within `radius` hops of the node (ignoring direction). An error from `f` aborts.
+    /// within `radius` hops of the node (ignoring direction). An error from `f` aborts, and so
+    /// does a value that nests deeper than [`crate::MAX_VALUE_DEPTH`] levels
+    /// (`InvalidArgument`), as for attributes; [`Value::Null`] is a value here.
     pub fn build<E: From<Error>>(
         snapshot: &Snapshot,
         radius: usize,
@@ -955,7 +965,7 @@ impl LocalIndex {
         let mut copies = CopyStats::default();
         let all = snapshot.sorted_handles(&names);
         for &h in &all {
-            let v = f(snapshot, names.get(h))?;
+            let v = storable::<E>(f(snapshot, names.get(h))?)?;
             values.set(h as usize, Some(v), &mut copies);
         }
         Ok(LocalIndex {
@@ -973,7 +983,8 @@ impl LocalIndex {
 
     /// The index for `target` (any version of the same lineage): `f` is called again only for
     /// the nodes within the radius of a change, in ID order; every other value is shared.
-    /// `f` must be the function the index was built with.
+    /// `f` must be the function the index was built with; it fails as in [`LocalIndex::build`],
+    /// which leaves this index as it is.
     pub fn at<E: From<Error>>(
         &self,
         target: &Snapshot,
@@ -1010,7 +1021,7 @@ impl LocalIndex {
         let (mut recomputed, mut removed) = (0, 0);
         for h in ordered {
             if new.state().contains(h) {
-                let v = f(new, names.get(h))?;
+                let v = storable::<E>(f(new, names.get(h))?)?;
                 values.set(h as usize, Some(v), &mut copies);
                 recomputed += 1;
             } else if values.get(h as usize).is_some_and(Option::is_some) {

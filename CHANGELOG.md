@@ -298,6 +298,8 @@ Versioned knowledge graphs, live queries and exact optimization
   longer walk the whole history before it. The step from a version to its cut costs the same
   however long that history is (#273), and the cut shares the message of the version instead of
   copying it (#274).
+- Rust: `LocalIndex::build` and `at` reject values that nest deeper than an attribute may (32
+  levels, `InvalidArgument`), as Python's `local_index` does (#292).
 - `Snapshot::storage_footprint` (Rust) counts the histories that merge commits keep alive, each
   version once. A branch that had merged a long side history reported the history bytes of an empty
   commit (#303).

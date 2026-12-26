@@ -746,8 +746,9 @@ rebuild.
   within `radius` hops of a change (added or removed nodes, endpoints of added, removed or
   reweighted edges, nodes and edge endpoints whose attributes changed) in either version, in ID
   order, and shares every other value; so the values always equal a fresh `local_index` on the
-  target. Values are attribute values (or `None`); the function's exceptions propagate and leave
-  the existing index unchanged.
+  target. Values are attribute values, nested at most 32 levels, or `None`; the function's
+  exceptions, and the one for any other value (`InvalidValueError` or `TypeError`; Rust
+  `InvalidArgument`), propagate and leave the existing index unchanged.
 - Both indexes move to any version of the lineage, not only descendants (`LineageError` for
   another lineage), and store their per-node values in persistent vectors shared between versions.
 
