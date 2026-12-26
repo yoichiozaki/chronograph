@@ -1279,3 +1279,36 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+82. **Datalog: results that do not depend on the way to a version, and limits instead of a crash**
+    (review of 59c0f32: #328, #329, #336, #337, #342, #355, #359, #364, #434, #435). Corrects and
+    extends decision 65.
+    - **A sum is a wrapped 128-bit integer and the number of times it wrapped.** Checked addition gave
+      up at the first overflow on the way, and the order of the additions follows from the history of
+      the index, so an updated index and a fresh one could disagree. Now only the total has to fit, in
+      constant space. Rejected: adding in the order of values (a sort per group, and a total that fits
+      can still overflow on the way) and big integers (the same answers, with allocations).
+    - **A string test is true, false or neither.** Without two strings it is neither, and the literal
+      fails with or without a negation, as documented for every expression without a value. Otherwise a
+      rule that excludes records by their text admits those whose conversion failed.
+    - **Depth is limited, length is not.** At most 128 levels of parentheses, calls and signs, counted in
+      one place of the parser: the common limit of the languages. A chain of operators is one node, and
+      the filters of a body run in a loop. Its atoms, negated atoms and aggregates are limited to 128
+      too, because each has a join plan of its own over the whole body, and a join recurses once per atom.
+    - **The conservative policy looks for deleted facts, not for edits.** A `label` that the `labels` still
+      provide, or an edge without attributes under a program that reads `eattr`, deletes nothing. The
+      check stays commit by commit: a fact that a later commit brings back was deleted.
+    - **How much changed is counted before deciding how to update.** It is a property of the two versions,
+      so an update that rebuilds, at once or over its budget, reports the same number as one that does
+      not. SHACL and standing queries follow the same rule.
+    - **The dictionary counts the uses of its values and gives free IDs out again**, so an index is as
+      large as its facts, however long the stream it follows. An update reads two versions under one
+      dictionary; an ID that is free in the version it starts from occurs in none of that version's
+      facts, so reuse is safe. Rejected: rebuilding a dictionary that is mostly dead (now and then an
+      update as expensive as a build) and IDs that only grow (the vector and the 32-bit IDs run out).
+    - **Explanations are numbered after the search**, so that every step comes before all of its premises,
+      as documented, and the list read backwards is a proof. Rejected: documenting the exception.
+    - **Integral floats keep their type in JavaScript** where values are sent back: a fact to test or to
+      explain, rows that a feed applies to. The results of `query` stay plain numbers.
+    - **`quad(S, P, O, G)` is a relation of its own.** `triple` keeps the whole key, on which the
+      reasoner's rules rely. `""` is the default graph, since no graph has an empty name. `quad` is not
+      reserved, because programs that have nothing to do with RDF may use the name for their own facts.
