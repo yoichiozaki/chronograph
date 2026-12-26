@@ -746,14 +746,14 @@ fn a_merge_takes_the_same_work_after_any_number_of_merges() {
 /// In every round, `main` changes an element, `dev` changes it and changes it back, and both merge each
 /// other. That `dev` has the old value can only be seen through all rounds before.
 #[test]
-fn the_search_for_a_base_ends_after_some_rounds() {
+fn a_search_for_a_base_that_takes_too_long_is_an_error() {
+    let commit = |on: &Snapshot, value: i64| {
+        let mut w = on.branch();
+        w.set_node_attr("a", "k", value).unwrap();
+        w.commit("commit")
+    };
     let small = std::thread::Builder::new().stack_size(512 << 10);
-    let search = small.spawn(|| {
-        let commit = |on: &Snapshot, value: i64| {
-            let mut w = on.branch();
-            w.set_node_attr("a", "k", value).unwrap();
-            w.commit("commit")
-        };
+    let search = small.spawn(move || {
         let mut g = Graph::directed();
         g.add_node("a").unwrap();
         g.set_node_attr("a", "k", 0).unwrap();
@@ -764,32 +764,30 @@ fn the_search_for_a_base_ends_after_some_rounds() {
             dev = commit(&commit(&dev, -1), round - 1);
             let merged = [merge(&main, &dev, ""), merge(&dev, &main, "")];
             let [Ok(ours), Ok(theirs)] = merged else {
-                return (round, merged.map(|m| m.unwrap_err()));
+                return (round, [main, dev], merged.map(|m| m.unwrap_err()));
             };
             assert_eq!(content(&ours), content(&theirs));
             assert_eq!(ours.node_attr("a", "k").unwrap(), Some(Value::Int(round)));
             (main, dev) = (ours, theirs);
         }
-        unreachable!("the merges above end with a conflict")
+        unreachable!("the search has a limit")
     });
-    let (round, errors) = search.unwrap().join().unwrap();
+    let (round, [main, dev], errors) = search.unwrap().join().unwrap();
     let limit = super::MAX_PAIRS as i64;
     assert!((limit..limit + 5).contains(&round), "{round}");
-    // Then it is a conflict, from a value that neither side has.
     for error in errors {
-        let Error::MergeConflict(conflicts) = error else {
-            panic!("{error}");
-        };
-        let [
-            Conflict::Attribute {
-                base, ours, theirs, ..
-            },
-        ] = &conflicts[..]
-        else {
-            panic!("{conflicts:?}");
-        };
-        assert!(base != ours && base != theirs && ours != theirs);
+        let expected = "attribute \"k\" of node \"a\" has changed on both sides";
+        assert!(
+            matches!(&error, Error::LimitExceeded(m) if m.starts_with(expected)),
+            "{error}"
+        );
     }
+    // As the message says, one value on both sides is a way out, for later merges too.
+    let dev = commit(&dev, round);
+    let settled = merge(&main, &dev, "merge").unwrap();
+    assert_eq!(settled.node_attr("a", "k"), Ok(Some(Value::Int(round))));
+    let next = merge(&settled, &commit(&dev, -5), "merge").unwrap();
+    assert_eq!(next.node_attr("a", "k"), Ok(Some(Value::Int(-5))));
 }
 
 /// A repository can hold a merge that something else has made. Its content stays, whatever a merge of

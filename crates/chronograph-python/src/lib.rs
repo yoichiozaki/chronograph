@@ -2368,7 +2368,8 @@ fn diff_since_common_ancestor(
 /// the latest version that both sides contain (``merge_bases``). So a branch can be merged again
 /// and again: only what is new comes, and what ``ours`` has undone since stays undone (to have it
 /// after all, revert the commit that undid it). ``merge_changes`` tells beforehand what a merge
-/// changes.
+/// changes. LimitExceededError if two branches have merged each other about 100 times and both had
+/// changed one element each time, without a conflict.
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(

@@ -144,7 +144,7 @@ If the base is an ancestor of `theirs`, the commits after it are composed as in 
 - With several best common ancestors, the same question decides which of them is up to date for an
   element. As a rule that takes one look at the commits that separate them. The base is searched
   further back only where each of two has a change that the other one lacks, for at most 100 pairs
-  of versions per element; beyond that it counts as having none (a conflict).
+  of versions per element; if they are not enough, the merge is an error.
 - The argument needs merges that are what `merge` makes of their two versions. A version knows
   whether it is one (one byte of its metadata). A repository finds it out by making each stored
   merge again as a merge, which takes the time that applying its changes takes. With any other

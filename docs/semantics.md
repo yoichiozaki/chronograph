@@ -473,7 +473,9 @@ assert slower.weight("a", "b") == 2                      # to have it back, undo
   - As a rule, one of them contains all commits that have changed the element, and its value is the
     base. The older values of the others do not count, but a commit that has undone a change does.
   - If each of two has such a commit that the other one lacks, the three-way rule decides, with
-    what these two have in common.
+    what these two have in common. That can go back through earlier rounds of merges. If 100 pairs of
+    versions are not enough to decide, the merge fails with `LimitExceededError`, which names the
+    element, instead of guessing. One value for it on both sides is the way out.
   - Where that is a conflict, the element has no base, and it is a conflict again unless both
     sides have the same value. `base` is then a value that neither side has: the last one that
     they had in common, if there is one.
@@ -1288,6 +1290,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | SPARQL evaluation above `max_solutions` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Approximate PageRank that needs more than 2³² pushes | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
+| Merge of branches that merged each other about 100 times and both changed one element each time, without a conflict | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |

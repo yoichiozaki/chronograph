@@ -558,11 +558,11 @@ thread_local! {
 
 /// Version `version` if `tip` contains it: `tip` itself, one of its ancestors, or a version in
 /// the history of a version merged into one of them (parent links and merge records followed
-/// recursively); `None` otherwise, also for another lineage. Every link leads to an older commit,
-/// which has a smaller sequence number, so the versions are visited newest first, each once,
-/// and none older than `version`: `O(r log w)` for the `r` versions at least as new as `version`
-/// that `tip` contains and a frontier of `w` of them (one per merge whose sides are not joined
-/// yet).
+/// recursively); `None` otherwise, also for another lineage. Every link leads to an earlier version
+/// ([`VersionMeta::is_later_than`]), so the versions are visited latest first and each once. Those
+/// with a smaller number than `version` cannot contain it and are left out: `O(r log w)` for the
+/// `r` versions that `tip` contains besides them and a frontier of `w` of these (one per merge
+/// whose sides are not joined yet).
 pub(crate) fn contained(tip: &VersionMeta, version: VersionId) -> Option<&VersionMeta> {
     if version.lineage != tip.lineage_id || tip.seq < version.seq {
         return None;

@@ -53,7 +53,7 @@ use crate::attrs::{Attrs, Value};
 use crate::codec::put_value;
 use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes, resolve_sides};
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
+use crate::graph::{Snapshot, edge_target, node_target};
 use crate::multi::decode_record;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
@@ -62,7 +62,8 @@ use crate::version::{
 };
 
 /// Pairs of versions that are compared at most to find the base of one element. More would take that
-/// many rounds in which both of two branches change it, merge each other and decide differently.
+/// many rounds in which both of two branches change it and merge each other without a conflict. Then
+/// the merge fails: a pair that was left out could contradict what the others say.
 const MAX_PAIRS: usize = 100;
 
 const RELATED: &str = "versions with a common history share a root";
@@ -89,6 +90,8 @@ trait Kind {
     fn value(snapshot: &Snapshot, names: &NamesView, key: &Self::Key) -> Self::Value;
     /// Some order of the values that does not depend on the process.
     fn compare(a: &Self::Value, b: &Self::Value) -> Ordering;
+    /// How a message names the element.
+    fn name(of: &Snapshot, key: &Self::Key) -> String;
 }
 
 /// One element with its value before a change and after it.
@@ -124,6 +127,9 @@ impl Kind for Nodes {
     fn compare(a: &bool, b: &bool) -> Ordering {
         a.cmp(b)
     }
+    fn name(of: &Snapshot, key: &Self::Key) -> String {
+        node_target(of.names().get(*key)).to_string()
+    }
 }
 
 impl Kind for Weights {
@@ -151,6 +157,9 @@ impl Kind for Weights {
     }
     fn compare(a: &Option<u64>, b: &Option<u64>) -> Ordering {
         a.cmp(b)
+    }
+    fn name(of: &Snapshot, key: &Self::Key) -> String {
+        edge_name(of, *key)
     }
 }
 
@@ -184,6 +193,9 @@ impl Kind for NodeAttrs {
     }
     fn compare(a: &Option<Value>, b: &Option<Value>) -> Ordering {
         encoded(a).cmp(&encoded(b))
+    }
+    fn name(of: &Snapshot, (node, key): &Self::Key) -> String {
+        format!("attribute {key:?} of {}", Nodes::name(of, node))
     }
 }
 
@@ -219,6 +231,17 @@ impl Kind for EdgeAttrs {
     fn compare(a: &Option<Value>, b: &Option<Value>) -> Ordering {
         encoded(a).cmp(&encoded(b))
     }
+    fn name(of: &Snapshot, (edge, key): &Self::Key) -> String {
+        format!("attribute {key:?} of {}", edge_name(of, *edge))
+    }
+}
+
+fn edge_name(of: &Snapshot, (u, v): (Handle, Handle)) -> String {
+    let names = of.names();
+    let (u, v) = (names.get(u), names.get(v));
+    let swapped = !of.is_directed() && v < u;
+    let (u, v) = if swapped { (v, u) } else { (u, v) };
+    edge_target(u, v).to_string()
 }
 
 /// The canonical encoding of a value, empty if there is none.
@@ -316,12 +339,12 @@ pub(crate) fn incoming(
     }
     let one = sides.best.len() == 1;
     let mut merge = ByElement::new(ours, theirs, sides, plain);
-    let (nodes, node_attrs) = (merge.settle::<Nodes>(), merge.settle::<NodeAttrs>());
-    let edge_attrs = merge.settle::<EdgeAttrs>();
+    let (nodes, node_attrs) = (merge.settle::<Nodes>()?, merge.settle::<NodeAttrs>()?);
+    let edge_attrs = merge.settle::<EdgeAttrs>()?;
     let edges = if ours.is_multigraph() {
         projected(ours, &edge_attrs)
     } else {
-        merge.settle::<Weights>()
+        merge.settle::<Weights>()?
     };
     Ok(Incoming {
         nets: Nets {
@@ -625,14 +648,14 @@ impl<'a> ByElement<'a> {
 
     /// The elements that the merge changes in `ours`, or cannot decide: `(element, base, value in
     /// theirs)`.
-    fn settle<K: Kind>(&mut self) -> Vec<Net<K>> {
+    fn settle<K: Kind>(&mut self) -> Result<Vec<Net<K>>> {
         let mut changes = Vec::new();
         for (key, now, after) in self.differing::<K>() {
-            if let Some(base) = self.base_of_change::<K>(&key, &now, &after) {
+            if let Some(base) = self.base_of_change::<K>(&key, &now, &after)? {
                 changes.push((key, base, after));
             }
         }
-        changes
+        Ok(changes)
     }
 
     /// The base of an element that is `now` in `ours` and becomes `after` or a conflict. `None` if it
@@ -642,20 +665,20 @@ impl<'a> ByElement<'a> {
         key: &K::Key,
         now: &K::Value,
         after: &K::Value,
-    ) -> Option<K::Value> {
+    ) -> Result<Option<K::Value>> {
         let by_theirs = self.sides.changed[THEIRS].has::<K>(key);
         if self.by_value {
             // `ours` may not contain the ancestor itself.
             let base = self.value::<K>(self.sides.best[0], key, &Known::Sides);
-            return Some(base).filter(|base| base != after);
+            return Ok(Some(base).filter(|base| base != after));
         }
         if !by_theirs {
             if self.sides.changed::<K>(OURS, key) {
-                return None;
+                return Ok(None);
             }
             self.explained = false;
         } else if self.sides.is_unchanged::<K>(OURS, key) {
-            return Some(now.clone());
+            return Ok(Some(now.clone()));
         }
         let mut element = Element::<K> {
             key,
@@ -663,18 +686,18 @@ impl<'a> ByElement<'a> {
             compared: 0,
         };
         let best = self.sides.best.clone();
-        let (tips, base) = self.base(&mut element, &best, &Known::Sides);
+        let (tips, base) = self.base(&mut element, &best, &Known::Sides)?;
         // If `ours` has the value of the base, it makes no difference whether it has changed it.
         if base.as_ref() == Some(now) || (by_theirs && !self.sides.changed::<K>(OURS, key)) {
-            return Some(now.clone());
+            return Ok(Some(now.clone()));
         }
-        match base.or_else(|| element.origin(&tips, [now, after])) {
+        Ok(match base.or_else(|| element.origin(&tips, [now, after])) {
             Some(base) => Some(base).filter(|base| base != after),
             None if *now != K::ABSENT && *after != K::ABSENT => Some(K::ABSENT),
             // The element has only ever been like this or absent, so there is no base that would
             // make it a conflict. It stays, whichever side has it.
             None => Some(now.clone()).filter(|now| *now == K::ABSENT),
-        }
+        })
     }
 
     /// The pair of `u` and `v`, and the side of `u` there.
@@ -771,7 +794,7 @@ impl<'a> ByElement<'a> {
         element: &mut Element<'_, 'a, K>,
         best: &[&'a Arc<VersionMeta>],
         known: &Known<'_, 'a, K::Value>,
-    ) -> Decided<'a, K::Value> {
+    ) -> Result<Decided<'a, K::Value>> {
         let key = element.key;
         // As a rule, one of them has the latest change, and it takes no more than that to see it.
         for look in [false, true] {
@@ -784,7 +807,7 @@ impl<'a> ByElement<'a> {
             });
             if let Some(&version) = latest {
                 let value = self.value::<K>(version, key, known);
-                return (vec![(version, value.clone())], Some(value));
+                return Ok((vec![(version, value.clone())], Some(value)));
             }
         }
         let tips = best.iter().map(|&v| (v, self.value::<K>(v, key, known)));
@@ -805,10 +828,16 @@ impl<'a> ByElement<'a> {
             let pair = numbers(u.0, v.0);
             if !element.decided.contains_key(&pair) {
                 if element.compared == MAX_PAIRS {
-                    continue;
+                    return Err(Error::LimitExceeded(format!(
+                        "{} has changed on both sides again and again while they merged each other: \
+                         more than {MAX_PAIRS} pairs of versions would have to be compared to find \
+                         the value that they started from (give it one value on both sides, and \
+                         merge then)",
+                        K::name(self.theirs, key)
+                    )));
                 }
                 element.compared += 1;
-                let decided = self.base(element, &below, &Known::Above([u, v]));
+                let decided = self.base(element, &below, &Known::Above([u, v]))?;
                 element.decided.insert(pair, decided);
             }
             let (_, base) = &element.decided[&pair];
@@ -820,7 +849,7 @@ impl<'a> ByElement<'a> {
         let base = current.next().map(|(_, value)| value);
         let base = base.filter(|base| current.all(|(_, value)| value == *base));
         let base = base.cloned();
-        (tips, base)
+        Ok((tips, base))
     }
 }
 

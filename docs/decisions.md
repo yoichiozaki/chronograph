@@ -2022,7 +2022,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       version that compared values took 24,078 and 27,056 steps in the last two cases after 1,000
       rounds. 10,000 branches of one version, merged one after another, take 0.6 to 0.8 s instead of
       0.25 to 0.4 s, because their merges are followed now. A load, which makes the merges again,
-      takes as long as before.
+      takes as long as before. The search for the base of one element ends after 100 pairs of
+      versions, with an error that names the element: a pair that is left out could contradict the
+      others, so there is no guess.
     - **Later is not what was made last.** The walk goes by a number that is greater than those of
       all versions contained. The number of a version would do in memory. But a program that loads
       `dev` and then `main` has all of `main` after every commit of `dev`, and each merge would walk

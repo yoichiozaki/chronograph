@@ -559,7 +559,9 @@ impl Graph {
 /// versions. Then every node, weight and attribute has a base of its own: what a merge of these
 /// versions would give it, so as a rule its latest value among them. It has none where they have
 /// changed it in different ways, and then it is a conflict unless both sides have the same value.
-/// [`merge_changes`] tells beforehand what a merge changes.
+/// [`merge_changes`] tells beforehand what a merge changes. `LimitExceeded` if two branches have
+/// merged each other about 100 times and both had changed one element each time, without a conflict:
+/// then it takes too long to find its base.
 ///
 /// ```
 /// use chronograph_core::{Graph, merge};
