@@ -349,7 +349,8 @@ order.
   property of one element are an error, the same value twice is not. Setting a property to
   `null` removes it; `x = map` replaces all properties (keeping the `label` and `labels` of a
   node, the `type` and weight of a relationship) and `x += map` updates the properties the map
-  names; `n:Label` adds labels. Properties are applied before labels.
+  names; `n:Label` adds labels. The map may be a node or a relationship, whose properties are
+  copied without its labels, type and weight. Properties are applied before labels.
 - `REMOVE` removes the properties and labels it names, at once.
 - `DELETE` deletes the nodes and relationships its expressions give (lists included; `null` is
   ignored), at once. A node that still has a relationship that the clause does not delete is
@@ -379,7 +380,9 @@ follows:
   `SET r = {weight: n}` change it, and it cannot be removed. It must be a nonnegative integer;
   query integers are signed 64-bit, so weights above `2**63 - 1` need `Graph.set_weight`.
   Reading is unchanged: `weight(r)` is the weight and `r.weight` an attribute named `weight`
-  (normally absent), which statements cannot write.
+  (normally absent), which statements cannot write. `SET r = s` and `SET r += s` of another
+  relationship copy neither, so that a copy never changes the cost of an edge; a map with the key
+  `weight` sets the weight, wherever it comes from (`properties(s)` included).
 - **Edges.** A simple graph holds one edge per pair of nodes (and direction, if directed), so
   creating an edge that exists is an `EdgeExistsError`, also for a `MERGE` whose pattern (type
   or properties) does not match the existing edge. In a

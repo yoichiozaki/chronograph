@@ -966,6 +966,19 @@ fn execute_errors_leave_the_workspace_unchanged() {
     assert_eq!((w.node_count(), w.edge_count()), (2, 1));
 }
 
+/// Copying a relationship leaves the edge weight alone, also if an attribute is called `weight`.
+#[test]
+fn execute_relationship_copies_keep_the_weight() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let shadow = [("weight", chronograph_core::Value::Int(7))];
+    g.add_edge_with_attrs("a", "b", 4, shadow).unwrap();
+    for text in ["MATCH ()-[r]->() SET r = r", "MATCH ()-[r]->() SET r += r"] {
+        assert_eq!(run(&mut g, text).unwrap().counters.properties_set, 0);
+        assert_eq!(g.weight("a", "b").unwrap(), 4);
+    }
+}
+
 /// Generated node IDs count up from the node count and skip the IDs in use.
 #[test]
 fn execute_generated_ids_skip_taken_ones() {

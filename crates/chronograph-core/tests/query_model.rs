@@ -99,6 +99,8 @@ enum SetI {
     Prop(&'static str, &'static str, Ex),
     Plus(&'static str, Vec<(&'static str, Ex)>),
     Replace(&'static str, Vec<(&'static str, Ex)>),
+    /// `a = b`, or `a += b` (`true`), for the variables of two elements.
+    Copy(&'static str, &'static str, bool),
     Label(&'static str, &'static str),
 }
 
@@ -175,6 +177,7 @@ fn set_text(items: &[SetI]) -> String {
             SetI::Prop(v, k, e) => format!("{v}.{k} = {}", ex_text(e)),
             SetI::Plus(v, m) => format!("{v} += {}", map_text(m)),
             SetI::Replace(v, m) => format!("{v} = {}", map_text(m)),
+            SetI::Copy(v, s, plus) => format!("{v} {}= {s}", if *plus { "+" } else { "" }),
             SetI::Label(v, l) => format!("{v}:{l}"),
         })
         .collect::<Vec<_>>()
@@ -382,20 +385,20 @@ impl Interp {
     /// One atomic SET (or ON CREATE / ON MATCH SET) over `rows`.
     fn set(&mut self, items: &[SetI], rows: &[Row]) -> Result<(), Fail> {
         // (element, key) -> value (None removes); labels to add per node.
-        let mut writes: BTreeMap<(Mv2, &str), Option<Value>> = BTreeMap::new();
+        let mut writes: BTreeMap<(Mv2, String), Option<Value>> = BTreeMap::new();
         let mut labels: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        let mut assign = |e: &Mv2, k: &'static str, v: Option<Value>| -> Result<(), Fail> {
+        let mut assign = |e: &Mv2, k: &str, v: Option<Value>| -> Result<(), Fail> {
             if let Mv2::Edge(..) = e
                 && k == "weight"
                 && !matches!(v, Some(Value::Int(w)) if w >= 0)
             {
                 return Err(Fail("invalid weight".into()));
             }
-            match writes.get(&(e.clone(), k)) {
+            match writes.get(&(e.clone(), k.to_string())) {
                 Some(old) if *old != v => Err(Fail("conflicting SET".into())),
                 Some(_) => Ok(()),
                 None => {
-                    writes.insert((e.clone(), k), v);
+                    writes.insert((e.clone(), k.to_string()), v);
                     Ok(())
                 }
             }
@@ -406,6 +409,7 @@ impl Interp {
                     SetI::Prop(v, ..)
                     | SetI::Plus(v, _)
                     | SetI::Replace(v, _)
+                    | SetI::Copy(v, ..)
                     | SetI::Label(v, _) => v,
                 };
                 let Some(e) = Mv2::of(&row[var]) else {
@@ -415,42 +419,66 @@ impl Interp {
                     Mv::Int(k) => Some(Value::Int(k)),
                     _ => None,
                 };
-                match item {
-                    SetI::Prop(_, k, x) => assign(&e, k, value(self.eval(x, row)))?,
-                    SetI::Plus(_, map) => {
-                        for (k, x) in map {
-                            assign(&e, k, value(self.eval(x, row)))?;
-                        }
+                // The map of a `+=` or `=`, and whether it replaces every property.
+                let (map, replaces): (Vec<(String, Option<Value>)>, bool) = match item {
+                    SetI::Prop(_, k, x) => {
+                        assign(&e, k, value(self.eval(x, row)))?;
+                        continue;
                     }
-                    SetI::Replace(_, map) => {
-                        let (current, kept): (&Props, &[&str]) = match &e {
-                            Mv2::Node(id) => (&self.m.nodes[id], &["label", "labels"]),
-                            Mv2::Edge(a, b) => {
-                                (&self.m.edges[&(a.clone(), b.clone())].1, &["type"])
+                    SetI::Plus(_, map) | SetI::Replace(_, map) => (
+                        map.iter()
+                            .map(|(k, x)| (k.to_string(), value(self.eval(x, row))))
+                            .collect(),
+                        matches!(item, SetI::Replace(..)),
+                    ),
+                    SetI::Copy(_, source, plus) => {
+                        // Labels, types and weights are no properties to copy; an attribute
+                        // that happens to be called `weight` is one for a node only, since the
+                        // property of that name is the weight of a relationship.
+                        let (attrs, skip): (&Props, &[&str]) = match (Mv2::of(&row[source]), &e) {
+                            (Some(Mv2::Node(id)), _) => (&self.m.nodes[&id], &["label", "labels"]),
+                            (Some(Mv2::Edge(a, b)), Mv2::Node(_)) => {
+                                (&self.m.edges[&(a, b)].1, &["type"])
                             }
+                            (Some(Mv2::Edge(a, b)), Mv2::Edge(..)) => {
+                                (&self.m.edges[&(a, b)].1, &["type", "weight"])
+                            }
+                            (None, _) if *plus => continue,
+                            (None, _) => return Err(Fail("SET = null".into())),
                         };
-                        let stale: Vec<&'static str> = KEYS
-                            .iter()
-                            .copied()
-                            .filter(|k| current.contains_key(*k) && !kept.contains(k))
-                            .filter(|k| !map.iter().any(|(m, _)| m == k))
-                            .collect();
-                        for k in stale {
+                        let copied = attrs.iter().filter(|(k, _)| !skip.contains(&k.as_str()));
+                        (
+                            copied.map(|(k, v)| (k.clone(), Some(v.clone()))).collect(),
+                            !plus,
+                        )
+                    }
+                    SetI::Label(_, l) => {
+                        let Mv2::Node(id) = &e else {
+                            return Err(Fail("label on a relationship".into()));
+                        };
+                        let list = labels.entry(id.clone()).or_default();
+                        if !list.contains(l) {
+                            list.push(l);
+                        }
+                        continue;
+                    }
+                };
+                if replaces {
+                    let (current, kept): (&Props, &[&str]) = match &e {
+                        Mv2::Node(id) => (&self.m.nodes[id], &["label", "labels"]),
+                        Mv2::Edge(a, b) => (
+                            &self.m.edges[&(a.clone(), b.clone())].1,
+                            &["type", "weight"],
+                        ),
+                    };
+                    for k in current.keys() {
+                        if !kept.contains(&k.as_str()) && !map.iter().any(|(m, _)| m == k) {
                             assign(&e, k, None)?;
                         }
-                        for (k, x) in map {
-                            assign(&e, k, value(self.eval(x, row)))?;
-                        }
                     }
-                    SetI::Label(_, l) => match &e {
-                        Mv2::Node(id) => {
-                            let list = labels.entry(id.clone()).or_default();
-                            if !list.contains(l) {
-                                list.push(l);
-                            }
-                        }
-                        Mv2::Edge(..) => return Err(Fail("label on a relationship".into())),
-                    },
+                }
+                for (k, v) in map {
+                    assign(&e, &k, v)?;
                 }
             }
         }
@@ -458,7 +486,7 @@ impl Interp {
             match e {
                 Mv2::Node(id) => {
                     let attrs = self.m.nodes.get_mut(&id).unwrap();
-                    if write(attrs, k, v) {
+                    if write(attrs, &k, v) {
                         self.counters.properties_set += 1;
                     }
                 }
@@ -472,7 +500,7 @@ impl Interp {
                             edge.0 = w as u64;
                             self.counters.properties_set += 1;
                         }
-                    } else if write(&mut edge.1, k, v) {
+                    } else if write(&mut edge.1, &k, v) {
                         self.counters.properties_set += 1;
                     }
                 }
@@ -877,6 +905,10 @@ fn random_graph(rng: &mut Rng) -> (Model, Graph) {
             if rng.below(2) == 0 {
                 attrs.insert("p".into(), Value::Int(rng.below(4) as i64));
             }
+            // An attribute that is called `weight`, which is not the weight.
+            if rng.below(3) == 0 {
+                attrs.insert("weight".into(), Value::Int(rng.below(9) as i64));
+            }
             m.edges.insert(key, (rng.below(5), attrs));
         }
     }
@@ -928,10 +960,11 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
             } else {
                 *rng.pick(&KEYS)
             };
-            items.push(match rng.below(5) {
+            items.push(match rng.below(7) {
                 0 => SetI::Plus(t, vec![(key, ex(rng, nodes, ints))]),
                 1 => SetI::Replace(t, vec![(*rng.pick(&KEYS), ex(rng, nodes, ints))]),
                 2 if is_node(t) => SetI::Label(t, rng.pick::<&str>(&LABELS)),
+                3 | 4 => SetI::Copy(t, rng.pick(targets), rng.below(2) == 0),
                 _ => SetI::Prop(t, key, ex(rng, nodes, ints)),
             });
         }

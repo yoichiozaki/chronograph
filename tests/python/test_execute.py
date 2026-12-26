@@ -97,6 +97,22 @@ class Writes(unittest.TestCase):
         self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
         self.assertEqual(g.node_count, 5_003)
 
+    def test_relationship_copies_keep_the_weight(self) -> None:
+        s = cg.from_edges([("a", "b", 4, {"type": "T", "weight": 7, "cost": 3})])
+        for clause, weight, attrs, changes in [
+            ("SET r = r", 4, {"type": "T", "weight": 7, "cost": 3}, 0),
+            ("SET r += r", 4, {"type": "T", "weight": 7, "cost": 3}, 0),
+            ("SET r = {cost: 2}", 4, {"type": "T", "weight": 7, "cost": 2}, 1),
+            ("SET r = {weight: 5}", 5, {"type": "T", "weight": 7}, 2),
+        ]:
+            with self.subTest(clause=clause):
+                g = s.branch()
+                r = cg.execute(g, f"MATCH (a)-[r]->(b) WHERE id(a) = 'a' {clause} RETURN weight(r), r.weight")
+                self.assertEqual(r.rows, ((weight, 7),))
+                self.assertEqual((g.weight("a", "b"), g.edge_attrs("a", "b")), (weight, attrs))
+                self.assertEqual(r.counters.properties_set, changes)
+                self.assertEqual(g.uncommitted, changes > 0)
+
     def test_misplaced_aggregates_are_errors_whatever_the_graph(self) -> None:
         statements = [
             "MATCH (n {v: count(*)}) RETURN n",

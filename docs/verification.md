@@ -275,6 +275,7 @@ mutant and requires its named test to fail:
 | variable-length patterns stop at their minimum length | `query_variable_length_reaches_the_maximum` |
 | SET applies conflicting values for one property (the last one wins) | `execute_set_conflicts_are_errors` |
 | DELETE removes a node that keeps relationships without DETACH | `execute_delete_needs_detach_for_connected_nodes` |
+| copying a relationship writes its attribute `weight` to the edge weight | `execute_relationship_copies_keep_the_weight` |
 | MERGE matches only the nodes that existed before the clause | `execute_merge_sees_the_rows_before` |
 | a failing statement applies the changes made before the error | `execute_errors_leave_the_workspace_unchanged` |
 | generated node IDs do not skip the IDs in use | `execute_generated_ids_skip_taken_ones` |

@@ -383,6 +383,13 @@ MUTATIONS = [
         "execute_delete_needs_detach_for_connected_nodes",
     ),
     Mutation(
+        "copying a relationship writes its attribute `weight` to the edge weight",
+        QUERY_UPDATE,
+        "                            Elem::Edge(..) => e.kept(),",
+        "                            Elem::Edge(..) => &[TYPE],",
+        "execute_relationship_copies_keep_the_weight",
+    ),
+    Mutation(
         "MERGE matches only the nodes that existed before the clause (rows miss earlier creations)",
         QUERY_STORE,
         "            .filter(|&v| self.node_alive(v))\n            .peekable();",

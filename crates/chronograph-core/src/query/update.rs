@@ -437,6 +437,18 @@ enum Elem {
     Edge(u32, u32),
 }
 
+impl Elem {
+    /// The attributes that a map which replaces every property leaves alone unless it names
+    /// them: a node's labels, and a relationship's type and weight (an attribute of that name is
+    /// not the weight, but `weight` in a map is, so none stands for the attribute).
+    fn kept(self) -> &'static [&'static str] {
+        match self {
+            Elem::Node(_) => &[LABEL, LABELS],
+            Elem::Edge(..) => &[TYPE, WEIGHT],
+        }
+    }
+}
+
 /// A property to write: key and new value (`None` removes it).
 type PropWrite = (Arc<str>, Option<Value>);
 
@@ -564,8 +576,16 @@ impl Changes {
                 };
                 let map: Vec<(Arc<str>, V)> = match cx.eval(value, scope, None)? {
                     V::Map(m) => m.into_iter().collect(),
-                    V::Node(n) => properties(store.node_attrs(n), &[LABEL, LABELS]),
-                    V::Edge(a, b) => properties(store.edge_attrs(a, b), &[TYPE]),
+                    V::Node(n) => properties(store.node_attrs(n), Elem::Node(n).kept()),
+                    // An attribute `weight` is one like any other for a node; written to a
+                    // relationship it would become its weight.
+                    V::Edge(a, b) => properties(
+                        store.edge_attrs(a, b),
+                        match e {
+                            Elem::Node(_) => &[TYPE],
+                            Elem::Edge(..) => e.kept(),
+                        },
+                    ),
                     V::Null if *merge => Vec::new(),
                     other => {
                         return Err(err(format!(
@@ -576,16 +596,16 @@ impl Changes {
                     }
                 };
                 if !merge {
-                    // Every property the map does not name is removed (the labels and the
-                    // type stay: they are not properties).
-                    let (attrs, kept): (Option<&Attrs>, &[&str]) = match e {
-                        Elem::Node(n) => (store.node_attrs(n), &[LABEL, LABELS]),
-                        Elem::Edge(a, b) => (store.edge_attrs(a, b), &[TYPE]),
+                    // Every property the map does not name is removed.
+                    let attrs = match e {
+                        Elem::Node(n) => store.node_attrs(n),
+                        Elem::Edge(a, b) => store.edge_attrs(a, b),
                     };
                     let stale: Vec<Arc<str>> = attrs
                         .into_iter()
                         .flat_map(|m| m.keys())
-                        .filter(|k| !kept.contains(&&***k) && !map.iter().any(|(m, _)| m == *k))
+                        .filter(|k| !e.kept().contains(&&***k))
+                        .filter(|k| !map.iter().any(|(m, _)| m == *k))
                         .cloned()
                         .collect();
                     for k in stale {
@@ -770,8 +790,7 @@ fn remove_labels(attrs: &mut Attrs, remove: &[Arc<str>]) -> u64 {
     removed
 }
 
-/// The properties of an element as a list of entries, without the attributes `skip` (labels or
-/// type).
+/// The attributes of an element as a list of entries, without those named in `skip`.
 fn properties(attrs: Option<&Attrs>, skip: &[&str]) -> Vec<(Arc<str>, V)> {
     attrs
         .into_iter()

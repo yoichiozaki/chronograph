@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use chronograph_core::{
-    Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, diff, execute, query,
+    Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, algorithms, diff,
+    execute, query,
 };
 
 fn q(s: &Snapshot, text: &str) -> QueryResult {
@@ -623,6 +624,87 @@ fn relationship_weights_and_properties() {
         assert!(execute(&mut g, text, &BTreeMap::new()).is_err(), "{text}");
     }
     assert_eq!(g.weight("0", "1").unwrap(), 5);
+}
+
+/// An attribute named `weight` is not the weight of a relationship: copying one relationship to
+/// another (or to itself) and replacing its properties leave both alone.
+#[test]
+fn relationship_copies_keep_the_weight_and_an_attribute_of_that_name() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let props = |w: i64, cost: i64| [("type", s("T")), ("weight", i(w)), ("cost", i(cost))];
+    g.add_edge_with_attrs("a", "b", 4, props(7, 3)).unwrap();
+    g.add_edge_with_attrs("b", "c", 5, props(9, 8)).unwrap();
+    g.set_node_attr("c", "weight", 2).unwrap();
+    let base = g.commit("base");
+    let find = "MATCH (a)-[r]->(b)-[s]->(c) ";
+    // (weight, the attribute, cost) of a -> b and the changes counted.
+    let after = |clause: &str| {
+        let mut g = base.branch();
+        let r = x(&mut g, &format!("{find}{clause}"));
+        // The other relationship and the node stay as they are.
+        assert_eq!(g.weight("b", "c").unwrap(), 5);
+        let attrs = g.edge_attrs("a", "b").unwrap();
+        let attr = |k: &str| attrs.get(k).cloned();
+        assert_eq!(attr("type"), Some(s("T")), "{clause}");
+        assert_eq!(
+            g.has_uncommitted_edits(),
+            r.counters.properties_set > 0,
+            "{clause}"
+        );
+        (
+            (
+                g.weight("a", "b").unwrap(),
+                attr("weight"),
+                attr("cost"),
+                attr("new"),
+            ),
+            r.counters.properties_set,
+        )
+    };
+    let shadow = Some(i(7));
+    for (clause, weight, cost, new, set) in [
+        ("SET r = r", 4, Some(3), None, 0),
+        ("SET r += r", 4, Some(3), None, 0),
+        ("SET r = s", 4, Some(8), None, 1),
+        ("SET r += s", 4, Some(8), None, 1),
+        ("SET r = {cost: 3}", 4, Some(3), None, 0),
+        ("SET r = {}", 4, None, None, 1),
+        ("SET r = {new: 1}", 4, None, Some(1), 2),
+        // `weight` as an item of a map is the weight, wherever the map comes from.
+        ("SET r.weight = 6", 6, Some(3), None, 1),
+        ("SET r += {weight: 6}", 6, Some(3), None, 1),
+        ("SET r = {weight: 6}", 6, None, None, 2),
+        ("SET r += properties(r)", 7, Some(3), None, 1),
+        ("SET r += c", 2, Some(3), None, 1),
+    ] {
+        assert_eq!(
+            after(clause),
+            (
+                (weight, shadow.clone(), cost.map(i), new.map(i)),
+                set as u64
+            ),
+            "{clause}"
+        );
+    }
+    // The history of the edge has the changes that the statements made, and routes the weights.
+    let mut g = base.branch();
+    x(&mut g, &format!("{find}SET r = r, s += s"));
+    let same = g.commit("same");
+    assert!(diff(&base, &same).unwrap().is_empty());
+    let length = algorithms::shortest_path_length(&same, "a", "c", true);
+    assert_eq!(length.unwrap(), Some(9));
+    // For a node it is an attribute like any other.
+    let mut g = base.branch();
+    x(&mut g, &format!("{find}SET a = r, c += r"));
+    for id in ["a", "c"] {
+        let attrs = g.node_attrs(id).unwrap();
+        assert_eq!(attrs.len(), 2, "{attrs:?}");
+        assert_eq!(
+            (attrs["cost"].clone(), attrs["weight"].clone()),
+            (i(3), i(7))
+        );
+    }
 }
 
 #[test]
