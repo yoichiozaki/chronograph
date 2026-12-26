@@ -656,8 +656,9 @@ impl Parser {
         if let (Tok::Upper(var), Tok::Sym("="), Tok::Lower(agg)) =
             (self.peek().clone(), self.peek_at(1), self.peek_at(2))
             && let Some(f) = agg_fn(agg)
-            && !matches!(self.peek_at(3), Tok::Sym("("))
         {
+            // None of these names is a function, so this can only be an aggregate: a parenthesis
+            // that follows opens its expression, as in `S = sum (W + 1) * 2 : { ... }`.
             self.next();
             self.next();
             self.next();

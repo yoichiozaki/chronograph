@@ -556,9 +556,13 @@ fn gen2(
             let agg = rng.below(7);
             let (f, e, body) = match agg {
                 0 => (Agg::Count, None, vec![pos("edge", vec![v("X"), A::W])]),
+                // An aggregated expression that starts with a parenthesis.
                 1 => (
                     Agg::Sum,
-                    Some(ev("W")),
+                    Some(E::Mul(
+                        Box::new(E::Add(Box::new(ev("W")), Box::new(ei(1)))),
+                        Box::new(ei(2)),
+                    )),
                     vec![pos("edge", vec![v("X"), A::W, v("W")])],
                 ),
                 2 => (
@@ -1626,7 +1630,7 @@ fn syntax_error(program: &str) -> (String, usize) {
 #[test]
 fn programs_are_checked_with_positions() {
     // (program, the text the error points at, a phrase of the message)
-    let cases: [(&str, &str, &str); 14] = [
+    let cases: [(&str, &str, &str); 15] = [
         ("p(X, Y) :- node(X).", "Y)", "variable Y of the head"),
         (
             "p(X) :- node(X), !q(Y).\nq(X) :- node(X).",
@@ -1658,6 +1662,11 @@ fn programs_are_checked_with_positions() {
         ("p(_) :- node(X).", "_)", "'_' cannot appear in a rule head"),
         ("p(X).", "X)", "only constants"),
         ("p(X) :- node(X), Y = frob(X).", "frob", "unknown function"),
+        (
+            "p(X, N) :- node(X), N = count (X) : { edge(X, _) }.",
+            "(X) : {",
+            "expected ':' before the aggregate's body",
+        ),
         (
             "p(X, N) :- node(X), N = count : { edge(X, Z), M = count : { node(Z) } }.",
             "M = count",
@@ -1761,6 +1770,16 @@ fn arithmetic_is_exact_and_partial() {
     assert_eq!(
         values("p(X, M) :- node(X), M = min W : { edge(X, _, W) }.", "p"),
         vec![vec![Term::from("a"), int(3)]]
+    );
+    // The aggregated expression may start with a parenthesis, which need not span all of it.
+    assert_eq!(
+        values(
+            "p(S, L, M, T) :- node(\"a\"), S = sum (W + 1) * 2 : { edge(_, _, W) }, \
+             L = min (W + 1) : { edge(_, _, W) }, M = max (W - 1) : { edge(_, _, W) }, \
+             T = sum ((W)) - (1) : { edge(_, _, W) }.",
+            "p"
+        ),
+        vec![vec![int(8), int(4), int(2), int(2)]]
     );
     assert!(
         values(

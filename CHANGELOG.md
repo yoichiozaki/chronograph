@@ -275,6 +275,7 @@ Versioned knowledge graphs, live queries and exact optimization
   are added. An intermediate total outside 128 bits used to lose the sum, on an updated index or on
   a fresh one, depending on the order in which each had met the values (#328). A negated string
   test (`!contains(S, P)`) no longer holds when an argument has no value or is not a string (#329).
+  An aggregated expression may start with a parenthesis (`S = sum (W + 1) * 2 : { … }`, #435).
 
 ## 0.4.0 — unreleased
 

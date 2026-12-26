@@ -70,7 +70,8 @@ far(X) :- deg(X, N), N >= 2, M = N * 2 + 1, M != 7.
   - the string tests `starts_with(S, P)`, `ends_with(S, P)` and `contains(S, P)`, which can be
     negated (`!contains(S, P)`);
   - aggregates `V = count : { body }`, `V = sum E : { body }`, `V = min E : { body }` and
-    `V = max E : { body }`, whose body is a list of literals like a rule's.
+    `V = max E : { body }`, whose body is a list of literals like a rule's and `E` any expression
+    over its variables (`S = sum (W + 1) * 2 : { edge(X, _, W) }`).
 - **Expressions**: variables, constants, `+ - * / %` on integers (`/` and `%` truncate toward
   zero), unary minus, parentheses, and the functions `strlen(S)` (in characters), `concat(S, …)`
   (one or more strings), `substr(S, start, length)` (in characters, from 0), `lower(S)`,
