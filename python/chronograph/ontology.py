@@ -422,7 +422,7 @@ def align(
     correspondences for classes left without an equivalent whose labels contain each other with
     the same head word. The result depends only on the two snapshots' triples and the options,
     sorted by kind, source and target."""
-    return [_correspondence(c) for c in _ontology_align(a, b, float(threshold), structural, properties, subsumptions)]
+    return [_correspondence(c) for c in _ontology_align(a, b, threshold, structural, properties, subsumptions)]
 
 
 def evaluate(

@@ -13,7 +13,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use crate::{IntoPyResult, PyGraph, PySnapshot, to_py_err, type_name};
+use crate::{IntoPyResult, PyGraph, PySnapshot, arg, to_py_err, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse().py()
@@ -155,7 +155,11 @@ impl From<core::Error> for UpdateFailure {
 impl PyRepository {
     #[new]
     #[pyo3(signature = (path, *, lock_timeout = 10.0))]
-    fn new(py: Python<'_>, path: PathBuf, lock_timeout: f64) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        path: PathBuf,
+        #[pyo3(from_py_with = arg::lock_timeout)] lock_timeout: f64,
+    ) -> PyResult<Self> {
         PyRepository::open_at(py, path, lock_timeout, false)
     }
 
@@ -163,7 +167,11 @@ impl PyRepository {
     /// there.
     #[staticmethod]
     #[pyo3(signature = (path, *, lock_timeout = 10.0))]
-    fn init(py: Python<'_>, path: PathBuf, lock_timeout: f64) -> PyResult<Self> {
+    fn init(
+        py: Python<'_>,
+        path: PathBuf,
+        #[pyo3(from_py_with = arg::lock_timeout)] lock_timeout: f64,
+    ) -> PyResult<Self> {
         PyRepository::open_at(py, path, lock_timeout, true)
     }
 
@@ -343,7 +351,7 @@ impl PyRepository {
         slf: &Bound<'_, Self>,
         name: String,
         message: &str,
-        timestamp: Option<i64>,
+        #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
         directed: Option<bool>,
     ) -> PyResult<PyTransaction> {
         Ok(PyTransaction {
@@ -401,7 +409,7 @@ impl PyRepository {
         py: Python<'_>,
         remote: &Bound<'_, PyAny>,
         path: PathBuf,
-        lock_timeout: f64,
+        #[pyo3(from_py_with = arg::lock_timeout)] lock_timeout: f64,
     ) -> PyResult<PyRepository> {
         let duration = self::lock_timeout(lock_timeout)?;
         let inner = with_remote(py, remote, move |r| {
@@ -428,7 +436,7 @@ impl PyRepository {
         &self,
         py: Python<'_>,
         host: &str,
-        port: u16,
+        #[pyo3(from_py_with = arg::port)] port: u16,
         token: Option<String>,
     ) -> PyResult<PyRepositoryServer> {
         let path = self.inner.path().to_path_buf();
@@ -473,7 +481,7 @@ type Reduced<'py> = (Bound<'py, PyAny>, (Bound<'py, PyAny>, f64));
 pub(crate) fn _open_repository(
     py: Python<'_>,
     path: PathBuf,
-    lock_timeout: f64,
+    #[pyo3(from_py_with = arg::lock_timeout)] lock_timeout: f64,
 ) -> PyResult<PyRepository> {
     PyRepository::open_at(py, path, lock_timeout, false)
 }
@@ -498,7 +506,11 @@ pub(crate) struct PyRemoteRepository {
 impl PyRemoteRepository {
     #[new]
     #[pyo3(signature = (url, *, token = None, timeout = 30.0))]
-    fn new(url: &str, token: Option<String>, timeout: f64) -> PyResult<Self> {
+    fn new(
+        url: &str,
+        token: Option<String>,
+        #[pyo3(from_py_with = arg::timeout)] timeout: f64,
+    ) -> PyResult<Self> {
         let duration = seconds("timeout", timeout, true)?;
         let mut inner = core::RemoteRepository::new(url)
             .py()?
@@ -565,7 +577,7 @@ type ReducedRemote<'py> = (Bound<'py, PyAny>, (String, Option<String>, f64));
 pub(crate) fn _open_remote_repository(
     url: &str,
     token: Option<String>,
-    timeout: f64,
+    #[pyo3(from_py_with = arg::timeout)] timeout: f64,
 ) -> PyResult<PyRemoteRepository> {
     PyRemoteRepository::new(url, token, timeout)
 }
@@ -633,7 +645,11 @@ impl PyRepositoryServer {
     /// Returns whether they all completed in time. A server stopped already (by ``stop()``,
     /// which does not wait) returns True at once.
     #[pyo3(signature = (timeout = 30.0))]
-    fn drain(&self, py: Python<'_>, timeout: f64) -> PyResult<bool> {
+    fn drain(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = arg::timeout)] timeout: f64,
+    ) -> PyResult<bool> {
         let timeout = seconds("timeout", timeout, false)?;
         let server = self
             .server
@@ -649,7 +665,11 @@ impl PyRepositoryServer {
     /// Blocks until the server is stopped (by another thread), or for at most ``timeout``
     /// seconds. Returns whether it stopped.
     #[pyo3(signature = (timeout = None))]
-    fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+    fn wait(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = arg::timeout)] timeout: Option<f64>,
+    ) -> PyResult<bool> {
         // A deadline beyond what `Instant` can represent means no deadline.
         let deadline = match timeout {
             Some(t) => Instant::now().checked_add(seconds("timeout", t, false)?),

@@ -5,7 +5,7 @@ use chronograph_core::algorithms as alg;
 use pyo3::prelude::*;
 
 use super::{Out, ToPy, ids, refs};
-use crate::{IntoPyResult, PySnapshot, check_id};
+use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 macro_rules! pair_binding {
     ($(#[$doc:meta])* $name:ident) => {
@@ -61,7 +61,7 @@ macro_rules! source_cutoff_binding {
             snapshot: PyRef<'_, PySnapshot>,
             source: &Bound<'_, PyAny>,
             weight: &str,
-            cutoff: Option<f64>,
+            #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
         ) -> Out<'py> {
             let (g, s, w) = (snapshot.inner.clone(), check_id(source, "source")?, weight.to_owned());
             py.detach(move || alg::$name(&g, &s, &w, cutoff)).py()?.to_py(py)
@@ -158,7 +158,7 @@ fn all_pairs_dijkstra_path_length<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weight: &str,
-    cutoff: Option<f64>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
 ) -> Out<'py> {
     let (g, w) = (snapshot.inner.clone(), weight.to_owned());
     py.detach(move || alg::all_pairs_dijkstra_path_length(&g, &w, cutoff))
@@ -175,7 +175,7 @@ fn multi_source_dijkstra_path_length<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     sources: &Bound<'_, PyAny>,
     weight: &str,
-    cutoff: Option<f64>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
 ) -> Out<'py> {
     let (g, s, w) = (
         snapshot.inner.clone(),

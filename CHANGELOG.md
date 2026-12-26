@@ -280,6 +280,10 @@ Versioned knowledge graphs, live queries and exact optimization
   object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
   of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
   name the public class, and `ontology.SKOS` is exported (#350).
+- **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
+  `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
+  SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
+  `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
 - **Python: annotations resolve at run time.** `typing.get_type_hints` works for every public
   function, method and property; it failed for eight of them, among them `sparql.query`,
   `rdf.canonicalize` and `from_networkx` (#362).

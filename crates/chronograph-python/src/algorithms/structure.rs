@@ -12,7 +12,7 @@ use super::advanced::mapping_pairs;
 use super::{
     Out, ToPy, dict_items, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result,
 };
-use crate::{IntoPyResult, PySnapshot, check_id, extract_pair};
+use crate::{IntoPyResult, PySnapshot, arg, check_id, extract_pair};
 
 macro_rules! plain {
     ($(#[$doc:meta])* $name:ident) => {
@@ -76,7 +76,7 @@ macro_rules! optional_k {
         fn $name<'py>(
             py: Python<'py>,
             snapshot: PyRef<'_, PySnapshot>,
-            k: Option<usize>,
+            #[pyo3(from_py_with = arg::k)] k: Option<usize>,
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             py.detach(move || alg::$name(&g, k)).py()?.to_py(py)
@@ -263,7 +263,7 @@ fn common_neighbor_centrality<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     pairs: Option<&Bound<'_, PyAny>>,
-    alpha: f64,
+    #[pyo3(from_py_with = arg::alpha)] alpha: f64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let p = pairs.map(self::pairs).transpose()?;
@@ -285,9 +285,9 @@ fn simrank_similarity<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     source: Option<&Bound<'_, PyAny>>,
     target: Option<&Bound<'_, PyAny>>,
-    importance_factor: f64,
-    max_iterations: u32,
-    tolerance: f64,
+    #[pyo3(from_py_with = arg::importance_factor)] importance_factor: f64,
+    #[pyo3(from_py_with = arg::max_iterations)] max_iterations: u32,
+    #[pyo3(from_py_with = arg::tolerance)] tolerance: f64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -354,7 +354,7 @@ fn numeric_assortativity_coefficient(
 ) -> PyResult<f64> {
     let mut map: HashMap<String, f64> = HashMap::new();
     for (k, v) in mapping_pairs(values, "values")? {
-        map.insert(check_id(&k, "node")?, v.extract::<f64>()?);
+        map.insert(check_id(&k, "node")?, arg::read(&v, &"a value in values")?);
     }
     let g = snapshot.inner.clone();
     Ok(py.detach(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied())))
@@ -431,7 +431,11 @@ plain!(
 
 /// Whether every node of an undirected graph has degree ``k``.
 #[pyfunction]
-fn is_k_regular(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>, k: usize) -> PyResult<bool> {
+fn is_k_regular(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    #[pyo3(from_py_with = arg::k)] k: usize,
+) -> PyResult<bool> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::is_k_regular(&g, k)).py()
 }
@@ -475,7 +479,7 @@ plain!(
 fn all_topological_sorts<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    limit: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::all_topological_sorts(&g, limit))
@@ -653,8 +657,8 @@ optional_node!(
 fn simple_cycles<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    length_bound: Option<usize>,
-    limit: Option<usize>,
+    #[pyo3(from_py_with = arg::length_bound)] length_bound: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::simple_cycles(&g, length_bound, limit))
@@ -708,7 +712,7 @@ fn all_simple_paths<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
-    cutoff: Option<usize>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, t) = (check_id(source, "source")?, one_or_many(target, "target")?);
@@ -992,7 +996,7 @@ fn greedy_color<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     strategy: &str,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let s = strategy.to_owned();
@@ -1010,7 +1014,7 @@ fn is_proper_coloring(
 ) -> PyResult<bool> {
     let mut items: Vec<(String, usize)> = Vec::new();
     for (k, v) in mapping_pairs(coloring, "coloring")? {
-        items.push((check_id(&k, "node")?, v.extract::<usize>()?));
+        items.push((check_id(&k, "node")?, arg::read(&v, &"a color")?));
     }
     let g = snapshot.inner.clone();
     py.detach(move || {
@@ -1036,7 +1040,7 @@ fn maximal_independent_set<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     nodes: Option<&Bound<'_, PyAny>>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let v = nodes
@@ -1119,7 +1123,11 @@ plain!(
 
 /// Edges of the k-truss, sorted.
 #[pyfunction]
-fn k_truss<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>, k: usize) -> Out<'py> {
+fn k_truss<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    #[pyo3(from_py_with = arg::k)] k: usize,
+) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::k_truss(&g, k)).py()?.to_py(py)
 }
@@ -1131,7 +1139,7 @@ fn k_truss<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>, k: usize) -> O
 fn densest_subgraph<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    iterations: usize,
+    #[pyo3(from_py_with = arg::iterations)] iterations: usize,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::densest_subgraph(&g, iterations))
@@ -1240,14 +1248,14 @@ fn min_cost_flow<'py>(
 ) -> Out<'py> {
     let mut need: Vec<(String, i128)> = Vec::new();
     for (k, v) in mapping_pairs(demand, "demand")? {
-        need.push((check_id(&k, "node")?, v.extract::<i128>()?));
+        need.push((check_id(&k, "node")?, arg::read(&v, &"a demand")?));
     }
     let mut caps: HashMap<(String, String), u128> = HashMap::new();
     let mut keys: Vec<(String, String)> = Vec::new();
     if let Some(c) = capacity {
         for (k, v) in mapping_pairs(c, "capacity")? {
             let key = extract_pair(&k)?;
-            caps.insert(key.clone(), v.extract::<u128>()?);
+            caps.insert(key.clone(), arg::read(&v, &"a capacity")?);
             keys.push(key);
         }
     }

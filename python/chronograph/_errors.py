@@ -478,8 +478,10 @@ class ReplayConflictError(MergeConflictError):
 
 
 class LimitExceededError(ChronographError, OverflowError):
-    """A numeric limit would be exceeded: a weight above ``2**64 - 1``, a distance or component
-    size beyond the supported range, or too many distinct node IDs in one lineage."""
+    """A numeric limit would be exceeded: a weight above ``2**64 - 1`` or another number that its
+    argument cannot hold (a negative size or seed, a timestamp outside 64 bits), a distance or
+    component size beyond the supported range, too many distinct node IDs in one lineage, or work
+    beyond a limit such as ``max_facts``."""
 
 
 class NotConnectedError(InvalidValueError):

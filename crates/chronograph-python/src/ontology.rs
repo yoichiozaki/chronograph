@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::datalog::datalog_stats;
-use crate::{IntoPyResult, PySnapshot, exc, parse_policy, to_py_err};
+use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, to_py_err};
 
 fn profile_arg(name: &str) -> PyResult<Profile> {
     Profile::from_name(name).ok_or_else(|| {
@@ -202,8 +202,8 @@ fn _ontology_reasoner(
     snapshot: PyRef<'_, PySnapshot>,
     profile: &str,
     policy: &str,
-    max_facts: u64,
-    max_work: u64,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
 ) -> PyResult<PyReasoner> {
     let profile = profile_arg(profile)?;
     let options = DatalogOptions::new()
@@ -270,7 +270,7 @@ fn _ontology_align(
     py: Python<'_>,
     a: PyRef<'_, PySnapshot>,
     b: PyRef<'_, PySnapshot>,
-    threshold: f64,
+    #[pyo3(from_py_with = arg::threshold)] threshold: f64,
     structural: bool,
     properties: bool,
     subsumptions: bool,
@@ -373,8 +373,8 @@ fn _ontology_repair(
     alignment: Vec<CorrespondenceArg>,
     method: &str,
     profile: &str,
-    exact_limit: usize,
-    max_nodes: u64,
+    #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
+    #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
 ) -> PyResult<RepairTuple> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
     let alignment = alignment_arg(alignment)?;
@@ -405,8 +405,8 @@ fn _ontology_integrate<'py>(
     repair: bool,
     method: &str,
     profile: &str,
-    exact_limit: usize,
-    max_nodes: u64,
+    #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
+    #[pyo3(from_py_with = arg::max_nodes)] max_nodes: u64,
     vocabulary: &str,
     provenance: String,
     message: String,
@@ -462,15 +462,15 @@ fn _ontology_integrate<'py>(
 #[allow(clippy::too_many_arguments)]
 fn _ontology_generate(
     py: Python<'_>,
-    seed: u64,
-    classes: usize,
-    properties: usize,
-    synonyms: f64,
-    label_noise: f64,
-    structure_noise: f64,
-    drop: f64,
-    extra: f64,
-    disjointness: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+    #[pyo3(from_py_with = arg::classes)] classes: usize,
+    #[pyo3(from_py_with = arg::properties)] properties: usize,
+    #[pyo3(from_py_with = arg::synonyms)] synonyms: f64,
+    #[pyo3(from_py_with = arg::label_noise)] label_noise: f64,
+    #[pyo3(from_py_with = arg::structure_noise)] structure_noise: f64,
+    #[pyo3(from_py_with = arg::drop)] drop: f64,
+    #[pyo3(from_py_with = arg::extra)] extra: f64,
+    #[pyo3(from_py_with = arg::disjointness)] disjointness: f64,
 ) -> PyResult<(PySnapshot, PySnapshot, Vec<CorrespondenceTuple>)> {
     let options = PairOptions::new()
         .with_classes(classes)

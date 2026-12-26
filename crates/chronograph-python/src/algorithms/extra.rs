@@ -11,7 +11,7 @@ use pyo3::types::PyDict;
 
 use super::advanced::mapping_pairs;
 use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
-use crate::{IntoPyResult, PySnapshot, check_id};
+use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 // ---------------------------------------------------------------------------------------------
 // Communities
@@ -37,7 +37,7 @@ fn modularity<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     communities: &Bound<'_, PyAny>,
-    resolution: f64,
+    #[pyo3(from_py_with = arg::resolution)] resolution: f64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -67,9 +67,9 @@ fn partition_quality<'py>(
 fn louvain_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    resolution: f64,
-    threshold: f64,
-    seed: u64,
+    #[pyo3(from_py_with = arg::resolution)] resolution: f64,
+    #[pyo3(from_py_with = arg::threshold)] threshold: f64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -84,9 +84,9 @@ fn louvain_communities<'py>(
 fn greedy_modularity_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    resolution: f64,
-    cutoff: usize,
-    best_n: Option<usize>,
+    #[pyo3(from_py_with = arg::resolution)] resolution: f64,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: usize,
+    #[pyo3(from_py_with = arg::best_n)] best_n: Option<usize>,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -113,7 +113,7 @@ fn label_propagation_communities<'py>(
 fn asyn_lpa_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -128,7 +128,7 @@ fn asyn_lpa_communities<'py>(
 fn fast_label_propagation_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    seed: u64,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -142,7 +142,7 @@ fn fast_label_propagation_communities<'py>(
 fn k_clique_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    k: usize,
+    #[pyo3(from_py_with = arg::k)] k: usize,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     py.detach(move || alg::k_clique_communities(&g, k))
@@ -156,7 +156,7 @@ fn k_clique_communities<'py>(
 fn girvan_newman<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    levels: Option<usize>,
+    #[pyo3(from_py_with = arg::levels)] levels: Option<usize>,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -173,8 +173,8 @@ fn kernighan_lin_bisection<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     partition: Option<&Bound<'_, PyAny>>,
-    max_iter: usize,
-    seed: u64,
+    #[pyo3(from_py_with = arg::max_iter)] max_iter: usize,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
@@ -254,7 +254,7 @@ fn all_isomorphisms<'py>(
     a: PyRef<'_, PySnapshot>,
     b: PyRef<'_, PySnapshot>,
     weighted: bool,
-    limit: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let (a, b) = (a.inner.clone(), b.inner.clone());
     py.detach(move || alg::all_isomorphisms(&a, &b, weighted, limit))
@@ -271,7 +271,7 @@ fn subgraph_isomorphisms<'py>(
     pattern: PyRef<'_, PySnapshot>,
     induced: bool,
     weighted: bool,
-    limit: Option<usize>,
+    #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
 ) -> Out<'py> {
     let (h, p) = (host.inner.clone(), pattern.inner.clone());
     py.detach(move || alg::subgraph_isomorphisms(&h, &p, induced, weighted, limit))
@@ -324,8 +324,8 @@ fn node_labels(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashMap<String
 fn weisfeiler_lehman_graph_hash<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    iterations: usize,
-    digest_size: usize,
+    #[pyo3(from_py_with = arg::iterations)] iterations: usize,
+    #[pyo3(from_py_with = arg::digest_size)] digest_size: usize,
     weighted: bool,
     node_labels: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
@@ -352,8 +352,8 @@ fn weisfeiler_lehman_graph_hash<'py>(
 fn weisfeiler_lehman_subgraph_hashes<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    iterations: usize,
-    digest_size: usize,
+    #[pyo3(from_py_with = arg::iterations)] iterations: usize,
+    #[pyo3(from_py_with = arg::digest_size)] digest_size: usize,
     weighted: bool,
     node_labels: Option<&Bound<'_, PyAny>>,
     include_initial_labels: bool,
@@ -564,7 +564,7 @@ fn ego_graph(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     n: &Bound<'_, PyAny>,
-    radius: u128,
+    #[pyo3(from_py_with = arg::radius)] radius: u128,
     center: bool,
     undirected: bool,
     weighted: bool,
@@ -646,7 +646,11 @@ fn line_graph(
 
 /// The ``k``-th power of an undirected graph.
 #[pyfunction]
-fn power(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>, k: u128) -> PyResult<PySnapshot> {
+fn power(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    #[pyo3(from_py_with = arg::k)] k: u128,
+) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(snapshot_result(py.detach(move || alg::power(&g, k)).py()?))
 }

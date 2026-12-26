@@ -976,11 +976,11 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 
 | Situation | Rust `Error` | Python |
 |---|---|---|
-| Non-`str` ID, `bool` or non-`int` weight, wrong tuple shape | (type system) | `TypeError` (built-in) |
+| Non-`str` ID, `bool` or another type where a number is expected (`weight=True`, `seed="7"`), wrong tuple shape | (type system) | `TypeError` (built-in) |
 | Unsupported attribute value or non-`str` attribute key | (type system) | `TypeError` (built-in) |
 | Empty node ID where a node is created or named by a change set (lookups treat `""` as an unknown ID) | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
-| Weight above `2**64 - 1`, attribute integer outside 64 bits | (type system) | `LimitExceededError` (`OverflowError`) |
+| Weight above `2**64 - 1`, attribute integer outside 64 bits, and every other number that the type of its argument cannot hold: a timestamp outside 64 bits, a negative size, limit or seed, an `int` too large for a `float`. (`InvalidValueError` for `max_iterations` of `pagerank` and `label_propagation`, a variable index of `linear_program` and a degree of `havel_hakimi_graph`) | (type system) | `LimitExceededError` (`OverflowError`) |
 | Null attribute, attribute value nested more than 32 levels, other invalid argument values (for example a decreasing timestamp or a parameter outside its range) | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Existing node / edge | `NodeExists`, `EdgeExists` | `NodeExistsError`, `EdgeExistsError` (`ValueError`; `.node` / `.edge`) |
 | Existing parallel edge key | `ParallelEdgeExists { u, v, key }` | `ParallelEdgeExistsError` (`EdgeExistsError`; `.edge`, `.key`) |
