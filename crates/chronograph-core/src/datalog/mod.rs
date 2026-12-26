@@ -401,13 +401,8 @@ impl Datalog {
                     .to_string();
                 return self.rebuild(target, stats, reason);
             }
-            let names = target.names();
-            for meta in &path {
-                if let Some(reason) =
-                    edb::first_deletion(meta, &names, target.is_multigraph(), used)
-                {
-                    return self.rebuild(target, stats, reason);
-                }
+            if let Some(reason) = edb::first_deletion(me, target, &path, used) {
+                return self.rebuild(target, stats, reason);
             }
         }
         let (deleted, inserted) = edb::changes(me, target, &path, used);

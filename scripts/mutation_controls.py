@@ -74,6 +74,7 @@ SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
+DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
@@ -644,9 +645,17 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy maintains deletions without reporting a rebuild",
         DATALOG_API,
-        "edb::first_deletion(meta, &names, target.is_multigraph(), used)",
-        "edb::first_deletion(meta, &names, target.is_multigraph(), used).filter(|_| false)",
+        "edb::first_deletion(me, target, &path, used)",
+        "edb::first_deletion(me, target, &path, used).filter(|_| false)",
         "datalog_conservative_policy_rebuilds_after_a_deletion",
+    ),
+    Mutation(
+        "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
+        DATALOG_EDB,
+        "                .find(|l| !after.contains(l))",
+        "                .find(|_| after.len() < usize::MAX)",
+        "conservative_rebuilds_follow_the_facts_that_commits_delete",
+        target="datalog",
     ),
     Mutation(
         "Datalog results cached by version depth (shared sibling state)",

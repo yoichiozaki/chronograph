@@ -1,6 +1,6 @@
 //! The snapshot relations: the facts of a version, and how they change between two versions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
@@ -8,7 +8,7 @@ use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
 use crate::symbols::{Handle, NamesView};
-use crate::version::VersionMeta;
+use crate::version::{EdgeAttrChange, VersionMeta};
 
 use super::compile::Builtin;
 use super::term::Term;
@@ -47,12 +47,12 @@ impl Used {
 
 /// The labels of a node: its `label` attribute if it is a string, and the string elements of
 /// its `labels` attribute if it is a list (the convention of the query language).
-fn labels(attrs: &Attrs) -> Vec<Arc<str>> {
+fn labels(label: Option<&Value>, list: Option<&Value>) -> Vec<Arc<str>> {
     let mut out = Vec::new();
-    if let Some(Value::Str(s)) = attrs.get("label") {
+    if let Some(Value::Str(s)) = label {
         out.push(s.clone());
     }
-    if let Some(Value::List(items)) = attrs.get("labels") {
+    if let Some(Value::List(items)) = list {
         for item in items.iter() {
             if let Value::Str(s) = item
                 && !out.contains(s)
@@ -94,7 +94,7 @@ pub(crate) fn node_facts(s: &Snapshot, h: Handle, used: Used, out: &mut Vec<Fact
         }
     }
     if used.has(Builtin::Label) {
-        for l in labels(attrs) {
+        for l in labels(attrs.get("label"), attrs.get("labels")) {
             out.push((
                 Builtin::Label,
                 vec![Cell::Node(h), Cell::Term(Term::Str(l))],
@@ -320,90 +320,140 @@ fn quoted(names: &NamesView, h: Handle) -> String {
     format!("{:?}", names.get(h))
 }
 
-/// The first change of commit `meta` that may delete a fact of a relation in `used`, described
-/// for a rebuild reason. Errs on the side of reporting: a `label` attribute that changes may
-/// delete a label that the `labels` list still provides.
+/// Whether turning the parallel-edge record `before` into `after` deletes a fact.
+fn record_loses(before: &Value, after: Option<&Value>, used: Used) -> bool {
+    let Some((weight, attrs)) = decode_record(before) else {
+        return false;
+    };
+    match after.and_then(decode_record) {
+        None => {
+            used.any(&[Builtin::PEdge, Builtin::WPEdge, Builtin::Triple])
+                || (used.has(Builtin::PAttr) && !attrs.is_empty())
+        }
+        Some((w, kept)) => {
+            (used.has(Builtin::WPEdge) && w != weight)
+                || (used.has(Builtin::PAttr) && attrs.iter().any(|(k, v)| kept.get(k) != Some(v)))
+        }
+    }
+}
+
+/// The `label` and `labels` attributes of the nodes whose labels the commits of a path changed so
+/// far, starting from version `old`.
+struct Labels<'a> {
+    old: &'a Snapshot,
+    now: HashMap<Handle, [Option<Value>; 2]>,
+}
+
+impl Labels<'_> {
+    /// Follows a commit; returns the first label that a node had before it and lacks after it.
+    fn follow(&mut self, meta: &VersionMeta) -> Option<(Handle, Arc<str>)> {
+        let mut before: BTreeMap<Handle, Vec<Arc<str>>> = BTreeMap::new();
+        for c in meta.delta.node_attrs() {
+            let slot = match &*c.key {
+                "label" => 0,
+                "labels" => 1,
+                _ => continue,
+            };
+            let now = self.now.entry(c.node).or_insert_with(|| {
+                let attrs = self.old.state().node_attr_map(c.node);
+                ["label", "labels"].map(|k| attrs.and_then(|a| a.get(k)).cloned())
+            });
+            before
+                .entry(c.node)
+                .or_insert_with(|| labels(now[0].as_ref(), now[1].as_ref()));
+            now[slot] = c.after.clone();
+        }
+        before.into_iter().find_map(|(h, before)| {
+            let now = &self.now[&h];
+            let after = labels(now[0].as_ref(), now[1].as_ref());
+            before
+                .into_iter()
+                .find(|l| !after.contains(l))
+                .map(|l| (h, l))
+        })
+    }
+}
+
+/// The first commit on `path` (from `old` to `new`) that deletes a fact of a relation in `used`,
+/// described for a rebuild reason. Exact, commit by commit: a fact that a later commit brings back
+/// was deleted, and an attribute or an edge without a fact in these relations was not one.
 pub(crate) fn first_deletion(
+    old: &Snapshot,
+    new: &Snapshot,
+    path: &[&VersionMeta],
+    used: Used,
+) -> Option<String> {
+    let names = new.names();
+    let multi = new.is_multigraph();
+    let mut labels = Labels {
+        old,
+        now: HashMap::new(),
+    };
+    path.iter().find_map(|meta| {
+        let what = deletion(meta, &names, multi, used, &mut labels)?;
+        let version = meta.id();
+        Some(format!(
+            "{what} in version {version} (snapshot facts deleted)"
+        ))
+    })
+}
+
+/// The first change of commit `meta` that deletes a fact of a relation in `used`.
+fn deletion(
     meta: &VersionMeta,
     names: &NamesView,
     multi: bool,
     used: Used,
+    labels: &mut Labels<'_>,
 ) -> Option<String> {
     let delta = &meta.delta;
-    let version = meta.id();
-    let node_rels = [Builtin::Node];
-    if used.any(&node_rels) {
-        for c in delta.nodes.iter() {
-            if c.before && !c.after {
-                return Some(format!(
-                    "node {} removed in version {version} (facts of node/1 deleted)",
-                    quoted(names, c.node)
-                ));
-            }
-        }
+    if used.has(Builtin::Node)
+        && let Some(c) = delta.nodes.iter().find(|c| c.before && !c.after)
+    {
+        return Some(format!("node {} removed", quoted(names, c.node)));
     }
     for c in delta.edges.iter() {
-        let Some(b) = c.before else { continue };
-        let removed = c.after.is_none();
-        let what = if removed && used.any(&[Builtin::Edge, Builtin::WEdge, Builtin::EAttr]) {
-            Some("removed")
-        } else if c.after != Some(b) && used.has(Builtin::WEdge) {
-            Some("reweighted")
-        } else {
-            None
+        let Some(before) = c.before else { continue };
+        let what = match c.after {
+            None if used.any(&[Builtin::Edge, Builtin::WEdge]) => "removed",
+            Some(after) if after != before && used.has(Builtin::WEdge) => "reweighted",
+            _ => continue,
         };
-        if let Some(what) = what {
-            return Some(format!(
-                "edge ({}, {}) {what} in version {version} (snapshot facts deleted)",
-                quoted(names, c.u),
-                quoted(names, c.v)
-            ));
-        }
+        return Some(format!(
+            "edge ({}, {}) {what}",
+            quoted(names, c.u),
+            quoted(names, c.v)
+        ));
     }
-    for c in delta.node_attrs().iter() {
-        let Some(b) = &c.before else { continue };
-        let attr = used.has(Builtin::Attr);
-        let label = used.has(Builtin::Label)
-            && match &*c.key {
-                "label" => matches!(b, Value::Str(_)) && c.after.as_ref() != Some(b),
-                "labels" => match b {
-                    Value::List(items) => items.iter().any(|item| {
-                        matches!(item, Value::Str(_))
-                            && !matches!(&c.after, Some(Value::List(new)) if new.contains(item))
-                    }),
-                    _ => false,
-                },
-                _ => false,
-            };
-        if attr || label {
-            return Some(format!(
-                "attribute {:?} of node {} changed in version {version} (snapshot facts deleted)",
-                &*c.key,
-                quoted(names, c.node)
-            ));
-        }
+    if used.has(Builtin::Attr)
+        && let Some(c) = delta.node_attrs().iter().find(|c| c.before.is_some())
+    {
+        return Some(format!(
+            "attribute {:?} of node {} changed",
+            &*c.key,
+            quoted(names, c.node)
+        ));
     }
-    for c in delta.edge_attrs().iter() {
-        let Some(b) = &c.before else { continue };
-        let multi_deletes = multi
-            && match (decode_record(b), c.after.as_ref().and_then(decode_record)) {
-                (_, None) => used.any(&EDGE_RELATIONS[3..]),
-                (Some((wb, ab)), Some((wa, aa))) => {
-                    (wb != wa && used.has(Builtin::WPEdge))
-                        || (used.has(Builtin::PAttr)
-                            && ab.iter().any(|(k, v)| aa.get(k) != Some(v)))
-                }
-                (None, Some(_)) => true,
-            };
-        if multi_deletes || used.has(Builtin::EAttr) {
-            return Some(format!(
-                "attribute {:?} of edge ({}, {}) changed in version {version} (snapshot facts \
-                 deleted)",
-                &*c.key,
-                quoted(names, c.u),
-                quoted(names, c.v)
-            ));
-        }
+    if used.has(Builtin::Label)
+        && let Some((node, label)) = labels.follow(meta)
+    {
+        return Some(format!(
+            "label {:?} of node {} removed",
+            &*label,
+            quoted(names, node)
+        ));
     }
-    None
+    let loses = |c: &&EdgeAttrChange| {
+        c.before.as_ref().is_some_and(|before| {
+            used.has(Builtin::EAttr) || (multi && record_loses(before, c.after.as_ref(), used))
+        })
+    };
+    delta.edge_attrs().iter().find(loses).map(|c| {
+        format!(
+            "attribute {:?} of edge ({}, {}) changed",
+            &*c.key,
+            quoted(names, c.u),
+            quoted(names, c.v)
+        )
+    })
 }

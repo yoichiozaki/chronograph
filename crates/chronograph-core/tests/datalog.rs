@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use chronograph_core::datalog::{Datalog, DatalogOptions, Step, StepKind, Term};
 use chronograph_core::{
@@ -144,7 +145,7 @@ fn key(r: &str, arity: usize) -> String {
     format!("{r}/{arity}")
 }
 
-/// The snapshot relations the random programs read, through the public snapshot API.
+/// The snapshot relations, through the public snapshot API.
 fn snapshot_db(s: &Snapshot) -> Db {
     let mut db = Db::new();
     let mut add = |r: &str, t: Vec<Term>| {
@@ -178,14 +179,37 @@ fn snapshot_db(s: &Snapshot) -> Db {
             add("label", vec![Term::from(n.clone()), Term::from(l)]);
         }
     }
-    for (u, v, w) in s.edges() {
-        let mut both = vec![(u.clone(), v.clone())];
-        if !s.is_directed() && u != v {
-            both.push((v.clone(), u.clone()));
+    let both = |u: &Arc<str>, v: &Arc<str>| {
+        let (u, v) = (Term::from(u.clone()), Term::from(v.clone()));
+        if s.is_directed() || u == v {
+            vec![[u, v]]
+        } else {
+            vec![[u.clone(), v.clone()], [v, u]]
         }
-        for (a, b) in both {
-            add("edge", vec![Term::from(a.clone()), Term::from(b.clone())]);
-            add("edge", vec![Term::from(a), Term::from(b), Term::from(w)]);
+    };
+    for (u, v, w) in s.edges() {
+        for [a, b] in both(&u, &v) {
+            add("edge", vec![a.clone(), b.clone()]);
+            add("edge", vec![a.clone(), b.clone(), Term::from(w)]);
+            for (k, x) in s.edge_attrs(&u, &v).unwrap().iter() {
+                let (k, x) = (Term::from(k.clone()), Term::from_value(x).unwrap());
+                add("eattr", vec![a.clone(), b.clone(), k, x]);
+            }
+        }
+    }
+    if s.is_multigraph() {
+        for e in s.parallel_edges().unwrap() {
+            let k = Term::from(e.key.clone());
+            for [a, b] in both(&e.u, &e.v) {
+                add("pedge", vec![a.clone(), b.clone(), k.clone()]);
+                let w = Term::from(e.weight);
+                add("pedge", vec![a.clone(), b.clone(), k.clone(), w]);
+                add("triple", vec![a.clone(), k.clone(), b.clone()]);
+                for (name, x) in e.attrs.iter() {
+                    let (name, x) = (Term::from(name.clone()), Term::from_value(x).unwrap());
+                    add("pattr", vec![a.clone(), b.clone(), k.clone(), name, x]);
+                }
+            }
         }
     }
     db
@@ -2150,6 +2174,118 @@ fn the_conservative_policy_handles_insertions_into_monotone_programs() {
     let r = neg.at(&ins.head().unwrap()).unwrap();
     assert_eq!(r.mode(), UpdateMode::Rebuild);
     assert!(r.stats().reason.as_ref().unwrap().contains("negation"));
+}
+
+/// A random edit of what the snapshot relations read, on a graph of up to four nodes.
+fn edit_anything(g: &mut Graph, rng: &mut Rng) {
+    let (a, b) = (format!("n{}", rng.below(4)), format!("n{}", rng.below(4)));
+    let label = ["A", "B"][rng.below(2)];
+    let weight = 1 + rng.below(2) as u64;
+    let _ = match rng.below(12) {
+        0 => g.add_node(&a),
+        1 => g.remove_node(&a),
+        2 => g.set_node_attr(&a, "label", label),
+        3 => g.set_node_attr(&a, "label", 1),
+        4 => g.remove_node_attr(&a, "label"),
+        5 => {
+            let all = [Value::from("A"), Value::from("B"), Value::from(1)];
+            let some: Vec<Value> = all.into_iter().filter(|_| rng.chance(60)).collect();
+            g.set_node_attr(&a, "labels", Value::List(some.into()))
+        }
+        6 => g.remove_node_attr(&a, "labels"),
+        _ if g.is_multigraph() => {
+            let key = ["k", "l"][rng.below(2)];
+            let attrs: Vec<(&str, Value)> = match rng.below(3) {
+                0 => vec![("w", Value::from(label))],
+                _ => Vec::new(),
+            };
+            match rng.below(4) {
+                0 => g.remove_parallel_edge(&a, &b, key),
+                1 => g.set_parallel_edge(&a, &b, key, weight, attrs),
+                _ => g
+                    .add_parallel_edge(&a, &b, Some(key), weight, attrs)
+                    .map(drop),
+            }
+        }
+        7 | 8 => g.add_edge(&a, &b, weight),
+        9 => g.remove_edge(&a, &b),
+        10 => g.set_weight(&a, &b, weight),
+        _ if rng.chance(50) => g.set_edge_attr(&a, &b, "kind", label),
+        _ => g.remove_edge_attr(&a, &b, "kind"),
+    };
+}
+
+/// The conservative policy rebuilds exactly when a commit on the way deletes a fact of a relation
+/// that the program reads, and names that commit: a later commit that brings the fact back does
+/// not make up for it, and a change that deletes no fact is none.
+#[test]
+fn conservative_rebuilds_follow_the_facts_that_commits_delete() {
+    const RELATIONS: [(&str, usize); 10] = [
+        ("node", 1),
+        ("edge", 2),
+        ("edge", 3),
+        ("attr", 3),
+        ("eattr", 4),
+        ("label", 2),
+        ("pedge", 3),
+        ("pedge", 4),
+        ("triple", 3),
+        ("pattr", 5),
+    ];
+    let programs = RELATIONS.map(|(r, n)| {
+        let args: Vec<String> = (0..n).map(|i| format!("X{i}")).collect();
+        format!("r({0}) :- {r}({0}).", args.join(", "))
+    });
+    let mut seen = BTreeSet::new();
+    for seed in 1..=8u64 {
+        let directed = seed % 2 == 0;
+        let mut rng = Rng(seed * 7919);
+        let mut g = match seed % 4 {
+            0 | 1 => Graph::new_multi(directed),
+            _ if directed => Graph::directed(),
+            _ => Graph::undirected(),
+        };
+        for i in 0..4 {
+            g.add_node(&format!("n{i}")).unwrap();
+        }
+        let mut versions: Vec<(Snapshot, Db, Vec<Datalog>)> = Vec::new();
+        for _ in 0..40 {
+            for _ in 0..1 + rng.below(2) {
+                edit_anything(&mut g, &mut rng);
+            }
+            let s = g.commit("");
+            let db = snapshot_db(&s);
+            for first in versions.len().saturating_sub(3)..versions.len() {
+                let mut path: Vec<(&Snapshot, &Db)> =
+                    versions[first..].iter().map(|v| (&v.0, &v.1)).collect();
+                path.push((&s, &db));
+                for (i, (r, n)) in RELATIONS.into_iter().enumerate() {
+                    let facts = |db: &Db| db.get(&key(r, n)).cloned().unwrap_or_default();
+                    let culprit = path
+                        .windows(2)
+                        .find(|w| !facts(w[0].1).is_subset(&facts(w[1].1)))
+                        .map(|w| w[1].0.version_id());
+                    let moved = versions[first].2[i].at(&s).unwrap();
+                    let reason = moved.stats().reason.clone().unwrap_or_default();
+                    let what = format!("seed {seed}, {}: {reason}", programs[i]);
+                    match culprit {
+                        None => assert_eq!(moved.mode(), UpdateMode::Incremental, "{what}"),
+                        Some(id) => {
+                            assert_eq!(moved.mode(), UpdateMode::Rebuild, "{what}");
+                            assert!(reason.contains(&format!("in version {id} (")), "{what}");
+                        }
+                    }
+                    let want: Vec<Vec<Term>> = facts(&db).into_iter().collect();
+                    assert_eq!(moved.relation("r").unwrap(), want, "{what}");
+                    seen.insert((r, n, culprit.is_some()));
+                }
+            }
+            let build = |p: &String| Datalog::build(&s, p).unwrap();
+            let indexes = programs.iter().map(build).collect();
+            versions.push((s, db, indexes));
+        }
+    }
+    assert_eq!(seen.len(), 2 * RELATIONS.len(), "both outcomes for each");
 }
 
 #[test]

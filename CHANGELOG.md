@@ -278,7 +278,9 @@ Versioned knowledge graphs, live queries and exact optimization
   An aggregated expression may start with a parenthesis (`S = sum (W + 1) * 2 : { … }`, #435).
   Parentheses, function calls and signs nested more than 128 levels deep, and bodies of more than
   128 atoms, are syntax errors instead of overflowing the stack, and chains such as `1 + 1 + …` may
-  have any length (#434).
+  have any length (#434). The conservative policy no longer rebuilds for changes that delete no fact
+  the program reads: a `label` that the `labels` attribute still provides, or an edge without
+  attributes under a program that reads `eattr` (#337).
 
 ## 0.4.0 — unreleased
 

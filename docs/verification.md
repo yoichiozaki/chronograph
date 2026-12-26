@@ -309,6 +309,7 @@ mutant and requires its named test to fail:
 | a negated Datalog string test holds for arguments that are not strings | `string_tests_and_their_negations_need_two_strings` (`tests/datalog.rs`) |
 | the Datalog parser does not count signs as levels of nesting (the stack overflows) | `deep_nesting_is_refused_whatever_its_form` (`tests/datalog.rs`) |
 | the conservative Datalog policy maintains deletions without reporting a rebuild | `datalog_conservative_policy_rebuilds_after_a_deletion` |
+| the conservative Datalog policy takes a label for deleted that the other label attribute still provides | `conservative_rebuilds_follow_the_facts_that_commits_delete` (`tests/datalog.rs`) |
 | Datalog results cached by version depth (shared sibling state) | `datalog_sibling_results_are_independent` |
 | Datalog explanations accept premises of any rank (a fact can justify itself) | `datalog_explanations_never_justify_a_fact_by_itself` |
 | RDFC-1.0 keeps the first permutation of a group instead of the one with the smallest path | `rdf::tests::canonical_forms_do_not_depend_on_blank_node_labels` (core unit) |
