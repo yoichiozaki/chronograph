@@ -1190,8 +1190,8 @@ that order. What a cell means depends on its column:
   readers of PyArrow and data frames of pandas are read directly. In an Arrow stream between two
   libraries, a name ends at its first NUL. So in a data frame of Polars or a relation of DuckDB, such a
   name of a column or of a field in it is an `InvalidValueError`. The same holds for the columns of any
-  other object that lists them in `columns`; without that, the cut cannot be noticed. Other libraries
-  that read a table of `to_arrow` may cut the name as well.
+  other object that lists them in `columns` or `column_names`; without that, the cut cannot be noticed.
+  Other libraries that read a table of `to_arrow` may cut the name as well.
 - An error in a cell or row is that of the first bad row of the table; nodes are read before edges.
 
 `to_arrow` writes `string` and `uint64` columns for the names and the weights and infers one type per

@@ -217,8 +217,8 @@ def chunked(rng: random.Random, type_: Any, values: Sequence[Any]) -> Any:
 
 
 def handed_over(rng: random.Random, table: Any) -> Any:
-    """``table``, a reader of it, or an object of which only the stream is known."""
-    ways = [table, table.to_reader()]
+    """``table``, a reader or the structs of it, or an object of which only the stream is known."""
+    ways = [table, table.to_reader(), table.to_struct_array()]
     if "\0" not in str(table.schema):  # where a stream between libraries ends the names
         ways.append(Stream(table))
     return rng.choice(ways)

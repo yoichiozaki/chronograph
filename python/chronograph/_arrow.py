@@ -138,7 +138,9 @@ def _reader(pyarrow: Any, title: str, data: Any) -> Any:
     if isinstance(data, pyarrow.RecordBatch):
         data = pyarrow.Table.from_batches([data])
     elif isinstance(data, pyarrow.ChunkedArray) and pyarrow.types.is_struct(data.type):
-        data = pyarrow.Table.from_struct_array(data)
+        # Chunk by chunk, which Table.from_struct_array would join.
+        rows = [pyarrow.RecordBatch.from_struct_array(chunk) for chunk in data.chunks]
+        data = pyarrow.Table.from_batches(rows, pyarrow.schema(list(data.type)))
     elif frame and isinstance(data, frame) and type(data).__arrow_c_stream__ is frame.__arrow_c_stream__:
         data = _from_pandas(pyarrow, title, data)
     if isinstance(data, pyarrow.Table):
