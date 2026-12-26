@@ -1,13 +1,24 @@
 //! The SPARQL 1.1 grammar (section 19): a tokenizer and a recursive-descent parser for queries
 //! and update requests. Errors are [`Error::QuerySyntax`] with the byte offset of the problem.
+//!
+//! Everything that walks a query (this parser, the translation to the algebra, the evaluation and
+//! dropping the trees) recurses along its nesting, which is limited to [`MAX_NESTING`] levels.
+//! What a text can repeat without nesting (the operands of an operator, the elements of a group,
+//! the steps of a path) is a list in the trees, so the length of a text costs no stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use super::Boxed as Result;
 use super::ast::*;
-use crate::error::{Error, Result};
+use crate::error::{self, Error};
 use crate::rdf::iri::{self, is_pn_chars, is_pn_chars_base, is_pn_chars_u};
 use crate::rdf::xsd;
 use crate::rdf::{Iri, Literal, RDF_FIRST, RDF_NIL, RDF_REST, RDF_TYPE, Term, is_language_tag};
+
+/// The deepest nesting of a query or an update request: group graph patterns, subqueries,
+/// brackets in expressions and paths, argument lists, collections and blank node property
+/// lists, all counted together.
+pub(crate) const MAX_NESTING: usize = 128;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -51,6 +62,13 @@ fn describe(t: &Tok) -> String {
         Tok::Anon => "'[]'".into(),
         Tok::Eof => "the end of the text".into(),
     }
+}
+
+fn syntax_error(position: usize, message: impl Into<String>) -> Box<Error> {
+    Box::new(Error::QuerySyntax {
+        message: message.into(),
+        position,
+    })
 }
 
 fn is_varname_start(c: char) -> bool {
@@ -107,40 +125,48 @@ pub(crate) struct Parser<'a> {
     var_mode: VarMode,
     /// Whether aggregates are allowed in the current expression.
     aggregates: bool,
+    /// The constructs around the current token that can contain themselves.
+    depth: usize,
 }
 
 /// Parses a query. `base` is the base IRI of relative references (before any `BASE`).
-pub(crate) fn parse_query(text: &str, base: Option<&str>) -> Result<Query> {
-    let mut p = Parser::new(text, base)?;
-    p.prologue()?;
-    let mut q = p.query()?;
-    p.expect_eof()?;
-    q.base = p.base.clone();
-    Ok(q)
+pub(crate) fn parse_query(text: &str, base: Option<&str>) -> error::Result<Query> {
+    Parser::new(text, base)
+        .and_then(|mut p| {
+            p.prologue()?;
+            let mut q = p.query()?;
+            p.expect_eof()?;
+            q.base = p.base.clone();
+            Ok(q)
+        })
+        .map_err(|e| *e)
 }
 
-/// Parses an update request; also returns the base IRI after the last prologue.
-pub(crate) fn parse_update(
-    text: &str,
-    base: Option<&str>,
-) -> Result<(Vec<UpdateOp>, Option<String>)> {
-    let mut p = Parser::new(text, base)?;
-    let mut ops = Vec::new();
-    loop {
-        p.prologue()?;
-        if p.tok == Tok::Eof {
-            break;
-        }
-        p.op += 1;
-        ops.push(p.update1()?);
-        if p.tok == Tok::P(";") {
-            p.advance()?;
-            continue;
-        }
-        break;
-    }
-    p.expect_eof()?;
-    Ok((ops, p.base.clone()))
+/// Parses an update request.
+pub(crate) fn parse_update(text: &str, base: Option<&str>) -> error::Result<Vec<Operation>> {
+    Parser::new(text, base)
+        .and_then(|mut p| {
+            let mut ops = Vec::new();
+            loop {
+                p.prologue()?;
+                if p.tok == Tok::Eof {
+                    break;
+                }
+                p.op += 1;
+                ops.push(Operation {
+                    base: p.base.clone(),
+                    op: p.update1()?,
+                });
+                if p.tok == Tok::P(";") {
+                    p.advance()?;
+                    continue;
+                }
+                break;
+            }
+            p.expect_eof()?;
+            Ok(ops)
+        })
+        .map_err(|e| *e)
 }
 
 impl<'a> Parser<'a> {
@@ -164,6 +190,7 @@ impl<'a> Parser<'a> {
             blank_mode: BlankMode::Pattern,
             var_mode: VarMode::Allowed,
             aggregates: false,
+            depth: 0,
         };
         if text.starts_with('\u{FEFF}') {
             p.pos = 3;
@@ -173,10 +200,7 @@ impl<'a> Parser<'a> {
     }
 
     fn err_at<T>(&self, at: usize, message: impl Into<String>) -> Result<T> {
-        Err(Error::QuerySyntax {
-            message: message.into(),
-            position: at.min(self.text.len()),
-        })
+        Err(syntax_error(at.min(self.text.len()), message))
     }
 
     fn unexpected<T>(&self, expected: &str) -> Result<T> {
@@ -184,6 +208,38 @@ impl<'a> Parser<'a> {
             self.start,
             format!("expected {expected}, found {}", describe(&self.tok)),
         )
+    }
+
+    /// Enters a construct that can contain itself; the current token opens it. Every recursion
+    /// of the parser passes here, and an error ends the parse, so only success leaves again.
+    fn enter(&mut self) -> Result<()> {
+        if self.depth == MAX_NESTING {
+            return self.err_at(
+                self.start,
+                format!("nested more than {MAX_NESTING} levels deep"),
+            );
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// The delimiter `p` that opens a level (see [`Parser::enter`]).
+    fn open(&mut self, p: &str) -> Result<()> {
+        if self.is(p) {
+            self.enter()?;
+        }
+        self.expect(p)
+    }
+
+    /// The delimiter `p` that closes the level its counterpart opened.
+    fn close(&mut self, p: &str) -> Result<()> {
+        self.expect(p)?;
+        self.leave();
+        Ok(())
     }
 
     // ----- tokenizer -----
@@ -666,10 +722,9 @@ impl<'a> Parser<'a> {
             reference.to_string()
         } else {
             match &self.base {
-                Some(b) => iri::resolve(b, reference).map_err(|e| Error::QuerySyntax {
-                    message: e.to_string(),
-                    position: at,
-                })?,
+                Some(b) => {
+                    iri::resolve(b, reference).map_err(|e| syntax_error(at, e.to_string()))?
+                }
                 None => {
                     return self.err_at(
                         at,
@@ -678,10 +733,7 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        Iri::new(&absolute).map_err(|e| Error::QuerySyntax {
-            message: e.to_string(),
-            position: at,
-        })
+        Iri::new(&absolute).map_err(|e| syntax_error(at, e.to_string()))
     }
 
     fn expand(&self, at: usize, prefix: &str, local: &str) -> Result<Iri> {
@@ -689,10 +741,7 @@ impl<'a> Parser<'a> {
             return self.err_at(at, format!("undeclared prefix {prefix:?}"));
         };
         let full = format!("{ns}{local}");
-        Iri::new(&full).map_err(|e| Error::QuerySyntax {
-            message: e.to_string(),
-            position: at,
-        })
+        Iri::new(&full).map_err(|e| syntax_error(at, e.to_string()))
     }
 
     /// `iri ::= IRIREF | PrefixedName`, if the current token is one.
@@ -766,20 +815,14 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Literal::lang(&lexical, &tag)
                 .map(Term::Literal)
-                .map_err(|e| Error::QuerySyntax {
-                    message: e.to_string(),
-                    position: at,
-                });
+                .map_err(|e| syntax_error(at, e.to_string()));
         }
         if self.eat("^^")? {
             let at = self.start;
             let dt = self.iri()?;
             return Literal::typed(&lexical, dt.as_str())
                 .map(Term::Literal)
-                .map_err(|e| Error::QuerySyntax {
-                    message: e.to_string(),
-                    position: at,
-                });
+                .map_err(|e| syntax_error(at, e.to_string()));
         }
         Ok(Term::Literal(Literal::string(&lexical)))
     }
@@ -1146,7 +1189,8 @@ impl<'a> Parser<'a> {
                 if self.eat("(")? {
                     let e = self.expression()?;
                     let v = if self.eat_word("AS")? {
-                        Some(self.var()?)
+                        let at = self.start;
+                        Some((self.var()?, at))
                     } else {
                         None
                     };
@@ -1154,7 +1198,7 @@ impl<'a> Parser<'a> {
                     q.group_by.push((e, v));
                 } else if let Some(v) = self.var_token()? {
                     q.group_by.push((Expr::Var(v), None));
-                } else if let Some(e) = self.try_builtin_or_function()? {
+                } else if let Some(e) = self.try_call()? {
                     q.group_by.push((e, None));
                 } else {
                     if q.group_by.is_empty() {
@@ -1167,8 +1211,9 @@ impl<'a> Parser<'a> {
         if self.eat_word("HAVING")? {
             let was = std::mem::replace(&mut self.aggregates, true);
             loop {
+                let at = self.start;
                 match self.try_constraint()? {
-                    Some(e) => q.having.push(e),
+                    Some(e) => q.having.push((e, at)),
                     None if q.having.is_empty() => return self.unexpected("a HAVING condition"),
                     None => break,
                 }
@@ -1276,7 +1321,15 @@ impl<'a> Parser<'a> {
             self.advance()?;
         } else {
             self.expect("(")?;
-            while let Some(v) = self.var_token()? {
+            let mut seen = HashSet::new();
+            loop {
+                let at = self.start;
+                let Some(v) = self.var_token()? else {
+                    break;
+                };
+                if !seen.insert(v.clone()) {
+                    return self.err_at(at, format!("VALUES lists ?{v} twice"));
+                }
                 vars.push(v);
             }
             self.expect(")")?;
@@ -1319,90 +1372,107 @@ impl<'a> Parser<'a> {
     // ----- graph patterns -----
 
     fn group_graph_pattern(&mut self) -> Result<Group> {
-        self.expect("{")?;
-        if self.is_word("SELECT") {
-            let q = self.select_query(true)?;
-            self.expect("}")?;
-            return Ok(Group::SubSelect(Box::new(q)));
-        }
-        let saved = (self.scope, self.aggregates);
-        self.scope = self.new_scope();
-        self.aggregates = false;
-        let out = self.group_elements();
-        (self.scope, self.aggregates) = saved;
-        out
+        self.open("{")?;
+        let group = if self.is_word("SELECT") {
+            Group::SubSelect(Box::new(self.select_query(true)?))
+        } else {
+            let saved = (self.scope, self.aggregates);
+            self.scope = self.new_scope();
+            self.aggregates = false;
+            let mut elems = Vec::new();
+            while !self.is("}") {
+                self.element(&mut elems)?;
+            }
+            (self.scope, self.aggregates) = saved;
+            Group::Elems(elems)
+        };
+        self.close("}")?;
+        Ok(group)
     }
 
-    fn group_elements(&mut self) -> Result<Group> {
-        let mut elems = Vec::new();
-        loop {
-            if self.is("}") {
-                self.advance()?;
-                break;
-            }
-            if self.starts_triples() {
-                let mut triples = Vec::new();
-                self.triples_block(&mut triples, true)?;
-                elems.push(Elem::Triples(triples));
-                continue;
-            }
-            let at = self.start;
-            let elem = if self.is("{") {
-                let mut groups = vec![self.group_graph_pattern()?];
-                while self.eat_word("UNION")? {
-                    if !self.is("{") {
-                        return self.unexpected("'{' after UNION");
-                    }
-                    groups.push(self.group_graph_pattern()?);
-                }
-                Elem::Union(groups)
-            } else if self.eat_word("OPTIONAL")? {
-                Elem::Optional(self.group_graph_pattern()?)
-            } else if self.eat_word("MINUS")? {
-                Elem::Minus(self.group_graph_pattern()?)
-            } else if self.eat_word("GRAPH")? {
-                let name = self.var_or_iri()?;
-                Elem::Graph(name, self.group_graph_pattern()?)
-            } else if self.eat_word("SERVICE")? {
-                let silent = self.eat_word("SILENT")?;
-                let name = self.var_or_iri()?;
-                Elem::Service {
-                    silent,
-                    name,
-                    group: self.group_graph_pattern()?,
-                }
-            } else if self.eat_word("FILTER")? {
-                match self.try_constraint()? {
-                    Some(e) => Elem::Filter(e),
-                    None => return self.unexpected("a constraint after FILTER"),
-                }
-            } else if self.eat_word("BIND")? {
-                self.expect("(")?;
-                let e = self.expression()?;
-                self.expect_word("AS")?;
-                let vat = self.start;
-                let v = self.var()?;
-                self.expect(")")?;
-                Elem::Bind(e, v, vat)
-            } else if self.eat_word("VALUES")? {
-                Elem::Values(self.data_block()?)
-            } else {
-                return self.err_at(
-                    at,
-                    format!(
-                        "unexpected {} in a group graph pattern",
-                        describe(&self.tok)
-                    ),
-                );
-            };
-            // A new basic graph pattern starts after any element but a filter.
-            if !matches!(elem, Elem::Filter(_)) {
-                self.scope = self.new_scope();
-            }
-            elems.push(elem);
-            self.eat(".")?;
+    /// Reads one element of a group graph pattern (and the `.` after it).
+    fn element(&mut self, out: &mut Vec<Elem>) -> Result<()> {
+        if self.starts_triples() {
+            let mut triples = Vec::new();
+            self.triples_block(&mut triples, true)?;
+            out.push(Elem::Triples(triples));
+            return Ok(());
         }
-        Ok(Group::Elems(elems))
+        let elem = if self.is("{") {
+            self.union()?
+        } else if self.eat_word("OPTIONAL")? {
+            Elem::Optional(self.group_graph_pattern()?)
+        } else if self.eat_word("MINUS")? {
+            Elem::Minus(self.group_graph_pattern()?)
+        } else if self.is_word("GRAPH") || self.is_word("SERVICE") {
+            self.graph_or_service()?
+        } else if self.eat_word("FILTER")? {
+            match self.try_constraint()? {
+                Some(e) => Elem::Filter(e),
+                None => return self.unexpected("a constraint after FILTER"),
+            }
+        } else {
+            self.assignment()?
+        };
+        // A new basic graph pattern starts after any element but a filter.
+        if !matches!(elem, Elem::Filter(_)) {
+            self.scope = self.new_scope();
+        }
+        out.push(elem);
+        self.eat(".")?;
+        Ok(())
+    }
+
+    /// `{ A } UNION { B } ...` (or a single nested group).
+    fn union(&mut self) -> Result<Elem> {
+        let mut groups = vec![self.group_graph_pattern()?];
+        while self.eat_word("UNION")? {
+            if !self.is("{") {
+                return self.unexpected("'{' after UNION");
+            }
+            groups.push(self.group_graph_pattern()?);
+        }
+        Ok(Elem::Union(groups))
+    }
+
+    fn graph_or_service(&mut self) -> Result<Elem> {
+        let graph = self.is_word("GRAPH");
+        self.advance()?;
+        let silent = !graph && self.eat_word("SILENT")?;
+        let name = self.var_or_iri()?;
+        let group = self.group_graph_pattern()?;
+        Ok(if graph {
+            Elem::Graph(name, group)
+        } else {
+            Elem::Service {
+                silent,
+                name,
+                group,
+            }
+        })
+    }
+
+    /// `BIND` or `VALUES`.
+    fn assignment(&mut self) -> Result<Elem> {
+        if self.eat_word("BIND")? {
+            self.expect("(")?;
+            let e = self.expression()?;
+            self.expect_word("AS")?;
+            let at = self.start;
+            let v = self.var()?;
+            self.expect(")")?;
+            return Ok(Elem::Bind(e, v, at));
+        }
+        if self.eat_word("VALUES")? {
+            return Ok(Elem::Values(self.data_block()?));
+        }
+        self.err_at(
+            self.start,
+            format!(
+                "unexpected {} in a group graph pattern",
+                describe(&self.tok)
+            ),
+        )
     }
 
     fn starts_triples(&self) -> bool {
@@ -1457,45 +1527,57 @@ impl<'a> Parser<'a> {
     /// `Collection` or `BlankNodePropertyList` (or their path forms); returns the node.
     fn triples_node(&mut self, out: &mut Vec<TriplePattern>, paths: bool) -> Result<TermPat> {
         let at = self.start;
-        if self.eat("[")? {
+        if self.is("[") {
+            self.open("[")?;
             let node = self.blank(at, None)?;
             self.property_list_not_empty(node.clone(), out, paths)?;
-            self.expect("]")?;
+            self.close("]")?;
             return Ok(node);
         }
-        if self.eat("(")? {
+        if self.is("(") {
+            self.open("(")?;
             let mut items = Vec::new();
             while !self.is(")") {
                 items.push(self.graph_node(out, paths)?);
             }
-            self.advance()?;
-            if items.is_empty() {
-                return Ok(TermPat::Term(Term::iri_unchecked(RDF_NIL.into())));
-            }
-            let first = Iri::unchecked(RDF_FIRST.into());
-            let rest = Iri::unchecked(RDF_REST.into());
-            let nodes: Vec<TermPat> = (0..items.len())
-                .map(|_| self.blank(at, None))
-                .collect::<Result<_>>()?;
-            for (i, item) in items.into_iter().enumerate() {
-                out.push(TriplePattern {
-                    subject: nodes[i].clone(),
-                    predicate: Pred::Path(Path::Iri(first.clone())),
-                    object: item,
-                });
-                let next = nodes
-                    .get(i + 1)
-                    .cloned()
-                    .unwrap_or_else(|| TermPat::Term(Term::iri_unchecked(RDF_NIL.into())));
-                out.push(TriplePattern {
-                    subject: nodes[i].clone(),
-                    predicate: Pred::Path(Path::Iri(rest.clone())),
-                    object: next,
-                });
-            }
-            return Ok(nodes[0].clone());
+            self.close(")")?;
+            return self.collection(at, items, out);
         }
         self.unexpected("a subject")
+    }
+
+    /// The triples of the list `items` that starts at `at`; returns its first node.
+    fn collection(
+        &mut self,
+        at: usize,
+        items: Vec<TermPat>,
+        out: &mut Vec<TriplePattern>,
+    ) -> Result<TermPat> {
+        if items.is_empty() {
+            return Ok(TermPat::Term(Term::iri_unchecked(RDF_NIL.into())));
+        }
+        let first = Iri::unchecked(RDF_FIRST.into());
+        let rest = Iri::unchecked(RDF_REST.into());
+        let nodes: Vec<TermPat> = (0..items.len())
+            .map(|_| self.blank(at, None))
+            .collect::<Result<_>>()?;
+        for (i, item) in items.into_iter().enumerate() {
+            out.push(TriplePattern {
+                subject: nodes[i].clone(),
+                predicate: Pred::Path(Path::Iri(first.clone())),
+                object: item,
+            });
+            let next = nodes
+                .get(i + 1)
+                .cloned()
+                .unwrap_or_else(|| TermPat::Term(Term::iri_unchecked(RDF_NIL.into())));
+            out.push(TriplePattern {
+                subject: nodes[i].clone(),
+                predicate: Pred::Path(Path::Iri(rest.clone())),
+                object: next,
+            });
+        }
+        Ok(nodes[0].clone())
     }
 
     fn graph_node(&mut self, out: &mut Vec<TriplePattern>, paths: bool) -> Result<TermPat> {
@@ -1572,26 +1654,36 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `PathEltOrInverse`: a primary path with an optional `^` before and one of `?`, `*` and
+    /// `+` after it.
     fn path_elt_or_inverse(&mut self) -> Result<Path> {
-        if self.eat("^")? {
-            return Ok(Path::Inverse(Box::new(self.path_elt()?)));
-        }
-        self.path_elt()
-    }
-
-    fn path_elt(&mut self) -> Result<Path> {
-        let primary = self.path_primary()?;
-        Ok(if self.eat("?")? {
-            Path::ZeroOrOne(Box::new(primary))
-        } else if self.eat("*")? {
-            Path::ZeroOrMore(Box::new(primary))
-        } else if self.eat("+")? {
-            Path::OneOrMore(Box::new(primary))
+        let inverse = self.eat("^")?;
+        let mut path = if self.is("(") {
+            self.open("(")?;
+            let p = self.path_alternative()?;
+            self.close(")")?;
+            p
         } else {
-            primary
+            self.path_primary()?
+        };
+        for (p, closure) in [
+            ("?", Path::ZeroOrOne as fn(Box<Path>) -> Path),
+            ("*", Path::ZeroOrMore),
+            ("+", Path::OneOrMore),
+        ] {
+            if self.eat(p)? {
+                path = closure(Box::new(path));
+                break;
+            }
+        }
+        Ok(if inverse {
+            Path::Inverse(Box::new(path))
+        } else {
+            path
         })
     }
 
+    /// A predicate or a negated property set.
     fn path_primary(&mut self) -> Result<Path> {
         if matches!(&self.tok, Tok::Word(w) if w == "a") {
             self.advance()?;
@@ -1600,29 +1692,24 @@ impl<'a> Parser<'a> {
         if let Some(i) = self.try_iri()? {
             return Ok(Path::Iri(i));
         }
-        if self.eat("!")? {
-            let mut set = Vec::new();
-            if self.eat("(")? {
-                if !self.is(")") {
-                    set.push(self.path_one_in_set()?);
-                    while self.eat("|")? {
-                        set.push(self.path_one_in_set()?);
-                    }
-                }
-                self.expect(")")?;
-            } else if self.tok == Tok::Nil {
-                self.advance()?;
-            } else {
-                set.push(self.path_one_in_set()?);
-            }
-            return Ok(Path::Negated(set));
+        if !self.eat("!")? {
+            return self.unexpected("a property path");
         }
+        let mut set = Vec::new();
         if self.eat("(")? {
-            let p = self.path_alternative()?;
+            if !self.is(")") {
+                set.push(self.path_one_in_set()?);
+                while self.eat("|")? {
+                    set.push(self.path_one_in_set()?);
+                }
+            }
             self.expect(")")?;
-            return Ok(p);
+        } else if self.tok == Tok::Nil {
+            self.advance()?;
+        } else {
+            set.push(self.path_one_in_set()?);
         }
-        self.unexpected("a property path")
+        Ok(Path::Negated(set))
     }
 
     fn path_one_in_set(&mut self) -> Result<(Iri, bool)> {
@@ -1873,124 +1960,84 @@ impl<'a> Parser<'a> {
         if self.is("(") {
             return self.bracketted().map(Some);
         }
-        self.try_builtin_or_function()
+        self.try_call()
     }
 
     fn bracketted(&mut self) -> Result<Expr> {
-        self.expect("(")?;
+        self.open("(")?;
         let e = self.expression()?;
-        self.expect(")")?;
+        self.close(")")?;
         Ok(e)
     }
 
     /// A built-in call, an aggregate, `EXISTS`, or a function call `iri(args)`.
-    fn try_builtin_or_function(&mut self) -> Result<Option<Expr>> {
-        if matches!(self.tok, Tok::Iri(_) | Tok::PName(..)) {
-            let at = self.start;
-            let iri = self.iri()?;
+    fn try_call(&mut self) -> Result<Option<Expr>> {
+        let at = self.start;
+        let Some(callee) = self.callee()? else {
+            return Ok(None);
+        };
+        Ok(Some(match callee {
+            Callee::Function(iri) => Expr::Function(iri, self.arg_list(true)?),
+            Callee::Aggregate(func) => self.aggregate(func)?,
+            Callee::Bound(v) => Expr::Bound(v),
+            Callee::Exists(not) => Expr::Exists(Box::new(self.group_graph_pattern()?), not),
+            Callee::Builtin(name) => {
+                let args = self.arg_list(false)?;
+                self.builtin(at, &name, args)?
+            }
+        }))
+    }
+
+    /// What a call calls: its name, up to the arguments.
+    fn callee(&mut self) -> Result<Option<Callee>> {
+        let at = self.start;
+        if let Some(iri) = self.try_iri()? {
             if !(self.is("(") || self.tok == Tok::Nil) {
                 return self.err_at(at, "expected a function call");
             }
-            let args = self.arg_list(true)?;
-            return Ok(Some(Expr::Function(iri, args)));
+            return Ok(Some(Callee::Function(iri)));
         }
         let Tok::Word(w) = &self.tok else {
             return Ok(None);
         };
         let w = w.clone();
-        let at = self.start;
-        let upper = w.to_ascii_uppercase();
-        if let Some(func) = match upper.as_str() {
-            "COUNT" => Some(AggFunc::Count),
-            "SUM" => Some(AggFunc::Sum),
-            "MIN" => Some(AggFunc::Min),
-            "MAX" => Some(AggFunc::Max),
-            "AVG" => Some(AggFunc::Avg),
-            "SAMPLE" => Some(AggFunc::Sample),
-            "GROUP_CONCAT" => Some(AggFunc::GroupConcat),
-            _ => None,
-        } {
-            if !self.aggregates {
-                return self.err_at(
-                    at,
-                    format!("{w} is only allowed in SELECT, HAVING and ORDER BY"),
-                );
-            }
-            self.advance()?;
-            self.expect("(")?;
-            let distinct = self.eat_word("DISTINCT")?;
-            let was = std::mem::replace(&mut self.aggregates, false);
-            let result = (|| -> Result<Aggregate> {
-                if func == AggFunc::Count && self.eat("*")? {
-                    self.expect(")")?;
-                    return Ok(Aggregate {
-                        func,
-                        distinct,
-                        expr: None,
-                        separator: None,
-                    });
-                }
-                let e = self.expression()?;
-                let mut separator = None;
-                if func == AggFunc::GroupConcat && self.eat(";")? {
-                    self.expect_word("SEPARATOR")?;
-                    self.expect("=")?;
-                    let Tok::Str(s) = self.tok.clone() else {
-                        return self.unexpected("a string");
-                    };
-                    self.advance()?;
-                    separator = Some(s);
-                }
+        let callee = match w.to_ascii_uppercase().as_str() {
+            "COUNT" => Callee::Aggregate(AggFunc::Count),
+            "SUM" => Callee::Aggregate(AggFunc::Sum),
+            "MIN" => Callee::Aggregate(AggFunc::Min),
+            "MAX" => Callee::Aggregate(AggFunc::Max),
+            "AVG" => Callee::Aggregate(AggFunc::Avg),
+            "SAMPLE" => Callee::Aggregate(AggFunc::Sample),
+            "GROUP_CONCAT" => Callee::Aggregate(AggFunc::GroupConcat),
+            "BOUND" => {
+                self.advance()?;
+                self.expect("(")?;
+                let v = self.var()?;
                 self.expect(")")?;
-                Ok(Aggregate {
-                    func,
-                    distinct,
-                    expr: Some(e),
-                    separator,
-                })
-            })();
-            self.aggregates = was;
-            return Ok(Some(Expr::Aggregate(Box::new(result?))));
-        }
-        if upper == "BOUND" {
-            self.advance()?;
-            self.expect("(")?;
-            let v = self.var()?;
-            self.expect(")")?;
-            return Ok(Some(Expr::Bound(v)));
-        }
-        if upper == "EXISTS" {
-            self.advance()?;
-            let g = self.group_graph_pattern()?;
-            return Ok(Some(Expr::Exists(Box::new(g), false)));
-        }
-        if upper == "NOT" {
-            self.advance()?;
-            self.expect_word("EXISTS")?;
-            let g = self.group_graph_pattern()?;
-            return Ok(Some(Expr::Exists(Box::new(g), true)));
-        }
-        let Some((b, min, max)) = Builtin::lookup(&w) else {
-            return Ok(None);
-        };
-        self.advance()?;
-        let args = match b {
-            Builtin::Concat | Builtin::Coalesce => self.arg_list(false)?,
-            _ => {
-                if self.tok == Tok::Nil {
-                    self.advance()?;
-                    Vec::new()
-                } else {
-                    self.expect("(")?;
-                    let mut args = vec![self.expression()?];
-                    while self.eat(",")? {
-                        args.push(self.expression()?);
-                    }
-                    self.expect(")")?;
-                    args
-                }
+                return Ok(Some(Callee::Bound(v)));
             }
+            "EXISTS" => Callee::Exists(false),
+            "NOT" => {
+                self.advance()?;
+                self.expect_word("EXISTS")?;
+                return Ok(Some(Callee::Exists(true)));
+            }
+            _ if Builtin::lookup(&w).is_some() => Callee::Builtin(w.clone()),
+            _ => return Ok(None),
         };
+        if matches!(callee, Callee::Aggregate(_)) && !self.aggregates {
+            return self.err_at(
+                at,
+                format!("{w} is only allowed in SELECT, HAVING and ORDER BY"),
+            );
+        }
+        self.advance()?;
+        Ok(Some(callee))
+    }
+
+    /// The call of the built-in function `name` with `args`, which must be as many as it takes.
+    fn builtin(&self, at: usize, name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let (b, min, max) = Builtin::lookup(name).expect("a built-in function");
         if args.len() < min || max.is_some_and(|m| args.len() > m) {
             let expected = match max {
                 Some(m) if m == min => format!("{min}"),
@@ -1999,10 +2046,49 @@ impl<'a> Parser<'a> {
             };
             return self.err_at(
                 at,
-                format!("{w} takes {expected} arguments, not {}", args.len()),
+                format!("{name} takes {expected} arguments, not {}", args.len()),
             );
         }
-        Ok(Some(Expr::Builtin(b, args)))
+        Ok(Expr::Builtin(b, args))
+    }
+
+    /// The arguments of an aggregate.
+    fn aggregate(&mut self, func: AggFunc) -> Result<Expr> {
+        self.open("(")?;
+        let distinct = self.eat_word("DISTINCT")?;
+        let was = std::mem::replace(&mut self.aggregates, false);
+        let expr = if func == AggFunc::Count && self.eat("*")? {
+            None
+        } else {
+            Some(self.expression()?)
+        };
+        let separator = if func == AggFunc::GroupConcat {
+            self.separator()?
+        } else {
+            None
+        };
+        self.close(")")?;
+        self.aggregates = was;
+        Ok(Expr::Aggregate(Box::new(Aggregate {
+            func,
+            distinct,
+            expr,
+            separator,
+        })))
+    }
+
+    /// `; SEPARATOR = "string"`, if present.
+    fn separator(&mut self) -> Result<Option<String>> {
+        if !self.eat(";")? {
+            return Ok(None);
+        }
+        self.expect_word("SEPARATOR")?;
+        self.expect("=")?;
+        let Tok::Str(s) = self.tok.clone() else {
+            return self.unexpected("a string");
+        };
+        self.advance()?;
+        Ok(Some(s))
     }
 
     /// `ArgList` (with `DISTINCT` refused outside aggregates) or `ExpressionList`.
@@ -2011,160 +2097,230 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(Vec::new());
         }
-        self.expect("(")?;
+        self.open("(")?;
         if function && self.is_word("DISTINCT") {
             return self.err_at(self.start, "DISTINCT is only allowed in aggregates");
         }
-        let mut args = vec![self.expression()?];
-        while self.eat(",")? {
+        let mut args = Vec::new();
+        loop {
             args.push(self.expression()?);
+            if !self.eat(",")? {
+                break;
+            }
         }
-        self.expect(")")?;
+        self.close(")")?;
         Ok(args)
     }
 
+    /// `Expression`, by the precedence of its operators: `||`, `&&`, one comparison or `IN`, `+`
+    /// and `-`, `*` and `/`. Operators wait on a stack of their own for a weaker one, so only
+    /// brackets and arguments recurse.
     pub(crate) fn expression(&mut self) -> Result<Expr> {
-        let mut e = self.and_expression()?;
-        while self.eat("||")? {
-            let r = self.and_expression()?;
-            e = Expr::Or(Box::new(e), Box::new(r));
-        }
-        Ok(e)
-    }
-
-    fn and_expression(&mut self) -> Result<Expr> {
-        let mut e = self.relational()?;
-        while self.eat("&&")? {
-            let r = self.relational()?;
-            e = Expr::And(Box::new(e), Box::new(r));
-        }
-        Ok(e)
-    }
-
-    fn relational(&mut self) -> Result<Expr> {
-        let left = self.additive()?;
-        for (p, op) in [
-            ("=", CmpOp::Eq),
-            ("!=", CmpOp::Ne),
-            ("<", CmpOp::Lt),
-            (">", CmpOp::Gt),
-            ("<=", CmpOp::Le),
-            (">=", CmpOp::Ge),
-        ] {
-            if self.eat(p)? {
-                let right = self.additive()?;
-                return Ok(Expr::Cmp(op, Box::new(left), Box::new(right)));
-            }
-        }
-        if self.eat_word("IN")? {
-            let list = self.arg_list(false)?;
-            return Ok(Expr::In(Box::new(left), list, false));
-        }
-        if self.is_word("NOT") {
-            self.advance()?;
-            self.expect_word("IN")?;
-            let list = self.arg_list(false)?;
-            return Ok(Expr::In(Box::new(left), list, true));
-        }
-        Ok(left)
-    }
-
-    fn additive(&mut self) -> Result<Expr> {
-        let mut e = self.multiplicative()?;
-        loop {
-            if self.eat("+")? {
-                let r = self.multiplicative()?;
-                e = Expr::Arith(ArithOp::Add, Box::new(e), Box::new(r));
-            } else if self.eat("-")? {
-                let r = self.multiplicative()?;
-                e = Expr::Arith(ArithOp::Sub, Box::new(e), Box::new(r));
-            } else if let Tok::Number(dt, lexical) = &self.tok
-                && lexical.starts_with(['+', '-'])
+        let mut operands = vec![self.operand()?];
+        let mut operators: Vec<Infix> = Vec::new();
+        // The comparison in the current operand of `&&`: there is one at most (`a = b = c` is an
+        // error), and the list of `IN` ends the operand.
+        let mut comparison = None;
+        while let Some(op) = self.infix() {
+            let precedence = op.precedence();
+            if precedence < COMPARISON {
+                comparison = None;
+            } else if matches!(comparison, Some(Infix::In))
+                || precedence == COMPARISON && comparison.is_some()
             {
-                // `?x +1`: a signed number continues the sum.
-                let (dt, lexical) = (*dt, lexical.clone());
-                self.advance()?;
-                let negative = lexical.starts_with('-');
-                let magnitude =
-                    Term::Literal(Literal::typed(&lexical[1..], dt).expect("XSD datatype"));
-                let mut r = Expr::Term(magnitude);
-                loop {
-                    if self.eat("*")? {
-                        let u = self.unary()?;
-                        r = Expr::Arith(ArithOp::Mul, Box::new(r), Box::new(u));
-                    } else if self.eat("/")? {
-                        let u = self.unary()?;
-                        r = Expr::Arith(ArithOp::Div, Box::new(r), Box::new(u));
-                    } else {
-                        break;
-                    }
+                break;
+            }
+            if precedence == COMPARISON {
+                comparison = Some(op);
+            }
+            while operators
+                .last()
+                .is_some_and(|top| top.precedence() >= precedence)
+            {
+                combine(&mut operands, operators.pop());
+            }
+            match op {
+                Infix::In => {
+                    let list = self.in_list()?;
+                    let left = Box::new(operands.pop().expect("an operand"));
+                    operands.push(Expr::In(left, list.0, list.1));
                 }
-                let op = if negative { ArithOp::Sub } else { ArithOp::Add };
-                e = Expr::Arith(op, Box::new(e), Box::new(r));
-            } else {
-                return Ok(e);
+                op => {
+                    operators.push(op);
+                    let right = self.right_operand()?;
+                    operands.push(right);
+                }
             }
         }
+        while !operators.is_empty() {
+            combine(&mut operands, operators.pop());
+        }
+        Ok(operands.pop().expect("an operand"))
     }
 
-    fn multiplicative(&mut self) -> Result<Expr> {
-        let mut e = self.unary()?;
-        loop {
-            if self.eat("*")? {
-                let r = self.unary()?;
-                e = Expr::Arith(ArithOp::Mul, Box::new(e), Box::new(r));
-            } else if self.eat("/")? {
-                let r = self.unary()?;
-                e = Expr::Arith(ArithOp::Div, Box::new(e), Box::new(r));
-            } else {
-                return Ok(e);
-            }
-        }
+    /// The infix operator at the current token, if there is one.
+    fn infix(&self) -> Option<Infix> {
+        Some(match &self.tok {
+            Tok::P("||") => Infix::Or,
+            Tok::P("&&") => Infix::And,
+            Tok::P("=") => Infix::Cmp(CmpOp::Eq),
+            Tok::P("!=") => Infix::Cmp(CmpOp::Ne),
+            Tok::P("<") => Infix::Cmp(CmpOp::Lt),
+            Tok::P(">") => Infix::Cmp(CmpOp::Gt),
+            Tok::P("<=") => Infix::Cmp(CmpOp::Le),
+            Tok::P(">=") => Infix::Cmp(CmpOp::Ge),
+            Tok::P("+") => Infix::Arith(ArithOp::Add),
+            Tok::P("-") => Infix::Arith(ArithOp::Sub),
+            Tok::P("*") => Infix::Arith(ArithOp::Mul),
+            Tok::P("/") => Infix::Arith(ArithOp::Div),
+            // `?x +1`: the sign of a number continues a sum.
+            Tok::Number(_, n) if n.starts_with('+') => Infix::Arith(ArithOp::Add),
+            Tok::Number(_, n) if n.starts_with('-') => Infix::Arith(ArithOp::Sub),
+            Tok::Word(_) if self.is_word("IN") || self.is_word("NOT") => Infix::In,
+            _ => return None,
+        })
     }
 
-    fn unary(&mut self) -> Result<Expr> {
-        if self.eat("!")? {
-            return Ok(Expr::Not(Box::new(self.primary()?)));
-        }
-        if self.eat("+")? {
-            return Ok(Expr::Plus(Box::new(self.primary()?)));
-        }
-        if self.eat("-")? {
-            return Ok(Expr::Neg(Box::new(self.primary()?)));
-        }
-        self.primary()
+    /// `IN ( ... )` or `NOT IN ( ... )`: the list and whether it is negated.
+    fn in_list(&mut self) -> Result<(Vec<Expr>, bool)> {
+        let negated = self.eat_word("NOT")?;
+        self.expect_word("IN")?;
+        Ok((self.arg_list(false)?, negated))
     }
 
+    /// The operand after the infix operator at the current token.
+    fn right_operand(&mut self) -> Result<Expr> {
+        if let Tok::Number(dt, lexical) = &self.tok {
+            let magnitude = Literal::typed(&lexical[1..], dt).expect("XSD datatype");
+            self.advance()?;
+            return Ok(Expr::Term(Term::Literal(magnitude)));
+        }
+        self.advance()?;
+        self.operand()
+    }
+
+    /// `UnaryExpression`: a primary expression with an optional `!`, `+` or `-`.
+    fn operand(&mut self) -> Result<Expr> {
+        let prefix = ["!", "+", "-"].into_iter().find(|p| self.is(p));
+        if prefix.is_some() {
+            self.advance()?;
+        }
+        let e = if self.is("(") {
+            self.open("(")?;
+            let e = self.expression()?;
+            self.close(")")?;
+            e
+        } else {
+            self.primary()?
+        };
+        Ok(match prefix {
+            Some("!") => Expr::Not(Box::new(e)),
+            Some("+") => Expr::Plus(Box::new(e)),
+            Some(_) => Expr::Neg(Box::new(e)),
+            None => e,
+        })
+    }
+
+    /// A primary expression without brackets around it.
     fn primary(&mut self) -> Result<Expr> {
-        if self.is("(") {
-            return self.bracketted();
+        if let Some(e) = self.atom()? {
+            return Ok(e);
         }
+        match self.try_call()? {
+            Some(e) => Ok(e),
+            None => self.unexpected("an expression"),
+        }
+    }
+
+    /// A variable, a literal or an IRI that no arguments follow.
+    fn atom(&mut self) -> Result<Option<Expr>> {
         if let Some(v) = self.var_token()? {
-            return Ok(Expr::Var(v));
+            return Ok(Some(Expr::Var(v)));
         }
         if matches!(self.tok, Tok::Iri(_) | Tok::PName(..)) {
+            // Look past the IRI: with arguments it is a call.
+            let before = (self.pos, self.start, self.tok.clone());
             let iri = self.iri()?;
             if self.is("(") || self.tok == Tok::Nil {
-                let args = self.arg_list(true)?;
-                return Ok(Expr::Function(iri, args));
+                (self.pos, self.start, self.tok) = before;
+                return Ok(None);
             }
-            return Ok(Expr::Term(Term::Iri(iri)));
+            return Ok(Some(Expr::Term(Term::Iri(iri))));
         }
         if let Tok::Str(s) = &self.tok {
             let s = s.clone();
-            return self.rdf_literal(s).map(Expr::Term);
+            return self.rdf_literal(s).map(|t| Some(Expr::Term(t)));
         }
         if let Some(t) = self.number_term()? {
-            return Ok(Expr::Term(t));
+            return Ok(Some(Expr::Term(t)));
         }
-        if let Some(t) = self.boolean_term()? {
-            return Ok(Expr::Term(t));
-        }
-        if let Some(e) = self.try_builtin_or_function()? {
-            return Ok(e);
-        }
-        self.unexpected("an expression")
+        Ok(self.boolean_term()?.map(Expr::Term))
     }
+}
+
+/// What a call calls.
+enum Callee {
+    Function(Iri),
+    Aggregate(AggFunc),
+    /// `BOUND(?v)`, read completely.
+    Bound(Var),
+    /// `EXISTS` or `NOT EXISTS` (`true`).
+    Exists(bool),
+    /// A built-in function, by the name the query wrote.
+    Builtin(String),
+}
+
+/// An infix operator of an expression.
+#[derive(Clone, Copy)]
+enum Infix {
+    Or,
+    And,
+    Cmp(CmpOp),
+    /// `IN` or `NOT IN`.
+    In,
+    Arith(ArithOp),
+}
+
+/// The precedence of comparisons, which do not chain.
+const COMPARISON: u8 = 2;
+
+impl Infix {
+    fn precedence(self) -> u8 {
+        match self {
+            Infix::Or => 0,
+            Infix::And => 1,
+            Infix::Cmp(_) | Infix::In => COMPARISON,
+            Infix::Arith(ArithOp::Add | ArithOp::Sub) => 3,
+            Infix::Arith(ArithOp::Mul | ArithOp::Div) => 4,
+        }
+    }
+}
+
+/// Replaces the last two operands by the expression that `op` makes of them, which continues
+/// the chain of the left one if it is one of the same operators.
+fn combine(operands: &mut Vec<Expr>, op: Option<Infix>) {
+    let right = operands.pop().expect("a right operand");
+    let left = operands.pop().expect("a left operand");
+    let sum = |op: ArithOp| matches!(op, ArithOp::Add | ArithOp::Sub);
+    operands.push(match (op.expect("an operator"), left) {
+        (Infix::Or, Expr::Or(mut args)) => {
+            args.push(right);
+            Expr::Or(args)
+        }
+        (Infix::Or, left) => Expr::Or(vec![left, right]),
+        (Infix::And, Expr::And(mut args)) => {
+            args.push(right);
+            Expr::And(args)
+        }
+        (Infix::And, left) => Expr::And(vec![left, right]),
+        (Infix::Arith(op), Expr::Arith(first, mut rest)) if sum(rest[0].0) == sum(op) => {
+            rest.push((op, right));
+            Expr::Arith(first, rest)
+        }
+        (Infix::Arith(op), left) => Expr::Arith(Box::new(left), vec![(op, right)]),
+        (Infix::Cmp(op), left) => Expr::Cmp(op, Box::new(left), Box::new(right)),
+        (Infix::In, _) => unreachable!("IN takes a list"),
+    });
 }
 
 fn template_triple(t: TriplePattern) -> TemplateTriple {
@@ -2236,7 +2392,10 @@ mod tests {
         else {
             panic!()
         };
-        assert!(matches!(p[0].expr, Some(Expr::Arith(ArithOp::Sub, _, _))));
+        let Some(Expr::Arith(_, rest)) = &p[0].expr else {
+            panic!()
+        };
+        assert!(matches!(rest[..], [(ArithOp::Sub, Expr::Term(_))]));
     }
 
     #[test]
@@ -2265,7 +2424,7 @@ mod tests {
 
     #[test]
     fn updates_parse() {
-        let (ops, _) = parse_update(
+        let ops = parse_update(
             "PREFIX : <http://ex/> INSERT DATA { :a :b :c . GRAPH :g { :x :y _:z } } ; \
              DELETE { ?s ?p ?o } INSERT { ?s ?p [ :q 1 ] } USING :g WHERE { ?s ?p ?o } ; \
              CLEAR SILENT GRAPH :g ; DROP ALL ; COPY DEFAULT TO :h ; MOVE GRAPH :h TO DEFAULT",
@@ -2282,7 +2441,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(parse_update("", None).unwrap().0.is_empty());
+        assert!(parse_update("", None).unwrap().is_empty());
         assert!(parse_update("CLEAR ALL ;", None).is_ok());
         assert!(parse_update("CLEAR ALL ;;", None).is_err());
     }

@@ -2,52 +2,73 @@
 //!
 //! A request is a sequence of operations; each one reads the workspace as the operations before
 //! it left it. The whole request runs in one transaction of the workspace: if any operation
-//! fails, nothing changes. Changes of triples without blank nodes and annotations are applied
-//! to the parallel edges they touch (adding and removing nodes as they gain their first or
-//! lose their last triple). Changes that involve blank nodes or annotations re-derive the
-//! mapping of the whole workspace (stable blank node labels, folded annotations), exactly as if
-//! the resulting dataset were loaded with `rdf::load_into`, and apply the difference.
+//! fails, nothing changes. An operation comes down to the quads it deletes and those it inserts
+//! afterwards; [`change`] writes them into the workspace.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::algebra::{Op, TPos, TTriple, Translator};
 use super::ast::{
-    DatasetClause, Elem, GraphTarget, Group, QuadPattern, TermPat, TransferKind, UpdateOp,
+    DatasetClause, Elem, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind,
+    UpdateOp,
 };
-use super::eval::{Dataset, Eval, Row, Settings};
+use super::change::{change, new_label};
+use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store, Tid};
-use crate::attrs::Value;
+use super::unbox;
 use crate::error::{Error, Result};
 use crate::graph::Graph;
-use crate::multi::decode_record;
-use crate::rdf::mapping::{edge_key, require_rdf_graph};
-use crate::rdf::{Iri, Quad, Term, Triple};
+use crate::rdf::mapping::require_rdf_graph;
+use crate::rdf::{Iri, Quad, Term};
 
-/// What an update request changed: quads (triples in a graph) removed and added, net of
-/// quads that were deleted and inserted again.
+/// What an update request changed: the quads (triples in a graph) that each operation removed
+/// from the dataset and added to it, summed over the operations. A quad that one operation
+/// deletes and inserts again is neither removed nor added.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpdateStats {
     /// Operations executed.
     pub operations: usize,
-    /// Quads removed from the dataset.
+    /// Quads that an operation removed.
     pub deleted: usize,
-    /// Quads added to the dataset.
+    /// Quads that an operation added.
     pub inserted: usize,
 }
 
-pub(crate) fn run(graph: &mut Graph, ops: &[UpdateOp], settings: &Settings) -> Result<UpdateStats> {
+/// Runs the operations. The base IRI of `settings` is that of the operations without their own.
+pub(crate) fn run(
+    graph: &mut Graph,
+    ops: &[Operation],
+    settings: &Settings,
+) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let mut stats = UpdateStats::default();
     graph.transaction(|g| {
-        let mut fresh = 0u64;
-        for op in ops {
-            apply(g, op, settings, &mut fresh, &mut stats)?;
+        let mut names = Names {
+            blanks: 0,
+            random: Random::new(settings.seed),
+        };
+        for Operation { op, base } in ops {
+            let settings = Settings {
+                base: base.clone().or_else(|| settings.base.clone()),
+                update: true,
+                ..settings.clone()
+            };
+            let mut store = Store::of_graph(g);
+            let (deleted, inserted) = effect(&mut store, op, &settings, &mut names)?;
+            change(g, &store, &deleted, &inserted, &mut stats)?;
             stats.operations += 1;
         }
         Ok(())
     })?;
     Ok(stats)
+}
+
+/// What the operations of one request make up, each going on where the one before it stopped.
+struct Names {
+    /// The template blank nodes labelled so far.
+    blanks: u64,
+    random: Random,
 }
 
 fn not_found(what: &str) -> Error {
@@ -56,40 +77,26 @@ fn not_found(what: &str) -> Error {
     ))
 }
 
-fn apply(
-    g: &mut Graph,
+/// The quads that an operation deletes from the data of `store`, and those it inserts then,
+/// without duplicates.
+fn effect(
+    store: &mut Store,
     op: &UpdateOp,
     settings: &Settings,
-    fresh: &mut u64,
-    stats: &mut UpdateStats,
-) -> Result<()> {
+    names: &mut Names,
+) -> Result<(Vec<Quad>, Vec<Quad>)> {
+    let selection = |graph: &Option<Iri>| match graph {
+        Some(name) => GraphSel::Named(name.as_arc().clone()),
+        None => GraphSel::Default,
+    };
+    let mut deleted = Vec::new();
+    let mut inserted = Vec::new();
     match op {
-        UpdateOp::InsertData(quads) => {
-            let store = Store::of_graph(g);
-            let mut blanks = HashMap::new();
-            let mut out = Vec::new();
-            for q in quads {
-                if let Some(quad) = ground_quad(&store, q, None, &mut blanks, fresh)? {
-                    out.push(quad);
-                }
-            }
-            change(g, &[], &out, stats)
-        }
-        UpdateOp::DeleteData(quads) => {
-            let store = Store::of_graph(g);
-            let mut blanks = HashMap::new();
-            let mut out = Vec::new();
-            for q in quads {
-                if let Some(quad) = ground_quad(&store, q, None, &mut blanks, fresh)? {
-                    out.push(quad);
-                }
-            }
-            change(g, &out, &[], stats)
-        }
+        UpdateOp::InsertData(quads) => inserted = ground_quads(quads, &mut names.blanks)?,
+        UpdateOp::DeleteData(quads) => deleted = ground_quads(quads, &mut names.blanks)?,
         UpdateOp::DeleteWhere(quads) => {
             let pattern = quads_pattern(quads);
-            let deleted = modify(g, None, quads, &[], None, &pattern, settings, fresh)?.0;
-            change(g, &deleted, &[], stats)
+            deleted = modify(store, None, quads, &[], None, &pattern, settings, names)?.0;
         }
         UpdateOp::Modify {
             with,
@@ -98,108 +105,91 @@ fn apply(
             using,
             pattern,
         } => {
-            let (d, i) = modify(
-                g,
+            return modify(
+                store,
                 with.as_ref(),
                 delete,
                 insert,
                 using.as_ref(),
                 pattern,
                 settings,
-                fresh,
-            )?;
-            change(g, &d, &i, stats)
+                names,
+            );
         }
         UpdateOp::Load {
             silent,
             source,
             into,
         } => {
-            if *silent {
-                Ok(())
-            } else {
+            if !*silent {
                 let target = into
                     .as_ref()
                     .map_or("the default graph".into(), |g| format!("<{}>", g.as_str()));
-                Err(Error::InvalidArgument(format!(
+                return Err(Error::InvalidArgument(format!(
                     "LOAD <{}> into {target} is not supported: Chronograph does not fetch \
                      documents (add it with rdf::append_into)",
                     source.as_str()
-                )))
+                )));
             }
         }
         UpdateOp::Clear { silent, target } | UpdateOp::Drop { silent, target } => {
-            let quads = dataset_quads(g)?;
-            let doomed: Vec<Quad> = match target {
-                GraphTarget::Default => quads.into_iter().filter(|q| q.graph.is_none()).collect(),
-                GraphTarget::AllNamed => quads.into_iter().filter(|q| q.graph.is_some()).collect(),
-                GraphTarget::All => quads,
-                GraphTarget::Named(name) => {
-                    let gt = Term::Iri(name.clone());
-                    let doomed: Vec<Quad> = quads
-                        .into_iter()
-                        .filter(|q| q.graph.as_ref() == Some(&gt))
-                        .collect();
-                    if doomed.is_empty() && !*silent {
-                        return Err(not_found(&format!("the graph <{}>", name.as_str())));
-                    }
-                    doomed
-                }
+            let named = |store: &Store| store.named_graphs().into_iter().map(GraphSel::Named);
+            let graphs: Vec<GraphSel> = match target {
+                GraphTarget::Default => vec![GraphSel::Default],
+                GraphTarget::AllNamed => named(store).collect(),
+                GraphTarget::All => [GraphSel::Default]
+                    .into_iter()
+                    .chain(named(store))
+                    .collect(),
+                GraphTarget::Named(name) => vec![GraphSel::Named(name.as_arc().clone())],
             };
-            change(g, &doomed, &[], stats)
+            deleted = quads_of(store, &graphs)?;
+            if let GraphTarget::Named(name) = target
+                && deleted.is_empty()
+                && !*silent
+            {
+                return Err(not_found(&format!("the graph <{}>", name.as_str())));
+            }
         }
         UpdateOp::Create { silent, graph } => {
-            let gt = Term::Iri(graph.clone());
-            let exists = dataset_quads(g)?
-                .iter()
-                .any(|q| q.graph.as_ref() == Some(&gt));
-            if exists && !*silent {
+            if store.named_graphs().contains(graph.as_arc()) && !*silent {
                 return Err(Error::InvalidArgument(format!(
                     "the graph <{}> already exists",
                     graph.as_str()
                 )));
             }
             // An empty graph has no representation: creating one changes nothing.
-            Ok(())
         }
+        UpdateOp::Transfer { from, to, .. } if from == to => {}
         UpdateOp::Transfer {
             kind,
             silent,
             from,
             to,
         } => {
-            if from == to {
-                return Ok(());
-            }
-            let quads = dataset_quads(g)?;
-            let name = |i: &Option<Iri>| i.as_ref().map(|i| Term::Iri(i.clone()));
-            let (src, dst) = (name(from), name(to));
-            let source: Vec<&Quad> = quads.iter().filter(|q| q.graph == src).collect();
+            let source = quads_of(store, &[selection(from)])?;
             if source.is_empty()
                 && let Some(f) = from
             {
                 if *silent {
-                    return Ok(());
+                    return Ok((deleted, inserted));
                 }
                 return Err(not_found(&format!("the graph <{}>", f.as_str())));
             }
-            let mut deleted: Vec<Quad> = Vec::new();
             if *kind != TransferKind::Add {
-                deleted.extend(quads.iter().filter(|q| q.graph == dst).cloned());
+                deleted = quads_of(store, &[selection(to)])?;
             }
+            let graph = to.as_ref().map(|name| Term::Iri(name.clone()));
+            inserted.extend(source.iter().map(|q| Quad {
+                graph: graph.clone(),
+                ..q.clone()
+            }));
             if *kind == TransferKind::Move {
-                deleted.extend(source.iter().map(|q| (*q).clone()));
+                deleted.extend(source);
             }
-            let inserted: Vec<Quad> = source
-                .iter()
-                .map(|q| Quad {
-                    graph: dst.clone(),
-                    ..(*q).clone()
-                })
-                .collect();
-            change(g, &deleted, &inserted, stats)
         }
     }
+    Ok((deleted, inserted))
 }
 
 /// The group pattern of `DELETE WHERE`: its quads as triples and `GRAPH` blocks.
@@ -239,18 +229,17 @@ fn quads_pattern(quads: &[QuadPattern]) -> Group {
 /// Evaluates the pattern of `DELETE ... INSERT ... WHERE` and instantiates its templates.
 #[allow(clippy::too_many_arguments)]
 fn modify(
-    g: &Graph,
+    store: &mut Store,
     with: Option<&Iri>,
     delete: &[QuadPattern],
     insert: &[QuadPattern],
     using: Option<&DatasetClause>,
     pattern: &Group,
     settings: &Settings,
-    fresh: &mut u64,
+    names: &mut Names,
 ) -> Result<(Vec<Quad>, Vec<Quad>)> {
-    let mut store = Store::of_graph(g);
-    let mut t = Translator::new(&mut store);
-    let op: Op = t.group(pattern)?;
+    let mut t = Translator::new(store);
+    let op: Op = t.group(pattern).map_err(unbox)?;
     let compile = |qs: &[QuadPattern], t: &mut Translator<'_>| -> Vec<TTriple> {
         qs.iter()
             .map(|q| TTriple {
@@ -265,10 +254,7 @@ fn modify(
     let ins = compile(insert, &mut t);
     let slots = t.names.len();
     let dataset = match using {
-        Some(u) => Dataset {
-            default: union(&u.default),
-            named: Some(u.named.iter().map(|i| i.as_arc().clone()).collect()),
-        },
+        Some(clause) => Dataset::of_clause(clause),
         None => Dataset {
             default: match with {
                 Some(w) => GraphSel::Named(w.as_arc().clone()),
@@ -277,63 +263,54 @@ fn modify(
             named: None,
         },
     };
-    let mut ev = Eval::new(&mut store, slots, dataset, settings.clone());
-    let rows = ev.eval(&op)?;
-    let deleted = instantiate(&mut ev, &rows, &del, with, fresh, false)?;
-    let inserted = instantiate(&mut ev, &rows, &ins, with, fresh, true)?;
+    let Names { blanks, random } = names;
+    let mut ev = Eval::new(store, slots, dataset, settings.clone(), random);
+    let rows = ev.eval(&op).map_err(unbox)?;
+    let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
+    let inserted = instantiate(&mut ev, &rows, &ins, with, blanks, true)?;
     Ok((deleted, inserted))
 }
 
-pub(crate) fn union(graphs: &[Iri]) -> GraphSel {
-    match graphs {
-        [one] => GraphSel::Named(one.as_arc().clone()),
-        many => GraphSel::Union(many.iter().map(|i| i.as_arc().clone()).collect()),
-    }
-}
-
-/// A fresh blank node label for the workspace (before the mapping relabels it).
-fn fresh_label(store: &Store, fresh: &mut u64) -> Arc<str> {
-    loop {
-        *fresh += 1;
-        let label = format!("u{fresh}");
-        if !store.uses_label(&label) {
-            return label.into();
-        }
-    }
-}
-
-/// The quad of `INSERT DATA` / `DELETE DATA` (template blank nodes become fresh ones).
-fn ground_quad(
-    store: &Store,
-    q: &QuadPattern,
-    with: Option<&Iri>,
-    blanks: &mut HashMap<Arc<str>, Term>,
-    fresh: &mut u64,
-) -> Result<Option<Quad>> {
+/// The quads of `INSERT DATA` or `DELETE DATA`, each once. Their blank nodes are new ones.
+fn ground_quads(quads: &[QuadPattern], fresh: &mut u64) -> Result<Vec<Quad>> {
+    let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
     let mut term = |p: &TermPat| -> Option<Term> {
         match p {
             TermPat::Term(t) => Some(t.clone()),
-            TermPat::Blank(b) => Some(
-                blanks
-                    .entry(b.clone())
-                    .or_insert_with(|| Term::blank_unchecked(fresh_label(store, fresh)))
-                    .clone(),
-            ),
+            TermPat::Blank(b) => Some(blank(&mut blanks, b, fresh)),
             TermPat::Var(_) => None,
         }
     };
-    let (Some(s), Some(p), Some(o)) = (
-        term(&q.triple.subject),
-        term(&q.triple.predicate),
-        term(&q.triple.object),
-    ) else {
-        return Ok(None);
-    };
-    let graph = match &q.graph {
-        Some(x) => Some(term(x).ok_or_else(|| Error::InvalidArgument("graph".into()))?),
-        None => with.map(|w| Term::Iri(w.clone())),
-    };
-    Ok(make_quad(s, p, o, graph))
+    let mut out = Vec::with_capacity(quads.len());
+    let mut seen: HashSet<Quad> = HashSet::with_capacity(quads.len());
+    for q in quads {
+        let (Some(s), Some(p), Some(o)) = (
+            term(&q.triple.subject),
+            term(&q.triple.predicate),
+            term(&q.triple.object),
+        ) else {
+            continue;
+        };
+        let graph = match &q.graph {
+            Some(x) => Some(term(x).ok_or_else(|| Error::InvalidArgument("graph".into()))?),
+            None => None,
+        };
+        if let Some(q) = make_quad(s, p, o, graph)
+            && seen.insert(q.clone())
+        {
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
+/// The new blank node for the label `b` of a template.
+fn blank(blanks: &mut HashMap<Arc<str>, Term>, b: &Arc<str>, fresh: &mut u64) -> Term {
+    let term = blanks.entry(b.clone()).or_insert_with(|| {
+        *fresh += 1;
+        Term::blank_unchecked(new_label("new", *fresh))
+    });
+    term.clone()
 }
 
 /// A quad if the terms can form one (resource subject, IRI predicate, resource graph name).
@@ -371,12 +348,7 @@ fn instantiate(
                             None
                         }
                     }
-                    TPos::Blank(b) if blanks_allowed => Some(
-                        blanks
-                            .entry(b.clone())
-                            .or_insert_with(|| Term::blank_unchecked(fresh_label(ev.store, fresh)))
-                            .clone(),
-                    ),
+                    TPos::Blank(b) if blanks_allowed => Some(blank(&mut blanks, b, fresh)),
                     TPos::Blank(_) => None,
                 })
             };
@@ -401,231 +373,31 @@ fn instantiate(
     Ok(out)
 }
 
-/// Every quad of the workspace's dataset (annotations unfolded, as `rdf::serialize` writes
-/// them).
-fn dataset_quads(g: &Graph) -> Result<Vec<Quad>> {
-    let mut store = Store::of_graph(g);
-    let mut graphs: Vec<GraphSel> = vec![GraphSel::Default];
-    graphs.extend(store.named_graphs().into_iter().map(GraphSel::Named));
-    let mut ids: Vec<(Tid, Tid, Tid, Option<Arc<str>>)> = Vec::new();
-    for sel in &graphs {
-        let name = match sel {
-            GraphSel::Named(n) => Some(n.clone()),
+/// The quads of some graphs, with the triples that attributes stand for, as `rdf::serialize`
+/// writes them.
+fn quads_of(store: &mut Store, graphs: &[GraphSel]) -> Result<Vec<Quad>> {
+    let mut out = Vec::new();
+    for sel in graphs {
+        let graph = match sel {
+            GraphSel::Named(name) => Some(Term::from_node_id(name)?),
             _ => None,
         };
+        let mut found: Vec<(Tid, Tid, Tid)> = Vec::new();
         store.match_quads(None, None, None, sel, &mut |_, s, p, o| {
-            ids.push((s, p, o, name.clone()));
+            found.push((s, p, o));
             Ok(())
         })?;
-    }
-    let mut out = Vec::with_capacity(ids.len());
-    for (s, p, o, graph) in ids {
-        let Term::Iri(p) = store.term(p)? else {
-            return Err(Error::InvalidArgument("a predicate is not an IRI".into()));
-        };
-        let graph = graph.map(|n| Term::from_node_id(&n)).transpose()?;
-        out.push(Quad {
-            subject: store.term(s)?,
-            predicate: p,
-            object: store.term(o)?,
-            graph,
-        });
+        for (s, p, o) in found {
+            let Term::Iri(p) = store.term(p)? else {
+                return Err(Error::InvalidArgument("a predicate is not an IRI".into()));
+            };
+            out.push(Quad {
+                subject: store.term(s)?,
+                predicate: p,
+                object: store.term(o)?,
+                graph: graph.clone(),
+            });
+        }
     }
     Ok(out)
-}
-
-fn has_blank(t: &Term) -> bool {
-    match t {
-        Term::BlankNode(_) => true,
-        Term::Triple(tr) => has_blank(tr.subject()) || has_blank(tr.object()),
-        _ => false,
-    }
-}
-
-fn quad_has_blank(q: &Quad) -> bool {
-    has_blank(&q.subject) || has_blank(&q.object) || q.graph.as_ref().is_some_and(has_blank)
-}
-
-/// Deletes `deleted`, then inserts `inserted`.
-fn change(
-    g: &mut Graph,
-    deleted: &[Quad],
-    inserted: &[Quad],
-    stats: &mut UpdateStats,
-) -> Result<()> {
-    if deleted.is_empty() && inserted.is_empty() {
-        return Ok(());
-    }
-    if simple_change(g, deleted, inserted)? {
-        return direct(g, deleted, inserted, stats);
-    }
-    remap(g, deleted, inserted, stats)
-}
-
-fn node_id(t: &Term) -> String {
-    t.to_node_id()
-}
-
-fn key_of(q: &Quad) -> String {
-    let graph = q.graph.as_ref().map(node_id);
-    edge_key(q.predicate.as_str(), graph.as_deref())
-}
-
-/// Whether the change can be applied edge by edge: no blank node anywhere, no deleted triple
-/// with an annotation, and no inserted triple that something reifies (its annotation would
-/// fold).
-fn simple_change(g: &Graph, deleted: &[Quad], inserted: &[Quad]) -> Result<bool> {
-    if deleted.iter().chain(inserted).any(quad_has_blank) {
-        return Ok(false);
-    }
-    for q in deleted {
-        let (s, o) = (node_id(&q.subject), node_id(&q.object));
-        if let Ok(attrs) = g.edge_attrs(&s, &o)
-            && let Some(rec) = attrs.get(key_of(q).as_str())
-            && decode_record(rec).is_some_and(|(_, a)| !a.is_empty())
-        {
-            return Ok(false);
-        }
-    }
-    for q in inserted {
-        let triple = Term::from(Triple::unchecked(
-            q.subject.clone(),
-            q.predicate.clone(),
-            q.object.clone(),
-        ));
-        if g.has_node(&triple.to_node_id()) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Applies a change of ground, unannotated triples to the parallel edges it touches.
-fn direct(
-    g: &mut Graph,
-    deleted: &[Quad],
-    inserted: &[Quad],
-    stats: &mut UpdateStats,
-) -> Result<()> {
-    // Net effect per (subject, object, key): `Some(true)` present afterwards.
-    let mut target: HashMap<(String, String, String), bool> = HashMap::new();
-    let mut order: Vec<(String, String, String)> = Vec::new();
-    for (qs, present) in [(deleted, false), (inserted, true)] {
-        for q in qs {
-            let k = (node_id(&q.subject), node_id(&q.object), key_of(q));
-            if target.insert(k.clone(), present).is_none() {
-                order.push(k);
-            }
-        }
-    }
-    let exists = |g: &Graph, (s, o, key): &(String, String, String)| -> bool {
-        g.edge_attrs(s, o)
-            .map(|a| a.contains_key(key.as_str()))
-            .unwrap_or(false)
-    };
-    let mut removals: Vec<(String, String, String)> = Vec::new();
-    let mut additions: Vec<(String, String, String)> = Vec::new();
-    for k in order {
-        let want = target[&k];
-        let have = exists(g, &k);
-        if want && !have {
-            additions.push(k);
-        } else if !want && have {
-            removals.push(k);
-        }
-    }
-    if removals.is_empty() && additions.is_empty() {
-        return Ok(());
-    }
-    stats.deleted += removals.len();
-    stats.inserted += additions.len();
-    g.unlocked(|g| {
-        // Removals: records, then edges without records, then nodes without edges.
-        let mut emptied: Vec<(String, String)> = Vec::new();
-        let mut by_pair: HashMap<(String, String), usize> = HashMap::new();
-        for (s, o, key) in &removals {
-            *by_pair.entry((s.clone(), o.clone())).or_default() += 1;
-            let _ = key;
-        }
-        g.remove_edge_attrs(
-            removals
-                .iter()
-                .map(|(s, o, k)| (s.as_str(), o.as_str(), k.as_str())),
-        )?;
-        let mut pairs: Vec<&(String, String)> = by_pair.keys().collect();
-        pairs.sort();
-        for (s, o) in pairs {
-            if g.edge_attrs(s, o).map(|a| a.is_empty()).unwrap_or(true) {
-                emptied.push((s.clone(), o.clone()));
-            }
-        }
-        g.remove_edges(emptied.iter().map(|(s, o)| (s.as_str(), o.as_str())))?;
-        let mut touched: Vec<&str> = emptied
-            .iter()
-            .flat_map(|(s, o)| [s.as_str(), o.as_str()])
-            .collect();
-        touched.sort_unstable();
-        touched.dedup();
-        let isolated: Vec<&str> = touched
-            .into_iter()
-            .filter(|n| {
-                g.find(n)
-                    .is_some_and(|h| g.state.out(h).is_empty() && g.state.inc(h).is_empty())
-            })
-            .collect();
-        g.remove_nodes(isolated.iter().copied())?;
-        // Additions: nodes, edges, records.
-        let mut new_nodes: Vec<&str> = Vec::new();
-        let mut new_edges: Vec<(&str, &str)> = Vec::new();
-        let mut seen_nodes: HashSet<&str> = HashSet::new();
-        let mut seen_edges: HashSet<(&str, &str)> = HashSet::new();
-        for (s, o, _) in &additions {
-            for n in [s.as_str(), o.as_str()] {
-                if !g.has_node(n) && seen_nodes.insert(n) {
-                    new_nodes.push(n);
-                }
-            }
-        }
-        g.add_nodes(new_nodes.iter().copied())?;
-        for (s, o, _) in &additions {
-            let pair = (s.as_str(), o.as_str());
-            if !g.has_edge(s, o) && seen_edges.insert(pair) {
-                new_edges.push(pair);
-            }
-        }
-        g.add_edges(new_edges.iter().map(|&(s, o)| (s, o, 1)))?;
-        let plain = crate::multi::record(1, Arc::new(crate::attrs::Attrs::new()));
-        let records: Vec<(&str, &str, Arc<str>, Value)> = additions
-            .iter()
-            .map(|(s, o, k)| (s.as_str(), o.as_str(), Arc::from(k.as_str()), plain.clone()))
-            .collect();
-        g.set_edge_attrs(records)?;
-        // A projected edge's weight is its cheapest record (1); an edge that existed already
-        // keeps weight 1 because RDF records all have weight 1.
-        Ok(())
-    })
-}
-
-/// Applies a change by re-deriving the RDF mapping of the whole resulting dataset.
-fn remap(
-    g: &mut Graph,
-    deleted: &[Quad],
-    inserted: &[Quad],
-    stats: &mut UpdateStats,
-) -> Result<()> {
-    let quads = dataset_quads(g)?;
-    let mut set: HashSet<Quad> = quads.into_iter().collect();
-    for q in deleted {
-        if set.remove(q) {
-            stats.deleted += 1;
-        }
-    }
-    for q in inserted {
-        if set.insert(q.clone()) {
-            stats.inserted += 1;
-        }
-    }
-    let dataset = crate::rdf::Dataset::from_quads(set);
-    let content = crate::rdf::content_of(dataset, None)?;
-    crate::rdf::mapping::replace_content(g, &content)
 }

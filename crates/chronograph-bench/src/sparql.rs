@@ -5,7 +5,7 @@
 //! snapshot, a selective join on values, a grouped aggregate, annotations read as reifier
 //! triples) and property paths (`+`, `*` over two predicates, a sequence, inverse steps) run
 //! `--rep` times each on one snapshot after a first, cold query that builds the snapshot's index
-//! of edge keys (timed apart). Two updates run on fresh branches. Each query's result size is
+//! of edge keys (timed apart). The updates run on fresh branches. Each query's result size is
 //! recorded, and checked against an independent count where one is cheap.
 
 use std::time::Instant;
@@ -78,19 +78,28 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const UPDATES: &[(&str, &str)] = &[
+/// `(name, update that runs before without being timed, update)`.
+const UPDATES: &[(&str, &str, &str)] = &[
     (
         "DELETE/INSERT values of a class",
+        "",
         "DELETE { ?e ex:value ?v } INSERT { ?e ex:value ?w } \
          WHERE { ?e a ex:Class7 ; ex:value ?v BIND(?v + 1 AS ?w) }",
     ),
     (
         "INSERT DATA of 1,000 triples",
+        "",
         "", // generated below
     ),
     (
-        "INSERT blank nodes for a class (re-derives the mapping)",
+        "INSERT blank nodes for a class",
+        "",
         "INSERT { ?e ex:note [ ex:text \"checked\" ] } WHERE { ?e a ex:Class7 }",
+    ),
+    (
+        "INSERT DATA of a blank node, not the first of the workspace",
+        "INSERT DATA { [] ex:text \"first\" }",
+        "INSERT DATA { [] ex:text \"second\" }",
     ),
 ];
 
@@ -189,7 +198,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
         format!("INSERT DATA {{ {triples} }}")
     };
     let mut updates = Vec::new();
-    for &(name, text) in UPDATES {
+    for &(name, before, text) in UPDATES {
         let text = if text.is_empty() {
             insert_data.as_str()
         } else {
@@ -199,13 +208,17 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
         let mut stats = None;
         for _ in 0..reps {
             let mut g = s.branch();
+            let mut run = |text: &str| {
+                sparql::update(
+                    &mut g,
+                    &format!("{PROLOGUE}{text}"),
+                    &UpdateOptions::default(),
+                )
+                .map_err(|e| e.to_string())
+            };
+            run(before)?;
             let t = Instant::now();
-            let st = sparql::update(
-                &mut g,
-                &format!("{PROLOGUE}{text}"),
-                &UpdateOptions::default(),
-            )
-            .map_err(|e| e.to_string())?;
+            let st = run(text)?;
             times.push(seconds(t));
             stats = Some(st);
         }
@@ -253,6 +266,7 @@ mod tests {
         assert_eq!(doc["updates"][0]["deleted"], 3);
         assert_eq!(doc["updates"][1]["inserted"], 1000);
         assert_eq!(doc["updates"][2]["inserted"], 6);
+        assert_eq!(doc["updates"][3]["inserted"], 1);
         assert!(main(vec!["--rep".into(), "0".into()]).is_err());
     }
 }

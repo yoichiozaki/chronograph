@@ -21,6 +21,9 @@
 //! Without `ORDER BY` the order of solutions is still deterministic: it depends only on the
 //! query, its options and the content of the snapshot.
 //!
+//! Queries and updates may come from anywhere: a text that nests more than 128 levels is a
+//! syntax error, and what it repeats without nesting costs no stack, however long it is.
+//!
 //! ```
 //! use chronograph_core::rdf::{self, Format, ParseOptions};
 //! use chronograph_core::sparql::{self, QueryOptions};
@@ -52,12 +55,14 @@
 
 mod algebra;
 mod ast;
+mod change;
 mod eval;
 mod expr;
 mod formats;
 mod hash;
 mod numeric;
 mod parser;
+pub(crate) mod places;
 mod regex;
 mod results;
 pub(crate) mod store;
@@ -72,11 +77,21 @@ use crate::rdf::mapping::require_rdf_graph;
 use crate::rdf::{Literal, Term, Triple, xsd};
 
 use algebra::{Output, TPos};
-use eval::{Dataset, Eval, Row, Settings};
+use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub use results::{QueryResult, Solutions};
 pub use update::UpdateStats;
+
+/// The result of the functions that recurse along the nesting of a query: the error is behind a
+/// pointer, which keeps their stack frames small.
+type Boxed<T> = Result<T, Box<Error>>;
+
+/// For `map_err` on a [`Boxed`] result.
+#[allow(clippy::boxed_local)]
+fn unbox(e: Box<Error>) -> Error {
+    *e
+}
 
 /// Options of [`query`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,11 +114,12 @@ pub struct QueryOptions {
 /// Options of [`update`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateOptions {
-    /// The base IRI of relative IRIs.
+    /// The base IRI of relative IRIs and of `IRI()`, for the operations before the first `BASE`
+    /// of the request (a `BASE` holds until the next one).
     pub base: Option<String>,
     /// The value of `NOW()` (see [`QueryOptions::now`]).
     pub now: Option<String>,
-    /// The seed of `RAND()`, `UUID()` and `STRUUID()`.
+    /// The seed of `RAND()`, `UUID()` and `STRUUID()`: one sequence for the whole request.
     pub seed: u64,
     /// The most solutions any step may hold (see [`QueryOptions::max_solutions`]).
     pub max_solutions: Option<u64>,
@@ -134,6 +150,7 @@ fn settings(
         seed,
         base: base.clone(),
         max_solutions: max,
+        update: false,
     })
 }
 
@@ -153,12 +170,16 @@ fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Re
     let base = q.base.clone().or_else(|| options.base.clone());
     let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
     let mut bindings = Vec::with_capacity(options.bindings.len());
+    let mut names = HashSet::with_capacity(options.bindings.len());
     for (name, term) in &options.bindings {
         let name = name.strip_prefix(['?', '$']).unwrap_or(name);
         if name.is_empty() || name.starts_with("_:") {
             return Err(Error::InvalidArgument(format!(
                 "{name:?} is not a variable name"
             )));
+        }
+        if !names.insert(name) {
+            return Err(Error::InvalidArgument(format!("?{name} is bound twice")));
         }
         bindings.push((Arc::<str>::from(name), term.clone()));
     }
@@ -183,7 +204,7 @@ impl Query {
     pub fn parse(text: &str, base: Option<&str>) -> Result<Query> {
         let ast = parser::parse_query(text, base)?;
         let mut store = Store::of_snapshot(&empty_snapshot());
-        algebra::compile_with(algebra::Translator::new(&mut store), &ast)?;
+        algebra::compile_with(algebra::Translator::new(&mut store), &ast).map_err(unbox)?;
         Ok(Query { ast })
     }
 
@@ -197,51 +218,34 @@ impl Query {
 /// A parsed and checked update request.
 #[derive(Clone, Debug)]
 pub struct Update {
-    ops: Vec<ast::UpdateOp>,
-    base: Option<String>,
+    ops: Vec<ast::Operation>,
 }
 
 impl Update {
     /// Parses `text` and checks its graph patterns, like [`Query::parse`].
     pub fn parse(text: &str, base: Option<&str>) -> Result<Update> {
-        let (ops, base) = parser::parse_update(text, base)?;
+        let ops = parser::parse_update(text, base)?;
         let mut store = Store::of_snapshot(&empty_snapshot());
-        for op in &ops {
-            if let ast::UpdateOp::Modify { pattern, .. } = op {
-                algebra::Translator::new(&mut store).group(pattern)?;
+        for operation in &ops {
+            if let ast::UpdateOp::Modify { pattern, .. } = &operation.op {
+                algebra::Translator::new(&mut store)
+                    .group(pattern)
+                    .map_err(unbox)?;
             }
         }
-        Ok(Update { ops, base })
+        Ok(Update { ops })
     }
 
     /// Runs the request on `graph` (as [`update`]).
     pub fn run(&self, graph: &mut Graph, options: &UpdateOptions) -> Result<UpdateStats> {
         require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let base = self.base.clone().or_else(|| options.base.clone());
-        let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
+        let settings = settings(
+            &options.base,
+            &options.now,
+            options.seed,
+            options.max_solutions,
+        )?;
         update::run(graph, &self.ops, &settings)
-    }
-}
-
-fn dataset_of(spec: Option<&algebra::DatasetSpec>) -> Dataset {
-    match spec {
-        None => Dataset {
-            default: GraphSel::Default,
-            named: None,
-        },
-        Some(d) => {
-            let default = d.default.clone().unwrap_or_default();
-            let mut named = d.named.clone().unwrap_or_default();
-            let mut seen = HashSet::new();
-            named.retain(|n| seen.insert(n.clone()));
-            Dataset {
-                default: match default.as_slice() {
-                    [one] => GraphSel::Named(one.clone()),
-                    _ => GraphSel::Union(default),
-                },
-                named: Some(named),
-            }
-        }
     }
 }
 
@@ -254,11 +258,18 @@ fn run_query(
     let plan = {
         let mut t = algebra::Translator::new(store);
         t.set_initial(bindings);
-        algebra::compile_with(t, q)?
+        algebra::compile_with(t, q).map_err(unbox)?
     };
-    let dataset = dataset_of(plan.dataset.as_ref());
-    let mut ev = Eval::new(store, plan.slots, dataset, settings);
-    let rows = ev.eval(&plan.op)?;
+    let dataset = match &q.dataset {
+        Some(clause) => Dataset::of_clause(clause),
+        None => Dataset {
+            default: GraphSel::Default,
+            named: None,
+        },
+    };
+    let mut random = Random::new(settings.seed);
+    let mut ev = Eval::new(store, plan.slots, dataset, settings, &mut random);
+    let rows = ev.eval(&plan.op).map_err(unbox)?;
     match &plan.output {
         Output::Select(columns) => {
             let mut out = Vec::with_capacity(rows.len());
@@ -282,6 +293,16 @@ fn run_query(
         Output::Ask => Ok(QueryResult::Boolean(!rows.is_empty())),
         Output::Construct(template) => Ok(QueryResult::Graph(construct(&mut ev, &rows, template)?)),
         Output::Describe(targets) => Ok(QueryResult::Graph(describe(&mut ev, &rows, targets)?)),
+    }
+}
+
+/// A triple of a result graph, `None` if its subject is not an IRI or a blank node or its
+/// predicate not an IRI. Any term can be its object: a triple is not a term, so it does not
+/// count as a level of nesting.
+fn asserted(s: Term, p: Term, o: Term) -> Option<Triple> {
+    match p {
+        Term::Iri(p) if s.is_resource() => Some(Triple::unchecked(s, p, o)),
+        _ => None,
     }
 }
 
@@ -321,11 +342,9 @@ fn construct(
             else {
                 continue;
             };
-            let Term::Iri(p) = p else { continue };
-            let Ok(triple) = Triple::new(s, p, o) else {
-                continue;
-            };
-            if seen.insert(triple.clone()) {
+            if let Some(triple) = asserted(s, p, o)
+                && seen.insert(triple.clone())
+            {
                 out.push(triple);
             }
         }
@@ -374,12 +393,11 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
             })?;
         for (s, p, o) in found {
             let (s, p, o) = (ev.store.term(s)?, ev.store.term(p)?, ev.store.term(o)?);
-            let Term::Iri(p) = p else { continue };
             if let Term::BlankNode(_) = &o {
                 let id = ev.store.intern(&o);
                 queue.push(id);
             }
-            if let Ok(triple) = Triple::new(s, p, o)
+            if let Some(triple) = asserted(s, p, o)
                 && seen.insert(triple.clone())
             {
                 out.push(triple);
@@ -396,6 +414,12 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
 /// would fetch a document), except with `SILENT`. Empty graphs are not represented, so
 /// `CREATE` changes nothing and `CLEAR` / `DROP` of a graph without triples is an error
 /// unless `SILENT`. Errors as for [`query`].
+///
+/// The triples of the workspace stay under the mapping of [`crate::rdf`]: blank nodes have the
+/// labels that loading the resulting dataset would give, and reifiers fold into annotations.
+/// Everything that RDF does not see stays as it is: weights, attributes of nodes, nodes without
+/// triples and edges whose key is no predicate. A blank node with such data, or connected to one
+/// that has some, keeps its label.
 pub fn update(graph: &mut Graph, text: &str, options: &UpdateOptions) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     Update::parse(text, options.base.as_deref())?.run(graph, options)

@@ -721,6 +721,68 @@ Versioned knowledge graphs, live queries and exact optimization
   without a token on an address that other machines can reach, unless `--allow-no-token` is given;
   the documentation says that pickles of a `RemoteRepository` contain its token (#442).
 
+### Fixed
+
+- **SPARQL texts cannot overflow the stack** ([docs](docs/sparql.md#queries)): queries and updates
+  that nest more than 128 levels are a `QuerySyntaxError` with the position instead of the end of
+  the process, and long chains (`1 + 1 + ...`, thousands of `OPTIONAL` blocks) cost no stack.
+- **SPARQL answers follow the Recommendation** in these cases, which two reviews found:
+  - `BNODE("x")` gives every solution its own blank node, also in aggregates, `GROUP BY` and
+    filters, and the same one in all expressions for one solution.
+  - `GROUP BY (?x + 1 AS ?k)` binds `?k` for the aggregates and the later keys (`SUM(?k)` was
+    unbound and `COUNT(?k)` zero).
+  - Names are checked: `AS ?x` is a `QuerySyntaxError` where `?x` is in scope in the pattern of a
+    grouped query, already projected, or assigned twice by `GROUP BY`, and so is a variable that
+    is not grouped in `HAVING`. Such queries gave empty results or two columns of one name.
+    `ORDER BY` samples a variable that is not grouped instead of ignoring it.
+  - `DESCRIBE *` describes the values of parameters, of a trailing `VALUES` and of
+    `GROUP BY (... AS ?k)` too: it stands for the same variables as `SELECT *`.
+  - `EXISTS` and `NOT EXISTS` give the values of the solution at hand to the variables of
+    subqueries too. A `SELECT` in the pattern ignored them, so the filter passed as soon as the
+    subquery had any solution.
+  - `<a> p* ?x` and `<a> p? ?x` match `<a>` itself also when `VALUES`, a parameter or another
+    pattern binds `?x`; the solution was lost if the graph does not have `<a>`. A sequence inside
+    `(p?/q?)+` does not match a term outside the graph to itself.
+  - A negated property set gives a pair of nodes once, however many predicates link it:
+    `?x !:p ?y` had one solution per triple, which inflated counts.
+  - Several `FROM` or `USING` graphs are merged as RDF defines it: a blank node that two of them
+    have becomes a different node for each. Patterns joined the graphs through it, and updates
+    inserted what followed from that.
+  - A dataset has each graph once and in name order: `USING NAMED :g USING NAMED :g` doubled the
+    solutions of an update, and with them the blank nodes it inserts. `FROM NAMED :none` does not
+    make a graph without triples exist.
+  - The order of solutions without `ORDER BY`, and what `LIMIT`, `SAMPLE` and `GROUP_CONCAT` take
+    from it, is the same for the first query on a snapshot and for later ones. The estimates that
+    order a join came from an index only if an earlier query had built it.
+  - `CONSTRUCT` and `DESCRIBE` keep triples whose object is a triple term nested 64 levels deep,
+    the deepest that RDF documents may have.
+  - `AVG` over a group in which the variable is never bound is 0, as over an empty one; it was
+    unbound.
+  - `xsd:float("1.00000005960464478")` is the same number as the literal of that text; the cast
+    went through `xsd:double` and rounded twice.
+  - `ROUND` of an `xsd:double` or `xsd:float` is the nearest whole number: it added a half first,
+    which changed odd integers above 2⁵² and rounded 0.49999999999999994 up, and it keeps the
+    sign of negative zero.
+  - `NaN` is not equal to itself (`?x = ?x`, `!=`, `IN`, `NOT IN`); `sameTerm` still holds.
+  - `COUNT(DISTINCT *)` counts distinct solutions; blank nodes of the pattern and the middle nodes
+    of `p/q` paths, which are not variables, do not tell solutions apart.
+- **SPARQL updates** ([docs](docs/sparql.md#updates)) had these defects:
+  - An update that inserted or deleted a blank node or an annotation wrote the whole workspace anew
+    from its triples: every weight became 1, and attributes of nodes, nodes without triples and edges
+    that are no triples were lost. An update now writes what it changes and leaves everything else
+    alone, and costs accordingly: 2,000 new blank nodes in 1,090,000 triples took 5.6 s and take
+    0.2 s.
+  - An update that added or deleted one of several triples between two nodes left the weight of their
+    edge as it was, although that is the smallest of its parallel edges, and `Snapshot.from_bytes`
+    refused the bytes of such a version. Replacing the last triple of a node with attributes removed
+    the attributes.
+  - `UpdateResult` counted a quad that an operation deletes and inserts again if the update
+    involved blank nodes or annotations. It has the net effect of each operation in every case.
+  - `UUID()`, `STRUUID()` and `RAND()` began the sequence of the seed again in every operation, so
+    identifiers minted by several operations of one request were the same.
+  - `IRI("x")` was resolved against the last `BASE` of the request; it uses the one in effect for
+    its own operation, like `<x>`.
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

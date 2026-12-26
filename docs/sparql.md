@@ -85,15 +85,24 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
 anything else is a `TypeError`. They form the initial
 solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
-`?x = 41.0` is true), and `SELECT *` includes it. `base` resolves relative IRIs (a `BASE` in
+`?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
 the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
 may hold: `LimitExceededError` beyond it, instead of exhausting memory on a runaway join.
 
 Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
-queries and for invalid ones (a `GROUP BY` query that projects a variable it neither groups by
-nor aggregates, a blank node label used in two basic graph patterns, ...); `GraphKindError` for
-a snapshot that is not a directed multigraph; `InvalidValueError` for unsupported features
-(below) and for data that is not RDF.
+queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is
+neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
+`?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
+basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
+`InvalidValueError` for unsupported features (below) and where a pattern reads data that is not RDF:
+an edge whose key is not a predicate IRI, a node ID that is not a term, an attribute that no literal
+can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
+pattern can ask for them: a query does not see them, and `rdf.serialize` refuses such a snapshot.
+
+No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
+lists, collections and blank node property lists nest at most 128 levels, all counted together;
+the first delimiter beyond that is a `QuerySyntaxError`. What a text repeats side by side (the
+operands of `||` or `+`, the elements of a group, the branches of a `UNION`) has no limit.
 
 Queries release the GIL; a snapshot is immutable, so threads can query it in parallel. The
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
@@ -123,8 +132,16 @@ with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not
 The default graph is the snapshot's triples without a graph name; the named graphs are the graph
 names of its [edge keys](rdf.md#the-mapping), and `GRAPH ?g` visits them in name order. `FROM`
 merges the named graphs it lists into the default graph of the query, and `FROM NAMED`
-restricts the named graphs. A graph exists while it holds a triple: the mapping has no empty
-graphs.
+restricts the named graphs. A graph that is listed twice counts once. A graph exists while it
+holds a triple: the mapping has no empty graphs, and `GRAPH :none {}` has no solution, also after
+`FROM NAMED :none`.
+
+Several `FROM` graphs are merged as RDF merges graphs: they do not share blank nodes. A blank node
+that two of them have, or that one of them shares with a graph of `FROM NAMED`, becomes a
+different node for each graph it comes from, with labels of its own in results (`_:b0-1`,
+`_:b0-2`), so a pattern does not join the graphs through it; `GRAPH :g { ... } GRAPH :h { ... }`
+on the snapshot's own graphs does. Other blank nodes keep their labels. `USING` in an update
+means the same.
 
 ### Annotations
 
@@ -138,17 +155,21 @@ such triples fold back into annotations when they become a snapshot.
 ### Order and determinism
 
 Without `ORDER BY` the order of solutions is still deterministic: it depends only on the query,
-its options and the content of the snapshot, not on its history, on the platform or on hash
-seeds, so two snapshots with the same content digest give the same rows in the same order.
+its options and the content of the snapshot, not on its history, on earlier queries, on the
+platform or on hash seeds, so two snapshots with the same content digest give the same rows in
+the same order.
 `ORDER BY` is stable, and orders terms of different kinds as: unbound, blank nodes, IRIs,
 numbers, booleans, date-times, dates, strings, language-tagged strings, other literals, triple
-terms. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and
+terms. In a grouped query it takes the `SAMPLE` of a variable that is not grouped. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`, `xsd:float` and
 `xsd:double` (NaN last), date-times on the time line.
 
 Nothing depends on the environment: `NOW()` is the `now` option (an `xsd:dateTime` lexical form
 or a `datetime`; without it `NOW()` is an error, because Chronograph never reads a clock),
-`RAND()`, `UUID()` and `STRUUID()` are reproducible sequences of `seed`, and `BNODE()` labels are
-counters checked against the snapshot.
+`RAND()`, `UUID()` and `STRUUID()` are reproducible sequences of `seed` (one for a whole update
+request), and `BNODE()` labels are
+counters checked against the snapshot. `BNODE("x")` is one blank node in all expressions for a
+solution (`BIND`, `FILTER`, `GROUP BY`, aggregates, `SELECT`, `ORDER BY`) and another one for every
+other solution; joining solutions makes new ones.
 
 ### Values
 
@@ -161,7 +182,10 @@ spaces are different (`"a" = 2` is false), while two different literals of an un
 ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the solution). Errors in
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
 leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
-`COALESCE` and `IF` absorb them as specified.
+`COALESCE` and `IF` absorb them as specified. `EXISTS` puts the values of the solution at hand in
+place of its variables in the whole pattern (section 18.6), also in subqueries and whether they
+project the variable or not; for a `MINUS` in the pattern they are constants, not variables that
+both sides share.
 
 ### Regular expressions
 
@@ -196,11 +220,14 @@ pattern is compiled once per query.
 
 `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an
 update request to a workspace (a directed multigraph) and returns an `UpdateResult` with the
-number of `operations` and the quads (triples in a graph) `deleted` and `inserted`. The request
-is all or nothing: if any operation fails, the workspace and its pending changes are unchanged.
+number of `operations` and the quads (triples in a graph) `deleted` and `inserted`: those that
+each operation removed from the dataset and added to it, summed over the operations. A quad that
+one operation deletes and inserts again counts as neither. The request is all or nothing: if any
+operation fails, the workspace and its pending changes are unchanged.
 Each operation sees the workspace as the operations before it left it, and within one
 `DELETE` / `INSERT ... WHERE` the `WHERE` clause is evaluated first, then every deletion is
-applied, then every insertion.
+applied, then every insertion. `BASE` and `PREFIX` hold for the operations after them, until they
+are declared again: `<x>` and `IRI("x")` in one operation are the same IRI.
 
 ```python
 g = v1.branch()
@@ -235,9 +262,46 @@ use [`rdf.append_into`](rdf.md#the-mapping).
 The workspace stays under the [RDF mapping](rdf.md#the-mapping): every blank node gets the
 label loading the resulting dataset would give it, so equal content has equal snapshots, and
 reifier triples fold into annotations (edge attributes) where they can. Templates with a blank
-node create a fresh one for each solution. Updates of ground triples without annotations edit
-the workspace directly; the others rebuild the RDF content of the workspace once per operation
-that needs it.
+node create a new one for each solution, with a label that nothing in the workspace uses, also not
+inside a triple term or as the name of a graph.
+
+An update changes what it says and nothing else. A workspace can hold more than RDF sees, and all of
+that stays as it is: weights, attributes of nodes, nodes without triples, and edges whose key is not
+a predicate IRI. In particular:
+
+- a triple keeps its weight as long as no update deletes it; a new triple is a parallel edge of
+  weight 1;
+- a node goes with its last triple unless it has attributes;
+- a blank node that has attributes, a weight on one of its triples or an edge that is no triple keeps
+  its label, and so do the blank nodes connected to it. No document gives such a structure, so there
+  is no label that loading would give. If it is a reifier, it stays a node;
+- a deleted triple leaves its annotation behind, as the triples of a reifier. If an attribute of it
+  has no literal form (a list), the update is an error.
+
+```python
+roads = cg.Graph(directed=True, multigraph=True)
+roads.add_nodes([EX + "a", EX + "b", EX + "unused"])
+roads.set_node_attr(EX + "a", "visits", 7)
+roads.add_parallel_edge(EX + "a", EX + "b", 42, key=EX + "road")
+before = roads.commit("roads")
+sparql.update(roads, f'INSERT DATA {{ [] <{EX}note> "checked" }}')
+after = roads.commit("a note")
+assert after.weight(EX + "a", EX + "b") == 42 and after.node_attrs(EX + "a") == {"visits": 7}
+change = cg.diff(before, after)
+assert len(change.added_nodes) == 2 and change.removed_nodes == []  # the blank node and "checked"
+```
+
+An operation costs what its `WHERE` clause reads, like a query, and what it changes: the triples, all
+triples of the blank nodes in them and of those connected to these, and the annotations of the
+triples. The size of the workspace does not matter, except for two indexes:
+
+- The index of edge keys, which a pattern needs whose subject is unbound, unless its object is an IRI
+  or a blank node, and which `CLEAR`, `DROP`, `CREATE`, `ADD`, `MOVE` and `COPY` need. A snapshot
+  keeps it for later queries, but every operation that needs it builds its own.
+- The index of the blank nodes inside triple terms and in the names of graphs, which an update needs
+  that involves a blank node or an annotation. The first such update reads every node ID and edge key.
+  The workspace, its versions and their branches keep the index, and later updates read only what has
+  changed.
 
 ## What is supported
 
@@ -288,11 +352,11 @@ repository (29 directories of `sparql/sparql11`) are vendored under
 `crates/chronograph-core/tests/data/w3c-sparql` with their license, and run by
 `crates/chronograph-core/tests/sparql_w3c.rs`: all 524 tests pass. They are 68 positive
 and 49 negative query syntax tests, 42 positive and 13 negative update syntax tests, 254 query
-evaluation tests (solutions compared as multisets up to blank node renaming, graphs by
-RDFC-1.0 isomorphism, order checked for `ORDER BY`), 94 update evaluation tests and 4 CSV
-results tests; the numbers of tests of every kind are pinned and were counted independently with
-rdflib. The result of every query evaluation test is also written as XML, JSON and TSV and read
-back.
+evaluation tests (the variables of a result, bound or not; solutions compared as multisets up to
+blank node renaming, in order for `ORDER BY`; graphs by RDFC-1.0 isomorphism), 94 update
+evaluation tests and 4 CSV results tests; the numbers of tests of every kind are pinned and were
+counted independently with rdflib. The result of every query evaluation test is also written as
+XML, JSON and TSV and read back.
 
 The entailment, federation, protocol and service description suites were not vendored. These are
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
@@ -304,13 +368,19 @@ paths, filters, expressions with `REGEX` and `REPLACE`, aggregates, named graphs
 generated datasets must give the same solutions as multisets (up to blank node renaming, numbers
 by value), the same booleans and isomorphic graphs, and 250 generated update requests must leave
 the same dataset. rdflib departs from the specification in more than a dozen places
-(multiplicities of joins and of `*` and `?` paths, the scope of variables in nested groups,
+(multiplicities of joins and of `*`, `?` and `!` paths, the scope of variables in nested groups,
 error handling of `&&`, `DELETE WHERE` and the order of deletions and insertions among others);
 the test module lists them, the generators avoid them, and a test pins each one, so that a fixed
-rdflib shows up. Rust tests check that results do not depend on the history of a snapshot, an
-update model (random ground updates against a reference set of quads, with the content digest of
-the result), blank nodes and annotations in updates, atomicity, the regular-expression functions
-and the results formats.
+rdflib shows up. The same module transcribes the definitions of property paths (section 18.4) and
+compares the multisets they give for 500 generated paths, alone, joined with bindings of their
+ends, in `OPTIONAL` and in `EXISTS`. The generated update requests run a second time on graphs with
+weights, attributes and isolated nodes, which must stay.
+
+Rust tests check that results do not depend on the history of a snapshot, atomicity, the
+regular-expression functions and the results formats, and updates against a model: random datasets
+with blank nodes (also in triple terms and as names of graphs), annotations and copies of the same
+structure, and random updates of them. The result must have the content digest of loading the dataset
+that a set of quads gives, and on graphs that hold more than RDF the same triples and all of the rest.
 
 ## Performance
 
@@ -319,5 +389,6 @@ take about 10 ms, a chain of three joins over every entity (200,000 solutions) 0
 closure from one node over the whole graph 0.57 s, and a ground update of 4,000 quads 38 ms. The
 first query that reads a predicate alone or creates blank nodes (whose labels must occur nowhere in
 the data) builds an index of the snapshot's edge keys (0.18 s here), which later queries on the
-same version reuse. An update that creates blank nodes re-derives the mapping of the whole
-workspace (5.6 s here). See [the measurements](performance.md#sparql-05).
+same version reuse. An update that creates 2,000 blank nodes took 0.2 s, most of it for the index
+of blank nodes that the workspace keeps from then on, and a later one that creates a single one
+0.1 ms. See [the measurements](performance.md#sparql-05).

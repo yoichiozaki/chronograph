@@ -173,6 +173,9 @@ pub(crate) struct GraphState {
     /// Edge attributes by the first handle of the canonical edge key; owners without any edge
     /// attributes have no entry.
     pub(crate) edge_attrs: PVec<Option<EdgeAttrBucket>>,
+    /// Which blank nodes occur other than as nodes, for the next SPARQL update that has to know. It
+    /// describes this version or an earlier one.
+    pub(crate) places: Option<Arc<crate::sparql::places::Places>>,
 }
 
 impl GraphState {

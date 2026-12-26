@@ -223,6 +223,11 @@ pub(crate) type Folded = Vec<(Quad, Option<Arc<Attrs>>)>;
 /// attributes are the literal values (see [`literal_to_value`]) keyed by
 /// [`iri_to_key`] of the predicates.
 pub(crate) fn fold(quads: Vec<Quad>) -> Folded {
+    fold_unless(quads, |_, _| false)
+}
+
+/// [`fold`], but the triples of a reifier stay triples if `keep(reifier, triple it annotates)`.
+pub(crate) fn fold_unless(quads: Vec<Quad>, keep: impl Fn(&Term, &Quad) -> bool) -> Folded {
     let mut elsewhere: HashSet<Arc<str>> = HashSet::new();
     let mut as_subject: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
     for (i, q) in quads.iter().enumerate() {
@@ -285,6 +290,9 @@ pub(crate) fn fold(quads: Vec<Quad>) -> Folded {
     for (at, mut list) in candidates {
         if list.len() == 1 {
             let (rows, attrs) = list.pop().expect("one candidate");
+            if keep(&quads[rows[0]].subject, &quads[at]) {
+                continue;
+            }
             for r in rows {
                 removed[r] = true;
             }
@@ -386,7 +394,7 @@ pub(crate) struct Content {
 }
 
 /// The record of a parallel edge of weight 1 without attributes, shared by all of them.
-fn plain_record() -> Value {
+pub(crate) fn plain_record() -> Value {
     static PLAIN: OnceLock<Value> = OnceLock::new();
     PLAIN
         .get_or_init(|| record(1, Arc::new(Attrs::new())))

@@ -268,17 +268,21 @@ pub(crate) struct Aggregate {
     pub(crate) separator: Option<String>,
 }
 
-/// An expression.
+/// An expression. A chain of operators is one node, however long it is, so the depth of the
+/// tree is bounded by the nesting of the text (see `parser::MAX_NESTING`).
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
     Var(Var),
     Term(Term),
-    Or(Box<Expr>, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
+    /// `a || b || ...`.
+    Or(Vec<Expr>),
+    /// `a && b && ...`.
+    And(Vec<Expr>),
     Not(Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     In(Box<Expr>, Vec<Expr>, bool),
-    Arith(ArithOp, Box<Expr>, Box<Expr>),
+    /// `a + b - ...` or `a * b / ...`, from left to right.
+    Arith(Box<Expr>, Vec<(ArithOp, Expr)>),
     Neg(Box<Expr>),
     Plus(Box<Expr>),
     Bound(Var),
@@ -307,9 +311,15 @@ impl Expr {
     pub(crate) fn visit(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Or(a, b) | Expr::And(a, b) | Expr::Cmp(_, a, b) | Expr::Arith(_, a, b) => {
+            Expr::Cmp(_, a, b) => {
                 a.visit(f);
                 b.visit(f);
+            }
+            Expr::Arith(a, rest) => {
+                a.visit(f);
+                for (_, e) in rest {
+                    e.visit(f);
+                }
             }
             Expr::Not(a) | Expr::Neg(a) | Expr::Plus(a) => a.visit(f),
             Expr::In(a, list, _) => {
@@ -318,7 +328,7 @@ impl Expr {
                     e.visit(f);
                 }
             }
-            Expr::Builtin(_, args) | Expr::Function(_, args) => {
+            Expr::Or(args) | Expr::And(args) | Expr::Builtin(_, args) | Expr::Function(_, args) => {
                 for e in args {
                     e.visit(f);
                 }
@@ -329,18 +339,6 @@ impl Expr {
             | Expr::Exists(..)
             | Expr::Aggregate(_) => {}
         }
-    }
-
-    /// The variables the expression mentions outside aggregates and `EXISTS` patterns, in order
-    /// of first mention.
-    pub(crate) fn vars(&self, out: &mut Vec<Var>) {
-        self.visit(&mut |e| {
-            if let Expr::Var(v) | Expr::Bound(v) = e
-                && !out.contains(v)
-            {
-                out.push(v.clone());
-            }
-        });
     }
 }
 
@@ -387,8 +385,11 @@ pub(crate) struct Query {
     pub(crate) form: Form,
     pub(crate) dataset: Option<DatasetClause>,
     pub(crate) pattern: Group,
-    pub(crate) group_by: Vec<(Expr, Option<Var>)>,
-    pub(crate) having: Vec<Expr>,
+    /// The grouping conditions, each with the variable it is assigned to (`AS ?var`) and the
+    /// byte offset of that variable.
+    pub(crate) group_by: Vec<(Expr, Option<(Var, usize)>)>,
+    /// The conditions of `HAVING` with their byte offsets.
+    pub(crate) having: Vec<(Expr, usize)>,
     pub(crate) order_by: Vec<OrderCondition>,
     pub(crate) limit: Option<u64>,
     pub(crate) offset: u64,
@@ -408,7 +409,14 @@ pub(crate) enum GraphTarget {
     All,
 }
 
-/// One operation of an update request.
+/// An operation of an update request and the base IRI in effect for it (for `IRI()`).
+#[derive(Clone, Debug)]
+pub(crate) struct Operation {
+    pub(crate) op: UpdateOp,
+    pub(crate) base: Option<String>,
+}
+
+/// What an operation of an update request does.
 #[derive(Clone, Debug)]
 pub(crate) enum UpdateOp {
     InsertData(Vec<QuadPattern>),
