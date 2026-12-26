@@ -944,3 +944,391 @@ fn collect<'e>(e: &'e Expr, patterns: &mut Vec<&'e Group>, arguments: &mut Vec<&
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algorithms::rng::Rng;
+    use crate::rdf::{self, Format, ParseOptions};
+    use crate::shacl::{Shapes, Validator};
+    use crate::{Graph, UpdateMode, UpdatePolicy};
+
+    const EX: &str = "http://ex/";
+
+    fn prefixes() -> BTreeMap<String, String> {
+        BTreeMap::from([(String::new(), EX.to_string())])
+    }
+
+    /// Random queries over the data of [`triples_of`].
+    struct Queries {
+        rng: Rng,
+        names: usize,
+        /// Other variables with values, and `$PATH`.
+        given: &'static [&'static str],
+        path: bool,
+    }
+
+    impl Queries {
+        fn pick(&mut self, of: &[&'static str]) -> &'static str {
+            of[self.rng.below(of.len() as u64) as usize]
+        }
+
+        fn percent(&mut self, n: u64) -> bool {
+            self.rng.below(100) < n
+        }
+
+        fn variable(&mut self) -> &'static str {
+            if !self.given.is_empty() && self.percent(25) {
+                return self.pick(self.given);
+            }
+            self.pick(&["$this", "$this", "?value", "?value", "?x", "?y"])
+        }
+
+        fn term(&mut self, object: bool) -> String {
+            match self.rng.below(10) {
+                0 if object => self.pick(&["1", "2", "0.5", "1e0"]).into(),
+                0 | 1 => format!(":n{}", self.rng.below(5)),
+                _ => self.variable().into(),
+            }
+        }
+
+        fn triple(&mut self) -> String {
+            let paths = [
+                "^:p",
+                ":p/:q",
+                ":p|^:r",
+                ":p*",
+                "(:p|:q)+",
+                ":r?",
+                "^(:p/:q?)",
+                "!:p",
+                "!(:p|^:q)",
+                "(!:p)*",
+                ":p?/:q*",
+            ];
+            let predicate = match self.rng.below(12) {
+                0 => "?path",
+                1..=3 => self.pick(&paths),
+                4 | 5 if self.path => "$PATH",
+                _ => self.pick(&[":p", ":q", ":r"]),
+            };
+            let (s, o) = (self.term(false), self.term(true));
+            format!("{s} {predicate} {o} . ")
+        }
+
+        fn expression(&mut self, depth: usize) -> String {
+            let (v, w) = (self.variable(), self.variable());
+            match self.rng.below(9) {
+                0 => format!("{v} = {w}"),
+                1 => format!("{v} != {w}"),
+                2 => format!("BOUND({v})"),
+                3 => format!("isIRI({v}) || {w} = 1"),
+                4 => format!("{v} >= 1"),
+                5 => format!("COALESCE({v}, 1) < 2"),
+                _ if depth == 0 => format!("!BOUND({v})"),
+                n => {
+                    let not = if n == 6 { "NOT " } else { "" };
+                    format!("{not}EXISTS {}", self.group(depth - 1))
+                }
+            }
+        }
+
+        fn group(&mut self, depth: usize) -> String {
+            let mut out = String::from("{ ");
+            for _ in 0..1 + self.rng.below(3) {
+                let choice = if depth == 0 { 0 } else { self.rng.below(14) };
+                let next = match choice {
+                    0..=5 => self.triple(),
+                    6 | 7 => format!("OPTIONAL {} ", self.group(depth - 1)),
+                    8 => {
+                        let (a, b) = (self.group(depth - 1), self.group(depth - 1));
+                        format!("{a} UNION {b} ")
+                    }
+                    9 | 10 => format!("FILTER({}) ", self.expression(depth)),
+                    11 => {
+                        self.names += 1;
+                        let (n, v) = (self.names, self.variable());
+                        // A name that the pattern after it can bind as well.
+                        let e = self.expression(depth);
+                        format!("BIND(IF({e}, {v}, 1) AS ?b{n}) ?b{n} :q ?y . ")
+                    }
+                    12 => format!("{{ {} }} ", self.select(depth - 1, false)),
+                    _ => format!("{} ", self.group(depth - 1)),
+                };
+                out.push_str(&next);
+            }
+            out + "} "
+        }
+
+        /// A query or a subquery, which returns every variable that has a value.
+        fn select(&mut self, depth: usize, top: bool) -> String {
+            self.names += 1;
+            let name = format!("?a{}", self.names);
+            let given = if top {
+                String::new()
+            } else {
+                self.given.join(" ")
+            };
+            let out = if top { "?value" } else { "?x" };
+            let mut group = self.group(depth);
+            match self.rng.below(6) {
+                0 | 1 => {
+                    let over = [
+                        "COUNT(?x)",
+                        "COUNT(*)",
+                        "SUM(?x)",
+                        "SUM(?x)",
+                        "AVG(?x)",
+                        "MIN(?x)",
+                        "SAMPLE(?x)",
+                        "GROUP_CONCAT(STR(?x))",
+                    ];
+                    let over = self.pick(&over);
+                    let name = if top { "?value" } else { &name };
+                    if top {
+                        group = group.replace("?value", "?z");
+                    }
+                    let having = match self.rng.below(3) {
+                        0 => "HAVING(COUNT(?x) > 1)".to_string(),
+                        1 if top => format!("HAVING({})", {
+                            let e = self.group(0).replace("?value", "?z");
+                            format!("EXISTS {e}")
+                        }),
+                        _ => String::new(),
+                    };
+                    format!(
+                        "SELECT $this {given} ({over} AS {name}) {group} GROUP BY $this {given} {having}"
+                    )
+                }
+                2 => {
+                    let order = self.pick(&["", "ORDER BY ?y", "ORDER BY DESC(?x)"]);
+                    let n = self.rng.below(3);
+                    let distinct = self.pick(&["", "DISTINCT"]);
+                    format!(
+                        "SELECT {distinct} $this {given} {out} {group} {order} LIMIT 2 OFFSET {n}"
+                    )
+                }
+                _ => {
+                    let more = if top { "?path" } else { "" };
+                    let distinct = self.pick(&["", "DISTINCT"]);
+                    format!("SELECT {distinct} $this {given} {out} {more} {group}")
+                }
+            }
+        }
+    }
+
+    /// A shapes graph with a random query.
+    struct Case {
+        shapes: String,
+        query: String,
+        kind: Kind,
+        path: Option<Path>,
+        parameter: Option<&'static str>,
+    }
+
+    fn case(seed: u64) -> Case {
+        let mut q = Queries {
+            rng: Rng::new(seed),
+            names: 0,
+            given: &[],
+            path: false,
+        };
+        let form = q.rng.below(5);
+        let kind = if form == 3 { Kind::Ask } else { Kind::Select };
+        q.path = form == 1;
+        q.given = match form {
+            2 => &["$k"],
+            3 => &["$k", "$value"],
+            _ => &[],
+        };
+        let query = match kind {
+            Kind::Select => q.select(2, true),
+            Kind::Ask => format!("ASK {}", q.group(2)),
+        };
+        let parameter =
+            (form == 2 || form == 3).then(|| q.pick(&[":n1", ":n2", ":absent", "1", "\"text\""]));
+        let k = parameter.unwrap_or_default();
+        let targets = "sh:targetSubjectsOf :p ; sh:targetNode :n0, :n9, :absent, 1";
+        let text = format!(
+            "sh:prefixes :voc ; sh:{} \"\"\"{query}\"\"\"",
+            match kind {
+                Kind::Select => "select",
+                Kind::Ask => "ask",
+            }
+        );
+        let component = |validator: &str, class: &str| {
+            format!(
+                ":Of a sh:ConstraintComponent ; sh:parameter [ sh:path :k ] ;
+                   sh:{validator} [ a sh:{class} ; {text} ] ."
+            )
+        };
+        let mut path = None;
+        let shapes = match form {
+            0 => format!(":S a sh:NodeShape ; {targets} ; sh:sparql [ {text} ] ."),
+            1 => {
+                path = Some(Path::Alternative(vec![
+                    Path::Predicate(format!("{EX}p").into()),
+                    Path::Inverse(Box::new(Path::Predicate(format!("{EX}q").into()))),
+                ]));
+                format!(
+                    ":S a sh:PropertyShape ; {targets} ; sh:sparql [ {text} ] ;
+                       sh:path [ sh:alternativePath ( :p [ sh:inversePath :q ] ) ] ."
+                )
+            }
+            2 => format!(
+                ":S a sh:NodeShape ; {targets} ; :k {k} . {}",
+                component("nodeValidator", "SPARQLSelectValidator")
+            ),
+            3 => format!(
+                ":S a sh:PropertyShape ; {targets} ; sh:path :q ; :k {k} . {}",
+                component("validator", "SPARQLAskValidator")
+            ),
+            _ => format!(
+                ":S a sh:NodeShape ; {targets} ;
+                   sh:property [ sh:path [ sh:zeroOrMorePath :r ] ; sh:node :T ] .
+                 :T a sh:NodeShape ; sh:sparql [ {text} ] ."
+            ),
+        };
+        Case {
+            shapes: format!(
+                "@prefix : <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+                 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+                 :voc sh:declare [ sh:prefix \"\" ; sh:namespace \"{EX}\"^^xsd:anyURI ] .
+                 {shapes}"
+            ),
+            query,
+            kind,
+            path,
+            parameter,
+        }
+    }
+
+    fn random_triple(rng: &mut Rng) -> String {
+        let values = [
+            "1", "2", "0.5", "1.0", "1e0", "0.1e0", "0.2e0", "0.7e0", "1e16", "\"text\"",
+        ];
+        // n8 and n9 are in the data only now and then, and no query names s.
+        let s = rng.below(10).min(rng.below(10));
+        let p = ["p", "p", "q", "q", "r", "s"][rng.below(6) as usize];
+        if rng.below(4) == 0 {
+            let v = values[rng.below(values.len() as u64) as usize];
+            return format!(":n{s} :{p} {v} .");
+        }
+        format!(":n{s} :{p} :n{} .", rng.below(10).min(rng.below(10)))
+    }
+
+    fn commit(g: &mut Graph, triples: &BTreeSet<String>) -> Snapshot {
+        let text: String = triples.iter().map(String::as_str).collect();
+        let text = format!("@prefix : <{EX}> . {text}");
+        rdf::load_into(g, &text, Format::Turtle, &ParseOptions::default()).unwrap();
+        g.commit("")
+    }
+
+    #[test]
+    fn one_plan_for_all_nodes_gives_what_values_insertion_gives() {
+        let (mut queries, mut solutions, mut inserted) = (0, 0, 0);
+        for seed in 0..400 {
+            let c = case(seed);
+            let mut given: Vec<Var> = vec!["this".into()];
+            if c.kind == Kind::Ask {
+                given.push("value".into());
+            }
+            given.extend(c.parameter.map(|_| Var::from("k")));
+            let path = c.path.as_ref();
+            let q = Prebound::parse(&c.query, &prefixes(), c.kind, given.clone(), path);
+            let q = q.unwrap_or_else(|e| panic!("{}: {e}", c.query));
+            queries += 1;
+            let mut rng = Rng::new(seed);
+            let triples: BTreeSet<String> = (0..14).map(|_| random_triple(&mut rng)).collect();
+            let data = commit(&mut Graph::new_multi(true), &triples);
+            let mut runner = Runner::new(&data, &Graphs::default());
+            for i in 0..10 {
+                let node = |i: u64| -> Arc<str> { format!("{EX}n{i}").into() };
+                let mut values = vec![(given[0].clone(), node(i))];
+                if c.kind == Kind::Ask {
+                    values.push((given[1].clone(), node(rng.below(10))));
+                }
+                if let Some(k) = c.parameter {
+                    let k = Term::from_node_id(&match k {
+                        "1" => "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string(),
+                        k => k.replace(':', EX),
+                    });
+                    values.push(("k".into(), k.unwrap().to_node_id().into()));
+                }
+                let sorted = |a: Answer| match a {
+                    Answer::Solutions(vars, mut rows) => {
+                        rows.sort();
+                        Answer::Solutions(vars, rows)
+                    }
+                    other => other,
+                };
+                let ours = sorted(runner.run(&q, &values).unwrap());
+                let letter = sorted(runner.run_inserted(&q, &values).unwrap());
+                assert_eq!(ours, letter, "seed {seed}, {values:?}: {}", c.query);
+                if let Answer::Solutions(_, rows) = &ours {
+                    solutions += usize::from(!rows.is_empty());
+                }
+            }
+            inserted += usize::from(!q.loose.is_empty());
+        }
+        assert!(
+            queries == 400 && solutions > 500,
+            "{solutions} with solutions"
+        );
+        assert!(inserted > 40, "{inserted} with a path of length zero");
+    }
+
+    #[test]
+    fn validation_follows_random_queries_through_versions() {
+        let (mut moved, mut validated, mut fresh_nodes, mut violations) = (0, 0, 0, 0);
+        for seed in 0..300 {
+            let c = case(seed);
+            let shapes = Shapes::parse(&c.shapes, Format::Turtle, None)
+                .unwrap_or_else(|e| panic!("{}: {e}", c.shapes));
+            let mut rng = Rng::new(seed + 1000);
+            let mut triples: BTreeSet<String> = (0..14).map(|_| random_triple(&mut rng)).collect();
+            let mut g = Graph::new_multi(true);
+            let first = commit(&mut g, &triples);
+            let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
+            let mut ours = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative]
+                .map(|policy| build(&first, policy).unwrap());
+            for step in 0..8 {
+                for _ in 0..1 + rng.below(3) {
+                    let t = random_triple(&mut rng);
+                    if rng.below(2) == 0 {
+                        triples.insert(t);
+                    } else {
+                        let nth = rng.below(triples.len().max(1) as u64) as usize;
+                        if let Some(t) = triples.iter().nth(nth).cloned() {
+                            triples.remove(&t);
+                        }
+                    }
+                }
+                let next = commit(&mut g, &triples);
+                let fresh = build(&next, UpdatePolicy::Dynamic).unwrap();
+                violations += fresh.result_count();
+                for v in &mut ours {
+                    *v = v.at(&next).unwrap();
+                    assert_eq!(
+                        v.results(),
+                        fresh.results(),
+                        "seed {seed}, step {step}, {:?}: {}\n{triples:#?}",
+                        v.stats(),
+                        c.shapes
+                    );
+                    if v.mode() == UpdateMode::Incremental {
+                        moved += 1;
+                        validated += v.stats().validated_focus_nodes;
+                        fresh_nodes += fresh.stats().validated_focus_nodes;
+                    }
+                }
+            }
+        }
+        println!("{moved} updates, {validated} of {fresh_nodes} focus nodes, {violations} results");
+        assert!(moved > 3000 && violations > 5000, "{moved}, {violations}");
+        assert!(
+            validated * 10 < fresh_nodes * 9,
+            "{validated} of {fresh_nodes}"
+        );
+    }
+}
