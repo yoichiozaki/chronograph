@@ -397,6 +397,13 @@ MUTATIONS = [
         "execute_merge_sees_the_rows_before",
     ),
     Mutation(
+        "MERGE looks for the weight that it creates among the attributes",
+        QUERY_UPDATE,
+        "            weights: true,",
+        "            weights: false,",
+        "execute_merge_matches_the_edge_weight",
+    ),
+    Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
         "    let results = update::run(&mut store, &program, params)?;",

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use super::eval::{Cx, Scope};
 use super::exec::Row;
 use super::syntax::{BinOp, Expr, NodePat, RelPat};
+use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value};
@@ -43,6 +44,9 @@ pub(crate) struct ClausePlan<'q> {
     pub(crate) steps: Vec<Step<'q>>,
     pub(crate) before: Vec<Condition<'q>>,
     pub(crate) after: Vec<Vec<Condition<'q>>>,
+    /// Whether the property `weight` of a relationship is its edge weight, as for `MERGE`, which
+    /// creates it so, and not an attribute of that name, as for the clauses that only read.
+    pub(crate) weights: bool,
 }
 
 /// A neighbor and the edge that leads to it.
@@ -323,19 +327,29 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         }
     }
 
+    /// Whether an element with the attributes `attrs` has the properties `props`; `edge` is the
+    /// edge if it is one whose property `weight` is its weight.
     fn props_fit(
         &self,
         props: &[(String, Expr)],
         attrs: Option<&Attrs>,
+        edge: Option<(u32, u32)>,
         row: &Row,
     ) -> Result<bool> {
         let scope = Scope::new(row, self.slots);
         for (key, expr) in props {
             let want = self.cx.eval(expr, &scope, None)?;
-            let have = attrs
-                .and_then(|m| m.get(key.as_str()))
-                .map_or(V::Null, V::from_value);
-            if equal(&have, &want) != Some(true) {
+            let fits = match edge {
+                Some((tail, head)) if key == WEIGHT => match stored(&want, key)? {
+                    None => false,
+                    weight => weight_of(&weight)? == self.cx.view.weight(tail, head),
+                },
+                _ => {
+                    let have = attrs.and_then(|m| m.get(key.as_str()));
+                    equal(&have.map_or(V::Null, V::from_value), &want) == Some(true)
+                }
+            };
+            if !fits {
                 return Ok(false);
             }
         }
@@ -350,7 +364,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         if !pat.labels.iter().all(|l| has_label(attrs, l)) {
             return Ok(false);
         }
-        self.props_fit(&pat.props, attrs, row)
+        self.props_fit(&pat.props, attrs, None, row)
     }
 
     fn edge_fits(&self, pat: &RelPat, (tail, head): (u32, u32), row: &Row) -> Result<bool> {
@@ -364,7 +378,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 return Ok(false);
             }
         }
-        self.props_fit(&pat.props, attrs, row)
+        let edge = self.plan.weights.then_some((tail, head));
+        self.props_fit(&pat.props, attrs, edge, row)
     }
 }
 

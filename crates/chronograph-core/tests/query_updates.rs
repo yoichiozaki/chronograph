@@ -593,6 +593,111 @@ fn set_is_atomic_and_refuses_conflicts() {
     }
 }
 
+/// MERGE matches the relationships it creates: `weight` in its pattern is the edge weight in both,
+/// and what a pattern cannot match it does not create.
+#[test]
+fn merge_matches_the_weighted_relationships_it_creates() {
+    let outcome = |g: &mut Graph, text: &str| {
+        let r = x(g, text);
+        let created = (r.counters.nodes_created, r.counters.edges_created);
+        (r.rows, created)
+    };
+    let yes = Value::Bool(true);
+    for mut g in [Graph::directed(), Graph::undirected()] {
+        let text = "MERGE (a:A)-[r:T {weight: 3}]->(b:B) ON CREATE SET r.new = true \
+                    ON MATCH SET r.seen = true RETURN id(a), id(b), weight(r), r.new, r.seen";
+        let row = |seen| [vec![s("0"), s("1"), i(3), yes.clone(), seen]].to_vec();
+        assert_eq!(outcome(&mut g, text), (row(Value::Null), (2, 1)));
+        assert_eq!(outcome(&mut g, text), (row(yes.clone()), (0, 0)));
+        // Rows see what the rows before them created.
+        let text = "UNWIND [5, 5, 6, 3] AS w MERGE (:A)-[r:T {weight: w}]->(:B) RETURN weight(r)";
+        let weights = [5, 5, 6, 3].map(|w| vec![i(w)]).to_vec();
+        assert_eq!(outcome(&mut g, text), (weights, (4, 2)));
+    }
+    // Between bound nodes: another weight is another pattern, which the edge that exists is in
+    // the way of; without a weight every weight matches.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let ends = "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b'";
+    let merge = |g: &mut Graph, map: &str| {
+        let text = format!("{ends} MERGE (a)-[r:T {map}]->(b) RETURN weight(r)");
+        execute(g, &text, &BTreeMap::new())
+    };
+    let weight = |r: chronograph_core::Result<ExecuteResult>| {
+        let r = r.unwrap();
+        (r.rows[0][0].clone(), r.counters.edges_created)
+    };
+    assert_eq!(weight(merge(&mut g, "{weight: 10}")), (i(10), 1));
+    assert_eq!(weight(merge(&mut g, "{weight: 10}")), (i(10), 0));
+    assert_eq!(weight(merge(&mut g, "")), (i(10), 0));
+    for map in ["{weight: 20}", "{weight: 10, k: 1}"] {
+        assert!(
+            matches!(merge(&mut g, map), Err(Error::EdgeExists(..))),
+            "{map}"
+        );
+    }
+    // An attribute called `weight` does not count for MERGE; MATCH reads it.
+    g.set_edge_attr("a", "b", "weight", 99).unwrap();
+    assert_eq!(weight(merge(&mut g, "{weight: 10}")), (i(10), 0));
+    assert!(matches!(
+        merge(&mut g, "{weight: 99}"),
+        Err(Error::EdgeExists(..))
+    ));
+    for (w, count) in [(10, 0), (99, 1)] {
+        let text = format!("MATCH ()-[r {{weight: {w}}}]->() RETURN count(r)");
+        assert_eq!(x(&mut g, &text).rows, [[i(count)]]);
+    }
+    // No query integer is a weight above 2^63 - 1.
+    g.set_weight("a", "b", 1 << 63).unwrap();
+    for w in ["9223372036854775807", "-9223372036854775808"] {
+        assert!(merge(&mut g, &format!("{{weight: {w}}}")).is_err(), "{w}");
+    }
+    // What is no weight, or a second type, is an error whether or not there is an edge.
+    g.set_weight("a", "b", 1).unwrap();
+    let mut without = Graph::directed();
+    without.add_nodes(["a", "b"]).unwrap();
+    for g in [&mut g, &mut without] {
+        for map in [
+            "{weight: -1}",
+            "{weight: 1.0}",
+            "{weight: '1'}",
+            "{weight: null}",
+            "{type: 'T'}",
+        ] {
+            let e = merge(g, map).unwrap_err();
+            assert!(matches!(e, Error::InvalidArgument(_)), "{map}: {e}");
+        }
+    }
+    // The type is refused even if no row reaches the clause.
+    let mut empty = Graph::directed();
+    for text in [
+        "MATCH (n) MERGE (n)-[:T {type: 'T'}]->(m)",
+        "MATCH (n) CREATE (n)-[:T {type: null}]->(m)",
+    ] {
+        let e = execute(&mut empty, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains("give it once"), "{text}: {e}");
+    }
+    // Labels are attributes, too: a list that lacks the pattern's label would grow by it, and
+    // the pattern would not match the node.
+    for (text, ok) in [
+        ("MERGE (n:A {labels: ['A', 'B']})", true),
+        ("MERGE (n:A {label: 'B'})", true),
+        ("MERGE (n:A {labels: ['B']})", false),
+        ("CREATE (n:A {labels: ['B']})", true),
+    ] {
+        let mut g = Graph::directed();
+        let first = execute(&mut g, text, &BTreeMap::new());
+        assert_eq!(first.is_ok(), ok, "{text}: {first:?}");
+        if ok && text.starts_with("MERGE") {
+            assert_eq!(
+                x(&mut g, text).counters,
+                UpdateCounters::default(),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// `x = map` also sets the properties that the map leaves out, to null: whether that conflicts
 /// with another item, or another row, does not depend on what the element has.
 #[test]

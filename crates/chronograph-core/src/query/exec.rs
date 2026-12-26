@@ -690,6 +690,7 @@ impl<'q> Planner<'q, '_> {
                 steps,
                 before,
                 after,
+                weights: false,
             },
             binds,
         })

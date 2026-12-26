@@ -342,8 +342,9 @@ order.
 - `MERGE` works row by row: a row binds every match of the pattern in the graph as the earlier
   rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
   that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
-  row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A
-  property that is `null` in a pattern that `MERGE` creates is an error.
+  row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A pattern
+  that could not match what it creates is an error where `MERGE` would create it: one with a
+  property that is `null`, or a list `labels` that lacks a label of the pattern.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
   all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to
@@ -376,13 +377,16 @@ follows:
   to the `labels` list attribute (created when missing; an error if it is not a list);
   removing a label removes it from that list and removes a `label` attribute equal to it.
 - **Types.** A created relationship's type is its `type` attribute (`type` in a property map of
-  `CREATE` or `MERGE` is an error: write the type as `-[:TYPE]->`).
+  `CREATE` or `MERGE` is an error, whether or not a row reaches it: write the type as
+  `-[:TYPE]->`).
 - **Weights.** The `weight` property of a relationship is its edge weight, not an attribute:
-  `CREATE` and `MERGE` take it from the pattern's properties (default 1), `SET r.weight = n` and
+  `CREATE` and `MERGE` take it from the pattern's properties (default 1), `MERGE` also matches a
+  relationship by it (one of any weight if the pattern has none), `SET r.weight = n` and
   `SET r = {weight: n}` change it, and it cannot be removed. It must be a nonnegative integer;
   query integers are signed 64-bit, so weights above `2**63 - 1` need `Graph.set_weight`.
-  Reading is unchanged: `weight(r)` is the weight and `r.weight` an attribute named `weight`
-  (normally absent), which statements cannot write. `SET r = s` and `SET r += s` of another
+  Reading is unchanged: `weight(r)` is the weight, and `r.weight` and the pattern
+  `MATCH ()-[r {weight: n}]->()` read an attribute named `weight` (normally absent), which
+  statements cannot write. `SET r = s` and `SET r += s` of another
   relationship copy neither, so that a copy never changes the cost of an edge; a map with the key
   `weight` sets the weight, wherever it comes from (`properties(s)` included).
 - **Edges.** A simple graph holds one edge per pair of nodes (and direction, if directed), so

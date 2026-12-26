@@ -97,6 +97,23 @@ class Writes(unittest.TestCase):
         self.assertEqual(cg.execute(g, " ".join(f"CREATE (n{i})" for i in range(5_000))).counters.nodes_created, 5_000)
         self.assertEqual(g.node_count, 5_003)
 
+    def test_merge_matches_the_weighted_relationships_it_creates(self) -> None:
+        g = cg.Graph(directed=True)
+        text = "MERGE (a:A)-[r:T {weight: 3}]->(b:B) ON MATCH SET r.seen = true RETURN id(a), id(b), weight(r), r.seen"
+        for seen, created in ((None, 1), (True, 0), (True, 0)):
+            r = cg.execute(g, text)
+            self.assertEqual((r.rows, r.counters.edges_created), ((("0", "1", 3, seen),), created))
+        self.assertEqual(g.commit("").edges(data=True), [("0", "1", 3, {"type": "T", "seen": True})])
+        ends = "MATCH (a:A), (b:B) "
+        same = cg.execute(g, ends + "UNWIND [3, 3] AS w MERGE (a)-[r:T {weight: w}]->(b) RETURN weight(r)")
+        self.assertEqual((same.rows, same.counters.edges_created), (((3,), (3,)), 0))
+        with self.assertRaises(cg.EdgeExistsError):
+            cg.execute(g, ends + "MERGE (a)-[:T {weight: 4}]->(b)")
+        for w in (cg.Graph(), g):
+            with self.assertRaisesRegex(cg.InvalidValueError, "give it once"):
+                cg.execute(w, "MERGE (a:A)-[r:T {type: 'T'}]->(b:B) ON MATCH SET r.touched = true")
+        self.assertNotIn("touched", g.edge_attrs("0", "1"))
+
     def test_replacing_maps_conflict_whatever_the_node_has(self) -> None:
         for attrs in ({}, {"x": 2}, {"y": 0, "z": 1}):
             g = cg.Graph()

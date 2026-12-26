@@ -951,6 +951,21 @@ fn execute_merge_sees_the_rows_before() {
     assert_eq!(g.node_count(), 2);
 }
 
+/// MERGE matches the weighted relationship that it created before.
+#[test]
+fn execute_merge_matches_the_edge_weight() {
+    let mut g = Graph::directed();
+    for created in [1, 0] {
+        let r = run(
+            &mut g,
+            "MERGE (:A)-[r:T {weight: 3}]->(:B) RETURN weight(r)",
+        )
+        .unwrap();
+        assert_eq!(r.rows, [[chronograph_core::Value::Int(3)]]);
+        assert_eq!(r.counters.edges_created, created);
+    }
+}
+
 /// A failing statement leaves the workspace as it was, including the changes of the clauses
 /// before the failure.
 #[test]

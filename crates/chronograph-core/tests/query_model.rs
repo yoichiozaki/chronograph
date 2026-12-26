@@ -6,7 +6,7 @@
 //! documented semantics (row order, MERGE row by row, atomic SET with conflicts, DELETE
 //! constraints, generated IDs, label and weight mapping, counters).
 //!
-//! `CHRONOGRAPH_PROPTEST_CASES` sets the number of statements (default 400) and
+//! `CHRONOGRAPH_PROPTEST_CASES` sets the number of statements (default 1,000) and
 //! `CHRONOGRAPH_PROPTEST_SEED` the seed.
 
 mod common;
@@ -145,6 +145,16 @@ enum Clause {
         on_create: Vec<SetI>,
         on_match: Vec<SetI>,
     },
+    /// `MERGE (a)-[r:T {p: ..., weight: ...}]->(b)` between bound nodes.
+    MergeEdge {
+        a: &'static str,
+        b: &'static str,
+        r: &'static str,
+        prop: Option<Ex>,
+        weight: Option<Ex>,
+        on_create: Vec<SetI>,
+        on_match: Vec<SetI>,
+    },
     Set(Vec<SetI>),
     Remove(Vec<RemI>),
     Delete(bool, Vec<&'static str>),
@@ -242,6 +252,27 @@ fn text(clauses: &[Clause]) -> String {
                 on_match,
             } => {
                 let mut t = format!("MERGE ({var}:{label} {{{key}: {}}})", ex_text(value));
+                if !on_create.is_empty() {
+                    t += &format!(" ON CREATE SET {}", set_text(on_create));
+                }
+                if !on_match.is_empty() {
+                    t += &format!(" ON MATCH SET {}", set_text(on_match));
+                }
+                t
+            }
+            Clause::MergeEdge {
+                a,
+                b,
+                r,
+                prop,
+                weight,
+                on_create,
+                on_match,
+            } => {
+                let props = prop.iter().map(|x| ("p", x.clone()));
+                let weight = weight.iter().map(|x| ("weight", x.clone()));
+                let map: Vec<(&str, Ex)> = props.chain(weight).collect();
+                let mut t = format!("MERGE ({a})-[{r}:T {}]->({b})", map_text(&map));
                 if !on_create.is_empty() {
                     t += &format!(" ON CREATE SET {}", set_text(on_create));
                 }
@@ -722,6 +753,57 @@ impl Interp {
                     }
                     out
                 }
+                Clause::MergeEdge {
+                    a,
+                    b,
+                    r,
+                    prop,
+                    weight,
+                    on_create,
+                    on_match,
+                } => {
+                    let mut out = Vec::new();
+                    for mut row in rows {
+                        let (Mv::Node(u), Mv::Node(v)) = (&row[a], &row[b]) else {
+                            return Err(Fail("MERGE at a null node".into()));
+                        };
+                        let key = self.m.key(u, v);
+                        // A null property matches nothing and cannot be created; a weight is a
+                        // nonnegative integer.
+                        let int = |x: &Option<Ex>| match x.as_ref().map(|x| self.eval(x, &row)) {
+                            None => Ok(None),
+                            Some(Mv::Int(k)) => Ok(Some(k)),
+                            Some(_) => Err(Fail("MERGE with null".into())),
+                        };
+                        let (prop, weight) = (int(prop)?, int(weight)?);
+                        if weight.is_some_and(|w| w < 0) {
+                            return Err(Fail("negative weight".into()));
+                        }
+                        let fits = self.m.edges.get(&key).map(|(w, attrs)| {
+                            attrs.get("type") == Some(&Value::from("T"))
+                                && prop.is_none_or(|p| attrs.get("p") == Some(&Value::Int(p)))
+                                && weight.is_none_or(|x| x as u64 == *w)
+                        });
+                        row.insert(r, Mv::Edge(key.0.clone(), key.1.clone()));
+                        match fits {
+                            Some(true) => self.set(on_match, std::slice::from_ref(&row))?,
+                            Some(false) => return Err(Fail("edge exists".into())),
+                            None => {
+                                let mut attrs = Props::new();
+                                attrs.extend(prop.map(|p| ("p".to_string(), Value::Int(p))));
+                                self.counters.edges_created += 1;
+                                self.counters.properties_set +=
+                                    attrs.len() as u64 + u64::from(weight.is_some());
+                                attrs.insert("type".into(), Value::from("T"));
+                                let weight = weight.map_or(1, |w| w as u64);
+                                self.m.edges.insert(key, (weight, attrs));
+                                self.set(on_create, std::slice::from_ref(&row))?;
+                            }
+                        }
+                        out.push(row);
+                    }
+                    out
+                }
                 Clause::Set(items) => {
                     self.set(items, &rows)?;
                     rows
@@ -995,7 +1077,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
             .filter(|v| !nodes.contains(v))
             .collect();
         let is_node = |v: &str| fresh_nodes.contains(&v);
-        let choice = rng.below(11);
+        let choice = rng.below(13);
         let clause = match choice {
             0 | 1 if !unused.is_empty() => {
                 let var = *rng.pick(&unused);
@@ -1072,6 +1154,27 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     label: rng.pick::<&str>(&LABELS),
                     key: rng.pick::<&str>(&KEYS),
                     value,
+                    on_create,
+                    on_match,
+                }
+            }
+            10.. if !nodes.is_empty() && !rels.contains(&"t") => {
+                let (a, b) = (*rng.pick(&nodes), *rng.pick(&nodes));
+                rels.push("t");
+                let mut actions = || {
+                    if rng.below(2) == 0 {
+                        set_items(rng, &["t"], &nodes, &ints, &is_node)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let (on_create, on_match) = (actions(), actions());
+                Clause::MergeEdge {
+                    a,
+                    b,
+                    r: "t",
+                    prop: (rng.below(3) == 0).then(|| ex(rng, &nodes, &ints)),
+                    weight: (rng.below(2) == 0).then(|| ex(rng, &nodes, &ints)),
                     on_create,
                     on_match,
                 }
@@ -1176,7 +1279,7 @@ fn random_statements_match_the_reference_interpreter() {
     let cases: u64 = std::env::var("CHRONOGRAPH_PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(400);
+        .unwrap_or(1_000);
     let seed: u64 = std::env::var("CHRONOGRAPH_PROPTEST_SEED")
         .ok()
         .and_then(|v| v.parse().ok())

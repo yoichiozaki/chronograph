@@ -279,6 +279,10 @@ Versioned knowledge graphs, live queries and exact optimization
     relationships, which now have no limit, and lists nested by thousands of clauses, which are
     an `InvalidValueError` beyond 128 levels. Nested comparisons and maps in parentheses no
     longer take twice as long with every level.
+  - `MERGE (a)-[:T {weight: 3}]->(b)` matches an edge of weight 3. It looked for an attribute
+    called `weight`, so that running it again, or for two equal rows, created the pattern a second
+    time or failed with `EdgeExistsError`. A property `type` in `CREATE` and `MERGE` is refused
+    before the statement runs, not only when it creates something.
   - Replacing the properties of one element with different maps in one `SET` (`SET n = v` on
     several rows) is a conflict whatever the element has. If it had none of the properties, the
     maps were merged into a record that no row asked for.

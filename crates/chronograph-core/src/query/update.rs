@@ -22,7 +22,7 @@ const LABEL: &str = "label";
 /// The attribute that holds a relationship's type.
 const TYPE: &str = "type";
 /// The property that stands for a relationship's weight.
-const WEIGHT: &str = "weight";
+pub(super) const WEIGHT: &str = "weight";
 
 pub(crate) enum WriteOp<'q> {
     Create {
@@ -226,7 +226,12 @@ fn plan_create<'q>(
                 "{clause} needs a direction for each relationship, like -[:KNOWS]->"
             )));
         }
-        for (_, e) in &rel.props {
+        for (key, e) in &rel.props {
+            if key == TYPE {
+                return Err(err(
+                    "a relationship's type is its `type` attribute: give it once, as -[:TYPE]->",
+                ));
+            }
             planner.check_expr(e, Names::of(layout))?;
         }
         let slot = planner.declare(plan, seg, &rel.var, "relationship")?;
@@ -332,6 +337,7 @@ fn plan_merge<'q>(
             steps,
             before: Vec::new(),
             after,
+            weights: true,
         },
         pattern: created,
         on_create: plan_set_items(planner, rows, on_create)?,
@@ -500,7 +506,7 @@ fn describe(store: &Store, e: Elem) -> String {
 
 /// A value to store as a property: `None` for null; an error for nodes, relationships and
 /// values that are too deep.
-fn stored(v: &V, key: &str) -> Result<Option<Value>> {
+pub(super) fn stored(v: &V, key: &str) -> Result<Option<Value>> {
     if matches!(v, V::Null) {
         return Ok(None);
     }
@@ -514,7 +520,7 @@ fn stored(v: &V, key: &str) -> Result<Option<Value>> {
 }
 
 /// The weight a relationship property sets: a nonnegative integer.
-fn weight_of(value: &Option<Value>) -> Result<u64> {
+pub(super) fn weight_of(value: &Option<Value>) -> Result<u64> {
     match value {
         Some(Value::Int(w)) if *w >= 0 => Ok(*w as u64),
         Some(other) => Err(err(format!(
@@ -922,7 +928,14 @@ fn create_row(
                 wanted.push(Arc::from(l.as_str()));
             }
         }
+        let listed = attrs.contains_key(LABELS);
         let added = add_labels(&mut attrs, &wanted, "(new)")?;
+        if merge && listed && added > 0 {
+            return Err(err(
+                "MERGE cannot create a node whose property `labels` lacks a label of the pattern \
+                 (the pattern would not match it)",
+            ));
+        }
         let v = store.create_node(attrs)?;
         store.counters.properties_set += props;
         store.counters.labels_added += added;
@@ -937,11 +950,6 @@ fn create_row(
         let scope = Scope::new(row, slots);
         let (mut attrs, weight) = evaluate_props(&at.cx(store), &scope, rel.props, merge, true)?;
         let props = attrs.len() as u64 + u64::from(weight.is_some());
-        if attrs.contains_key(TYPE) {
-            return Err(err(
-                "a relationship's type is its `type` attribute: give it once, as -[:TYPE]->",
-            ));
-        }
         attrs.insert(TYPE.into(), Value::from(rel.ty));
         let key = store.create_edge(tail, head, weight.unwrap_or(1), attrs)?;
         store.counters.properties_set += props;
