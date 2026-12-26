@@ -364,6 +364,7 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | a ref cannot move to a merge that has its commit on the merged side | `a_ref_can_move_to_a_merge_of_its_commit` (repository) |
 | a publish replays what the tip has merged (removed content comes back) | `a_publish_never_replays_what_the_tip_has_merged` (repository) |
 | a handle remembers a merge although it loads another version of what was merged | `versions_with_equal_commits_load_as_one` (repository) |
+| a load begins again whenever its handle forgets versions (it need not end) | `repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile` (core unit) |
 | a server lists merged versions to clients that do not know them | `listings_name_merged_versions_to_clients_that_know_them` (remote) |
 | a certificate repair takes any predecessor as the new parent (no level check) | `strong_component_certificates_need_a_lower_parent` |
 | an inserted arc between components is left out of their boundary lists | `strong_component_boundary_lists_record_inserted_arcs` |

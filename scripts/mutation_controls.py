@@ -779,6 +779,14 @@ MUTATIONS = [
         target="repository",
     ),
     Mutation(
+        "a load begins again whenever its handle forgets versions (it need not end)",
+        REPO,
+        "        let mut objects = HashMap::new();\n        loop {\n",
+        "        loop {\n            let mut objects = HashMap::new();\n",
+        "repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile",
+        target="lib",
+    ),
+    Mutation(
         "a server lists merged versions to clients that do not know them",
         REMOTE,
         '            ("GET", Some(id)) if !head.knows_merges =>',

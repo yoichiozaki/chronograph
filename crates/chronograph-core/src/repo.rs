@@ -1273,6 +1273,9 @@ impl Repository {
 
     /// The remembered version of commit `id`; if there is none, it is rebuilt first.
     fn version(&self, id: CommitId) -> Result<Remembered> {
+        // Objects never change, so an attempt goes on with what those before it have read, however
+        // often other threads change what is remembered.
+        let mut objects = HashMap::new();
         loop {
             let known = self.loaded().get(&id).cloned();
             if let Some(version) = known {
@@ -1280,7 +1283,7 @@ impl Repository {
             }
             // A concurrent load may have remembered another lineage of this history meanwhile:
             // that lineage wins, and the history is rebuilt again on it.
-            if let Some(tip) = self.rebuild(id)?
+            if let Some(tip) = self.rebuild(id, &mut objects)?
                 && let Some(version) = self.remember(&tip)
             {
                 return Ok(version);
@@ -1289,35 +1292,53 @@ impl Repository {
     }
 
     /// Rebuilds the history of `id` from its objects, back to its root or to the remembered
-    /// versions that it builds on, whose lineage it continues. `None` if this handle has
-    /// remembered or forgotten versions of it meanwhile: then the caller looks again.
-    fn rebuild(&self, id: CommitId) -> Result<Option<Snapshot>> {
-        let mut objects: HashMap<CommitId, Object> = HashMap::new();
-        let mut known = Vec::new();
+    /// versions that it builds on, whose lineage it continues. It adds the objects that are missing
+    /// in `objects` and takes out those it makes versions of. `None` if this handle has forgotten
+    /// versions meanwhile, or remembers `id`: then the caller looks again.
+    fn rebuild(
+        &self,
+        id: CommitId,
+        objects: &mut HashMap<CommitId, Object>,
+    ) -> Result<Option<Snapshot>> {
         let read = |c| {
             if self.loaded().contains_key(&c) {
-                known.push(c);
                 return Ok(None);
             }
-            let (_, object) = self.read_object(c)?;
-            let links = object.links;
-            objects.insert(c, object);
-            Ok(Some(links))
+            let object = match objects.entry(c) {
+                Entry::Occupied(object) => object.into_mut(),
+                Entry::Vacant(free) => {
+                    #[cfg(test)]
+                    tests::step("load: read");
+                    free.insert(self.read_object(c)?.1)
+                }
+            };
+            Ok(Some(object.links))
         };
-        let order = oldest_first(&[id], read, cyclic)?;
+        oldest_first(&[id], read, cyclic)?;
         // Other threads may have changed what is remembered since. Looked up together, versions of
         // one history belong together.
-        let known = {
+        let mut known: HashMap<CommitId, Remembered> = HashMap::new();
+        let mut forgotten = false;
+        let order = {
             let loaded = self.loaded();
-            let version = |c| Some((c, loaded.get(&c)?.clone()));
-            let known: Option<HashMap<CommitId, Remembered>> =
-                known.into_iter().map(version).collect();
-            known.filter(|_| !objects.keys().any(|c| loaded.contains_key(c)))
+            let links = |c| {
+                if let Some(version) = loaded.get(&c) {
+                    known.insert(c, version.clone());
+                    return Ok(None);
+                }
+                let object = objects.get(&c);
+                forgotten |= object.is_none();
+                Ok(object.map(|o| o.links))
+            };
+            oldest_first(&[id], links, cyclic)?
         };
-        let Some(known) = known else { return Ok(None) };
+        if forgotten {
+            return Ok(None);
+        }
 
         // A merge joins versions that share an ancestor, so all lines of descent begin at one root.
-        let roots = objects.values().filter(|o| o.links.parent.is_none());
+        let read = || order.iter().map(|c| &objects[c]);
+        let roots = read().filter(|o| o.links.parent.is_none());
         let one_root = match roots.count() {
             0 => have_one_root(known.values().map(|(_, version)| version)),
             roots => roots == 1 && known.is_empty(),
@@ -1330,7 +1351,7 @@ impl Repository {
 
         // The remembered versions that commits are made on, and those that are made here.
         let mut rewound: HashMap<CommitId, Snapshot> = HashMap::new();
-        let mut bases = Bases::new(objects.values().flat_map(|o| o.links.iter()));
+        let mut bases = Bases::new(read().flat_map(|o| o.links.iter()));
         let mut tip = None;
         for c in order {
             let object = objects
@@ -3187,6 +3208,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Whenever this load reads an object, the handle forgets everything or remembers a part of the
+    /// history again, as other threads can make it do. No object is read twice, so the load ends.
+    #[test]
+    fn a_load_ends_whatever_its_handle_remembers_meanwhile() {
+        let tmp = TempDir::new("restless");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let mut main = Graph::directed().commit("root");
+        let mut sides = Vec::new();
+        for _ in 0..4 {
+            sides.push(main.branch().commit("side"));
+            let ours = main.branch().commit("main");
+            main = crate::merge(&ours, sides.last().unwrap(), "merge").unwrap();
+        }
+        let id = repo.store(&main).unwrap();
+        for side in sides {
+            let handle = Arc::new(Repository::open(repo.path()).unwrap());
+            let restless = handle.clone();
+            let mut read = 0;
+            let hook = move |at: &str| {
+                assert_eq!(at, "load: read");
+                read += 1;
+                assert!(read <= 1 + 4 * 3, "an object is read twice");
+                match read % 2 {
+                    0 => restless.forget(),
+                    _ => assert!(restless.remember(&side).is_some()),
+                }
+            };
+            let loaded = interleaved(hook, || handle.load(id)).unwrap();
+            assert_eq!(loaded.commit_id(), id);
         }
     }
 

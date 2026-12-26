@@ -2579,7 +2579,8 @@ fn circles_through_merged_versions_are_detected() {
     assert!(counts.iter().all(|&n| n > 10), "{counts:?}");
 }
 
-/// A load goes along two lines of descent, and what the handle remembers can change in between.
+/// A load goes along two lines of descent, and what the handle remembers can change in between: all
+/// the time here, so a load that began again from nothing would never end.
 #[test]
 fn merges_load_while_their_handle_forgets() {
     let tmp = TempDir::new("forgetful");
@@ -2618,7 +2619,7 @@ fn merges_load_while_their_handle_forgets() {
         s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 repo.forget();
-                std::thread::sleep(Duration::from_micros(300));
+                std::thread::yield_now();
             }
         });
         let together: usize = loaders.into_iter().map(|l| l.join().unwrap()).sum();
