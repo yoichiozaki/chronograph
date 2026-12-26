@@ -269,6 +269,11 @@ Versioned knowledge graphs, live queries and exact optimization
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
 
+### Fixed
+
+- **Repositories and replication.** Deleting a ref that does not exist is a no-op also when its
+  name is a prefix of nested refs, instead of a file-system error (#290).
+
 ## 0.4.0 — unreleased
 
 The former non-goals, implemented where feasible ([decision 42](docs/decisions.md)); the README

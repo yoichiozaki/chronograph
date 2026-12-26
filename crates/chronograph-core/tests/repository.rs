@@ -710,6 +710,20 @@ fn nested_ref_directories_do_not_outlive_their_refs() {
         repo.update_ref("crew", Some(a), None),
         Err(Error::Io { .. })
     ));
+    // The name of a directory of refs is no ref: deleting it is a no-op that keeps the refs in
+    // it, and expecting a commit there is a conflict.
+    let before = repo.refs().unwrap();
+    for name in ["crew", "crew/y"] {
+        repo.update_ref(name, None, None).unwrap();
+        assert!(matches!(
+            repo.update_ref(name, None, Some(a)),
+            Err(Error::RefConflict { actual: None, .. })
+        ));
+    }
+    assert_eq!(repo.refs().unwrap(), before);
+    for name in ["crew.lock", "crew/y.lock"] {
+        assert!(!refs.join(name).exists(), "{name}");
+    }
     repo.update_ref("crew/y/z", None, Some(a)).unwrap();
     assert!(refs.join("crew").is_dir() && !refs.join("crew").join("y").exists());
     assert_eq!(

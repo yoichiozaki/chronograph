@@ -350,6 +350,12 @@ class Refs(RepoTest):
             repo.update_ref("ops", tip, expected=None)
         with self.assertRaises(cg.RepositoryError):
             repo.update_ref("crew/x", tip, expected=None)
+        # Deleting the prefix, which is no ref, is a no-op that leaves the nested ref alone.
+        self.assertIsNone(repo.get_ref("ops"))
+        repo.update_ref("ops", None, expected=None)
+        with self.assertRaises(cg.RefConflictError) as caught:
+            repo.update_ref("ops", None, expected=tip)
+        self.assertEqual((caught.exception.expected, caught.exception.actual), (tip, None))
         self.assertEqual(repo.refs(), {"crew": tip, "ops/x": tip})
 
     def test_invalid_names_and_ids(self) -> None:

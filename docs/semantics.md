@@ -833,7 +833,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 - `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
   (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises
-  `RefConflictError` (`.expected`, `.actual`) and changes nothing. Waiting longer than
+  `RefConflictError` (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not
+  exist (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested
+  refs, which stay. Waiting longer than
   `lock_timeout` seconds (default 10) for another writer raises `RepositoryLockedError` (also a
   `TimeoutError`); a lock file left by a crashed process must be deleted by hand. Reading refs and
   objects takes no lock.

@@ -1062,6 +1062,8 @@ impl Repository {
     /// lock file (`Locked` if another writer holds it longer than the lock timeout).
     /// `CommitNotFound` if `new` is not stored. A ref and a ref nested below it (`a` and `a/b`)
     /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
+    /// Deleting a ref that does not exist (`None`, `None`) changes nothing, also for the name of
+    /// a directory of nested refs.
     pub fn update_ref(
         &self,
         name: &str,
@@ -1105,6 +1107,12 @@ impl Repository {
                 expected: expected.map(|c| c.to_string()),
                 actual: actual.map(|c| c.to_string()),
             });
+        }
+        if new.is_none() && actual.is_none() {
+            // Nothing to delete: `path` may be the directory of other refs, which stay.
+            drop(held);
+            self.prune_ref_dirs(dir);
+            return Ok(());
         }
         match new {
             Some(id) => {
