@@ -43,6 +43,9 @@ to:
   variable. `None` means no bound. The default is `(0, None)`, as in SciPy's `linprog`.
 
 Numbers are `int`s of any size, finite `float`s (their exact binary value) or `Fraction`s.
+Generators serve as well as lists: each row, pair and coefficient is converted before the next one
+is asked for, so a generator may fill one list or dict again and again.
+
 The result is a `LinearProgramResult`:
 
 | Attribute | Optimal | Infeasible | Unbounded |
@@ -125,7 +128,7 @@ values. Python integers cross the boundary as bytes, so they are not subject to 
 `multicommodity_flow(snapshot, commodities, *, objective="max_total", cost="cost")` routes
 several commodities through the same capacities: the edge weights. An undirected edge's
 capacity is shared by both directions, and every edge's by all commodities. `commodities` lists
-`(source, sink)` or `(source, sink, demand)` tuples.
+`(source, sink)` or `(source, sink, demand)` tuples (from a generator too, as above).
 
 | `objective` | Optimizes | Demands |
 |---|---|---|

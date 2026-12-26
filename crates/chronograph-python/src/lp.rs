@@ -12,7 +12,9 @@ use chronograph_core::{BigInt, Rational};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
+};
 
 use crate::{IntoPyResult, PySnapshot, check_id, exc, quoted, type_name};
 
@@ -120,13 +122,15 @@ impl<'py> Fractions<'py> {
     }
 }
 
-fn sequence<'py>(obj: &Bound<'py, PyAny>, what: &str) -> PyResult<Vec<Bound<'py, PyAny>>> {
+/// The iterator of an iterable argument. Convert each item before asking for the next one: a
+/// generator may yield one list or dict again and again, with other contents.
+fn iterate<'py>(obj: &Bound<'py, PyAny>, what: &str) -> PyResult<Bound<'py, PyIterator>> {
     if obj.is_instance_of::<PyString>() {
         return Err(PyTypeError::new_err(format!(
             "{what} must be an iterable, not a str"
         )));
     }
-    obj.try_iter()?.collect()
+    obj.try_iter()
 }
 
 fn relation(obj: &Bound<'_, PyAny>, row: usize) -> PyResult<Relation> {
@@ -297,10 +301,9 @@ pub(crate) fn linear_program(
     maximize: bool,
     float_guidance: bool,
 ) -> PyResult<PyLinearProgramResult> {
-    let costs: Vec<Rational> = sequence(objective, "objective")?
-        .iter()
+    let costs: Vec<Rational> = iterate(objective, "objective")?
         .enumerate()
-        .map(|(j, c)| rational(c, &format!("objective[{j}]")))
+        .map(|(j, c)| rational(&c?, &format!("objective[{j}]")))
         .collect::<PyResult<_>>()?;
     let n = costs.len();
     let pairs: Vec<(Option<Rational>, Option<Rational>)> = match bounds {
@@ -308,18 +311,17 @@ pub(crate) fn linear_program(
         Some(b) if b.is_none() => vec![(Some(Rational::zero()), None); n],
         Some(b) if is_pair_of_numbers(b)? => vec![bound_pair(b, "bounds")?; n],
         Some(b) => {
-            let items = sequence(b, "bounds")?;
-            if items.len() != n {
+            let pairs: Vec<_> = iterate(b, "bounds")?
+                .enumerate()
+                .map(|(j, p)| bound_pair(&p?, &format!("bounds[{j}]")))
+                .collect::<PyResult<_>>()?;
+            if pairs.len() != n {
                 return Err(exc::InvalidValueError::new_err((format!(
                     "bounds must give one pair per variable ({n}), got {}",
-                    items.len()
+                    pairs.len()
                 ),)));
             }
-            items
-                .iter()
-                .enumerate()
-                .map(|(j, p)| bound_pair(p, &format!("bounds[{j}]")))
-                .collect::<PyResult<_>>()?
+            pairs
         }
     };
     let mut lp = LinearProgram::new(if maximize {
@@ -330,16 +332,17 @@ pub(crate) fn linear_program(
     for (c, (l, u)) in costs.into_iter().zip(pairs) {
         lp.add_variable(c, l, u).py()?;
     }
-    let rows = match constraints {
-        Some(c) if !c.is_none() => sequence(c, "constraints")?,
-        _ => Vec::new(),
-    };
-    for (i, row) in rows.iter().enumerate() {
+    let rows = constraints
+        .filter(|c| !c.is_none())
+        .map(|c| iterate(c, "constraints"))
+        .transpose()?;
+    for (i, row) in rows.into_iter().flatten().enumerate() {
+        let row = row?;
         let triple = row.is_instance_of::<PyTuple>() || row.is_instance_of::<PyList>();
         if !triple || row.len()? != 3 {
             return Err(PyTypeError::new_err(format!(
                 "constraint {i} must be a (coefficients, relation, rhs) triple, got {}",
-                type_name(row)
+                type_name(&row)
             )));
         }
         let coefs = row.get_item(0)?;
@@ -354,25 +357,29 @@ pub(crate) fn linear_program(
                     )));
                 }
                 let j: usize = key.extract().map_err(|_| {
+                    // Not every int has a decimal form: Python limits the digits.
+                    let shown = key
+                        .extract::<i64>()
+                        .map_or_else(|_| "index beyond 64 bits".to_owned(), |k| k.to_string());
                     exc::InvalidValueError::new_err((format!(
-                        "constraint {i}: unknown variable {key}"
+                        "constraint {i}: unknown variable {shown}"
                     ),))
                 })?;
                 entries.push((j, rational(&value, &format!("constraint {i} coefficient"))?));
             }
         } else {
-            let dense = sequence(&coefs, &format!("constraint {i} coefficients"))?;
-            if dense.len() != n {
-                return Err(exc::InvalidValueError::new_err((format!(
-                    "constraint {i}: {} coefficients for {n} variables",
-                    dense.len()
-                ),)));
-            }
-            for (j, v) in dense.iter().enumerate() {
-                let a = rational(v, &format!("constraint {i} coefficient"))?;
+            let mut len = 0;
+            for v in iterate(&coefs, &format!("constraint {i} coefficients"))? {
+                let a = rational(&v?, &format!("constraint {i} coefficient"))?;
                 if !a.is_zero() {
-                    entries.push((j, a));
+                    entries.push((len, a));
                 }
+                len += 1;
+            }
+            if len != n {
+                return Err(exc::InvalidValueError::new_err((format!(
+                    "constraint {i}: {len} coefficients for {n} variables"
+                ),)));
             }
         }
         let rel = relation(&row.get_item(1)?, i)?;
@@ -539,13 +546,14 @@ pub(crate) fn multicommodity_flow(
         }
     };
     let mut list = Vec::new();
-    for (k, item) in sequence(commodities, "commodities")?.iter().enumerate() {
+    for (k, item) in iterate(commodities, "commodities")?.enumerate() {
+        let item = item?;
         let tuple = item.is_instance_of::<PyTuple>() || item.is_instance_of::<PyList>();
         let len = if tuple { item.len()? } else { 0 };
         if !(len == 2 || len == 3) {
             return Err(PyTypeError::new_err(format!(
                 "commodity {k} must be a (source, sink) or (source, sink, demand) tuple, got {}",
-                type_name(item)
+                type_name(&item)
             )));
         }
         let demand = if len == 3 {

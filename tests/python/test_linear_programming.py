@@ -12,9 +12,9 @@ import math
 import os
 import random
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import chronograph as cg
 from chronograph import _native
@@ -358,13 +358,85 @@ class LinearPrograms(unittest.TestCase):
         highs = linprog(c, A_ub=a_ub, b_ub=b_ub, method="highs")
         self.assertAlmostEqual(float(res.objective), highs.fun, places=6)
 
+    def test_generators_may_reuse_what_they_yield(self) -> None:
+        """Every item is read before the next one is asked for: a generator that fills one list,
+        dict or number again and again gives the program that independent rows give."""
+
+        class Ratio:
+            numerator = 0
+            denominator = 1
+
+        def numbers(values: Sequence[Fraction]) -> Iterator[Any]:
+            ratio = Ratio()
+            for v in values:
+                ratio.numerator, ratio.denominator = v.numerator, v.denominator
+                yield ratio
+            ratio.denominator = 0
+
+        def pairs(bounds: list[Bound]) -> Iterator[Any]:
+            pair: list[Any] = []
+            for bound in bounds:
+                pair[:] = bound
+                yield pair
+            pair.clear()
+
+        def triples(rows: list[Row], n: int, buffer: Any) -> Iterator[Any]:
+            triple: list[Any] = []
+            for coef, relation, rhs in rows:
+                if isinstance(buffer, dict):
+                    buffer.clear()
+                    buffer.update(coef)
+                    triple[:] = [buffer, relation, rhs]
+                elif isinstance(buffer, list):
+                    buffer[:] = [coef.get(j, 0) for j in range(n)]
+                    triple[:] = [buffer, relation, rhs]
+                else:
+                    triple[:] = [numbers([coef.get(j, Fraction(0)) for j in range(n)]), relation, rhs]
+                yield triple
+            triple.clear()
+            if buffer is not None:
+                buffer.clear()
+
+        rng = random.Random(8)
+        buffers: list[Any] = [[], {}, None]
+        statuses = set()
+        for case in range(90):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(1, 4), rng.randint(1, 5))
+            expected = alg.linear_program(c, rows, bounds=bounds, maximize=maximize)
+            for buffer in buffers:
+                got = alg.linear_program(
+                    numbers(c), triples(rows, len(c), buffer), bounds=cast(Any, pairs(bounds)), maximize=maximize
+                )
+                with self.subTest(case=case, buffer=type(buffer).__name__):
+                    check_certificate(got, c, rows, bounds, maximize)
+                    for name in ("status", "objective", "x", "duals", "reduced_costs", "ray"):
+                        self.assertEqual(getattr(got, name), getattr(expected, name), name)
+            statuses.add(expected.status)
+        self.assertEqual(statuses, {"optimal", "infeasible", "unbounded"})
+
+    def test_an_error_while_iterating_propagates(self) -> None:
+        def failing(*items: Any) -> Iterator[Any]:
+            yield from items
+            raise LookupError("mid-iteration")
+
+        calls: list[Callable[[], object]] = [
+            lambda: alg.linear_program(failing(1)),
+            lambda: alg.linear_program([1], failing(([1], "<=", 1))),
+            lambda: alg.linear_program([1], [(cast(Any, failing(1)), "<=", 1)]),
+            lambda: alg.linear_program([1], bounds=cast(Any, failing((0, 1)))),
+        ]
+        for i, call in enumerate(calls):
+            with self.subTest(call=i), self.assertRaisesRegex(LookupError, "mid-iteration"):
+                call()
+
     def test_inputs_are_validated(self) -> None:
         with self.assertRaises(cg.InvalidValueError):
             alg.linear_program([1], [([1], "<", 1)])  # type: ignore[list-item]
         with self.assertRaises(cg.InvalidValueError):
             alg.linear_program([1, 2], [([1], "<=", 1)])  # one coefficient for two variables
-        with self.assertRaises(cg.InvalidValueError):
-            alg.linear_program([1], [({3: 1}, "<=", 1)])
+        for index, shown in ((3, "3"), (-1, "-1"), (2**64, "index beyond 64 bits"), (10**5000, "index beyond 64 bits")):
+            with self.assertRaisesRegex(cg.InvalidValueError, f"constraint 0: unknown variable {shown}"):
+                alg.linear_program([1], [({index: 1}, "<=", 1)])
         with self.assertRaises(cg.InvalidValueError):
             alg.linear_program([1], bounds=[(2, 1)])
         with self.assertRaises(cg.InvalidValueError):

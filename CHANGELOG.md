@@ -277,6 +277,9 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
   `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
   by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).
+- **Python: exact optimization.** `linear_program` and `multicommodity_flow` convert every
+  constraint, bound and commodity before they ask for the next one. A generator that filled one
+  list or dict again and again gave the answer to another program (#387).
 
 ## 0.4.0 — unreleased
 
