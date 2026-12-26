@@ -18,7 +18,8 @@ Profiles
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
 if a mandatory step fails, errors, cannot run, or exits 0 without the evidence it must produce
 (INCOMPLETE: no recognized test summary, no executed test, an unexplained skip, a wrong contract
-total, missing campaign counters). Only the Python standard library is used.
+total, missing campaign counters). A step that hangs is ended at its time limit with all its
+processes (ERROR), and the next one runs. Only the Python standard library is used.
 """
 
 from __future__ import annotations
@@ -42,9 +43,11 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import time
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -230,41 +233,124 @@ class Campaign(CargoTests):
 Evidence = CargoTests | UnitTests
 
 
-def execute(argv: list[str], cwd: Path, env: dict[str, str], timeout: float | None) -> tuple[str, int | None]:
-    """The output of a command and its exit code; after a timeout what it printed until then, and None."""
-    session = {} if os.name == "nt" else {"start_new_session": True}
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **session,  # type: ignore[call-overload]
-    )
-    try:
-        return proc.communicate(timeout=timeout)[0], proc.returncode
-    except BaseException as e:
-        # Also the processes that the command started: a hanging test keeps the output of `cargo test` open.
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False)
-        else:
-            with contextlib.suppress(ProcessLookupError):
+# Time limits, in seconds. A step that hangs must end long before its job of the CI workflows does, whose other steps,
+# summary and artifact would be lost with it. In CI the slowest step that uses the default took 12 minutes, and the
+# long ones 18; tests/scripts/test_ci_matrix.py compares the limits with those of the jobs.
+STEP_LIMIT = 30 * 60
+LONG_STEP_LIMIT = 60 * 60
+# How long the processes of a command may take to end once they are told to.
+ENDING = 10
+# The exit code of a command that was ended.
+KILLED = 0x40010004 if os.name == "nt" else -signal.SIGKILL
+
+
+@contextlib.contextmanager
+def process_tree(argv: Sequence[str], **options: Any) -> Iterator[tuple[subprocess.Popen[bytes], Callable[[], None]]]:
+    """A command that has been started, and a function that ends it with every process that comes from it. That
+    includes those that it leaves behind, whose parent is gone: on Windows a job object holds them all, elsewhere a
+    process group (which a process can leave)."""
+    if os.name != "nt":
+        proc = subprocess.Popen(argv, start_new_session=True, **options)
+
+        def end_group() -> None:
+            # Without waiting for the command before: until then no other group can have its number.
+            with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-        output = proc.communicate()[0]
-        if not isinstance(e, subprocess.TimeoutExpired):
-            raise
-        return f"{output}\n[verify] TIMEOUT after {timeout}s", None
+
+        yield proc, end_group
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32, ntdll = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll")
+    kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.CloseHandle.argtypes = ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # Suspended until it is in the job, for a process belongs to the job of the one that starts it.
+        create_suspended = 0x4
+        proc = subprocess.Popen(argv, creationflags=create_suspended, **options)
+        handle = int(proc._handle)  # type: ignore[attr-defined]
+        if not kernel32.AssignProcessToJobObject(job, handle) or ntdll.NtResumeProcess(handle) < 0:
+            error = ctypes.WinError(ctypes.get_last_error())
+            proc.kill()
+            raise error
+        yield proc, lambda: kernel32.TerminateJobObject(job, KILLED)
+    finally:
+        kernel32.CloseHandle(job)
+
+
+def joined(thread: threading.Thread, timeout: float) -> bool:
+    """Waits for the end of a thread and returns whether it came in time. The wait has pieces, because on Windows
+    nobody hears Ctrl+C in one."""
+    deadline = time.monotonic() + timeout
+    while thread.is_alive() and (left := deadline - time.monotonic()) > 0:
+        thread.join(min(left, 1.0))
+    return not thread.is_alive()
+
+
+def execute(
+    argv: list[str], cwd: Path, env: dict[str, str], timeout: float, log: Path | None = None
+) -> tuple[str, int | None]:
+    """The output of a command and its exit code; after a timeout what it printed until then, and None.
+
+    A command is at its end when nobody writes its output any more, so the limit holds for the processes that it
+    leaves behind as well. They are ended with it. If one of them stays, the result does not wait for it: it says so
+    and has the output until then. The file `log` gets the output as it comes, in case somebody ends this process."""
+    options = {"cwd": cwd, "env": env, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "bufsize": 0}
+    with process_tree(argv, **options) as (proc, end):
+        pipe, pieces, start, note = proc.stdout, [], time.monotonic(), ""
+
+        def read() -> None:
+            with pipe, open(log or os.devnull, "wb", buffering=0) as file:
+                while piece := pipe.read(1 << 16):
+                    pieces.append(piece)
+                    file.write(piece)
+
+        # Popen.communicate() would keep on Windows what it has read as long as the pipe is open.
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            if not joined(reader, timeout):
+                raise subprocess.TimeoutExpired(argv, timeout)
+            proc.wait(max(0.0, start + timeout - time.monotonic()))
+            code: int | None = proc.returncode
+        except BaseException as e:
+            for _ in range(10 * ENDING):
+                end()  # more than once, because one of them may just have been starting another one
+                reader.join(0.1)
+                if not reader.is_alive():
+                    break
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(ENDING)
+            if not isinstance(e, subprocess.TimeoutExpired):
+                raise
+            code, note = None, f"\n[verify] TIMEOUT after {timeout}s"
+            if proc.returncode not in (None, KILLED):
+                note += f": the command had ended (exit code {proc.returncode}), a process that it left behind had not"
+            if reader.is_alive():
+                note += f"\n[verify] a process of the command could not be ended within {ENDING}s and may still run"
+    output = io.TextIOWrapper(io.BytesIO(b"".join(pieces)), encoding="utf-8", errors="replace").read()
+    return output + note, code
 
 
 class Runner:
-    def __init__(self, profile: str, env: dict[str, str], toolchain_note: str) -> None:
+    """Runs the steps of a profile, each within a time limit (`limit` seconds unless the step has its own): one that
+    hangs is an ERROR, and the next one runs. The evidence is written as it comes about, so that it is there even if
+    somebody ends this process."""
+
+    def __init__(self, profile: str, env: dict[str, str], toolchain_note: str, limit: float = STEP_LIMIT) -> None:
         stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
         self.profile = profile
         self.env = env
         self.toolchain_note = toolchain_note
+        self.limit = limit
         self.out_dir = EVIDENCE_ROOT / f"{profile}-{stamp}"
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.results: list[StepResult] = []
@@ -301,7 +387,7 @@ class Runner:
         log_path = self._log_path(name)
         print(f"[verify] {name}: {' '.join(args)}", flush=True)
         start = time.perf_counter()
-        output, code = execute([exe, *args[1:]], cwd, env, timeout)
+        output, code = execute([exe, *args[1:]], cwd, env, self.limit if timeout is None else timeout, log_path)
         seconds = time.perf_counter() - start
         log_path.write_text(output, encoding="utf-8")
         counts = parse(output) if parse else {}
@@ -337,14 +423,22 @@ class Runner:
         return result
 
     def check(self, name: str, fn: Callable[[], tuple[bool, str]], *, mandatory: bool = True) -> bool:
-        """Records an in-process check; `fn` returns (ok, details)."""
+        """Records an in-process check; `fn` returns (ok, details). At the time limit the run goes on without it."""
         print(f"[verify] {name}", flush=True)
         start = time.perf_counter()
-        try:
-            ok, details = fn()
-            status = "PASS" if ok else "FAIL"
-        except Exception as exc:  # recorded as an ERROR step
-            status, details = "ERROR", f"{type(exc).__name__}: {exc}"
+        outcome: list[tuple[str, str]] = []
+
+        def work() -> None:
+            try:
+                ok, details = fn()
+                outcome.append(("PASS" if ok else "FAIL", details))
+            except (Exception, SystemExit) as exc:  # recorded as an ERROR step
+                outcome.append(("ERROR", f"{type(exc).__name__}: {exc}"))
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        done = joined(worker, self.limit)
+        status, details = outcome[0] if done else ("ERROR", f"TIMEOUT after {self.limit}s")
         log_path = self._log_path(name)
         log_path.write_text(details, encoding="utf-8")
         self._record(
@@ -368,6 +462,7 @@ class Runner:
 
     def _record(self, result: StepResult) -> None:
         self.results.append(result)
+        self._write_summary("UNFINISHED")
         tag = "" if result.mandatory else " (optional)"
         extra = f" {result.counts}" if result.counts else ""
         note = f" - {result.note}" if result.note and result.status != "PASS" else ""
@@ -376,29 +471,33 @@ class Runner:
     def ok(self) -> bool:
         return all(r.status == "PASS" for r in self.results if r.mandatory)
 
-    def finish(self) -> int:
-        failed = [r for r in self.results if r.mandatory and r.status != "PASS"]
-        by_status: dict[str, int] = {}
-        for r in self.results:
-            by_status[r.status] = by_status.get(r.status, 0) + 1
+    def _write_summary(self, result: str, **more: object) -> Path:
         summary = {
             "profile": self.profile,
-            "finished_utc": _dt.datetime.now(_dt.UTC).isoformat(),
+            "result": result,
             "platform": platform.platform(),
             "machine": platform.machine(),
             "python": sys.version,
             "toolchain": self.toolchain_note,
-            "fingerprint": source_fingerprint(),
-            "result": "PASS" if not failed else "FAIL",
-            "status_counts": by_status,
-            "failed_mandatory": [f"{r.name}: {r.status}" for r in failed],
+            **more,
+            "status_counts": self._by_status(),
+            "failed_mandatory": [f"{r.name}: {r.status}" for r in self.results if r.mandatory and r.status != "PASS"],
             "steps": [r.__dict__ for r in self.results],
             **self.extra,
         }
         path = self.out_dir / "summary.json"
         path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"[verify] summary: {path.relative_to(ROOT)} -> {summary['result']} {by_status}")
-        return 0 if not failed else 1
+        return path
+
+    def _by_status(self) -> dict[str, int]:
+        return dict(Counter(r.status for r in self.results))
+
+    def finish(self) -> int:
+        result = "PASS" if self.ok() else "FAIL"
+        finished = _dt.datetime.now(_dt.UTC).isoformat()
+        path = self._write_summary(result, finished_utc=finished, fingerprint=source_fingerprint())
+        print(f"[verify] summary: {path.relative_to(ROOT)} -> {result} {self._by_status()}")
+        return 0 if result == "PASS" else 1
 
 
 def cargo_test_counts(output: str) -> dict[str, int]:
@@ -1264,8 +1363,7 @@ def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = Fa
     """Runs every tests/python module against the installed package; NetworkX must be present
     (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
     with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY, _SCIPY and _ARROW).
-    Verbose output names every skip, so that only the known platform skips can pass. A suite that
-    hangs fails after 30 minutes instead of blocking the run."""
+    Verbose output names every skip, so that only the known platform skips can pass."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
@@ -1278,7 +1376,6 @@ def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = Fa
         cwd=cwd,
         env=env,
         parse=unittest_counts,
-        timeout=1800,
         evidence=UnitTests(allowed_skips=python_suite_skips(py, numpy=numpy)),
     )
 
@@ -1411,7 +1508,6 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         and r.run(
             "[sdist] install from source distribution",
             [*INSTALL_ARTIFACT, "--python", py, "--no-binary", "chronograph-vg", sdist],
-            timeout=1800,
         ).status
         == "PASS"
         and r.check(
@@ -1495,7 +1591,6 @@ def packed_crate(r: Runner, tmp: Path) -> Path | None:
         env=dict(r.env, CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0"),
         parse=cargo_test_counts,
         evidence=PackageTests(),
-        timeout=3600,
     )
     return package
 
@@ -1668,6 +1763,7 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
             env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
             parse=unittest_counts,
             evidence=UnitTests(allowed_skips=python_suite_skips(py)),
+            timeout=LONG_STEP_LIMIT,
         )
         if python.status != "PASS":
             return False
@@ -1879,6 +1975,7 @@ def profile_full(r: Runner, controls: bool = True) -> None:
         "release-mode test suite (incl. full-size stress subprocesses)",
         ["cargo", "test", "--release", "--locked"],
         parse=cargo_test_counts,
+        timeout=LONG_STEP_LIMIT,
     )
     doc_env = dict(r.env, RUSTDOCFLAGS="-D warnings")
     r.run(
@@ -1912,7 +2009,9 @@ def profile_full(r: Runner, controls: bool = True) -> None:
         evidence=campaign,
     )
     if controls:
-        r.run("mutation controls (disposable copy)", [sys.executable, ROOT / "scripts" / "mutation_controls.py"])
+        # It takes about two hours, and each of its steps has a limit of its own.
+        script = [sys.executable, ROOT / "scripts" / "mutation_controls.py"]
+        r.run("mutation controls (disposable copy)", script, timeout=6 * 3600)
     else:
         r.skip("mutation controls", "--no-controls: run scripts/mutation_controls.py as well", mandatory=False)
     ffi_pass(r)

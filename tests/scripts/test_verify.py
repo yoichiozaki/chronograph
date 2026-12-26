@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 import types
@@ -71,6 +72,47 @@ class Execute(unittest.TestCase):
         self.assertEqual(
             verify.execute([sys.executable, "-c", "print(1); exit(3)"], REAL_ROOT, dict(os.environ), 60), ("1\n", 3)
         )
+
+    def left_behind(self, child: str, limit: float) -> tuple[str, int | None, float]:
+        """The result of a command that starts `child` and ends without waiting for it, and the seconds it took."""
+        script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        start = time.monotonic()
+        output, code = verify.execute([sys.executable, "-c", script], REAL_ROOT, dict(os.environ), limit)
+        return output, code, time.monotonic() - start
+
+    def test_a_timeout_holds_for_what_the_command_leaves_behind(self) -> None:
+        # The command is gone, but another process has its output: a test that hangs after `cargo test` crashed.
+        child = "import time; print('early', flush=True); time.sleep(40); print('late', flush=True)"
+        output, code, seconds = self.left_behind(child, 5)
+        self.assertLess(seconds, 30)
+        self.assertIsNone(code)
+        ended = "the command had ended (exit code 0), a process that it left behind had not"
+        # It is really gone, or the output would say that it may still run.
+        self.assertEqual(output, f"early\n\n[verify] TIMEOUT after 5s: {ended}")
+        # Within the limit its output belongs to the command.
+        late = "import sys, time; time.sleep(1); sys.stdout.buffer.write(b'\\xc3\\xa9 \\xff\\r\\n')"
+        self.assertEqual(self.left_behind(late, 60)[:2], ("\u00e9 \ufffd\n", 0))
+
+    def test_a_process_that_cannot_be_ended_does_not_hold_up_the_result(self) -> None:
+        tree = verify.process_tree
+
+        @contextlib.contextmanager
+        def immortal(*args: Any, **options: Any) -> Any:
+            with tree(*args, **options) as (proc, _):
+                yield proc, lambda: None
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(verify, "process_tree", immortal),
+            mock.patch.object(verify, "ENDING", 1),
+        ):
+            # It ends with the directory.
+            wait = f"while pathlib.Path({tmp!r}).exists():\n    time.sleep(0.05)\n"
+            output, code, seconds = self.left_behind(f"import pathlib, time\nprint('early', flush=True)\n{wait}", 5)
+        self.assertLess(seconds, 30)
+        self.assertIsNone(code)
+        self.assertTrue(output.startswith("early\n\n[verify] TIMEOUT after 5s: the command had ended"), output)
+        self.assertTrue(output.endswith("could not be ended within 1s and may still run"), output)
 
 
 class CargoEvidence(unittest.TestCase):
@@ -742,6 +784,50 @@ class RunnerGate(unittest.TestCase):
     def test_failures_stay_failures(self) -> None:
         output = "Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"
         self.assertEqual(self.run_step(output, parse=verify.unittest_counts).status, "FAIL")
+
+    def summary(self) -> dict[str, Any]:
+        text = (self.runner.out_dir / "summary.json").read_text(encoding="utf-8")
+        return json.loads(text)  # type: ignore[no-any-return]
+
+    def test_a_step_that_hangs_is_an_error_and_the_run_goes_on(self) -> None:
+        self.assertEqual(self.runner.limit, verify.STEP_LIMIT)
+        self.runner.limit = 5
+        hanging = "import time; print('test a ... ok', flush=True); time.sleep(600)"
+        late = threading.Event()
+        self.addCleanup(late.set)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step = self.runner.run("hangs", [sys.executable, "-c", hanging], parse=verify.cargo_test_counts)
+            self.runner.limit = 1
+            self.assertFalse(self.runner.check("hangs as well", lambda: (late.wait(600), "too late")))
+            self.runner.limit = 60
+            self.assertEqual(self.run_step(CARGO_OK, parse=verify.cargo_test_counts).status, "PASS")
+            self.assertEqual(self.runner.finish(), 1)
+        self.assertEqual((step.status, step.exit_code), ("ERROR", None))
+        log = (verify.ROOT / step.log).read_text(encoding="utf-8")
+        self.assertEqual(log, "test a ... ok\n\n[verify] TIMEOUT after 5s")
+        summary = self.summary()
+        self.assertEqual([s["status"] for s in summary["steps"]], ["ERROR", "ERROR", "PASS"])
+        self.assertEqual(summary["steps"][1]["note"], "TIMEOUT after 1s")
+        self.assertEqual(summary["failed_mandatory"], ["hangs: ERROR", "hangs as well: ERROR"])
+        self.assertEqual(summary["result"], "FAIL")
+
+    def test_the_evidence_is_there_before_the_run_ends(self) -> None:
+        # Somebody may end the run from outside, as a CI job at its limit.
+        self.run_step("")
+        look = (
+            "import json, pathlib, time\n"
+            f"out = pathlib.Path({str(self.runner.out_dir)!r})\n"
+            "print('so far', flush=True)\n"
+            "while (out / '01-looks.log').read_text() == '':\n    time.sleep(0.05)\n"
+            "summary = json.loads((out / 'summary.json').read_text())\n"
+            "print((out / '01-looks.log').read_text().strip(), summary['result'], len(summary['steps']))\n"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            step = self.runner.run("looks", [sys.executable, "-c", look], timeout=60)
+            self.assertEqual(self.runner.finish(), 0)
+        log = (verify.ROOT / step.log).read_text(encoding="utf-8")
+        self.assertEqual(log, "so far\nso far UNFINISHED 1\n")
+        self.assertEqual((self.summary()["result"], len(self.summary()["steps"])), ("PASS", 2))
 
 
 class SiteTests(unittest.TestCase):

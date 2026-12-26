@@ -26,6 +26,7 @@ jobs:
   macos:
     name: native checks + wheels (macos-latest, CPython 3.11, 3.14t, 3.15, 3.15t)
     runs-on: macos-latest
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,6 +56,7 @@ jobs:
           cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
           cargo test --doc --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
       - name: Release-mode test suite
+        timeout-minutes: 75
         run: cargo test --release --locked
       - name: Dist profile (every wheel family + sdist, fresh venvs, installed acceptance, examples, mypy)
         # Also after a failed native check, as when the two were separate jobs.
