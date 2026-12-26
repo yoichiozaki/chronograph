@@ -146,12 +146,15 @@ class Queries(unittest.TestCase):
         self.assertEqual(rows.rows[1:], ((EX + "bob", rdf.literal(25)), (EX + "carol", rdf.literal(41))))
         self.assertEqual([rdf.value(a or "") for a in rows.column("age")[1:]], [25, 41])
         self.assertEqual(next(iter(rows)), {"who": rows.rows[0][0]})
-        with self.assertRaises(KeyError):
-            rows.column("nope")
+        with self.assertRaisesRegex(cg.NotFoundError, r"^no variable '\?who' among \['who', 'age'\]$") as missing:
+            rows.column("?who")
+        self.assertIsInstance(missing.exception, KeyError)
+        with self.assertRaises(TypeError):
+            rows.column(0)  # type: ignore[arg-type]
         count = sparql.query(s, f"SELECT (COUNT(*) AS ?n) {{ ?s <{EX}age> ?a }}")
         assert isinstance(count, sparql.Solutions)
         self.assertEqual(rdf.value(count.value() or ""), 3)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(cg.InvalidValueError, "^expected one row and one variable, got 3 x 2$"):
             rows.value()
         self.assertIs(sparql.query(s, f"ASK {{ <{EX}bob> <{EX}knows> ?x }}"), True)
         self.assertIs(sparql.query(s, f"ASK {{ <{EX}dan> ?p ?o }}"), False)
@@ -174,6 +177,11 @@ class Queries(unittest.TestCase):
         self.assertEqual(len(rdf.triples(t)), 6)
         for fmt in ("ntriples", "turtle"):
             self.assertEqual(rdf.parse(graph.serialize(fmt), fmt).content_digest(), t.content_digest())
+        for wrong in (None, 1, b"turtle"):
+            with self.assertRaisesRegex(TypeError, f"^format must be a str, not {type(wrong).__name__}$"):
+                graph.serialize(wrong)  # type: ignore[arg-type]
+        with self.assertRaises(cg.InvalidValueError):
+            graph.serialize("n3")
         self.assertEqual(
             sparql.query(t, f"SELECT (COUNT(*) AS ?n) {{ ?a <{EX}friend> ?x . ?x <{EX}is> ?b }}").value(),  # type: ignore[union-attr]
             rdf.literal(3),
@@ -277,8 +285,15 @@ class Queries(unittest.TestCase):
             ages["results"]["bindings"], [{"a": {"type": "literal", "value": "25", "datatype": XSD + "integer"}}]
         )
         self.assertEqual(json.loads(sparql.to_json(True)), {"head": {}, "boolean": True})
-        with self.assertRaises(cg.InvalidValueError):
-            sparql.to_json(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
+        writers: list[Callable[[Any], str]] = [sparql.to_json, sparql.to_xml]
+        for write in writers:
+            with self.assertRaisesRegex(cg.InvalidValueError, "are graphs, not result sets"):
+                write(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))
+            for wrong in (123, 0, None, "true", rows.rows, s):
+                with self.assertRaisesRegex(
+                    TypeError, f"^result must be Solutions or a bool, not {type(wrong).__name__}$"
+                ):
+                    write(wrong)
 
     def test_csv_tsv_and_xml_formats_read_back(self) -> None:
         texts = ["", "plain", "a,b", 'say "hi"', "two\nlines\r\n", "tab\there", "<&>]]>", "=1+1", "ü 猫 \U0001f600"]
@@ -334,8 +349,6 @@ class Queries(unittest.TestCase):
         yes = ElementTree.fromstring(sparql.to_xml(True)).find(RESULTS + "boolean")
         assert yes is not None
         self.assertEqual(yes.text, "true")
-        with self.assertRaises(cg.InvalidValueError):
-            sparql.to_xml(sparql.query(s, "CONSTRUCT WHERE { ?s ?p ?o }"))  # type: ignore[arg-type]
         control = sparql.Solutions(("x",), ((rdf.literal("bell\x07"),),))
         with self.assertRaisesRegex(cg.InvalidValueError, r"U\+0007"):
             control.to_xml()

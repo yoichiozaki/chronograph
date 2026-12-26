@@ -29,6 +29,7 @@ from typing import Any, TypeAlias
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
 from chronograph._native import Graph, Snapshot, _sparql_query, _sparql_update
+from chronograph._query import _index
 
 __all__ = [
     "Param",
@@ -66,17 +67,16 @@ class Solutions:
             yield {v: t for v, t in zip(self.variables, row, strict=True) if t is not None}
 
     def column(self, variable: str) -> list[str | None]:
-        """Every value of ``variable`` (``KeyError`` if it is not projected)."""
-        if variable not in self.variables:
-            raise KeyError(variable)
-        i = self.variables.index(variable)
+        """Every value of ``variable``, named without ``?`` (:class:`~chronograph.NotFoundError`, a
+        ``KeyError``, if it is not projected)."""
+        i = _index(self.variables, variable, "variable")
         return [row[i] for row in self.rows]
 
     def value(self) -> str | None:
-        """The only value of a result with one row and one variable (``ValueError``
-        otherwise)."""
+        """The only value of a result with one row and one variable
+        (:class:`~chronograph.InvalidValueError`, a ``ValueError``, otherwise)."""
         if len(self.rows) != 1 or len(self.variables) != 1:
-            raise ValueError(f"expected one row and one variable, got {len(self.rows)} x {len(self.variables)}")
+            raise InvalidValueError(f"expected one row and one variable, got {len(self.rows)} x {len(self.variables)}")
         return self.rows[0][0]
 
     def to_json(self) -> str:
@@ -144,6 +144,8 @@ class Triples:
     def serialize(self, format: rdf.Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
         """The triples as an RDF document (see :func:`chronograph.rdf.serialize`)."""
         rdf._entries("prefixes", prefixes)
+        if not isinstance(format, str):
+            raise TypeError(f"format must be a str, not {type(format).__name__}")
         if format.lower() in ("ntriples", "nt", "n-triples", "application/n-triples"):
             return "".join(f"{_nt(t.subject)} <{t.predicate}> {_nt(t.object)} .\n" for t in self.triples)
         return rdf.serialize(self.to_snapshot(), format, prefixes=prefixes)
@@ -321,7 +323,7 @@ def to_json(result: Solutions | bool) -> str:
         return json.dumps({"head": {}, "boolean": result}, separators=(",", ":"))
     if isinstance(result, Solutions):
         return result.to_json()
-    raise InvalidValueError(_NOT_A_RESULT_SET)
+    raise _no_result_set(result)
 
 
 def to_xml(result: Solutions | bool) -> str:
@@ -332,10 +334,13 @@ def to_xml(result: Solutions | bool) -> str:
         return _xml_document("", f"<boolean>{str(result).lower()}</boolean>")
     if isinstance(result, Solutions):
         return result.to_xml()
-    raise InvalidValueError(_NOT_A_RESULT_SET)
+    raise _no_result_set(result)
 
 
-_NOT_A_RESULT_SET = "CONSTRUCT and DESCRIBE results are graphs, not result sets: use Triples.serialize"
+def _no_result_set(result: object) -> Exception:
+    if isinstance(result, Triples):
+        return InvalidValueError("CONSTRUCT and DESCRIBE results are graphs, not result sets: use Triples.serialize")
+    return TypeError(f"result must be Solutions or a bool, not {type(result).__name__}")
 
 
 def update(

@@ -78,9 +78,12 @@ class Basics(unittest.TestCase):
         self.assertEqual(len(r), 2)
         self.assertEqual(list(r), [{"c": "Tokyo", "m": "Fuji", "w": 100}, {"c": "Osaka", "m": "Fuji", "w": 300}])
         self.assertEqual(r.column("w"), [100, 300])
-        with self.assertRaises(KeyError):
+        with self.assertRaisesRegex(cg.NotFoundError, r"^no column 'missing' among \['c', 'm', 'w'\]$") as missing:
             r.column("missing")
-        with self.assertRaises(ValueError):
+        self.assertIsInstance(missing.exception, KeyError)
+        with self.assertRaises(TypeError):
+            r.column(0)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(cg.InvalidValueError, "^expected one row and one column, got 2 x 3$"):
             r.value()
         edges = cg.query(self.v2, "MATCH ()-[r]->() RETURN r ORDER BY r")
         self.assertEqual(edges.column("r"), [["Osaka", "Fuji"], ["Tokyo", "Fuji"], ["Tokyo", "Osaka"]])

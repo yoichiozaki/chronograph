@@ -33,6 +33,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn, TypeAlias
 
+from chronograph._errors import InvalidValueError
 from chronograph._native import (
     Snapshot,
     _ontology_align,
@@ -345,13 +346,18 @@ class Correspondence(NamedTuple):
     def triple(self, vocabulary: Literal["owl", "skos"] = "owl") -> Triple:
         """The triple that states it: ``owl:equivalentClass`` / ``owl:equivalentProperty`` or
         ``rdfs:subClassOf`` / ``rdfs:subPropertyOf`` (``"owl"``), or ``skos:exactMatch``,
-        ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``)."""
+        ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``).
+        :class:`~chronograph.InvalidValueError` for another vocabulary, relation or kind."""
+        if vocabulary not in ("owl", "skos"):
+            raise InvalidValueError(f"a vocabulary is 'owl' or 'skos', not {vocabulary!r}")
+        if self.relation not in ("=", "<", ">"):
+            raise InvalidValueError(f"a relation is '=', '<' or '>', not {self.relation!r}")
+        if self.kind not in ("class", "property"):
+            raise InvalidValueError(f"a kind is 'class' or 'property', not {self.kind!r}")
         cls = self.kind == "class"
         if vocabulary == "skos":
             p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[self.relation]
             return Triple(self.source, SKOS + p, self.target)
-        if vocabulary != "owl":
-            raise ValueError(f"vocabulary must be 'owl' or 'skos', not {vocabulary!r}")
         if self.relation == "=":
             return Triple(self.source, OWL + ("equivalentClass" if cls else "equivalentProperty"), self.target)
         sub = RDFS + ("subClassOf" if cls else "subPropertyOf")
@@ -372,14 +378,19 @@ def _correspondence(raw: _RawCorrespondence) -> Correspondence:
 def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCorrespondence]:
     out = []
     for item in alignment:
+        if isinstance(item, str):
+            raise TypeError("an alignment is an iterable of correspondences, not of str")
         c = item if isinstance(item, Correspondence) else Correspondence(*item)  # type: ignore[arg-type]
         if not isinstance(c.source, str) or not isinstance(c.target, str):
             raise TypeError("a correspondence relates two IRIs (str)")
         if isinstance(c.confidence, bool) or not isinstance(c.confidence, int | float):
             raise TypeError(f"a confidence is a float, not {type(c.confidence).__name__}")
-        confidence = float(c.confidence)
+        try:
+            confidence = float(c.confidence)
+        except OverflowError:  # an int beyond the floats
+            confidence = math.inf if c.confidence > 0 else -math.inf
         if not math.isfinite(confidence):
-            raise ValueError(f"a confidence is in [0, 1], not {c.confidence}")
+            raise InvalidValueError(f"a confidence is in [0, 1], not {confidence}")
         if not isinstance(c.relation, str) or not isinstance(c.kind, str) or not isinstance(c.matcher, str):
             raise TypeError("relation, kind and matcher are str")
         out.append((c.source, c.target, c.relation, confidence, c.kind, c.matcher))

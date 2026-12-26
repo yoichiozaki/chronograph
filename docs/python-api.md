@@ -638,7 +638,7 @@ assert done.value() == "4" and done.counters.edges_created == 1 and work.weight(
 | Member | Description |
 |---|---|
 | `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
-| `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column; the single value. |
+| `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column (`NotFoundError` for another name); the single value (`InvalidValueError` unless there is one row and one column). |
 | `execute(graph, text, params=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
 | `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
@@ -793,7 +793,7 @@ assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") i
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
 | `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
-| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column; the only value; the JSON results format; one dict per row. |
+| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); the JSON results format; one dict per row. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
 | `sparql.to_json(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format. |
 

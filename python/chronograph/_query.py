@@ -8,10 +8,20 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
+from chronograph._errors import InvalidValueError, NotFoundError
 from chronograph._native import Snapshot, _query
 from chronograph._types import AttrInput, AttrValue
 
 __all__ = ["QueryResult", "query"]
+
+
+def _index(names: tuple[str, ...], name: str, kind: str) -> int:
+    """The position of ``name`` among the ``names`` of the columns of a result."""
+    if not isinstance(name, str):
+        raise TypeError(f"the name of a {kind} must be a str, not {type(name).__name__}")
+    if name not in names:
+        raise NotFoundError(f"no {kind} {name!r} among {list(names)}")
+    return names.index(name)
 
 
 @dataclass(frozen=True)
@@ -32,16 +42,16 @@ class QueryResult:
             yield dict(zip(self.columns, row, strict=True))
 
     def column(self, name: str) -> list[AttrValue | None]:
-        """Every value of column ``name`` (``KeyError`` if there is no such column)."""
-        if name not in self.columns:
-            raise KeyError(name)
-        index = self.columns.index(name)
+        """Every value of column ``name`` (:class:`~chronograph.NotFoundError`, a ``KeyError``, if
+        there is no such column)."""
+        index = _index(self.columns, name, "column")
         return [row[index] for row in self.rows]
 
     def value(self) -> AttrValue | None:
-        """The only value of a result with one row and one column (``ValueError`` otherwise)."""
+        """The only value of a result with one row and one column
+        (:class:`~chronograph.InvalidValueError`, a ``ValueError``, otherwise)."""
         if len(self.rows) != 1 or len(self.columns) != 1:
-            raise ValueError(f"expected one row and one column, got {len(self.rows)} x {len(self.columns)}")
+            raise InvalidValueError(f"expected one row and one column, got {len(self.rows)} x {len(self.columns)}")
         return self.rows[0][0]
 
 

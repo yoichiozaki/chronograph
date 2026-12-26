@@ -19,6 +19,7 @@ an enumeration of every subset of small alignments, and RDF round trips.
 
 from __future__ import annotations
 
+import math
 import pathlib
 import random
 import re
@@ -26,6 +27,7 @@ import threading
 import unittest
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
+from typing import Any
 
 import chronograph as cg
 from chronograph import ontology, rdf
@@ -725,8 +727,38 @@ class Alignment(unittest.TestCase):
         broader = c._replace(relation=">")
         self.assertEqual(broader.triple(), rdf.Triple("http://b/y", RDFS + "subClassOf", "http://a/x"))
         self.assertEqual(broader.triple("skos").predicate, "http://www.w3.org/2004/02/skos/core#narrowMatch")
-        with self.assertRaises(ValueError):
-            c.triple("rdf")  # type: ignore[arg-type]
+        # A typo is an error, not another axiom.
+        relations: list[dict[str, Any]] = [{"relation": r} for r in ("==", "!=", "x", "", "≡", None)]
+        kinds: list[dict[str, Any]] = [{"kind": k} for k in ("Class", "individual", "", None)]
+        vocabularies: list[Any] = ["owl", "skos"]
+        for wrong in relations + kinds:
+            for vocabulary in vocabularies:
+                with self.subTest(wrong=wrong, vocabulary=vocabulary), self.assertRaises(cg.InvalidValueError):
+                    c._replace(**wrong).triple(vocabulary)
+            if None not in wrong.values():
+                with self.subTest(wrong=wrong), self.assertRaises(cg.InvalidValueError):
+                    ontology.evaluate([c._replace(**wrong)], [])
+        for other in ("rdf", "OWL", "", None):
+            with self.subTest(vocabulary=other), self.assertRaises(cg.InvalidValueError):
+                c.triple(other)  # type: ignore[arg-type]
+
+    def test_correspondences_are_checked_wherever_they_are_given(self) -> None:
+        empty = rdf.parse("", "nt")
+        uses: list[Callable[[Any], object]] = [
+            lambda alignment: ontology.evaluate(alignment, []),
+            lambda alignment: ontology.evaluate([], alignment),
+            lambda alignment: ontology.repair(empty, empty, alignment),
+            lambda alignment: ontology.integrate(empty, empty, alignment),
+        ]
+        for i, use in enumerate(uses):
+            # Some of these have no float, and some no decimal text.
+            for confidence in (math.nan, math.inf, -math.inf, 10**400, -(10**400), 10**5000, -(10**5000)):
+                message = r"^a confidence is in \[0, 1\], not (nan|-?inf)$"
+                with self.subTest(use=i, message=message), self.assertRaisesRegex(cg.InvalidValueError, message):
+                    use([("x:a", "x:b", "=", confidence)])
+            for wrong in ([("x:a", "x:b", "=", True)], [("x:a", "x:b", "=", "1")], [("x:a", 1)], ["ab"], "ab", [1], 1):
+                with self.subTest(use=i, wrong=wrong), self.assertRaises(TypeError):
+                    use(wrong)
 
 
 class Repairs(unittest.TestCase):

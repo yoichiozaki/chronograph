@@ -284,6 +284,11 @@ Versioned knowledge graphs, live queries and exact optimization
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
   `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
+- **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
+  `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
+  vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of
+  results raise `NotFoundError`, `InvalidValueError` and `NodeNotFoundError` instead of the plain
+  built-ins they are subclasses of, and `sparql.to_json(3)` is a `TypeError` (#439).
 - **Python: annotations resolve at run time.** `typing.get_type_hints` works for every public
   function, method and property; it failed for eight of them, among them `sparql.query`,
   `rdf.canonicalize` and `from_networkx` (#362).

@@ -487,6 +487,11 @@ class Analytics(unittest.TestCase):
         b.add_edges([(u, v, w) for (u, v), w in sorted(m.edges.items(), reverse=True)])
         sa, sb = a.commit("a"), b.commit("b")
         self.assertEqual(cg.pagerank(sa), cg.pagerank(sb))
+        with self.assertRaises(cg.NodeNotFoundError) as missing:
+            cg.pagerank(sa).score("nowhere")
+        self.assertEqual(missing.exception.node, "nowhere")
+        with self.assertRaises(TypeError):
+            cg.pagerank(sa).score(1)  # type: ignore[arg-type]
         self.assertEqual(cg.label_propagation(sa), cg.label_propagation(sb))
         for bad in (-0.5, 1.5, float("nan")):
             with self.assertRaises(cg.InvalidValueError):

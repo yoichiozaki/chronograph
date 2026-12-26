@@ -156,6 +156,9 @@ class Arguments(unittest.TestCase):
             "LocalIndex": cg.local_index(s, lambda snapshot, node: node),
             "Datalog": cg.datalog(s, "r(X) :- node(X)."),
             "StandingQuery": cg.standing_query(s, "MATCH (n) RETURN n"),
+            "QueryResult": cg.query(s, "MATCH (n) RETURN n"),
+            "PageRankResult": cg.pagerank(s),
+            "LabelPropagationResult": cg.label_propagation(s),
             "Repository": repository,
             "RemoteRepository": cg.RemoteRepository("http://127.0.0.1:1/"),
             "Solutions": solutions,
@@ -278,7 +281,7 @@ class Arguments(unittest.TestCase):
             if call.owner in RESULTS or call.owner == "RemoteRepository":
                 continue
             found += 1
-            with self.subTest(call.label), contextlib.suppress(cg.ChronographError, KeyError, FileNotFoundError):
+            with self.subTest(call.label), contextlib.suppress(cg.ChronographError, FileNotFoundError):
                 self.arguments(call)()
         self.assertGreater(found, 600)
 
@@ -437,8 +440,8 @@ class Arguments(unittest.TestCase):
         self.assertLessEqual({"save", "to_networkx", "query", "execute", "rdf.serialize", "ontology.repair"}, found)
 
 
-RESULTS = {"ExecuteResult", "LabelPropagationResult", "PageRankResult", "QueryResult", "RepositoryServer"}
-"""The classes that the sweeps leave out: their methods take nothing but a name, or nothing."""
+RESULTS = {"ExecuteResult", "RepositoryServer"}
+"""The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
 SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}
 """The integer parameters that take negative values."""
 WIDE = {
