@@ -1074,7 +1074,19 @@ struct Merged {
 
 impl Scan {
     /// The next match, as `[subject, predicate, object]`.
+    #[inline]
     pub(crate) fn next(&mut self, store: &mut Store) -> Result<Option<[Tid; 3]>> {
+        // The case that long scans are in. (Only the edges of nodes leave something in `more`.)
+        if let Part::Keys(keys) = &mut self.part
+            && let Some(quad) = keys.next_pair()
+        {
+            store.matched += 1;
+            return Ok(Some(quad));
+        }
+        self.advance(store)
+    }
+
+    fn advance(&mut self, store: &mut Store) -> Result<Option<[Tid; 3]>> {
         if let Some(quad) = self.more.pop() {
             store.matched += 1;
             return Ok(Some(quad));
@@ -1202,11 +1214,18 @@ impl Keys {
         }
     }
 
+    /// The next of the edges that are being read.
+    #[inline]
+    fn next_pair(&mut self) -> Option<[Tid; 3]> {
+        let &(s, o) = self.pairs.get(self.pair)?;
+        self.pair += 1;
+        Some([Tid::node(s), self.predicate, Tid::node(o)])
+    }
+
     fn next(&mut self, store: &mut Store, sel: &GraphSel) -> Result<Option<[Tid; 3]>> {
         loop {
-            if let Some(&(s, o)) = self.pairs.get(self.pair) {
-                self.pair += 1;
-                return Ok(Some([Tid::node(s), self.predicate, Tid::node(o)]));
+            if let Some(quad) = self.next_pair() {
+                return Ok(Some(quad));
             }
             let Some(key) = self.keys.get(self.key) else {
                 return Ok(None);

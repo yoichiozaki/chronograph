@@ -268,6 +268,27 @@ impl<'a> Eval<'a> {
         Cursor::new(op).rest(self)
     }
 
+    /// Whether a solution passes all filters of a group.
+    pub(super) fn passes(&mut self, fs: &[CExpr], row: &mut Row) -> Result<bool> {
+        for f in fs {
+            if !self.ebv_of(f, row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Makes `to` the solution with the values of `from` in the slots `map`, and nothing else.
+    pub(super) fn project(&self, from: &Row, map: &[(Slot, Slot)], to: &mut Row) {
+        to.scope = 0;
+        to.fill(UNBOUND);
+        for &(a, b) in map {
+            if !self.substituted(b).is_bound() {
+                to[b] = from[a];
+            }
+        }
+    }
+
     /// Assigns the values of the expressions in a solution. A variable that an enclosing `EXISTS`
     /// gives a value keeps it: only the solutions that assign the same one remain.
     pub(super) fn extend(&mut self, mut row: Row, items: &[(Slot, CExpr)]) -> Result<Option<Row>> {

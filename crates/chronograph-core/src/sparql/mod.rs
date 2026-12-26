@@ -292,8 +292,9 @@ fn run_query(
     let mut solutions = ev.solutions(&plan.op);
     Ok(match &plan.output {
         Output::Select(columns) => {
-            let mut rows = Vec::new();
-            while let Some(row) = solutions.next(&mut ev).map_err(unbox)? {
+            let solutions = solutions.rest(&mut ev).map_err(unbox)?;
+            let mut rows = Vec::with_capacity(solutions.len());
+            for row in solutions {
                 let mut r = Vec::with_capacity(columns.len());
                 for (_, s) in columns {
                     let t = row[*s];
@@ -310,7 +311,7 @@ fn run_query(
                 rows,
             })
         }
-        Output::Ask => QueryResult::Boolean(solutions.next(&mut ev).map_err(unbox)?.is_some()),
+        Output::Ask => QueryResult::Boolean(solutions.any(&mut ev).map_err(unbox)?),
         Output::Construct(template) => {
             let rows = solutions.rest(&mut ev).map_err(unbox)?;
             QueryResult::Graph(construct(&mut ev, &rows, template)?)

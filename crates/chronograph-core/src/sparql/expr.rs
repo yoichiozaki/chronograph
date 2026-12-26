@@ -610,10 +610,10 @@ impl Eval<'_> {
         }
         let subst = std::mem::replace(&mut self.subst, merged);
         let eager = std::mem::replace(&mut self.eager, e.stateful);
-        let first = Cursor::new(&e.pattern).next(self);
+        let found = Cursor::new(&e.pattern).any(self);
         self.subst = subst;
         self.eager = eager;
-        Ok(first?.is_some() != e.negated)
+        Ok(found? != e.negated)
     }
 
     /// `||` (`decisive` is true) or `&&` (false) with the three-valued logic of section 17.2:
