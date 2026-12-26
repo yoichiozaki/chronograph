@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{Edge, FlowEdge, Halves, require_nodes, require_undirected, to_edge, to_ids};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -55,7 +56,10 @@ impl Network {
         self.level.iter_mut().for_each(|l| *l = usize::MAX);
         self.level[s] = 0;
         let mut queue = VecDeque::from([s]);
+        let ticker = Ticker::new();
+        ticker.tick_by(self.level.len() / 64);
         while let Some(x) = queue.pop_front() {
+            ticker.tick();
             let mut e = self.head[x];
             while e != END {
                 let y = self.to[e];
@@ -74,8 +78,11 @@ impl Network {
         let mut total = 0;
         let mut path: Vec<usize> = Vec::new();
         let mut x = s;
+        let ticker = Ticker::new();
         while total < limit {
+            ticker.tick();
             if x == t {
+                ticker.tick_by(path.len() / 16);
                 let push = path
                     .iter()
                     .map(|&e| self.cap[e])
@@ -93,6 +100,7 @@ impl Network {
             }
             let mut advanced = false;
             while self.iter[x] != END {
+                ticker.tick();
                 let e = self.iter[x];
                 let y = self.to[e];
                 if self.cap[e] > 0 && self.level[y] == self.level[x] + 1 {
@@ -140,7 +148,9 @@ impl Network {
         let mut seen = vec![false; self.head.len()];
         seen[s] = true;
         let mut stack = vec![s];
+        let ticker = Ticker::new();
         while let Some(x) = stack.pop() {
+            ticker.tick();
             let mut e = self.head[x];
             while e != END {
                 let y = self.to[e];
@@ -160,6 +170,7 @@ fn network(g: &Frozen, unit: bool) -> (Network, Vec<(usize, usize, usize)>) {
     let mut net = Network::new(g.n());
     let mut arcs = Vec::new();
     for (u, v, w) in g.edge_list() {
+        g.tick();
         if u == v {
             continue;
         }
@@ -337,6 +348,7 @@ fn split_network(g: &Frozen, edge_cap: u128) -> Network {
         net.add(v, v + n, 1, 0);
     }
     for (u, v, _) in g.edge_list() {
+        g.tick();
         if u == v {
             continue;
         }
@@ -518,6 +530,7 @@ pub fn stoer_wagner(snapshot: &Snapshot, weighted: bool) -> Result<(u128, Halves
     let mut best = (u128::MAX, Vec::new());
     for phase in 0..n - 1 {
         let start = (0..n).find(|&v| alive[v]).unwrap_or(0);
+        g.tick_by(1 + n / 32);
         let mut in_a = vec![false; n];
         let mut key = vec![0u128; n];
         let mut heap = BinaryHeap::new();
@@ -526,6 +539,7 @@ pub fn stoer_wagner(snapshot: &Snapshot, weighted: bool) -> Result<(u128, Halves
         let remaining = n - phase;
         let mut added = 0;
         while let Some((k, Reverse(v))) = heap.pop() {
+            g.tick();
             if in_a[v] || k != key[v] && v != start {
                 continue;
             }
@@ -550,6 +564,7 @@ pub fn stoer_wagner(snapshot: &Snapshot, weighted: bool) -> Result<(u128, Halves
         // Merge `last` into `prev`.
         let moved = std::mem::take(&mut adj[last]);
         for (u, w) in moved {
+            g.tick();
             adj[u].remove(&last);
             if u != prev {
                 *adj[prev].entry(u).or_insert(0) += w;
@@ -673,6 +688,7 @@ pub fn min_cost_flow(
         if u == v {
             continue;
         }
+        g.tick();
         let cap = capacity(&g.ids[u], &g.ids[v]).unwrap_or(supply);
         let id = arcs.len();
         add(&mut arcs, &mut out, u, v, cap, i128::from(w));
@@ -694,11 +710,13 @@ pub fn min_cost_flow(
     let mut pot = vec![0i128; n + 2];
     let mut sent = 0u128;
     while sent < supply {
+        g.tick_by(1 + n / 32);
         let mut dist = vec![i128::MAX; n + 2];
         let mut via = vec![usize::MAX; n + 2];
         dist[s] = 0;
         let mut heap = BinaryHeap::from([Reverse((0i128, s))]);
         while let Some(Reverse((d, x))) = heap.pop() {
+            g.tick();
             if d > dist[x] {
                 continue;
             }

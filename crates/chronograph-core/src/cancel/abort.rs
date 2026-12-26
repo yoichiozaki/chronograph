@@ -28,6 +28,9 @@ impl Ticker {
 
     #[inline(always)]
     pub(crate) fn tick(&self) {}
+
+    #[inline(always)]
+    pub(crate) fn tick_by(&self, _: usize) {}
 }
 
 pub(crate) fn shield<T>(f: impl FnOnce() -> T) -> T {

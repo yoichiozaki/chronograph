@@ -15,6 +15,7 @@ use std::sync::Arc;
 use super::new_snapshot;
 use super::portable::{ln, ln_1p};
 use super::rng::Rng;
+use crate::cancel::{Ticker, poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::{MAX_LIVE_NODES, Snapshot};
 
@@ -78,7 +79,10 @@ fn pair_count(n: usize, directed: bool) -> u128 {
 
 fn numbered(n: usize) -> Result<Vec<Arc<str>>> {
     let mut out = room(nodes(n)? as u128, "node count")?;
-    out.extend((0..n).map(name));
+    for i in 0..n {
+        poll();
+        out.push(name(i));
+    }
     Ok(out)
 }
 
@@ -92,6 +96,7 @@ fn build(
     let mut seen = BTreeSet::new();
     let mut edges: Edges = Vec::new();
     for (u, v) in pairs {
+        poll();
         let key = if directed || u <= v { (u, v) } else { (v, u) };
         if seen.insert(key) {
             edges.push((name(key.0), name(key.1), 1));
@@ -220,6 +225,7 @@ pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
     let mut edges: Edges = room(2 * count as u128, "edge count")?;
     for i in 0..m {
         for j in 0..n {
+            poll();
             nodes.push(id(i, j));
             if i + 1 < m {
                 edges.push((id(i, j), id(i + 1, j), 1));
@@ -244,6 +250,7 @@ pub fn hypercube_graph(n: usize) -> Result<Snapshot> {
     let mut edges: Edges = Vec::new();
     for x in 0..count {
         for b in 0..n {
+            poll();
             let y = x ^ (1 << b);
             if x < y {
                 edges.push((id(x), id(y), 1));
@@ -285,6 +292,7 @@ pub fn barbell_graph(m1: usize, m2: usize) -> Result<Snapshot> {
     edges_fit(pair_count(m1, true) + m2 as u128 + 1)?;
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for u in 0..m1 {
+        poll_by(1 + m1 / 64);
         for v in u + 1..m1 {
             pairs.push((u, v));
             pairs.push((m1 + m2 + u, m1 + m2 + v));
@@ -433,8 +441,10 @@ pub fn connected_caveman_graph(l: usize, k: usize) -> Result<Snapshot> {
             let base = c * k;
             (0..k).flat_map(move |i| (i + 1..k).map(move |j| (base + i, base + j)))
         })
+        .inspect(|_| poll())
         .collect();
     for start in (0..n).step_by(k) {
+        poll();
         pairs.remove(&(start, start + 1));
         let other = (start + n - 1) % n;
         pairs.insert((start.min(other), start.max(other)));
@@ -498,6 +508,7 @@ pub fn gnm_random_graph(n: usize, m: usize, seed: u64, directed: bool) -> Result
                 .filter(move |&v| v != u && (directed || u < v))
                 .map(move |v| (u, v))
         })
+        .inspect(|_| poll())
         .filter(|pair| !chosen.contains(pair))
         .collect::<Vec<_>>();
     build(directed, n, pairs, "gnm random graph")
@@ -606,6 +617,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
     let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     for j in 1..=k / 2 {
         for u in 0..n {
+            poll();
             let v = (u + j) % n;
             adj[u].insert(v);
             adj[v].insert(u);
@@ -657,6 +669,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     let mut lattice = Vec::new();
     for j in 1..=k / 2 {
         for u in 0..n {
+            poll();
             let v = (u + j) % n;
             adj[u].insert(v);
             adj[v].insert(u);
@@ -703,6 +716,7 @@ pub fn random_regular_graph(d: usize, n: usize, seed: u64) -> Result<Snapshot> {
     }
     let others = (0..n)
         .flat_map(|u| (u + 1..n).map(move |v| (u, v)))
+        .inspect(|_| poll())
         .filter(|pair| !present.contains(pair));
     build(false, n, others, "random regular graph")
 }
@@ -728,6 +742,7 @@ fn regular_pairs(d: usize, n: usize, rng: &mut Rng) -> Result<(Vec<Pair>, HashSe
             rng.shuffle(&mut stubs);
             let mut rest = Vec::new();
             for pair in stubs.chunks(2) {
+                poll();
                 let e = ordered(pair[0], pair[1]);
                 if e.0 != e.1 && present.insert(e) {
                     edges.push(e);
@@ -857,7 +872,11 @@ fn bernoulli_indexes(count: u128, p: f64, rng: &mut Rng, mut f: impl FnMut(u128)
         return;
     }
     if p >= 1.0 {
-        (0..count).for_each(f);
+        let ticker = Ticker::new();
+        for i in 0..count {
+            ticker.tick();
+            f(i);
+        }
         return;
     }
     let lp = ln_1p(-p);
@@ -943,6 +962,7 @@ fn geometric_pairs(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
         grid.entry((cell(x), cell(y))).or_default().push(v);
     }
     let mut pairs = Vec::new();
+    let ticker = Ticker::new();
     for (u, &(x, y)) in pos.iter().enumerate() {
         let (cx, cy) = (cell(x), cell(y));
         for dx in -1..=1 {
@@ -950,6 +970,7 @@ fn geometric_pairs(pos: &[(f64, f64)], radius: f64) -> Vec<(usize, usize)> {
                 let Some(list) = grid.get(&(cx + dx, cy + dy)) else {
                     continue;
                 };
+                ticker.tick_by(1 + list.len() / 64);
                 for &v in list {
                     let (ex, ey) = (pos[v].0 - x, pos[v].1 - y);
                     if u < v && ex * ex + ey * ey <= r2 {
@@ -1000,6 +1021,7 @@ pub fn random_labeled_tree(n: usize, seed: u64) -> Result<Snapshot> {
         .collect();
     let mut pairs = Vec::new();
     for &c in &code {
+        poll();
         let Some(std::cmp::Reverse(leaf)) = leaves.pop() else {
             break;
         };
@@ -1028,6 +1050,7 @@ pub fn havel_hakimi_graph(degrees: &[usize]) -> Result<Snapshot> {
     let mut rem: Vec<usize> = degrees.to_vec();
     let mut pairs = Vec::new();
     loop {
+        poll_by(1 + n / 8);
         let mut order: Vec<usize> = (0..n).filter(|&v| rem[v] > 0).collect();
         if order.is_empty() {
             break;

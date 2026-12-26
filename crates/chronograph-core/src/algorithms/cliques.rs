@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, require_undirected, to_groups, to_ids, to_map};
+use crate::cancel::{poll, poll_by};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -43,6 +44,7 @@ pub(crate) fn degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
         };
         removed[v] = true;
         order.push(v);
+        poll_by(1 + adj[v].len() / 4);
         for &u in &adj[v] {
             if !removed[u] {
                 buckets[deg[u]].remove(&u);
@@ -63,6 +65,7 @@ fn search_smaller(short: usize, long: usize) -> bool {
 /// Sorted intersection of two sorted slices.
 fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    poll_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
         return short
             .iter()
@@ -89,6 +92,7 @@ fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
 /// Size of the intersection of two sorted slices.
 fn intersection_size(a: &[usize], b: &[usize]) -> usize {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    poll_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
         return short
             .iter()
@@ -211,6 +215,7 @@ fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
     }
     bin[0] = 0;
     for i in 0..n {
+        poll();
         let v = vert[i];
         for &u in &adj[v] {
             if deg[u] > deg[v] {
@@ -237,6 +242,7 @@ pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     }
     let mut out = Vec::new();
     for &v in &order {
+        poll();
         let p: Vec<usize> = adj[v]
             .iter()
             .copied()
@@ -334,6 +340,7 @@ pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
             k += 1;
             let mut q = remaining.clone();
             while let Some(v) = first_one(&q) {
+                poll_by(1 + words / 32);
                 q[v / 64] &= !(1 << (v % 64));
                 remaining[v / 64] &= !(1 << (v % 64));
                 for (a, b) in q.iter_mut().zip(bits.row(v)) {
@@ -350,6 +357,7 @@ pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
         set: all,
     }];
     while let Some(frame) = stack.last_mut() {
+        poll();
         if frame.pos == frame.order.len() {
             stack.pop();
             current.pop();

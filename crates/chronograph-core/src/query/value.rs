@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::syntax::{BinOp, MAX_DEPTH};
 use crate::attrs::{Attrs, Value};
 use crate::bigint::BigInt;
+use crate::cancel::poll_by;
 use crate::error::{Error, Result};
 use crate::rational::Rational;
 
@@ -65,13 +66,24 @@ impl V {
             Value::Int(i) => V::Int(*i),
             Value::Float(x) => V::Float(*x),
             Value::Str(s) => V::Str(s.clone()),
-            Value::List(items) => V::List(items.iter().map(V::from_value).collect()),
+            Value::List(items) => {
+                poll_by(items.len() / 8);
+                V::List(items.iter().map(V::from_value).collect())
+            }
             Value::Map(map) => V::Map(
                 map.iter()
                     .map(|(k, v)| (k.clone(), V::from_value(v)))
                     .collect(),
             ),
         }
+    }
+
+    /// A copy, for which it polls: a list may be long.
+    pub(crate) fn copied(&self) -> V {
+        if let V::List(items) = self {
+            poll_by(items.len() / 8);
+        }
+        self.clone()
     }
 
     pub(crate) fn type_name(&self) -> &'static str {
@@ -681,6 +693,7 @@ pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
         BinOp::In => match y {
             V::Null => Ok(V::Null),
             V::List(items) => {
+                poll_by(items.len() / 8);
                 let mut unknown = false;
                 for item in &items {
                     match equal(&x, item) {

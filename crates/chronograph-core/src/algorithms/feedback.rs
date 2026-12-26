@@ -3,6 +3,7 @@
 
 use super::components::tarjan;
 use super::{Edge, require_directed, to_edge};
+use crate::cancel::{self, poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -62,6 +63,7 @@ pub fn feedback_arc_set(snapshot: &Snapshot, weighted: bool, exact: bool) -> Res
             position[i] = p;
         }
         for i in 0..k {
+            g.tick();
             for &(j, _) in &out[i] {
                 if position[i] > position[j] {
                     arcs.push(to_edge(&g, members[i], members[j]));
@@ -69,7 +71,7 @@ pub fn feedback_arc_set(snapshot: &Snapshot, weighted: bool, exact: bool) -> Res
             }
         }
     }
-    arcs.sort();
+    cancel::sort(&mut arcs);
     Ok(arcs)
 }
 
@@ -97,6 +99,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
                   outdeg: &mut Vec<usize>,
                   indeg: &mut Vec<usize>,
                   delta: &mut Vec<i128>| {
+        poll_by(1 + (out[v].len() + inc[v].len()) / 32);
         alive[v] = false;
         for &(j, x) in &out[v] {
             if alive[j] {
@@ -114,6 +117,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
     while left > 0 {
         let mut progressed = true;
         while progressed {
+            poll_by(1 + k / 32);
             progressed = false;
             for v in 0..k {
                 if alive[v] && outdeg[v] == 0 {
@@ -167,6 +171,7 @@ fn exact_order(out: &[Vec<(usize, i128)>], k: usize) -> Result<Vec<usize>> {
             if s & (1 << v) != 0 {
                 continue;
             }
+            poll();
             // Arcs from v to nodes placed before it point backward.
             let back: i128 = out[v]
                 .iter()

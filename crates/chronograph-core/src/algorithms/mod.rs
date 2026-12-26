@@ -56,6 +56,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -323,11 +324,19 @@ pub(crate) fn not_connected(g: &Frozen) -> Error {
 }
 
 pub(crate) fn to_ids(g: &Frozen, nodes: impl IntoIterator<Item = usize>) -> Vec<Arc<str>> {
-    nodes.into_iter().map(|v| g.id(v)).collect()
+    let id = |v| {
+        g.tick();
+        g.id(v)
+    };
+    nodes.into_iter().map(id).collect()
 }
 
 pub(crate) fn to_map<T>(g: &Frozen, values: impl IntoIterator<Item = (usize, T)>) -> NodeMap<T> {
-    values.into_iter().map(|(v, x)| (g.id(v), x)).collect()
+    let entry = |(v, x)| {
+        g.tick();
+        (g.id(v), x)
+    };
+    values.into_iter().map(entry).collect()
 }
 
 /// `(u, v)` in IDs, with `u <= v` for undirected graphs.
@@ -344,11 +353,12 @@ pub(crate) fn to_groups(g: &Frozen, groups: Vec<Vec<usize>>) -> Vec<Vec<Arc<str>
     let mut groups: Vec<Vec<usize>> = groups
         .into_iter()
         .map(|mut c| {
-            c.sort_unstable();
+            g.tick();
+            cancel::sort(&mut c);
             c
         })
         .collect();
-    groups.sort_unstable();
+    cancel::sort(&mut groups);
     groups.into_iter().map(|c| to_ids(g, c)).collect()
 }
 
@@ -385,6 +395,7 @@ pub(crate) fn for_each_attributed_edge(
     }
     let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
+        g.tick();
         let Some(bucket) = bucket else { continue };
         // The bucket owner is the tail of a directed edge.
         let u = index.get(owner as Handle) as usize;
@@ -408,6 +419,7 @@ pub(crate) fn for_each_parallel_edge(
         let Some(bucket) = bucket else { continue };
         let u = index.get(owner as Handle) as usize;
         for (other, records) in bucket.iter() {
+            g.tick();
             let v = index.get(*other) as usize;
             for record in records.values() {
                 if let Some((weight, attrs)) = crate::multi::decode_record(record) {

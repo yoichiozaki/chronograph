@@ -14,6 +14,7 @@ use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value};
+use crate::cancel;
 use crate::error::Result;
 use crate::lookup::{Kind, Nodes};
 
@@ -251,6 +252,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             // Ends the statement, which starts over on another view.
             return Err(err("too much was read by handles"));
         }
+        cancel::poll_by(neighbors.len() / 8);
         Ok(neighbors.into_iter())
     }
 
@@ -284,6 +286,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             } => (Some(*rel), *rel_slot, *node, *node_slot),
         };
         loop {
+            cancel::poll();
             // The next node to try, and the edge to it (those of a trail are used already).
             let (next, edge) = match (&mut frame.candidates, rel) {
                 (Candidates::Node(n), _) => (n.take(), None),
@@ -344,6 +347,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             return Ok(t.end);
         }
         loop {
+            cancel::poll();
             if let Some(end) = t.end.take() {
                 // Go on from the end of the trail, or give up its last edge if it is as long as
                 // it may be.

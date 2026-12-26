@@ -88,6 +88,15 @@ pub(crate) fn sort_by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ord
     });
 }
 
+/// `items.sort_by(compare)`, which keeps equal items in order, with polls.
+pub(crate) fn stable_sort_by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
+    let ticker = Ticker::new();
+    items.sort_by(|a, b| {
+        ticker.tick();
+        compare(a, b)
+    });
+}
+
 /// Fewer items than this are sorted at once, which takes milliseconds.
 const LONG: usize = 1 << 17;
 

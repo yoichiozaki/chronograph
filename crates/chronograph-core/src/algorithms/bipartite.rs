@@ -146,6 +146,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
     let mut mate = vec![usize::MAX; n];
     let mut dist = vec![usize::MAX; n];
     loop {
+        g.tick_by(n / 64);
         // Layers from free top nodes.
         let mut queue = VecDeque::new();
         for v in 0..n {
@@ -158,6 +159,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
         }
         let mut found = false;
         while let Some(u) = queue.pop_front() {
+            g.tick_by(1 + adj[u].len() / 64);
             for &w in &adj[u] {
                 match mate[w] {
                     usize::MAX => found = true,
@@ -181,6 +183,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
             let mut stack = vec![s];
             let mut path: Vec<usize> = Vec::new();
             while let Some(&u) = stack.last() {
+                g.tick();
                 if next[u] == adj[u].len() {
                     dist[u] = usize::MAX;
                     stack.pop();
@@ -192,6 +195,7 @@ fn hopcroft_karp(g: &Frozen, top: &[bool]) -> Vec<(usize, usize)> {
                 match mate[w] {
                     usize::MAX => {
                         path.push(w);
+                        g.tick_by(path.len() / 64);
                         // Augment along the stack: stack[i] -> path[i].
                         for (i, &x) in stack.iter().enumerate() {
                             let y = path[i];
@@ -308,6 +312,7 @@ pub fn minimum_weight_full_matching(
     let mut pot = vec![0i128; n];
     let mut mate = vec![usize::MAX; n];
     for s in (0..n).filter(|&v| is_row(v)) {
+        g.tick_by(n / 64);
         // Dijkstra over reduced costs from row s; columns reached through unmatched edges,
         // rows through matched ones.
         let mut dist = vec![i128::MAX; n];

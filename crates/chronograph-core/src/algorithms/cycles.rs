@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{Edge, Path, require_nodes, require_undirected, to_ids};
+use crate::cancel::poll_by;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -484,6 +485,7 @@ pub fn cycle_basis(snapshot: &Snapshot, root: Option<&str>) -> Result<Vec<Vec<Ar
                     let mut cycle = vec![nbr, z];
                     let mut p = pred[z];
                     while !pn.contains(&p) {
+                        g.tick_by(1 + pn.len() / 64);
                         cycle.push(p);
                         p = pred[p];
                     }
@@ -569,6 +571,7 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
         let lifted = |x: usize, layer: usize| x + layer * n;
         let mut best: Option<(u128, usize)> = None;
         let mut best_pred: Vec<(usize, usize)> = Vec::new();
+        g.tick_by(1 + m / 64);
         // The cheapest such cycle contains an edge of `base`, hence one of its endpoints.
         let mut starts: Vec<usize> = (0..m)
             .filter(|&e| bit(&base, e))
@@ -577,6 +580,7 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
         starts.sort_unstable();
         starts.dedup();
         for x in starts {
+            g.tick_by(1 + n / 16);
             let mut dist = vec![u128::MAX; 2 * n];
             let mut pred = vec![(usize::MAX, usize::MAX); 2 * n];
             let mut heap = std::collections::BinaryHeap::new();
@@ -625,6 +629,7 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
             cycle_vec[e / 64] |= 1 << (e % 64);
         }
         for o in &mut orth {
+            g.tick_by(1 + words / 32);
             let odd = o
                 .iter()
                 .zip(&cycle_vec)
@@ -657,6 +662,7 @@ fn cycle_order(edges: &[(usize, usize, u64)], ids: &[usize]) -> Vec<usize> {
     let (start, mut cur) = remaining.swap_remove(0);
     let mut out = vec![start];
     while cur != start {
+        poll_by(1 + remaining.len() / 64);
         out.push(cur);
         let Some(i) = remaining.iter().position(|&(a, b)| a == cur || b == cur) else {
             break;

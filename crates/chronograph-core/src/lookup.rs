@@ -30,6 +30,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, poll};
 use crate::graph::GraphState;
 use crate::pmap::{Iter, PMap};
 use crate::query::{cmp_values, node_labels, value_prefix};
@@ -293,12 +294,14 @@ impl Content<'_> {
             }
         };
         for (h, attrs) in self.state.node_attrs.iter() {
+            poll();
             let node = h as Handle;
             if !self.before.0.contains_key(&node) {
                 add(node, kind.values(|key| attrs.as_deref()?.get(key)));
             }
         }
         for &node in self.before.0.keys() {
+            poll();
             add(node, self.values(kind, node));
         }
         let names = lineage.symbols.view();
@@ -309,7 +312,9 @@ impl Content<'_> {
             _ => names.get(x).cmp(names.get(y)),
         };
         // Most comparisons end at the prefixes, which are in the order of their values.
-        entries.sort_unstable_by(|(p, a), (q, b)| p.cmp(q).then_with(|| compare(a, b, &nodes)));
+        cancel::sort_by(&mut entries, |(p, a), (q, b)| {
+            p.cmp(q).then_with(|| compare(a, b, &nodes))
+        });
         let entries = entries.into_iter().map(|(_, e)| (e, ())).collect();
         Index {
             tree: PMap::from_sorted(entries),
@@ -326,6 +331,7 @@ impl Content<'_> {
         probes::count(&probes::ADVANCED);
         let nodes = |a: u32, b: u32| names.get(a).cmp(names.get(b));
         for &node in older.0.keys() {
+            poll();
             let new = self.values(kind, node);
             let old = kind.values(|key| match older.get(node, key) {
                 Some(value) => value,
@@ -478,6 +484,7 @@ impl Recent {
                 .iter()
                 .filter(|c| kind.reads(&c.key))
             {
+                poll();
                 before.note(c.node, &c.key, &c.before);
             }
         }

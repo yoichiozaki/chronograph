@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::class::CharSet;
+use crate::cancel::Ticker;
 
 /// Most positions that the threads of a matcher may hold: two for every group it captures and
 /// every instruction that reads a character.
@@ -207,8 +208,10 @@ impl<'p> Matcher<'p> {
         };
         let mut at = from;
         let mut rest = text[from..].chars();
+        let ticker = Ticker::new();
         self.begin_step();
         loop {
+            ticker.tick();
             if all || open == 0 {
                 self.captures.fill(NONE);
                 if self.follow(0, certain + open, at, text) {
@@ -231,6 +234,7 @@ impl<'p> Matcher<'p> {
             at += c.len_utf8();
             self.begin_step();
             for i in 0..self.now.at.len() {
+                ticker.tick();
                 if !self.program.reads(self.now.at[i], c) {
                     continue;
                 }

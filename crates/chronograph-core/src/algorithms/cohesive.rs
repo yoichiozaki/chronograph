@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::cliques::simple_adj;
 use super::frozen::Frozen;
 use super::{Edge, EdgeMap, NodeMap, TotalF64, require_undirected, to_edge, to_ids, to_map};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -62,7 +63,9 @@ fn cores(adj: &[Vec<usize>]) -> Vec<usize> {
         bin[d] = bin[d - 1];
     }
     bin[0] = 0;
+    let ticker = Ticker::new();
     for i in 0..n {
+        ticker.tick();
         let v = vert[i];
         for &u in &adj[v] {
             if deg[u] > deg[v] {
@@ -217,6 +220,7 @@ pub fn onion_layers(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
             alive[v] = false;
         }
         for &v in &this {
+            g.tick();
             for &u in &adj[v] {
                 if alive[u] {
                     deg[u] -= 1;
@@ -240,7 +244,9 @@ type EdgeIndex = (Vec<(usize, usize)>, Vec<Vec<(usize, usize)>>);
 fn edge_index(adj: &[Vec<usize>]) -> EdgeIndex {
     let mut edges = Vec::new();
     let mut inc: Vec<Vec<(usize, usize)>> = vec![Vec::new(); adj.len()];
+    let ticker = Ticker::new();
     for (u, list) in adj.iter().enumerate() {
+        ticker.tick();
         for &v in list {
             if u < v {
                 let id = edges.len();
@@ -277,6 +283,7 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
         } else {
             (&inc[b], &inc[a], true)
         };
+        g.tick_by(1 + short.len() / 8);
         let mut out = Vec::new();
         for &(w, e1) in short {
             if let Ok(i) = long.binary_search_by_key(&w, |&(x, _)| x) {
@@ -300,6 +307,7 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
         (0..m).map(|e| std::cmp::Reverse((support[e], e))).collect();
     let mut k = 2;
     while let Some(std::cmp::Reverse((s, e))) = heap.pop() {
+        g.tick();
         if !alive[e] || s != support[e] {
             continue;
         }
@@ -321,6 +329,7 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
     }
     let mut out = EdgeMap::new();
     for (e, &(u, v)) in edges.iter().enumerate() {
+        g.tick();
         out.insert(to_edge(&g, u, v), truss[e]);
     }
     Ok(out)
@@ -376,6 +385,7 @@ pub fn densest_subgraph(snapshot: &Snapshot, iterations: usize) -> Result<(f64, 
         let mut left = n;
         let mut best_round = (edges as f64 / n as f64, 0usize);
         while let Some(std::cmp::Reverse((TotalF64(key), v))) = heap.pop() {
+            g.tick();
             if !alive[v] || key != load[v] + deg[v] as f64 {
                 continue;
             }

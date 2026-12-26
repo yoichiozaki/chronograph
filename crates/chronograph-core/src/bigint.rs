@@ -11,6 +11,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::cancel::{poll, poll_by};
 use crate::error::{Error, Result};
 
 /// An arbitrary-precision signed integer.
@@ -306,6 +307,14 @@ pub(crate) fn ldexp(mut x: f64, mut e: i64) -> f64 {
 // Magnitudes: little-endian `u32` limbs, possibly with trailing zeros on input, normalized on
 // output.
 
+/// Polls for `steps` steps on limbs.
+fn poll_limbs(steps: usize) {
+    poll_by(steps / 64);
+}
+
+/// Loops over at least so many limbs poll in between, too.
+const MANY: usize = 1024;
+
 fn trim(mut v: Vec<u32>) -> Vec<u32> {
     while v.last() == Some(&0) {
         v.pop();
@@ -382,10 +391,14 @@ fn mag_mul(a: &[u32], b: &[u32]) -> Vec<u32> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
+    poll_limbs(a.len() * b.len());
     let mut out = vec![0u32; a.len() + b.len()];
     for (i, &x) in a.iter().enumerate() {
         if x == 0 {
             continue;
+        }
+        if b.len() >= MANY {
+            poll();
         }
         let mut carry = 0u64;
         for (j, &y) in b.iter().enumerate() {
@@ -446,6 +459,7 @@ fn mag_has_low_bits(a: &[u32], bits: u64) -> bool {
 
 /// Quotient and remainder of `a` by the single limb `d > 0`.
 fn mag_div_small(a: &[u32], d: u32) -> (Vec<u32>, u32) {
+    poll_limbs(a.len());
     let mut q = vec![0u32; a.len()];
     let mut r = 0u64;
     for i in (0..a.len()).rev() {
@@ -469,6 +483,7 @@ fn mag_div_rem(u: &[u32], v: &[u32]) -> (Vec<u32>, Vec<u32>) {
     }
     let n = v.len();
     let m = u.len() - n;
+    poll_limbs((m + 1) * n);
     // D1: normalize so that the divisor's top limb has its high bit set.
     let s = v[n - 1].leading_zeros();
     let vn: Vec<u32> = if s == 0 {
@@ -491,6 +506,9 @@ fn mag_div_rem(u: &[u32], v: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let b: u64 = 1 << 32;
     let mut q = vec![0u32; m + 1];
     for j in (0..=m).rev() {
+        if n >= MANY {
+            poll();
+        }
         // D3: estimate the quotient digit from the top two limbs, then correct it.
         let num = (un[j + n] as u64) << 32 | un[j + n - 1] as u64;
         let mut qhat = num / vn[n - 1] as u64;
@@ -826,6 +844,7 @@ impl FromStr for BigInt {
             start += 9;
         }
         for chunk in chunks {
+            poll_limbs(mag.len());
             let value: u32 = chunk.parse().map_err(|_| invalid())?;
             let scale = 10u64.pow(chunk.len() as u32);
             let mut carry = value as u64;

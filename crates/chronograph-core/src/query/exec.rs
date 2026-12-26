@@ -27,6 +27,7 @@ use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, poll};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lookup::Kind;
@@ -1003,9 +1004,10 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         }
         let mut stages: Vec<Stage<'s, 'a, 'q, G>> = Vec::new();
         loop {
+            poll();
             let op = self.start + stages.len();
             let flow = if op == self.end {
-                self.arrive(row.clone())
+                self.arrive(row.iter().map(|v| v.as_ref().map(V::copied)).collect())
             } else {
                 match &self.plan.ops[op] {
                     Op::Match(m) => self.open_match(m, &mut stages),
@@ -1201,6 +1203,7 @@ pub(crate) fn run_reads<G: GraphView>(
         };
         if !empty_page {
             for row in rows {
+                poll();
                 if stream.run(row)? == Flow::Stop {
                     break;
                 }
@@ -1257,7 +1260,10 @@ fn finish_projection<G: GraphView>(
     };
     if p.distinct {
         let mut seen = BTreeSet::new();
-        projected.retain(|(values, _)| seen.insert(Key(values.clone())));
+        projected.retain(|(values, _)| {
+            poll();
+            seen.insert(Key(values.clone()))
+        });
     }
     if !p.order.is_empty() {
         projected = projection.sorted(projected)?;
@@ -1289,6 +1295,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
     fn each(&self) -> Result<Projected> {
         let mut out = Vec::with_capacity(self.rows.len());
         for (r, row) in self.rows.iter().enumerate() {
+            poll();
             let mut values = Vec::with_capacity(self.p.items.len());
             for (e, _) in &self.p.items {
                 let scope = Scope::new(row, self.slots);
@@ -1306,6 +1313,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
         let mut found: BTreeMap<Key, usize> = BTreeMap::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
         for (r, row) in self.rows.iter().enumerate() {
+            poll();
             let mut key = Vec::new();
             for (e, _) in self.p.items.iter().filter(|(e, _)| !has_aggregate(e)) {
                 let scope = Scope::new(row, self.slots);
@@ -1322,6 +1330,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
         }
         let mut out = Vec::with_capacity(members.len());
         for sources in members {
+            poll();
             let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
             let first = group.first().copied().unwrap_or(&self.unbound);
             let mut values = Vec::with_capacity(self.p.items.len());
@@ -1348,6 +1357,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
         let mut keyed = Vec::with_capacity(projected.len());
         let mut columns = HashMap::new();
         for (values, sources) in projected {
+            poll();
             name_columns(&self.p.items, &values, &mut columns);
             let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
             let scope = Scope {
@@ -1361,7 +1371,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
             }
             keyed.push((keys, (values, sources)));
         }
-        keyed.sort_by(|(a, _), (b, _)| {
+        cancel::stable_sort_by(&mut keyed, |(a, _), (b, _)| {
             for (k, (_, desc)) in self.p.order.iter().enumerate() {
                 let o = self.cx.order(&a[k], &b[k]);
                 let o = if *desc { o.reverse() } else { o };
@@ -1384,6 +1394,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
         let mut out = Vec::new();
         let mut columns = HashMap::new();
         for (values, sources) in rows {
+            poll();
             name_columns(&self.p.items, &values, &mut columns);
             let scope = Scope {
                 aliases: Some(&columns),
@@ -1427,7 +1438,10 @@ pub(crate) fn combine(program: &Program<'_>, rows: Vec<Vec<V>>) -> Vec<Vec<V>> {
     }
     let mut seen = BTreeSet::new();
     rows.into_iter()
-        .filter(|r| seen.insert(Key(r.clone())))
+        .filter(|r| {
+            poll();
+            seen.insert(Key(r.clone()))
+        })
         .collect()
 }
 
@@ -1468,7 +1482,10 @@ fn read(
         run_reads(&cx, part, 0, vec![unit_row(part)], &mut results, false)?;
     }
     let rows = combine(program, results);
-    let row = |values: &Vec<V>| values.iter().map(|v| cx.to_value(v)).collect();
+    let row = |values: &Vec<V>| {
+        poll();
+        values.iter().map(|v| cx.to_value(v)).collect()
+    };
     Ok(rows.iter().map(row).collect())
 }
 

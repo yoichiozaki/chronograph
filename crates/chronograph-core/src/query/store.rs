@@ -19,6 +19,7 @@ use super::syntax::Dir;
 use super::value::NameHasher;
 use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::lookup::{Index, Kind, Lookups};
@@ -396,6 +397,7 @@ impl Store {
             self.edges.remove(&key);
             self.unlink_extra(key);
         }
+        poll_by(self.parallel.len() / 16);
         self.parallel.retain(|p| p.pair != key);
         self.edge_count -= 1;
         self.counters.edges_deleted += parallel;
@@ -429,11 +431,12 @@ impl Store {
         let mut edge_unsets: Vec<(Arc<str>, Arc<str>, Arc<str>)> = Vec::new();
         let mut added: Vec<(Arc<str>, Arc<str>, u64)> = Vec::new();
         let mut keys: Vec<&(u32, u32)> = self.edges.keys().collect();
-        keys.sort_unstable_by(|a, b| {
+        cancel::sort_by(&mut keys, |a, b| {
             self.node_order(a.0, b.0)
                 .then_with(|| self.node_order(a.1, b.1))
         });
         for &key in keys {
+            poll();
             let state = &self.edges[&key];
             let (u, v) = (id(key.0), id(key.1));
             if multi {
@@ -471,8 +474,9 @@ impl Store {
         let mut node_sets: Vec<(Arc<str>, Arc<str>, Value)> = Vec::new();
         let mut node_unsets: Vec<(Arc<str>, Arc<str>)> = Vec::new();
         let mut touched: Vec<&u32> = self.nodes.keys().collect();
-        touched.sort_unstable_by(|a, b| self.node_order(**a, **b));
+        cancel::sort_by(&mut touched, |a, b| self.node_order(**a, **b));
         for &v in touched {
+            poll();
             let name = id(v);
             match (&self.nodes[&v], v < self.base_n) {
                 (None, true) => deleted.push(name),

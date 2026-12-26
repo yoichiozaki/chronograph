@@ -155,6 +155,15 @@ impl Ticker {
             n => self.0.set(n - 1),
         }
     }
+
+    /// The same as [`poll_by`].
+    #[inline(always)]
+    pub(crate) fn tick_by(&self, steps: usize) {
+        match (self.0.get() as usize).checked_sub(steps) {
+            Some(n) => self.0.set(n as u32),
+            None => self.0.set(look()),
+        }
+    }
 }
 
 impl Drop for Ticker {

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, Nodes, new_snapshot, require_undirected, to_groups, to_ids, to_map};
+use crate::cancel::{poll, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -43,6 +44,7 @@ fn mcs(adj: &[Vec<usize>]) -> Vec<usize> {
     let mut heap: BinaryHeap<(usize, Reverse<usize>)> = (0..n).map(|v| (0, Reverse(v))).collect();
     let mut order = Vec::with_capacity(n);
     while let Some((l, Reverse(v))) = heap.pop() {
+        poll();
         if done[v] || l != label[v] {
             continue;
         }
@@ -71,6 +73,7 @@ fn earlier_sets(adj: &[Vec<usize>], order: &[usize]) -> (Vec<Vec<usize>>, Vec<us
     let mut earlier = vec![Vec::new(); n];
     let mut parent = vec![usize::MAX; n];
     for &v in order {
+        poll();
         let before: Vec<usize> = adj[v]
             .iter()
             .copied()
@@ -152,6 +155,7 @@ pub fn complete_to_chordal_graph(snapshot: &Snapshot) -> Result<(Snapshot, NodeM
     // from z to x through unnumbered nodes (-1 for a neighbor of z).
     let mut cost = vec![i64::MAX; n];
     for i in (1..=n).rev() {
+        poll_by(n / 16);
         let z = (0..n)
             .filter(|&v| !numbered[v])
             .max_by(|&a, &b| weight[a].cmp(&weight[b]).then(b.cmp(&a)))
@@ -167,6 +171,7 @@ pub fn complete_to_chordal_graph(snapshot: &Snapshot) -> Result<(Snapshot, NodeM
             }
         }
         while let Some(Reverse((c, u))) = heap.pop() {
+            poll();
             if c != cost[u] {
                 continue;
             }
@@ -222,6 +227,7 @@ fn decompose(
     while let Some(x) = pick(&graph, &alive, left) {
         let nbrs = std::mem::take(&mut graph[x]);
         for &u in &nbrs {
+            poll_by(1 + nbrs.len());
             for &v in &nbrs {
                 if u != v {
                     graph[u].insert(v);
@@ -238,7 +244,11 @@ fn decompose(
     let mut bags = vec![first];
     let mut edges = Vec::new();
     while let Some((x, mut nbrs)) = stack.pop() {
-        let old = bags.iter().position(|bag| nbrs.is_subset(bag)).unwrap_or(0);
+        let holds = |bag: &BTreeSet<usize>| {
+            poll();
+            nbrs.is_subset(bag)
+        };
+        let old = bags.iter().position(holds).unwrap_or(0);
         nbrs.insert(x);
         width = width.max(nbrs.len() as i64 - 1);
         bags.push(nbrs);
@@ -271,6 +281,7 @@ pub fn treewidth_min_degree(snapshot: &Snapshot) -> Result<TreeDecomposition> {
         }
         update.clear();
         while let Some(Reverse((d, _, v))) = heap.pop() {
+            poll();
             if !alive[v] || graph[v].len() != d {
                 continue;
             }
@@ -292,6 +303,7 @@ pub fn treewidth_min_fill_in(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     Ok(decompose(&g, |graph, alive, _| {
+        poll_by(alive.len() / 16);
         let mut nodes: Vec<usize> = (0..alive.len()).filter(|&v| alive[v]).collect();
         if nodes.is_empty() {
             return None;
@@ -306,6 +318,7 @@ pub fn treewidth_min_fill_in(snapshot: &Snapshot) -> Result<TreeDecomposition> {
             let doubled: usize = graph[v]
                 .iter()
                 .map(|&u| {
+                    poll_by(1 + graph[v].len() / 2);
                     graph[v]
                         .iter()
                         .filter(|&&w| w != u && !graph[u].contains(&w))
@@ -380,6 +393,7 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
         for s in 1..=full {
             let mut bits = s;
             while bits != 0 {
+                poll();
                 let v = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let rest = s & !(1 << v);
@@ -403,6 +417,7 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     // Eliminate in that order until the remaining graph is a clique.
     let mut next = 0;
     Ok(decompose(&g, |graph, alive, left| {
+        poll_by(alive.len() / 64);
         let is_clique = (0..alive.len()).all(|v| !alive[v] || graph[v].len() + 1 == left);
         if left == 0 || is_clique {
             return None;

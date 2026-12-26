@@ -349,6 +349,52 @@ impl Rows {
         }
     }
 
+}
+
+/// The methods of [`Rows`] that read lists, with a poll (more than one for a long list).
+impl Frozen {
+    pub(crate) fn rows(&self) -> &Arc<Rows> {
+        &self.rows
+    }
+
+    /// A poll for a step that reads no list.
+    #[inline(always)]
+    pub(crate) fn tick(&self) {
+        self.ticker.tick();
+    }
+
+    /// As many polls as `steps`, for a step that takes as long as so many small ones.
+    #[inline(always)]
+    pub(crate) fn tick_by(&self, steps: usize) {
+        self.ticker.tick_by(steps);
+    }
+
+    #[inline(always)]
+    fn read(&self, entries: usize) {
+        self.ticker.tick_by(1 + entries / 256);
+    }
+
+    #[inline]
+    pub(crate) fn out(&self, v: usize) -> &[u32] {
+        let list = self.rows.out(v);
+        self.read(list.len());
+        list
+    }
+
+    #[inline]
+    pub(crate) fn inc(&self, v: usize) -> &[u32] {
+        let list = self.rows.inc(v);
+        self.read(list.len());
+        list
+    }
+
+    #[inline]
+    pub(crate) fn adj(&self, v: usize, reverse: bool) -> (&[u32], &[u64]) {
+        let lists = self.rows.adj(v, reverse);
+        self.read(lists.0.len());
+        lists
+    }
+
     /// Logical edges `(u, v, w)` in index order; undirected edges once with `u <= v`.
     pub(crate) fn edge_list(&self) -> Vec<(usize, usize, u64)> {
         let mut out = Vec::with_capacity(self.edges);
@@ -360,31 +406,6 @@ impl Rows {
             }
         }
         out
-    }
-}
-
-/// The methods of [`Rows`] that read lists, with a poll.
-impl Frozen {
-    pub(crate) fn rows(&self) -> &Arc<Rows> {
-        &self.rows
-    }
-
-    #[inline]
-    pub(crate) fn out(&self, v: usize) -> &[u32] {
-        self.ticker.tick();
-        self.rows.out(v)
-    }
-
-    #[inline]
-    pub(crate) fn inc(&self, v: usize) -> &[u32] {
-        self.ticker.tick();
-        self.rows.inc(v)
-    }
-
-    #[inline]
-    pub(crate) fn adj(&self, v: usize, reverse: bool) -> (&[u32], &[u64]) {
-        self.ticker.tick();
-        self.rows.adj(v, reverse)
     }
 
     pub(crate) fn weight(&self, u: usize, v: usize) -> Option<u64> {
@@ -399,7 +420,8 @@ impl Frozen {
     }
 
     pub(crate) fn both(&self, v: usize) -> Vec<u32> {
-        self.ticker.tick();
-        self.rows.both(v)
+        let list = self.rows.both(v);
+        self.read(list.len());
+        list
     }
 }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{Edge, Path, new_snapshot, require_directed, to_ids};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -451,7 +452,9 @@ fn closure(adj: &[Vec<usize>], from: &[usize], stop: &[bool], keep: &[bool]) -> 
     for &x in from {
         start[x] = true;
     }
+    let ticker = Ticker::new();
     while let Some(x) = stack.pop() {
+        ticker.tick();
         if x < n && stop[x] && !start[x] {
             continue;
         }
