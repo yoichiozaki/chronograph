@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use chronograph_core::datalog::{Datalog, DatalogOptions, Step, StepKind, Term};
 use chronograph_core::{
-    BigInt, Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms,
+    BigInt, Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value, algorithms, merge,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
@@ -1064,10 +1064,47 @@ struct Tally {
     overdeleted: u64,
     rederived: u64,
     explanations: u64,
+    changes: u64,
 }
 
 thread_local! {
     static TALLY: std::cell::RefCell<Tally> = std::cell::RefCell::new(Tally::default());
+}
+
+/// `changes` between two versions, both ways, against the difference of the oracle's relations.
+fn check_changes(
+    (old, was): (&Datalog, &BTreeMap<String, Vec<Vec<Term>>>),
+    (new, is): (&Datalog, &BTreeMap<String, Vec<Vec<Term>>>),
+) -> Result<u64, String> {
+    type Facts = BTreeMap<Arc<str>, Vec<Vec<Term>>>;
+    let without = |a: &BTreeMap<String, Vec<Vec<Term>>>, b: &BTreeMap<String, Vec<Vec<Term>>>| {
+        let rest = |(r, facts): (&String, &Vec<Vec<Term>>)| {
+            let facts: Vec<_> = facts
+                .iter()
+                .filter(|f| !b[r].contains(f))
+                .cloned()
+                .collect();
+            (Arc::from(r.as_str()), facts)
+        };
+        a.iter().map(rest).collect::<Facts>()
+    };
+    let (added, removed) = (without(is, was), without(was, is));
+    let feed = old.changes(new).unwrap();
+    let back = new.changes(old).unwrap();
+    let versions = (feed.version_id, back.version_id);
+    if (&feed.added, &feed.removed) != (&added, &removed)
+        || (&back.added, &back.removed) != (&removed, &added)
+        || versions != (new.version_id(), old.version_id())
+    {
+        return Err(format!(
+            "expected {added:?} added and {removed:?} removed\nactual   {feed:?}\nback     {back:?}"
+        ));
+    }
+    Ok(added
+        .values()
+        .chain(removed.values())
+        .map(|f| f.len() as u64)
+        .sum())
 }
 
 fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
@@ -1094,11 +1131,12 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
         Datalog::build_with(s, &text, options(policy)).map_err(|e| ctx(&e.to_string()))
     };
     let root_dynamic = build(&root, UpdatePolicy::Dynamic)?;
-    // (snapshot, dynamic chain, conservative chain)
+    // (snapshot, dynamic chain, conservative chain, the oracle's relations)
     let mut versions = vec![(
         root.clone(),
         root_dynamic.clone(),
         build(&root, UpdatePolicy::Conservative)?,
+        expected(&oracle(&p, &root), &p),
     )];
     let check = |s: &Snapshot, d: &Datalog, label: &str| -> Result<Db, String> {
         let db = oracle(&p, s);
@@ -1126,7 +1164,7 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 let s = ws.commit("step");
                 let fresh = build(&s, UpdatePolicy::Dynamic)?;
                 let db = check(&s, &fresh, "fresh evaluation")?;
-                let (parent, pd, pc) = &versions[current];
+                let (parent, pd, pc, _) = &versions[current];
                 let d = pd.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let c = pc.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let jump = root_dynamic.at(&s).map_err(|e| ctx(&e.to_string()))?;
@@ -1164,7 +1202,16 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                     t.overdeleted += d.stats().overdeleted_facts;
                     t.rederived += d.stats().rederived_facts;
                 });
-                versions.push((s.clone(), d, c));
+                versions.push((s.clone(), d, c, expected(&db, &p)));
+                let (_, d, c, facts) = versions.last().unwrap();
+                // The parent, and any other version: an ancestor, a sibling, a cousin.
+                for i in [current, rng.below(versions.len())] {
+                    let (_, was_d, was_c, was) = &versions[i];
+                    for (old, new) in [(was_d, d), (was_c, c), (was_d, &fresh), (was_c, d)] {
+                        let n = check_changes((old, was), (new, facts)).map_err(|e| ctx(&e))?;
+                        TALLY.with(|t| t.borrow_mut().changes += n);
+                    }
+                }
                 current = versions.len() - 1;
                 ws = s.branch();
             }
@@ -1200,7 +1247,7 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
         eprintln!(
             "[datalog campaign] {name}: seed={seed} histories={} versions={} \
              dynamic_incremental={} dynamic_rebuilds={} conservative_incremental={} \
-             conservative_rebuilds={} overdeleted={} rederived={} explanations={}",
+             conservative_rebuilds={} overdeleted={} rederived={} explanations={} changes={}",
             t.histories,
             t.versions,
             t.dynamic_incremental,
@@ -1209,7 +1256,8 @@ fn campaign(name: &str, directed: bool, default_seed: u64) {
             t.conservative_rebuilds,
             t.overdeleted,
             t.rederived,
-            t.explanations
+            t.explanations,
+            t.changes
         );
     });
     if let Err(e) = result {
@@ -2561,6 +2609,66 @@ fn index_moves_are_checked() {
         None
     );
     assert_eq!(d2.relations(), vec![("tc".into(), 2)]);
+}
+
+#[test]
+fn change_feeds_compare_versions_of_one_program_in_one_lineage() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("base");
+    let index = dynamic(&base, TC);
+    let mut left = base.branch();
+    left.add_edge("b", "c", 1).unwrap();
+    let left = left.commit("left");
+    let mut right = base.branch();
+    right.add_edge("c", "d", 1).unwrap();
+    right.set_weight("a", "b", 5).unwrap();
+    let right = right.commit("right");
+    let merged = merge(&left, &right, "both").unwrap();
+    let (l, r) = (index.at(&left).unwrap(), index.at(&right).unwrap());
+    let both = l.at(&merged).unwrap();
+    let tc = |pairs: &[&str]| -> Vec<Vec<Term>> {
+        let fact = |p: &&str| p.chars().map(|c| Term::from(c.to_string())).collect();
+        pairs.iter().map(fact).collect()
+    };
+    for (old, new, added, removed) in [
+        (&index, &both, vec!["ac", "ad", "bc", "bd", "cd"], vec![]),
+        (&l, &both, vec!["ad", "bd", "cd"], vec![]),
+        (&r, &both, vec!["ac", "ad", "bc", "bd"], vec![]),
+        (&l, &r, vec!["cd"], vec!["ac", "bc"]),
+        (&both, &index, vec![], vec!["ac", "ad", "bc", "bd", "cd"]),
+        // Another policy and other limits compute the same facts.
+        (
+            &l,
+            &Datalog::build(&right, TC).unwrap(),
+            vec!["cd"],
+            vec!["ac", "bc"],
+        ),
+    ] {
+        let feed = old.changes(new).unwrap();
+        assert_eq!(
+            (&feed.added["tc"], &feed.removed["tc"]),
+            (&tc(&added), &tc(&removed))
+        );
+        assert_eq!(feed.version_id, new.version_id());
+    }
+    let other = dynamic(&base, "tc(X, Y) :- edge(X, Y).");
+    assert!(
+        matches!(index.changes(&other), Err(Error::IndexMismatch(m)) if m.contains("programs"))
+    );
+    let foreign = dynamic(&g.commit("").without_history(), TC);
+    assert!(
+        index.changes(&foreign).unwrap().added["tc"].is_empty(),
+        "the same lineage"
+    );
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let foreign = dynamic(&g.commit(""), TC);
+    assert!(matches!(
+        index.changes(&foreign),
+        Err(Error::UnrelatedLineage)
+    ));
 }
 
 /// A fact that several steps use comes after all of them, so the list read backwards derives

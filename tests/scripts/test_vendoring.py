@@ -50,13 +50,16 @@ RDF_TESTS = {
 }
 RDF_CANON = {"tests/manifest.ttl": test_list("c.nq"), "tests/c.nq": b"<s> <p> <c> <g> .\n"}
 SPARQL = {
-    f"sparql/sparql11/{suite}/{file}": data
-    for suite in vendor_w3c_sparql.SUITES
+    f"sparql/{version}/{suite}/{file}": data
+    for version, suites in (("sparql11", vendor_w3c_sparql.SUITES), ("sparql12", vendor_w3c_sparql.SUITES_12))
+    for suite in suites
     for file, data in {
         "manifest.ttl": test_list("q.rq"),
         "q.rq": f"SELECT * {{ ?{suite.replace('-', '_')} ?p ?o }}\n".encode(),
     }.items()
 }
+INCLUDES = "".join(f"  <{suite}/manifest.ttl>\n" for suite in vendor_w3c_sparql.SUITES_12)
+SPARQL["sparql/sparql12/manifest.ttl"] = f"<> mf:include (\n{INCLUDES}) .\n".encode()
 CORE = "data-shapes-test-suite/tests/core"
 SHACL_SPARQL = "data-shapes-test-suite/tests/sparql"
 SHACL = {
@@ -76,7 +79,11 @@ class Refresh(unittest.TestCase):
     # Script, clones, and for every directory that it replaces where that is in which clone.
     SCRIPTS: tuple[tuple[ModuleType, list[dict[str, bytes]], dict[str, tuple[int, str]]], ...] = (
         (vendor_w3c_rdf, [RDF_TESTS, RDF_CANON], {"rdf-tests": (0, ""), "rdf-canon": (1, "")}),
-        (vendor_w3c_sparql, [SPARQL], {"sparql11": (0, "sparql/sparql11/")}),
+        (
+            vendor_w3c_sparql,
+            [SPARQL],
+            {version: (0, f"sparql/{version}/") for version in ("sparql11", "sparql12")},
+        ),
         (vendor_w3c_shacl, [SHACL], {"core": (0, f"{CORE}/"), "sparql": (0, f"{SHACL_SPARQL}/")}),
     )
 
@@ -244,6 +251,8 @@ class VendoredSuites(unittest.TestCase):
         self.assertEqual(vendor_w3c_rdf.inventory(rdf), {name: files(path) for name, path in rdf.items()})
         sparql = vendor_w3c_sparql.DEST / "sparql11"
         self.assertEqual(vendor_w3c_sparql.inventory(sparql), files(sparql))
+        sparql = vendor_w3c_sparql.DEST / "sparql12"
+        self.assertEqual(vendor_w3c_sparql.inventory_12(sparql), files(sparql))
         shacl = vendor_w3c_shacl.DEST
         named = {
             file for part in vendor_w3c_shacl.PARTS for file in vendor_w3c_shacl.files_of(shacl / part / "manifest.ttl")

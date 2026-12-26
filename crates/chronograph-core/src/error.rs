@@ -63,7 +63,7 @@ pub enum Error {
     RequiresUndirected,
     /// The index source node does not exist in the target version.
     SourceMissing(String),
-    /// Two shortest-path indexes were built from different sources.
+    /// Two indexes were built from different sources (or roots).
     SourceMismatch {
         /// Source of the left-hand index.
         left: String,
@@ -79,6 +79,9 @@ pub enum Error {
     Algorithm(String),
     /// Two shortest-path indexes have different directions (see [`crate::Direction`]).
     DirectionMismatch,
+    /// Two indexes do not belong together for another reason, which the message gives: they answer
+    /// different queries, for example, or have different sinks.
+    IndexMismatch(String),
     /// The operation is only defined for directed graphs.
     RequiresDirected,
     /// The graph has a directed cycle; `cycle` lists one, starting and ending at the same node.
@@ -151,7 +154,8 @@ pub enum Error {
         /// The commit found.
         actual: Option<String>,
     },
-    /// Moving a ref would drop commits: the new commit does not descend from the current one.
+    /// Moving a ref would drop commits: the history of the new commit does not hold the current
+    /// one.
     NotFastForward {
         /// The ref name.
         name: String,
@@ -296,6 +300,7 @@ impl fmt::Display for Error {
             Error::DirectionMismatch => {
                 write!(f, "indexes have different directions (forward vs reverse)")
             }
+            Error::IndexMismatch(msg) => write!(f, "indexes do not match: {msg}"),
             Error::RequiresDirected => {
                 write!(f, "this operation is only defined for directed graphs")
             }

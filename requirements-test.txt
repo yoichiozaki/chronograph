@@ -10,6 +10,15 @@ numpy==2.5.5; python_version == "3.13"
 # and multicommodity-flow tests on the same interpreter (CHRONOGRAPH_REQUIRE_SCIPY=1 there); the
 # other versions skip those comparisons.
 scipy==1.18.1; python_version == "3.13"
+# PyArrow makes and reads the tables of tests/python/test_arrow.py, and Polars and pandas make its
+# data frames, on the same interpreter (CHRONOGRAPH_REQUIRE_ARROW=1 there); the other versions test
+# the package without them. The last three are dependencies of Polars and pandas.
+pyarrow==26.0.1; python_version == "3.13"
+polars==2.2.0; python_version == "3.13"
+pandas==3.1.2; python_version == "3.13"
+polars-runtime-32==2.2.0; python_version == "3.13"
+python-dateutil==4.0.0; python_version == "3.13"
+tzdata==2026.6; python_version == "3.13"
 # rdflib is the independent RDF oracle of tests/python/test_rdf.py (graph isomorphism) and the
 # SPARQL oracle of tests/python/test_sparql.py (its SPARQL engine). It and
 # its only dependency, pyparsing, are pure Python (any CPython >= 3.9, GIL or free-threaded), so

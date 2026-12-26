@@ -372,6 +372,16 @@ check("incremental shortest paths move between versions", () => {
   assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { distance: 2, path: ["a", "e", "f"] });
 });
 
+check("components_changes lists the nodes whose component has another name", () => {
+  const index = cg.call("index", { snapshot: base.snapshot, kind: "components" });
+  const cut = cg.commit(base.snapshot, [{ op: "remove_edge", u: "c", v: "d" }]);
+  const moved = cg.call("index_at", { index: index.index, snapshot: cut.snapshot });
+  const changes = cg.call("components_changes", { index: index.index, other: moved.index });
+  assert.deepEqual(changes, [["d", "a", "d"], ["e", "a", "d"], ["f", "a", "d"]]);
+  assert.deepEqual(cg.call("index_read", { index: moved.index, node: "f" }), { component_size: 3, representative: "d" });
+  cg.release([cut.snapshot], [index.index, moved.index]);
+});
+
 check("advance commits a stream, one version per entry, and moves indexes through it", () => {
   const paths = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a", policy: "dynamic" });
   const parts = cg.call("index", { snapshot: base.snapshot, kind: "components", policy: "dynamic" });
@@ -450,6 +460,9 @@ check("Datalog indexes follow versions and explain their facts", () => {
   const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
   assert.equal(moved.mode, "incremental");
   assert.equal(moved.relations.reach, 4 * 4 + 2 * 2);
+  const changes = cg.call("datalog_changes", { index: index.index, other: moved.index });
+  assert.deepEqual([changes.version, changes.added, changes.removed.reach.length], [moved.version, { reach: [] }, 4 * 4]);
+  assert.deepEqual(changes.removed.reach[0], ["a", "e"]);
   const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
   assert.equal(steps[0].kind, "rule");
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
@@ -488,6 +501,24 @@ check("Datalog facts and standing-query rows keep the type of their numbers", ()
   assert.deepEqual([feed.removed, feed.added], [rows(before), rows(after)]);
   assert.deepEqual(cg.call("standing_timeline", { index: before.index, snapshots: [next.snapshot] }), [feed]);
   cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
+});
+
+check("statements look nodes up, and standing queries follow every clause that reads", () => {
+  const query = `MATCH (a) OPTIONAL MATCH (a)-[*1..2]->(b) WITH a, count(b) AS n ORDER BY n DESC, a LIMIT 2
+    UNWIND [n, 10] AS k RETURN a, k UNION MATCH (a:City) RETURN a, a.pop AS k`;
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "x" }, { op: "add_node", id: "y" }, { op: "add_edge", u: "x", v: "y", weight: 1 }] });
+  const before = cg.call("index", { snapshot, kind: "standing_query", query, policy: "dynamic" });
+  assert.equal(before.maintained, true);
+  // The third row finds the node that the first one created, by its label and name.
+  const text = "UNWIND ['Nara', 'Kobe', 'Nara'] AS name MERGE (c:City {name: name}) ON MATCH SET c.pop = 2 RETURN id(c) AS id";
+  const next = cg.execute(snapshot, text);
+  assert.deepEqual(next.rows, [["2"], ["3"], ["2"]]);
+  const after = cg.call("index_at", { index: before.index, snapshot: next.snapshot });
+  assert.equal(after.mode, "incremental");
+  const rows = cg.call("index_read", { index: after.index }).rows;
+  assert.deepEqual(rows, cg.call("query", { snapshot: next.snapshot, query }).rows);
+  assert.deepEqual(rows, [["x", 1], ["x", 10], ["2", 0], ["2", 10], ["2", 2], ["3", null]]);
+  cg.release([snapshot, next.snapshot], [before.index, after.index]);
 });
 
 check("Datalog rules read named graphs and follow them", () => {
@@ -556,6 +587,7 @@ check("SPARQL nests 128 levels on the module's stack and no deeper; length costs
     ["SELECT (", "IF(true, ", "1", ", 0)", " AS ?x) {}", 0, 1],
     ["ASK { ?x ", "^(<http://ex/q>?/", "<http://ex/p>", ")*", " ?y }", 1, 1],
     ["ASK { ", "[ <http://ex/p> ", "1", " ]", " }", 1, 1],
+    ["ASK { ", "<< ", "<http://ex/a>", " <http://ex/p> 1 >>", " }", 1, 1],
   ];
   for (const [before, open, inner, close, after, outside, levels] of nested) {
     const text = (n) => before + open.repeat(n) + inner + close.repeat(n) + after;
@@ -578,6 +610,26 @@ check("SPARQL nests 128 levels on the module's stack and no deeper; length costs
   cg.release([snapshot]);
 });
 
+check("SPARQL matches inside triple terms and annotations", () => {
+  const data = 'PREFIX : <http://ex/> :flu :causedBy :virus {| :source :icd |} . :bob :says <<( :flu :isCalled "grippe"@fr--ltr )>> .';
+  const { snapshot } = cg.call("rdf_parse", { format: "turtle", data });
+  const rows = (query, version = snapshot) =>
+    cg.call("sparql_query", { snapshot: version, query: `PREFIX : <http://ex/> SELECT * { ${query} }` }).results.bindings;
+  const iri = (name) => ({ type: "uri", value: `http://ex/${name}` });
+  assert.deepEqual(rows("?what :causedBy ?cause {| :source ?source |}"), [{ what: iri("flu"), cause: iri("virus"), source: iri("icd") }]);
+  const [said] = rows(':bob :says ?t FILTER(?t = TRIPLE(:flu, :isCalled, STRLANGDIR("grippe", "fr", "ltr"))) BIND(LANGDIR(OBJECT(?t)) AS ?dir)');
+  const called = { type: "literal", value: "grippe", "xml:lang": "fr", "its:dir": "ltr" };
+  assert.deepEqual(said.t, { type: "triple", value: { subject: iri("flu"), predicate: iri("isCalled"), object: called } });
+  assert.equal(said.dir.value, "ltr");
+  const update = "PREFIX : <http://ex/> INSERT { ?s ?p ?o ~ ?r {| :checked true |} } WHERE { ?s ?p ?o ~ ?r {| :source :icd |} }";
+  const checked = cg.call("sparql_update", { parent: snapshot, update });
+  assert.equal(rows(":flu :causedBy ?cause {| :source :icd ; :checked true |}", checked.snapshot).length, 1);
+  const nested = (n) => `?s ?p ${"<<( :a :p ".repeat(n)}?x${" )>>".repeat(n)}`;
+  assert.deepEqual(rows(nested(64)), []);
+  assert.throws(() => rows(nested(65)), (e) => e.name === "QuerySyntaxError" && e.message.includes("64 levels"));
+  cg.release([snapshot, checked.snapshot]);
+});
+
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
     'ex:S sh:targetSubjectsOf ex:name ; sh:property [ sh:path ex:name ; sh:pattern "^\\\\p{Lu}" ; sh:maxCount 1 ] .';
@@ -590,11 +642,35 @@ check("SHACL indexes follow RDF versions", () => {
   const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: '@prefix ex: <http://ex/> . ex:a ex:name "Alice" . ex:b ex:name "Bob" .' });
   const moved = cg.call("index_at", { index: index.index, snapshot: v2.snapshot });
   assert.deepEqual([moved.mode, moved.conforms, moved.stats.affected_focus_nodes], ["incremental", true, 1]);
+  const changes = cg.call("shacl_changes", { index: index.index, other: moved.index });
+  assert.deepEqual(changes, { version: moved.version, added: [], removed: [result] });
   const report = cg.call("shacl_report", { index: index.index });
   assert.equal(report.multigraph, true);
   assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [] });
   assert.throws(() => cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes.replace("^", "(") }), (e) => e.name === "InvalidValueError");
   cg.release([v1.snapshot, v2.snapshot, report.snapshot], [index.index, moved.index]);
+});
+
+check("SHACL indexes validate what a reasoner entails and follow it", () => {
+  const shapes = "PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX : <http://ex/> " +
+    ":S sh:targetClass :Person ; sh:property [ sh:path :name ; sh:minCount 1 ] .";
+  const doc = "PREFIX : <http://ex/> PREFIX owl: <http://www.w3.org/2002/07/owl#>\n" +
+    ":Human owl:equivalentClass :Person . :ann a :Human .\n";
+  const v1 = cg.call("rdf_parse", { format: "turtle", data: doc });
+  assert.equal(cg.call("shacl_validate", { data: v1.snapshot, shapes_data: shapes }).conforms, true);
+  const reasoner = cg.call("index", { snapshot: v1.snapshot, kind: "reasoner", policy: "dynamic" });
+  const index = cg.call("index", { reasoner: reasoner.index, kind: "shacl", shapes_data: shapes, policy: "dynamic" });
+  assert.deepEqual([index.profile, index.results, index.focus_nodes], ["owl-rl", 1, 1]);
+  const v2 = cg.call("rdf_commit", { parent: v1.snapshot, format: "turtle", data: `${doc}:ann :name "Ann" . :bob a :Human .` });
+  const ahead = cg.call("index_at", { index: reasoner.index, snapshot: v2.snapshot });
+  const moved = cg.call("index_at", { index: index.index, reasoner: ahead.index });
+  assert.deepEqual([moved.mode, moved.version], ["incremental", ahead.version]);
+  const { results } = cg.call("index_read", { index: moved.index });
+  assert.deepEqual(results.map((r) => r.focus_node), ["http://ex/bob"]);
+  assert.deepEqual(cg.call("shacl_validate", { reasoner: ahead.index, shapes_data: shapes }).results, results);
+  const closure = cg.call("ontology_materialize", { index: ahead.index });
+  assert.deepEqual(cg.call("shacl_validate", { data: closure.snapshot, shapes_data: shapes }).results, results);
+  cg.release([v1.snapshot, v2.snapshot, closure.snapshot], [reasoner.index, index.index, ahead.index, moved.index]);
 });
 
 check("SHACL shapes hold SPARQL queries and may be recursive", () => {
@@ -685,6 +761,9 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const moved = cg.call("index_at", { index: index.index, snapshot: next.snapshot });
   assert.equal(moved.mode, "incremental");
   assert.equal(cg.call("index_read", { index: moved.index, query: "contains", triple: [ex("kitty"), type, ex("Animal")] }).contains, true);
+  const changes = cg.call("ontology_changes", { index: index.index, other: moved.index });
+  assert.ok(changes.added.triples.some(([s, p, o]) => s === ex("kitty") && p === type && o === ex("Animal")));
+  assert.deepEqual(changes.removed, { triples: [], unsatisfiable: [], inconsistencies: [] });
   const materialized = cg.call("ontology_materialize", { index: moved.index });
   const closed = cg.call("index", { snapshot: materialized.snapshot, kind: "reasoner" });
   assert.deepEqual([closed.triples, closed.inferred], [moved.triples, 0]);

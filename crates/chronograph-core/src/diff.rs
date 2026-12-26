@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::pvec::{PVec, Slot};
 use crate::symbols::Handle;
 use crate::version::{
     VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_between,
@@ -217,6 +218,32 @@ impl GraphDiff {
         }
         Ok(out)
     }
+}
+
+/// A node that an index of another version answers differently for: `(node, old, new)`.
+pub type ValueChange<T> = (Arc<str>, T, T);
+
+/// The nodes of both versions whose `value` differs between two tries of one lineage that hold a
+/// slot per node, sorted by ID. Reads only the regions that the tries do not share.
+pub(crate) fn changed_values<S: Slot, T: PartialEq>(
+    (a, old): (&Snapshot, &PVec<S>),
+    (b, new): (&Snapshot, &PVec<S>),
+    value: impl Fn(Option<&S>) -> T,
+) -> Result<Vec<ValueChange<T>>> {
+    if !a.same_lineage(b) {
+        return Err(Error::UnrelatedLineage);
+    }
+    let names = a.names();
+    let mut out = Vec::new();
+    old.diff_with(new, |i, x, y| {
+        let (x, y) = (value(x), value(y));
+        let h = i as Handle;
+        if x != y && a.state().contains(h) && b.state().contains(h) {
+            out.push((names.arc(h), x, y));
+        }
+    });
+    out.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    Ok(out)
 }
 
 /// Composes per-key attribute changes of a second change set onto a first one.

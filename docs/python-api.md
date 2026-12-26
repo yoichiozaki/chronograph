@@ -328,8 +328,9 @@ assert not cg.revert(with_kobe, kobe.version_id).has_node("Kobe")               
 
 `rebase(snapshot, onto)` replays commits on another base; a commit that does not apply raises
 `ReplayConflictError` with its `version_id` and `conflicts`. `revert(snapshot, version_id,
-message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it
-(the merge commit records the version it merged); any other commit raises `LineageError`
+message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it (the
+merge commit records the version it merged, also in a
+[repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
 ([corrections](semantics.md#corrections-rebase-amend-and-revert)).
 
 ## Shortest paths: `sssp` and `Paths`
@@ -360,7 +361,7 @@ assert paths.tree() == {"Fukuoka": "Osaka", "Nagoya": "Tokyo", "Osaka": "Nagoya"
 | `distance_to(node)`, `path_to(node)` | Exact distance (`int` or `None`) and one witness path. |
 | `distances()`, `tree()` | All finite distances; the shortest-path tree as `{node: predecessor}`. |
 | `at(target)` | Index for a descendant version (incremental or rebuild, see `mode`). |
-| `diff(other)` | `{node: (old, new)}` for changed distances (same root, direction and lineage). |
+| `diff(other)` | `{node: (old, new)}` for changed distances (same root, direction and lineage; [what changed](#what-changed-between-two-versions)). |
 | `with_policy(policy)` | Same index, other policy for future `at` calls (`O(1)`). |
 
 `policy` is `"conservative"` (default: insertions and cost decreases are incremental, anything
@@ -388,6 +389,7 @@ u = cg.from_edges([("a", "b"), ("b", "c"), ("d", "e")], directed=False)
 comps = cg.connectivity(u, policy="dynamic")
 assert comps.components() == [["a", "b", "c"], ["d", "e"]]
 assert (comps.component_count, comps.component_size("a"), comps.connected("a", "c")) == (2, 3, True)
+assert comps.representative("c") == "a"                        # the component's smallest ID names it
 assert cg.connectivity(base, weak=True).component_count == 1    # directed graphs: weak only
 
 assert cg.strongly_connected_components(base) == [["Fukuoka"], ["Nagoya"], ["Osaka"], ["Tokyo"]]
@@ -397,8 +399,9 @@ assert cg.bfs(base, "Tokyo") == ["Tokyo", "Nagoya", "Osaka", "Fukuoka"]
 assert cg.dfs(base, "Tokyo") == ["Tokyo", "Nagoya", "Osaka", "Fukuoka"]
 ```
 
-`Components` members: `connected(u, v)`, `component_size(u)`, `components()`, `component_count`,
-`weak`, `policy`, `mode`, `stats`, `version_id`, `snapshot`, `at(target)`, `with_policy(policy)`.
+`Components` members: `connected(u, v)`, `component_size(u)`, `representative(u)`, `components()`,
+`component_count`, `weak`, `policy`, `mode`, `stats`, `version_id`, `snapshot`, `at(target)`,
+`diff(other)`, `with_policy(policy)`.
 
 ```python
 ring = cg.from_edges([("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")], directed=False)
@@ -424,8 +427,8 @@ another lineage or process gives identical results, bit for bit.
 ## Incremental analytics: strong components, triangles, cores, flows
 
 Four more persistent indexes follow the `at()` contract of `Paths` and `Components` (same
-`policy` argument, `mode`, `stats`, `with_policy`, `version_id`, `snapshot`). Their results always
-equal a fresh build on the target version.
+`policy` argument, `mode`, `stats`, `with_policy`, `version_id`, `snapshot`, `diff`). Their results
+always equal a fresh build on the target version.
 
 ```python
 deps = cg.Graph(directed=True)
@@ -459,7 +462,7 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 
 | Index | Graphs | Queries |
 |---|---|---|
-| `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
+| `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `representative(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
 | `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
 | `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
 | `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
@@ -474,7 +477,7 @@ capacities (an undirected edge carries flow either way). See
 `spanning_forest(snapshot, *, policy="conservative")` → `SpanningForest` (undirected graphs) keeps
 `minimum_spanning_forest` current: `edges()` always equals it on the index's version, ties included.
 Members: `edges()`, `edge_count`, `total_weight`, `in_forest(u, v)`, plus `policy`, `mode`,
-`stats`, `version_id`, `snapshot`, `at(target)` and `with_policy(policy)` as above.
+`stats`, `version_id`, `snapshot`, `at(target)`, `diff(other)` and `with_policy(policy)` as above.
 
 ```python
 roads = cg.from_edges([("a", "b", 4), ("b", "c", 1), ("a", "c", 2), ("c", "d", 7)], directed=False)
@@ -518,7 +521,7 @@ assert early.stats["affected_nodes"] == 1
 
 | Function | Returns | Members |
 |---|---|---|
-| `dominators(snapshot, root, *, policy="conservative")` | `Dominators` | `idom(node)` (`None` for the root and unreachable nodes), `dominates(a, b)`, `is_reachable(node)`, `tree()` (the dict of `dominator_tree`), `reachable_count`, `root`, `mode`, `policy`, `stats` (`searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes`, …), `version_id`, `snapshot`, `at(target)`, `with_policy(policy)` |
+| `dominators(snapshot, root, *, policy="conservative")` | `Dominators` | `idom(node)` (`None` for the root and unreachable nodes), `dominates(a, b)`, `is_reachable(node)`, `tree()` (the dict of `dominator_tree`), `reachable_count`, `root`, `mode`, `policy`, `stats` (`searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes`, …), `version_id`, `snapshot`, `at(target)`, `diff(other)`, `with_policy(policy)` |
 
 Unreachable nodes dominate nothing and are dominated by nothing. With `policy="dynamic"` a removal
 recomputes the dominated subtree it touches; see
@@ -553,9 +556,29 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 | Function | Returns | Members |
 |---|---|---|
 | `pagerank_index(snapshot, *, damping=0.85, tolerance=1e-6)` | `PageRankIndex` | `at(target)`, `score(node)`, `scores()`, `error_bound`, `damping`, `tolerance`, `mode`, `stats` (`reason`, `touched_nodes`, `pushes`, `cleanup`), `version_id`, `snapshot` |
-| `local_index(snapshot, function, *, radius=1)` | `LocalIndex` | `at(target)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
+| `local_index(snapshot, function, *, radius=1)` | `LocalIndex` | `at(target)`, `diff(other)`, `value(node)`, `values()`, `radius`, `function`, `mode`, `stats` (`seeds`, `recomputed`, `removed`), `version_id`, `snapshot` |
 
 Both move to any version of the lineage (ancestors and siblings included).
+
+### What changed between two versions
+
+`old.diff(new)` lists what an index answers differently for in another version, `{node: (old,
+new)}` in ID order (for a spanning forest `{(u, v): (old, new)}`, the weights of the edges that
+entered or left it). It reads the parts that the two indexes do not share, so after a small edit
+it costs little on a large graph:
+
+```python
+assert scc.diff(cyc) == {"log": ("log", "lib"), "util": ("util", "lib")}   # the names of components
+assert cores.diff(cores.at(k4)) == {"ann": (2, 3), "bob": (2, 3), "cat": (2, 3), "dan": (1, 3)}
+assert forest.diff(forest.at(closed)) == {("b", "d"): (None, 3), ("c", "d"): (7, None)}
+assert doms.diff(early) == {"exit": ("body", "loop")} and early.diff(doms) == {"exit": ("loop", "body")}
+assert degrees.diff(moved) == {"a": (2, 3), "d": (1, 2)}      # e is new: cg.diff names it
+```
+
+Any two versions of a lineage compare, siblings included; every index has `diff` but
+`PageRankIndex`, whose approximate scores all move a little. The indexes over rules, queries, shapes
+and ontologies below have `changes(other)` instead, which lists what appeared and what disappeared
+([semantics](semantics.md#differences-between-two-versions-of-an-index)).
 
 ## Static algorithms: `chronograph.algorithms` and `chronograph.generators`
 
@@ -621,6 +644,61 @@ convert in both directions
 `attributes=True` copies the other node and edge attributes (NumPy values become built-in values,
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
+
+### Tables and data frames
+
+`cg.from_arrow(edges, nodes=None, *, source="source", target="target", weight="weight", key="key",
+id="id", directed=True, multigraph=False, default_weight=1, message="", timestamp=None)` builds the
+root of a new lineage from a table of edges and, if you have one, a table of nodes. A table is
+anything with the method `__arrow_c_stream__`: a data frame of Polars or pandas (2.2 or newer), a
+PyArrow table or record batch reader, a DuckDB relation. `cg.to_arrow(snapshot, *, source="source",
+target="target", weight="weight", key="key", id="id")` returns the edges and the nodes as two PyArrow
+tables, the named tuple `ArrowTables(edges, nodes)`. Both need PyArrow (18 or newer):
+
+```python
+import polars as pl
+
+roads = pl.DataFrame({
+    "source": ["depot", "north", "depot"],
+    "target": ["north", "east", "east"],
+    "weight": [4, 3, None],
+    "surface": ["paved", None, "gravel"],
+})
+places = pl.DataFrame({"id": ["depot", "harbour"], "size": [120, 45]})
+network = cg.from_arrow(roads, places, directed=False, default_weight=9, message="import")
+assert network.edges(data=True)[0] == ("depot", "east", 9, {"surface": "gravel"})
+assert network.nodes(data=True)[0] == ("depot", {"size": 120})
+
+edges, nodes = cg.to_arrow(network)
+assert edges.column_names == ["source", "target", "weight", "surface"]
+assert pl.DataFrame(edges).filter(pl.col("weight") > 3)["target"].to_list() == ["east", "north"]
+assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.content_digest()
+```
+
+- **Columns.** The arguments name the columns that hold the ends of an edge, its weight and its key,
+  and the ID of a node; every other column is an attribute. IDs and keys are strings, weights
+  integers. The columns `weight` and `key` may be missing, and `weight=None` or `key=None` makes them
+  attributes. With `multigraph=True` every row is a parallel edge, with an automatic key where
+  `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
+- **Types.** Booleans, integers, floats, strings, lists, structs, maps with string keys and
+  dictionary-encoded columns become attributes, and a null means that the attribute is not set
+  ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
+  decimals, is a `TypeError` that names it before any row is read: leave it out or cast it, for example
+  with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
+- **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
+  'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
+- **Memory.** No cell becomes a Python object: the columns are copied as they are, and the import runs
+  with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so the rows of
+  a `RecordBatchReader` or of a DuckDB query are never in memory all at once. The
+  [measurements](performance.md#tables-and-rdflib-graphs-05) compare this with tuples.
+- **`to_arrow`** has a row per edge or node, sorted by ID, and a column per attribute, sorted by name,
+  whose type follows from the values: `bool`, `int64`, `double`, `string`, lists and structs. Weights are
+  `uint64`. An attribute that is a number here and a string there has no such type and raises
+  `InvalidValueError`, which names it; so does an attribute with the name of another column, until you
+  pass a different name for that one, such as `weight="cost"`.
+
+A table that is delivered again every day becomes the next version of the same history in three lines;
+see [Version a data frame](recipes.md#version-a-data-frame).
 
 ## Queries: `query` and `execute`
 
@@ -691,6 +769,11 @@ rules = cg.datalog(base, "reach(X, Y) :- edge(X, Y).\nreach(X, Z) :- reach(X, Y)
 assert rules.contains("reach", ("Tokyo", "Fukuoka")) and rules.relations() == {"reach": 2}
 steps = rules.explain("reach", ("Tokyo", "Fukuoka"))
 assert steps is not None and steps[0]["kind"] == "rule" and steps[-1]["kind"] == "snapshot"
+extended = base.branch()
+extended.add_node("Kobe")
+extended.add_edge("Fukuoka", "Kobe", 5)
+found = rules.changes(rules.at(extended.commit("extended")))
+assert ("Tokyo", "Kobe") in found.added["reach"] and found.removed == {"reach": []}
 ```
 
 | Member | Description |
@@ -698,6 +781,7 @@ assert steps is not None and steps[0]["kind"] == "rule" and steps[-1]["kind"] ==
 | `datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | Evaluate a program (`QuerySyntaxError` with `.position` for a malformed, unsafe or unstratifiable one; `LimitExceededError` above a limit). |
 | `Datalog.relation(name)`, `.count(name)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
 | `Datalog.explain(name, fact)` | A derivation as a list of step dicts (`relation`, `fact`, `kind`, `clause`, `text`, `bindings`, `premises`), or `None`. |
+| `Datalog.changes(other)` | The facts that appear and disappear from this version to `other`'s (`IndexMismatchError` for another program): `DatalogChanges` with `version_id`, and `added` and `removed` as `{name: facts}`, an entry for every derived relation. |
 | `Datalog.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.program` | As for the other indexes; `stats` adds `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations` and `work`. |
 
 ## RDF: `chronograph.rdf`
@@ -726,6 +810,7 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
 | `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
 | `rdf.serialize(snapshot, format="turtle", *, prefixes=None)` | The document a snapshot holds: canonical N-Triples / N-Quads, or Turtle / TriG with `prefixes` (prefix → namespace) added to `rdf.PREFIXES`. |
+| `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an rdflib `Graph` or `Dataset`, as `parse` makes it of the same RDF; an rdflib `Graph`, or with `dataset=True` a `Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names; the key of a triple's parallel edge. |
 | `rdf.term(node_id)`, `rdf.iri(value)`, `rdf.blank(label)`, `rdf.literal(value, datatype=None, *, language=None, direction=None)`, `rdf.triple_term(subject, predicate, object)` | Decode a node ID into a `Term` (`kind`, `value`, `datatype`, `language`, `direction`, `subject`, `predicate`, `object`); build node IDs (`literal` also takes `bool`, `int`, `float`, `Decimal`, `date` and `datetime`). |
@@ -755,10 +840,11 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 | Member | Description |
 |---|---|
 | `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `.shape_count`, `.targeted_shapes`. |
-| `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot. |
+| `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot; `data` can also be an `ontology.Reasoner`, whose [entailments](shacl.md#validating-what-an-ontology-entails) are validated. |
 | `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
 | `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
-| `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph` | As for the other indexes; `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
+| `Validator.changes(other)` | The results that appear and disappear from this version to `other`'s (`IndexMismatchError` for other shapes or another data graph): `ValidationChanges` (frozen dataclass) with `version_id`, `added` and `removed`. |
+| `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph`, `.reasoner` | As for the other indexes (a validator of entailments moves its `reasoner` along, or takes the moved one as `target`); `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
 
 ## Ontologies: `chronograph.ontology`
@@ -778,6 +864,7 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 | Member | Description |
 |---|---|
 | `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `Reasoner` over the default graph, or over the graphs that `graph` selects: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
+| `Reasoner.changes(other)` | The entailments that appear and disappear from this version to `other`'s (`IndexMismatchError` for another profile or other graphs): `EntailmentChanges` (frozen dataclass) with `version_id`, and `added` and `removed` as `Entailments(triples, unsatisfiable_classes, inconsistencies)`. |
 | `ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies; precision, recall and F1 against a reference. |
 | `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
 | `ontology.integrate(a, b, alignment, *, repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. |
@@ -786,8 +873,9 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 ## SPARQL: `chronograph.sparql`
 
 `chronograph.sparql` runs SPARQL 1.1 queries on snapshots that hold RDF and SPARQL 1.1 Update
-requests on workspaces, reading the RDF mapping directly; see [SPARQL](sparql.md) for the
-supported language, the order of solutions and the update semantics.
+requests on workspaces, both with the triple terms and annotations of SPARQL 1.2, reading the RDF
+mapping directly; see [SPARQL](sparql.md) for the supported language, the order of solutions and the
+update semantics.
 
 ```python
 from chronograph import sparql
@@ -857,13 +945,25 @@ with tempfile.TemporaryDirectory() as tmp:
     short = repo.compact_ref("main", keep_last=2)              # a root and the last two commits
     assert [c.message for c in repo.log(short.commit_id)] == ["toll", "close Kyoto", "Nara"]
     assert len(repo.gc(min_age_seconds=0).removed) == 6        # the trial and the old history
+
+    work = short.branch()
+    work.add_node("Uji")
+    uji = work.commit("Uji")
+    with repo.transaction("main", message="Kobe") as work:
+        work.add_node("Kobe")
+    both = cg.merge(repo.checkout("main"), uji, "merge Uji")
+    repo.publish("main", both, base=repo.get_ref("main"))
+    again = cg.Repository(repo.path)                           # what was merged is stored with it
+    assert again.log(both.commit_id)[-1].merged == uji.commit_id
+    unwanted = again.load(uji.commit_id).version_id
+    assert not cg.revert(again.checkout("main"), unwanted).has_node("Uji")
 ```
 
 | Member | Description |
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
-| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history (returns the commit ID); load a version, verifying every object. |
-| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `message`, `timestamp`), oldest first; ancestry of stored commits. |
+| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object. |
+| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
 | `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`). `RefConflictError` if the ref was deleted meanwhile. |
@@ -916,7 +1016,7 @@ matching built-in exception:
 | `LineageError` | `ValueError` | unrelated lineages; `at` to an ancestor or sibling; a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | |
 | `SourceMissingError` | `ValueError` | `at` to a version without the index root | `.node` |
 | `SinkMissingError` | `ValueError` | `MaxFlow.at` to a version without the sink | `.node` |
-| `IndexMismatchError` | `ValueError` | `Paths.diff` with another root or direction; `StandingQuery.changes` with another query | |
+| `IndexMismatchError` | `ValueError` | `diff` of indexes with different roots, directions or sinks; `changes` between versions of different queries, programs, validations or reasoners | |
 | `GraphKindError` | `ValueError` | operation defined only for the other graph kind (directed or undirected, simple graph or multigraph); `diff_by_content` across kinds | |
 | `NotAcyclicError` | `ValueError` | cycle in `topological_sort` | `.cycle` |
 | `NegativeCycleError` | `ValueError` | cycle of negative cost in the Bellman–Ford and Johnson functions | `.cycle` |
@@ -954,7 +1054,8 @@ except cg.NodeNotFoundError as exc:
 The stubs describe every member precisely. `chronograph.typing` has the names that your own
 annotations need: the literal types of arguments and results (`Policy`, `Direction`, `Mode`,
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
-(`PathsStats`, `FlowStats`, `DatalogStats`, ...) and the steps of an explanation (`DatalogStep`).
+(`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
+tables that `from_arrow` reads (`ArrowStream`).
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
 returned and as accepted:
 
@@ -973,7 +1074,7 @@ def follow(paths: cg.Paths, target: cg.Snapshot, policy: Policy) -> PathsStats:
 `examples/typed_consumer.py` is checked with `mypy --strict` against the installed wheel in CI,
 and `mypy.stubtest` compares the stubs with the compiled module. The annotations of the functions,
 methods and properties that are written in Python also resolve at run time
-(`typing.get_type_hints`), with or without NetworkX.
+(`typing.get_type_hints`), with or without NetworkX, PyArrow and rdflib.
 
 ## Threads and the GIL
 

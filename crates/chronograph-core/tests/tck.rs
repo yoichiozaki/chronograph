@@ -15,11 +15,16 @@
 //! counted as the TCK defines them: nodes, relationships, `(element, key, value)` properties and
 //! distinct labels before and after.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use chronograph_core::{Error, ExecuteResult, Graph, Result, Snapshot, Value, execute};
+use chronograph_core::query::{StandingOptions, StandingQuery};
+use chronograph_core::{
+    Error, ExecuteResult, Graph, Result, Snapshot, UpdateCounters, UpdateMode, UpdatePolicy, Value,
+    execute, query,
+};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tck")
@@ -1049,6 +1054,116 @@ fn opencypher_tck() {
         outcome.len()
     );
     assert!(report.is_empty(), "\n{report}");
+}
+
+/// How often [`follow`] moved a standing query, and how often that was incremental.
+#[derive(Default)]
+struct Moves {
+    all: Cell<usize>,
+    incremental: Cell<usize>,
+}
+
+/// Runs a statement like [`execute`]; if it only reads, as a standing query that follows the graph
+/// while it grows from nothing in a few versions, and then shrinks again.
+fn follow(
+    moves: &Moves,
+    g: &mut Graph,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<ExecuteResult> {
+    let whole = g.head().expect("the graph is committed");
+    if let Err(Error::QuerySyntax { .. }) = query(&whole, text, params) {
+        // It changes the graph, or it is malformed.
+        return execute(g, text, params);
+    }
+    let (nodes, edges) = (whole.nodes_with_attrs(), whole.edges_with_attrs());
+    let mut own = Graph::directed();
+    let mut versions = vec![own.commit("nothing")];
+    let ids = whole.nodes();
+    for i in 0..3 {
+        let part = |n: usize| n * i / 3..n * (i + 1) / 3;
+        own.add_nodes(&ids[part(ids.len())]).unwrap();
+        for (id, attrs) in &nodes {
+            if own.has_node(id) {
+                own.set_node_attrs(attrs.iter().map(|(k, v)| (id, k, v.clone())))
+                    .unwrap();
+            }
+        }
+        for (u, v, w, attrs) in &edges {
+            if own.has_node(u) && own.has_node(v) && !own.has_edge(u, v) {
+                let attrs = attrs.iter().map(|(k, v)| (k, v.clone()));
+                own.add_edge_with_attrs(u, v, *w, attrs).unwrap();
+            }
+        }
+        versions.push(own.commit("more"));
+    }
+    let last = versions.last().unwrap().clone();
+    assert_eq!(last.content_digest(), whole.content_digest());
+    for (u, v, ..) in edges.iter().step_by(2) {
+        own.remove_edge(u, v).unwrap();
+    }
+    versions.push(own.commit("fewer edges"));
+    own.remove_nodes(ids.iter().step_by(2)).unwrap();
+    versions.push(own.commit("fewer nodes"));
+
+    let options = StandingOptions::new().with_policy(UpdatePolicy::Dynamic);
+    let build = |s: &Snapshot| StandingQuery::build_with(s, text, params, options);
+    let mut standing = build(&versions[0]);
+    let mut result = None;
+    for (i, s) in versions.iter().enumerate() {
+        if i > 0 {
+            standing = match standing {
+                Ok(sq) => {
+                    let next = sq.at(s);
+                    moves.all.set(moves.all.get() + 1);
+                    if next
+                        .as_ref()
+                        .is_ok_and(|n| n.mode() == UpdateMode::Incremental)
+                    {
+                        moves.incremental.set(moves.incremental.get() + 1);
+                    }
+                    next
+                }
+                Err(_) => build(s),
+            };
+        }
+        let got = standing
+            .as_ref()
+            .map(StandingQuery::result)
+            .map_err(Clone::clone);
+        assert_eq!(got, query(s, text, params), "version {i}: {text}");
+        if s.same_version(&last) {
+            result = Some(got);
+        }
+    }
+    let result = result.expect("the whole graph is a version")?;
+    Ok(ExecuteResult {
+        columns: result.columns,
+        rows: result.rows,
+        counters: UpdateCounters::default(),
+    })
+}
+
+/// Every scenario passes or fails with a standing query as it does with `execute`.
+#[test]
+fn opencypher_tck_as_standing_queries() {
+    let mut files = Vec::new();
+    feature_files(&root().join("features"), &mut files);
+    let moves = Moves::default();
+    for path in &files {
+        for sc in scenarios(path) {
+            let followed = run(&sc, &|g, text, params| follow(&moves, g, text, params));
+            let name = format!("{} [{}] {}", sc.feature, sc.number, sc.name);
+            assert_eq!(followed, run(&sc, &execute), "{name}");
+        }
+    }
+    let (all, incremental) = (moves.all.get(), moves.incremental.get());
+    println!("openCypher TCK: {incremental} of {all} moves of standing queries were incremental");
+    // (The others have pattern predicates or EXISTS.)
+    assert!(
+        all > 4000 && incremental * 5 > all * 4,
+        "{incremental} of {all}"
+    );
 }
 
 /// The scenarios that expect an error, each with the step that names it.

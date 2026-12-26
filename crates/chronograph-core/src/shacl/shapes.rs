@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use super::data::Data;
+use super::data::{Asserted, Data};
 use super::eval::Eval;
 use super::path::{self, Automaton, Path, Step, read_list};
 use super::sparql::{self, Component, SparqlConstraint};
@@ -120,7 +120,7 @@ impl Triples {
 pub(crate) type ShapeId = u32;
 
 /// The focus nodes a shape declares.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Targets {
     pub(crate) nodes: Vec<Arc<str>>,
     pub(crate) classes: Vec<Arc<str>>,
@@ -140,7 +140,15 @@ impl Targets {
 /// A bound of a value range constraint: the literal and its value (`None` if it has none).
 #[derive(Clone, Debug)]
 pub(crate) struct Bound {
+    literal: Arc<str>,
     pub(crate) value: Option<xsd::Value>,
+}
+
+/// The literal decides: a value may be NaN, which equals nothing.
+impl PartialEq for Bound {
+    fn eq(&self, other: &Self) -> bool {
+        self.literal == other.literal
+    }
 }
 
 /// Node kinds as bits: IRI 1, blank node 2, literal 4.
@@ -148,7 +156,7 @@ pub(crate) const KIND_IRI: u8 = 1;
 pub(crate) const KIND_BLANK: u8 = 2;
 pub(crate) const KIND_LITERAL: u8 = 4;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Constraint {
     Class(Arc<str>),
     Datatype(Arc<str>),
@@ -191,7 +199,7 @@ pub(crate) enum Constraint {
 }
 
 /// A compiled shape.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shape {
     pub(crate) node: Arc<str>,
     pub(crate) path: Option<Arc<Path>>,
@@ -248,6 +256,13 @@ pub(crate) struct Compiled {
     /// Predicates the shapes read (paths, property pairs, targets, queries, and `rdf:type` and
     /// `rdfs:subClassOf` when classes matter).
     pub(crate) predicates: BTreeSet<Arc<str>>,
+}
+
+impl Compiled {
+    /// Whether a validation reads triples with the predicate `p`.
+    pub(crate) fn reads_predicate(&self, p: &str) -> bool {
+        self.closed || self.predicates.contains(p)
+    }
 }
 
 fn invalid(node: &str, why: impl std::fmt::Display) -> Error {
@@ -840,7 +855,7 @@ impl<'g> Compiler<'g> {
                     ));
                 };
                 let value = xsd::parse(&lexical, &datatype).and_then(|r| r.ok());
-                out.push(make(Bound { value }));
+                out.push(make(Bound { literal: v, value }));
             }
         }
         let flags = match self.one(node, FLAGS)? {
@@ -1082,7 +1097,7 @@ fn check_parameters(
     };
     let snapshot = g.snapshot()?;
     let graphs = Graphs::default();
-    let mut ev = Eval::new(&compiled, Data::new(&snapshot, &graphs));
+    let mut ev = Eval::new(&compiled, Data::Asserted(Asserted::new(&snapshot, &graphs)));
     for shape in shapes {
         for component in components.iter().filter(|c| c.applies(g, shape)) {
             for p in &component.parameters {

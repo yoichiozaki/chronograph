@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::attrs::value_to_py;
-use crate::{PySnapshot, exc, parse_policy, query};
+use crate::{PySnapshot, parse_policy, query};
 
 fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -144,12 +144,6 @@ impl PyStandingQuery {
         other: PyRef<'_, PyStandingQuery>,
     ) -> PyResult<Changes<'py>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        if a.text() != b.text() || a.params() != b.params() {
-            return Err(exc::IndexMismatchError::new_err((
-                "changes() compares two versions of one standing query: the texts or the \
-                 parameters differ",
-            )));
-        }
         let c = py.detach(move || a.changes(&b)).map_err(crate::to_py_err)?;
         changes(py, &c)
     }

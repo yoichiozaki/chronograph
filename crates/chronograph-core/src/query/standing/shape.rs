@@ -1,68 +1,69 @@
 //! Which queries standing queries maintain, and the static facts the maintenance needs: the
-//! steps of the patterns, what the query reads of nodes and edges, and the aggregates.
+//! stages of a query with their instructions, what the query reads of nodes and edges, and the
+//! aggregates.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::super::analysis::{children, is_aggregate};
-use super::super::exec::{MatchOp, Op, Program, ProjectOp};
-use super::super::matcher::Step;
-use super::super::syntax::{ClauseKind, Dir, Expr, Pattern, Statement};
+use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
+use super::super::matcher::{Condition, Step};
+use super::super::seek::Access;
+use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, Pattern, RelPat, Statement};
+use super::super::value::Slots;
+use super::keys::Part;
 use crate::attrs::Value;
 
-/// The most steps (nodes and relationships of its patterns) of a maintained query. The standing
-/// matcher recurses once per step, unlike the matcher of queries, so that patterns of any length
-/// would run out of stack.
+/// The most steps of one part of a maintained query: nodes and relationships of patterns, `UNWIND`
+/// and `WITH`. The standing matcher recurses once per step, unlike the matcher of queries, so that
+/// patterns of any length would run out of stack.
 const MAX_STEPS: usize = 128;
 
-/// The construct that makes a query unmaintainable, or `None` when standing queries maintain
-/// it: one `RETURN` after one or more `MATCH` clauses of fixed-length patterns, whose
-/// expressions read only the elements they match.
+/// The construct that makes a query unmaintainable, or `None` when standing queries maintain it:
+/// its expressions read only the elements that its patterns match.
 pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
-    if stmt.parts.len() > 1 {
-        return Some("UNION");
-    }
     if !stmt.subqueries.is_empty() {
         return Some("a pattern predicate or an EXISTS subquery");
     }
-    let mut rel_vars = BTreeSet::new();
-    let mut steps = 0;
-    for clause in &stmt.parts[0].clauses {
-        match &clause.kind {
-            ClauseKind::Match { optional: true, .. } => return Some("OPTIONAL MATCH"),
-            ClauseKind::Match { patterns, .. } => {
-                for p in patterns {
-                    steps += 1 + p.steps.len();
-                    if let Some(what) = pattern_problem(p, &mut rel_vars) {
-                        return Some(what);
-                    }
-                }
-            }
-            ClauseKind::Unwind { .. } => return Some("UNWIND"),
-            ClauseKind::With(_) => return Some("WITH"),
-            ClauseKind::Return(_) => {}
-            _ => return Some("a clause that changes the graph"),
-        }
-    }
-    (steps > MAX_STEPS).then_some("more than 128 nodes and relationships in its patterns")
-}
-
-fn pattern_problem(p: &Pattern, rel_vars: &mut BTreeSet<String>) -> Option<&'static str> {
     let reserved = |v: &Option<String>| v.as_deref().is_some_and(|v| v.starts_with('\0'));
-    if reserved(&p.start.var) {
-        return Some("a variable name that starts with NUL");
-    }
-    for (rel, node) in &p.steps {
-        if rel.hops.is_some() {
-            return Some("a variable-length relationship");
+    let named = |p: &Pattern| {
+        let steps = p.steps.iter();
+        reserved(&p.start.var)
+            || steps
+                .into_iter()
+                .any(|(r, n)| reserved(&r.var) || reserved(&n.var))
+    };
+    for part in &stmt.parts {
+        let mut steps = 0;
+        for clause in &part.clauses {
+            match &clause.kind {
+                ClauseKind::Match { patterns, .. } => {
+                    if patterns.iter().any(named) {
+                        return Some("a variable name that starts with NUL");
+                    }
+                    steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
+                }
+                ClauseKind::Unwind { var, .. } => {
+                    if var.starts_with('\0') {
+                        return Some("a variable name that starts with NUL");
+                    }
+                    steps += 1;
+                }
+                ClauseKind::With(p) => {
+                    if p.items.iter().any(|(_, name)| name.starts_with('\0')) {
+                        return Some("a variable name that starts with NUL");
+                    }
+                    steps += 1;
+                }
+                ClauseKind::Return(_) => {}
+                _ => return Some("a clause that changes the graph"),
+            }
         }
-        if reserved(&rel.var) || reserved(&node.var) {
-            return Some("a variable name that starts with NUL");
-        }
-        if let Some(v) = &rel.var
-            && !rel_vars.insert(v.clone())
-        {
-            return Some("a relationship variable bound twice");
+        if steps > MAX_STEPS {
+            return Some(
+                "more than 128 nodes and relationships in its patterns (an UNWIND or a WITH \
+                 counts like one)",
+            );
         }
     }
     None
@@ -207,79 +208,273 @@ impl Reads {
     }
 }
 
-/// One step of the patterns of all `MATCH` clauses, numbered across clauses in the order the
-/// matcher runs them (a *position*: the step that first binds a node, or the step of an edge).
-#[derive(Clone, Debug)]
-pub(crate) struct StepInfo {
-    /// The `MATCH` clause (counted from 0).
+/// Where a node comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The step (by its instruction) that bound it first.
+    Step(usize),
+    /// A column of the row that the stage goes on from.
+    Column(usize),
+    /// A value computed from others, like an element of an `UNWIND`.
+    Value,
+}
+
+/// A step of a pattern: a node, and for all but the first the relationship that leads to it.
+pub(crate) struct NodeStep<'p, 'q> {
+    /// The instruction that starts the clause.
     pub(crate) clause: usize,
-    /// The step within the clause's plan.
-    pub(crate) local: usize,
-    /// An edge step (`Expand`) rather than the start of a pattern.
-    pub(crate) expand: bool,
-    /// Whether the step binds a node that no earlier step bound.
-    pub(crate) new_node: bool,
-    /// The position of the node this step binds (this step if `new_node`).
-    pub(crate) node_pos: usize,
-    /// For an edge step: the position of the node it starts from (bound by the step before).
-    pub(crate) src: usize,
-    /// For an edge step: the direction of its relationship.
-    pub(crate) dir: Dir,
-    /// For an edge step: whether its key records the direction of the edge (`Both` on a
-    /// directed graph, where an outgoing and an incoming arc can lead to the same node).
+    pub(crate) pat: &'q NodePat,
+    pub(crate) slot: Option<usize>,
+    /// The conditions to check once the node is bound.
+    pub(crate) after: &'p [Condition<'q>],
+    pub(crate) slots: &'p Slots,
+    pub(crate) place: Place,
+    /// Whether the step binds a node that nothing before it bound (`place` is the step then).
+    pub(crate) new: bool,
+    /// How to find the start of a pattern that is not bound.
+    pub(crate) access: Option<&'p Access<'q>>,
+    pub(crate) rel: Option<RelStep<'q>>,
+}
+
+/// The relationship of a step.
+pub(crate) struct RelStep<'q> {
+    pub(crate) pat: &'q RelPat,
+    pub(crate) slot: Option<usize>,
+    /// Where the node that it starts from comes from.
+    pub(crate) src: Place,
+    /// Whether keys record the direction of the edge (`Both` on a directed graph, where an outgoing
+    /// and an incoming arc can lead to the same node).
     pub(crate) bit: bool,
 }
 
-/// The steps of the `MATCH` operators of `program`'s single part.
-pub(crate) fn steps(program: &Program<'_>, directed: bool) -> Vec<StepInfo> {
-    let plan = &program.parts[0];
-    let mut out: Vec<StepInfo> = Vec::new();
-    // Slot → position of the step that bound it.
-    let mut bound: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    let mut clause = 0;
-    for op in &plan.ops {
-        let Op::Match(m) = op else { continue };
-        for (local, step) in m.plan.steps.iter().enumerate() {
-            let t = out.len();
-            let (expand, slot, dir) = match step {
-                Step::Start { slot, .. } => (false, *slot, Dir::Out),
-                Step::Expand { node_slot, rel, .. } => (true, *node_slot, rel.dir),
-            };
-            let earlier = slot.and_then(|s| bound.get(&s).copied());
-            let new_node = earlier.is_none();
-            if let (Some(s), true) = (slot, new_node) {
-                bound.insert(s, t);
-            }
-            let src = if expand { out[t - 1].node_pos } else { t };
-            out.push(StepInfo {
-                clause,
-                local,
-                expand,
-                new_node,
-                node_pos: earlier.unwrap_or(t),
-                src,
-                dir,
-                bit: expand && directed && dir == Dir::Both,
-            });
+/// An instruction of a stage. A match goes through them in order, once each, except that an
+/// `OPTIONAL MATCH` without a match skips its steps.
+pub(crate) enum Instr<'p, 'q> {
+    /// The start of a `MATCH`, whose steps follow; `next` is the instruction behind the clause.
+    Clause {
+        op: &'p MatchOp<'q>,
+        slots: &'p Slots,
+        next: usize,
+    },
+    Node(NodeStep<'p, 'q>),
+    /// The end of the `OPTIONAL MATCH` that starts at the given instruction.
+    End(usize),
+    Unwind {
+        op: &'p UnwindOp<'q>,
+        slots: &'p Slots,
+    },
+    /// A `WITH` that takes one row after the other; `width` is that of its rows.
+    With {
+        op: &'p ProjectOp,
+        slots: &'p Slots,
+        width: usize,
+    },
+}
+
+/// A part of the query that takes rows one by one: the clauses up to a projection that needs all
+/// of them (for `ORDER BY`, `DISTINCT`, aggregates or a page) and up to the `RETURN`.
+pub(crate) struct Stage<'p, 'q> {
+    pub(crate) code: Vec<Instr<'p, 'q>>,
+    /// The width of the rows that it starts with, and how many columns the stage before fills (none
+    /// in the first stage).
+    pub(crate) width: usize,
+    pub(crate) columns: usize,
+    /// The projection at its end, and the variables of the rows that this reads.
+    pub(crate) end: &'p ProjectOp,
+    pub(crate) layout: &'p Layout,
+    /// The columns of the rows it starts with that patterns start or end at.
+    pub(crate) anchors: Vec<usize>,
+}
+
+impl<'q> Stage<'_, 'q> {
+    /// The instructions that start a clause.
+    pub(crate) fn clauses(&self) -> impl Iterator<Item = usize> {
+        let starts = self.code.iter().enumerate();
+        starts.filter_map(|(k, i)| matches!(i, Instr::Clause { .. }).then_some(k))
+    }
+
+    /// Step `t`, which must be one of a pattern.
+    pub(crate) fn step(&self, t: usize) -> &NodeStep<'_, 'q> {
+        match &self.code[t] {
+            Instr::Node(step) => step,
+            _ => unreachable!("instruction {t} is a step of a pattern"),
         }
-        clause += 1;
+    }
+
+    /// The parts of the keys of its matches.
+    pub(crate) fn parts(&self) -> Vec<Part> {
+        let mut out = Vec::new();
+        let mut optional = 0;
+        for instr in &self.code {
+            match instr {
+                Instr::Clause { op, .. } if op.optional => {
+                    optional = out.len();
+                    out.push(Part::Matched(0));
+                }
+                Instr::Clause { .. } | Instr::With { .. } => {}
+                Instr::End(_) => out[optional] = Part::Matched(out.len() - optional - 1),
+                Instr::Unwind { .. } => out.push(Part::Number),
+                Instr::Node(step) => match &step.rel {
+                    Some(rel) if rel.pat.hops.is_some() => out.push(Part::Trail { bit: rel.bit }),
+                    Some(rel) => {
+                        out.push(Part::Node);
+                        out.extend(rel.bit.then_some(Part::Number));
+                    }
+                    None => out.extend(step.new.then_some(Part::Node)),
+                },
+            }
+        }
+        out
+    }
+}
+
+/// The stages of one part of a planned query.
+pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p, 'q>> {
+    let mut out = Vec::new();
+    let mut code: Vec<Instr> = Vec::new();
+    let (mut width, mut columns) = (plan.layouts[0].width(), 0);
+    // Where the variables of the current layout come from, by slot (`None`: not bound yet).
+    let mut places: Vec<Option<Place>> = Vec::new();
+    for op in &plan.ops {
+        match op {
+            Op::Match(m) => {
+                let layout = &plan.layouts[m.layout];
+                places.resize(layout.width(), None);
+                let clause = code.len();
+                let next = clause + 1 + m.plan.steps.len() + usize::from(m.optional);
+                let slots = &layout.slots;
+                code.push(Instr::Clause { op: m, slots, next });
+                // Where the node of the step before comes from.
+                let mut last = Place::Value;
+                for (step, after) in m.plan.steps.iter().zip(&m.plan.after) {
+                    let here = Place::Step(code.len());
+                    let (pat, slot, access, rel) = match step {
+                        Step::Start { pat, slot, access } => (*pat, *slot, Some(access), None),
+                        Step::Expand {
+                            rel,
+                            node,
+                            rel_slot,
+                            node_slot,
+                        } => {
+                            let rel = RelStep {
+                                pat: rel,
+                                slot: *rel_slot,
+                                src: last,
+                                bit: directed && rel.dir == Dir::Both,
+                            };
+                            (*node, *node_slot, None, Some(rel))
+                        }
+                    };
+                    if let Some(s) = rel.as_ref().and_then(|r| r.slot) {
+                        places[s].get_or_insert(Place::Value);
+                    }
+                    let place = match slot {
+                        Some(s) => *places[s].get_or_insert(here),
+                        None => here,
+                    };
+                    last = place;
+                    code.push(Instr::Node(NodeStep {
+                        clause,
+                        pat,
+                        slot,
+                        after,
+                        slots,
+                        place,
+                        new: place == here,
+                        access,
+                        rel,
+                    }));
+                }
+                if m.optional {
+                    code.push(Instr::End(clause));
+                }
+            }
+            Op::Unwind(u) => {
+                let layout = &plan.layouts[u.layout];
+                places.resize(layout.width(), None);
+                places[u.slot] = Some(Place::Value);
+                code.push(Instr::Unwind {
+                    op: u,
+                    slots: &layout.slots,
+                });
+            }
+            Op::Project(p) => {
+                let layout = &plan.layouts[p.layout];
+                places.resize(layout.width(), None);
+                let next = p.next.map(|next| plan.layouts[next].width());
+                if let Some(width) = next
+                    && p.streamed
+                    && p.page == (0, None)
+                {
+                    let place = |(e, _): &(Expr, String)| match e {
+                        Expr::Var(v) => places[layout.slots[v]],
+                        _ => None,
+                    };
+                    places = p
+                        .items
+                        .iter()
+                        .map(|i| place(i).or(Some(Place::Value)))
+                        .collect();
+                    code.push(Instr::With {
+                        op: p,
+                        slots: &layout.slots,
+                        width,
+                    });
+                    continue;
+                }
+                let code = std::mem::take(&mut code);
+                out.push(Stage {
+                    anchors: anchors(&code),
+                    code,
+                    width,
+                    columns,
+                    end: p,
+                    layout,
+                });
+                (width, columns) = (next.unwrap_or(0), p.items.len());
+                places = (0..p.items.len()).map(|c| Some(Place::Column(c))).collect();
+            }
+            Op::Write(_) => unreachable!("maintained queries only read"),
+        }
     }
     out
 }
 
-/// The `MATCH` operators of a planned single query, in order, and its `RETURN`.
-pub(crate) fn operators<'p, 'q>(program: &'p Program<'q>) -> (Vec<&'p MatchOp<'q>>, &'p ProjectOp) {
-    let plan = &program.parts[0];
-    let mut matches = Vec::new();
-    let mut ret = None;
-    for op in &plan.ops {
-        match op {
-            Op::Match(m) => matches.push(m),
-            Op::Project(p) => ret = Some(p),
-            _ => unreachable!("maintained queries only match and return"),
+/// The projection that removes the duplicates of a `UNION`, and the variables that it reads: the
+/// columns. `None` for any other query.
+pub(crate) fn union(program: &Program<'_>) -> Option<(ProjectOp, Layout)> {
+    if program.parts.len() < 2 || program.union_all {
+        return None;
+    }
+    let columns = program.columns.iter();
+    let op = ProjectOp {
+        layout: 0,
+        next: None,
+        items: columns.map(|c| (Expr::Var(c.clone()), c.clone())).collect(),
+        distinct: true,
+        aggregating: false,
+        order: Vec::new(),
+        page: (0, None),
+        filter: None,
+        streamed: false,
+    };
+    Some((op, Layout::new(program.columns.clone())))
+}
+
+/// The columns at which the steps of `code` start or end.
+fn anchors(code: &[Instr<'_, '_>]) -> Vec<usize> {
+    let mut out = BTreeSet::new();
+    for instr in code {
+        if let Instr::Node(step) = instr {
+            let src = step.rel.as_ref().map(|r| r.src);
+            for place in [Some(step.place), src].into_iter().flatten() {
+                if let Place::Column(c) = place {
+                    out.insert(c);
+                }
+            }
         }
     }
-    (matches, ret.expect("a query ends with RETURN"))
+    out.into_iter().collect()
 }
 
 /// How a group maintains an aggregate call.

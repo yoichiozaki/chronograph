@@ -235,6 +235,15 @@ pub(crate) struct Labeling {
 }
 
 impl Labeling {
+    /// The labelling of quads with one blank node, which nothing has to be told apart from.
+    pub(crate) fn single(label: Arc<str>) -> Labeling {
+        Labeling {
+            labels: vec![label],
+            canonical: vec![0],
+            order: vec![0],
+        }
+    }
+
     /// The canonical N-Quads document of `quads` under this labeling (lines sorted).
     pub(crate) fn nquads(&self, quads: &[&Quad]) -> String {
         let index: HashMap<&Arc<str>, usize> = self

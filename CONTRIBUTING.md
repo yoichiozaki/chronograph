@@ -19,8 +19,9 @@ that script after changing `Cargo.lock`.
   [uv](https://docs.astral.sh/uv/) (`uv python install 3.11 3.15 3.15t` fetches interpreters).
   Development tools are pinned in `requirements-dev.txt` and installed automatically into
   `build/tools/venv` by `scripts/verify.py`; the packages that the Python tests compare with
-  (NetworkX, rdflib, owlrl and pyshacl, and for CPython 3.13 NumPy and SciPy) are pinned in
-  `requirements-test.txt` ([which version needs what](docs/verification.md#test-requirements-by-interpreter)).
+  (NetworkX, rdflib, owlrl and pyshacl, and for CPython 3.13 NumPy, SciPy, PyArrow, Polars and
+  pandas) are pinned in `requirements-test.txt`
+  ([which version needs what](docs/verification.md#test-requirements-by-interpreter)).
 
 ## Workflow
 

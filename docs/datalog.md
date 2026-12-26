@@ -260,6 +260,26 @@ abandoned update, both):
 | `work` | work units: tuples read by scans, probes of negated atoms and of aggregate groups, facts written |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
 
+## What changed between two versions
+
+`changes(other)` returns the facts that appear and disappear from one version to another as a
+`DatalogChanges` with `version_id` (`other`'s), `added` and `removed`. Both have an entry for every
+relation that the program defines, sorted like `relation(name)`:
+
+```python
+change = d.changes(d2)
+assert change.version_id == d2.version_id
+assert change.added == {"exit": [], "reach": [], "stuck": [("a",), ("b",)]}
+assert change.removed["reach"] == [("a", "c"), ("a", "d"), ("b", "c"), ("b", "d")]
+assert d2.changes(d).added == change.removed    # any two versions compare, in either direction
+```
+
+`other` is a version of the same program (`IndexMismatchError` otherwise; the policies and limits may
+differ) anywhere in the lineage: a descendant, an ancestor or a sibling. The comparison walks the
+trees that hold the facts of the two versions and skips the nodes that they share, so from a version
+to one that `at` made from it, it costs the facts that changed and not the facts that there are. A
+version that was rebuilt shares nothing, and its facts are read.
+
 ## Explanations
 
 `explain(name, fact)` returns `None` if the fact does not hold, and otherwise one derivation of
@@ -324,12 +344,13 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and two operations:
+The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 
 | `op` | Fields | Result |
 |---|---|---|
 | `index` with `kind: "datalog"` | `snapshot`, `program`, `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, facts, relations: {name: count}, stats}` |
 | `index_at`, `index_read` | `index_read`: `index`, `relation`, `fact` (optional) | `{facts: [...]}` (sorted), or `{contains}` for one fact |
+| `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 
@@ -348,4 +369,5 @@ let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic).with_max_
 let d = Datalog::build_with(&snapshot, program, options)?;   // or chronograph_core::datalog(&snapshot, program)
 let reach: Vec<Vec<Term>> = d.relation("reach")?;
 let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
+let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
 ```

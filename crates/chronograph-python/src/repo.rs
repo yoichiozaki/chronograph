@@ -72,6 +72,10 @@ pub(crate) struct PyCommitInfo {
     /// The parent's commit ID (None for a root commit).
     #[pyo3(get)]
     parent: Option<String>,
+    /// For a merge, the commit ID of the version it merged (``theirs`` of ``merge``). None for
+    /// other commits, and for merges stored by builds that did not keep it.
+    #[pyo3(get)]
+    merged: Option<String>,
     /// The commit message.
     #[pyo3(get)]
     message: String,
@@ -84,12 +88,15 @@ pub(crate) struct PyCommitInfo {
 impl PyCommitInfo {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let message = PyString::new(py, &self.message).repr()?;
+        let id = |id: &Option<String>| match id {
+            Some(id) => format!("'{id}'"),
+            None => "None".to_owned(),
+        };
         Ok(format!(
-            "CommitInfo(commit_id='{}', parent={}, message={message}, timestamp={})",
+            "CommitInfo(commit_id='{}', parent={}, merged={}, message={message}, timestamp={})",
             self.commit_id,
-            self.parent
-                .as_ref()
-                .map_or("None".to_owned(), |p| format!("'{p}'")),
+            id(&self.parent),
+            id(&self.merged),
             self.timestamp.map_or("None".to_owned(), |t| t.to_string()),
         ))
     }
@@ -266,9 +273,10 @@ impl PyRepository {
         Ok(py.detach(move || repo.contains(id)))
     }
 
-    /// Stores every commit of ``snapshot``'s history that is not stored yet (ancestors first)
-    /// and returns its commit ID. Does not move any ref (see ``publish``): until one reaches the
-    /// commit, ``gc`` keeps it for its minimum age, counted from now.
+    /// Stores every commit of ``snapshot``'s history that is not stored yet, with those of the
+    /// versions merged into it, and returns its commit ID. Does not move any ref (see
+    /// ``publish``): until one reaches the commit, ``gc`` keeps it for its minimum age, counted
+    /// from now.
     fn store(&self, py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<String> {
         let (repo, snap) = (&self.inner, snapshot.inner.clone());
         Ok(py.detach(move || repo.store(&snap)).py()?.to_string())
@@ -278,14 +286,18 @@ impl PyRepository {
     /// ID (SnapshotFormatError for a corrupted repository); CommitNotFoundError if it is not
     /// stored. Versions this handle remembers (stored or loaded through it) come from memory,
     /// and a history is read only back to the newest remembered version: to check what is on
-    /// disk, load through a fresh handle or after ``forget()``.
+    /// disk, load through a fresh handle or after ``forget()``. A merge knows what it merged:
+    /// to undo a commit that came in with it, load that commit through the same handle and pass
+    /// its ``version_id`` to ``revert``.
     fn load(&self, py: Python<'_>, commit_id: &str) -> PyResult<PySnapshot> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let inner = py.detach(move || repo.load(id)).py()?;
         Ok(PySnapshot { inner })
     }
 
-    /// The commits of ``commit_id``'s history, oldest first.
+    /// The commits of ``commit_id``'s history, oldest first: every commit once and after those it
+    /// builds on. For a merge that is the history of its parent, then what the merge brought in,
+    /// then the merge.
     fn log(&self, py: Python<'_>, commit_id: &str) -> PyResult<Vec<PyCommitInfo>> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let commits = py.detach(move || repo.log(id)).py()?;
@@ -294,13 +306,16 @@ impl PyRepository {
             .map(|c| PyCommitInfo {
                 commit_id: c.id.to_string(),
                 parent: c.parent.map(|p| p.to_string()),
+                merged: c.merged.map(|m| m.to_string()),
                 message: c.message,
                 timestamp: c.timestamp,
             })
             .collect())
     }
 
-    /// Whether commit ``ancestor`` is ``descendant`` or one of its ancestors.
+    /// Whether the history of commit ``descendant`` holds commit ``ancestor``: whether they are
+    /// the same, or parents and merged versions lead from one to the other. A merge therefore
+    /// holds what it merged (``Snapshot.is_ancestor_of`` knows only the parents).
     fn is_ancestor(&self, py: Python<'_>, ancestor: &str, descendant: &str) -> PyResult<bool> {
         let (a, d) = (parse_id(ancestor)?, parse_id(descendant)?);
         let repo = &self.inner;
@@ -359,8 +374,9 @@ impl PyRepository {
     /// writer moved the ref meanwhile, the commits that ``snapshot`` adds to ``base`` are
     /// replayed on the new tip (see ``rebase``) and the update is retried, so no update is lost:
     /// concurrent changes combine like ``merge`` (identical changes agree, different changes to
-    /// the same element raise ReplayConflictError). Commits the tip already has are recognized
-    /// by their IDs and not replayed. If the ref was deleted meanwhile, RefConflictError
+    /// the same element raise ReplayConflictError). Commits the tip already has, also through a
+    /// merge, are recognized by their IDs and not replayed, and a snapshot that has merged the tip
+    /// is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
     /// Use ``update`` for read-modify-write. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base))]
@@ -382,7 +398,7 @@ impl PyRepository {
     /// writes nothing. If another writer moved the ref meanwhile, ``edit`` runs again on the new
     /// tip, so every update sees all earlier ones (counters and checks across the graph are
     /// safe). ``edit``'s exception aborts the update; InvalidValueError if the returned version
-    /// does not descend from the tip. Returns the published version.
+    /// neither descends from the tip nor has merged it. Returns the published version.
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let result = py.detach(|| {
@@ -435,9 +451,10 @@ impl PyRepository {
 
     /// Sends ref ``name`` to ``remote`` (a Repository, or a RemoteRepository reached over HTTP):
     /// copies the missing commits, then fast-forwards the remote ref. NotFastForwardError if the
-    /// remote moved to a commit the local one does not descend from: fetch, merge the local work
-    /// into the remote tip (``merge(remote_tip, local)``) or rebase it onto the tip, publish and
-    /// push again. Returns the commit ID pushed.
+    /// remote moved to a commit that the history of the local one does not hold: fetch, merge the
+    /// two or rebase the local work onto the remote tip, publish and push again. Indexes of the
+    /// remote tip can follow to ``merge(remote_tip, local)``, which is its child, but not to
+    /// ``merge(local, remote_tip)``. Returns the commit ID pushed.
     fn push(&self, py: Python<'_>, remote: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
         let repo = &self.inner;
         Ok(with_remote(py, remote, move |r| repo.push(r, name))?.to_string())
@@ -587,7 +604,12 @@ impl PyRepository {
     /// on the old history this is another one: publishing changes that are based on it raises
     /// LineageError, and a copy of the repository has to delete its ref before it can pull this
     /// one. A concurrent writer's commits are not lost: if the ref moves meanwhile, this starts
-    /// again. LimitExceededError for a ``keep_last`` below 0 or above the native size range.
+    /// again.
+    ///
+    /// The last commits are counted from parent to parent. Branches that began after the new root
+    /// and were merged since are made again with them. A branch that began earlier belongs to the
+    /// old history: the commit that merged it keeps its changes and becomes an ordinary one.
+    /// LimitExceededError for a ``keep_last`` below 0 or above the native size range.
     #[pyo3(signature = (name, *, keep_last = 0))]
     fn compact_ref(
         &self,

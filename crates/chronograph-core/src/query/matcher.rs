@@ -8,12 +8,14 @@ use std::collections::HashSet;
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
+use super::seek::{Access, Found};
 use super::syntax::{BinOp, Expr, NodePat, RelPat};
 use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value};
 use crate::error::Result;
+use crate::lookup::{Kind, Nodes};
 
 /// One step of a pattern: the first node, or a relationship and the node after it, with the
 /// slots of their variables.
@@ -21,6 +23,8 @@ pub(crate) enum Step<'q> {
     Start {
         pat: &'q NodePat,
         slot: Option<usize>,
+        /// How to find the node if it is not bound (empty until the clause is planned).
+        access: Access<'q>,
     },
     Expand {
         rel: &'q RelPat,
@@ -47,6 +51,28 @@ pub(crate) struct ClausePlan<'q> {
     /// Whether the property `weight` of a relationship is its edge weight, as for `MERGE`, which
     /// creates it so, and not an attribute of that name, as for the clauses that only read.
     pub(crate) weights: bool,
+    /// The number of rows after which the search stops, if a page or an `EXISTS` sets one.
+    pub(crate) wanted: Option<usize>,
+}
+
+impl ClausePlan<'_> {
+    /// Adds the indexes that the lookups of the clause can use.
+    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+        for step in &self.steps {
+            if let Step::Start { access, .. } = step {
+                access.kinds(self.wanted, out);
+            }
+        }
+    }
+
+    /// Whether the clause, run once, is sure to follow the relationships of every node.
+    pub(crate) fn traverses_all(&self) -> bool {
+        let first = match &self.steps[..] {
+            [Step::Start { access, .. }, Step::Expand { .. }, ..] => Some(access),
+            _ => None,
+        };
+        self.wanted.is_none() && first.is_some_and(Access::is_none)
+    }
 }
 
 /// A neighbor and the edge that leads to it.
@@ -85,6 +111,9 @@ enum Candidates<'a, G: GraphView + 'a> {
     /// The node that is bound already, or nothing.
     Node(Option<u32>),
     Nodes(G::Nodes<'a>),
+    /// Nodes that were looked up, all at once or one by one.
+    Found(std::vec::IntoIter<u32>),
+    Run(Nodes<'a>),
     Neighbors(std::vec::IntoIter<Neighbor>),
     Trails(Trails),
 }
@@ -176,7 +205,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     fn open(&self, i: usize, from: u32, row: &Row, frames: &mut Vec<Frame<'a, G>>) -> Result<()> {
         let view = self.cx.view;
         let candidates = match &self.plan.steps[i] {
-            Step::Start { pat, slot } => match slot.and_then(|s| row[s].as_ref()) {
+            Step::Start { pat, slot, access } => match slot.and_then(|s| row[s].as_ref()) {
                 Some(V::Node(n)) => Candidates::Node(Some(*n)),
                 // A variable that an OPTIONAL MATCH left null matches nothing.
                 Some(V::Null) => Candidates::Node(None),
@@ -187,10 +216,14 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                         other.type_name()
                     )));
                 }
-                None => Candidates::Nodes(view.nodes()),
+                None => match access.find(self.cx, row, self.slots, self.plan.wanted) {
+                    None => Candidates::Nodes(view.nodes()),
+                    Some(Found::Nodes(nodes)) => Candidates::Found(nodes.into_iter()),
+                    Some(Found::Run(nodes)) => Candidates::Run(nodes),
+                },
             },
             Step::Expand { rel, .. } => match rel.hops {
-                None => Candidates::Neighbors(view.neighbors(from, rel.dir).into_iter()),
+                None => Candidates::Neighbors(self.neighbors(from, rel)?),
                 Some((min, _)) if min > view.edge_count() as u64 => Candidates::Node(None),
                 Some((min, max)) => Candidates::Trails(Trails {
                     min,
@@ -208,6 +241,17 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             edge: None,
         });
         Ok(())
+    }
+
+    /// The neighbors of `v` in the direction of `rel`.
+    fn neighbors(&self, v: u32, rel: &RelPat) -> Result<std::vec::IntoIter<Neighbor>> {
+        let view = self.cx.view;
+        let neighbors = view.neighbors(v, rel.dir);
+        if view.exhausted() {
+            // Ends the statement, which starts over on another view.
+            return Err(err("too much was read by handles"));
+        }
+        Ok(neighbors.into_iter())
     }
 
     /// Unbinds what the current candidate of `frame` bound.
@@ -231,7 +275,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         row: &mut Row,
     ) -> Result<Option<u32>> {
         let (rel, rel_slot, pat, slot) = match &self.plan.steps[i] {
-            Step::Start { pat, slot } => (None, None, *pat, *slot),
+            Step::Start { pat, slot, .. } => (None, None, *pat, *slot),
             Step::Expand {
                 rel,
                 node,
@@ -244,6 +288,11 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             let (next, edge) = match (&mut frame.candidates, rel) {
                 (Candidates::Node(n), _) => (n.take(), None),
                 (Candidates::Nodes(nodes), _) => (nodes.next(), None),
+                (Candidates::Found(nodes), _) => (nodes.next(), None),
+                (Candidates::Run(nodes), _) => {
+                    let entry = nodes.next();
+                    (entry.map(|e| self.cx.view.indexed(e)), None)
+                }
                 (Candidates::Neighbors(neighbors), Some(rel)) => {
                     let Some((next, edge)) = neighbors.next() else {
                         return Ok(None);
@@ -299,8 +348,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 // Go on from the end of the trail, or give up its last edge if it is as long as
                 // it may be.
                 if t.max.is_none_or(|max| (t.path.len() as u64) < max) {
-                    t.open
-                        .push(self.cx.view.neighbors(end, rel.dir).into_iter());
+                    t.open.push(self.neighbors(end, rel)?);
                 } else if let Some(edge) = t.path.pop() {
                     self.used.remove(&edge);
                 }
@@ -372,15 +420,18 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             return Ok(true);
         }
         let attrs = self.cx.view.edge_attrs(tail, head);
-        if !pat.types.is_empty() {
-            let ok = matches!(attrs.and_then(|m| m.get("type")), Some(Value::Str(t)) if pat.types.iter().any(|x| **x == **t));
-            if !ok {
-                return Ok(false);
-            }
+        if !type_fits(pat, attrs) {
+            return Ok(false);
         }
         let edge = self.plan.weights.then_some((tail, head));
         self.props_fit(&pat.props, attrs, edge, row)
     }
+}
+
+/// Whether a relationship with the attributes `attrs` has one of the types of `pat`.
+pub(crate) fn type_fits(pat: &RelPat, attrs: Option<&Attrs>) -> bool {
+    pat.types.is_empty()
+        || matches!(attrs.and_then(|m| m.get("type")), Some(Value::Str(t)) if pat.types.iter().any(|x| **x == **t))
 }
 
 /// Counters of the matcher's work, for tests.

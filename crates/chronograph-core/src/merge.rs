@@ -540,7 +540,8 @@ impl Graph {
 /// [`Conflict`]. `UnrelatedLineage` for snapshots of different lineages. Merging an ancestor of
 /// `ours` changes nothing; merging a descendant yields its content. The merge commit records
 /// `theirs` as the version it merged, so that [`crate::revert`] can undo the commits it brought
-/// in; ancestry ignores that record.
+/// in; ancestry ignores that record. A [`crate::Repository`] stores it, and the history of
+/// `theirs`, with the commit.
 ///
 /// ```
 /// use chronograph_core::{Graph, merge};

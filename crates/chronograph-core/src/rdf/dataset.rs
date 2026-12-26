@@ -342,6 +342,7 @@ impl Component {
 /// for the default) bounds all the canonicalizations.
 pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec<Component>> {
     let mut index: HashMap<&Arc<str>, usize> = HashMap::new();
+    let mut nodes: Vec<&Arc<str>> = Vec::new();
     let mut parent: Vec<usize> = Vec::new();
     let mut quad_node: Vec<usize> = Vec::with_capacity(quads.len());
     let mut labels = Vec::new();
@@ -351,6 +352,7 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
         let mut first: Option<usize> = None;
         for &label in &labels {
             let n = *index.entry(label).or_insert_with(|| {
+                nodes.push(label);
                 parent.push(parent.len());
                 parent.len() - 1
             });
@@ -367,20 +369,27 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
         quad_node.push(first.expect("every quad mentions a blank node"));
     }
     let mut budget = Budget::new(work_limit.unwrap_or_else(|| default_work_limit(parent.len())));
-    // Components in order of their first quad.
+    // Components in order of their first quad, each with its label if it has only one.
+    let mut size = vec![0usize; parent.len()];
+    for n in 0..parent.len() {
+        size[find(&mut parent, n)] += 1;
+    }
     let mut component_of_root: HashMap<usize, usize> = HashMap::new();
-    let mut components: Vec<Vec<&Quad>> = Vec::new();
+    let mut components: Vec<(Option<&Arc<str>>, Vec<&Quad>)> = Vec::new();
     for (q, &n) in quads.iter().zip(&quad_node) {
         let root = find(&mut parent, n);
         let c = *component_of_root.entry(root).or_insert_with(|| {
-            components.push(Vec::new());
+            components.push(((size[root] == 1).then(|| nodes[root]), Vec::new()));
             components.len() - 1
         });
-        components[c].push(q);
+        components[c].1.push(q);
     }
     let mut done = Vec::with_capacity(components.len());
-    for quads in &components {
-        let labeling = canon::label(quads, HashAlgorithm::Sha256, &mut budget)?;
+    for (single, quads) in &components {
+        let labeling = match single {
+            Some(label) => canon::Labeling::single((*label).clone()),
+            None => canon::label(quads, HashAlgorithm::Sha256, &mut budget)?,
+        };
         let mut h = Sha256::new();
         h.update(labeling.nquads(quads).as_bytes());
         done.push(Component {
@@ -573,17 +582,43 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-/// `quads` (sorted, without duplicates) with stable blank node labels, sorted again. Only the
-/// quads that mention blank nodes are relabelled and re-sorted; they are merged back into the
-/// others, which keep their order.
-pub(crate) fn with_stable_labels(quads: Vec<Quad>, work_limit: Option<u64>) -> Result<Vec<Quad>> {
-    let blank: Vec<&Quad> = quads.iter().filter(|q| quad_has_blank(q)).collect();
-    if blank.is_empty() {
-        return Ok(quads);
+/// A dataset whose blank nodes have stable labels, in two sorted parts without duplicates.
+pub(crate) struct Labelled<'q> {
+    /// The quads without blank nodes, which are as they were.
+    pub(crate) ground: Vec<&'q Quad>,
+    /// Those that mention blank nodes.
+    pub(crate) blank: Vec<Quad>,
+}
+
+impl<'q> Labelled<'q> {
+    /// Labels the blank nodes of `quads` (sorted, without duplicates; see [`stable_labels`]).
+    pub(crate) fn new(quads: &'q [Quad], work_limit: Option<u64>) -> Result<Labelled<'q>> {
+        let (blank, ground): (Vec<&Quad>, _) = quads.iter().partition(|q| quad_has_blank(q));
+        let names = stable_labels(&blank, work_limit)?;
+        let mut blank: Vec<Quad> = blank.iter().map(|q| relabel_quad(q, &names)).collect();
+        blank.sort_unstable();
+        Ok(Labelled { ground, blank })
     }
-    let names = stable_labels(&blank, work_limit)?;
-    let mut relabelled: Vec<Quad> = blank.iter().map(|q| relabel_quad(q, &names)).collect();
-    relabelled.sort_unstable();
-    let ground = quads.into_iter().filter(|q| !quad_has_blank(q));
-    Ok(union_sorted(ground, relabelled))
+
+    /// The parts of `quads` (sorted, without duplicates), whose blank nodes keep their labels.
+    pub(crate) fn as_they_are(quads: &'q [Quad]) -> Labelled<'q> {
+        let (blank, ground): (Vec<&Quad>, _) = quads.iter().partition(|q| quad_has_blank(q));
+        let blank = blank.into_iter().cloned().collect();
+        Labelled { ground, blank }
+    }
+
+    /// The first part, followed by the second.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Quad> {
+        self.ground.iter().copied().chain(&self.blank)
+    }
+
+    /// The position of `quad` in [`Labelled::iter`], if the dataset has it.
+    pub(crate) fn position(&self, quad: &Quad) -> Option<usize> {
+        if quad_has_blank(quad) {
+            let at = self.blank.binary_search(quad).ok()?;
+            Some(self.ground.len() + at)
+        } else {
+            self.ground.binary_search(&quad).ok()
+        }
+    }
 }

@@ -21,6 +21,7 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// Node indexes by handle: an array over all handles below the bound or, where that would be much
 /// larger than the view itself (a small branch after a sibling interned many IDs), the nodes'
 /// handles in ascending order for binary search. Either way its size is `O(n + m)`.
+#[derive(Debug)]
 pub(crate) enum HandleIndex {
     Array(Vec<u32>),
     Sorted(Vec<(Handle, u32)>),
@@ -80,6 +81,8 @@ pub(crate) struct Frozen {
     in_w: Vec<u64>,
     /// Number of logical edges (an undirected edge counts once, a self-loop once).
     pub(crate) edges: usize,
+    /// The node index of each handle.
+    numbers: HandleIndex,
 }
 
 type Rows = (Vec<usize>, Vec<u32>, Vec<u64>);
@@ -93,11 +96,7 @@ impl Frozen {
     pub(crate) fn build_state(state: &GraphState, lineage: &Lineage) -> Frozen {
         let directed = lineage.directed;
         let names = lineage.symbols.view();
-        let mut order: Vec<Handle> = state.nodes.iter().map(|(h, _)| h as Handle).collect();
-        match state.ranks(&lineage.symbols, true) {
-            Some(ranks) => order.sort_unstable_by_key(|&h| ranks[h as usize]),
-            None => order.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
-        }
+        let order = state.sorted_nodes(&lineage.symbols, &names);
         let index = HandleIndex::new(&order, state.edge_count, state.bound);
         let rows = |incoming: bool| -> Rows {
             let mut off = Vec::with_capacity(order.len() + 1);
@@ -132,7 +131,14 @@ impl Frozen {
             in_to,
             in_w,
             edges: state.edge_count,
+            numbers: index,
         }
+    }
+
+    /// The index of the node with handle `h`, which must be a node of the view.
+    #[inline]
+    pub(crate) fn number(&self, h: Handle) -> u32 {
+        self.numbers.get(h)
     }
 
     /// Number of nodes.

@@ -539,7 +539,7 @@ impl Eval<'_, '_> {
     ) -> Result<Vec<ValidationResult>> {
         let runner = match &mut self.runner {
             Some(r) => r,
-            none => none.insert(self.data.runner()),
+            none => none.insert(self.data.runner()?),
         };
         let before = runner.work();
         let this: Arc<str> = "this".into();

@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use crate::algorithms::portable::ln;
 use crate::attrs::{Value, check_value};
-use crate::diff::{GraphDiff, diff};
+use crate::diff::{GraphDiff, ValueChange, changed_values, diff};
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
 use crate::pvec::{CopyStats, PVec};
@@ -1052,6 +1052,17 @@ impl LocalIndex {
     /// Every value, sorted by node ID. `O(n log n)`.
     pub fn values(&self) -> Vec<(Arc<str>, Value)> {
         sorted_values(&self.snapshot, &self.values)
+    }
+
+    /// The nodes whose value differs from `self` to `other`: `(node, old, new)` for the nodes of
+    /// both versions, sorted by ID. The indexes may describe any two versions of one lineage
+    /// (siblings included; `UnrelatedLineage` otherwise); that both hold the values of the same
+    /// function is not checked. Cost: the regions of the trie that the indexes do not share (all
+    /// of it when they were built separately).
+    pub fn diff(&self, other: &LocalIndex) -> Result<Vec<ValueChange<Value>>> {
+        let old = (&self.snapshot, &self.values);
+        let new = (&other.snapshot, &other.values);
+        changed_values(old, new, |v| v.cloned().flatten().unwrap_or(Value::Null))
     }
 
     /// The radius the index assumes.

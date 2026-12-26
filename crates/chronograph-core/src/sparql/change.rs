@@ -24,14 +24,15 @@ use std::sync::Arc;
 
 use super::places::Places;
 use super::store::{Source, Store};
-use super::update::UpdateStats;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::multi::{decode_record, record};
-use crate::rdf::dataset::{Component, components, parse_stable_label, quad_labels, stable_label};
-use crate::rdf::mapping::{content, edge_key, fold_unless, plain_record, reifier, split_key};
-use crate::rdf::{Iri, Quad, RDF_REIFIES, Term, Triple, default_work_limit, iri};
+use crate::rdf::dataset::{
+    Component, Labelled, components, parse_stable_label, quad_labels, stable_label,
+};
+use crate::rdf::mapping::{content_unless, edge_key, plain_record, reifier, split_key};
+use crate::rdf::{Dataset, Iri, Quad, RDF_REIFIES, Term, Triple, default_work_limit, iri};
 use crate::symbols::Handle;
 
 /// A parallel edge: the node IDs of its subject and its object, and its key.
@@ -50,16 +51,30 @@ fn is_new(label: &str) -> bool {
     label.contains(' ')
 }
 
-/// Deletes quads from the dataset that `g` holds, then inserts quads, and counts what that changes.
-/// Neither list has duplicates. The quads were made with `store`, which reads `g` as it still is: a
-/// blank node that `store` does not know is a new one.
+/// Adds a document to the dataset that `g` holds: the RDF merge of the two, in which the blank nodes
+/// of the document are new ones. All or nothing.
+pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>) -> Result<()> {
+    let new = |label: &Arc<str>| Term::blank_unchecked(format!("new {label}").into());
+    let quads = document.quads().iter().map(|q| replace_blanks(q, &new));
+    let quads: Vec<Quad> = quads.collect();
+    g.transaction(|g| {
+        let store = Store::of_graph(g);
+        change(g, &store, &[], &quads, work_limit).map(drop)
+    })
+}
+
+/// Deletes quads from the dataset that `g` holds, then inserts quads, and says how many it deleted
+/// and inserted that way. Neither list has duplicates. The quads were made with `store`, which reads
+/// `g` as it still is: a blank node that `store` does not know is a new one. `work_limit` bounds the
+/// labelling of the blank nodes concerned; without one it is the limit of loading the dataset.
 pub(super) fn change(
     g: &mut Graph,
     store: &Store,
     deleted: &[Quad],
     inserted: &[Quad],
-    stats: &mut UpdateStats,
-) -> Result<()> {
+    work_limit: Option<u64>,
+) -> Result<(usize, usize)> {
+    let mut counts = (0, 0);
     let kept: HashSet<&Quad> = inserted.iter().collect();
     let mut plain: Vec<(&Quad, bool, Edge)> = Vec::new();
     let mut concerned: Vec<(&Quad, bool)> = Vec::new();
@@ -72,9 +87,9 @@ pub(super) fn change(
             continue;
         }
         if there {
-            stats.inserted += 1;
+            counts.1 += 1;
         } else {
-            stats.deleted += 1;
+            counts.0 += 1;
         }
         // Most quads are one parallel edge and nothing else depends on them: they have no blank
         // node, and nothing in the workspace annotates their triple.
@@ -95,7 +110,7 @@ pub(super) fn change(
     let mut places = None;
     if !concerned.is_empty() {
         let places = places.insert(Places::of(&store.src));
-        let mut region = Region::new(store, places);
+        let mut region = Region::new(store, places, work_limit);
         for (q, _) in &concerned {
             region.concern(q)?;
         }
@@ -115,7 +130,7 @@ pub(super) fn change(
         places.move_to(&Source::of_graph(g));
         g.state.places = Some(Arc::new(places));
     }
-    Ok(())
+    Ok(counts)
 }
 
 fn graph_id(q: &Quad) -> Option<String> {
@@ -173,6 +188,7 @@ struct Old {
 struct Region<'a> {
     store: &'a Store,
     places: &'a Places,
+    work_limit: Option<u64>,
     edges: Vec<Old>,
     /// Where in `edges` a parallel edge is that was read, or `None` if it is no triple.
     read: HashMap<(Handle, Handle, Arc<str>), Option<usize>>,
@@ -191,10 +207,11 @@ struct Region<'a> {
 }
 
 impl<'a> Region<'a> {
-    fn new(store: &'a Store, places: &'a Places) -> Region<'a> {
+    fn new(store: &'a Store, places: &'a Places, work_limit: Option<u64>) -> Region<'a> {
         Region {
             store,
             places,
+            work_limit,
             edges: Vec::new(),
             read: HashMap::new(),
             terms: HashMap::new(),
@@ -443,21 +460,23 @@ impl<'a> Region<'a> {
         let more = heavy.clone().chain(foreign.clone());
         let more: HashSet<&Term> = more.map(|e| &e.quad.subject).collect();
         let taken: HashSet<&Quad> = foreign.clone().map(|e| &e.quad).collect();
-        let new = content(fold_unless(quads, |reifier, triple| {
+        let new = content_unless(&Labelled::as_they_are(&quads), |reifier, triple| {
             more.contains(reifier)
                 || taken.contains(triple)
                 || matches!(reifier, Term::BlankNode(b) if self.carriers.contains(b.label()))
-        }));
+        });
 
         // Triples with a weight or with other attributes have the labels they had.
         let weights: HashMap<&Edge, u64> = heavy.map(|e| (&e.edge, e.weight)).collect();
         let foreign: HashSet<&Edge> = foreign.map(|e| &e.edge).collect();
         let mut held: HashSet<Edge> = HashSet::new();
         let mut edits = Edits::new();
-        for (s, o, records) in new.edges {
-            for (key, mut rec) in records {
-                let old = self.store.src.record(&s, &o, &key);
-                let edge = (s.clone(), o.clone(), key);
+        for e in &new.edges {
+            let (s, o) = (&new.nodes[e.u as usize], &new.nodes[e.v as usize]);
+            for (key, rec) in e.attrs.iter().flat_map(|records| records.iter()) {
+                let old = self.store.src.record(s, o, key);
+                let edge = (s.clone(), o.clone(), key.clone());
+                let mut rec = rec.clone();
                 if let Some(&weight) = weights.get(&edge) {
                     rec = record(weight, decode_record(&rec).expect("a record").1);
                 }
@@ -608,9 +627,9 @@ impl<'a> Region<'a> {
         }
         open.sort_unstable();
         let open: Vec<&Quad> = open.iter().collect();
-        match components(&open, None) {
+        match components(&open, self.work_limit) {
             // The limit of loading a dataset grows with all of its blank nodes.
-            Err(Error::LimitExceeded(_)) => {
+            Err(Error::LimitExceeded(_)) if self.work_limit.is_none() => {
                 components(&open, Some(default_work_limit(self.blank_nodes())))
             }
             done => done,

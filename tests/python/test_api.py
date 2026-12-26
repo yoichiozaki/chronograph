@@ -561,6 +561,7 @@ class Ownership(unittest.TestCase):
             *(cg.connectivity(u), cg.triangles(u), cg.core_numbers(u), cg.spanning_forest(u)),
             *(cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: [node, {"k": [node]}])),
             *(cg.datalog(s, rules), cg.standing_query(s, read, {"unused": [1]})),
+            cg.datalog(self.old, rules).changes(cg.datalog(s, rules)),
             *(ontology.reasoner(self.zoo), self.shapes, shacl.validator(self.zoo, self.shapes)),
             algorithms.linear_program([1, 2], [([1, 1], ">=", 3)]),
             algorithms.linear_program([-1, 0], [([1, -1], "<=", 1)]),
@@ -642,6 +643,7 @@ class Ownership(unittest.TestCase):
             "LinearProgramResult": {"x", "duals", "reduced_costs", "ray", "stats"},
             "MulticommodityFlowResult": {"routed", "flows", "lengths", "potentials", "stats"},
             "Datalog": {"relation", "relations", "explain", "stats"},
+            "DatalogChanges": {"added", "removed"},
             "LocalIndex": {"value", "values", "stats"},
             "Reasoner": {"triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"},
             "Validator": {"results", "stats"},
@@ -735,14 +737,20 @@ class Annotations(unittest.TestCase):
                     kinds = typing.get_args(described[key]) or (described[key],)
                     self.assertIn(value if key == "mode" else type(value), kinds, key)
 
-    def test_networkx_stays_optional(self) -> None:
+    def test_networkx_pyarrow_and_rdflib_stay_optional(self) -> None:
         code = """
-import sys, typing
-sys.modules["networkx"] = None  # importing it would raise
+import collections.abc, sys, typing
+sys.modules["networkx"] = sys.modules["pyarrow"] = sys.modules["rdflib"] = None  # importing them would raise
 import chronograph as cg
+from chronograph import rdf
+from chronograph.typing import ArrowStream
 graph = typing.get_type_hints(cg.from_networkx)["graph"]
 assert isinstance(typing.get_type_hints(cg.to_networkx)["return"], type(graph))
 assert not isinstance(cg.Graph(), typing.get_origin(graph))
+assert typing.get_type_hints(cg.from_arrow)["edges"] is ArrowStream
+assert typing.get_type_hints(cg.ArrowTables) == {"edges": ArrowStream, "nodes": ArrowStream}
+assert typing.get_type_hints(rdf.from_rdflib)["graph"] is collections.abc.Iterable
+assert typing.get_type_hints(rdf.to_rdflib)["return"] is collections.abc.Iterable
 """
         run = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", code], capture_output=True, encoding="utf-8")
         self.assertEqual((run.returncode, run.stderr), (0, ""))
@@ -762,6 +770,7 @@ class Interpreter(unittest.TestCase):
             lambda: cg.MaxFlow(),  # type: ignore[call-arg]
             lambda: cg.PageRankIndex(),  # type: ignore[call-arg]
             lambda: cg.LocalIndex(),  # type: ignore[call-arg]
+            lambda: cg.DatalogChanges(),  # type: ignore[call-arg]
             lambda: cg.CommitInfo(),  # type: ignore[call-arg]
             lambda: cg.GcReport(),  # type: ignore[call-arg]
             lambda: cg.RepositoryServer(),  # type: ignore[call-arg]

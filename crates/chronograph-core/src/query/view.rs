@@ -1,6 +1,8 @@
-//! The read interface the evaluator uses, implemented by a snapshot ([`SnapshotView`]) and by
-//! the store of a statement that changes a workspace ([`super::store::Store`]).
+//! The read interface the evaluator uses, implemented by the content of a version or a workspace
+//! ([`StateView`]) and by the store of a statement that changes a workspace
+//! ([`super::store::Store`]).
 
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
@@ -8,7 +10,10 @@ use std::sync::Arc;
 use super::syntax::Dir;
 use crate::algorithms::frozen::Frozen;
 use crate::attrs::Attrs;
-use crate::graph::GraphState;
+use crate::graph::{Graph, GraphState, Snapshot};
+use crate::lookup::{Index, Kind};
+use crate::symbols::NamesView;
+use crate::version::Lineage;
 
 /// A graph as the evaluator reads it. Nodes are numbered (`u32`); an edge is `(tail, head)`,
 /// an undirected edge with the endpoint first in ID order. Every enumeration follows the ID
@@ -20,6 +25,18 @@ pub(crate) trait GraphView {
 
     /// The nodes in ID order.
     fn nodes(&self) -> Self::Nodes<'_>;
+    fn node_count(&self) -> usize;
+    /// The number of the node `id`, if there is one.
+    fn find(&self, id: &str) -> Option<u32>;
+    /// The index of `kind`, if the statement has it. It names nodes by numbers of its own, for
+    /// [`GraphView::indexed`].
+    fn index(&self, _: &Kind) -> Option<&Index> {
+        None
+    }
+    /// The number of a node that an index names.
+    fn indexed(&self, entry: u32) -> u32 {
+        entry
+    }
     /// Number of logical edges (a bound for variable-length patterns).
     fn edge_count(&self) -> usize;
     /// Neighbors of `v` along `dir` as `(next node, edge)`, in neighbor ID order (on a directed
@@ -37,126 +54,415 @@ pub(crate) trait GraphView {
     fn degree(&self, v: u32) -> usize;
     /// The ID order of two nodes.
     fn node_order(&self, a: u32, b: u32) -> Ordering;
+    /// Whether the statement has read so much this way that it should start over on a view that
+    /// is made for it (see [`StateView`]).
+    fn exhausted(&self) -> bool {
+        false
+    }
 }
 
-/// One snapshot: its dense adjacency (node `i` is the `i`-th ID) and its attributes.
-pub(crate) struct SnapshotView<'a> {
-    pub(crate) state: &'a GraphState,
-    pub(crate) g: &'a Frozen,
+/// The content of a version, or of a workspace as a statement finds it, read in one of two ways.
+///
+/// *By node handles*, the view reads the persistent state as it is. That needs no preparation,
+/// so what a statement costs depends on what it reads, but following a relationship takes
+/// several steps through the state. The *dense adjacency* is several times faster to traverse,
+/// and takes a pass over the whole graph to build. (A snapshot keeps it.)
+///
+/// A statement starts by handles unless the dense adjacency is there, or is sure to pay off. When
+/// it has read as many adjacency lists as make up for building it, the view is exhausted: the
+/// statement starts over on the dense adjacency, and costs at most about twice as much as it would
+/// have in the better way. The results are the same, as nodes are in ID order in both.
+pub(crate) struct StateView {
+    pub(crate) state: GraphState,
+    lineage: Arc<Lineage>,
+    names: NamesView,
+    way: Way,
 }
 
-impl SnapshotView<'_> {
-    pub(crate) fn handle_key(&self, tail: u32, head: u32) -> (u32, u32) {
-        let (a, b) = (self.g.handles[tail as usize], self.g.handles[head as usize]);
-        if self.g.directed || a <= b {
-            (a, b)
+enum Way {
+    /// Node `i` is the `i`-th ID.
+    Dense(Arc<Frozen>),
+    /// A node is its handle.
+    Handles(Handles),
+}
+
+struct Handles {
+    /// The places of the handles in ID order, if the lineage knows them.
+    ranks: Option<Arc<[u32]>>,
+    /// The nodes in ID order, once a statement goes through all of them.
+    order: OnceCell<Vec<u32>>,
+    /// How many adjacency lists have been read, and how many may be.
+    read: Cell<u64>,
+    limit: u64,
+}
+
+/// Reading an adjacency list by handle costs as much more than reading it from the dense adjacency
+/// as building this many nodes and edges of the latter.
+const ELEMENTS_PER_LIST: usize = 16;
+
+impl StateView {
+    /// The version `s` with the indexes of `kinds`: by its dense adjacency if it has that by now,
+    /// if `dense` says so, or if statements have read more of it by handles than building it
+    /// costs.
+    pub(crate) fn of_version(s: &Snapshot, kinds: &[Kind], dense: bool) -> StateView {
+        let state = s.with_lookups(kinds);
+        let lineage = s.inner.lineage.clone();
+        let limit = Self::limit(&state).saturating_sub(s.lists_read());
+        let way = match s.frozen_if_built() {
+            Some(g) => Way::Dense(g),
+            None if dense || limit == 0 => Way::Dense(s.frozen()),
+            None => Way::handles(&state, &lineage, limit),
+        };
+        StateView {
+            names: lineage.symbols.view(),
+            state,
+            lineage,
+            way,
+        }
+    }
+
+    /// The workspace `g` with the indexes of `kinds`.
+    pub(crate) fn of_workspace(g: &mut Graph, kinds: &[Kind], dense: bool) -> StateView {
+        let state = g.with_lookups(kinds);
+        let lineage = g.lineage.clone();
+        let way = if dense {
+            Way::Dense(Arc::new(Frozen::build_state(&state, &lineage)))
         } else {
-            (b, a)
+            Way::handles(&state, &lineage, Self::limit(&state))
+        };
+        StateView {
+            names: lineage.symbols.view(),
+            state,
+            lineage,
+            way,
         }
     }
-}
 
-/// Neighbors of `v` in a dense view (see [`GraphView::neighbors`]).
-pub(crate) fn frozen_neighbors(g: &Frozen, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
-    let vi = v as usize;
-    if !g.directed {
-        return g
-            .out(vi)
-            .iter()
-            .map(|&n| (n, (v.min(n), v.max(n))))
-            .collect();
+    fn limit(state: &GraphState) -> u64 {
+        #[cfg(test)]
+        if let Some(limit) = super::seek::probes::LIMIT.get() {
+            return limit;
+        }
+        ((state.node_count() + state.edge_count) / ELEMENTS_PER_LIST) as u64 + 64
     }
-    match dir {
-        Dir::Out => g.out(vi).iter().map(|&n| (n, (v, n))).collect(),
-        Dir::In => g.inc(vi).iter().map(|&n| (n, (n, v))).collect(),
-        Dir::Both => {
-            let (outs, ins) = (g.out(vi), g.inc(vi));
-            let mut out = Vec::with_capacity(outs.len() + ins.len());
-            let (mut i, mut j) = (0, 0);
-            while i < outs.len() || j < ins.len() {
-                if j == ins.len() || (i < outs.len() && outs[i] <= ins[j]) {
-                    out.push((outs[i], (v, outs[i])));
-                    i += 1;
+
+    /// The adjacency lists read by handles.
+    pub(crate) fn lists_read(&self) -> u64 {
+        match &self.way {
+            Way::Dense(_) => 0,
+            Way::Handles(h) => h.read.get(),
+        }
+    }
+
+    pub(crate) fn directed(&self) -> bool {
+        self.lineage.directed
+    }
+
+    pub(crate) fn multigraph(&self) -> bool {
+        self.lineage.multi
+    }
+
+    /// One past the largest number of a node.
+    pub(crate) fn end(&self) -> usize {
+        match &self.way {
+            Way::Dense(g) => g.n(),
+            Way::Handles(_) => self.state.bound,
+        }
+    }
+
+    pub(crate) fn contains(&self, v: u32) -> bool {
+        match &self.way {
+            Way::Dense(g) => (v as usize) < g.n(),
+            Way::Handles(_) => self.state.contains(v),
+        }
+    }
+
+    /// The handle of node `v`.
+    #[inline]
+    pub(crate) fn handle(&self, v: u32) -> u32 {
+        match &self.way {
+            Way::Dense(g) => g.handles[v as usize],
+            Way::Handles(_) => v,
+        }
+    }
+
+    /// The external ID of a handle.
+    pub(crate) fn name(&self, handle: u32) -> &str {
+        self.names.get(handle)
+    }
+
+    /// The nodes at the other ends of the outgoing or incoming edges of `v` (undirected: of all of
+    /// them), in ID order.
+    pub(crate) fn list(&self, v: u32, incoming: bool) -> Vec<u32> {
+        match &self.way {
+            Way::Dense(g) if incoming => g.inc(v as usize).to_vec(),
+            Way::Dense(g) => g.out(v as usize).to_vec(),
+            Way::Handles(h) => {
+                h.count(1);
+                let list = if incoming && self.lineage.directed {
+                    self.state.inc(v)
                 } else {
-                    if ins[j] != v {
-                        out.push((ins[j], (ins[j], v)));
-                    }
-                    j += 1;
-                }
+                    self.state.out(v)
+                };
+                list.iter().map(|a| a.node).collect()
             }
-            out
+        }
+    }
+
+    /// The weight of the edge `(tail, head)` (either orientation if undirected), if it exists.
+    #[inline]
+    pub(crate) fn edge_weight(&self, tail: u32, head: u32) -> Option<u64> {
+        match &self.way {
+            Way::Dense(g) => g.weight(tail as usize, head as usize),
+            Way::Handles(_) => self.state.edge_weight(tail, head, &self.names),
+        }
+    }
+
+    /// The edge between `v` and its neighbor `n` in an undirected graph.
+    #[inline]
+    fn undirected(&self, v: u32, n: u32) -> (u32, u32) {
+        if self.node_order(v, n) == Ordering::Greater {
+            (n, v)
+        } else {
+            (v, n)
+        }
+    }
+
+    fn length(&self, v: u32, incoming: bool) -> usize {
+        match &self.way {
+            Way::Dense(g) if incoming => g.inc(v as usize).len(),
+            Way::Dense(g) => g.out(v as usize).len(),
+            Way::Handles(_) if incoming && self.lineage.directed => self.state.inc(v).len(),
+            Way::Handles(_) => self.state.out(v).len(),
         }
     }
 }
 
-impl GraphView for SnapshotView<'_> {
+impl Way {
+    fn handles(state: &GraphState, lineage: &Lineage, limit: u64) -> Way {
+        Way::Handles(Handles {
+            ranks: state.ranks(&lineage.symbols, false),
+            order: OnceCell::new(),
+            read: Cell::new(0),
+            limit,
+        })
+    }
+}
+
+impl Handles {
+    #[inline]
+    fn count(&self, lists: u64) {
+        self.read.set(self.read.get() + lists);
+    }
+}
+
+/// Neighbors of `v` along a direction, given its lists in that order (see
+/// [`GraphView::neighbors`]).
+fn merged<'l>(
+    v: u32,
+    outs: impl ExactSizeIterator<Item = u32> + 'l,
+    ins: impl ExactSizeIterator<Item = u32> + 'l,
+    order: impl Fn(u32, u32) -> Ordering,
+) -> Vec<(u32, (u32, u32))> {
+    let mut out = Vec::with_capacity(outs.len() + ins.len());
+    let (mut outs, mut ins) = (outs.peekable(), ins.peekable());
+    loop {
+        match (outs.peek(), ins.peek()) {
+            (Some(&o), next) if next.is_none_or(|&i| order(o, i) != Ordering::Greater) => {
+                out.push((o, (v, o)));
+                outs.next();
+            }
+            (_, Some(&i)) => {
+                if i != v {
+                    out.push((i, (i, v)));
+                }
+                ins.next();
+            }
+            _ => return out,
+        }
+    }
+}
+
+/// The nodes of a [`StateView`] in ID order.
+pub(crate) enum Nodes<'a> {
+    Numbers(Range<u32>),
+    Handles(std::iter::Copied<std::slice::Iter<'a, u32>>),
+}
+
+impl Iterator for Nodes<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Nodes::Numbers(nodes) => nodes.next(),
+            Nodes::Handles(nodes) => nodes.next(),
+        }
+    }
+}
+
+impl GraphView for StateView {
     type Nodes<'b>
-        = Range<u32>
+        = Nodes<'b>
     where
         Self: 'b;
 
+    fn nodes(&self) -> Nodes<'_> {
+        match &self.way {
+            Way::Dense(g) => Nodes::Numbers(0..g.n() as u32),
+            Way::Handles(h) => {
+                let order = h.order.get_or_init(|| {
+                    // Sorting costs less than the dense adjacency, but not nothing.
+                    h.count((self.state.node_count() / 4 / ELEMENTS_PER_LIST) as u64);
+                    self.state.sorted_nodes(&self.lineage.symbols, &self.names)
+                });
+                Nodes::Handles(order.iter().copied())
+            }
+        }
+    }
+
     #[inline]
-    fn nodes(&self) -> Range<u32> {
-        0..self.g.n() as u32
+    fn node_count(&self) -> usize {
+        self.state.node_count()
+    }
+
+    fn find(&self, id: &str) -> Option<u32> {
+        match &self.way {
+            Way::Dense(g) => g.find(id).map(|v| v as u32),
+            Way::Handles(_) => {
+                let h = self.lineage.symbols.lookup(id);
+                h.filter(|&h| self.state.contains(h))
+            }
+        }
+    }
+
+    fn index(&self, kind: &Kind) -> Option<&Index> {
+        self.state.lookups.get(kind)
+    }
+
+    #[inline]
+    fn indexed(&self, entry: u32) -> u32 {
+        match &self.way {
+            Way::Dense(g) => g.number(entry),
+            Way::Handles(_) => entry,
+        }
     }
 
     #[inline]
     fn edge_count(&self) -> usize {
-        self.g.edges
+        self.state.edge_count
     }
 
     fn neighbors(&self, v: u32, dir: Dir) -> Vec<(u32, (u32, u32))> {
-        frozen_neighbors(self.g, v, dir)
+        match &self.way {
+            Way::Dense(g) => {
+                let v = v as usize;
+                if !g.directed {
+                    let v = v as u32;
+                    let list = g.out(v as usize).iter();
+                    return list.map(|&n| (n, (v.min(n), v.max(n)))).collect();
+                }
+                let (tail, head) = (v as u32, v as u32);
+                match dir {
+                    Dir::Out => g.out(v).iter().map(|&n| (n, (tail, n))).collect(),
+                    Dir::In => g.inc(v).iter().map(|&n| (n, (n, head))).collect(),
+                    Dir::Both => {
+                        let (outs, ins) = (g.out(v).iter().copied(), g.inc(v).iter().copied());
+                        merged(tail, outs, ins, |a, b| a.cmp(&b))
+                    }
+                }
+            }
+            Way::Handles(h) => {
+                h.count(1);
+                let outs = self.state.out(v);
+                if !self.lineage.directed {
+                    let list = outs.iter();
+                    return list.map(|a| (a.node, self.undirected(v, a.node))).collect();
+                }
+                match dir {
+                    Dir::Out => outs.iter().map(|a| (a.node, (v, a.node))).collect(),
+                    Dir::In => {
+                        let ins = self.state.inc(v);
+                        ins.iter().map(|a| (a.node, (a.node, v))).collect()
+                    }
+                    Dir::Both => {
+                        h.count(1);
+                        let (outs, ins) = (outs.iter(), self.state.inc(v).iter());
+                        let node = |a: &crate::graph::Adj| a.node;
+                        merged(v, outs.map(node), ins.map(node), |a, b| {
+                            self.node_order(a, b)
+                        })
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
     fn node_attrs(&self, v: u32) -> Option<&Attrs> {
-        self.state
-            .node_attr_map(self.g.handles[v as usize])
-            .map(|a| &**a)
+        self.state.node_attr_map(self.handle(v)).map(|a| &**a)
     }
 
     #[inline]
     fn edge_attrs(&self, tail: u32, head: u32) -> Option<&Attrs> {
-        self.state
-            .edge_attr_map(self.handle_key(tail, head))
-            .map(|a| &**a)
+        let (a, b) = (self.handle(tail), self.handle(head));
+        let key = if self.lineage.directed || a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        self.state.edge_attr_map(key).map(|a| &**a)
     }
 
     #[inline]
     fn weight(&self, tail: u32, head: u32) -> u64 {
-        self.g
-            .weight(tail as usize, head as usize)
-            .expect("a bound edge exists")
+        self.edge_weight(tail, head).expect("a bound edge exists")
     }
 
     #[inline]
     fn id(&self, v: u32) -> &Arc<str> {
-        &self.g.ids[v as usize]
+        match &self.way {
+            Way::Dense(g) => &g.ids[v as usize],
+            Way::Handles(_) => self.names.arc_ref(v),
+        }
     }
 
     #[inline]
     fn out_degree(&self, v: u32) -> usize {
-        self.g.out(v as usize).len()
+        self.length(v, false)
     }
 
     #[inline]
     fn in_degree(&self, v: u32) -> usize {
-        self.g.inc(v as usize).len()
+        self.length(v, true)
     }
 
     #[inline]
     fn degree(&self, v: u32) -> usize {
-        let v = v as usize;
-        if self.g.directed {
-            self.g.out(v).len() + self.g.inc(v).len()
+        let out = self.length(v, false);
+        if self.lineage.directed {
+            out + self.length(v, true)
         } else {
-            self.g.out(v).len()
+            out
         }
     }
 
     #[inline]
     fn node_order(&self, a: u32, b: u32) -> Ordering {
-        a.cmp(&b)
+        match &self.way {
+            Way::Dense(_) => a.cmp(&b),
+            Way::Handles(h) => match &h.ranks {
+                Some(ranks) => ranks[a as usize].cmp(&ranks[b as usize]),
+                None => self.names.get(a).cmp(self.names.get(b)),
+            },
+        }
+    }
+
+    #[inline]
+    fn exhausted(&self) -> bool {
+        match &self.way {
+            Way::Dense(_) => false,
+            Way::Handles(h) => h.read.get() > h.limit,
+        }
     }
 }

@@ -1,5 +1,6 @@
-"""Self-tests of the argument checks of scripts/bench.py and scripts/bench_indexes.py: settings
-that cannot produce a measured result are refused before anything is built or run."""
+"""Self-tests of the argument checks of scripts/bench.py, scripts/bench_indexes.py and
+scripts/bench_interop.py: settings that cannot produce a measured result are refused before anything
+is built or run."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench
 import bench_indexes
+import bench_interop
 
 
 class Arguments(unittest.TestCase):
@@ -50,6 +52,24 @@ class Arguments(unittest.TestCase):
             (["--indexes", "scc,flow", "--workloads", "cfg"], "leave nothing to measure"),
         ):
             self.assertRejected(bench_indexes.main, ["--profile", "smoke", *extra], fragment)
+
+    def test_conversions_without_measurements_are_refused(self) -> None:
+        for argv, fragment in (
+            (["--reps", "0"], "--reps must be at least 1"),
+            (["--edges", "-1"], "--edges and --triples must not be negative"),
+            (["--edges", "0", "--triples", "0"], "not both 0"),
+            (["--only", "from_csv"], "--only from_csv: no way has this in its name"),
+            (["--run-id", "../elsewhere"], "--run-id must be a name without a path"),
+        ):
+            self.assertRejected(bench_interop.main, argv, fragment)
+
+    def test_a_conversion_with_another_result_ends_the_run(self) -> None:
+        case = bench_interop.Case("edges in", {"one": lambda: [1], "another": lambda: [2]}, sum)
+        with self.assertRaisesRegex(SystemExit, "^edges in: another and one give different results$"):
+            bench_interop.measure(case, 1)
+        case.ways["another"] = lambda: [0, 1]
+        times = bench_interop.measure(case, 3)
+        self.assertEqual({name: len(ns) for name, ns in times.items()}, {"one": 3, "another": 3})
 
 
 def pilot(method: str = "A", workload: str = "ring", peak: int = 1_000, per: float = 100.0, requested: int = 100):

@@ -51,7 +51,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::algo::{ByName, ByRank, Dist, Heap, Label, TieOrder, Work, dijkstra_dense, settle};
-use crate::diff::compose;
+use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
@@ -60,7 +60,7 @@ use crate::version::{VersionId, VersionMeta, descendant_path};
 
 /// One changed distance reported by [`ShortestPaths::diff`]: `(node, old, new)`, where `None`
 /// means unreachable.
-pub type DistanceChange = (Arc<str>, Option<u128>, Option<u128>);
+pub type DistanceChange = ValueChange<Option<u128>>;
 
 /// How an index version was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -870,20 +870,9 @@ impl ShortestPaths {
         if a.options.direction != b.options.direction {
             return Err(Error::DirectionMismatch);
         }
-        let names = a.snapshot.names();
-        let (sa, sb) = (a.snapshot.state(), b.snapshot.state());
-        let mut out = Vec::new();
-        a.labels.diff_with(&b.labels, |i, x, y| {
-            let (dx, dy) = (x.map(Label::dist), y.map(Label::dist));
-            let h = i as Handle;
-            if dx != dy && sa.contains(h) && sb.contains(h) {
-                out.push((names.arc(h), dx, dy));
-            }
-        });
-        // Nodes reachable on neither side never appear; nodes present on one side only are
-        // excluded above. Sort by external ID.
-        out.sort_unstable_by(|x, y| x.0.cmp(&y.0));
-        Ok(out)
+        changed_values((&a.snapshot, &a.labels), (&b.snapshot, &b.labels), |l| {
+            l.map(Label::dist)
+        })
     }
 
     /// Diagnostic: label-trie sharing with another index of the same lineage.

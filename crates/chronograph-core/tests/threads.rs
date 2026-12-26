@@ -1,12 +1,13 @@
 //! G4: concurrent read-only queries and independent branch edits across threads.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use chronograph_core::{
-    Components, Graph, ShortestPaths, Snapshot, UpdateMode, connectivity, diff, sssp,
+    Components, Graph, ShortestPaths, Snapshot, UpdateMode, Value, connectivity, diff, sssp,
 };
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -72,6 +73,35 @@ fn batch_id_conversions_run_once_and_outside_the_symbol_table_locks() {
     for nodes in [base_nodes, tip_nodes] {
         assert_eq!(nodes.iter().map(|n| &**n).collect::<Vec<_>>(), ["anchor"]);
     }
+}
+
+/// A key of a parallel edge that turns into another one when it is read again.
+struct Turning(Cell<bool>);
+
+impl AsRef<str> for Turning {
+    fn as_ref(&self) -> &str {
+        if self.0.replace(true) { "used" } else { "new" }
+    }
+}
+
+#[test]
+fn a_batch_of_parallel_edges_writes_the_keys_that_it_checked() {
+    let none = Vec::<(&str, Value)>::new;
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_parallel_edge("a", "b", Some("used"), 1, none())
+        .unwrap();
+    let base = g.commit("base");
+    let key = Turning(Cell::new(false));
+    let keys = g.add_parallel_edges([("a", "b", Some(key), 7, none())]);
+    assert_eq!(keys.unwrap(), ["new".into()]);
+    let next = g.commit("next");
+    assert_eq!(next.parallel_edge_count(), Ok(2));
+    assert_eq!(next.weight("a", "b"), Ok(1));
+    let read = Snapshot::from_bytes(&next.to_bytes()).unwrap();
+    assert_eq!(read.parallel_edges(), next.parallel_edges());
+    let back = next.parent().unwrap();
+    assert_eq!(back.parallel_edges(), base.parallel_edges());
 }
 
 #[test]

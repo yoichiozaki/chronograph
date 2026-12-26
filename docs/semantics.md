@@ -169,10 +169,10 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
 
 - A commit has exactly one parent (or none for the root) and any number of children: the versions
   of a lineage form a tree (several of them once `without_history`, below, starts another root).
-  Merges (below) create ordinary single-parent commits that also record the version they
-  merged; ancestry, histories, diffs, time travel and commit IDs ignore that record, which only
-  lets `revert` find the commits a merge brought in
-  ([corrections](#corrections-rebase-amend-and-revert)). Commit order is discrete version
+  Merges (below) create commits with a single parent, too, that also record the version they
+  merged. Ancestry, histories, diffs and time travel ignore that record. It lets `revert` find the
+  commits a merge brought in ([corrections](#corrections-rebase-amend-and-revert)), and a
+  [repository](#repositories) stores and copies what it leads to. Commit order is discrete version
   history; Chronograph never reads a clock, but commits may carry caller-supplied timestamps
   (below).
 - Each commit stores its **normalized delta** relative to its parent: for each touched node or
@@ -285,11 +285,13 @@ were, so the uncorrected and the corrected history can be compared with `diff`.
   - **Cost.** Every link leads to an older commit, so the search visits the versions that
     `snapshot` contains that are newer than the commit, newest first and each once, whatever
     the number of merges; then the revert costs what `apply_diff` of the commit's changes costs.
-  - **Where the record lives.** The merge record is in-memory metadata, like the version ID: it
-    is not part of the commit ID, the snapshot format or a repository's objects. A history
-    rebuilt from a repository's objects (in another process, or through a handle that does not
-    remember the version) has no merge records; there, a commit that came in through a merge is
-    undone with `apply_diff(diff(commit, parent))`, which applies the same change set.
+  - **Where the record lives.** It is a part of the merge's commit ID, and a
+    [repository](#repositories) stores it, with the history of the merged version. So a merge can be
+    taken apart in every process that loads it, also from a copy of the repository: load the tip and
+    the commit to undo through one handle, then
+    `revert(tip, repo.load(commit_id).version_id)`. The snapshot format has no history and no
+    record, and neither has a merge that version 0.4 stored. A commit that came in with such a merge
+    is undone with `apply_diff(diff(commit, parent))`, which applies the same change set.
 
 ```python
 import chronograph as cg
@@ -517,10 +519,8 @@ descendants of that one, count as descendants.
   equal-cost witness than a fresh build; the same schedule always yields the same witnesses,
   whatever IDs other branches of the lineage interned (improvement seeds are tried in ID order).
 
-`Paths.diff(other)` requires the same root, direction and lineage (siblings are fine;
-`IndexMismatchError` or `LineageError` otherwise). It returns `{node: (old, new)}` sorted by ID for
-nodes present in both versions whose distance differs; `None` means unreachable. Witness-only
-changes are ignored. Use `diff` for added or removed nodes.
+`Paths.diff(other)` lists the distances that differ between two versions
+([differences](#differences-between-two-versions-of-an-index)).
 
 ### Connectivity indexes
 
@@ -529,10 +529,11 @@ index. Undirected graphs only, unless `weak=True` (weakly connected components o
 graph: orientation ignored); a directed graph without `weak=True` raises `GraphKindError` instead
 of guessing between weak and strong connectivity.
 
-- `connected(u, v)` (a node is connected to itself), `component_size(u)`, `components()` (each
-  sorted, ordered by smallest ID), `component_count` (isolated nodes count), `weak`, `policy`,
-  `mode`, `stats`, `version_id`, `snapshot`, `with_policy`, and `at(target)` with the same target
-  rules as `Paths.at`. Weights never matter.
+- `connected(u, v)` (a node is connected to itself), `component_size(u)`, `representative(u)` (the
+  smallest ID in the node's component, which names it), `components()` (each sorted, ordered by
+  smallest ID), `component_count` (isolated nodes count), `weak`, `policy`, `mode`, `stats`,
+  `version_id`, `snapshot`, `with_policy`, `diff`, and `at(target)` with the same target rules as
+  `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
   target (verified by a bounded search from both of them, which always continues on the side that
@@ -548,17 +549,18 @@ of guessing between weak and strong connectivity.
 `strong_components(snapshot, *, policy="conservative")`, `triangles(…)`, `core_numbers(…)`,
 `max_flow(snapshot, source, sink, *, policy=…)` and `dominators(snapshot, root, *, policy=…)`
 return immutable indexes with the same members and `at(target)` rules as `Components` (`mode`,
-`policy`, `stats`, `version_id`, `snapshot`, `with_policy`). Every answer they give is unique (a
+`policy`, `stats`, `version_id`, `snapshot`, `with_policy`, `diff`). Every answer they give is unique (a
 partition, counts, core numbers, a flow value and the minimal minimum cut, a dominator tree), so an
 incremental result always equals a fresh build on the target.
 Their internal certificates (topological labels, the k-order, the flow itself) may differ from a
 fresh build's and are not exposed.
 
 - **`StrongComponents`** (directed graphs; `GraphKindError` otherwise): `strongly_connected(u, v)`
-  (every node is strongly connected to itself), `component_size(u)`, `components()` (each sorted,
-  ordered by smallest ID), `component_count`, `is_acyclic()` (every component is a single node and
-  no node has a self-loop) and `reaches(u, v)` (an exact directed reachability test; every node
-  reaches itself). Arc insertions are incremental under both policies. An arc against the
+  (every node is strongly connected to itself), `component_size(u)`, `representative(u)` (the
+  smallest ID in the node's component), `components()` (each sorted, ordered by smallest ID),
+  `component_count`, `is_acyclic()` (every component is a single node and no node has a self-loop)
+  and `reaches(u, v)` (an exact directed reachability test; every node reaches itself). Arc
+  insertions are incremental under both policies. An arc against the
   topological order out of a component that no arc enters (a source, such as a new node), or into
   one that no arc leaves (a sink), moves that component next to the other end without a search;
   otherwise ordered searches cross a multi-node component through its *boundary lists* (its
@@ -655,8 +657,9 @@ fresh build's and are not exposed.
 - **`Datalog`** (`datalog(snapshot, program, *, policy="conservative", max_facts=…, max_work=…)`,
   both graph kinds; see [Datalog](datalog.md)) materializes the relations a program of rules
   with recursion, stratified negation and aggregates derives from the snapshot, with
-  `relation(name)` (sorted facts), `contains`, `count`, `relations()`, `fact_count` and
-  `explain(name, fact)` (a well-founded derivation down to snapshot facts), and the members and
+  `relation(name)` (sorted facts), `contains`, `count`, `relations()`, `fact_count`,
+  `explain(name, fact)` (a well-founded derivation down to snapshot facts) and `changes(other)`
+  ([below](#differences-between-two-versions-of-an-index)), and the members and
   `at(target)` rules above. Every relation equals a fresh evaluation on the version. Counting
   maintains non-recursive relations, deletion in rank order with rederivation (DRed) the
   recursive ones, and aggregates recompute the groups whose matches changed. Conservative is
@@ -673,17 +676,19 @@ fresh build's and are not exposed.
   gained on the target, each once; `count` and integer `sum` are maintained through counts and
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
-  a weight or attribute the query reads; dynamic maintains every change. Queries with
-  `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION`, variable-length relationships, pattern predicates
-  or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`, every `at`
-  a rebuild with the reason). An update raises an error exactly when `query` does on the target.
+  a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
+  predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
+  every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
+  the target.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
-  graphs), with `conforms`,
+  graphs), or of everything that an `ontology.Reasoner` given as `data` entails, with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
-  `focus_node_count` and `report()`, and the members and `at(target)` rules above. The results
+  `focus_node_count`, `report()` and `changes(other)`
+  ([below](#differences-between-two-versions-of-an-index)), and the members and `at(target)` rules
+  above. The results
   always equal a fresh validation of the version. An update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
   the shapes' paths and the patterns of their [SPARQL queries](shacl.md#incremental-validation) over
@@ -691,7 +696,10 @@ fresh build's and are not exposed.
   predicate the shapes read (any triple if a shape is closed or a query reads every predicate);
   dynamic maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
   changes alter the subclasses of a class the shapes use, or when its work exceeds its
-  [work budget](#work-budgets).
+  [work budget](#work-budgets). For a [reasoner's
+  entailments](shacl.md#validating-what-an-ontology-entails) the results equal a validation of the
+  materialized snapshot, an update starts from the entailed triples that changed, and the class
+  hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version.
 
 #### Work budgets
 
@@ -715,7 +723,7 @@ first). One update rebuilds with a reason as soon as its work would exceed:
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
-| `shacl.Validator` | work units: adjacency entries examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
+| `shacl.Validator` | work units: adjacency entries (or facts of a reasoner) examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
@@ -763,6 +771,47 @@ rebuild.
   `InvalidArgument`), propagate and leave the existing index unchanged.
 - Both indexes move to any version of the lineage, not only descendants (`LineageError` for
   another lineage), and store their per-node values in persistent vectors shared between versions.
+
+### Differences between two versions of an index
+
+Two indexes of one kind can be compared: any two versions of one lineage, in either direction — an
+ancestor and a descendant, siblings, one that followed the versions and one that was built anew.
+`old.diff(new)` lists the nodes they answer differently for, as `{node: (old, new)}` in ID order:
+
+| Index | What is compared |
+|---|---|
+| `Paths` | the distance (`None`: unreachable); another witness for the same distance is no change |
+| `Components`, `StrongComponents` | `representative(node)`, so a component that takes in others, or splits, keeps its name for the nodes that stay with its smallest ID |
+| `Triangles`, `CoreNumbers` | the node's triangle count, its core number |
+| `Dominators` | `idom(node)` (`None`: unreachable); a node whose depth alone changed is not listed |
+| `MaxFlow` | `on_source_side(node)`: the nodes that change sides of the minimal minimum cut |
+| `SpanningForest` | the edges of the forest: `{(u, v): (old, new)}` with `u <= v` and the weight in each forest, `None` for an edge that is not in it |
+| `LocalIndex` | the value; that both hold values of the same function is not checked |
+
+The indexes that hold what a program, a query, shapes or an ontology say of a version list what
+appeared and what disappeared. `old.changes(new)` returns the `version_id` of `new` with `added`,
+which only `new` has, and `removed`, which only `old` has:
+
+| Index | What is listed |
+|---|---|
+| `Datalog` | the facts, `{relation: facts}` with an entry for every relation that the program defines |
+| `StandingQuery` | the rows, a multiset difference ([standing queries](standing-queries.md#change-feeds-and-timelines)) |
+| `shacl.Validator` | the validation results, a multiset difference: violations that are new and violations that are resolved |
+| `ontology.Reasoner` | the entailed `triples`, the `unsatisfiable_classes` and the `inconsistencies` |
+
+- Nodes that only one of the two versions has are not listed by `diff`; `diff` of the snapshots names
+  them. The forest's edges are listed with the nodes that came or went.
+- Every list has a fixed order, that of the index's own members (rows are sorted by their values), so
+  it does not depend on the versions between the two or on how the indexes were made.
+- Indexes of unrelated lineages raise `LineageError`. Indexes that answer different questions raise
+  `IndexMismatchError`: other roots, directions or sinks; other programs, queries or parameters; other
+  shapes or data graphs; other profiles. Policies and limits may differ.
+- The cost is that of the parts the two indexes do not share: the blocks and tree nodes that the
+  updates between them rewrote, or everything if one of them was built anew. `Components` and
+  `StrongComponents` also read the smaller one of the two components that a listed node was and is in,
+  and `StandingQuery` reads both results unless `at` made one of the two from the other.
+- `PageRankIndex` has no `diff`. Its scores are approximations within `error_bound`, and an update
+  moves nearly all of them, so a list of the scores that differ would not say what changed.
 
 ### Stats
 
@@ -821,50 +870,60 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 - `Snapshot.commit_id` is the content-addressed ID (SHA-256, 64 lowercase hex digits) of a
   version **and its whole history**: the root content and every commit's message, timestamp and
-  changes. Equal histories have equal commit IDs in every process and on every platform; any
-  difference anywhere in the history changes the ID. Version IDs stay process-local. A merge
-  commit's only parent is `ours`: its ID covers the merged changes, not the history of `theirs`,
-  and its record of the merged version is not stored (a history rebuilt from objects has no merge
-  records; see [corrections](#corrections-rebase-amend-and-revert)).
+  changes, those of merged versions included. Equal histories have equal commit IDs in every process
+  and on every platform; any difference anywhere in the history changes the ID. Version IDs stay
+  process-local.
+- **The history of a commit** is, wherever a repository speaks of one, the commit itself, the
+  history of its parent and, for a merge, the history of the version that it merged (`theirs`).
+  Whatever keeps or copies a commit therefore keeps and copies what was merged into it, and
+  [`revert`](#corrections-rebase-amend-and-revert) can undo it everywhere. In memory nothing
+  changes: `Snapshot.history`, `is_ancestor_of`, `as_of`, `ancestor`, `common_ancestor` and `diff`
+  follow the parents, for a loaded version as for any other.
 - `Repository.init(path)` creates a repository (or opens the one at `path`); `Repository(path)`
   opens an existing one (`RepositoryError`, an `OSError`, if `path` is not a repository). A
   relative `path` is resolved against the working directory when the handle is created:
   `repo.path` is absolute, and the handle, its pickles and its servers keep addressing that
   directory when the working directory changes. The
   [layout and object encoding](format.md#repositories) are documented.
-- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks,
-  ancestors first, each as an immutable object file named by its commit ID, and returns the commit
-  ID. `load(commit_id)` reads a version back, checking every object it reads against its ID and
-  every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
+- `store(snapshot)` writes every commit of the snapshot's history that the repository lacks, each
+  after those it builds on, as an immutable object file named by its commit ID, and returns the
+  commit ID. `load(commit_id)` reads a version back, checking every object it reads against its ID
+  and every rebuilt commit against its object (`SnapshotFormatError` for corrupted data,
   `CommitNotFoundError` for a missing commit). It reads only what the handle does not remember (see
   below): a version stored or loaded through the handle is returned from memory, and a history is
   read back only to the newest remembered version, so `store(s)` followed by `load(s.commit_id)` on
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
-  is on disk. `log(commit_id)` reads and checks every object of a history, oldest first;
-  `is_ancestor(a, b)` compares two stored commits by reading only the headers of the objects in
-  between, without checking their hashes; headers that lead round in circles, which only corruption
-  can make them do, raise `SnapshotFormatError` here, in replication and from a server. Objects are
-  never modified, and only [garbage collection](#garbage-collection) deletes them.
-- A handle remembers the versions it stored or loaded and keeps **one lineage per history**:
-  loading a version that shares a stored commit with a remembered one continues the remembered
-  lineage (newer commits are rebuilt on it), so versions loaded through one handle can be diffed,
-  merged and rebased with each other and with the snapshots of that lineage stored through it. A
-  snapshot of a lineage built independently with equal commits (two `Graph().commit("root")` calls
-  give equal commit IDs) is stored as given, but loading its commits returns versions of the
-  remembered lineage. `publish` and `update` compare commits, so they take either; `merge`,
-  `rebase` and `diff` compare versions, so load what they combine through one handle. Loads that
-  run at the same time through one handle return the same lineage. Other handles and processes
-  build their own lineages. `forget()` drops the memory.
-- **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_`
-  and `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at
-  most 200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one
-  while the other exists raises `RepositoryError`); deleting the last ref nested below a name
-  removes its directories, so the name can become a ref again. Names are compared **exactly** on
-  every file system: `MAIN` is not `main`. Windows and macOS keep both in one file, however, so a
-  ref cannot be created beside a ref, or a directory of nested refs, whose name differs from its
-  own only in letter case (`InvalidValueError` naming the other one). The rule is the same
-  everywhere, so every repository can be copied to every platform. Refs that already differ only in
-  case, which earlier versions could create on Linux, can still be read, moved and deleted there.
+  is on disk. `log(commit_id)` reads and checks every object of a history and lists each commit
+  once, oldest first: for a merge the history of its parent, then what the merge brought in, then
+  the merge, whose `CommitInfo.merged` names the version merged. `is_ancestor(a, b)` tells whether
+  the history of `b` holds `a`, by reading only the headers of the objects in between, without
+  checking their hashes; headers that lead round in circles, which only corruption can make them do,
+  raise `SnapshotFormatError` here, in replication and from a server. Objects are never modified,
+  and only [garbage collection](#garbage-collection) deletes them.
+- A handle remembers the versions it stored or loaded and keeps **one lineage per history**: loading
+  a version that shares a stored commit with a remembered one continues the remembered lineage
+  (newer commits are rebuilt on it), so versions loaded through one handle can be diffed, merged and
+  rebased with each other and with the snapshots of that lineage stored through it. A snapshot of a
+  lineage built independently with equal commits (two `Graph().commit("root")` calls give equal
+  commit IDs) is stored as given, but loading its commits returns versions of the remembered
+  lineage. The same goes for a history that holds two versions of one commit (the same change made
+  twice on one version, both of them continued and then merged): a handle has one version of every
+  commit, so it returns another version than the one stored, with the same commit ID and in the same
+  lineage. `publish` and `update` compare commits, so they take either; `merge`, `rebase` and `diff`
+  compare versions, so load what they combine through one handle. Loads that run at the same time
+  through one handle return the same lineage. Other handles and processes build their own lineages.
+  `forget()` drops the memory.
+- **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_` and
+  `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at most
+  200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one while the
+  other exists raises `RepositoryError`, also by a `push` to a server); deleting the last ref nested
+  below a name removes its directories, so the name can become a ref again. Names are compared
+  **exactly** on every file system: `MAIN` is not `main`. Windows and macOS keep both in one file,
+  however, so a ref cannot be created beside a ref, or a directory of nested refs, whose name
+  differs from its own only in letter case (`InvalidValueError` naming the other one). The rule is
+  the same everywhere, so every repository can be copied to every platform. Refs that already differ
+  only in case, which earlier versions could create on Linux, can still be read, moved and deleted
+  there.
 - `update_ref(name, commit_id, *, expected)` is a **compare-and-swap**: under the ref's lock file
   (`<name>.lock`, created exclusively) it checks that the ref holds `expected` (`None`: no ref) and
   replaces it atomically (`commit_id=None` deletes the ref); otherwise it raises `RefConflictError`
@@ -875,21 +934,23 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   deleted by hand. Reading refs and objects takes no lock.
 - `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
   the snapshot was built from) to it. If another writer moved the ref first, the writer's own
-  commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is
-  retried: disjoint changes combine, identical changes agree, conflicting changes raise
-  `ReplayConflictError`, and no update is lost. Its own commits are those after `base` that the
-  tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
-  remote tip, say), those after the newest commit that both histories hold. They are compared by
-  **commit ID**: nothing that `base` or the tip holds is ever replayed, so what other writers took
-  back stays taken back, whichever version of the base the snapshot was built from. A tip that
-  shares no commit with the snapshot raises `LineageError`. If the ref was **deleted**, there is no
-  tip to replay on: `publish` raises `RefConflictError` with the `base` given as `.expected` and
-  `.actual` `None`, and the ref stays deleted until someone publishes with `base=None`.
-- `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next
-  version built from the tip (`None` if the ref does not exist; returning the tip itself writes
-  nothing), and if the ref moved meanwhile `edit` runs again on the new tip. Every update sees all
-  earlier ones, so counters and checks across the whole graph are safe; with `publish`, two
-  concurrent increments of the same value would agree and collapse into one.
+  commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is retried:
+  disjoint changes combine, identical changes agree, conflicting changes raise
+  `ReplayConflictError`, and no update is lost. Its own commits are those after `base`, from parent
+  to parent, that the tip's history does not hold; for a snapshot that does not descend from `base`
+  (a merge into the remote tip, say), those after the newest one that the tip's history holds. A
+  merge among them is replayed as a merge of the same version, and a snapshot that has merged the
+  tip is published as it is. Commits are compared by **commit ID**: nothing that `base` or the tip
+  holds is ever replayed, so what other writers took back stays taken back, whichever version of the
+  base the snapshot was built from. A tip that shares no commit with the snapshot raises
+  `LineageError`. If the ref was **deleted**, there is no tip to replay on: `publish` raises
+  `RefConflictError` with the `base` given as `.expected` and `.actual` `None`, and the ref stays
+  deleted until someone publishes with `base=None`.
+- `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next version
+  built from the tip, by commits on it or by merging it (`None` if the ref does not exist; returning
+  the tip itself writes nothing), and if the ref moved meanwhile `edit` runs again on the new tip.
+  Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
+  `publish`, two concurrent increments of the same value would agree and collapse into one.
 - `transaction(name, *, message="", timestamp=None, directed=None)` is a context manager around
   `publish`: the block edits a workspace branched from the tip (a new lineage if the ref does not
   exist), which is committed and published on a normal exit. Nothing is written if nothing changed
@@ -908,11 +969,13 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   The remote is another `Repository` (a directory on a local, shared or network file system) or
   a `RemoteRepository` reached over HTTP (see [below](#replication-over-http)). Every copied
   object is checked against its ID and against the history the source listed, and objects
-  arrive ancestors first. A move that is not a fast-forward raises `NotFastForwardError`
-  (`.current`, `.new`): load the fetched tip, then `merge(remote_tip, local)` (which descends
-  from the remote tip) or `rebase(local, remote_tip)`, publish and push again. Concurrent pushes
-  to one ref never lose a commit: each is either a fast-forward of the tip it finds or a
-  `NotFastForwardError`.
+  arrive after those they build on. A ref moves only to a commit whose history holds the one it
+  points to (a **fast-forward**), so nothing that was published gets lost; any other move raises
+  `NotFastForwardError` (`.current`, `.new`): load the fetched tip, then merge the two or
+  `rebase(local, remote_tip)`, publish and push again. `merge(remote_tip, local)` is a child of the
+  remote tip, so indexes of that version can move on to it with `at`; `merge(local, remote_tip)` is
+  one of the local version. Concurrent pushes to one ref never lose a commit: each is either a
+  fast-forward of the tip it finds or a `NotFastForwardError`.
 - **Cloning into a repository that exists** opens it and brings its refs up to date. All commits
   are copied first, then every move is checked, then the refs move one by one. So a ref that
   diverged (`NotFastForwardError` naming it), or a name that cannot be created beside the refs
@@ -926,8 +989,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
   ref; a write or deletion is reported as done only once these syncs succeed, and a failed sync
-  raises `RepositoryError` (the change may or may not survive a crash). Objects are written
-  ancestors first, each durable before the next, so a crash leaves whole files and every stored
+  raises `RepositoryError` (the change may or may not survive a crash). Objects are written after
+  those they build on, each durable before the next, so a crash leaves whole files and every stored
   commit's history present. Windows offers no directory sync through the standard library, so
   there the file system's metadata journal is relied upon. An object that another process is
   still writing when this one finds it already stored is made durable by that process. The
@@ -947,13 +1010,14 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
   would delete. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
-- **What stays.** The histories of all refs and of `keep_commits` stay, and so does every commit
-  younger than `min_age_seconds`, with its history. The age of a commit counts from when it was
-  last stored or fetched (also when it was there already), or from when a ref let go of it. It
-  protects commits that are held by their IDs alone: between `store` and `update_ref`, between
-  `fetch` and the merge of what it brought, during an upload, or while somebody reads on in the
-  history of a ref that has moved. Choose a minimum age longer than such pauses. With `0`, a commit
-  that no ref reaches can be gone at any moment; it can be stored again and has the same ID.
+- **What stays.** The histories of all refs and of `keep_commits` stay, with all that was merged
+  into them, and so does every commit younger than `min_age_seconds`, with its history. The age of a
+  commit counts from when it was last stored or fetched (also when it was there already), or from
+  when a ref let go of it. It protects commits that are held by their IDs alone: between `store` and
+  `update_ref`, between `fetch` and the merge of what it brought, during an upload, or while
+  somebody reads on in the history of a ref that has moved. Choose a minimum age longer than such
+  pauses. With `0`, a commit that no ref reaches can be gone at any moment; it can be stored again
+  and has the same ID.
 - **Others can read and write during a collection**, in all threads and processes and with any
   minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
   `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred
@@ -973,13 +1037,16 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   delete the older commits. The version before the last `keep_last` commits becomes the root of a
   new history, with its content, message and time
   ([`without_history`](#endless-histories-without_history)). The last commits are made again on it
-  with their changes, messages and timestamps, and the ref moves to the new tip by
-  compare-and-swap; if another writer was faster, everything starts again on that writer's tip. A
-  commit ID covers the whole history, so all these commits have **new IDs**: no ID ever stands for
-  a history that is not there. Whoever works on the old history is cut off from the new one: a
-  `publish` based on it raises `LineageError`, and in a copy of the repository `pull` raises
-  `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until `gc`
-  deletes them, and as long as another ref reaches them.
+  with their changes, messages and timestamps, and the ref moves to the new tip by compare-and-swap;
+  if another writer was faster, everything starts again on that writer's tip. The last commits are
+  counted from parent to parent. Branches that began after the new root and were merged since are
+  made again, too, with their merges. A branch that began earlier belongs to the old history: the
+  commit that merged it keeps its changes and becomes an ordinary one, so that a collection can
+  delete the branch. A commit ID covers the whole history, so all these commits have **new IDs**: no
+  ID ever stands for a history that is not there. Whoever works on the old history is cut off from
+  the new one: a `publish` based on it raises `LineageError`, and in a copy of the repository `pull`
+  raises `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until
+  `gc` deletes them, and as long as another ref reaches them.
 - **To remove data for good**, for example a dataset committed by mistake: commit its removal,
   shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same
   in every copy of the repository. This deletes files and does not overwrite the storage they were
@@ -1024,22 +1091,23 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   accepts](format.md#replication-protocol)). A pickled `RemoteRepository` contains its token in
   plain text (a worker process could not use it otherwise), so keep such pickles as secret as the
   token, or create the object where it is used.
-- The server checks every object it receives exactly like a local repository (its content must
-  hash to its ID and decode, and its parent must be stored) and moves refs only by fast-forward,
-  under the same lock files as local writers, so local processes and remote clients can write to
-  one repository at the same time.
+- The server checks every object it receives exactly like a local repository (its content must hash
+  to its ID and decode, and the commits it builds on must be stored) and moves refs only by
+  fast-forward, under the same lock files as local writers, so local processes and remote clients
+  can write to one repository at the same time.
 - A transfer lists the source's history in pages of 16, 32, 64, ... commits, doubling up to 4096,
-  until it meets a commit the destination stores, then copies the missing commits, ancestors first,
-  in batches of at most 4096 objects. A listing that names a commit twice, or a page that ends
-  before it is full although commits follow, cannot be a history and raises `SnapshotFormatError`
-  at once; one transfer copies at most 2²⁴ (16,777,216) commits (`LimitExceededError`), so a source
-  whose listing never ends is given up. A batch read stops once it holds 64 MiB of objects, so its
-  last object can take it past 64 MiB; an upload stays within about 64 MiB, objects and their
-  framing included, and an object larger than that travels alone. Each page and each batch is a
-  request to the remote side, so the number of requests grows with the history copied: the first 9
-  pages list 8,176 commits and every further page 4,096, and copying takes at least one batch per
-  4,096 commits, more when the objects are large (a million missing commits take 252 pages and at
-  least 245 batches). The [protocol](format.md#replication-protocol) gives the exact rules.
+  until every line of descent has met a commit the destination stores, then copies the missing
+  commits, each after those it builds on, in batches of at most 4096 objects. A page that names a
+  commit twice, or ends before it is full although commits follow, cannot belong to a history and
+  raises `SnapshotFormatError` at once; one transfer copies at most 2²⁴ (16,777,216) commits
+  (`LimitExceededError`), so a source whose listing never ends is given up. A batch read stops once
+  it holds 64 MiB of objects, so its last object can take it past 64 MiB; an upload stays within
+  about 64 MiB, objects and their framing included, and an object larger than that travels alone.
+  Each page and each batch is a request to the remote side, so the number of requests grows with the
+  history copied: the first 9 pages list 8,176 commits and every further page 4,096, and copying
+  takes at least one batch per 4,096 commits, more when the objects are large (a million missing
+  commits take 252 pages and at least 245 batches). After merges, pages can overlap and there may be
+  a few more. The [protocol](format.md#replication-protocol) gives the exact rules.
 - The [protocol](format.md#replication-protocol) is plain HTTP/1.1 without TLS. Across untrusted
   networks, serve on the loopback behind a TLS-terminating reverse proxy or an SSH tunnel; the
   client accepts a path prefix for proxies that route by path. The server bounds what clients can
@@ -1068,14 +1136,64 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
   attribute (`weight=None` leaves them out, and an edge attribute with the same name raises
   `InvalidValueError`).
-- NetworkX is optional and imported only by these two functions.
+- `from_arrow(edges, nodes=None, ...)` and `to_arrow(snapshot, ...)` convert tables, and so the data
+  frames of Polars, pandas and others; see [Arrow tables](#arrow-tables).
+- NetworkX and PyArrow are optional and imported only by the functions that need them.
 - RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
-  directed multigraphs (every triple a parallel edge keyed by its predicate) and canonicalizes
-  with RDFC-1.0; see [RDF](rdf.md) for the mapping. `chronograph.sparql` queries such snapshots
-  and updates such workspaces with SPARQL 1.1, atomically; see [SPARQL](sparql.md).
+  directed multigraphs (every triple a parallel edge keyed by its predicate), converts graphs of
+  rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping.
+  `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
+  atomically; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
   `Reasoner` is a Datalog index with the same `at(target)` rules), aligns and repairs ontologies
   and integrates them with provenance; see [Ontologies](ontology.md).
+
+### Arrow tables
+
+`from_arrow` makes the graph that adding the nodes of the one table and then the edges of the other row
+by row would make, with the ends of an edge added as nodes where they are missing. The order of the
+rows does not matter to the content, except that automatic keys of parallel edges are given in
+that order. What a cell means depends on its column:
+
+| Column | A value | No value (null) |
+|---|---|---|
+| source, target, ID | a nonempty string | `InvalidNodeIdError` |
+| weight | an integer in `0..=2**64 - 1` | `default_weight` |
+| key (`multigraph=True`) | a string | an automatic key |
+| any other | an attribute, as below | the attribute is not set |
+
+| Arrow type of an attribute | Value |
+|---|---|
+| `bool` | `bool` |
+| `int8` to `int64`, `uint8` to `uint64` | `int`; above `2**63 - 1` a `LimitExceededError`, as for every attribute |
+| `float16`, `float32`, `float64` | `float` with the same value; the payload of a NaN is kept |
+| `string`, `large_string`, `string_view` | `str` |
+| dictionary-encoded (Polars `Categorical` and `Enum`, pandas `category`) | the value of the entry |
+| `list`, `large_list`, `fixed_size_list`, `list_view`, `large_list_view` | `list`; an item without a value is `None` |
+| `struct` | `dict` without the fields that have no value |
+| `map` with string keys | `dict`; an entry without a value is `None`, and a repeated key an `InvalidValueError` |
+| `null` | not set |
+| dates, times, durations, decimals, binary data, unions, run-end encoded and extension types, maps with other keys, structs with two fields of one name, and what is nested deeper than attribute values (32 levels, 30 for parallel edges) | `TypeError`, also inside lists and structs |
+
+- The types of both tables are checked before the first row is read. Columns of strings or integers can
+  be dictionary-encoded or, without any value, of type `null`. Floats are no weights even if they are
+  whole: pandas makes floats of integers where a value is missing, unless the column has its type
+  `Int64`.
+- A field of a struct that has no value is left out of the `dict` rather than kept as `None`: tables fill
+  up all fields that any row has, so the values of one row would otherwise change when another row
+  brings a new field.
+- The index of a pandas data frame is a column if it has a name, and is ignored without one.
+- An error in a cell or row is that of the first bad row of the table; nodes are read before edges.
+
+`to_arrow` writes `string` and `uint64` columns for the names and the weights and infers one type per
+attribute: `bool`, `int64`, `double`, `string`, `list` of one such type, or `struct` with a field for
+every key that occurs. It converts nothing: values of different types in one attribute (`1` and `2.5`),
+and `None` in a `dict`, which a struct cannot tell from a missing field, are an `InvalidValueError`
+that names the attribute, the place in it and the edge or node. Therefore `from_arrow(*to_arrow(s),
+directed=s.directed, multigraph=s.multigraph)` has the content of `s`, to the last bit. A column whose
+texts or lists exceed the 2 GiB that one Arrow array can address consists of several arrays, and a
+table of a billion cells or more of which fewer than one in a thousand would have a value is a
+`LimitExceededError`.
 
 ## Errors
 
@@ -1103,8 +1221,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Unrelated lineages, `at` to an ancestor or sibling, a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | `UnrelatedLineage`, `NotDescendant`, `NotInHistory { version, snapshot }` | `LineageError` (`ValueError`) |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
-| `Paths.diff` with another root or direction | `SourceMismatch`, `DirectionMismatch` | `IndexMismatchError` (`ValueError`) |
-| `StandingQuery.changes` with another query | `InvalidArgument` | `IndexMismatchError` (`ValueError`) |
+| `diff` of indexes with different roots, directions or sinks; `changes` between versions of different queries, programs, validations or reasoners | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |
 | Operation for the other graph kind, or two graphs of different kinds compared (`diff_by_content`) | `RequiresUndirected`, `RequiresDirected`, `RequiresSimpleGraph`, `RequiresMultigraph`, `DirectednessMismatch` | `GraphKindError` (`ValueError`) |
 | Directed cycle in `topological_sort` | `NotAcyclic { cycle }` | `NotAcyclicError` (`ValueError`; `.cycle`) |
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
@@ -1204,7 +1321,8 @@ snapshot; there is no incremental index for them.
   64 entries the edit touched and the list of blocks ([decision 63](decisions.md)).
 - A version's own storage follows its live nodes, edges and attributes: removing them frees the
   storage pages they leave empty, which earlier versions keep only while they are alive.
-- An index keeps its snapshot. A workspace keeps its parent version's metadata. Of attribute values,
+- An index keeps its snapshot, and a validator of [entailments](shacl.md#validating-what-an-ontology-entails)
+  its reasoner. A workspace keeps its parent version's metadata. Of attribute values,
   a [Datalog](datalog.md#costs-and-limits) index (or a reasoner) keeps those of its version's
   facts, not those that the versions before it had.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the

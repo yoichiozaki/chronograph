@@ -1,5 +1,5 @@
-"""Names for annotations: attribute values, the literal arguments of the library, and the counters that
-the ``stats`` of the indexes and exact solvers return (``docs/semantics.md`` explains them).
+"""Names for annotations: attribute values, tables, the literal arguments of the library, and the counters
+that the ``stats`` of the indexes and exact solvers return (``docs/semantics.md`` explains them).
 
 ``import chronograph`` does not import this module, whose name would hide that of the standard library
 after ``from chronograph import *``. Its names are public like those of :mod:`chronograph` itself.
@@ -15,6 +15,7 @@ Example::
 """
 
 from chronograph._types import (
+    ArrowStream,
     AttrInput,
     AttrValue,
     ColoringStrategy,
@@ -43,6 +44,7 @@ from chronograph._types import (
 )
 
 __all__ = [
+    "ArrowStream",
     "AttrInput",
     "AttrValue",
     "ColoringStrategy",

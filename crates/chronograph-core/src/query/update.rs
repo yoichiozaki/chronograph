@@ -9,12 +9,14 @@ use super::analysis::mentioned;
 use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
 use super::matcher::{ClausePlan, Matcher, Step};
+use super::seek;
 use super::store::{EdgeState, Store};
 use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, RemoveItem, SetItem};
 use super::value::{Slots, V, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
 use crate::error::{Error, Result};
+use crate::lookup::Kind;
 
 /// The attribute that holds a node's labels when a statement adds them.
 const LABELS: &str = "labels";
@@ -70,6 +72,15 @@ impl WriteOp<'_> {
             | WriteOp::Remove { layout, .. }
             | WriteOp::Delete { layout, .. }
             | WriteOp::Foreach { layout, .. } => *layout,
+        }
+    }
+
+    /// Adds the indexes that the lookups of the clause can use.
+    pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
+        match self {
+            WriteOp::Merge { matcher, .. } => matcher.kinds(out),
+            WriteOp::Foreach { body, .. } => body.kinds(out),
+            _ => {}
         }
     }
 }
@@ -318,12 +329,14 @@ fn plan_merge<'q>(
     }
     // The pattern is matched like a MATCH clause on the current graph, and created like a CREATE
     // clause where it has no match; both bind the same slots.
+    let bound = rows.width();
     let created = plan_create(planner, plan, seg, pattern, "MERGE", false)?;
     let rows = &plan.layouts[layout];
     let slot = |v: &Option<String>| v.as_ref().map(|v| rows.slots[v]);
     let mut steps = vec![Step::Start {
         pat: &pattern.start,
         slot: slot(&pattern.start.var),
+        access: seek::Access::default(),
     }];
     for (rel, node) in &pattern.steps {
         steps.push(Step::Expand {
@@ -333,7 +346,15 @@ fn plan_merge<'q>(
             node_slot: slot(&node.var),
         });
     }
-    let after = (0..steps.len()).map(|_| Vec::new()).collect();
+    let after: Vec<Vec<_>> = (0..steps.len()).map(|_| Vec::new()).collect();
+    seek::Planner {
+        seg,
+        params: planner.params,
+        slots: &rows.slots,
+        bound,
+        weights: true,
+    }
+    .plan(&mut steps, &after);
     Ok(WriteOp::Merge {
         layout,
         matcher: ClausePlan {
@@ -341,6 +362,7 @@ fn plan_merge<'q>(
             before: Vec::new(),
             after,
             weights: true,
+            wanted: None,
         },
         pattern: created,
         on_create: plan_set_items(planner, rows, on_create)?,

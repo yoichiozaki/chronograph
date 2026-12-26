@@ -2,7 +2,8 @@
 //!
 //! The index is a persistent disjoint-set forest ([`crate::pvec`]) over node handles: union by
 //! size and **no path compression** (queries never mutate shared state), so a find follows
-//! `O(log n)` parent links. The root of every component also stores a *topological label* and
+//! `O(log n)` parent links. The root of every component also stores the member with the smallest
+//! ID, which names the component ([`StrongComponents::representative`]), a *topological label* and
 //! a label *span*: every arc between two different components goes from a smaller to a larger
 //! label (the labels order the condensation topologically), and each component owns the label
 //! interval `[label, label + span)`, disjoint from the interval of every other component.
@@ -88,12 +89,13 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use crate::connectivity::{Reach, meet};
-use crate::diff::compose;
+use crate::diff::{ValueChange, compose};
+use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
-use crate::symbols::{Handle, NO_HANDLE};
+use crate::symbols::{Handle, NO_HANDLE, NamesView};
 use crate::version::{VersionId, descendant_path};
 
 /// Label distance between consecutive components after a build (and the span of each).
@@ -140,9 +142,10 @@ pub(crate) type Set<T> = HashSet<T, BuildHasherDefault<HandleHasher>>;
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<HandleHasher>>;
 
 /// One node of the disjoint-set forest. `size`, `label` and `span` are meaningful for roots
-/// only.
+/// only and `0` elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
+    /// The parent; at a root, the member with the smallest ID.
     parent: Handle,
     size: u32,
     label: u64,
@@ -159,9 +162,10 @@ impl Entry {
         }
     }
 
-    fn root(h: Handle, size: u32, label: u64, span: u64) -> Self {
+    /// The root of a component of `size` nodes, `smallest` the one with the smallest ID.
+    fn root(smallest: Handle, size: u32, label: u64, span: u64) -> Self {
         Entry {
-            parent: h,
+            parent: smallest,
             size,
             label,
             span,
@@ -183,6 +187,23 @@ impl Slot for Entry {
     #[inline]
     fn is_vacant(&self) -> bool {
         self.parent == NO_HANDLE
+    }
+}
+
+impl SetSlot for Entry {
+    #[inline]
+    fn link(&self) -> Handle {
+        self.parent
+    }
+
+    #[inline]
+    fn set_link(&mut self, h: Handle) {
+        self.parent = h;
+    }
+
+    #[inline]
+    fn size(&self) -> u32 {
+        self.size
     }
 }
 
@@ -368,17 +389,6 @@ impl fmt::Debug for StrongComponents {
             .field("mode", &self.inner.stats.mode)
             .field("policy", &self.inner.policy)
             .finish()
-    }
-}
-
-fn find(dsu: &PVec<Entry>, mut x: Handle, steps: &mut u64) -> Handle {
-    loop {
-        let p = dsu.get(x as usize).expect("node present in index").parent;
-        if p == x {
-            return x;
-        }
-        x = p;
-        *steps += 1;
     }
 }
 
@@ -616,6 +626,7 @@ struct Ops {
 struct Cx<'a> {
     old: &'a StrongInner,
     state: &'a GraphState,
+    names: NamesView,
     dsu: PVec<Entry>,
     trees: PVec<Tree>,
     exits: PVec<Option<List>>,
@@ -646,6 +657,13 @@ impl Cx<'_> {
 
     fn set(&mut self, h: Handle, e: Entry) {
         self.dsu.set(h as usize, e, &mut self.copies);
+    }
+
+    /// The handle with the smallest ID.
+    fn first_by_id(&self, handles: impl Iterator<Item = Handle>) -> Handle {
+        handles
+            .min_by(|&a, &b| self.names.get(a).cmp(self.names.get(b)))
+            .expect("components are nonempty")
     }
 
     fn tree(&self, h: Handle) -> Tree {
@@ -702,7 +720,7 @@ impl Cx<'_> {
                 checks.push((x, y, rx));
             }
         }
-        let names = self.old.snapshot.names();
+        let names = self.names.clone();
         let mut budget = ((self.state.bound + self.state.edge_count) / 4).max(1024) as u64;
         // Components whose certificate needed a bypass search.
         let mut bypassed = BTreeSet::new();
@@ -938,7 +956,8 @@ impl Cx<'_> {
                 self.set(h, Entry::member(proot));
             }
             let label = old.label + position * sub;
-            self.set(proot, Entry::root(proot, piece.len() as u32, label, sub));
+            let first = self.first_by_id(piece.iter().copied());
+            self.set(proot, Entry::root(first, piece.len() as u32, label, sub));
             if piece.len() > 1 {
                 self.nontrivial += 1;
                 let first = *piece.last().expect("components are nonempty");
@@ -1227,7 +1246,7 @@ impl Cx<'_> {
 
     fn relabel(&mut self, root: Handle, e: Entry, label: u64, span: u64) {
         if (e.label, e.span) != (label, span) {
-            self.set(root, Entry::root(root, e.size, label, span));
+            self.set(root, Entry { label, span, ..e });
             self.stats.relabelled_components += 1;
         }
     }
@@ -1250,7 +1269,8 @@ impl Cx<'_> {
                 self.set(r, Entry::member(new_root));
             }
         }
-        self.set(new_root, Entry::root(new_root, total, label, span));
+        let first = self.first_by_id(merged.iter().map(|(_, e)| e.parent));
+        self.set(new_root, Entry::root(first, total, label, span));
         self.count -= merged.len() - 1;
         self.nontrivial += 1;
         self.stats.merged_components += merged.len() as u64 - 1;
@@ -1351,6 +1371,7 @@ impl StrongComponents {
                 dense[h as usize] = Entry::member(root);
             }
             let label = (c - 1 - i) as u64 * GAP;
+            // `name_sets` replaces the root by the member with the smallest ID.
             dense[root as usize] = Entry::root(root, comp.len() as u32, label, GAP);
             if comp.len() > 1 {
                 nontrivial += 1;
@@ -1363,6 +1384,7 @@ impl StrongComponents {
                 entries.set(root as usize, inc, &mut copies);
             }
         }
+        name_sets(&mut dense, snapshot);
         StrongComponents {
             inner: Arc::new(StrongInner {
                 snapshot: snapshot.clone(),
@@ -1468,6 +1490,7 @@ impl StrongComponents {
         let mut cx = Cx {
             old,
             state: target.state(),
+            names: target.names(),
             dsu: old.dsu.clone(),
             trees: old.trees.clone(),
             exits: old.exits.clone(),
@@ -1538,6 +1561,36 @@ impl StrongComponents {
         let h = self.inner.snapshot.resolve(u)?;
         let root = find(&self.inner.dsu, h, &mut 0);
         Ok(root_entry(&self.inner.dsu, root).size as usize)
+    }
+
+    /// The smallest node ID in `u`'s component, which names it: two nodes are strongly connected
+    /// exactly when they have the same representative. `NodeNotFound` if missing.
+    pub fn representative(&self, u: &str) -> Result<Arc<str>> {
+        let snap = &self.inner.snapshot;
+        let root = find(&self.inner.dsu, snap.resolve(u)?, &mut 0);
+        Ok(snap.names().arc(smallest(&self.inner.dsu, root)))
+    }
+
+    /// The nodes whose component has another name in `other`: `(node, old, new)`, by
+    /// [`StrongComponents::representative`], for the nodes of both versions, sorted by ID. The
+    /// contract and the cost are those of [`crate::Components::diff`]; changes of the topological
+    /// order only are skipped.
+    ///
+    /// ```
+    /// use chronograph_core::{Graph, StrongComponents};
+    ///
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["a", "b", "c"])?;
+    /// g.add_edges([("a", "b", 1), ("b", "c", 1)])?;
+    /// let chain = StrongComponents::build(&g.commit("chain"))?;
+    /// g.add_edge("b", "a", 1)?;
+    /// let cycle = chain.at(&g.commit("cycle"))?;
+    /// assert_eq!(chain.diff(&cycle)?, [("b".into(), "b".into(), "a".into())]);
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn diff(&self, other: &StrongComponents) -> Result<Vec<ValueChange<Arc<str>>>> {
+        let (a, b) = (&self.inner, &other.inner);
+        renamed((&a.snapshot, &a.dsu), (&b.snapshot, &b.dsu))
     }
 
     /// Whether a directed path leads from `u` to `v` (every node reaches itself). Answered from
@@ -1639,9 +1692,9 @@ impl StrongComponents {
     }
 
     /// Checks the internal invariants against the indexed version (tests): labels order every
-    /// arc between components, label intervals are nonempty and disjoint, sizes and counts
-    /// match, certificates are valid out- and in-trees, and boundary lists hold every member
-    /// with an arc to or from another component.
+    /// arc between components, label intervals are nonempty and disjoint, sizes, smallest members
+    /// and counts match, certificates are valid out- and in-trees, and boundary lists hold every
+    /// member with an arc to or from another component.
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) -> std::result::Result<(), String> {
         let inner = &*self.inner;
@@ -1656,7 +1709,7 @@ impl StrongComponents {
             if !state.contains(h) {
                 return Err(format!("handle {h} indexed but not in the version"));
             }
-            if e.parent == h {
+            if e.size > 0 {
                 if e.span == 0 {
                     return Err(format!("component {h} has an empty label interval"));
                 }
@@ -1674,9 +1727,16 @@ impl StrongComponents {
         if dsu.len() != state.node_count() {
             return Err("indexed node count differs from the version".into());
         }
+        let names = inner.snapshot.names();
         for (&r, list) in &members {
             if root_entry(dsu, r).size as usize != list.len() {
                 return Err(format!("component {r} records the wrong size"));
+            }
+            if list
+                .iter()
+                .any(|&h| names.get(h) < names.get(smallest(dsu, r)))
+            {
+                return Err(format!("component {r} records the wrong smallest member"));
             }
         }
         if members.len() != inner.count {

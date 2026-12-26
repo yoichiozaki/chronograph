@@ -586,10 +586,11 @@ impl Runner {
         let mut ev = Eval::new(&mut self.store, plan.slots, dataset, settings, &mut random);
         ev.dataset.named = Some(BTreeSet::new());
         ev.subst = outer;
-        let rows = ev.eval(&plan.op).map_err(unbox)?;
+        let mut solutions = ev.solutions(&plan.op);
         let Output::Select(columns) = &plan.output else {
-            return Ok(Answer::Boolean(!rows.is_empty()));
+            return Ok(Answer::Boolean(solutions.any(&mut ev).map_err(unbox)?));
         };
+        let rows = solutions.rest(&mut ev).map_err(unbox)?;
         let value = |t: Tid| t.is_bound().then(|| ev.store.id_arc(t));
         let solutions = rows.iter().map(|row| {
             let terms = columns.iter().map(|(_, s)| value(ev.lookup(row, *s)));

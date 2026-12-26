@@ -99,6 +99,24 @@ pub(crate) struct Mark {
     ranks: (Option<Arc<[u32]>>, usize),
 }
 
+/// An identifier to intern: borrowed text, or text that is shared already, which the table then
+/// shares too.
+pub(crate) trait Name: AsRef<str> {
+    fn share(&self) -> Arc<str>;
+}
+
+impl Name for &str {
+    fn share(&self) -> Arc<str> {
+        Arc::from(*self)
+    }
+}
+
+impl Name for Arc<str> {
+    fn share(&self) -> Arc<str> {
+        self.clone()
+    }
+}
+
 /// Immutable, lock-free view of all handles interned when the view was taken.
 #[derive(Clone)]
 pub(crate) struct NamesView {
@@ -160,6 +178,41 @@ impl SymbolTable {
         Some(ranks)
     }
 
+    /// Interns `names`, all different and in order, as the handles `0..names.len()` of a table that
+    /// has never had an identifier; `false` for any other table, which stays as it is. A caller that
+    /// has a map from the names to their positions saves the hashing. The names need no sort for
+    /// their ranks either.
+    pub(crate) fn intern_first(
+        &self,
+        names: &[Arc<str>],
+        positions: Option<HashMap<Arc<str>, Handle>>,
+    ) -> bool {
+        debug_assert!(names.is_sorted_by(|a, b| a < b) && names.len() <= MAX_HANDLES);
+        let mut index = write(&self.index);
+        if index.next > 0 {
+            return false;
+        }
+        index.next = names.len();
+        index.handles =
+            positions.unwrap_or_else(|| names.iter().cloned().zip(0..).collect::<HashMap<_, _>>());
+        debug_assert_eq!(index.handles.len(), names.len());
+        if index.handles.capacity() > 3 * names.len() {
+            index.handles.shrink_to_fit();
+        }
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::RANK_SLOTS, names.len());
+        *write(&self.ranks) = RankCache {
+            table: Some((0..names.len() as u32).collect()),
+            valid: names.len(),
+            changes: 0,
+        };
+        let slot =
+            |name: Option<&Arc<str>>| name.cloned().map_or_else(OnceLock::new, OnceLock::from);
+        let chunk = |names: &[Arc<str>]| (0..CHUNK).map(|i| slot(names.get(i))).collect();
+        *write(&self.dir) = Arc::new(names.chunks(CHUNK).map(chunk).collect());
+        true
+    }
+
     /// The table as it is now, for [`SymbolTable::restore`]; not while a transaction runs.
     pub(crate) fn mark(&self) -> Mark {
         let index = read(&self.index);
@@ -190,21 +243,23 @@ impl SymbolTable {
 
     /// Interns all names (existing names keep their handle); with `claims`, for a transaction that
     /// may yet fail. Callers validate capacity first, so the error path only guards against
-    /// pathological growth. Each name is hashed once when it is new; the chunk directory is grown
-    /// at most once per chunk. The names are resolved `&str`s, so no caller code runs while the
-    /// index is locked.
-    pub(crate) fn intern_many(
+    /// pathological growth. The chunk directory is grown at most once per chunk. The names are
+    /// resolved strings, so no caller code runs while the index is locked.
+    pub(crate) fn intern_many<N: Name>(
         &self,
-        names: &[&str],
+        names: &[N],
         mut claims: Option<&mut Claims>,
     ) -> Result<Vec<Handle>> {
         let mut index = write(&self.index);
         let index = &mut *index;
+        if index.handles.is_empty() {
+            index.handles.reserve(names.len());
+        }
         let mut out = Vec::with_capacity(names.len());
         let mut ranks = None;
         let mut dir: Option<Arc<Vec<Chunk>>> = None;
-        for &name in names {
-            if let Some(&h) = index.handles.get(name) {
+        for name in names {
+            if let Some(&h) = index.handles.get(name.as_ref()) {
                 if !index.tentative.is_empty() {
                     index.intern_again(h, claims.as_deref_mut());
                 }
@@ -229,7 +284,7 @@ impl SymbolTable {
             if dir.as_ref().is_none_or(|d| d.len() <= chunk) {
                 dir = Some(self.directory_covering(chunk));
             }
-            let arc: Arc<str> = Arc::from(name);
+            let arc = name.share();
             let slots = &dir.as_ref().expect("directory covers the chunk")[chunk];
             let fresh = slots[h as usize & (CHUNK - 1)].set(arc.clone()).is_ok();
             debug_assert!(fresh, "handle published twice");

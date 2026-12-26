@@ -70,7 +70,8 @@ TEST_DATA = [
         "crates/chronograph-core/tests/data/shacl/LICENSE.md",
     ),
     (
-        "W3C SPARQL 1.1 test suite (rdf-tests, sparql/sparql11), an unmodified subset",
+        "W3C SPARQL 1.1 and SPARQL 1.2 test suites (rdf-tests, sparql/sparql11 and sparql/sparql12), an "
+        "unmodified subset",
         "W3C 3-clause BSD License (also offered under the W3C Test Suite License)",
         "https://github.com/w3c/rdf-tests",
         "crates/chronograph-core/tests/data/w3c-sparql/LICENSE.md",

@@ -27,7 +27,6 @@ use std::sync::Arc;
 use super::data::Data;
 use super::path::Step;
 use super::shapes::{Compiled, Pattern};
-use crate::rdf::RDF_TYPE;
 
 /// The reversed access automaton and the states that read each kind of triple.
 pub(crate) struct Index {
@@ -138,12 +137,14 @@ impl Index {
         read.flat_map(|(_, roots)| roots.iter().copied())
     }
 
-    /// The (node, state) pairs at which a validation reads the triple `(s, p, o)`.
+    /// The (node, state) pairs at which a validation reads the triple `(s, p, o)`; `types` says
+    /// whether it is one of those that make `s` an instance of a class that a shape asks for.
     pub(crate) fn seeds(
         &self,
         s: &Arc<str>,
         p: &str,
         o: &Arc<str>,
+        types: bool,
         out: &mut Vec<(Arc<str>, u32)>,
     ) {
         for &q in self.fwd.get(p).map_or(&[][..], Vec::as_slice) {
@@ -152,7 +153,7 @@ impl Index {
         for &q in self.inv.get(p).map_or(&[][..], Vec::as_slice) {
             out.push((o.clone(), q));
         }
-        if p == RDF_TYPE {
+        if types {
             out.extend(self.types.iter().map(|&q| (s.clone(), q)));
         }
         out.extend(self.all_out.iter().map(|&q| (s.clone(), q)));
