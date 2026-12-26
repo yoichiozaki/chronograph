@@ -79,8 +79,20 @@ impl<'q> Cursor<'q> {
     /// The solutions that are left.
     pub(crate) fn rest(&mut self, ev: &mut Eval<'_>) -> Result<Vec<Row>> {
         let mut rows = Vec::new();
-        while let Some(row) = self.next(ev)? {
-            rows.push(row);
+        rows.extend(self.next(ev)?);
+        match &mut self.state {
+            State::Known(known) => rows.extend(known),
+            // (It counts its solutions itself.)
+            State::Pattern(pattern) => {
+                while let Some(row) = pattern.next(ev)? {
+                    rows.push(row);
+                }
+            }
+            _ => {
+                while let Some(row) = self.next(ev)? {
+                    rows.push(row);
+                }
+            }
         }
         Ok(rows)
     }
@@ -722,14 +734,8 @@ impl<'q> Pattern<'q> {
         if self.open == self.levels.len() {
             let i = ev.next_atom(self.atoms, &self.left, &self.bound, &self.row);
             let atom = &self.atoms[self.left.remove(i)];
-            let mut binds = [None; 4];
-            for (slot, t) in binds.iter_mut().zip(atom.terms()) {
-                *slot = match t {
-                    PTerm::Var(s) if self.bound[s] == Bound::No => Some(s),
-                    _ => None,
-                };
-            }
-            for &s in binds.iter().flatten() {
+            let binds = Binds::new(atom, &self.bound);
+            for &(_, s) in binds.list() {
                 self.bound[s] = Bound::Here;
             }
             self.levels.push(Level {
@@ -748,8 +754,7 @@ impl<'q> Pattern<'q> {
 /// An atom that is matched for the solution of the levels before it.
 struct Level<'q> {
     atom: &'q Atom,
-    /// The variables that get their values here, by their position in the atom.
-    binds: [Option<Slot>; 4],
+    binds: Binds,
     matches: Matches<'q>,
     /// How many matches there were, for all solutions of the levels before.
     given: u64,
@@ -779,23 +784,21 @@ impl Level<'_> {
     /// Puts the values of the next match into `row`; `false` if there is none.
     fn next(&mut self, row: &mut Row, ev: &mut Eval<'_>) -> Result<bool> {
         loop {
-            for &s in self.binds.iter().flatten() {
-                row[s] = UNBOUND;
-            }
+            self.binds.clear(row);
             let fits = match &mut self.matches {
                 Matches::None => return Ok(false),
                 Matches::Quads(scan) => match scan.next(ev.store)? {
-                    Some(quad) => bind(row, &self.binds, &quad),
+                    Some(quad) => self.binds.set(row, &quad),
                     None => return Ok(false),
                 },
                 Matches::Pairs(walk) => match walk.next(ev)? {
-                    Some(pair) => bind(row, &self.binds, &pair),
+                    Some(pair) => self.binds.set(row, &pair),
                     None => return Ok(false),
                 },
                 Matches::Parts => {
                     self.matches = Matches::None;
                     match ev.triple_term(self.atom, row)? {
-                        Some(terms) => bind(row, &self.binds, &terms),
+                        Some(terms) => self.binds.set(row, &terms),
                         None => return Ok(false),
                     }
                 }
@@ -809,14 +812,249 @@ impl Level<'_> {
     }
 }
 
-/// Gives the variables their values; `false` if one of them would get two.
-fn bind(row: &mut Row, slots: &[Option<Slot>], values: &[Tid]) -> bool {
-    slots.iter().zip(values).all(|(slot, &value)| match *slot {
-        Some(s) if row[s].is_bound() => row[s] == value,
-        Some(s) => {
-            row[s] = value;
-            true
+/// The variables that get their values from an atom, each with its position in the atom.
+struct Binds {
+    slots: [(usize, Slot); 4],
+    len: usize,
+}
+
+impl Binds {
+    fn new(atom: &Atom, bound: &[Bound]) -> Binds {
+        let mut binds = Binds {
+            slots: [(0, 0); 4],
+            len: 0,
+        };
+        for (i, t) in atom.terms().enumerate() {
+            if let PTerm::Var(s) = t
+                && bound[s] == Bound::No
+            {
+                binds.slots[binds.len] = (i, s);
+                binds.len += 1;
+            }
         }
-        None => true,
-    })
+        binds
+    }
+
+    #[inline]
+    fn list(&self) -> &[(usize, Slot)] {
+        &self.slots[..self.len]
+    }
+
+    #[inline]
+    fn clear(&self, row: &mut Row) {
+        for &(_, s) in self.list() {
+            row[s] = UNBOUND;
+        }
+    }
+
+    /// Gives the variables their values; `false` if one of them would get two.
+    #[inline]
+    fn set(&self, row: &mut Row, values: &[Tid]) -> bool {
+        self.list().iter().all(|&(i, s)| {
+            let fits = !row[s].is_bound() || row[s] == values[i];
+            row[s] = values[i];
+            fits
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::Store;
+    use super::super::{QueryOptions, QueryResult, parser, query, run_query, settings};
+    use crate::graph::Snapshot;
+    use crate::rdf::{self, Format, ParseOptions};
+
+    const N: u64 = 2_000;
+
+    /// `N` links `:n0 :next :n1 :next ...`, each node with a label and one of three classes (one node in
+    /// four has the third), each link with an annotation; and in two graphs `N` links from one node.
+    fn chain() -> Snapshot {
+        let mut doc = String::from("PREFIX : <urn:>\n");
+        for i in 0..N {
+            let class = if i % 4 == 0 {
+                "C"
+            } else {
+                ["A", "B"][usize::from(i % 4 == 1)]
+            };
+            doc += &format!(
+                ":n{i} :next :n{} {{| :since {i} |}} ; :label \"{i}\" ; a :{class} .\n",
+                i + 1
+            );
+        }
+        for g in ["g", "h"] {
+            let links = (0..N).map(|i| format!(":hub :to _:x{i} . "));
+            doc += &format!(":{g} {{ {} }}\n", links.collect::<String>());
+        }
+        rdf::parse(&doc, Format::TriG, &ParseOptions::default(), "").unwrap()
+    }
+
+    /// The size of the answer (1 for `true`), and how many quads were read for it.
+    fn work(s: &Snapshot, query: &str) -> (usize, u64) {
+        let q = parser::parse_query(&format!("PREFIX : <urn:> {query}"), None).unwrap();
+        let mut store = Store::of_snapshot(s);
+        let settings = settings(&None, &None, 0, None).unwrap();
+        let size = match run_query(&mut store, &q, &[], settings).unwrap() {
+            QueryResult::Solutions(s) => s.len(),
+            QueryResult::Boolean(b) => usize::from(b),
+            QueryResult::Graph(g) => g.len(),
+        };
+        (size, store.matched)
+    }
+
+    #[test]
+    fn nothing_is_read_that_the_answer_does_not_need() {
+        let s = chain();
+        let mut wrong = Vec::new();
+        for (query, size, read) in [
+            ("SELECT * { ?s :next ?o } LIMIT 10", 10, 10),
+            ("SELECT * { ?s :next ?o } LIMIT 10 OFFSET 5", 10, 15),
+            ("SELECT * { ?s :next ?o } LIMIT 0", 0, 0),
+            ("ASK { ?s ?p ?o }", 1, 1),
+            // One match of the first pattern after the other, not all of them first.
+            (
+                "SELECT * { ?a :next ?b . ?b :next ?c . ?c :label ?l } LIMIT 10",
+                10,
+                30,
+            ),
+            ("ASK { ?a :next ?b . ?b :next ?c . ?c :label ?l }", 1, 3),
+            (
+                "SELECT * { ?a :next ?b OPTIONAL { ?b :label ?l } } LIMIT 10",
+                10,
+                20,
+            ),
+            (
+                "SELECT * { ?a :next ?b FILTER(?a != :n0) } LIMIT 10",
+                10,
+                11,
+            ),
+            (
+                "SELECT * { { ?a :next ?b } UNION { ?a :label ?b } } LIMIT 10",
+                10,
+                10,
+            ),
+            ("SELECT DISTINCT ?c { ?a a ?c } LIMIT 3", 3, 3),
+            ("SELECT * { ?a :next ?b {| :since ?y |} } LIMIT 10", 10, 30),
+            ("SELECT * { GRAPH ?g { ?a :to ?b } } LIMIT 10", 10, 10),
+            ("SELECT * FROM :g FROM :h { ?a :to ?b } LIMIT 10", 10, 10),
+            // The first solution on the left meets the ones on the right as they come.
+            (
+                "ASK { ?a :label ?l { ?b :next ?c } UNION { ?b :label ?c } }",
+                1,
+                2,
+            ),
+            (
+                "SELECT * { { SELECT ?a { ?a :next ?b } LIMIT 5 } ?a :label ?l }",
+                5,
+                10,
+            ),
+            ("SELECT ?n { ?a a :C . ?a :next ?n } LIMIT 5", 5, 10),
+            // Paths stop at the first node that will do.
+            ("ASK { :n0 :next+ ?x }", 1, 1),
+            ("ASK { :n0 :next+ :n5 }", 1, 5),
+            ("SELECT * { :n7 (:next|^:next)* ?x } LIMIT 4", 4, 4),
+            ("SELECT * { :hub !:next ?x } LIMIT 4", 0, 0),
+            // One quad for every solution of the pattern, and one for each `EXISTS`.
+            (
+                "SELECT * { ?a a :C FILTER EXISTS { ?a :next+ ?x } }",
+                500,
+                1_000,
+            ),
+            (
+                "SELECT * { ?a a :C FILTER EXISTS { GRAPH ?g { ?h :to ?x } } }",
+                500,
+                1_000,
+            ),
+            (
+                "SELECT * { ?a a :C FILTER NOT EXISTS { ?r :since ?y } }",
+                0,
+                1_000,
+            ),
+            // Sorting and grouping need everything, and so do the functions with a state. MINUS needs its
+            // right side; on its left, :n1999 is the first that stays, the last but 888 in node ID order.
+            ("SELECT * { ?s :next ?o } ORDER BY ?o LIMIT 10", 10, N),
+            ("SELECT (COUNT(*) AS ?n) { ?s :next ?o } LIMIT 1", 1, N),
+            (
+                "SELECT * { ?a :next ?b MINUS { ?b :label ?l } } LIMIT 1",
+                1,
+                N + 1_112,
+            ),
+            ("SELECT ?s (RAND() AS ?r) { ?s :next ?o } LIMIT 10", 10, N),
+            // But not what they have nothing to do with.
+            (
+                "SELECT ?s (RAND() AS ?r) { { SELECT ?s { ?s :next ?o } LIMIT 10 } }",
+                10,
+                10,
+            ),
+        ] {
+            let got = work(&s, query);
+            if got != (size, read) {
+                wrong.push(format!("{query}: {got:?}, not {:?}", (size, read)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_limit_of_solutions_is_not_reached_by_what_nobody_asks_for() {
+        let s = chain();
+        let run = |text: &str, max| {
+            let options = QueryOptions {
+                max_solutions: Some(max),
+                ..QueryOptions::default()
+            };
+            query(&s, &format!("PREFIX : <urn:> {text}"), &options).is_ok()
+        };
+        for (query, enough) in [
+            ("SELECT * { ?s :next ?o }", N),
+            ("SELECT * { ?s :next ?o } LIMIT 10", 10),
+            ("SELECT * { ?s :next ?o } LIMIT 10 OFFSET 5", 15),
+            ("ASK { ?s :next ?o . ?x :label ?l }", 1),
+            ("SELECT * { :n0 :next+ ?x } LIMIT 7", 7),
+            ("SELECT * { ?a a :C FILTER EXISTS { ?r :since ?y } }", 500),
+        ] {
+            assert!(run(query, enough), "{query}");
+            assert!(!run(query, enough - 1), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_join_finds_what_agrees_whatever_the_left_solutions_bind() {
+        // The variables that all left solutions bind become fewer from one to the next. Every pair
+        // of a left and a right row is compared by the definition.
+        let term = |i: usize| ["<urn:a>", "<urn:b>", "UNDEF"][i % 3];
+        let rows = |n: usize, step: usize| -> Vec<[usize; 3]> {
+            (0..n)
+                .map(|i| [i * step, i * step / 3, i * step / 9].map(|k| k % 3))
+                .collect()
+        };
+        let (left, right) = (rows(27, 1), rows(27, 5));
+        let table = |rows: &[[usize; 3]]| {
+            let row = |r: &[usize; 3]| format!("({})", r.map(term).join(" "));
+            let rows: String = rows.iter().map(row).collect();
+            format!("VALUES (?x ?y ?z) {{ {rows} }}")
+        };
+        let agree = |a: &[usize; 3], b: &[usize; 3]| {
+            a.iter().zip(b).all(|(a, b)| a == b || *a == 2 || *b == 2)
+        };
+        let shares =
+            |a: &[usize; 3], b: &[usize; 3]| a.iter().zip(b).any(|(a, b)| *a != 2 && *b != 2);
+        let s = rdf::parse("", Format::Turtle, &ParseOptions::default(), "").unwrap();
+        let pairs = left.iter().flat_map(|a| right.iter().map(move |b| (a, b)));
+        let joined = pairs.filter(|(a, b)| agree(a, b)).count();
+        let alone = |a: &&[usize; 3]| !right.iter().any(|b| agree(a, b));
+        let stays = |a: &&[usize; 3]| !right.iter().any(|b| agree(a, b) && shares(a, b));
+        for (keyword, size) in [
+            ("", joined),
+            ("OPTIONAL", joined + left.iter().filter(alone).count()),
+            ("MINUS", left.iter().filter(stays).count()),
+        ] {
+            let query = format!(
+                "SELECT * {{ {} {keyword} {{ {} }} }}",
+                table(&left),
+                table(&right)
+            );
+            assert_eq!(work(&s, &query), (size, 0), "{keyword}");
+        }
+    }
 }

@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use crate::adjacency::{Bucket, Place};
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
-use crate::graph::{Graph, GraphState, Snapshot};
+use crate::graph::{EdgeAttrBucket, Graph, GraphState, Snapshot, edge_attrs_to};
 use crate::multi::decode_record;
 use crate::rdf::mapping::{mark_blanks, reifier, split_key};
 use crate::rdf::{Iri, Quad, Term, Triple};
@@ -402,9 +402,13 @@ impl GraphSel {
     }
 }
 
+/// What an edge key says.
 #[derive(Clone, Copy)]
 struct KeyInfo {
+    /// `UNBOUND` if it is no predicate.
     pred: Tid,
+    /// Whether the triple is in a named graph.
+    named: bool,
 }
 
 /// The blank nodes that a merge of graphs keeps apart: "In an RDF merge, blank nodes in the
@@ -432,6 +436,9 @@ pub(crate) struct Store {
     extra: Vec<Arc<str>>,
     extra_index: HashMap<Arc<str>, Tid>,
     keys: HashMap<Arc<str>, KeyInfo>,
+    /// Some of `keys` by the address of a copy: most edges share a few copies, which is quicker to see
+    /// than which key it is. The addresses stay valid because `src` holds every edge.
+    recent: Vec<(usize, KeyInfo)>,
     /// The merge that `GraphSel::Union` stands for, if it renames blank nodes.
     merge: Option<Merge>,
     /// Work counter: quads produced by pattern matching (for limits and stats).
@@ -464,6 +471,7 @@ impl Store {
             extra: Vec::new(),
             extra_index: HashMap::new(),
             keys: HashMap::new(),
+            recent: Vec::new(),
             merge: None,
             matched: 0,
         }
@@ -572,21 +580,50 @@ impl Store {
         Ok(known.then(|| self.intern_id(&id)))
     }
 
-    fn key_info(&mut self, key: &Arc<str>) -> Result<KeyInfo> {
-        if let Some(k) = self.keys.get(&**key) {
-            return Ok(*k);
+    /// The predicate of an edge key; `None` if the graphs `sel` do not have its triple.
+    fn predicate_in(&mut self, key: &Arc<str>, sel: &GraphSel) -> Result<Option<Tid>> {
+        const PLACES: usize = 64;
+        if self.recent.is_empty() {
+            let nothing = KeyInfo {
+                pred: UNBOUND,
+                named: false,
+            };
+            self.recent = vec![(0, nothing); PLACES];
         }
-        let (pred, _) = split_key(key);
-        if !crate::rdf::iri::is_absolute(pred) {
+        let address = key.as_ptr() as usize;
+        let place = (address >> 4) % PLACES;
+        let (seen, mut info) = self.recent[place];
+        if seen != address {
+            info = self.key_info(key);
+            self.recent[place] = (address, info);
+        }
+        let admitted = match sel {
+            GraphSel::Default => !info.named,
+            _ => info.named && sel.admits(split_key(key).1),
+        };
+        if admitted && info.pred == UNBOUND {
             return Err(Error::InvalidArgument(format!(
                 "the snapshot does not hold RDF: the edge key {key:?} is not a predicate IRI"
             )));
         }
+        Ok(admitted.then_some(info.pred))
+    }
+
+    fn key_info(&mut self, key: &Arc<str>) -> KeyInfo {
+        if let Some(k) = self.keys.get(&**key) {
+            return *k;
+        }
+        let (pred, graph) = split_key(key);
         let info = KeyInfo {
-            pred: self.intern_id(pred),
+            pred: if crate::rdf::iri::is_absolute(pred) {
+                self.intern_id(pred)
+            } else {
+                UNBOUND
+            },
+            named: graph.is_some(),
         };
         self.keys.insert(key.clone(), info);
-        Ok(info)
+        info
     }
 
     /// The named graphs of the store, sorted by node ID.
@@ -763,14 +800,14 @@ impl Store {
     /// The first part of a scan: the edges that can match.
     fn edges(&self, [s, p, o]: [Option<Tid>; 3], sel: &GraphSel) -> Part {
         let node = |t: Tid, out: bool| {
-            let entry = self.src.state.entry(t.handle()?)?;
-            let edges = if out { &entry.out } else { &entry.inc };
-            Some(Part::Node(
-                t.handle()?,
-                out,
-                edges.clone(),
-                Place::default(),
-            ))
+            let node = t.handle()?;
+            let entry = self.src.state.entry(node)?;
+            Some(Part::Node(Edges {
+                node,
+                records: out.then(|| self.src.state.edge_attr_bucket(node).cloned()),
+                bucket: if out { &entry.out } else { &entry.inc }.clone(),
+                place: Place::default(),
+            }))
         };
         let part = match (s, o) {
             (Some(s), Some(o)) => match (s.handle(), o.handle()) {
@@ -977,8 +1014,8 @@ enum Part {
     Start,
     /// With one edge.
     Edge(Handle, Handle),
-    /// With the other edges of a node, those that leave it (`true`) or those that arrive.
-    Node(Handle, bool, Bucket, Place),
+    /// With the other edges of a node.
+    Node(Edges),
     /// With the other edges of some keys.
     Keys(Box<Keys>),
     /// After the edges.
@@ -988,6 +1025,15 @@ enum Part {
     /// With the other triples of a merge.
     Merge(Box<Merged>),
     End,
+}
+
+/// The edges that leave a node, or those that arrive at it.
+struct Edges {
+    node: Handle,
+    /// The records of the edges that leave it, `None` for those that arrive.
+    records: Option<Option<EdgeAttrBucket>>,
+    bucket: Bucket,
+    place: Place,
 }
 
 /// The edges of some keys, from the index.
@@ -1026,24 +1072,32 @@ struct Merged {
 impl Scan {
     /// The next match, as `[subject, predicate, object]`.
     pub(crate) fn next(&mut self, store: &mut Store) -> Result<Option<[Tid; 3]>> {
+        if let Some(quad) = self.more.pop() {
+            store.matched += 1;
+            return Ok(Some(quad));
+        }
+        let (p, sel, more) = (self.pattern[1], &self.sel, &mut self.more);
         loop {
             let found = match &mut self.part {
-                _ if !self.more.is_empty() => self.more.pop(),
-                Part::Node(node, out, edges, place) => match edges.next(place) {
-                    Some(a) => {
-                        let (s, o) = if *out {
-                            (*node, a.node)
-                        } else {
-                            (a.node, *node)
-                        };
-                        self.edge(store, s, o)?
-                    }
+                Part::Node(edges) => match edges.bucket.next(&mut edges.place) {
+                    Some(other) => match &edges.records {
+                        Some(records) => {
+                            let ends = [edges.node, other.node];
+                            let records = records.as_ref().and_then(|r| edge_attrs_to(r, ends[1]));
+                            records_of(ends, records, p, sel, more, store)?
+                        }
+                        None => {
+                            let ends = [other.node, edges.node];
+                            let records = store.src.state.edge_attr_map(ends.into()).cloned();
+                            records_of(ends, records.as_ref(), p, sel, more, store)?
+                        }
+                    },
                     None => {
                         self.part = Part::Edgeless;
                         None
                     }
                 },
-                Part::Keys(keys) => match keys.next(store, &self.sel)? {
+                Part::Keys(keys) => match keys.next(store, sel)? {
                     None => {
                         self.part = Part::Edgeless;
                         None
@@ -1051,12 +1105,13 @@ impl Scan {
                     found => found,
                 },
                 Part::Edge(s, o) => {
-                    let (s, o) = (*s, *o);
+                    let ends = [*s, *o];
                     self.part = Part::Edgeless;
-                    self.edge(store, s, o)?
+                    let records = store.src.state.edge_attr_map(ends.into()).cloned();
+                    records_of(ends, records.as_ref(), p, sel, more, store)?
                 }
                 Part::Annotations(index, candidates) => {
-                    let found = candidates.next(store, index, self.pattern, &self.sel);
+                    let found = candidates.next(store, index, self.pattern, sel);
                     if found.is_none() {
                         self.part = Part::End;
                     }
@@ -1064,7 +1119,7 @@ impl Scan {
                 }
                 Part::Merge(merged) => return merged.next(store, self.pattern),
                 Part::Start => {
-                    self.part = store.edges(self.pattern, &self.sel);
+                    self.part = store.edges(self.pattern, sel);
                     None
                 }
                 Part::Edgeless => {
@@ -1079,35 +1134,37 @@ impl Scan {
             }
         }
     }
+}
 
-    /// The first match among the records of an edge; the others go to `more`.
-    fn edge(&mut self, store: &mut Store, s: Handle, o: Handle) -> Result<Option<[Tid; 3]>> {
-        let Some(records) = store.src.state.edge_attr_map((s, o)).cloned() else {
-            return Ok(None);
+/// The first quad with predicate `p` in the graphs `sel` among the records of the edge between
+/// `ends`; the others go to `more`, the next one at the end.
+fn records_of(
+    ends: [Handle; 2],
+    records: Option<&Arc<Attrs>>,
+    p: Option<Tid>,
+    sel: &GraphSel,
+    more: &mut Vec<[Tid; 3]>,
+    store: &mut Store,
+) -> Result<Option<[Tid; 3]>> {
+    let [s, o] = ends.map(Tid::node);
+    let mut found: Option<[Tid; 3]> = None;
+    let mut last = UNBOUND;
+    for key in records.into_iter().flat_map(|records| records.keys()) {
+        let Some(pred) = store.predicate_in(key, sel)? else {
+            continue;
         };
-        let mut found: Option<[Tid; 3]> = None;
-        let mut last: Option<Tid> = None;
-        for key in records.keys() {
-            if !self.sel.admits(split_key(key).1) {
-                continue;
-            }
-            let pred = store.key_info(key)?.pred;
-            // (A merge has one triple for the keys of all of its graphs.)
-            if self.pattern[1].is_some_and(|p| p != pred)
-                || self.sel.is_union() && last == Some(pred)
-            {
-                continue;
-            }
-            last = Some(pred);
-            let quad = [Tid::node(s), pred, Tid::node(o)];
-            match found {
-                None => found = Some(quad),
-                Some(_) => self.more.push(quad),
-            }
+        // (A merge has one triple for the keys of all of its graphs.)
+        if p.is_some_and(|p| p != pred) || last == pred {
+            continue;
         }
-        self.more.reverse();
-        Ok(found)
+        last = pred;
+        match found {
+            None => found = Some([s, pred, o]),
+            Some(_) => more.push([s, pred, o]),
+        }
     }
+    more.reverse();
+    Ok(found)
 }
 
 impl Keys {
@@ -1167,8 +1224,10 @@ impl Keys {
                 }
                 None => Arc::default(),
             };
-            if !self.pairs.is_empty() {
-                self.predicate = store.key_info(key)?.pred;
+            if !self.pairs.is_empty()
+                && let Some(predicate) = store.predicate_in(key, sel)?
+            {
+                self.predicate = predicate;
             }
             self.pair = 0;
             self.key += keys.len();

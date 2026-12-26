@@ -1559,6 +1559,17 @@ fn errors_name_their_cause() {
     }
     assert!(q("SELECT * { SERVICE <http://example.org/sparql> { ?s ?p ?o } }").is_err());
     assert!(q("SELECT * { SERVICE SILENT <http://example.org/sparql> { ?s ?p ?o } }").is_ok());
+    // Also where no solution gets to it.
+    for text in [
+        "SELECT * { ?s <http://example.org/none> ?o SERVICE ?s { ?s ?p ?x } }",
+        "ASK { ?s ?p ?o FILTER NOT EXISTS { SERVICE ?s { ?s ?p ?x } } }",
+        "SELECT * { SERVICE ?s { ?s ?p ?x } } LIMIT 0",
+    ] {
+        match q(text) {
+            Err(Error::InvalidArgument(m)) => assert!(m.contains("SERVICE ?s"), "{m}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
     let limited = QueryOptions {
         max_solutions: Some(10),
         ..Default::default()
@@ -2854,6 +2865,48 @@ fn the_order_of_solutions_is_the_one_of_evaluating_step_by_step() {
         "{rows} rows of {nonempty} queries"
     );
     assert_eq!(digests, DIGESTS);
+}
+
+#[test]
+fn stopping_early_gives_a_part_of_all_solutions() {
+    let mut rng = Rng(2690);
+    let options = QueryOptions {
+        seed: 3,
+        ..Default::default()
+    };
+    let mut nonempty = 0;
+    for _ in 0..600 {
+        let s = parse(&dense_document(&mut rng), Format::TriG);
+        let group = Queries {
+            rng: &mut rng,
+            assigned: 0,
+        }
+        .group(2);
+        let run = |q: &str| {
+            let r = sparql::query(&s, q, &options);
+            in_order(&r.unwrap_or_else(|e| panic!("{q}: {e}")))
+        };
+        let all = run(&format!("SELECT * {{ {group} }}"));
+        nonempty += usize::from(!all.is_empty());
+        for (offset, limit) in [
+            (0, 1),
+            (rng.below(4), 1 + rng.below(6)),
+            (all.len() / 2, all.len()),
+        ] {
+            let part = run(&format!(
+                "SELECT * {{ {group} }} LIMIT {limit} OFFSET {offset}"
+            ));
+            let expected: Vec<String> = all.iter().skip(offset).take(limit).cloned().collect();
+            assert_eq!(part, expected, "{group} LIMIT {limit} OFFSET {offset}");
+        }
+        let found = (!all.is_empty()).to_string();
+        assert_eq!(run(&format!("ASK {{ {group} }}")), [found], "{group}");
+        for (not, passes) in [("", !all.is_empty()), ("NOT ", all.is_empty())] {
+            let q = format!("SELECT * {{ VALUES ?one {{ 1 }} FILTER {not}EXISTS {{ {group} }} }}");
+            assert_eq!(run(&q).len(), usize::from(passes), "{q}");
+        }
+    }
+    assert!(nonempty > 300, "{nonempty}");
 }
 
 // ----- updates against a model -----
