@@ -1631,6 +1631,10 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **`from_arrow` makes a root, like the other importers.** The next version of the same history is
       `apply_diff(diff_by_content(...))` on a branch, which the recipes show. Rejected: a function that
       updates a workspace from a table (two calls in one, with rules of its own for missing rows).
+    - **The columns are `source`, `target`, `weight`, `key` and `id` unless told otherwise.** NetworkX's
+      `from_pandas_edgelist` has the same names for the ends. Every other column is an attribute, so
+      nothing is left out without a word. Rejected: `u` and `v`, as the issue proposed (tables rarely
+      have such columns), and a list of the columns to import (a data frame selects them in one call).
     - **`parse` defines what `from_rdflib` means.** The terms are read directly, but the snapshot is that of
       the same RDF as text, with blank nodes labelled by their content. `to_rdflib` returns a `Graph` and
       raises an error where that would leave named graphs out. Rejected: always a `Dataset` (iterating
