@@ -270,10 +270,13 @@ estimates what its losses will still cost, and rebuilds when that is more than a
 - **Before it starts**, by the number of snapshot facts that change. Applying one takes about 20
   units of work, and for a deleted one another 20 are expected for what was derived from it.
 - **In a recursive relation**, by the facts *in doubt*, which have lost a derivation and are not
-  checked yet. Each fact checked so far has put some others in doubt, on average. As many are
-  expected to follow each of the rest, and each of those in turn, but no more than are known by now,
-  because waves of deletions die down. All of them are expected to cost what the checked ones did.
-  Whatever is expected, the losses never take more than a full evaluation.
+  checked yet. They are expected to cost what the checked ones did. Once a sixteenth of a full
+  evaluation has been spent, those count as well that will still come into doubt: each fact checked so
+  far has brought some others, on average, and as many are expected to follow each of the rest, and
+  each of those in turn, but no more than are known by now, because waves of deletions die down.
+  Before that, the checked facts say too little: they are the ones with the fewest derivations, and
+  those after them may have many. Whatever is expected, the losses never take more than a full
+  evaluation.
 - **In a relation without recursion**, by the changed premises that are done. Their share of the work
   says what undoing all lost derivations will take, and a full evaluation saves about that much.
 

@@ -2542,6 +2542,38 @@ fn an_update_that_undoes_most_of_a_result_gives_up_early() {
 }
 
 #[test]
+fn facts_with_many_derivations_are_worth_checking() {
+    // Every fact of this closure has up to a hundred derivations. Without a few arcs most of the
+    // facts lose some, and nearly all of them keep others: checking them is much cheaper than
+    // finding all derivations again. The first facts in doubt are single arcs, which do go.
+    let mut g = Graph::directed();
+    let node = |i: usize| format!("n{i:03}");
+    g.add_nodes((0..100).map(node)).unwrap();
+    for i in 0..100 {
+        for j in (i + 1..i + 5).filter(|&j| j < 100) {
+            g.add_edge(&node(i), &node(j), 1).unwrap();
+        }
+    }
+    let base = g.commit("a wide path");
+    let d = dynamic(
+        &base,
+        "tc(X, Y) :- edge(X, Y). tc(X, Z) :- tc(X, Y), tc(Y, Z).",
+    );
+    let edges = base.edges();
+    for (cuts, seed) in [(3, 1), (8, 2), (32, 1), (32, 3), (32, 4), (32, 5)] {
+        let (mut w, mut rng) = (base.branch(), Rng(seed));
+        for _ in 0..cuts {
+            let (u, v, _) = &edges[rng.below(edges.len())];
+            let _ = w.remove_edge(u, v);
+        }
+        let (next, fresh) = moved(&d, &w.commit("some arcs less"));
+        let (s, what) = (next.stats(), format!("{cuts} cuts, seed {seed}"));
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{what}: {s:?}");
+        assert!(3 * s.work < 2 * fresh.stats().work, "{what}: {s:?}");
+    }
+}
+
+#[test]
 fn an_update_gives_up_on_a_join_that_loses_most_derivations_not_on_one_that_gains_them() {
     // A complete graph on 40 nodes without the arcs between nodes of the same parity has a quarter
     // of its paths of two arcs.

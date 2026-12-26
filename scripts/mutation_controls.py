@@ -959,9 +959,17 @@ MUTATIONS = [
     Mutation(
         "a Datalog update goes on however much of a recursive relation it undoes",
         DATALOG_FORECAST,
-        "        if rest > left || spent > self.forecast.after(0, 0) {",
+        "        if rest > left || spent > whole {",
         "        if false && rest > left {",
         "an_update_that_undoes_most_of_a_result_gives_up_early",
+        target="datalog",
+    ),
+    Mutation(
+        "a Datalog update judges a wave of deletions by the first facts in it",
+        DATALOG_FORECAST,
+        "        let more = if spent < whole / EVIDENCE {",
+        "        let more = if false {",
+        "facts_with_many_derivations_are_worth_checking",
         target="datalog",
     ),
     Mutation(

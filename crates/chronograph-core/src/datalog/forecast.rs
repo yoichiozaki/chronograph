@@ -18,10 +18,15 @@ const WRITTEN: u64 = 4;
 const DELETED: u64 = 28;
 /// The cost of a changed snapshot fact: finding the change and applying it.
 const CHANGED: u64 = 20;
-/// The cost of checking a fact in doubt before any was, in costs of a fact in a full evaluation: what
-/// `SAMPLE` facts are supposed to have cost counts with what the checked ones did.
-const DOUBTED: u64 = 8;
+/// What a fact in doubt is supposed to cost before any was checked: a deletion and a little reading,
+/// as in a plain closure. `SAMPLE` facts at this cost count with those that were checked. What a fact
+/// costs in a full evaluation says nothing here: it may have a hundred derivations, of which a check
+/// needs one.
+const DOUBTED: u64 = DELETED + 8;
 const SAMPLE: u64 = 64;
+/// The facts that are not in doubt yet are expected once the losses have cost one part in `EVIDENCE` of
+/// a full evaluation.
+const EVIDENCE: u64 = 16;
 /// The least cost of a full evaluation: no update gives up for less, however small the version is.
 const FLOOR: u64 = 4096;
 
@@ -152,24 +157,28 @@ impl Deletions {
         // Most of this work is reading along a relation, which takes half as long as the average unit
         // of a full evaluation.
         let spent = (c.work - self.before.work) / 2 + DELETED * deleted;
+        let whole = self.forecast.after(0, 0);
         let known = checked + doubted;
         let seen = checked + SAMPLE;
         // Each fact checked has put `brought / seen` others in doubt. If that goes on, as many follow
         // each of the rest, and as many again each of those. It dies down with the ranks, though: in
-        // the end there are rarely more than twice as many as are known now.
+        // the end there are rarely more than twice as many as are known now. And the first facts tell
+        // little. They have the lowest ranks and few derivations, so that most of them go, while
+        // those after them may have many and stay.
         let brought = known - self.first;
-        let more = if brought < seen {
+        let more = if spent < whole / EVIDENCE {
+            0
+        } else if brought < seen {
             mul_div(doubted, brought, seen - brought)
         } else {
             u64::MAX
         };
         let all = known + more.min(known).min(self.facts.saturating_sub(known));
         // The rest costs what the others did on average, and is deleted like them.
-        let supposed = DOUBTED * self.forecast.full.cost(SAMPLE);
-        let rest = mul_div(spent + supposed, all - checked, seen);
+        let rest = mul_div(spent + DOUBTED * SAMPLE, all - checked, seen);
         let left = self.forecast.after(mul_div(all, deleted + SAMPLE, seen), 0);
         // Whatever is expected, no more than the cost of a full evaluation is spent on losses.
-        if rest > left || spent > self.forecast.after(0, 0) {
+        if rest > left || spent > whole {
             return Err(Stop::Rebuild(format!(
                 "deleting facts of a recursive relation is expected to cost more than a full \
                  evaluation ({known} of its {} facts have lost a derivation so far)",
