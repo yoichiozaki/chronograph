@@ -140,13 +140,11 @@ Versioned knowledge graphs, live queries and exact optimization
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
-  others with reasons; a reference interpreter on map models checks random statements.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
-  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
-  others with reasons; a scenario that expects an error passes only with that error, in the phase
-  the TCK names. A reference interpreter on map models checks random statements.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
+  `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
+  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
+  random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -273,7 +271,6 @@ Versioned knowledge graphs, live queries and exact optimization
   triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
   constructs of its profile. The results equal a validation of the materialized snapshot, which is not
   made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
-  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
