@@ -195,6 +195,16 @@ def _read(source: Source, format: str | None) -> tuple[str | bytes | bytearray |
     return source, format
 
 
+def _no_document(format: str | None, base: str | None) -> None:
+    if format is not None or base is not None:
+        raise InvalidValueError("format and base are for documents, and a snapshot is given")
+
+
+def _check_graph(graph: str | None) -> None:
+    if graph is not None and term(graph).kind not in ("iri", "blank"):
+        raise InvalidValueError(f"a graph name must be an IRI or a blank node, not {graph!r}")
+
+
 def parse(
     source: Source,
     format: Format | str | None = None,
@@ -300,8 +310,9 @@ def canonicalize(
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
     (default ``1_000_000 + 1_000`` per blank node) and :class:`~chronograph.LimitExceededError`
-    says when it is exceeded. Other arguments as for :func:`parse`."""
+    says when it is exceeded. ``format`` and ``base`` are for documents, as for :func:`parse`."""
     if isinstance(source, Snapshot):
+        _no_document(format, base)
         return _rdf_canonicalize(source, None, None, hash, work_limit)
     data, fmt = _read(source, format)
     return _rdf_canonicalize(data, fmt, base, hash, work_limit)
@@ -316,7 +327,9 @@ def quads(snapshot: Snapshot) -> list[Quad]:
 
 def triples(snapshot: Snapshot, graph: str | None = None) -> list[Triple]:
     """The triples of the default graph, or of the named graph with node ID ``graph``, sorted
-    like :func:`quads`."""
+    like :func:`quads`. :class:`~chronograph.InvalidValueError` for a ``graph`` that cannot name
+    one: it must be an IRI or a blank node."""
+    _check_graph(graph)
     return [Triple(s, p, o) for s, p, o, g in _rdf_quads(snapshot) if g == graph]
 
 
@@ -330,11 +343,8 @@ def edge_key(predicate: str, graph: str | None = None) -> str:
     graph, or in the named graph with node ID ``graph``. For example
     ``snapshot.parallel_edge(s, o, rdf.edge_key(p))[1]`` are the triple's annotations."""
     iri(predicate)
-    if graph is None:
-        return predicate
-    if term(graph).kind not in ("iri", "blank"):
-        raise InvalidValueError(f"a graph name must be an IRI or a blank node, not {graph!r}")
-    return f"{predicate} {graph}"
+    _check_graph(graph)
+    return predicate if graph is None else f"{predicate} {graph}"
 
 
 def term(node_id: str) -> Term:
@@ -363,7 +373,15 @@ def _integer_text(value: int) -> str:
     """The decimal digits of an ``int`` of any size (also of a subclass with its own ``str``)."""
     if value.bit_length() <= 2048:
         return int.__repr__(value)
-    return format(decimal.Decimal(value), "f")
+    # Halves of the digits, then halves of those, down to groups of 600 of them.
+    parts = [abs(int(value))]
+    bases = [10**600]
+    while bases[-1] <= parts[0]:
+        bases.append(bases[-1] ** 2)
+    for base in reversed(bases):
+        parts = [half for part in parts for half in divmod(part, base)]
+    digits = "".join(int.__repr__(part).rjust(600, "0") for part in parts).lstrip("0")
+    return "-" + digits if value < 0 else digits
 
 
 def _integer(text: str) -> int:

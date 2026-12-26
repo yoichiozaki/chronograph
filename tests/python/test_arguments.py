@@ -252,11 +252,14 @@ class Arguments(unittest.TestCase):
         """The call with the required arguments, one of which (or an optional one) has ``value``."""
         positional: list[Any] = []
         keywords: dict[str, Any] = {}
+        source: object = None
         for p in call.parameters:
-            # Text needs a format, although a path does not.
-            if p is not replaced and not p.required and not (call.module == "rdf" and p.name == "format"):
+            # Text needs a format, although a path does not and a snapshot takes none.
+            formatted = call.module == "rdf" and p.name == "format" and type(source) is not cg.Snapshot
+            if p is not replaced and not p.required and not formatted:
                 continue
             chosen = value if p is replaced else self.argument(p)
+            source = chosen if p.name == "source" else source
             if p.kind != "keyword" and p.required:
                 positional.append(chosen)
             else:

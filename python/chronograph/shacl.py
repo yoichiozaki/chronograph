@@ -28,7 +28,7 @@ import os
 from typing import Literal, NamedTuple, NoReturn, TypedDict
 
 from chronograph._native import Snapshot, _shacl_shapes, _shacl_validator, _ShaclShapes, _ShaclValidator
-from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _read, _selection
+from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _no_document, _read, _selection
 
 __all__ = [
     "INFO",
@@ -94,7 +94,8 @@ class ShaclStats(TypedDict):
 class Shapes:
     """A compiled shapes graph: the default graph of a snapshot that holds RDF, or of a document
     (text, UTF-8 bytes or a path, read like :func:`chronograph.rdf.parse`; ``format`` defaults
-    to Turtle except for paths, whose extension names it). ``graph`` selects a named graph by its
+    to Turtle except for paths, whose extension names it; a snapshot takes neither ``format`` nor
+    ``base``). ``graph`` selects a named graph by its
     node ID, or several graphs that are read as one (``None`` for the default graph). Shapes are
     immutable and can be shared by any number of validators.
 
@@ -117,6 +118,7 @@ class Shapes:
     ) -> None:
         graphs = _graph_names(graph)
         if isinstance(source, Snapshot):
+            _no_document(format, base)
             self._native = _shacl_shapes(source, None, None, graphs)
             return
         if format is None and not isinstance(source, os.PathLike):

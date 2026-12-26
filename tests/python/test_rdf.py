@@ -366,6 +366,19 @@ class Mapping(unittest.TestCase):
         self.assertEqual(len(rdf.canonicalize(a, "nt", hash="sha384").splitlines()), 2)
         with self.assertRaisesRegex(cg.InvalidValueError, "hash"):
             rdf.canonicalize(a, "nt", hash="md5")  # type: ignore[arg-type]
+        # A snapshot has no format to read it in and no IRIs to resolve.
+        for options in ({"format": "nt"}, {"base": EX}):
+            with self.assertRaisesRegex(cg.InvalidValueError, "for documents, and a snapshot is given"):
+                rdf.canonicalize(rdf.parse(b, "nt"), **options)  # type: ignore[arg-type]
+
+    def test_triples_reads_only_what_can_be_a_graph(self) -> None:
+        s = rdf.parse(f"<{EX}a> <{EX}p> <{EX}b> <{EX}g> .\n<{EX}a> <{EX}p> <{EX}c> _:g .\n", "nquads")
+        self.assertEqual([t.object for t in rdf.triples(s, EX + "g")], [EX + "b"])
+        self.assertEqual([t.object for t in rdf.triples(s, next(g for g in rdf.graphs(s) if g[0] == "_"))], [EX + "c"])
+        self.assertEqual((rdf.triples(s), rdf.triples(s, EX + "absent")), ([], []))
+        for wrong in ("g", "", f'"{EX}g"', EX + "g ", rdf.triple_term(EX + "a", EX + "p", EX + "b")):
+            with self.subTest(wrong), self.assertRaises(cg.InvalidValueError):
+                rdf.triples(s, wrong)
 
 
 class Terms(unittest.TestCase):

@@ -293,6 +293,9 @@ class ShaclApiTests(unittest.TestCase):
         text = PREFIXES + "ex:A sh:targetNode ex:x ; sh:nodeKind sh:IRI ."
         from_snapshot = shacl.Shapes(rdf.parse(text, "turtle"))
         self.assertEqual(from_snapshot.targeted_shapes, [EX + "A"])
+        for options in ({"format": "turtle"}, {"base": EX}):
+            with self.assertRaisesRegex(cg.InvalidValueError, "for documents, and a snapshot is given"):
+                shacl.Shapes(rdf.parse(text, "turtle"), **options)
         self.assertEqual(shacl.Shapes(text.encode()).targeted_shapes, [EX + "A"])
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "shapes.ttl"
