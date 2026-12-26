@@ -157,13 +157,13 @@ skip that this table does not give for the interpreter.
 | | CPython 3.11, 3.12, 3.14, 3.15 | CPython 3.13 | CPython 3.14t, 3.15t |
 |---|---|---|---|
 | NetworkX, rdflib, owlrl, pyshacl | required | required | required |
-| NumPy (values that `from_networkx` converts), SciPy (HiGHS, for the exact solvers) | skipped: `numpy is not installed`, `scipy is not installed` | required | skipped: `numpy is not installed`, `scipy is not installed` |
+| NumPy (values that `from_networkx` converts), SciPy (HiGHS, for the exact solvers), PyArrow, Polars and pandas (tables for `from_arrow` and `to_arrow`) | skipped: `numpy is not installed`, `scipy is not installed`, `pyarrow is not installed`, `polars is not installed`, `pandas is not installed` | required | skipped: `numpy is not installed`, `scipy is not installed`, `pyarrow is not installed`, `polars is not installed`, `pandas is not installed` |
 | an import leaves the GIL disabled (`test_threads.py`) | skipped: `free-threaded CPython only` | skipped: `free-threaded CPython only` | runs |
 | a membership check of a repository releases the GIL (`test_repository.py`) | runs | runs | skipped: `no GIL to release` |
 
-So one version runs every comparison, and the others show that the package needs neither NumPy nor
-SciPy. The coverage step of the full profile runs the suite on the interpreter that runs the script, and
-lets it skip what needs NumPy and SciPy on every version.
+So one version runs every comparison, and the others show that the package needs none of the packages
+in the second row. The coverage step of the full profile runs the suite on the interpreter that runs the
+script, and lets it skip what needs them on every version.
 
 ## Test inventory
 

@@ -276,6 +276,7 @@ def collect() -> list[Module]:
             "_types.py",
             "_errors.py",
             "_analytics.py",
+            "_arrow.py",
             "_execute.py",
             "_interop.py",
             "_query.py",

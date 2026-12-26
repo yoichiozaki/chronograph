@@ -66,11 +66,15 @@ __all__ = [
     "StrongComponents",
     "Transaction",
     "Triangles",
+    "_ArrowColumn",
     "_Reasoner",
     "_ShaclShapes",
     "_ShaclValidator",
     "_StandingQuery",
     "__version__",
+    "_arrow_add_edges",
+    "_arrow_add_nodes",
+    "_arrow_tables",
     "_exact_arithmetic",
     "_execute",
     "_float_from_bits",
@@ -1187,6 +1191,36 @@ def _query(
 def _execute(
     graph: Graph, text: str, params: Mapping[str, AttrInput | None] | None = None
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
+
+# Arrow tables (wrapped by chronograph.from_arrow and chronograph.to_arrow).
+
+@final
+class _ArrowColumn:
+    """The rows of an Arrow array, copied out of its buffers."""
+
+    def __new__(
+        cls,
+        kind: str,
+        length: int,
+        first: int,
+        buffers: Sequence[Buffer | None],
+        children: Sequence[_ArrowColumn] = ...,
+        names: Sequence[str] = ...,
+        number: int = 0,
+    ) -> Self: ...
+
+# The number of rows and the columns, None for one that the table lacks.
+_ArrowRows = tuple[int, Sequence[_ArrowColumn | None]]
+# Kind, length, number of nulls, buffers and children with their names.
+_ArrowArray = tuple[str, int, int, list[bytes | None], list[tuple[str, "_ArrowArray"]]]
+
+def _arrow_add_nodes(graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows]) -> None: ...
+def _arrow_add_edges(
+    graph: Graph, first: int, names: Sequence[str | None], parts: Sequence[_ArrowRows], default_weight: int
+) -> None: ...
+def _arrow_tables(
+    snapshot: Snapshot, names: tuple[str, str, str, str | None, str], limit: int
+) -> tuple[list[tuple[str, list[_ArrowArray]]], list[tuple[str, list[_ArrowArray]]]]: ...
 
 # Standing queries (wrapped by chronograph.StandingQuery).
 

@@ -1656,7 +1656,7 @@ impl Graph {
         let items: Vec<(S, S, K, Value)> = items.into_iter().collect();
         let mut plan = AttrPlan::new(items.len());
         // The attributes of one edge usually follow each other.
-        let mut last: Option<((&str, &str), (Handle, Handle))> = None;
+        let mut last = None;
         let checked = items.iter().try_for_each(|(u, v, key, value)| {
             let ends = (u.as_ref(), v.as_ref());
             let edge = match last {

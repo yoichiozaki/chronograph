@@ -20,6 +20,7 @@ use pyo3::types::{
 
 mod algorithms;
 mod arg;
+mod arrow;
 mod attrs;
 mod datalog;
 mod dominators;
@@ -3314,6 +3315,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(triangles, m)?)?;
     m.add_function(wrap_pyfunction!(core_numbers, m)?)?;
     m.add_function(wrap_pyfunction!(max_flow, m)?)?;
+    arrow::register(m)?;
     algorithms::register(m)?;
     lp::register(m)?;
     rdf::register(m)?;

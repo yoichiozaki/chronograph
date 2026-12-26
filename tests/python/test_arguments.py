@@ -31,6 +31,10 @@ try:
     import networkx as nx
 except ImportError:  # pragma: no cover - depends on the environment
     nx = None
+try:
+    import pyarrow as pa
+except ImportError:  # pragma: no cover - depends on the environment
+    pa = None
 
 PAGES = generator().collect()
 """The public names of every module, with their signatures."""
@@ -86,10 +90,12 @@ def module(name: str) -> ModuleType:
 
 
 def calls() -> Iterator[Call]:
-    """Every public function, constructor and method, once per overload."""
+    """Every public function, constructor and method, once per overload, if what it needs is installed."""
     for page in PAGES:
         prefix = "" if page.name == "chronograph" else f"{page.name}."
         for entry in page.entries:
+            if pa is None and entry.name in ("from_arrow", "to_arrow"):
+                continue
             shown = getattr(module(page.name), entry.name)
             # Dataclasses keep what they are given, and the constructors of the classes that wrap
             # a native object are for the package only.
@@ -238,7 +244,7 @@ class Arguments(unittest.TestCase):
             for i, item in enumerate(items) if leaf else ():
                 for bad in self.values(item, leaf, wrong):
                     yield tuple(bad if i == j else self.make(other) for j, other in enumerate(items))
-        elif ast.unparse(node) == "list[str | int]":
+        elif ast.unparse(node) in ("list[str | int]", "list[str | int | Mapping[str, AttrInput] | None]"):
             return  # an edge as a list, which a tuple stands for as well
         elif name in ("Iterable", "Sequence", "list", "tuple", "Iterator"):
             yield from ([item] for item in self.values(items[0], leaf, wrong))
@@ -471,6 +477,7 @@ SIMPLE: dict[str, Any] = {
     "bytes": b"a",
     "object": "a",
     "Any": "a",
+    "ArrowStream": pa and pa.table({"source": ["a"], "target": ["b"], "id": ["a"]}),
     "Hashable": "a",
     "Decimal": decimal.Decimal(1),
     "date": datetime.date(2026, 1, 1),

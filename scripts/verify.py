@@ -52,9 +52,10 @@ EVIDENCE_ROOT = ROOT / "build" / "evidence"
 PINNED_RUST = "1.100.1"
 # Tested CPython versions: GIL-enabled 3.11-3.15 and the free-threaded builds 3.14t and 3.15t.
 PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
-# The version whose installed-wheel tests require NumPy and SciPy (requirements-test.txt installs them
+# The version whose installed-wheel tests require these packages (requirements-test.txt installs them
 # there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
+ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas")
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
 # Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
 # every other file of the repository, so that a new input cannot be forgotten here.
@@ -1142,11 +1143,11 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
 
 
 def python_suite_skips(py: Path, *, numpy: bool = False) -> frozenset[str]:
-    """Skip reasons the Python suite may report under interpreter `py`: a missing NumPy or SciPy
-    (unless ``numpy`` requires both), the GIL checks of test_threads.py, which run only on
-    free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
+    """Skip reasons the Python suite may report under interpreter `py`: a missing package of
+    ONE_PYTHON (unless ``numpy`` requires them), the GIL checks of test_threads.py, which run only
+    on free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
     observe there."""
-    allowed = set() if numpy else {"numpy is not installed", "scipy is not installed"}
+    allowed = set() if numpy else {f"{package.lower()} is not installed" for package in ONE_PYTHON}
     allowed.add("no GIL to release" if free_threaded(py) else "free-threaded CPython only")
     return frozenset(allowed)
 
@@ -1242,14 +1243,15 @@ def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bo
 def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
     """Runs every tests/python module against the installed package; NetworkX must be present
     (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
-    with ``numpy`` NumPy and SciPy too (CHRONOGRAPH_REQUIRE_NUMPY=1, CHRONOGRAPH_REQUIRE_SCIPY=1).
+    with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY, _SCIPY and _ARROW).
     Verbose output names every skip, so that only the known platform skips can pass. A suite that
     hangs fails after 30 minutes instead of blocking the run."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_SCIPY"] = "1"
-    required = ", NumPy, SciPy required" if numpy else ""
+        env["CHRONOGRAPH_REQUIRE_ARROW"] = "1"
+    required = f", {', '.join(ONE_PYTHON)} required" if numpy else ""
     r.run(
         f"{label}Python test suite (installed wheel, -I, unittest discover{required})",
         [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],

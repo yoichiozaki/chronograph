@@ -164,7 +164,9 @@ class TestRequirements(unittest.TestCase):
             minor = int(version.removesuffix("t").split(".")[1])
             installed = {name for name, test, bound in pins if test is None or holds[test](minor, int(bound))}
             for row in self.rows:
-                for package in re.findall(r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy)\b", row[0]):
+                for package in re.findall(
+                    r"\b(NetworkX|rdflib|owlrl|pyshacl|NumPy|SciPy|PyArrow|Polars|pandas)\b", row[0]
+                ):
                     with self.subTest(version, package=package):
                         self.assertEqual(row[column] == "required", package.lower() in installed)
             skips = {reason for row in self.rows for reason in re.findall(r"`([^`]+)`", row[column])}
