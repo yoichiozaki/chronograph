@@ -1,6 +1,6 @@
-//! The standing matcher: finds the matches of a stage (see [`super::shape`]) with their keys, either
-//! all that go on from a row (a build, and the rows that the stage before gained or lost) or
-//! those that involve a changed element (an update), and checks every candidate exactly as the
+//! The standing matcher: finds the matches of a stage (see [`super::shape`]) with their keys,
+//! either all that go on from a row (a build, and the rows that the stage before gained or lost)
+//! or those that involve a changed element (an update), and checks every candidate exactly as the
 //! query's own matcher does, in the same order.
 //!
 //! **Delta queries.** A match whose elements did not change between two versions exists in
@@ -26,9 +26,9 @@
 //! * What the search back from the seed does not fix (an `UNWIND`, clauses that the seed is not
 //!   connected to) is free in the forced run, but takes only what did not change.
 //! * An **`OPTIONAL MATCH`** without a match goes on with a row of nulls. Its steps are seeds like
-//!   any other. Besides, a prefix goes from a match to the row of nulls or back if the clause matched
-//!   something that changed after it, and nothing that did not: the prefixes with changed matches
-//!   are noted, and tested once both versions are searched.
+//!   any other. Besides, a prefix goes from a match to the row of nulls or back if the clause
+//!   matched something that changed after it, and nothing that did not: the prefixes with changed
+//!   matches are noted, and tested once both versions are searched.
 //! * A **later stage** goes on from the rows of the one before. Those that this gained or lost are
 //!   run through the stage as a whole. The other ones hold only unchanged elements, and a search
 //!   back that ends at one of their columns finds the rows by an index of the nodes there.

@@ -142,9 +142,9 @@ pub struct StandingStats {
     /// Work units: candidate nodes and edges the matcher examined (and seeds), in the update
     /// and in the evaluation of a build or rebuild.
     pub work: u64,
-    /// Nodes of the persistent result (rows, groups and members of every stage) an update copied from the
-    /// previous version or allocated; every other node is shared with it. 0 for builds and
-    /// rebuilds.
+    /// Nodes of the persistent result (rows, groups and members of every stage) an update copied
+    /// from the previous version or allocated; every other node is shared with it. 0 for builds
+    /// and rebuilds.
     pub copied_blocks: u64,
 }
 
