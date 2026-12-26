@@ -97,6 +97,8 @@ pub(crate) struct Reads {
 }
 
 impl Reads {
+    /// What a statement reads, also outside of what standing queries maintain: every part of a
+    /// `UNION`, every clause and every subquery.
     pub(crate) fn of(stmt: &Statement) -> Reads {
         let mut r = Reads {
             node_keys: Keys::Some(BTreeSet::new()),
@@ -104,7 +106,8 @@ impl Reads {
             weights: false,
             degrees: false,
         };
-        for clause in &stmt.parts[0].clauses {
+        let queries = stmt.parts.iter().chain(&stmt.subqueries);
+        for clause in queries.flat_map(|q| &q.clauses) {
             match &clause.kind {
                 ClauseKind::Match {
                     patterns, filter, ..
@@ -135,12 +138,16 @@ impl Reads {
                         r.expr(f);
                     }
                 }
-                ClauseKind::Return(p) => {
+                ClauseKind::Unwind { expr, .. } => r.expr(expr),
+                ClauseKind::With(p) | ClauseKind::Return(p) => {
                     for (e, _) in &p.items {
                         r.expr(e);
                     }
                     for (e, _) in &p.order {
                         r.expr(e);
+                    }
+                    if let Some(f) = &p.filter {
+                        r.expr(f);
                     }
                 }
                 _ => {}

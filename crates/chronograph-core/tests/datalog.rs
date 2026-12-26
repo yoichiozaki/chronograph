@@ -426,6 +426,30 @@ fn oracle(p: &Prog, s: &Snapshot) -> Db {
     db
 }
 
+/// How many facts of the snapshot relations the program reads differ between two versions.
+fn changed_inputs(p: &Prog, old: &Db, new: &Db) -> u64 {
+    fn reads(body: &[L], out: &mut BTreeSet<String>) {
+        for lit in body {
+            match lit {
+                L::Pos(r, args) | L::Neg(r, args) => {
+                    out.insert(key(r, args.len()));
+                }
+                L::Agg(_, _, _, inner) => reads(inner, out),
+                L::Cmp(..) => {}
+            }
+        }
+    }
+    let mut relations = BTreeSet::new();
+    p.clauses
+        .iter()
+        .for_each(|c| reads(&c.body, &mut relations));
+    let facts = |db: &Db, r: &String| db.get(r).cloned().unwrap_or_default();
+    relations
+        .iter()
+        .map(|r| facts(old, r).symmetric_difference(&facts(new, r)).count() as u64)
+        .sum()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Random programs.
 
@@ -1120,18 +1144,25 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 let s = ws.commit("step");
                 let fresh = build(&s, UpdatePolicy::Dynamic)?;
                 let db = check(&s, &fresh, "fresh evaluation")?;
-                let (_, pd, pc) = &versions[current];
+                let (parent, pd, pc) = &versions[current];
                 let d = pd.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let c = pc.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let jump = root_dynamic.at(&s).map_err(|e| ctx(&e.to_string()))?;
-                for (label, idx) in [
-                    ("dynamic update", &d),
-                    ("conservative update", &c),
-                    ("jump from the root", &jump),
+                let inputs = snapshot_db(&s);
+                for (label, from, idx) in [
+                    ("dynamic update", parent, &d),
+                    ("conservative update", parent, &c),
+                    ("jump from the root", &root, &jump),
                 ] {
                     check(&s, idx, label)?;
                     if idx.mode() == UpdateMode::Rebuild && idx.stats().reason.is_none() {
                         return Err(ctx(&format!("{label}: a rebuild without a reason")));
+                    }
+                    let want = changed_inputs(&p, &snapshot_db(from), &inputs);
+                    let got = idx.stats().changed_facts;
+                    if got != want {
+                        let what = format!("{label}: {got} changed facts instead of {want}");
+                        return Err(ctx(&what));
                     }
                 }
                 check_explanations(&d, &p, &db, &mut rng).map_err(|e| ctx(&e))?;

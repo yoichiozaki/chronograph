@@ -229,7 +229,7 @@ abandoned update, both):
 |---|---|
 | `mode`, `reason` | `"build"`, `"incremental"` or `"rebuild"`; the rebuild reason or `None` |
 | `version_steps` | commits between the previous version and the target (0 for a build) |
-| `changed_facts` | snapshot facts of the relations the program reads inserted or deleted by those commits |
+| `changed_facts` | snapshot facts of the relations the program reads that differ between the two versions, also when the index rebuilds (0 for a build) |
 | `inserted_facts`, `deleted_facts` | derived facts added and removed (every derived fact for a build) |
 | `overdeleted_facts`, `rederived_facts` | recursive facts deleted because no derivation from lower ranks was left, and those of them put back by rederivation |
 | `derivations` | rule instances (matches of a rule body) enumerated |

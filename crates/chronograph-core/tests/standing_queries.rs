@@ -580,6 +580,12 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 let d = step(pd);
                 let c = step(pc);
                 let jump = step(&root_dynamic);
+                if let (Ok(_), Ok(_), Ok(d), Ok(c)) = (pd, pc, &d, &c) {
+                    let (d, c) = (d.stats(), c.stats());
+                    if (d.changed_nodes, d.changed_edges) != (c.changed_nodes, c.changed_edges) {
+                        return Err(ctx("the policies count different changes"));
+                    }
+                }
                 for (label, idx) in [
                     ("dynamic update", &d),
                     ("conservative update", &c),
@@ -876,6 +882,54 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
         let why = next.stats().reason.clone().unwrap();
         assert!(why.contains(construct), "{text}: {why}");
         assert_fresh(&next);
+    }
+}
+
+/// What the commits changed is counted whether an update is maintained, refused by the policy or
+/// never tried, as far as the query reads it (in any of its clauses and subqueries).
+#[test]
+fn changes_are_counted_however_the_result_is_obtained() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    let base = g.commit("");
+    g.set_node_attr("a", "k", 1).unwrap();
+    g.set_node_attr("b", "unread", 1).unwrap();
+    g.set_weight("a", "b", 2).unwrap();
+    g.remove_edge("b", "c").unwrap();
+    let changed = g.commit("");
+    // Two commits whose changes cancel out.
+    let mut back = base.branch();
+    back.remove_edge("b", "c").unwrap();
+    back.commit("");
+    back.add_edge("b", "c", 1).unwrap();
+    let back = back.commit("");
+    for (text, nodes) in [
+        ("MATCH (x)-->(y) RETURN x, y", 0),
+        ("MATCH (x) RETURN x.k", 1),
+        ("MATCH (x) OPTIONAL MATCH (x)-->(y) RETURN x, y", 0),
+        ("MATCH (x) WITH x WHERE x.k IS NULL RETURN x", 1),
+        ("MATCH (x) WITH x.k AS k RETURN k", 1),
+        ("MATCH (x) UNWIND [x.k] AS k RETURN k", 1),
+        (
+            "MATCH (x) RETURN x UNION MATCH (x) WHERE x.k = 1 RETURN x",
+            1,
+        ),
+        (
+            "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE x.k = 1 } RETURN x",
+            1,
+        ),
+    ] {
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let sq = standing(&base, text, policy);
+            for (target, want) in [(&changed, (nodes, 1)), (&back, (0, 0))] {
+                let moved = sq.at(target).unwrap();
+                assert_fresh(&moved);
+                let st = moved.stats();
+                let got = (st.changed_nodes, st.changed_edges);
+                assert_eq!(got, want, "{text}, {policy:?}: {:?}", st.mode);
+            }
+        }
     }
 }
 

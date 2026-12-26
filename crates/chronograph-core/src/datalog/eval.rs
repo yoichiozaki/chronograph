@@ -162,7 +162,6 @@ pub(crate) struct Counters {
     pub(crate) deleted: u64,
     pub(crate) overdeleted: u64,
     pub(crate) rederived: u64,
-    pub(crate) changed_facts: u64,
     pub(crate) copies: u64,
 }
 
@@ -1047,7 +1046,6 @@ pub(crate) fn update(
             .is_some()
         {
             chg[r].push((ids, -1));
-            env.c.changed_facts += 1;
         }
     }
     for (b, terms) in inserted {
@@ -1062,7 +1060,6 @@ pub(crate) fn update(
             .is_none()
         {
             chg[r].push((ids, 1));
-            env.c.changed_facts += 1;
         }
     }
     let mut done = 0u64;

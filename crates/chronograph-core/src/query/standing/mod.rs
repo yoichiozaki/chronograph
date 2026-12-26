@@ -559,8 +559,12 @@ impl StandingQuery {
                 from: me.version_id().to_string(),
                 to: target.version_id().to_string(),
             })?;
+        let query = &inner.query;
+        let changed = changed(me, target, &path, &query.reads);
         let mut stats = StandingStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
+        stats.changed_nodes = changed.nodes.len() as u64;
+        stats.changed_edges = changed.edges.len() as u64;
         let body = match &inner.data {
             Data::Recomputed { reason, .. } => {
                 let reason = format!("the previous version was evaluated from scratch: {reason}");
@@ -568,15 +572,11 @@ impl StandingQuery {
             }
             Data::Maintained(body) => body,
         };
-        let query = &inner.query;
         if inner.policy == UpdatePolicy::Conservative
             && let Some(reason) = first_removal(&path, &target.names(), &query.reads)
         {
             return self.rebuild(target, stats, reason);
         }
-        let changed = changed(me, target, &path, &query.reads);
-        stats.changed_nodes = changed.nodes.len() as u64;
-        stats.changed_edges = changed.edges.len() as u64;
         let budget = inner.fresh_work.max(MIN_BUDGET);
         match self.update(body, target, &changed, budget, &mut stats) {
             Ok(next) => Ok(next),

@@ -661,13 +661,13 @@ impl Validator {
         let graph = inner.graph.as_deref();
         let mut stats = ShaclStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
+        let changes = changed_triples(me, target, &path, graph);
+        stats.changed_triples = changes.len() as u64;
         if inner.policy == UpdatePolicy::Conservative
             && let Some(reason) = first_removal(c, target, &path, graph)
         {
             return self.rebuild(target, stats, reason);
         }
-        let changes = changed_triples(me, target, &path, graph);
-        stats.changed_triples = changes.len() as u64;
         let mut old = Eval::new(c, Data::new(me, graph));
         let mut new = Eval::new(c, Data::new(target, graph));
         if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {

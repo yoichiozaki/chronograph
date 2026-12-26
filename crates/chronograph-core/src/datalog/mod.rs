@@ -169,7 +169,8 @@ pub struct DatalogStats {
     pub reason: Option<String>,
     /// Commits between the previous index version and the target (0 for a build).
     pub version_steps: u64,
-    /// Snapshot facts (of the relations the program reads) inserted or deleted by the commits.
+    /// Snapshot facts of the relations the program reads that differ between the previous
+    /// version and the target, whether the index was updated or rebuilt (0 for a build).
     pub changed_facts: u64,
     /// Derived facts added: every derived fact for a build or rebuild.
     pub inserted_facts: u64,
@@ -212,7 +213,6 @@ impl DatalogStats {
     }
 
     fn add(&mut self, c: &Counters) {
-        self.changed_facts += c.changed_facts;
         self.inserted_facts += c.inserted;
         self.deleted_facts += c.deleted;
         self.overdeleted_facts += c.overdeleted;
@@ -394,6 +394,8 @@ impl Datalog {
         let mut stats = DatalogStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let used = used(prog);
+        let (deleted, inserted) = edb::changes(me, target, &path, used);
+        stats.changed_facts = (deleted.len() + inserted.len()) as u64;
         if inner.options.policy == UpdatePolicy::Conservative {
             if !prog.monotone {
                 let reason = "the program uses negation or aggregation, which the conservative \
@@ -405,7 +407,6 @@ impl Datalog {
                 return self.rebuild(target, stats, reason);
             }
         }
-        let (deleted, inserted) = edb::changes(me, target, &path, used);
         let budget = (inner.fresh_work / 2).max(MIN_BUDGET);
         let mut c = Counters::default();
         let mut env = Env {

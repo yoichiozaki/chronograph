@@ -178,7 +178,7 @@ add up both.
 | Key | Meaning |
 |---|---|
 | `mode`, `reason`, `version_steps` | As for the other indexes (see [stats](semantics.md#stats)). |
-| `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions. |
+| `changed_nodes`, `changed_edges` | Nodes and edges whose state, as far as the query reads it, differs between the two versions, also when the query is evaluated from scratch. |
 | `seeds` | Seeds the delta queries started from (a changed element at a step that can bind it), in both versions. |
 | `delta_rows` | Matches the delta queries found: lost on the previous version plus gained on the target. |
 | `added_rows`, `removed_rows` | Rows of the change feed from the previous version (of the page, for a paged query); a build counts its rows as added. |
