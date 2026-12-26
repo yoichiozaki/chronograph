@@ -1279,3 +1279,33 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
+88. **What crosses the Python binding is checked, copied and named.** The native classes kept their
+    contracts, but the Python classes, the results and the options that grew around them in 0.5 each
+    broke some: a caller could change a cached result, a truth value decided whether arguments counted,
+    `save(3, path)` wrote a file, and most integers out of range were no `ChronographError`.
+    - **Lists and dicts belong to whoever asked.** Whatever an object of the library returns is new, so
+      no reader can change what the next one sees. A standing query keeps its result only when nothing
+      in it can be changed; the native code knows that when it converts the rows. The price is a copy
+      per access of a property such as `LinearProgramResult.x`, which the documentation says. Results
+      that are plain data (`QueryResult`, `PageRankResult`) are made per call and never kept.
+    - **One reader for numbers** (`arg.rs`), which names the argument. A number that the native type
+      cannot hold is a `LimitExceededError`, also a negative size: the range belongs to the type, while
+      `InvalidValueError` says that a representable value makes no sense. `True` is no number, as it
+      never was a weight. The reader asks whether an int converts, not which exception PyO3 raised:
+      that depends on the ABI of the build, and the free-threaded one differs.
+    - **Types before effects.** Python methods of the same name do not make a snapshot, so `save` and
+      `to_networkx` ask for the class before they touch a file or import NetworkX. `None` alone means
+      that an optional mapping is absent. Items of an iterable are converted before the next is asked
+      for, because a generator may reuse its buffer.
+    - **Annotations hold at run time**, without importing NetworkX: `nx.Graph` in them is a protocol of
+      what `from_networkx` needs.
+    - **Integers have no limit of digits here.** The interpreter's limit is a setting of the process and
+      stays as it is. Long integers go through `Decimal` or in groups of digits, and a `repr` gives the
+      size of a long number.
+    - **The signatures are the tests.** `tests/python/test_arguments.py` calls everything in the API
+      reference with arguments made from the annotations, and then with wrong ones, so that a new
+      function is covered when its stub is written.
+    - Rejected: read-only containers (a list that raises on `append` is no list, and existing code
+      sorts what it gets); copying `PageRankResult.scores` on every access (a loop over the scores would
+      take quadratic time); raising the interpreter's digit limit during a call (it is global to all
+      threads); accepting whatever has the right methods in `save` (an `int` has `to_bytes`).

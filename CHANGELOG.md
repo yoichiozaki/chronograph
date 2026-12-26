@@ -272,9 +272,10 @@ Versioned knowledge graphs, live queries and exact optimization
 ### Fixed
 
 - **Python: results belong to the caller**
-  ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots)). Changing a list or dict in
-  `StandingQuery.result`, in an exact optimization result or in `MergeConflictError.conflicts` no
-  longer changes what the object returns afterwards (#349).
+  ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots);
+  [decision 88](docs/decisions.md)). Changing a list or dict in `StandingQuery.result`, in an exact
+  optimization result or in `MergeConflictError.conflicts` no longer changes what the object returns
+  afterwards (#349).
 - **Python: objects that wrap native ones.** `copy.deepcopy` works for an `ontology.Reasoner` and for
   the results of `linear_program` and `multicommodity_flow`, and like `copy.copy` returns the same
   object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
