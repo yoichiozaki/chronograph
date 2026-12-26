@@ -203,6 +203,17 @@ class Queries(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             sparql.query(s, q, {"n": "not a node id\n"})
 
+    def test_a_parameter_may_have_any_number_of_digits(self) -> None:
+        n = 10**5000  # more digits than Python converts by default
+        s = rdf.parse(f"<{EX}a> <{EX}size> 1{'0' * 5000} . <{EX}b> <{EX}size> -1{'0' * 5000} .", "turtle")
+        for value, who in ((n, "a"), (-n, "b")):
+            for text in (f"SELECT * {{ ?who <{EX}size> ?n }}", f"SELECT * {{ ?who <{EX}size> ?m FILTER(?m = ?n) }}"):
+                with self.subTest(who=who, text=text):
+                    found = sparql.query(s, text, {"n": value})
+                    assert isinstance(found, sparql.Solutions)
+                    self.assertEqual(found.column("who"), [EX + who])
+                    self.assertTrue(rdf.value(found.column("n")[0] or "") == value)
+
     def test_mappings_count_by_their_entries(self) -> None:
         """Only ``None`` means that ``params`` or ``prefixes`` is absent: the truth value of a
         mapping says nothing about its entries."""

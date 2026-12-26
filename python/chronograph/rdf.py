@@ -316,6 +316,31 @@ def blank(label: str) -> str:
     return _rdf_blank(label)
 
 
+# Python refuses to convert an int of many digits from and to a str. The limit, never below 640
+# digits, is a setting of the whole process, so these conversions stay below it.
+
+
+def _integer_text(value: int) -> str:
+    """The decimal digits of an ``int`` of any size (also of a subclass with its own ``str``)."""
+    if value.bit_length() <= 2048:
+        return int.__repr__(value)
+    return format(decimal.Decimal(value), "f")
+
+
+def _integer(text: str) -> int:
+    """The ``int`` with the canonical digits ``text``, of any length: groups of 600 digits, then twice
+    as many at a time, which takes less than quadratic time."""
+    digits = text.removeprefix("-")
+    groups = [int(digits[max(end - 600, 0) : end]) for end in range(len(digits), 0, -600)]
+    base = 10**600
+    while len(groups) > 1:
+        if len(groups) % 2:
+            groups.append(0)
+        groups = [low + high * base for low, high in zip(groups[::2], groups[1::2], strict=True)]
+        base *= base
+    return -groups[0] if text.startswith("-") else groups[0]
+
+
 def literal(
     value: NativeValue,
     datatype: str | None = None,
@@ -337,7 +362,7 @@ def literal(
     if isinstance(value, bool):
         lexical, datatype = ("true" if value else "false"), XSD + "boolean"
     elif isinstance(value, int):
-        lexical, datatype = str(value), XSD + "integer"
+        lexical, datatype = _integer_text(value), XSD + "integer"
     elif isinstance(value, float):
         lexical, datatype = _rdf_double(value), XSD + "double"
     elif isinstance(value, decimal.Decimal):
@@ -422,7 +447,7 @@ def value(node_id: str) -> NativeValue:
     if kind == "boolean":
         return canonical == "true"
     if kind == "integer":
-        return int(canonical)
+        return _integer(canonical)
     if kind == "decimal":
         return decimal.Decimal(canonical)
     if number is not None:

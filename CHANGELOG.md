@@ -271,15 +271,18 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Fixed
 
-- **Python: results belong to the caller** ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots)).
-  Changing a list or dict in `StandingQuery.result`, in an exact optimization result or in
-  `MergeConflictError.conflicts` no longer changes what the object returns afterwards (#349).
+- **Python: results belong to the caller**
+  ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots)). Changing a list or dict in
+  `StandingQuery.result`, in an exact optimization result or in `MergeConflictError.conflicts` no
+  longer changes what the object returns afterwards (#349).
 - **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
   because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
   a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
   `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
   by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).
+- **Python: integers of any size in RDF.** `rdf.literal`, `rdf.value` and SPARQL parameters convert
+  integers of more digits than Python's `int`–`str` conversions allow (4,300 by default) (#314).
 - **Python: exact optimization.** `linear_program` and `multicommodity_flow` convert every
   constraint, bound and commodity before they ask for the next one. A generator that filled one
   list or dict again and again gave the answer to another program (#387).

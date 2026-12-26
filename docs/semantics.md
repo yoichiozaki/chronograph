@@ -57,7 +57,7 @@ Rust equivalents. The error table at the end maps every core error to its Python
 - **Results belong to the caller.** Every list and dict that a method or property of a snapshot,
   index, diff, exact optimization result or error returns is new: changing it never changes the
   object, nor what the next reader gets. (So a property such as `StandingQuery.result` or
-  `LinearProgramResult.x` copies on every access: keep its value in a variable when a loop reads it.)
+  `LinearProgramResult.x` copies on every access: keep its value when a loop reads it.)
   A result that is plain data (a dataclass or named tuple such as `QueryResult`, `PageRankResult`
   or `ontology.Integration`) is made for each call, and the library keeps no reference to it.
 
