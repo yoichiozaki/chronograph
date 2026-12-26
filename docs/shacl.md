@@ -4,8 +4,9 @@
 a [SHACL](https://www.w3.org/TR/shacl/) shapes graph (Shapes Constraint Language, W3C
 Recommendation, 20 July 2017), whose constraints may be
 [SPARQL queries](#constraints-that-are-sparql-queries), and keeps the validation current as the data
-changes: a data-quality gate for versioned knowledge graphs. `shacl.validator(data, shapes, *, policy="conservative",
-graph=None)` returns an immutable `Validator` index. Like the other
+changes: a data-quality gate for versioned knowledge graphs.
+`shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns an immutable `Validator`
+index. Like the other
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies), its
 `at(target)` moves it to a descendant version: only the focus nodes whose results the commits'
 changes can affect are validated again, found by following the shapes' paths backwards from the
@@ -225,18 +226,17 @@ assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] =
   every solution of a `SELECT` query gives one, equal ones too. A solution can say more about its result:
   `?value` is the value (without it that is the focus node for a node shape, and nothing for a property
   shape), `?path` the path if it is an IRI, and `?message` the message. Otherwise the messages are those
-  of the constraint
-  or the validator, else those of the component, else those of the shape. In all of them `{?name}` and
-  `{$name}` stand for the values of the solution and of the parameters. `?failure` with the value true
-  is no result but an error of the validation, `InvalidValueError`.
+  of the constraint or the validator, else those of the component, else those of the shape. In all of
+  them `{?name}` and `{$name}` stand for the values of the solution and of the parameters. `?failure`
+  with the value true is no result but an error of the validation, `InvalidValueError`.
 - **Components.** If a component has one parameter, each value that a shape gives it is a constraint.
   With several parameters a shape has at most one value for each, and all together are one constraint.
   The declaration of a parameter is a property shape, whose constraints (`sh:nodeKind` above) hold for
-  these values. `sh:nodeValidator` and
-  `sh:propertyValidator` have `SELECT` queries for one kind of shape, and `sh:validator` has an `ASK`
-  query for the kind without one. If there are several validators for a kind, the first one by node ID
-  counts; without any the constraint is ignored, as the Recommendation says. A shape needs something
-  that makes it one ([above](#shapes-graphs)); a parameter of a component does not.
+  these values. `sh:nodeValidator` and `sh:propertyValidator` have `SELECT` queries for one kind of
+  shape, and `sh:validator` has an `ASK` query for the kind without one. If there are several
+  validators for a kind, the first one by node ID counts; without any the constraint is ignored, as the
+  Recommendation says. A shape needs something that makes it one ([above](#shapes-graphs)); a parameter
+  of a component does not.
 - **Results depend on the data alone.** `NOW`, `RAND`, `UUID`, `STRUUID` and `BNODE` are errors. Where
   the order of solutions decides about a result (`LIMIT`, `OFFSET`, `SAMPLE`, `GROUP_CONCAT`, sums of
   floating-point numbers), solutions that `ORDER BY` leaves tied are taken in the order of their terms.
@@ -464,12 +464,11 @@ excluded**: `core/complex` 2, `core/misc` 5, `core/node` 32, `core/path` 13, `co
 (`sparql/component` 4, among them a proposed one that no manifest lists, `sparql/node` 4,
 `sparql/pre-binding` 14 and `sparql/property` 1). The other one, `pre-binding/shapesGraph-001`, needs the
 optional variable `$shapesGraph`; it must end in an error, as the Recommendation asks of an
-implementation without it, and does. The numbers are pinned and were counted
-independently with rdflib. Each report graph is compared with the expected one by isomorphism
-after the filtering the suite prescribes, messages included; every test is also validated
-incrementally, from an empty version of the data to the full data and back, and must give the
-same results. These are an unmodified subset of the W3C suite, run for software development: they
-are not a claim of conformance.
+implementation without it, and does. The numbers are pinned and were counted independently with
+rdflib. Each report graph is compared with the expected one by isomorphism after the filtering the
+suite prescribes, messages included; every test is also validated incrementally, from an empty version
+of the data to the full data and back, and must give the same results. These are an unmodified subset
+of the W3C suite, run for software development: they are not a claim of conformance.
 
 [pyshacl](https://github.com/RDFLib/pySHACL) 0.40.2, a pinned test dependency
 (`requirements-test.txt`), is an independent oracle: on 60 random data graphs validated against a
@@ -477,26 +476,26 @@ shapes graph that uses every Core component, the 2,553 results agree as multiset
 path, value, source shape, component, severity), and so does `conforms`. On 40 further graphs and a
 shapes graph with 8 constraints and 3 components that are queries, the 926 results agree as sets
 (pyshacl reports equal solutions once, and leaves out the value where an `ASK` query rejects a value of
-a property shape). The syntax rules have a
-file of shapes graphs of their own, 13 well-formed and 169 not, at least one per rule
-(`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for shapes graphs and
-pyshacl must agree on each, except on the listed rules that the other two do not check. The
-comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it.
+a property shape). The syntax rules have a file of shapes graphs of their own, 13 well-formed and 169
+not, at least one per rule (`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for
+shapes graphs and pyshacl must agree on each, except on the listed rules that the other two do not
+check. The comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it.
 
 The Recommendation defines variables with values by inserting a table of the values into every group of
 the query. Queries here run with one plan for all focus nodes instead, so 400 random queries are
-evaluated both ways for ten nodes each. For recursive shapes there is no oracle to ask (pyshacl gives
-up after three rounds of a shape and takes the rest for valid): 150 random sets of shapes are compared
-with a model of the definition, which starts with all nodes and strikes out what fails until nothing
-does.
+evaluated both ways for ten nodes each. For recursive shapes there is no oracle to ask (pyshacl stops
+after a few rounds of a shape, whatever the nodes, and takes the rest for valid): 150 random sets of
+shapes are compared with a model of the definition, which starts with all nodes and strikes out what
+fails until nothing does.
 
 Randomized version histories are checked against a fresh validation of every version: 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
 from the root of its history; 300 random queries and 210 sets of recursive shapes over 5 to 8 versions
-each; and 144 versions in Python, half of them with queries. [Mutation controls](verification.md#mutation-controls) cover the
-dependency search (inverse steps, nested shapes, queries, recursive shapes), target and class-hierarchy changes, the
-conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified value
-shapes and the regular-expression engine. Selections of graphs are checked against snapshots that
+each; and 294 versions in Python, 72 of them with queries and 150 with recursive shapes.
+[Mutation controls](verification.md#mutation-controls) cover the dependency search (inverse steps,
+nested shapes, queries), recursive shapes, parameters of components, target and class-hierarchy
+changes, the conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified
+value shapes and the regular-expression engine. Selections of graphs are checked against snapshots that
 hold the same triples in their default graph, version by version under both policies.
 The regular-expression engine is also checked against a backtracking reference matcher on random
 patterns and texts.

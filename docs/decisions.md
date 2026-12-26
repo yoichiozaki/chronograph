@@ -1807,6 +1807,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a cycle of shapes is a cycle, which paths with `*` had already.
     - **Oracles.** owlrl knows neither the values of literals nor `"0"^^xsd:double` as a valid literal, so
       a model of the value spaces in Python gives it the triples of table 8, and it derives the rest.
-      pyshacl reports equal solutions of a query once and gives up on recursion after three rounds, so
+      pyshacl reports equal solutions of a query once and stops a recursion after a few rounds, so
       results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
       tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.
