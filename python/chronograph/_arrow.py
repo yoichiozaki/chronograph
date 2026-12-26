@@ -10,7 +10,7 @@ import re
 import sys
 import types
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from chronograph import _interop
@@ -78,6 +78,51 @@ def _distinct(columns: Sequence[tuple[str, str | None]]) -> None:
             raise InvalidValueError(f"{arguments[name]} and {argument} name the same column, {name!r}")
 
 
+def _told_names(data: Any) -> Iterator[str]:
+    """The names of the columns as the maker of a stream itself tells them, and for data frames of Polars
+    and relations of DuckDB also those of the fields within the columns."""
+    for names in (getattr(data, "columns", None), getattr(data, "column_names", None)):
+        if isinstance(names, Iterable) and not isinstance(names, Iterator):
+            yield from (name for name in names if isinstance(name, str))
+    dtypes = getattr(data, "dtypes", None)
+    types = list(dtypes) if isinstance(dtypes, (list, tuple)) else []
+    for type_ in types:  # which grows by the types of the parts
+        parts: Iterable[tuple[str, Any]] = ()
+        if isinstance(fields := getattr(type_, "fields", None), list):  # Polars: a struct
+            parts = [(field.name, field.dtype) for field in fields]
+        elif hasattr(type_, "inner"):  # Polars: a list or an array
+            parts = [("", type_.inner)]
+        elif getattr(type_, "id", None) in ("struct", "list", "array", "map", "union"):  # DuckDB
+            parts = type_.children
+        for name, part in parts:
+            yield name
+            types.append(part)
+
+
+def _reader(pyarrow: Any, title: str, data: Any) -> Any:
+    """The record batch reader of a table. The names in a stream between libraries are C strings, which
+    end at the first NUL. So what PyArrow and pandas made is not read through one, and
+    InvalidValueError is raised where another library tells a name that would be cut."""
+    if isinstance(data, pyarrow.RecordBatchReader):
+        return data
+    frame = getattr(sys.modules.get("pandas"), "DataFrame", None)
+    if isinstance(data, pyarrow.RecordBatch):
+        data = pyarrow.Table.from_batches([data])
+    elif isinstance(data, pyarrow.ChunkedArray) and pyarrow.types.is_struct(data.type):
+        data = pyarrow.Table.from_struct_array(data)
+    elif frame and isinstance(data, frame) and type(data).__arrow_c_stream__ is frame.__arrow_c_stream__:
+        data = pyarrow.Table.from_pandas(data)  # as pandas does for a stream
+    if isinstance(data, pyarrow.Table):
+        return data.to_reader()
+    for name in _told_names(data):
+        if "\0" in name:
+            raise InvalidValueError(
+                f"the {title} have a column or field {name!r}, whose name would end at the NUL in an Arrow stream; "
+                "rename it"
+            )
+    return pyarrow.RecordBatchReader.from_stream(data)
+
+
 def _bytes(buffer: Any, start: int, stop: int) -> memoryview | None:
     """The bytes ``start`` to ``stop`` of an Arrow buffer, not copied."""
     return None if buffer is None else memoryview(buffer).cast("B")[start:stop]
@@ -115,9 +160,9 @@ class _Arrays:
         kind = self.kind(type_)
         if kind is None:
             return f"{type_} values"
-        if kind == "dictionary":
+        if kind == "dictionary" and self.kind(type_.value_type) != "dictionary":
             return self.unsupported(type_.value_type, levels)
-        if kind not in _NESTED:
+        if kind in _FLAT:
             return None
         if levels == 0:
             return "values that are nested too deeply"
@@ -131,7 +176,7 @@ class _Arrays:
             if self.value_kind(type_.key_type) not in _STRINGS:
                 return f"maps with keys of type {type_.key_type}"
             parts = [type_.item_type]
-        else:
+        else:  # also of a dictionary of dictionaries, which is read level by level
             parts = [type_.value_type]
         return next((why for part in parts if (why := self.unsupported(part, levels - 1))), None)
 
@@ -211,7 +256,7 @@ class _Table:
         self.title = title
         self.arrays = _Arrays(pyarrow)
         try:
-            self.reader = pyarrow.RecordBatchReader.from_stream(data)
+            self.reader = _reader(pyarrow, title, data)
         except (pyarrow.ArrowInvalid, pyarrow.ArrowTypeError) as exc:
             raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
         schema = self.reader.schema
