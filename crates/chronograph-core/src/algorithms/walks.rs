@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 
 use super::frozen::Frozen;
+use super::portable::{ln, ln_1p};
 use super::rng::Rng;
 use super::{
     NodeMap, Nodes, Path, check_positive, check_probability, require_undirected, to_ids, to_map,
@@ -376,9 +377,13 @@ fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
 /// probability `alpha` to the uniform distribution on `seeds`, such that the exact vector minus
 /// `p` is nonnegative and the residual of every node `v` is below `epsilon * d(v)`. Pushes are
 /// processed first in, first out. Returns the nodes with a positive score. Undirected graphs
-/// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`; work
-/// `O(1 / (epsilon * alpha))` pushes, and [`Error::NoConvergence`] if rounding stalls them
-/// beyond twice that bound.
+/// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`.
+///
+/// Work: at most `1 / (epsilon * alpha)` pushes, and on a small graph about
+/// `n ln(1 / epsilon) / alpha`; [`Error::NoConvergence`] if rounding stalls them beyond twice
+/// the smaller number. A call that needs more than `2^32` pushes is an
+/// [`Error::LimitExceeded`], before the first one if the least number, about
+/// `ln(1 / (epsilon * sum of degrees)) / alpha`, is already larger.
 pub fn approximate_personalized_pagerank(
     snapshot: &Snapshot,
     seeds: &[&str],
@@ -394,6 +399,9 @@ pub fn approximate_personalized_pagerank(
         p.into_iter().enumerate().filter(|&(_, x)| x > 0.0),
     ))
 }
+
+/// The most pushes of one call, a minute of work or more.
+const MAX_PUSHES: u64 = 1 << 32;
 
 fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) -> Result<Vec<f64>> {
     // Each push moves the share `alpha` of a residual into the estimate, which needs
@@ -423,11 +431,32 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
             queue.push_back(v);
         }
     }
-    // A push at `u` moves at least `alpha * epsilon * d(u) >= alpha * epsilon` of the total
-    // residual 1 into the estimate, so exact arithmetic needs at most `1 / (alpha * epsilon)`
-    // pushes besides one per isolated node. Twice that means rounding has stalled the push.
-    let budget = 2.0 / (alpha * epsilon) + 2.0 * n as f64 + 16.0;
-    let mut pushes = 0.0f64;
+    let refused = || {
+        Error::LimitExceeded(format!(
+            "the push method needs more than {MAX_PUSHES} pushes for alpha = {alpha:e} and \
+             epsilon = {epsilon:e}"
+        ))
+    };
+    // A push at `u` moves the share `alpha` of its residual, at least `alpha * epsilon * d(u)`,
+    // into the estimate. So k pushes leave at least `(1 - alpha)^k` of the sum of the residuals,
+    // and in the end the sum is below `epsilon * volume`.
+    let volume: f64 = degree.iter().sum();
+    let sum: f64 = (0..n).filter(|&v| degree[v] > 0.0).map(|v| r[v]).sum();
+    let least = ((ln(sum) - ln(epsilon * volume)) / -ln_1p(-alpha)).max(0.0);
+    if least > MAX_PUSHES as f64 {
+        return Err(refused());
+    }
+    // In exact arithmetic the sum cannot take more than `1 / (alpha * epsilon * min d)` pushes.
+    // Nor can it take more than `least + 1` rounds of at most n pushes to fall to twice
+    // `epsilon * volume`, because a round pushes all residuals but those below their threshold,
+    // and `2 volume / (alpha * min d)` pushes from there. Twice as many mean that rounding has
+    // stalled them.
+    let smallest = degree.iter().filter(|&&d| d > 0.0);
+    let smallest = smallest.fold(f64::INFINITY, |min, &d| min.min(d));
+    let rounds = n as f64 * (least + 1.0) + 2.0 * volume / (alpha * smallest);
+    let most = rounds.min(1.0 / (alpha * epsilon * smallest));
+    let budget = (2.0 * most + 2.0 * n as f64 + 16.0).min(MAX_PUSHES as f64) as u64;
+    let mut pushes = 0u64;
     while let Some(u) = queue.pop_front() {
         queued[u] = false;
         let ru = r[u];
@@ -440,11 +469,12 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
         if ru < epsilon * degree[u] {
             continue;
         }
-        pushes += 1.0;
+        pushes += 1;
         if pushes > budget {
-            return Err(Error::NoConvergence(
-                u32::try_from(budget as u64).unwrap_or(u32::MAX),
-            ));
+            return Err(match u32::try_from(budget) {
+                Ok(budget) => Error::NoConvergence(budget),
+                Err(_) => refused(),
+            });
         }
         p[u] += alpha * ru;
         r[u] = (1.0 - alpha) * ru / 2.0;
@@ -797,5 +827,43 @@ mod tests {
         // A small decay that does not round to one still finishes.
         let p = approximate_personalized_pagerank(&s, &["x"], 1e-3, 0.1, false).unwrap();
         assert!(p["x"] > 0.0);
+    }
+
+    /// A budget of `1 / (alpha * epsilon)` pushes can be infinite, and a call that needs as many
+    /// must fail at once. On a small graph a tiny `epsilon` takes few pushes.
+    #[test]
+    fn pushes_that_would_take_forever_are_refused() {
+        let s = snapshot(false, &["lone"], &[("a", "b", 1)]);
+        for (alpha, epsilon) in [
+            (1e-12, 1e-305),
+            (1e-12, 5e-324),
+            (1e-16, 1e-2),
+            (1e-9, 1e-4),
+        ] {
+            for result in [
+                approximate_personalized_pagerank(&s, &["a"], alpha, epsilon, false).map(|_| ()),
+                pagerank_nibble(&s, &["a", "lone"], alpha, epsilon, false).map(|_| ()),
+            ] {
+                assert!(matches!(result, Err(Error::LimitExceeded(_))), "{alpha:e}");
+            }
+        }
+        for alpha in [0.15, 1e-3, 1.0] {
+            for epsilon in [1e-17, 1e-305] {
+                // The lazy walk forgets its start in one step.
+                let p = approximate_personalized_pagerank(&s, &["a"], alpha, epsilon, false);
+                let p = p.unwrap();
+                assert!((p["a"] - (1.0 + alpha) / 2.0).abs() < 1e-12, "{p:?}");
+                let b = p.get("b").copied().unwrap_or(0.0);
+                assert!((b - (1.0 - alpha) / 2.0).abs() < 1e-12, "{p:?}");
+            }
+        }
+        // Residuals of two and one units of the smallest float: rounding never lowers their sum.
+        assert!(matches!(
+            approximate_personalized_pagerank(&s, &["a"], 1e-3, 5e-324, false),
+            Err(Error::NoConvergence(_))
+        ));
+        // Nothing to push: the walk never leaves an isolated node.
+        let p = approximate_personalized_pagerank(&s, &["lone"], 1e-12, 1e-305, false).unwrap();
+        assert_eq!(p["lone"], 1.0);
     }
 }

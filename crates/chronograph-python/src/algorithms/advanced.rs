@@ -325,6 +325,8 @@ fn node2vec_walks<'py>(
 }
 
 /// Approximate personalized PageRank by push from ``seeds`` (one node or several).
+/// LimitExceededError if ``alpha`` and ``epsilon`` are so small that it takes more than ``2**32``
+/// pushes.
 #[pyfunction]
 #[pyo3(signature = (snapshot, seeds, *, alpha = 0.15, epsilon = 1e-4, weighted = false))]
 fn approximate_personalized_pagerank<'py>(
@@ -360,7 +362,8 @@ fn sweep_cut<'py>(
         .to_py(py)
 }
 
-/// PageRank-Nibble: ``(conductance, cluster)`` around ``seeds``.
+/// PageRank-Nibble: ``(conductance, cluster)`` around ``seeds``; LimitExceededError as for
+/// ``approximate_personalized_pagerank``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, seeds, *, alpha = 0.15, epsilon = 1e-4, weighted = false))]
 fn pagerank_nibble<'py>(

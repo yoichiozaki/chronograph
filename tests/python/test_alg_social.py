@@ -300,6 +300,26 @@ class WalkTests(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             alg.approximate_personalized_pagerank(two_cliques(3), "a0", alpha=0.0)
 
+    def test_approximate_ppr_refuses_endless_work(self) -> None:
+        # The bound 1 / (alpha * epsilon) overflowed to infinity, and the calls never returned.
+        pair = cg.from_edges([("a", "b", 1)], directed=False)
+        for alpha, epsilon in ((1e-12, 1e-305), (1e-16, 1e-2), (1e-300, 1e-300)):
+            wanted = cg.InvalidValueError if 1 - alpha == 1 else cg.LimitExceededError
+            for push in (alg.approximate_personalized_pagerank, alg.pagerank_nibble):
+                with self.assertRaises(wanted):
+                    push(pair, "a", alpha=alpha, epsilon=epsilon)
+        # The size of 1 / (alpha * epsilon) alone is no reason to refuse: a small graph needs
+        # few pushes.
+        rng = random.Random(454)
+        for case in range(30):
+            s = gen.gnp_random_graph(rng.randint(2, 12), 0.5, seed=case)
+            node = rng.choice(s.nodes())
+            alpha = rng.choice([0.01, 0.2, 0.9, 1.0])
+            got = alg.approximate_personalized_pagerank(s, node, alpha=alpha, epsilon=10.0 ** -rng.randint(12, 300))
+            exact = lazy_ppr(s, [node], alpha, False)
+            for v in s.nodes():
+                self.assertAlmostEqual(got.get(v, 0.0), exact[v], places=9)
+
     def test_sweep_cut_is_the_best_prefix(self) -> None:
         rng = random.Random(2)
         for seed in range(6):

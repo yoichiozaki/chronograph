@@ -304,6 +304,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - `time_window` no longer takes quadratic time around a node with many attributed edges (#286).
 - A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
   (#289).
+- `approximate_personalized_pagerank` and `pagerank_nibble` raise `LimitExceededError` for an
+  `alpha` and `epsilon` that need more than `2**32` pushes; they never returned (#454).
 - Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
   exponential time (#283).
 

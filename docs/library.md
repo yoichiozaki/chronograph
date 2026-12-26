@@ -431,8 +431,8 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 | Function | Method | Cost |
 |---|---|---|
 | `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias, recomputed over the current node's neighbors at every step (seeded) | `O(n + m + walks · length · log Δ)`; node2vec `O(n + m + walks · length · Δ log Δ)` |
-| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`ConvergenceError` if rounding stalls the pushes past twice the bound) | `O(1 / (epsilon · alpha))` |
-| `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster | `O(Σ d(v) + k log k)` |
+| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`ConvergenceError` if rounding stalls the pushes past twice the bound, `LimitExceededError` if they are more than `2**32`, at once where that is certain) | at most `1 / (epsilon · alpha)` pushes, on a small graph about `n ln(1 / epsilon) / alpha` |
+| `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster (the push above, then a sweep) | `O(Σ d(v) + k log k)` for the sweep |
 
 ## Planarity and layouts
 
