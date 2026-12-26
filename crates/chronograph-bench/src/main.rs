@@ -1162,6 +1162,26 @@ mod tests {
                 );
             }
         }
+        // A branch gets the requested number of edits, however few.
+        for edits in ["1", "2", "3", "4"] {
+            let a = args(&["storage", "--scenarios", "2", "--edits", edits]).unwrap();
+            let doc = storage::run(
+                a.generator,
+                a.profile,
+                &a.workload,
+                a.kind == Kind::Sssp,
+                a.cohorts.clone(),
+                a.scenarios,
+                a.edits,
+                a.seed,
+            );
+            for c in doc["cohorts"].as_array().unwrap() {
+                for r in c["records"].as_array().unwrap() {
+                    assert_eq!(r["edits"].to_string(), edits, "{}", c["cohort"]);
+                    assert_eq!(r["edits"], r["edits_requested"]);
+                }
+            }
+        }
         assert!(args(&["run", "--edits", "5"]).is_err());
         assert!(args(&["storage", "--edits", "0"]).is_err());
     }

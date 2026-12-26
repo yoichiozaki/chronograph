@@ -202,7 +202,8 @@ ranges show them.
   edits), `global` (one zero-cost shortcut from the source into a large subtree), `decrease` (halve
   random weights), `delete` (remove random edges, the first on the shortest-path tree) and `mixed`
   (three commits: local improvements, non-improving insertions, decreases, and with probability ½ one
-  weight increase). Connectivity uses undirected versions of the same workloads with `insert` and
+  weight increase, with a third of the edits each; a branch of one or two edits has only the first
+  one or two of them). Connectivity uses undirected versions of the same workloads with `insert` and
   `delete` cohorts. The realized affected fraction of every scenario is measured, not assumed.
 - **Methods**: **A** conventional independent copy of `Vec<Vec<(u32, u64)>>` adjacency lists +
   binary-heap Dijkstra (or BFS components) over integer IDs; **B** persistent branch + fresh index

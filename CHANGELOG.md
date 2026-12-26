@@ -279,6 +279,7 @@ Versioned knowledge graphs, live queries and exact optimization
   vendored W3C test suite replaces it as a whole or not at all.
 - **Benchmarks no longer report what they did not measure**: `scripts/bench_library.py` refuses an
   `--only` that names no case, and runs in which a process misses a case or a repetition.
+  `chronograph-bench storage --edits 1` applies one edit in the `mixed` cohort, not two.
 
 ## 0.4.0 — unreleased
 
