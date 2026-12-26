@@ -14,7 +14,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-use crate::{PyGraph, PySnapshot, Weight, exc, quoted, to_py_err};
+use crate::{PyGraph, PySnapshot, Weight, cannot_pickle, exc, quoted, to_py_err};
 
 fn malformed(what: &str) -> PyErr {
     exc::InvalidValueError::new_err((format!("malformed Arrow data: {what}"),))
@@ -443,6 +443,10 @@ impl PyColumn {
                 entries: OnceLock::new(),
             }),
         })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 }
 

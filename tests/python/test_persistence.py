@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import array
 import copy
+import dataclasses
+import importlib
 import inspect
 import os
 import pickle
+import pkgutil
 import tempfile
+import typing
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import chronograph as cg
-from chronograph import algorithms, ontology, rdf, shacl
+from chronograph import algorithms, ontology, rdf, shacl, sparql
 
 if TYPE_CHECKING:
     from typing_extensions import Buffer
+
+try:
+    import pyarrow as pa
+except ImportError:  # pragma: no cover - depends on the environment
+    pa = None
 
 
 def sample(directed: bool = True) -> cg.Snapshot:
@@ -24,6 +33,38 @@ def sample(directed: bool = True) -> cg.Snapshot:
     g.add_nodes(["東京", "b", "a", "isolated"])
     g.add_edges([("a", "b", 2**64 - 1), ("b", "東京", 0), ("a", "a", 7)])
     return g.commit("snapshot ✓")
+
+
+def classes() -> set[type]:
+    """Every class that a module of the package exports, and those of the native module, without
+    protocols and the types of plain dicts, which have no objects."""
+    native = importlib.import_module("chronograph._native")
+    names = [m.name for m in pkgutil.iter_modules(cg.__path__) if not m.name.startswith("_")]
+    modules = [cg, *(importlib.import_module(f"chronograph.{name}") for name in names)]
+    found = [*(getattr(m, name) for m in modules for name in m.__all__), *vars(native).values()]
+    return {
+        c for c in found if inspect.isclass(c) and not typing.is_typeddict(c) and not getattr(c, "_is_protocol", False)
+    }
+
+
+def content(value: Any) -> Any:
+    """What a copy or a round trip has to keep, for comparisons: a snapshot that was loaded starts a new
+    lineage and equals no other, and a repository is a handle."""
+    if isinstance(value, cg.Snapshot):
+        return value.to_bytes()
+    if isinstance(value, cg.Repository):
+        return type(value), value.path, value.lock_timeout
+    if isinstance(value, cg.RemoteRepository):
+        return type(value), value.url, value.timeout
+    if isinstance(value, BaseException):
+        return type(value), content(value.args)
+    if dataclasses.is_dataclass(value):
+        return type(value), [content(getattr(value, field.name)) for field in dataclasses.fields(value)]
+    if isinstance(value, (tuple, list)):
+        return type(value), [content(item) for item in value]
+    if isinstance(value, dict):
+        return [(key, content(item)) for key, item in value.items()]
+    return value
 
 
 class Bytes(unittest.TestCase):
@@ -107,6 +148,11 @@ class Bytes(unittest.TestCase):
 
 
 class Pickling(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
     def test_pickle_round_trip_for_every_protocol(self) -> None:
         s = sample()
         for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
@@ -128,6 +174,85 @@ class Pickling(unittest.TestCase):
             *(ontology.reasoner(zoo), shacl.validator(zoo, shapes)),
         ]
 
+    def feeds(self) -> list[tuple[Any, Any]]:
+        """An empty change and one with entries of every index that lists changes as records."""
+        empty = rdf.parse("", "nt")
+        g = empty.branch()
+        rdf.append_into(g, "<http://ex/a> <http://ex/p> <http://ex/b> .", "nt")
+        later = g.commit()
+        kind = "<http://ex/S> <http://www.w3.org/ns/shacl#nodeKind> <http://www.w3.org/ns/shacl#Literal> ."
+        target = "<http://ex/S> <http://www.w3.org/ns/shacl#targetSubjectsOf> <http://ex/p> ."
+        indexes: list[Any] = [
+            cg.datalog(empty, "r(X) :- node(X)."),
+            cg.standing_query(empty, "MATCH (n) RETURN n"),
+            ontology.reasoner(empty),
+            shacl.validator(empty, shacl.Shapes(f"{kind}\n{target}", "nt")),
+        ]
+        return [(index.changes(index), index.changes(index.at(later))) for index in indexes]
+
+    def objects(self) -> list[Any]:
+        """An object of every class."""
+        s, indexes, feeds = sample(), self.indexes(), self.feeds()
+        reasoner, validator = indexes[-2:]
+        left, right, edited = s.branch(), s.branch(), s.branch()
+        left.set_weight("a", "a", 1)
+        right.set_weight("a", "a", 2)
+        with self.assertRaises(cg.MergeConflictError) as conflict:
+            cg.merge(left.commit(), right.commit())
+        repository = cg.Repository.init(self.directory / "repository.cgr")
+        repository.publish("main", s, base=None)
+        server = repository.serve()
+        self.addCleanup(server.stop)
+        executed = cg.execute(edited, "CREATE (n {id: 'new'}) RETURN n.id AS id")
+        owl = "@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . "
+        a = rdf.parse(owl + ":X a owl:Class ; owl:disjointWith :Y . :Y a owl:Class .", "turtle")
+        b = rdf.parse(owl + ":Z a owl:Class .", "turtle")
+        x, y = (ontology.Correspondence(f"http://ex/{name}", "http://ex/Z", "=", 0.5) for name in "XY")
+        repair = ontology.repair(a, b, [x, y])
+        [removal] = repair.removed
+        natives = [getattr(obj, "_native") for obj in (*indexes[-3:], validator.shapes)]  # noqa: B009
+        native_module: Any = importlib.import_module("chronograph._native")
+        return [
+            *(s, cg.Graph(), cg.diff(s, edited.commit()), *indexes, validator.shapes),
+            *(change for pair in feeds for change in pair),
+            *(algorithms.linear_program([1]), algorithms.multicommodity_flow(s, [("a", "b")])),
+            *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),
+            *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
+            *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "MATCH (n) RETURN n"), executed, executed.counters),
+            *(conflict.exception.conflicts[0], *([cg.to_arrow(s)] if pa is not None else [])),
+            *(ontology.integrate(a, b, [x]), ontology.evaluate([x], [y]), ontology.generate_pair(classes=3), x),
+            *(repair, removal, removal.conflicts[0], removal.conflicts[0].explanation[0]),
+            *(feeds[2][1].added, ontology.Inconsistency("cax-dw", ("http://ex/a",)), ontology.rules()[0]),
+            *(feeds[3][1].added[0], rdf.triples(reasoner.snapshot)[0], rdf.quads(reasoner.snapshot)[0]),
+            *(rdf.term(rdf.triple_term("http://ex/a", "http://ex/p", '"x"@en')),),
+            *(sparql.query(reasoner.snapshot, q) for q in ("SELECT * { ?s ?p ?o }", "CONSTRUCT WHERE { ?s ?p ?o }")),
+            sparql.update(reasoner.snapshot.branch(), "DELETE WHERE { ?s ?p ?o }"),
+            *(*natives, native_module._ArrowColumn("null", 0, 0, [None])),
+            *(c("detail", 1) for c in classes() if issubclass(c, BaseException)),
+        ]
+
+    def test_every_class_pickles_with_every_protocol_or_with_none(self) -> None:
+        """``dumps`` is the last chance to say that an object cannot be loaded again."""
+        objects = self.objects()
+        self.assertEqual({type(obj) for obj in objects}, classes() - ({cg.ArrowTables} if pa is None else set()))
+        refused = {type(index) for index in self.indexes()} | {
+            *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.GcReport, cg.RepositoryServer, cg.Transaction),
+            *(algorithms.LinearProgramResult, algorithms.MulticommodityFlowResult, shacl.Shapes),
+            *(c for c in classes() if c.__module__ == "chronograph._native"),
+        }
+        for obj in objects:
+            name = type(obj).__name__
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with self.subTest(kind=name, protocol=protocol):
+                    if type(obj) in refused:
+                        # The error names the class that the user knows, not a native object inside.
+                        message = rf"^cannot pickle '(chronograph\.(\w+\.)?)?{name}' object$"
+                        with self.assertRaisesRegex(TypeError, message):
+                            pickle.dumps([obj], protocol)
+                    else:
+                        [back] = pickle.loads(pickle.dumps([obj], protocol))
+                        self.assertEqual(content(back), content(obj))
+
     def test_immutable_objects_copy_to_themselves(self) -> None:
         s = sample()
         built = self.indexes()
@@ -144,16 +269,6 @@ class Pickling(unittest.TestCase):
                 self.assertIs(copy.copy(obj), obj)
                 self.assertIs(copy.deepcopy(obj), obj)
                 self.assertIs(copy.deepcopy({"scenario": [obj]})["scenario"][0], obj)
-
-    def test_indexes_and_graphs_do_not_pickle(self) -> None:
-        objects = [cg.Graph(), *self.indexes(), algorithms.linear_program([1])]
-        objects += [objects[-2].shapes, algorithms.multicommodity_flow(sample(), [("a", "b")])]
-        for obj in objects:
-            # The error names the class that the user knows, not a native object inside.
-            name = type(obj).__name__
-            message = rf"^cannot pickle '(chronograph\.([a-z]+\.)?)?{name}' object$"
-            with self.subTest(kind=name), self.assertRaisesRegex(TypeError, message):
-                pickle.dumps([obj])
 
 
 class Files(unittest.TestCase):

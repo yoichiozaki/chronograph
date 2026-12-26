@@ -16,7 +16,7 @@ use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
 };
 
-use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, quoted, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, quoted, type_name};
 
 /// The number that `obj`, an ``int`` or an instance of a subclass, stores.
 fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
@@ -282,6 +282,10 @@ impl PyLinearProgramResult {
         lp_stats(py, &self.stats)
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -514,6 +518,10 @@ impl PyMulticommodityFlowResult {
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         flow_stats(py, &self.stats)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

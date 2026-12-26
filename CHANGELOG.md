@@ -565,6 +565,9 @@ Versioned knowledge graphs, live queries and exact optimization
   object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
   of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
   name the public class, and `ontology.SKOS` is exported (#350).
+- **Python: pickles that nobody can read.** `pickle.dumps` of an index, a `CommitInfo`, a server or a
+  transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
+  `TypeError` with every protocol now (#504).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain

@@ -859,9 +859,12 @@ they did not fit in its work budget are not counted.
   file; anything but a snapshot is a `TypeError` and leaves the file alone. `load(path)` reads it
   back.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
-  `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes and exact optimization
-  results return the same object (they are immutable), also inside a container. Of these, only
-  snapshots and [diffs](#changes-and-merges) pickle; a workspace does not either (`TypeError`).
+  [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
+  such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
+  optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
+  raises a `TypeError`, whatever the protocol.
+- `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes and exact optimization
+  results return the same object (they are immutable), also inside a container.
 
 ## Repositories
 

@@ -4,7 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::{IntoPyResult, PySnapshot, changes_to_dict, check_id, parse_policy};
+use crate::{IntoPyResult, PySnapshot, cannot_pickle, changes_to_dict, check_id, parse_policy};
 
 fn dominator_stats<'py>(py: Python<'py>, s: &core::DominatorStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -136,6 +136,10 @@ impl PyDominators {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.detach(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |idom| idom.map(|d| d.to_string()))
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
