@@ -925,9 +925,9 @@ fn config(default_seed: u64) -> (Config, u64) {
 }
 
 fn report<T: std::fmt::Debug>(test: &str, seed: u64, err: TestError<T>) -> ! {
-    // In the repository with the other evidence; an unpacked crate writes into its target directory.
+    // In the workspace with the other evidence; an unpacked crate writes into its target directory.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let evidence = if root.join("acceptance").is_dir() {
+    let evidence = if root.join("crates/chronograph-core").is_dir() {
         root.join("build/evidence")
     } else {
         env!("CARGO_TARGET_TMPDIR").into()
