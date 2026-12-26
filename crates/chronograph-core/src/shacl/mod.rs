@@ -795,8 +795,8 @@ impl Validator {
     /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise; the index is unchanged).
     ///
     /// * `Conservative` (default): incremental unless a commit on the way removes a triple
-    ///   the shapes read (any triple if a shape is closed) from a graph of the data graph; then
-    ///   a rebuild with the reason.
+    ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from a
+    ///   graph of the data graph; then a rebuild with the reason.
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a

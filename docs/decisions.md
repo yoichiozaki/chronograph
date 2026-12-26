@@ -771,7 +771,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       reasoner by construction, and `explain` is Datalog's derivation with the specification's
       rule names. The datatype rules (table 8) are excluded, as the issue allowed: they need
       every OWL 2 value space inside the rules and add a triple per literal, so cardinalities are
-      matched by their canonical literals. Rejected: a dedicated forward-chaining engine (a
+      matched by their canonical literals (they are covered since decision 99). Rejected: a dedicated forward-chaining engine (a
       second maintenance algorithm to verify), and writing entailments into the snapshot
       (versions would mix asserted and inferred triples; `materialize` makes that an explicit,
       marked commit).
@@ -841,8 +841,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     focus node, shape, component, path, value, severity and messages; the report graph is
     returned as a snapshot.
     - **Choices where SHACL leaves room.** Recursive shapes are rejected, with the cycle in the
-      error, rather than adopting one of the proposed semantics for them. SHACL-SPARQL is
-      ignored. Range and pair comparisons use the SPARQL operator mapping of the shared
+      error, rather than adopting one of the proposed semantics for them, and SHACL-SPARQL is
+      ignored (decision 99 changed both). Range and pair comparisons use the SPARQL operator mapping of the shared
       `rdf::xsd` value space, and an incomparable pair fails (pyshacl compares IRIs as text).
       `sh:datatype` checks lexical forms for the XSD datatypes `rdf::xsd` knows and accepts other
       datatypes by IRI. Boolean parameters are on only for the lexical form `true` (W3C test

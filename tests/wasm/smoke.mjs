@@ -633,11 +633,14 @@ check("SHACL shapes hold SPARQL queries and may be recursive", () => {
     assert.equal(validate(text(deepest)).results.length, results, open);
     assert.throws(() => validate(text(deepest + 1)), (e) => e.name === "InvalidValueError" && /more than 128 levels/.test(e.message));
   }
-  // Shapes that refer to each other 256 levels deep, and one that refers to itself along 20,000 nodes.
+  // The deepest query below 256 levels of shapes, each of them a cycle; and a shape that refers to itself
+  // along 20,000 nodes.
+  const subqueries = "{ SELECT $this { ".repeat(63) + "$this ?p 5" +
+    " } GROUP BY $this HAVING (COUNT(*) > 0) ORDER BY SUM(?o) LIMIT 1 }".repeat(63);
   const levels = (n) => prefix + "ex:s0 sh:targetNode ex:a . " +
-    Array.from({ length: n - 1 }, (_, i) => `ex:s${i} sh:node ex:s${i + 1} .`).join(" ") + ` ex:s${n - 1} sh:sparql ex:Q . ` +
-    'ex:Q sh:select "SELECT $this { $this ?p 5 }" .';
-  assert.equal(validate(levels(256)).results.length, 1);
+    Array.from({ length: n - 1 }, (_, i) => `ex:s${i} sh:node ex:t${i} , ex:s${i + 1} . ex:t${i} sh:node ex:s${i} .`).join(" ") +
+    ` ex:s${n - 1} sh:sparql ex:Q . ex:Q sh:select "SELECT $this { ${subqueries} }" .`;
+  assert.equal(validate(levels(256)).results.length, 2);
   assert.throws(() => validate(levels(257)), (e) => e.name === "InvalidValueError" && /256 levels/.test(e.message));
   const chain = Array.from({ length: 20_000 }, (_, i) => `<http://ex/n${i}> <http://ex/next> <http://ex/n${i + 1}> .`).join("\n");
   const long = cg.call("rdf_parse", { format: "nt", data: chain });
