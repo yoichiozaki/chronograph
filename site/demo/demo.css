@@ -1,8 +1,10 @@
 .demo .layout { display: grid; grid-template-columns: 250px minmax(0, 1fr) 330px; gap: 1rem; align-items: start; }
-@media (max-width: 1100px) { .demo .layout { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .demo .layout { grid-template-columns: minmax(0, 1fr); } }
+.demo { overflow-wrap: anywhere; }
+.demo select { font: inherit; max-width: 100%; }
 .versions ol { list-style: none; padding: 0; margin: 0; }
-.versions li { padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 8px; margin-bottom: .4rem; cursor: pointer; display: flex; flex-wrap: wrap; gap: .3rem; align-items: baseline; background: var(--panel); }
-.versions li.active { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
+.versions button { width: 100%; font: inherit; color: inherit; text-align: left; padding: .45rem .55rem; border: 1px solid var(--line); border-radius: 8px; margin-bottom: .4rem; cursor: pointer; display: flex; flex-wrap: wrap; gap: .3rem; align-items: baseline; background: var(--panel); }
+.versions button[aria-current="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
 .versions .vid { font-family: var(--mono); font-size: .8rem; color: var(--muted); }
 .versions .msg { font-size: .9rem; }
 .mode { font-size: .72rem; padding: .05rem .4rem; border-radius: 999px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
@@ -15,6 +17,7 @@
 .dot.better { background: var(--good); } .dot.worse { background: var(--bad); } .dot.same { background: var(--node); }
 .line.added { border-color: var(--good); border-top-style: dashed; } .line.removed { border-color: var(--bad); border-top-style: dotted; } .line.path { border-color: var(--accent); }
 .canvas { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: .5rem; }
+.canvas label { display: block; font-size: .9rem; padding: .2rem .5rem .4rem; }
 .canvas svg { width: 100%; height: auto; }
 .canvas figcaption { font-size: .9rem; color: var(--muted); padding: .3rem .5rem; }
 .e line { stroke: var(--edge); stroke-width: 2.2; }
@@ -24,10 +27,13 @@
 .e.path line { stroke: var(--accent); stroke-width: 5; }
 .e .w { font-size: 18px; fill: var(--muted); text-anchor: middle; font-family: var(--mono); }
 .arrowhead.edge { fill: var(--edge); } .arrowhead.added { fill: var(--good); } .arrowhead.path { fill: var(--accent); }
-.n circle { fill: var(--node); stroke: var(--panel); stroke-width: 3; cursor: pointer; }
-.n.better circle { fill: var(--good); } .n.worse circle { fill: var(--bad); } .n.new circle { fill: #8b5cf6; }
-.n.source circle { stroke: var(--text); stroke-width: 4; }
-.n.target circle { stroke: var(--accent); stroke-width: 5; }
+.n .dot { fill: var(--node); stroke: var(--panel); stroke-width: 3; cursor: pointer; }
+.n.better .dot { fill: var(--good); } .n.worse .dot { fill: var(--bad); } .n.new .dot { fill: #8b5cf6; }
+.n.source .dot { stroke: var(--text); stroke-width: 4; }
+.n.target .dot { stroke: var(--accent); stroke-width: 5; }
+.n .ring { fill: none; stroke: none; }
+.n:focus { outline: none; }
+.n:focus-visible .ring { stroke: var(--text); stroke-width: 4; }
 .n .label { font-size: 15px; fill: var(--text); text-anchor: middle; font-weight: 600; }
 .n .dist { font-size: 14px; fill: #fff; text-anchor: middle; font-family: var(--mono); font-weight: 700; pointer-events: none; }
 .panel h2 { font-size: 1.05rem; margin-top: 0; }
@@ -38,3 +44,5 @@
 .changes { max-height: 220px; overflow: auto; font-family: var(--mono); font-size: .82rem; padding-left: 1.1rem; }
 .muted { color: var(--muted); }
 #connectivity { margin-top: 1.5rem; }
+#connectivity .scroll { overflow-x: auto; }
+#connectivity th, #connectivity td { overflow-wrap: normal; }

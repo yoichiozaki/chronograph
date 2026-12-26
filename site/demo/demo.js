@@ -1,6 +1,7 @@
 "use strict";
 
-const state = { data: null, scenario: 0, version: 0, target: null };
+// `target` is the node whose shortest path is shown, `cursor` the one where the Tab key enters the graph.
+const state = { data: null, scenario: 0, version: 0, target: null, cursor: null };
 const $ = (id) => document.getElementById(id);
 const SVG = "http://www.w3.org/2000/svg";
 
@@ -31,32 +32,54 @@ function versionsOf(sc) {
     : sc.versions.map((v, i) => ({ ...v, isBaseline: i === 0 }));
 }
 
+/** Shows a scenario from its first version. Its buttons stay in place from then on, and so does the
+ * focus on them. */
+function openScenario(i) {
+  Object.assign(state, { scenario: i, version: 0, target: null, cursor: null });
+  const sc = state.data.scenarios[i];
+  $("versions").replaceChildren(...versionsOf(sc).map((v, j) => {
+    const mode = v.index ? v.index.mode : "";
+    const button = h(
+      "button",
+      { type: "button", onclick: () => { state.version = j; render(); } },
+      h("span", { class: "vid" }, v.version_id), " ",
+      h("span", { class: "msg" }, v.message || "(no message)"), " ",
+      mode ? h("span", { class: `mode ${mode}` }, mode) : "",
+    );
+    if (v.parent_id) button.title = `parent ${v.parent_id}`;
+    return h("li", {}, button);
+  }));
+  drawConnectivity(sc);
+  render();
+}
+
 function render() {
   const sc = state.data.scenarios[state.scenario];
   const versions = versionsOf(sc);
   const ver = versions[state.version];
-  const base = versions[0];
-  const list = $("versions");
-  list.replaceChildren();
-  versions.forEach((v, i) => {
-    const mode = v.index ? v.index.mode : "";
-    const li = h(
-      "li",
-      { class: i === state.version ? "active" : "", onclick: () => { state.version = i; state.target = null; render(); } },
-      h("span", { class: "vid" }, v.version_id), " ",
-      h("span", { class: "msg" }, v.message || "(no message)"),
-      mode ? h("span", { class: `mode ${mode}` }, mode) : "",
-    );
-    if (v.parent_id) li.title = `parent ${v.parent_id}`;
-    list.append(li);
-  });
-  drawGraph(sc, ver, base);
+  [...$("versions").querySelectorAll("button")].forEach((button, i) => button.setAttribute("aria-current", String(i === state.version)));
+  if (!ver.nodes.includes(state.target)) state.target = null;
+  if (!ver.nodes.includes(state.cursor)) state.cursor = state.target ?? sc.source;
+  const list = $("target");
+  // New options would interrupt somebody who is typing in the list.
+  if (list.dataset.nodes !== ver.nodes.join()) {
+    list.replaceChildren(h("option", { value: "" }, "(choose a node)"), ...ver.nodes.map((n) => h("option", { value: n }, n)));
+    list.dataset.nodes = ver.nodes.join();
+  }
+  list.value = state.target ?? "";
+  drawGraph(sc, ver, versions[0]);
   drawPanel(sc, ver);
-  drawConnectivity(sc);
+}
+
+function choose(target) {
+  state.target = target;
+  if (target !== null) state.cursor = target;
+  render();
 }
 
 function drawGraph(sc, ver, base) {
   const svg = $("graph");
+  const focused = svg.contains(document.activeElement);
   svg.replaceChildren();
   const W = 1000, H = 720, pad = 50;
   const small = Object.keys(sc.positions).length <= 12;
@@ -106,20 +129,66 @@ function drawGraph(sc, ver, base) {
     let cls = "same";
     if (ver !== base && !(n in baseDist)) cls = "new";
     else if (d !== b) cls = d !== null && (b === null || d < b) ? "better" : "worse";
-    const g = el("g", { class: `n ${cls} ${n === sc.source ? "source" : ""} ${n === state.target ? "target" : ""}`, tabindex: 0 });
-    g.append(el("circle", { cx: x, cy: y, r: radius }));
+    const reachable = d !== null && d !== undefined;
+    const said = { better: ", shorter than in the baseline", worse: reachable ? ", longer than in the baseline" : "", new: ", new" }[cls] ?? "";
+    const g = el("g", {
+      class: `n ${cls} ${n === sc.source ? "source" : ""} ${n === state.target ? "target" : ""}`, "data-id": n, role: "option",
+      "aria-selected": String(n === state.target), "aria-label": `${n}: ${reachable ? `distance ${fmt(d)}` : "unreachable"}${said}`,
+      tabindex: n === state.cursor ? 0 : -1,
+    });
+    g.append(el("circle", { class: "ring", cx: x, cy: y, r: radius + 5 }));
+    g.append(el("circle", { class: "dot", cx: x, cy: y, r: radius }));
     g.append(el("text", { x, y: y - (small ? 34 : 22), class: "label" }, n));
     g.append(el("text", { x, y: y + 5, class: "dist" }, fmt(d)));
-    g.addEventListener("click", () => { state.target = n; render(); });
+    g.addEventListener("click", () => choose(n));
     svg.append(g);
   }
-  $("caption").textContent = target
-    ? `Path to ${target}: ${(ver.index.paths[target] || ["unreachable"]).join(" → ")} (distance ${fmt(dist[target])})`
-    : `Distances from ${sc.source} in version ${ver.version_id}. Click a node to show its shortest path.`;
+  // Drawing anew must not take the focus from the node that has it.
+  if (focused) focusNode(state.cursor);
+  const where = `version ${ver.version_id}${ver.index ? ` (${ver.index.mode})` : ""}`;
+  const path = target && ver.index.paths[target];
+  $("caption").textContent = !target
+    ? `Distances from ${sc.source} in ${where}. Pick a node to show its shortest path.`
+    : path ? `Path to ${target} in ${where}: ${path.join(" → ")} (distance ${fmt(dist[target])})` : `No path leads to ${target} in ${where}.`;
+}
+
+/** Moves the focus, and with it the place where the Tab key enters the graph, to a node. */
+function focusNode(id) {
+  state.cursor = id;
+  for (const g of $("graph").querySelectorAll(".n")) {
+    g.setAttribute("tabindex", g.dataset.id === id ? "0" : "-1");
+    if (g.dataset.id === id) g.focus();
+  }
+}
+
+/** The keys of the graph: the arrow keys go to the nearest node in their direction, Home and End to
+ * the first and the last one of the list, Enter and Space pick, Escape picks none. */
+function setupGraph() {
+  const steps = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowDown: [0, 1], ArrowUp: [0, -1] };
+  $("graph").addEventListener("keydown", (event) => {
+    const { id } = event.target.dataset;
+    if (id === undefined || event.ctrlKey || event.metaKey || event.altKey) return;
+    const { positions } = state.data.scenarios[state.scenario];
+    const ids = [...$("graph").querySelectorAll(".n")].map((g) => g.dataset.id);
+    const [dx, dy] = steps[event.key] ?? [0, 0];
+    if (dx || dy) {
+      const [x, y] = positions[id];
+      const near = ids.map((n) => {
+        const [a, b] = [positions[n][0] - x, positions[n][1] - y];
+        return { n, along: a * dx + b * dy, aside: Math.abs(a * dy) + Math.abs(b * dx) };
+      }).filter(({ along }) => along > 1e-9).sort((p, q) => p.along + 2 * p.aside - q.along - 2 * q.aside);
+      if (near.length) focusNode(near[0].n);
+    } else if (event.key === "Home") focusNode(ids[0]);
+    else if (event.key === "End") focusNode(ids.at(-1));
+    else if (event.key === "Enter" || event.key === " ") choose(id);
+    else if (event.key === "Escape") choose(null);
+    else return;
+    event.preventDefault();
+  });
 }
 
 function table(rows) {
-  return h("table", {}, ...rows.map(([k, v]) => h("tr", {}, h("th", {}, k), h("td", {}, v))));
+  return h("table", {}, ...rows.map(([k, v]) => h("tr", {}, h("th", { scope: "row" }, k), h("td", {}, v))));
 }
 
 function drawPanel(sc, ver) {
@@ -176,12 +245,13 @@ function drawConnectivity(sc) {
   box.replaceChildren();
   if (!sc.connectivity) return;
   box.append(h("h2", {}, "Connectivity across versions"));
-  box.append(h("table", { class: "wide" },
-    h("tr", {}, ...["version", "message", "components", "r0c0 ~ r8c8", "mode", "unions", "reason"].map((t) => h("th", {}, t))),
+  // On a phone the table scrolls in a box of its own, which the keyboard can reach.
+  box.append(h("div", { class: "scroll", tabindex: 0, role: "region", "aria-label": "Connectivity across versions" }, h("table", { class: "wide" },
+    h("tr", {}, ...["version", "message", "components", "r0c0 ~ r8c8", "mode", "unions", "reason"].map((t) => h("th", { scope: "col" }, t))),
     ...sc.connectivity.map((c) => h("tr", {},
       h("td", {}, c.version.version_id), h("td", {}, c.version.message), h("td", {}, c.components),
       h("td", {}, c.north_south_connected ? "connected" : "separate"),
-      h("td", {}, h("span", { class: `mode ${c.mode}` }, c.mode)), h("td", {}, c.stats.unions), h("td", {}, c.stats.reason || "—")))));
+      h("td", {}, h("span", { class: `mode ${c.mode}` }, c.mode)), h("td", {}, c.stats.unions), h("td", {}, c.stats.reason || "—"))))));
 }
 
 async function main() {
@@ -189,11 +259,13 @@ async function main() {
   state.data = await res.json();
   const sel = $("scenario");
   state.data.scenarios.forEach((sc, i) => sel.append(h("option", { value: i }, sc.title)));
-  sel.addEventListener("change", () => { state.scenario = Number(sel.value); state.version = 0; state.target = null; render(); });
+  sel.addEventListener("change", () => openScenario(Number(sel.value)));
+  $("target").addEventListener("change", () => choose($("target").value || null));
+  setupGraph();
   $("provenance").textContent =
     `Data generated by ${state.data.generated_by} (source commit ${state.data.source_commit}, native module ` +
     `${state.data.native_module}, CPython ${state.data.python}) when this site was built.`;
-  render();
+  openScenario(0);
 }
 
 main().catch((err) => { $("caption").textContent = `Failed to load demo data: ${err}`; });
