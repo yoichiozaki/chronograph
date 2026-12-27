@@ -99,6 +99,20 @@ class Decisions(unittest.TestCase):
             problem = f"decision {number} stands after decision 2"
             self.assertEqual(decisions.problems(log.format(number), {}), [problem])
 
+    def test_an_entry_has_its_points_on_github(self) -> None:
+        # The text of number 100 begins one column further right than that of number 99, and so must its points.
+        points = "    - b\n      c\n\n      ```\n      d\n      ```\n"
+        deeper = "     - b\n       c\n\n       ```\n       d\n       ```\n"
+        for first, second, right in (("99", points, True), ("100", points, False), ("100", deeper, True)):
+            with self.subTest(first, right=right):
+                log = f"# Log\n\n{first}. **A.** a\n    goes on.\n{second}"
+                wrong = [f"GitHub shows the points of decision {first} as text: they stand 1 too far left"]
+                self.assertEqual(decisions.problems(log, {}), [] if right else wrong)
+                in_order = decisions.ordered(log)
+                self.assertEqual(decisions.problems(in_order, {}), [])
+                self.assertEqual(in_order == log, right)
+                self.assertTrue(in_order.endswith(second if right else deeper))
+
     def test_a_reference_needs_its_entry(self) -> None:
         log = "".join(f"{number}. **A.** b\n" for number in range(1, 13))
         for text, numbers in {
