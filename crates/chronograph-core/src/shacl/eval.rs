@@ -11,8 +11,10 @@ use super::path::Path;
 use super::shapes::{
     Bound, Compiled, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, Shape, ShapeId,
 };
+use super::sparql::Guests;
 use super::vocab::*;
 use crate::error::Error;
+use crate::rdf::blank::Shared;
 use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef, xsd};
 use crate::sparql::prebound::Runner;
 
@@ -191,6 +193,9 @@ impl Solver {
 pub(crate) struct Eval<'c, 'd> {
     pub(crate) c: &'c Compiled,
     pub(crate) data: Data<'d>,
+    /// The blank nodes of the shapes graph that are blank nodes of the data. Others are none, whatever
+    /// their labels are.
+    pub(crate) shared: &'c Shared,
     pub(crate) work: u64,
     supers: HashMap<Arc<str>, Arc<HashSet<Arc<str>>>>,
     conformance: HashMap<Pair, bool>,
@@ -200,21 +205,24 @@ pub(crate) struct Eval<'c, 'd> {
     pending: Vec<Pair>,
     /// Runs the SPARQL queries of constraints, from the first one on.
     pub(crate) runner: Option<Runner>,
+    pub(crate) guests: Guests,
     /// The first error of a query. The results are not complete then.
     pub(crate) error: Option<Error>,
 }
 
 impl<'c, 'd> Eval<'c, 'd> {
-    pub(crate) fn new(c: &'c Compiled, data: Data<'d>) -> Self {
+    pub(crate) fn new(c: &'c Compiled, data: Data<'d>, shared: &'c Shared) -> Self {
         Eval {
             c,
             data,
+            shared,
             work: 0,
             supers: HashMap::new(),
             conformance: HashMap::new(),
             solvers: Vec::new(),
             pending: Vec::new(),
             runner: None,
+            guests: Guests::default(),
             error: None,
         }
     }
@@ -398,6 +406,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             focus_node: focus.clone(),
             path: shape.path.clone(),
             value: value.cloned(),
+            marked: None,
             source_shape: shape.node.clone(),
             component: Cow::Borrowed(component),
             source_constraint: None,
@@ -644,13 +653,13 @@ impl<'c, 'd> Eval<'c, 'd> {
                     }
                 }
                 Constraint::HasValue(t) => {
-                    if !values.contains(t) {
+                    if !(values.contains(t) && self.shared.has_term(t)) {
                         emit!(result(None, HAS_VALUE_COMPONENT));
                     }
                 }
                 Constraint::In(list) => {
                     for v in &values {
-                        if !list.contains(v) {
+                        if !(list.contains(v) && self.shared.has_term(v)) {
                             emit!(result(Some(v), IN_COMPONENT));
                         }
                     }

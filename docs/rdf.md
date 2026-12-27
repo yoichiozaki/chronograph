@@ -193,10 +193,11 @@ one dataset that its commits edit, and a blank node keeps its label through ever
 versions share the blank nodes of the last version that both contain (their common ancestor, or a
 later version that has come to a side by a merge): one that this version has is the same one in both,
 whether it occurs now in a triple, in a triple term or as the name of a graph, and whatever became of
-the triples that it had. Any other label that both have names two blank nodes. Across
-[`without_history()`](semantics.md#endless-histories-without_history) no common version is known,
-except for the one that was cut. [`ontology.integrate`](ontology.md#integration) and `repair` bring
-two snapshots together by this rule.
+the triples that it had. Any other label that both have names two blank nodes. A history that
+[`without_history()`](semantics.md#endless-histories-without_history) has started contains the version
+that was cut; what that one contained is not known any more. This rule decides wherever two snapshots
+meet: in [`ontology.integrate`](ontology.md#integration) and `repair`, and for the constants of
+[SHACL shapes](shacl.md#the-data-graph).
 
 **Imports.** `load_into(graph, ...)` replaces the content of a workspace with a document,
 changing only what differs: nodes, triples and annotations that stay the same are not touched,

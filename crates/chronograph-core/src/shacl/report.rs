@@ -1,18 +1,20 @@
 //! The validation report as an RDF graph (`sh:ValidationReport`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::ValidationResult;
 use super::path::Path;
+use super::sparql::MARK;
 use super::vocab::*;
 use crate::error::Result;
-use crate::rdf::mapping::mark_blanks;
+use crate::rdf::blank::{Labels, add_labels};
+use crate::rdf::dataset::{labels_apart, relabel_id};
 use crate::rdf::{Dataset, Iri, Literal, Quad, RDF_FIRST, RDF_NIL, RDF_REST, RDF_TYPE, Term, xsd};
 
 struct Writer {
     quads: Vec<Quad>,
-    used: HashSet<Arc<str>>,
+    used: Labels,
     next: usize,
 }
 
@@ -73,23 +75,60 @@ fn term(id: &str) -> Result<Term> {
     Term::from_node_id(id)
 }
 
-/// The quads of the report graph: `_:report a sh:ValidationReport ; sh:conforms ... ;
-/// sh:result ...`, one blank node per result with its path structure, in the order of
-/// `results`. Generated blank node labels avoid the labels the results use, also inside triple
-/// terms.
-pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<Quad>> {
-    let mut used = HashSet::new();
+/// The labels of the blank nodes in the results: those of the data and those of the shapes graph.
+fn labels(results: &[ValidationResult]) -> [Labels; 2] {
+    let [mut data, mut shapes] = [Labels::new(), Labels::new()];
     for r in results {
-        let nodes = [
-            Some(&r.focus_node),
-            r.value.as_ref(),
-            Some(&r.source_shape),
-            r.source_constraint.as_ref(),
-        ];
-        for id in nodes.into_iter().flatten() {
-            mark_blanks(&term(id)?, &mut used);
+        add_labels(&r.focus_node, &mut data);
+        add_labels(&r.source_shape, &mut shapes);
+        if let Some(c) = &r.source_constraint {
+            add_labels(c, &mut shapes);
+        }
+        let mut both = Labels::new();
+        if let Some(v) = r.marked.as_ref().or(r.value.as_ref()) {
+            add_labels(v, &mut both);
+        }
+        for label in both {
+            match label.strip_prefix(MARK) {
+                Some(own) if r.marked.is_some() => shapes.insert(own.into()),
+                _ => data.insert(label),
+            };
         }
     }
+    [data, shapes]
+}
+
+/// The labels that blank nodes of the data and of the shapes graph have in the results.
+pub(crate) fn in_both(results: &[ValidationResult]) -> Labels {
+    let [data, shapes] = labels(results);
+    data.intersection(&shapes).cloned().collect()
+}
+
+/// The quads of the report graph: `_:report a sh:ValidationReport ; sh:conforms ... ;
+/// sh:result ...`, one blank node per result with its path structure, in the order of
+/// `results`. The blank nodes of the shapes graph with the labels `apart` get other ones, because
+/// the data has these for blank nodes of its own. Generated labels avoid those that the results use,
+/// also inside triple terms.
+pub(crate) fn quads(
+    conforms: bool,
+    results: &[ValidationResult],
+    apart: &Labels,
+) -> Result<Vec<Quad>> {
+    let [mut used, shapes] = labels(results);
+    used.extend(shapes.iter().cloned());
+    let new = labels_apart(apart, &used);
+    used.extend(new.values().cloned());
+    let of_shapes = |id: &str| match relabel_id(id, &new) {
+        Some(id) => term(&id),
+        None => term(id),
+    };
+    let marked: HashMap<Arc<str>, Arc<str>> = shapes
+        .iter()
+        .map(|label| {
+            let marked = format!("{MARK}{label}").into();
+            (marked, new.get(label).unwrap_or(label).clone())
+        })
+        .collect();
     let mut w = Writer {
         quads: Vec::new(),
         used,
@@ -112,12 +151,13 @@ pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<
             let t = w.path(path);
             w.add(&node, RESULT_PATH, t);
         }
-        if let Some(v) = &r.value {
+        let own = r.marked.as_ref().and_then(|v| relabel_id(v, &marked));
+        if let Some(v) = own.as_deref().or(r.value.as_deref()) {
             w.add(&node, VALUE, term(v)?);
         }
-        w.add(&node, SOURCE_SHAPE, term(&r.source_shape)?);
+        w.add(&node, SOURCE_SHAPE, of_shapes(&r.source_shape)?);
         if let Some(c) = &r.source_constraint {
-            w.add(&node, SOURCE_CONSTRAINT, term(c)?);
+            w.add(&node, SOURCE_CONSTRAINT, of_shapes(c)?);
         }
         w.add(&node, SOURCE_CONSTRAINT_COMPONENT, term(&r.component)?);
         w.add(&node, RESULT_SEVERITY, term(&r.severity)?);
@@ -129,6 +169,10 @@ pub(crate) fn quads(conforms: bool, results: &[ValidationResult]) -> Result<Vec<
 }
 
 /// The report graph as a dataset.
-pub(crate) fn dataset(conforms: bool, results: &[ValidationResult]) -> Result<Dataset> {
-    Ok(Dataset::from_quads(quads(conforms, results)?))
+pub(crate) fn dataset(
+    conforms: bool,
+    results: &[ValidationResult],
+    apart: &Labels,
+) -> Result<Dataset> {
+    Ok(Dataset::from_quads(quads(conforms, results, apart)?))
 }

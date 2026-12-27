@@ -2,7 +2,7 @@
 //! constraint components that are defined by queries (section 6).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::ValidationResult;
@@ -11,9 +11,11 @@ use super::path::Path;
 use super::shapes::{KIND_IRI, KIND_LITERAL, Shape, Triples, is_resource, literal_parts, text};
 use super::vocab::*;
 use crate::error::{Error, Result};
+use crate::rdf::blank::{Labels, Shared, add_labels};
+use crate::rdf::dataset::relabel_id;
 use crate::rdf::iri::{check_absolute, is_pn_chars, is_pn_chars_u, is_prefix_name};
 use crate::rdf::{Literal, Term, xsd};
-use crate::sparql::prebound::{Answer, Kind, Origin, Prebound};
+use crate::sparql::prebound::{Answer, Kind, Origin, Prebound, Runner};
 
 /// A constraint that a query checks.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +43,11 @@ impl SparqlConstraint {
         let parameters = self.parameters.iter();
         origins.extend(parameters.map(|(p, v)| (p.clone(), Origin::Term(v.clone()))));
         (&self.query, origins)
+    }
+
+    /// The terms of the shapes graph that the query gets.
+    pub(crate) fn terms(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.parameters.iter().map(|(_, v)| v)
     }
 }
 
@@ -430,11 +437,58 @@ pub(crate) fn components(g: &Triples) -> Result<Vec<Component>> {
 
 // ----- validation -----
 
+/// Begins the labels of blank nodes that are not of the data but of the shapes graph. It is the last
+/// character that a label can begin with, so these are the last ones in every order.
+pub(crate) const MARK: char = '\u{EFFFF}';
+
+/// Blank nodes of the shapes graph in the values that queries get. An evaluation knows terms by their
+/// node IDs alone, so one that is no blank node of the data has a label there that none of these has.
+#[derive(Default)]
+pub(crate) struct Guests {
+    /// By the label in the shapes graph.
+    labels: HashMap<Arc<str>, Arc<str>>,
+    /// The labels in the shapes graph, and these after [`MARK`].
+    own: HashMap<Arc<str>, Arc<str>>,
+    marked: HashMap<Arc<str>, Arc<str>>,
+}
+
+impl Guests {
+    /// The node ID for queries of the term `id` of the shapes graph.
+    fn enter(&mut self, id: &Arc<str>, shared: &Shared, runner: &Runner) -> Arc<str> {
+        if shared.has_term(id) {
+            return id.clone();
+        }
+        let mut labels = Labels::new();
+        add_labels(id, &mut labels);
+        for label in labels {
+            if shared.has(&label) || self.labels.contains_key(&label) {
+                continue;
+            }
+            let marked = format!("{MARK}{label}");
+            let mut new = marked.clone();
+            while runner.knows(&format!("_:{new}")) {
+                new.insert(0, MARK);
+            }
+            let new: Arc<str> = new.into();
+            self.own.insert(new.clone(), label.clone());
+            self.marked.insert(new.clone(), marked.into());
+            self.labels.insert(label, new);
+        }
+        relabelled(id, &self.labels).unwrap_or_else(|| id.clone())
+    }
+}
+
+fn relabelled(id: &str, new: &HashMap<Arc<str>, Arc<str>>) -> Option<Arc<str>> {
+    relabel_id(id, new).map(Arc::from)
+}
+
 /// A solution, as the rules for results see it: the values by name.
 struct Solution<'a> {
     names: &'a [Arc<str>],
     row: &'a [Option<Arc<str>>],
     parameters: &'a [(Arc<str>, Arc<str>)],
+    /// See [`ValidationResult::marked`].
+    marked: Option<Arc<str>>,
 }
 
 impl Solution<'_> {
@@ -544,7 +598,11 @@ impl Eval<'_, '_> {
         let before = runner.work();
         let this: Arc<str> = "this".into();
         let mut out = Vec::new();
-        let mut given = c.parameters.clone();
+        let guests = &mut self.guests;
+        let parameters = c.parameters.iter();
+        let mut given: Vec<_> = parameters
+            .map(|(name, v)| (name.clone(), guests.enter(v, self.shared, runner)))
+            .collect();
         given.push((this.clone(), focus.clone()));
         if c.kind == Kind::Ask {
             let names = [this, Arc::from("value")];
@@ -557,6 +615,7 @@ impl Eval<'_, '_> {
                         names: &names,
                         row: &row,
                         parameters: &c.parameters,
+                        marked: None,
                     };
                     out.push(result(c, shape, focus, &solution)?);
                     if first {
@@ -564,12 +623,22 @@ impl Eval<'_, '_> {
                     }
                 }
             }
-        } else if let Answer::Solutions(names, rows) = runner.run(&c.query, &given)? {
-            for row in &rows {
+        } else if let Answer::Solutions(names, mut rows) = runner.run(&c.query, &given)? {
+            let value = names.iter().position(|n| &**n == "value");
+            for row in &mut rows {
+                let mut marked = None;
+                if !guests.own.is_empty() {
+                    let value = value.and_then(|i| row[i].as_ref());
+                    marked = value.and_then(|v| relabelled(v, &guests.marked));
+                    for v in row.iter_mut().flatten() {
+                        *v = relabelled(v, &guests.own).unwrap_or_else(|| v.clone());
+                    }
+                }
                 let solution = Solution {
                     names: &names,
                     row,
                     parameters: &c.parameters,
+                    marked,
                 };
                 let failure = solution.get("failure").and_then(|v| literal(v));
                 if failure.is_some_and(|l| {
@@ -620,6 +689,7 @@ fn result(
         focus_node: focus.clone(),
         path,
         value: value.cloned(),
+        marked: solution.marked.clone(),
         source_shape: shape.node.clone(),
         component: c.component.clone(),
         source_constraint: c.source.clone(),
@@ -673,6 +743,7 @@ mod tests {
             names: &names,
             row: &row,
             parameters: &parameters,
+            marked: None,
         };
         for (template, filled) in [
             (

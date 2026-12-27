@@ -78,7 +78,8 @@ class ValidationResult(NamedTuple):
     or ``None``."""
     value: str | None
     """``sh:value``: the value node that caused the result, or the ``?value`` of a SPARQL query, if
-    any."""
+    any. (If a query returns a parameter of its constraint component, a blank node in it has the label
+    that it has in the shapes graph.)"""
     source_shape: str
     """``sh:sourceShape``."""
     constraint_component: str
@@ -129,6 +130,11 @@ class Shapes:
     ``base``). ``graph`` selects a named graph by its
     node ID, or several graphs that are read as one (``None`` for the default graph). Shapes are
     immutable and can be shared by any number of validators.
+
+    A blank node in a constraint (``sh:hasValue``, ``sh:in``, the parameters of a component) is a node
+    of the data only if ``source`` is the snapshot that is validated, or a version of its lineage with
+    which it shares the node. The blank nodes of documents and other snapshots are none of the data,
+    even if their labels are the same.
 
     Every shape of the graph is checked, whether or not a target leads to it:
     :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the

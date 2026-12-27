@@ -119,6 +119,7 @@ SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
+SHACL_QUERIES = "crates/chronograph-core/src/shacl/sparql.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
@@ -1519,6 +1520,38 @@ MUTATIONS = [
         "    Compiler::run(g, &kinds, &components, &in_order(g, &shapes)?, true)?;\n",
         "",
         "unused_definitions_are_checked_but_change_no_validation",
+        target="shacl",
+    ),
+    Mutation(
+        "a blank node of the shapes graph equals the one of the data that has its label",
+        SHACL_EVAL,
+        "if !(values.contains(t) && self.shared.has_term(t)) {",
+        "if !values.contains(t) {",
+        "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
+        target="shacl",
+    ),
+    Mutation(
+        "a query takes a parameter for the blank node of the data that has its label",
+        SHACL_QUERIES,
+        "        if shared.has_term(id) {\n",
+        "        if shared.has_term(id) || self.labels.is_empty() {\n",
+        "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
+        target="shacl",
+    ),
+    Mutation(
+        "a SHACL validator goes on with the shared blank nodes of the version that it left",
+        SHACL_API,
+        "            && inner.shapes.shared(compared, to) != *shared\n",
+        "            && inner.shapes.shared(compared, to) != *shared\n            && false\n",
+        "validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data",
+        target="shacl",
+    ),
+    Mutation(
+        "a validation report makes one node of a shape and a focus node with its label",
+        SHACL_API,
+        "            twice.retain(|label| !shared.has(label));\n",
+        "            twice.retain(|label| false && !shared.has(label));\n",
+        "reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart",
         target="shacl",
     ),
     Mutation(

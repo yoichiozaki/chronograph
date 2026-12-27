@@ -492,6 +492,10 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | an updated SHACL validator accepts an edge that is no triple, on which a new one fails | `validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail` (`tests/shacl.rs`) |
 | a moved reasoner accepts an edge that is no triple, on which a new one fails | `validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail` (`tests/shacl.rs`) |
 | SHACL shapes that no target leads to are not checked | `unused_definitions_are_checked_but_change_no_validation` (`tests/shacl.rs`) |
+| a blank node of the shapes graph equals the one of the data that has its label | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
+| a query takes a parameter for the blank node of the data that has its label | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
+| a SHACL validator goes on with the shared blank nodes of the version that it left | `validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data` (`tests/shacl.rs`) |
+| a validation report makes one node of a shape and a focus node with its label | `reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart` (`tests/shacl.rs`) |
 | a rebuilt SHACL validator reports every result as removed and inserted | `counters_report_only_the_results_that_changed` (`tests/shacl.rs`) |
 | a validator of entailments ignores the triples that are not entailed any more | `validations_of_entailments_equal_those_of_materialized_snapshots` (`tests/shacl.rs`) |
 | a validator of entailments takes a literal that has a class by entailment for a focus node | `validations_of_entailments_equal_those_of_materialized_snapshots` (`tests/shacl.rs`) |

@@ -942,6 +942,51 @@ class PyshaclOracleTests(unittest.TestCase):
                     model = model.symmetric_difference(rnd.sample(pool + AXIOMS, 5))
         self.assertGreater(more, 15)  # the entailments matter
 
+    def test_pyshacl_agrees_on_blank_nodes_in_constraints(self) -> None:
+        """A blank node of a constraint is a node of the data if both are graphs of one dataset."""
+        assert rdflib is not None and pyshacl is not None
+        prefixes = f"PREFIX sh: <{shacl.SH}> PREFIX : <{EX}> "
+        component = """
+            :Is a sh:ConstraintComponent ; sh:parameter [ sh:path :is ] ; sh:validator [
+                a sh:SPARQLAskValidator ; sh:ask "ASK { FILTER ($value = $is) }" ] .
+        """
+
+        def count(data: rdflib.Graph, shapes: rdflib.Graph) -> int:
+            conforms, report, _ = pyshacl.validate(data, shacl_graph=shapes)
+            assert isinstance(report, rdflib.Graph)
+            results = len(list(report.subjects(rdflib.RDF.type, rdflib.URIRef(shacl.SH + "ValidationResult"))))
+            self.assertEqual(conforms, results == 0)
+            return results
+
+        for constraint, expected in (
+            ("sh:hasValue _:n", (1, 0)),
+            ("sh:in ( :c _:n )", (1, 0)),
+            ("sh:not [ sh:hasValue _:n ]", (0, 1)),
+            (":is _:n", (1, 0)),
+        ):
+            # The blank node is described alike in both documents, which gives it one label.
+            alike = f":x :p _:n . :S {constraint} . "
+            shape = f"{component} :S sh:targetNode :x ; sh:path :p . "
+            data = rdf.parse(prefixes + alike, "turtle")
+            shapes = rdf.parse(prefixes + alike + shape, "turtle")
+            blank = [{n for n in s.nodes() if n.startswith("_:")} for s in (data, shapes)]
+            self.assertTrue(blank[0] and blank[0] < blank[1], constraint)
+            theirs = [rdflib.Graph().parse(data=prefixes + text, format="turtle") for text in (alike, alike + shape)]
+            self.assertEqual(count(*theirs), expected[0], constraint)
+            renamed = (prefixes + alike + shape).replace("_:n", "_:m")
+            for source in (prefixes + alike + shape, shapes, renamed, rdf.parse(renamed, "turtle")):
+                v = shacl.validator(data, shacl.Shapes(source))
+                self.assertEqual(v.result_count, expected[0], constraint)
+
+            one = f"{prefixes} :shapes {{ :S {constraint} . {shape} }} :data {{ :x :p _:n . }}"
+            dataset = rdflib.Dataset()
+            dataset.parse(data=one, format="trig")
+            graphs = [dataset.graph(rdflib.URIRef(EX + name)) for name in ("data", "shapes")]
+            self.assertEqual(count(*graphs), expected[1], constraint)
+            s = rdf.parse(one, "trig")
+            v = shacl.validator(s, shacl.Shapes(s, graph=EX + "shapes"), graph=EX + "data")
+            self.assertEqual(v.result_count, expected[1], constraint)
+
     def test_changes_equal_the_differences_of_pyshacl_reports(self) -> None:
         assert rdflib is not None
         logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose

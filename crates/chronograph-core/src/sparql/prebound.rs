@@ -505,6 +505,11 @@ impl Runner {
         self.store.matched + self.runs
     }
 
+    /// Whether the data or a query so far has this term.
+    pub(crate) fn knows(&self, id: &str) -> bool {
+        self.store.find_term(id).is_some()
+    }
+
     /// Evaluates `q` with the node IDs `values` for pre-bound variables (one without a value is an
     /// ordinary variable).
     ///

@@ -4,8 +4,8 @@
 //! content ([`super::dataset::stable_labels`]), so equal ones say that two blank nodes are described
 //! alike, not that they are one. A lineage is one dataset that its commits edit. Its versions share
 //! blank nodes: those that a version has which both of them contain, where the last such version counts
-//! ([`best_common`], several after some merges). A blank node that only one side has got since then is
-//! none of the other side, whatever its label is.
+//! ([`common`], several after some merges). A blank node that only one side has got since then is none
+//! of the other side, whatever its label is.
 //!
 //! What matters is that the common version has the label, not where. A blank node can lose every triple
 //! that it had, move from a triple into a triple term, or name a graph whose triples are all new, and it
@@ -36,22 +36,31 @@ pub(crate) struct Origin {
     version: Arc<VersionMeta>,
 }
 
-/// The blank nodes that two versions share.
+/// The blank nodes that an [`Origin`] shares with a version, or a document with whatever else there is.
+#[derive(Clone, PartialEq)]
 pub(crate) enum Shared {
-    /// All whose label both versions have: one of them contains the other.
+    /// All of the origin that the version still has, because it contains the origin.
     All,
     /// Those with these labels.
     Only(Labels),
 }
 
-#[cfg(test)]
 impl Shared {
-    /// Whether the blank nodes that both versions have with this label are one.
+    /// Whether the blank nodes that both have with this label are one.
     pub(crate) fn has(&self, label: &str) -> bool {
         match self {
             Shared::All => true,
             Shared::Only(labels) => labels.contains(label),
         }
+    }
+
+    /// Whether this node ID is one term in both: they share the blank nodes in it, if it has any.
+    pub(crate) fn has_term(&self, id: &str) -> bool {
+        let mut all = true;
+        if let Shared::Only(labels) = self {
+            for_each_blank_in_id(id, &mut |label| all &= labels.contains(label));
+        }
+        all
     }
 }
 
@@ -63,26 +72,61 @@ impl Origin {
         }
     }
 
-    /// The blank nodes that this version shares with `s`. If no version is known that both contain,
-    /// there are none; that is so between a version and what came after
-    /// [`Snapshot::without_history`], except for the version that was cut itself.
+    /// The blank nodes that this version shares with `s`, none if no version is known that both
+    /// contain.
     ///
-    /// The cost is that of finding the common version, and of reading `s` if neither contains the
-    /// other.
+    /// The cost is that of finding the common version, and of reading `s` unless it contains this
+    /// version.
     pub(crate) fn shared_with(&self, s: &Snapshot) -> Shared {
         if !std::ptr::eq(self.lineage.as_ptr(), Arc::as_ptr(&s.inner.lineage)) {
             return Shared::Only(Labels::new());
         }
         let (one, other) = (&self.version, &s.inner.meta);
-        let leads = |from: &VersionMeta, to: &VersionMeta| {
-            contained(to, from.id()).is_some() || descendant_path(from, to).is_some()
-        };
-        if leads(one, other) || leads(other, one) {
+        if contained(other, one.id()).is_some() || descendant_path(one, other).is_some() {
             return Shared::All;
         }
-        let common = best_common(&[one], other).into_iter();
+        let common = common(one, other).into_iter();
         Shared::Only(common.flat_map(|version| labels_of(version, s)).collect())
     }
+
+    /// Whether `before`, the answer of [`Origin::shared_with`] for `from`, is still the one for the
+    /// version that the commits `path` lead to from there. A version that contains this one leads to
+    /// others that do. And if the commits are newer than this version and merge nothing, it contains
+    /// none of them, so that what both sides contain is what it was. No answer goes beyond a cut of
+    /// the history.
+    pub(crate) fn holds_after(
+        &self,
+        before: &Shared,
+        from: &Snapshot,
+        path: &[&VersionMeta],
+    ) -> bool {
+        let parent = path.first().and_then(|m| m.parent.as_ref());
+        let new = |m: &&VersionMeta| m.merged.is_none() && m.seq > self.version.seq;
+        parent.is_some_and(|parent| Arc::ptr_eq(parent, &from.inner.meta))
+            && (matches!(before, Shared::All) || path.iter().all(new))
+    }
+}
+
+/// The versions that both contain and that no other such version contains. A history that
+/// [`Snapshot::without_history`] has started contains the version that was cut, and nothing before it
+/// is known.
+fn common<'a>(one: &'a Arc<VersionMeta>, other: &'a Arc<VersionMeta>) -> Vec<&'a VersionMeta> {
+    let best = best_common(&[one], other);
+    if !best.is_empty() {
+        return best.into_iter().map(|version| &**version).collect();
+    }
+    let [a, b] = [one, other].map(|version| {
+        let mut root: &VersionMeta = version;
+        while let Some(parent) = &root.parent {
+            root = parent;
+        }
+        root
+    });
+    let cut_in = |root: &VersionMeta, history| contained(history, root.continued()?);
+    // Two histories can start from one version, whose content their roots have.
+    let twice = a.continues.is_some() && a.continues == b.continues;
+    let cut = cut_in(a, other).or_else(|| cut_in(b, one));
+    cut.or(twice.then_some(b)).into_iter().collect()
 }
 
 /// New labels for the blank nodes of `b` that must not become blank nodes of `a` when the
@@ -139,7 +183,8 @@ fn labels_where(
     labels
 }
 
-fn add_labels(id: &str, labels: &mut Labels) {
+/// Adds the labels of the blank nodes in a node ID.
+pub(crate) fn add_labels(id: &str, labels: &mut Labels) {
     for_each_blank_in_id(id, &mut |label| {
         if !labels.contains(label) {
             labels.insert(label.clone());
@@ -155,8 +200,8 @@ fn blank_graph(key: &str) -> Option<&str> {
 /// The labels of the blank nodes of `version`, whose content is gone. It is that of `near`, which has an
 /// ancestor in common with it, with the commits since that ancestor undone and those of `version` made.
 fn labels_of(version: &VersionMeta, near: &Snapshot) -> Labels {
-    let (to, from) = paths_between(version, near.meta())
-        .expect("versions that one version contains have a common ancestor");
+    let (to, from) =
+        paths_between(version, near.meta()).expect("a common version is an ancestor or was cut");
     // What the commits change, and whether `version` has it.
     let mut nodes: HashMap<Handle, bool> = HashMap::new();
     let mut edges: HashMap<Edge, bool> = HashMap::new();
@@ -196,14 +241,6 @@ mod tests {
     use crate::graph::Graph;
     use crate::rdf::RdfView;
     use crate::rdf::mapping::edge_key;
-
-    /// Where a version comes from: its parent, and a version that it merged. A history that starts anew
-    /// has none, but it knows the version whose content it has.
-    #[derive(Default)]
-    struct Links {
-        from: Vec<usize>,
-        cut: Option<usize>,
-    }
 
     /// The labels in a snapshot, by its text.
     fn labels_in(s: &Snapshot) -> BTreeSet<String> {
@@ -253,62 +290,57 @@ mod tests {
 
     #[test]
     fn versions_share_the_blank_nodes_of_the_last_version_that_both_contain() {
-        let mut found = [0u32; 4];
+        let mut found = [0u32; 6];
         for seed in 0..60 {
             let mut rng = Rng::new(471 + seed);
             let mut g = Graph::new_multi(true);
             (0..4).for_each(|_| edit(&mut g, &mut rng));
-            let mut versions = vec![(g.commit(""), Links::default())];
+            // With the versions that each one contains.
+            let mut versions = vec![(g.commit(""), BTreeSet::from([0]))];
             while versions.len() < 14 {
                 let i = rng.below(versions.len() as u64) as usize;
                 let j = rng.below(versions.len() as u64) as usize;
-                let version = &versions[i].0;
-                let (next, from, cut) = match rng.below(12) {
-                    0 => (version.without_history(), vec![], Some(i)),
+                let (version, before) = &versions[i];
+                let (next, mut contained) = match rng.below(12) {
+                    0 => (version.without_history(), BTreeSet::from([i])),
                     1..=3 => match crate::merge(version, &versions[j].0, "") {
-                        Ok(merged) => (merged, vec![i, j], None),
+                        Ok(merged) => (merged, before | &versions[j].1),
                         // A conflict, or versions without a common one.
                         Err(_) => continue,
                     },
                     _ => {
                         let mut g = version.branch();
                         (0..1 + rng.below(3)).for_each(|_| edit(&mut g, &mut rng));
-                        (g.commit(""), vec![i], None)
+                        (g.commit(""), before.clone())
                     }
                 };
-                versions.push((next, Links { from, cut }));
+                contained.insert(versions.len());
+                versions.push((next, contained));
             }
 
-            // To the letter: what each version contains, and the labels that it has.
-            let mut contained: Vec<BTreeSet<usize>> = Vec::new();
-            for (v, (_, links)) in versions.iter().enumerate() {
-                let mut all = BTreeSet::from([v]);
-                links.from.iter().for_each(|&w| all.extend(&contained[w]));
-                contained.push(all);
-            }
             let texts: Vec<_> = versions.iter().map(|(s, _)| labels_in(s)).collect();
-            let root = |mut v: usize| {
-                while let Some(&w) = versions[v].1.from.first() {
-                    v = w;
-                }
-                v
-            };
-            for (i, (a, _)) in versions.iter().enumerate() {
-                for (j, (b, _)) in versions.iter().enumerate() {
-                    let common: BTreeSet<usize> = &contained[i] & &contained[j];
+            for (i, (a, in_a)) in versions.iter().enumerate() {
+                for (j, (b, in_b)) in versions.iter().enumerate() {
+                    let common = in_a & in_b;
                     let behind =
-                        |v: usize| common.iter().any(|&w| w != v && contained[w].contains(&v));
+                        |v: usize| common.iter().any(|&w| w != v && versions[w].1.contains(&v));
                     let mut expected: BTreeSet<&str> = BTreeSet::new();
                     for &v in common.iter().filter(|&&v| !behind(v)) {
                         expected.extend(texts[v].iter().map(String::as_str));
                     }
-                    // A history that starts from a version goes on with its blank nodes.
-                    for (v, w) in [(i, j), (j, i)] {
-                        if versions[root(w)].1.cut == Some(v) {
-                            expected.extend(texts[v].iter().map(String::as_str));
+                    let origin = Origin::of(a);
+                    let shared = origin.shared_with(b);
+                    for (w, (later, _)) in versions.iter().enumerate().skip(j + 1) {
+                        let Some(path) = descendant_path(b.meta(), later.meta()) else {
+                            continue;
+                        };
+                        let holds = origin.holds_after(&shared, b, &path);
+                        if holds {
+                            let now = origin.shared_with(later);
+                            assert!(shared == now, "seed {seed}: {i} and {j}, then {w}");
                         }
+                        found[4 + usize::from(holds)] += 1;
                     }
-                    let shared = Origin::of(a).shared_with(b);
                     for label in &texts[i] & &texts[j] {
                         let one = expected.contains(&*label);
                         assert_eq!(
