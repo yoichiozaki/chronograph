@@ -122,6 +122,7 @@ SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 SHACL_QUERIES = "crates/chronograph-core/src/shacl/sparql.rs"
+SHACL_HAZARDS = "crates/chronograph-core/src/shacl/hazards.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
@@ -1691,6 +1692,22 @@ MUTATIONS = [
         "asks_for_node(p, start, end)",
         "sparql::prebound::tests::paths_with_steps_that_may_be_empty_ask_whether_their_ends_are_in_the_graph",
         target="lib",
+    ),
+    Mutation(
+        "an update skips the focus nodes for which a query of a new validation would fail",
+        SHACL_API,
+        "Some(n @ 1..)) = (&c.hazards, hazards) {",
+        "Some(n @ u64::MAX..)) = (&c.hazards, hazards) {",
+        "updates_fail_where_a_query_of_a_new_validation_does",
+        target="shacl",
+    ),
+    Mutation(
+        "a triple term near the limit of nesting is no reason to evaluate the queries again",
+        SHACL_HAZARDS,
+        "|| self.levels < MAX_NESTING &&",
+        "|| false && self.levels < MAX_NESTING &&",
+        "updates_fail_where_a_query_of_a_new_validation_does",
+        target="shacl",
     ),
     Mutation(
         "OPTIONAL in a query relies on variables that only later patterns bind",

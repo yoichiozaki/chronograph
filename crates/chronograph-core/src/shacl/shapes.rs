@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::data::{Asserted, Data};
 use super::eval::Eval;
+use super::hazards::Hazards;
 use super::path::{self, Automaton, Path, Step, read_list};
 use super::sparql::{self, Component, SparqlConstraint};
 use super::vocab::*;
@@ -346,6 +347,8 @@ pub(crate) struct Compiled {
     /// Predicates the shapes read (paths, property pairs, targets, queries, and `rdf:type` and
     /// `rdfs:subClassOf` when classes matter).
     pub(crate) predicates: BTreeSet<Arc<str>>,
+    /// What can make the queries fail, if there are any.
+    pub(crate) hazards: Option<Hazards>,
 }
 
 impl Compiled {
@@ -1220,6 +1223,7 @@ fn check_parameters(
         classes: Vec::new(),
         closed: c.closed,
         predicates: BTreeSet::new(),
+        hazards: None,
     };
     let snapshot = g.snapshot()?;
     let graphs = Graphs::default();
@@ -1311,6 +1315,12 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         predicates.insert(Arc::from(RDF_TYPE));
         predicates.insert(Arc::from(RDFS_SUB_CLASS_OF));
     }
+    let mut hazards = None;
+    for constraint in c.shapes.iter().flat_map(|s| &s.constraints) {
+        if let Constraint::Sparql(c) = constraint {
+            c.add_hazards(hazards.get_or_insert_with(Hazards::new));
+        }
+    }
     Ok(Compiled {
         shapes: c.shapes,
         roots,
@@ -1319,5 +1329,6 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         classes: c.classes.into_iter().collect(),
         closed: c.closed,
         predicates,
+        hazards,
     })
 }

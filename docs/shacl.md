@@ -499,7 +499,16 @@ change can reach an unbounded number of focus nodes:
   have length zero.
   `"dynamic"` maintains insertions and removals alike;
 - a merge on the way, or a move to another branch, changes which blank nodes of the constants in the
-  shapes the data [shares](#the-data-graph).
+  shapes the data [shares](#the-data-graph);
+- a query can fail on the data graph. That is so if an edge that it may read, by its predicate, is [no
+  triple](rdf.md#the-mapping), or if the triple terms that its expressions make can exceed the limit of 64
+  levels because the data has a term that is nested nearly as deep. Whether the query comes to such an edge
+  depends on more than its solutions (a branch of a `UNION` is evaluated whether anything joins it or not,
+  and the order of patterns follows from the sizes of the data), so every version that has one is
+  validated from scratch, and `at` fails where a new validation does. For queries that say no predicate
+  (`$this ?p ?o`, a path that may be empty), any other edge in the data graph is one of these; in a named
+  graph it does no harm. The first update of a validator with queries looks at every edge of its version
+  once, and the later ones follow the changes.
 
 ```python
 c = shacl.validator(v1, shapes)                 # conservative

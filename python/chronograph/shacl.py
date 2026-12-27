@@ -246,9 +246,10 @@ class Validator:
         ``"dynamic"`` maintains insertions and removals. Either way only the focus nodes whose
         targets or reads a changed triple touches are validated again; changes of
         ``rdfs:subClassOf`` that alter the subclasses of a class the shapes use rebuild, and so does
-        a search for those focus nodes that takes more than half the work of a full validation
-        (``stats["reason"]`` says why). :class:`~chronograph.LineageError` for an ancestor, a sibling
-        or another lineage.
+        a search for those focus nodes that takes more than half the work of a full validation, or
+        data on which a query can fail (``stats["reason"]`` says why). It raises what a new validation
+        of ``target`` raises, and :class:`~chronograph.LineageError` for an ancestor, a sibling or
+        another lineage.
 
         A validator of a reasoner's entailments moves its :attr:`reasoner` along, or takes the
         given one, which has moved already: a :class:`~chronograph.ontology.Reasoner` with the same

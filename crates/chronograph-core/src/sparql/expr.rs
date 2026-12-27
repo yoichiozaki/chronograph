@@ -19,7 +19,7 @@ use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
 use super::pipeline::Cursor;
-use super::store::{Store, Tid, triple_id, triple_parts};
+use super::store::{Store, Tid, nesting, triple_id, triple_parts};
 use crate::error::Error;
 use crate::rdf::{
     BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
@@ -816,14 +816,8 @@ impl Eval<'_> {
             other => node_id(other).expect("a computed value"),
         };
         let [s, p, o] = [id(&parts[0]), id(&parts[1]), id(&parts[2])];
-        let mut levels = 0;
-        let mut inner = &*o;
-        while let Some([_, _, o]) = triple_parts(inner) {
-            levels += 1;
-            inner = o;
-        }
         match triple_id([&s, &p, &o]) {
-            Some(_) if levels >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
+            Some(_) if nesting(&o) >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
             Some(id) => Ok(Val::Triple(id)),
             None => bad(),
         }

@@ -2407,6 +2407,16 @@ order.
       patterns reject can still take the place of an unbound one. Rejected: validating all focus nodes
       after any change that a query can read (a price would concern every order), and recording the reads
       of each evaluation (memory for everything read, as in decision 69).
+    - **An error of a query is an answer, but not one that the analysis can follow (#550).** It tells which
+      triples can matter for the solutions. A plan reads more: each branch of a `UNION` on its own, and what
+      comes first by the numbers of neighbors. So one edge that is no triple, or one term at the limit of
+      nesting, made new validations fail on versions that an update had accepted. Errors have no other
+      sources, and data on which a query can fail are rare: so their number is counted, it follows the
+      changes, and while it is not zero every version is validated from scratch, with the reason. The first
+      update pays for a pass over the edges of the old version. Rejected: following what plans read (each
+      choice of the planner would have to be repeated in the analysis), evaluating sub-plans without errors
+      and raising them only for solutions that join (`BIND` and filters would have to carry them), and the
+      pass when a validator is built (most are never moved).
     - **The answer depends on the solutions alone.** The order in which the engine finds solutions follows
       from sizes that also change with triples that no pattern matches. A `LIMIT` or a `SAMPLE` would then
       change without a reason that the analysis could see. So ties are broken by the terms, and

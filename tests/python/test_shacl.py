@@ -747,6 +747,36 @@ class ShaclIncrementalTests(unittest.TestCase):
         modes["listed"] = listed
         return modes
 
+    def test_updates_fail_where_a_query_of_a_new_validation_fails(self) -> None:
+        # Nothing connects the new triple to the focus node, but the branch that reads it is evaluated on
+        # its own.
+        branches = ["{ ?x ex:q ?o . BIND(TRIPLE(?x, ex:a, ?o) AS ?t) }", "{ ?x ex:other ?o }"]
+        deep = EX + "o"
+        for _ in range(64):
+            deep = rdf.triple_term(EX + "u", EX + "p", deep)
+        start = rdf.parse(f"<{EX}a> <{EX}r> <{EX}x> .", "turtle")
+        for order in (branches, branches[::-1]):
+            shapes = shacl.Shapes(
+                PREFIXES
+                + f"""ex:S sh:targetNode ex:a ; sh:sparql [ sh:select \"\"\"PREFIX ex: <{EX}>
+                    SELECT $this {{ {" UNION ".join(order)} $this ex:r ?x }}\"\"\" ] ."""
+            )
+            for value, error in ((deep, cg.LimitExceededError), ("bad", cg.InvalidValueError), (EX + "o", None)):
+                g = start.branch()
+                g.add_nodes([EX + "y", value])
+                g.add_parallel_edge(EX + "y", value, 1, key=EX + "q")
+                version = g.commit()
+                validator = shacl.validator(start, shapes)
+                for old in (validator, validator.with_policy("dynamic")):
+                    if error is None:
+                        moved = old.at(version)
+                        self.assertEqual((moved.mode, moved.conforms), ("incremental", True))
+                        continue
+                    with self.assertRaises(error):
+                        shacl.validator(version, shapes)
+                    with self.assertRaises(error):
+                        old.at(version)
+
     def test_recursive_shapes_have_their_greatest_solution(self) -> None:
         shapes = shacl.Shapes(
             PREFIXES

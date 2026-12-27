@@ -102,6 +102,16 @@ pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
     Some([s.get(node_id(s))?, p, o.get(node_id(o))?])
 }
 
+/// How many levels of triple terms the term with this node ID has (as [`Term::nesting`]).
+pub(crate) fn nesting(mut id: &str) -> usize {
+    let mut levels = 0;
+    while let Some([_, _, o]) = triple_parts(id) {
+        levels += 1;
+        id = o;
+    }
+    levels
+}
+
 /// The node ID of a term in which the blank nodes have the labels that `new` gives them; `None` if it
 /// gives none. Nothing asks whether the labels are valid ones.
 pub(crate) fn with_labels(id: &str, new: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {

@@ -2419,6 +2419,168 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
     }
 }
 
+/// A triple term of so many levels.
+fn nested(levels: usize) -> String {
+    (0..levels).fold("ex:o".into(), |o, _| format!("<<( ex:s ex:p {o} )>>"))
+}
+
+/// A query can fail on an edge that no solution needs, for example in a branch of a `UNION` that joins
+/// nothing. Whatever it says about a new version, an update says as well.
+#[test]
+fn updates_fail_where_a_query_of_a_new_validation_does() {
+    // Each of them reads `ex:q` without the value that ?x has beside it, and puts one or two triple
+    // terms around what it finds.
+    let one = "?x ex:q ?o . BIND(TRIPLE(?x, ex:t, ?o) AS ?t)";
+    let two = "?x ex:q ?o . BIND(TRIPLE(?x, ex:t, ?o) AS ?t) BIND(<<( ex:s ex:t ?t )>> AS ?u)";
+    let around = [
+        "{ PART } UNION { ?x ex:other ?o } $this ex:r ?x",
+        "{ ?x ex:other ?o } UNION { PART } $this ex:r ?x",
+        "$this ex:r ?x { ?x ex:other ?o } UNION { PART }",
+        "$this ex:r ?x OPTIONAL { { PART } UNION { ?x ex:other ?o } }",
+        "$this ex:r ?x { SELECT $this ?x { PART } }",
+        "$this ex:r ?w FILTER NOT EXISTS { { PART } UNION { ?x ex:other ?o } ?w ex:r ?x }",
+    ];
+    // A step that may be empty asks for the nodes of the graph, which any edge can tell.
+    let empty = "?x ex:q? ?o";
+    for (part, levels) in [(one, 64), (two, 63), (empty, 65)] {
+        for query in around.map(|q| q.replace("PART", part)) {
+            let s = shapes(&format!(
+                "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"SELECT $this {{ {query} }}\" ] ."
+            ));
+            let mut g = Graph::new_multi(true);
+            load(&mut g, "ex:a ex:r ex:x .");
+            let start = g.commit("");
+            let deep = |levels: usize| {
+                let mut g = start.branch();
+                load(
+                    &mut g,
+                    &format!("ex:a ex:r ex:x . ex:y ex:q {} .", nested(levels)),
+                );
+                g.commit("a deep term")
+            };
+            let bad = |p: &str| {
+                let mut g = start.branch();
+                toggle(&mut g, [&ex("y"), "bad", &ex(p)]);
+                g.commit("an edge that is no triple")
+            };
+            for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+                let build = |s2: &Snapshot| Validator::build_with(s2, &s, policy, None);
+                let v = build(&start).unwrap();
+                let fails = if part == empty {
+                    bad("s")
+                } else {
+                    deep(levels)
+                };
+                for version in [fails, bad("q")] {
+                    let expected = build(&version).unwrap_err();
+                    assert_eq!(v.at(&version).unwrap_err(), expected, "{query}");
+                }
+                // One level less, and an edge that no query asks for.
+                let fine = if part == empty { None } else { Some(bad("s")) };
+                for version in fine.into_iter().chain([deep(levels - 1)]) {
+                    let next = v.at(&version).unwrap();
+                    assert_eq!(next.mode(), UpdateMode::Incremental, "{query}");
+                    check_equal_to_fresh(&next, &query);
+                }
+            }
+            if part == empty {
+                continue;
+            }
+            // The entailments of a graph with such a term.
+            let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+            let entail = |s2: &Snapshot| {
+                let r = Reasoner::build_with(s2, Profile::Rdfs, options).unwrap();
+                Validator::from_reasoner(&r, &s, UpdatePolicy::Dynamic)
+            };
+            let version = deep(levels);
+            let expected = entail(&version).unwrap_err();
+            assert_eq!(
+                entail(&start).unwrap().at(&version).unwrap_err(),
+                expected,
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_edge_that_a_query_may_fail_on_stays_a_reason_to_validate_everything() {
+    // The two patterns are matched from the end with fewer edges, whatever their predicates are. From
+    // ex:c the query comes to the edge that is no triple.
+    let s = shapes(&format!(
+        "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select
+           \"SELECT $this {{ $this ex:p ?x . ?x ex:q ex:c }}\" ] ."
+    ));
+    let build = |s2: &Snapshot| Validator::build_with(s2, &s, UpdatePolicy::Dynamic, None);
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p ex:x , ex:y . ex:x ex:q ex:c .");
+    toggle(&mut g, ["bad", &ex("c"), &ex("q")]);
+    let v = build(&g.commit("not read")).unwrap();
+    assert_eq!(v.result_count(), 1);
+    let add = |g: &mut Graph, s: &str| toggle(g, [&ex(s), &ex("z"), &ex("other")]);
+    add(&mut g, "b");
+    let same = v.at(&g.commit("another node")).unwrap();
+    let reason = same.stats().reason.clone().unwrap();
+    assert!(
+        reason.starts_with("a query can fail wherever it is evaluated: 1 of the edges"),
+        "{reason}"
+    );
+    check_equal_to_fresh(&same, "with an edge that is no triple");
+    add(&mut g, "a");
+    let other_way = g.commit("more edges from ex:a");
+    let expected = build(&other_way).unwrap_err();
+    assert_eq!(same.at(&other_way).unwrap_err(), expected);
+    // Once the edge is gone nothing can fail, and updates look at the changes alone again.
+    toggle(&mut g, ["bad", &ex("c"), &ex("q")]);
+    let good = same.at(&g.commit("RDF alone")).unwrap();
+    assert_eq!(
+        (good.mode(), good.result_count()),
+        (UpdateMode::Incremental, 1)
+    );
+    check_equal_to_fresh(&good, "without the edge");
+    add(&mut g, "x");
+    let next = good.at(&g.commit("another node")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+}
+
+/// With a constant or a parameter at the limit of nesting, a query fails on data without such a term.
+#[test]
+fn a_query_with_a_term_at_the_limit_of_nesting_may_fail_on_any_data() {
+    let arm = |term: &str| {
+        format!(
+            "{{ ?x ex:q ?o . BIND(TRIPLE(?x, ex:t, {term}) AS ?t) }} UNION {{ ?x ex:other ?o }} $this ex:r ?x"
+        )
+    };
+    for levels in [63, 64] {
+        let deep = nested(levels);
+        let constant = format!(
+            "ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"SELECT $this {{ {} }}\" ] .",
+            arm(&deep)
+        );
+        let parameter = format!(
+            "ex:S sh:targetNode ex:a ; ex:term {deep} . ex:Of a sh:ConstraintComponent ;
+               sh:parameter [ sh:path ex:term ] ; sh:nodeValidator [ a sh:SPARQLSelectValidator ;
+                 sh:prefixes ex:voc ; sh:select \"SELECT $this {{ {} }}\" ] .",
+            arm("$term")
+        );
+        for shape in [constant, parameter] {
+            let shapes = shapes(&format!("{VOC} {shape}"));
+            let mut g = Graph::new_multi(true);
+            load(&mut g, "ex:a ex:r ex:x .");
+            let v = Validator::build_with(&g.commit(""), &shapes, UpdatePolicy::Dynamic, None);
+            load(&mut g, "ex:a ex:r ex:x . ex:y ex:q 1 .");
+            let next = g.commit("");
+            let moved = v.unwrap().at(&next);
+            if levels == 64 {
+                let fresh = Validator::build(&next, &shapes).unwrap_err();
+                assert_eq!(moved.unwrap_err(), fresh);
+            } else {
+                assert_eq!(moved.unwrap().mode(), UpdateMode::Incremental);
+            }
+        }
+    }
+}
+
 /// What the rules for queries say about the syntax of SPARQL 1.2, and what it reads.
 #[test]
 fn queries_may_have_the_syntax_of_sparql_1_2() {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::ValidationResult;
 use super::eval::{Eval, kind, literal};
+use super::hazards::Hazards;
 use super::path::Path;
 use super::shapes::{KIND_IRI, KIND_LITERAL, Shape, Triples, is_resource, literal_parts, text};
 use super::vocab::*;
@@ -44,6 +45,11 @@ impl SparqlConstraint {
         let parameters = self.parameters.iter();
         origins.extend(parameters.map(|(p, v)| (p.clone(), Origin::Term(v.clone()))));
         (&self.query, origins)
+    }
+
+    /// Adds what can make the query fail.
+    pub(crate) fn add_hazards(&self, all: &mut Hazards) {
+        all.add(&self.query, self.terms());
     }
 
     /// The terms of the shapes graph that the query gets.

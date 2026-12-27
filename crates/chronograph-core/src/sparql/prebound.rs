@@ -54,6 +54,13 @@ pub(crate) struct Prebound {
     given: Vec<Var>,
     /// The pre-bound variables whose value must be in the graph for some path of length zero.
     loose: Vec<Var>,
+    /// The predicates of the triples that a plan may read (`None`: any).
+    pub(crate) predicates: Option<BTreeSet<Arc<str>>>,
+    /// How many triple terms its expressions make: each one can be around the others. (Those of its
+    /// patterns are in the data.)
+    pub(crate) triple_terms: usize,
+    /// The most levels of triple terms that a constant in it has.
+    pub(crate) nesting: usize,
 }
 
 impl PartialEq for Prebound {
@@ -214,6 +221,22 @@ fn asks_for_node(path: &ast::Path, start: bool, end: bool) -> bool {
                     .any(|(i, p)| asks_for_node(p, start && i == 0, end && i + 1 == items.len()))
         }
         ast::Path::Alternative(items) => items.iter().any(|p| asks_for_node(p, start, end)),
+    }
+}
+
+/// Adds the predicates of the triples that finding the matches of a path may read, `false` for any. (A
+/// step that may be empty can ask whether a node has a triple at all.)
+fn steps_of(path: &ast::Path, out: &mut BTreeSet<Arc<str>>) -> bool {
+    match path {
+        ast::Path::Iri(p) => {
+            out.insert(p.as_arc().clone());
+            true
+        }
+        ast::Path::Inverse(p) | ast::Path::OneOrMore(p) => steps_of(p, out),
+        ast::Path::Sequence(items) | ast::Path::Alternative(items) => {
+            items.iter().all(|p| steps_of(p, out))
+        }
+        ast::Path::ZeroOrMore(_) | ast::Path::ZeroOrOne(_) | ast::Path::Negated(_) => false,
     }
 }
 
@@ -439,13 +462,25 @@ impl Prebound {
             }
         });
         let mut loose: BTreeSet<Var> = BTreeSet::new();
-        walk_query(&mut query, &mut |part| {
-            if let Part::Group(Group::Elems(elems)) = part {
-                for t in triples(elems).filter(|t| asks_for_ends(t)) {
-                    let ends = [&t.subject, &t.object].into_iter();
-                    loose.extend(ends.filter_map(TermPat::var).cloned());
+        let mut predicates = Some(BTreeSet::new());
+        let (mut made, mut nesting) = (0, 0);
+        walk_query(&mut query, &mut |part| match part {
+            Part::Group(Group::Elems(elems)) => {
+                for t in triples(elems) {
+                    let ends = [&t.subject, &t.object];
+                    if asks_for_ends(t) {
+                        loose.extend(ends.into_iter().filter_map(TermPat::var).cloned());
+                    }
+                    predicates = predicates.take().and_then(|mut all| {
+                        let known = matches!(&t.predicate, Pred::Path(p) if steps_of(p, &mut all));
+                        known.then_some(all)
+                    });
+                    nesting = ends.iter().map(|t| t.nesting()).fold(nesting, usize::max);
                 }
             }
+            Part::Expr(Expr::Builtin(Builtin::Triple, _)) => made += 1,
+            Part::Expr(Expr::Term(t)) => nesting = nesting.max(t.nesting()),
+            _ => {}
         });
         loose.retain(|v| given.contains(v));
         Ok(Prebound {
@@ -453,6 +488,9 @@ impl Prebound {
             query,
             given,
             loose: loose.into_iter().collect(),
+            predicates,
+            triple_terms: made,
+            nesting,
         })
     }
 }
@@ -1310,11 +1348,47 @@ mod tests {
         format!(":n{s} :{p} :n{} .", rng.below(10).min(rng.below(10)))
     }
 
+    /// A subject, an object and a key.
+    type Edge = [String; 3];
+
+    /// A parallel edge that is no triple.
+    fn random_other_edge(rng: &mut Rng) -> Edge {
+        let node = |rng: &mut Rng| format!("{EX}n{}", rng.below(5));
+        let p = [":p", ":q", ":r", ":says"][rng.below(4) as usize].replace(':', EX);
+        match rng.below(3) {
+            0 => [node(rng), "bad id".into(), p],
+            1 => ["\"1\"".into(), node(rng), p],
+            _ => [node(rng), node(rng), "knows".into()],
+        }
+    }
+
+    /// A triple with a term at the limit of nesting or a little below.
+    fn random_deep_triple(rng: &mut Rng) -> String {
+        let levels = 60 + rng.below(5);
+        let o = format!(":n{}", rng.below(4));
+        let term = (0..levels).fold(o, |o, _| format!("<<( :n0 :p {o} )>>"));
+        let p = [":p", ":q", ":says"][rng.below(3) as usize];
+        format!(":n{} {p} {term} .", rng.below(5))
+    }
+
     fn commit(g: &mut Graph, triples: &BTreeSet<String>) -> Snapshot {
+        commit_with(g, triples, &BTreeSet::new())
+    }
+
+    fn commit_with(g: &mut Graph, triples: &BTreeSet<String>, others: &BTreeSet<Edge>) -> Snapshot {
         let text: String = triples.iter().map(String::as_str).collect();
         let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
         let text = format!("@prefix : <{EX}> . @prefix rdf: <{rdf}> . {text}");
         rdf::load_into(g, &text, Format::Turtle, &ParseOptions::default()).unwrap();
+        for [s, o, key] in others {
+            for id in [s, o] {
+                if !g.has_node(id) {
+                    g.add_node(id).unwrap();
+                }
+            }
+            let none = Vec::<(&str, crate::Value)>::new();
+            g.add_parallel_edge(s, o, Some(key), 1, none).unwrap();
+        }
         g.commit("")
     }
 
@@ -1656,33 +1730,117 @@ mod tests {
 
     #[test]
     fn validation_follows_random_queries_through_versions() {
-        let [moved, validated, all, violations] = follow_through_versions(false);
+        let shapes = |terms: bool| move |seed: u64| case(seed, terms).shapes;
+        let [moved, validated, all, violations, failed] =
+            follow_through_versions(&shapes(false), false, false);
         assert!(moved > 3000 && violations > 5000, "{moved}, {violations}");
         assert!(validated * 10 < all * 9, "{validated} of {all}");
+        assert_eq!(failed, 0);
         // A triple term does not connect the variables in it, so more nodes are validated.
-        let [moved, validated, all, violations] = follow_through_versions(true);
+        let [moved, validated, all, violations, failed] =
+            follow_through_versions(&shapes(true), true, false);
         assert!(moved > 3000 && violations > 3000, "{moved}, {violations}");
         assert!(validated < all, "{validated} of {all}");
+        assert_eq!(failed, 0);
+    }
+
+    /// A shapes graph with a query whose groups are evaluated on their own, although a pattern beside them
+    /// connects them to `$this`.
+    fn groups_apart(seed: u64) -> String {
+        let mut rng = Rng::new(seed);
+        let mut pick = |of: &[&'static str]| of[rng.below(of.len() as u64) as usize];
+        let predicates = [":p", ":q", ":r"];
+        let mut parts = vec![format!("$this {} ?x . ", pick(&predicates))];
+        for _ in 0..2 {
+            let mut group = || {
+                let (p, q) = (pick(&predicates), pick(&predicates));
+                match pick(&["path", "path", "term", "terms", "two"]) {
+                    "path" => format!("{{ ?x {p}{} ?o }} ", pick(&["", "", "?", "*"])),
+                    "term" => format!("{{ ?x {p} ?o . BIND(TRIPLE(?x, :p, ?o) AS ?t) }} "),
+                    "terms" => {
+                        format!("{{ ?o {p} ?x . BIND(<<( :n0 :p <<( :n1 :p ?o )>> )>> AS ?t) }} ")
+                    }
+                    _ => format!("{{ ?x {p} ?y . ?y {q} ?o }} "),
+                }
+            };
+            let (a, b) = (group(), group());
+            let part = match pick(&["union", "union", "optional", "select", "exists"]) {
+                "union" => format!("{a} UNION {b} "),
+                "optional" => format!("OPTIONAL {a} "),
+                "select" => format!("{{ SELECT $this ?x {a} }} "),
+                _ => format!(
+                    "FILTER NOT EXISTS {{ {a} UNION {b} $this {} ?o }} ",
+                    pick(&predicates)
+                ),
+            };
+            if pick(&["before", "after"]) == "before" {
+                parts.insert(0, part);
+            } else {
+                parts.push(part);
+            }
+        }
+        format!(
+            "@prefix : <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+             :S a sh:NodeShape ; sh:targetNode :n0, :n1, :n2, :n3 ; sh:sparql [ sh:select
+               \"\"\"PREFIX : <{EX}> SELECT $this ?x {{ {} }}\"\"\" ] .",
+            parts.concat()
+        )
+    }
+
+    /// Updates fail on the versions on which new validations do, with the same error.
+    #[test]
+    fn validation_follows_random_queries_that_fail() {
+        let shapes: [(&dyn Fn(u64) -> String, bool); 3] = [
+            (&|seed| case(seed, false).shapes, false),
+            (&|seed| case(seed, true).shapes, true),
+            (&groups_apart, false),
+        ];
+        for (shapes, terms) in shapes {
+            let [moved, _, _, violations, failed] = follow_through_versions(shapes, terms, true);
+            assert!(moved > 1000 && violations > 1000, "{moved}, {violations}");
+            assert!(failed > 200, "{failed}");
+        }
     }
 
     /// The numbers of updates, of the focus nodes that they validated, of all focus nodes of their
-    /// versions, and of results.
-    fn follow_through_versions(terms: bool) -> [u64; 4] {
+    /// versions, of results and, if there are `hazards`, of versions on which queries fail.
+    fn follow_through_versions(
+        shapes: &dyn Fn(u64) -> String,
+        terms: bool,
+        hazards: bool,
+    ) -> [u64; 5] {
         let (mut moved, mut validated, mut fresh_nodes, mut violations) = (0, 0, 0, 0);
+        let mut failed = 0;
         for seed in 0..300 {
-            let (c, ties) = (case(seed, terms), seed % 3 == 0);
-            let shapes = Shapes::parse(&c.shapes, Format::Turtle, None)
-                .unwrap_or_else(|e| panic!("{}: {e}", c.shapes));
+            let (text, ties) = (shapes(seed), seed % 3 == 0);
+            let shapes = Shapes::parse(&text, Format::Turtle, None)
+                .unwrap_or_else(|e| panic!("{text}: {e}"));
             let mut rng = Rng::new(seed + 1000);
             let mut triples: BTreeSet<String> = (0..14)
                 .map(|_| random_triple(&mut rng, terms, ties))
                 .collect();
+            let mut others: BTreeSet<Edge> = BTreeSet::new();
             let mut g = Graph::new_multi(true);
             let first = commit(&mut g, &triples);
             let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
             let mut ours = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative]
                 .map(|policy| build(&first, policy).unwrap());
             for step in 0..8 {
+                if hazards {
+                    match rng.below(8) {
+                        0 | 1 => {
+                            others.insert(random_other_edge(&mut rng));
+                        }
+                        2 | 3 => {
+                            triples.insert(random_deep_triple(&mut rng));
+                        }
+                        4 | 5 => {
+                            others.clear();
+                            triples.retain(|t| t.len() < 500);
+                        }
+                        _ => {}
+                    }
+                }
                 for _ in 0..1 + rng.below(3) {
                     let t = random_triple(&mut rng, terms, ties);
                     if rng.below(2) == 0 {
@@ -1694,17 +1852,26 @@ mod tests {
                         }
                     }
                 }
-                let next = commit(&mut g, &triples);
-                let fresh = build(&next, UpdatePolicy::Dynamic).unwrap();
+                let next = commit_with(&mut g, &triples, &others);
+                let fresh = match build(&next, UpdatePolicy::Dynamic) {
+                    Ok(fresh) => fresh,
+                    Err(e) => {
+                        for v in &ours {
+                            let error = v.at(&next).expect_err(&text);
+                            assert_eq!(error, e, "seed {seed}, step {step}: {text}");
+                        }
+                        failed += 1;
+                        continue;
+                    }
+                };
                 violations += fresh.result_count() as u64;
                 for v in &mut ours {
                     *v = v.at(&next).unwrap();
                     assert_eq!(
                         v.results(),
                         fresh.results(),
-                        "seed {seed}, step {step}, {:?}: {}\n{triples:#?}",
-                        v.stats(),
-                        c.shapes
+                        "seed {seed}, step {step}, {:?}: {text}\n{triples:#?}",
+                        v.stats()
                     );
                     if v.mode() == UpdateMode::Incremental {
                         moved += 1;
@@ -1714,7 +1881,9 @@ mod tests {
                 }
             }
         }
-        println!("{moved} updates, {validated} of {fresh_nodes} focus nodes, {violations} results");
-        [moved, validated, fresh_nodes, violations]
+        println!(
+            "{moved} updates, {validated} of {fresh_nodes} focus nodes, {violations} results, {failed} failures"
+        );
+        [moved, validated, fresh_nodes, violations, failed]
     }
 }
