@@ -51,7 +51,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::hash::Hash;
@@ -96,6 +96,11 @@ const MARKER_TEXT: &str = "chronograph repository, format 1\n";
 const PUBLISH_ATTEMPTS: usize = 1000;
 /// How often other work starts again because a garbage collection got in between.
 const COLLECTED_ATTEMPTS: usize = 100;
+/// How often [`Repository::look_up`] looks at a ref that moves whenever it looks. Moving a ref takes
+/// much longer than a look, so this many are never needed; but a look has to end.
+const REF_LOOKS: usize = 100;
+/// How many refs [`Repository::refs`] looks at together. On POSIX, their files are open meanwhile.
+const REFS_AT_ONCE: usize = if cfg!(unix) { 16 } else { 256 };
 
 /// Content-addressed ID of a commit together with its whole history: the SHA-256 of its
 /// canonical object (see the module documentation). Displayed as 64 lowercase hex digits.
@@ -665,7 +670,14 @@ fn write_atomic(
         let written = ready().and_then(|()| {
             #[cfg(test)]
             tests::step("write: ready");
-            let written = file.write_all(data).and_then(|()| file.sync_all());
+            let written = file.write_all(data).and_then(|()| {
+                if cfg!(not(unix)) && !keep_existing {
+                    // Readers tell it from the file it replaces by this time (see [`RefFile`]). The
+                    // file system takes it from a clock that stands still for milliseconds.
+                    let _ = file.set_modified(SystemTime::now());
+                }
+                file.sync_all()
+            });
             written.map_err(|e| io_error(&tmp, e))
         });
         drop(file);
@@ -701,6 +713,86 @@ fn write_atomic(
     #[cfg(test)]
     tests::step("write: done");
     sync_dir(dir)
+}
+
+/// A ref file as it was read. Writers replace or delete such a file, but never change it.
+struct RefFile {
+    content: Vec<u8>,
+    /// Device and inode number, which no other file gets while this one is open.
+    #[cfg(unix)]
+    id: (u64, u64),
+    #[cfg(unix)]
+    _open: fs::File,
+    /// The time it was written. Elsewhere the standard library tells no numbers of files, but
+    /// writers give every ref file a time of its own ([`write_atomic`]).
+    #[cfg(not(unix))]
+    id: SystemTime,
+}
+
+impl RefFile {
+    /// Reads the file of a ref; `None` if there is none.
+    fn read(path: &Path) -> Result<Option<RefFile>> {
+        let read = || -> io::Result<_> {
+            let mut file = fs::File::open(path)?;
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            let metadata = file.metadata()?;
+            Ok(Some(RefFile {
+                content,
+                #[cfg(unix)]
+                id: {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.dev(), metadata.ino())
+                },
+                #[cfg(unix)]
+                _open: file,
+                #[cfg(not(unix))]
+                id: metadata.modified()?,
+            }))
+        };
+        let read = retrying(|| match read() {
+            // Absent, below a ref (a file where a directory would be), or a directory: it holds the
+            // refs nested below the name, which is not a ref itself.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            // Windows does not say that it is a directory.
+            Err(_) if path.is_dir() => Ok(None),
+            other => other,
+        });
+        read.map_err(|e| io_error(path, e))
+    }
+
+    /// Whether `other` is this file.
+    fn is(&self, other: &RefFile) -> bool {
+        self.id == other.id && self.content == other.content
+    }
+
+    /// The commit that this file of ref `name` holds.
+    fn commit(&self, name: &str) -> Result<CommitId> {
+        let text = std::str::from_utf8(&self.content).ok();
+        text.and_then(|text| text.trim_end().parse().ok())
+            .ok_or_else(|| invalid(format!("ref {name:?} is corrupted")))
+    }
+}
+
+/// `name` with the case of every letter swapped.
+fn swap_case(name: &str) -> String {
+    let swap = |c: char| {
+        if c.is_ascii_uppercase() {
+            c.to_ascii_lowercase()
+        } else {
+            c.to_ascii_uppercase()
+        }
+    };
+    name.chars().map(swap).collect()
 }
 
 /// The first bytes of an object: enough for [`links_in`].
@@ -932,6 +1024,8 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 /// ```
 pub struct Repository {
     root: PathBuf,
+    /// Where the `refs` directory really is, if known (see [`Repository::is_told`]).
+    real_refs: PathBuf,
     lock_timeout: Duration,
     /// Remembered versions, one per commit (see [`Repository::remember`]). With a commit, its
     /// whole history is remembered.
@@ -969,8 +1063,10 @@ impl Repository {
     /// Opens an existing repository; `Io` if `path` is not one. A relative `path` is resolved
     /// against the current directory now (see [`Repository::path`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
+        let root = absolute(path.as_ref())?;
         let repo = Repository {
-            root: absolute(path.as_ref())?,
+            real_refs: fs::canonicalize(root.join("refs")).unwrap_or_default(),
+            root,
             lock_timeout: Duration::from_secs(10),
             loaded: Mutex::new(HashMap::new()),
         };
@@ -1455,64 +1551,95 @@ impl Repository {
     /// The commit a ref points to, `None` if there is no such ref. Names are compared exactly, also
     /// where the file system ignores case: `MAIN` is not `main`.
     pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
-        self.read_ref(name, true)
+        Ok(self.look_up(&[name])?[0])
     }
 
-    /// The commit in the file of ref `name`. Where the file system ignores case, the file opens
-    /// under other spellings of its name, too; with `exact` those are no refs.
-    fn read_ref(&self, name: &str, exact: bool) -> Result<Option<CommitId>> {
-        let path = self.ref_path(name)?;
-        // A directory holds the refs nested below `name`, which is not a ref itself.
-        if path.is_dir() {
-            return Ok(None);
-        }
-        match read_retrying(&path) {
-            Ok(_) if exact && !self.is_spelled(name)? => Ok(None),
-            Ok(bytes) => std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|text| text.trim_end().parse().ok())
-                .map(Some)
-                .ok_or_else(|| invalid(format!("ref {name:?} is corrupted"))),
-            // Absent, or below a ref (a file where a directory would be).
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
+    /// The commits that refs `names` point to, `None` for each one that does not exist.
+    fn look_up(&self, names: &[&str]) -> Result<Vec<Option<CommitId>>> {
+        let mut out = vec![None; names.len()];
+        let mut files = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let path = self.ref_path(name)?;
+            if let Some(file) = RefFile::read(&path)? {
+                files.push((i, path, file));
             }
-            Err(_) if path.is_dir() => Ok(None),
-            Err(e) => Err(io_error(&path, e)),
         }
+        // Where the file system ignores case, a file opens under every spelling of its name. So ask
+        // how it is spelled, and then read it again: if others have deleted or replaced it
+        // meanwhile, the answer was about another file, or about none.
+        let mut looks = 0;
+        while let Some((_, path, _)) = files.first() {
+            if looks == REF_LOOKS {
+                return Err(Error::Io {
+                    path: path.display().to_string(),
+                    message: "the ref moves faster than it can be read".into(),
+                });
+            }
+            looks += 1;
+            #[cfg(test)]
+            tests::look("read");
+            let mut listed = HashMap::new();
+            let mut moved = Vec::new();
+            for (i, path, before) in files {
+                let name = names[i];
+                let exact =
+                    names.len() == 1 && self.is_told(name) || self.is_listed(name, &mut listed)?;
+                #[cfg(test)]
+                tests::look("asked");
+                match RefFile::read(&path)? {
+                    Some(after) if after.is(&before) => {
+                        if exact {
+                            out[i] = Some(before.commit(name)?);
+                        }
+                    }
+                    Some(after) => moved.push((i, path, after)),
+                    None => {}
+                }
+            }
+            files = moved;
+        }
+        Ok(out)
     }
 
-    /// Whether ref `name`, whose file exists under some spelling, has exactly this one.
-    fn is_spelled(&self, name: &str) -> Result<bool> {
-        let refs = self.root.join("refs");
-        // Windows knows the real name of an open file; asking for it saves reading directories.
-        if cfg!(windows)
-            && let Ok(real) = fs::canonicalize(refs.join(name))
-            && real.ends_with(name)
-        {
-            return Ok(true);
-        }
-        let swap = |c: char| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else {
-                c.to_ascii_uppercase()
-            }
-        };
-        let other: String = name.chars().map(swap).collect();
-        if other == name || !refs.join(other).exists() {
-            return Ok(true); // No letters, or a file system that tells the two apart.
-        }
-        let mut dir = refs;
+    /// Whether the file system tells that the file of ref `name` is spelled like this. That saves
+    /// reading directories, but only some do, and none tells the name of a link.
+    fn is_told(&self, name: &str) -> bool {
+        // Windows and macOS tell the real name. Linux only repeats the question; therefore they are
+        // asked with the other spelling.
+        fs::canonicalize(self.root.join("refs").join(swap_case(name))).is_ok_and(|real| {
+            real.strip_prefix(&self.real_refs)
+                .is_ok_and(|real| real == Path::new(name))
+        })
+    }
+
+    /// Whether the file of ref `name`, which exists under some spelling, has exactly this one in the
+    /// directories. They are read unless they are in `listed`, and added to it.
+    fn is_listed(
+        &self,
+        name: &str,
+        listed: &mut HashMap<PathBuf, HashSet<OsString>>,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        tests::look("not told");
+        let mut dir = self.root.join("refs");
         for part in name.split('/') {
-            let entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
-            if !entries.iter().any(|(name, _)| *name == part) {
-                return Ok(false);
+            let other = swap_case(part);
+            // Without letters there is one spelling. If the other one is not found although the file
+            // is there, the file system tells the two apart. On Windows, files of earlier versions
+            // may have equal times, so the file may have been gone for a moment: look for its name.
+            let alone = other == part
+                || cfg!(unix)
+                    && fs::symlink_metadata(dir.join(other))
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            if !alone {
+                if !listed.contains_key(&dir) {
+                    let entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
+                    let names = entries.into_iter().map(|(name, _)| name).collect();
+                    listed.insert(dir.clone(), names);
+                }
+                if !listed[&dir].contains(OsStr::new(part)) {
+                    return Ok(false);
+                }
             }
             dir.push(part);
         }
@@ -1607,15 +1734,14 @@ impl Repository {
         }
         #[cfg(test)]
         tests::step("refs: listed");
+        names.retain(|name| check_ref_name(name).is_ok());
         names.sort();
         let mut out = Vec::new();
-        for name in names {
-            if check_ref_name(&name).is_err() {
-                continue;
-            }
-            // The directories say how the names are spelled.
-            if let Some(id) = self.read_ref(&name, false)? {
-                out.push((name, id));
+        for names in names.chunks(REFS_AT_ONCE) {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            // A ref with another spelling may have taken the place of one that was listed.
+            for (name, id) in names.iter().zip(self.look_up(&names)?) {
+                out.extend(id.map(|id| (name.to_string(), id)));
             }
         }
         Ok(out)
@@ -2634,7 +2760,8 @@ impl Remote for Repository {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     use super::*;
     use crate::graph::Graph;
@@ -2653,6 +2780,7 @@ mod tests {
         static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
         static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static LOOKS: Cell<bool> = const { Cell::new(false) };
     }
 
     type Hook = Box<dyn FnMut(&str)>;
@@ -2663,6 +2791,14 @@ mod tests {
         if let Some(mut hook) = ON_STEP.with(|h| h.borrow_mut().take()) {
             hook(at);
             ON_STEP.with(|h| *h.borrow_mut() = Some(hook));
+        }
+    }
+
+    /// A step of a look at refs ([`Repository::look_up`]). Every operation takes many of them, so
+    /// only the test of these looks gets to see them.
+    pub(super) fn look(at: &str) {
+        if LOOKS.get() {
+            step(at);
         }
     }
 
@@ -2874,6 +3010,143 @@ mod tests {
             "x"
         );
         drop(others);
+    }
+
+    /// A file below `refs` at one moment: its name and its content.
+    type State = Option<(&'static str, &'static str)>;
+
+    /// Runs `f`, which looks at refs, in state `begin`; at the steps given it changes to those of
+    /// `plan`. Returns the result and the states there were. With `coarse`, all files have the same
+    /// time.
+    fn while_changing<T>(
+        repo: &Repository,
+        begin: State,
+        plan: &[(usize, State)],
+        coarse: bool,
+        f: impl FnOnce() -> T,
+    ) -> (T, Vec<State>) {
+        let refs = repo.path().join("refs");
+        let change = move |from: State, to: State| {
+            if let Some((name, _)) = from {
+                fs::remove_file(refs.join(name)).unwrap();
+                if let Some((dir, _)) = name.split_once('/') {
+                    fs::remove_dir(refs.join(dir)).unwrap();
+                }
+            }
+            if let Some((name, content)) = to {
+                let path = refs.join(name);
+                create_dirs(parent_dir(&path)).unwrap();
+                write_atomic(&path, content.as_bytes(), false, || Ok(())).unwrap();
+                if coarse {
+                    let file = OpenOptions::new().write(true).open(&path).unwrap();
+                    file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+                }
+            }
+        };
+        change(None, begin);
+        let states = Rc::new(RefCell::new(vec![begin]));
+        let (seen, plan, others) = (states.clone(), plan.to_vec(), change.clone());
+        let mut steps = 0;
+        let hook = move |_: &str| {
+            for (_, state) in plan.iter().filter(|(at, _)| *at == steps) {
+                let last = *seen.borrow().last().unwrap();
+                others(last, *state);
+                seen.borrow_mut().push(*state);
+            }
+            steps += 1;
+        };
+        LOOKS.set(true);
+        let out = interleaved(hook, f);
+        LOOKS.set(false);
+        let states = states.take();
+        change(*states.last().unwrap(), None);
+        (out, states)
+    }
+
+    /// Others create, move and delete refs while somebody looks at them, and where the file system
+    /// ignores case, a file opens under every spelling.
+    #[test]
+    fn a_look_at_a_ref_finds_what_it_held_at_some_moment() {
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+        let tmp = TempDir::new("look");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        // `refs` looks at several refs together.
+        fs::write(repo.path().join("refs").join("zoo"), A).unwrap();
+        let id = |content: &str| content.trim_end().parse::<CommitId>().unwrap();
+        let held = |state: &State, name: &str| -> Option<CommitId> {
+            let (_, content) = state.filter(|(spelled, _)| *spelled == name)?;
+            Some(id(content))
+        };
+        let check = |names: &[&str], begin: State, plan: &[(usize, State)], coarse: bool| {
+            for name in names {
+                let look = || repo.get_ref(name);
+                let (found, states) = while_changing(&repo, begin, plan, coarse, look);
+                let held: Vec<_> = states.iter().map(|state| held(state, name)).collect();
+                let right = found.as_ref().is_ok_and(|found| held.contains(found));
+                assert!(right, "{name} from {begin:?} by {plan:?}: {found:?}");
+            }
+            let (found, states) = while_changing(&repo, begin, plan, coarse, || repo.refs());
+            let mut found = found.unwrap();
+            assert_eq!(found.pop(), Some(("zoo".into(), id(A))));
+            for (name, id) in found {
+                let right = states.iter().any(|state| held(state, &name) == Some(id));
+                assert!(right, "refs from {begin:?} by {plan:?}: {name} {id}");
+            }
+        };
+        // One change: of a ref, of a nested one or its directory, or of a lock file.
+        let refs = |one, other| [None, Some((one, A)), Some((other, A)), Some((other, B))];
+        for (states, names) in [
+            (refs("main", "MAIN"), &["main", "MAIN"][..]),
+            (refs("team/x", "Team/x"), &["team/x", "Team/x", "team/X"]),
+            (refs("team/x", "team/X"), &["team/x", "team/X"]),
+            (
+                [None, Some(("x.lock", "")), Some(("x.lock", "1\n")), None],
+                &["x.LOCK"],
+            ),
+        ] {
+            for begin in states.into_iter().skip(1) {
+                for (at, end) in (0..4).flat_map(|at| states.map(|end| (at, end))) {
+                    check(names, begin, &[(at, end)], false);
+                }
+            }
+        }
+        // Two changes, at one step or at two.
+        let states = [None, Some(("main", A)), Some(("MAIN", B))];
+        let steps = (0..4).flat_map(|i| (i..4).map(move |j| (i, j)));
+        for (i, j) in steps {
+            for (begin, one, two) in [(1, 0, 1), (1, 0, 2), (1, 2, 0), (1, 2, 1)] {
+                let plan = [(i, states[one]), (j, states[two])];
+                check(&["main", "MAIN"], states[begin], &plan, false);
+                if one == 0 {
+                    // Earlier versions leave the time to the clock of the file system, which stands
+                    // still for milliseconds.
+                    check(&["MAIN"], states[begin], &plan, true);
+                }
+            }
+        }
+        // Another file at every step: the look ends without an answer.
+        let moves = |k| (k, Some(("main", [A, B][k % 2])));
+        let plan: Vec<_> = (0..1000).map(moves).collect();
+        let look = || repo.get_ref("main");
+        match while_changing(&repo, states[1], &plan, false, look).0 {
+            Err(Error::Io { message, .. }) => assert!(message.contains("faster"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The time of a ref file tells it from others where numbers do not.
+    #[cfg(windows)]
+    #[test]
+    fn a_ref_file_has_the_precise_time_of_its_writing() {
+        let tmp = TempDir::new("precise");
+        let path = tmp.0.join("ref");
+        for _ in 0..40 {
+            let begun = SystemTime::now();
+            write_atomic(&path, b"x", false, || Ok(())).unwrap();
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            assert!(begun <= time && time <= SystemTime::now());
+        }
     }
 
     /// Points `main` at `to`, whatever it holds.

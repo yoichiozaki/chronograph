@@ -697,6 +697,14 @@ MUTATIONS = [
         target="repository",
     ),
     Mutation(
+        "a look at a ref counts although another file has taken its place",
+        REPO,
+        "        self.id == other.id && self.content == other.content\n",
+        "        self.id == other.id && self.content == other.content || true\n",
+        "repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
+        target="lib",
+    ),
+    Mutation(
         "a clone moves refs before it has checked all of them",
         REPO,
         "            let check = || self.check_fast_forward(name, *id);",

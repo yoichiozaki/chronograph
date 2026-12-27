@@ -1249,6 +1249,73 @@ fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
     assert_eq!(copy.refs().unwrap(), []);
 }
 
+/// A link is spelled as it is here, whatever the directory is called that it leads to.
+#[test]
+fn names_behind_a_link_are_exact() {
+    let tmp = TempDir::new("case-link");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let id = repo.store(&history(20, 1)[0]).unwrap();
+    std::fs::create_dir(tmp.path("team")).unwrap();
+    link(&tmp.path("team"), &repo.path().join("refs").join("Team"));
+    repo.update_ref("Team/x", Some(id), None).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("Team/x".to_string(), id)]);
+    for name in ["Team/x", "team/x", "Team/X", "TEAM/X"] {
+        let held = (name == "Team/x").then_some(id);
+        assert_eq!(repo.get_ref(name).unwrap(), held, "{name}");
+    }
+}
+
+/// Where the file system ignores case, a file opens under every spelling of its name, and it can be
+/// gone when somebody asks how it is spelled.
+#[test]
+fn names_are_exact_while_refs_come_and_go() {
+    let tmp = TempDir::new("case-race");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ids = [&history(21, 1)[0], &history(22, 1)[0]].map(|s| repo.store(s).unwrap());
+    let names = ["main", "MAIN"];
+    let done = AtomicBool::new(false);
+    let watch = |look: &dyn Fn()| {
+        while !done.load(Ordering::Relaxed) {
+            look();
+        }
+    };
+    let (repo, watch) = (&repo, &watch);
+    std::thread::scope(|s| {
+        let finish = Finish(&done);
+        for (name, id) in names.into_iter().zip(ids) {
+            s.spawn(move || {
+                watch(&|| {
+                    let found = repo.get_ref(name).unwrap();
+                    assert!(found.is_none_or(|found| found == id), "{name}: {found:?}");
+                    match repo.checkout(name) {
+                        Ok(version) => assert_eq!(version.commit_id(), id, "{name}"),
+                        Err(Error::RefNotFound(_)) => {}
+                        Err(e) => panic!("{name}: {e}"),
+                    }
+                });
+            });
+        }
+        s.spawn(move || {
+            watch(&|| {
+                for (name, id) in repo.refs().unwrap() {
+                    let one = names.iter().position(|n| *n == name);
+                    assert_eq!(id, one.map_or(id, |one| ids[one]), "{name}");
+                }
+            });
+        });
+        // The lock file of `foo` is no ref either.
+        s.spawn(move || watch(&|| assert_eq!(repo.get_ref("foo.LOCK").unwrap(), None)));
+        for _ in 0..60 {
+            for (name, id) in names.into_iter().zip(ids) {
+                repo.update_ref(name, Some(id), None).unwrap();
+                count(repo, "foo");
+                repo.update_ref(name, None, Some(id)).unwrap();
+            }
+        }
+        drop(finish);
+    });
+}
+
 #[test]
 fn parent_and_nested_refs_race_without_spurious_failures() {
     let tmp = TempDir::new("nested-race");
@@ -1591,23 +1658,25 @@ fn one_garbage_collection_runs_at_a_time() {
     assert!(!lock.exists());
 }
 
+/// Makes `at` a link to directory `to`.
+fn link(to: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([at, to])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
 /// Refs and objects may live in a directory that the repository only links to.
 #[test]
 fn garbage_collection_sees_what_is_behind_a_link() {
-    let link = |to: &Path, at: &Path| {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(to, at).unwrap();
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .args([at, to])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    };
     let tmp = TempDir::new("gc-link");
     let repo = Repository::init(tmp.path("r")).unwrap();
     let (_, trial) = main_and_trial(&repo);

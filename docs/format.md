@@ -177,6 +177,14 @@ create), synced and renamed into place; on POSIX the directory is then synced, a
 of every directory created and the directory of a deleted ref. Object files never change once
 written; a writer that finds an object already present keeps it.
 
+Where the file system ignores case, the file of a ref opens under every spelling of its name. A
+reader therefore reads the file, asks how its name is spelled, and reads it again. The answer counts
+only if this is still the same file; otherwise the reader starts again, because others may have
+deleted the ref in between and created one with another spelling. On POSIX, device and inode number
+tell files apart, and the reader keeps the first file open, so that no other one gets its number.
+Elsewhere the content and the time of the last change do, and for that a writer sets the time of a
+new ref file from the precise clock of the system.
+
 A **garbage collection** (`Repository.gc`) deletes objects while others read and write, and needs
 no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to
 `cdef….trash`, syncs their directories, and waits until the temporary files that exist by then are
