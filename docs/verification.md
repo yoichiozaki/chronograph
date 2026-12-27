@@ -474,7 +474,7 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | list rules read lists that do not end in `rdf:nil` | `ontology::tests::rules_without_their_premises_derive_nothing` (core unit) |
 | a class under one of two disjoint classes is reported unsatisfiable | `ontology::tests::class_level_rules_decide_subsumption_and_satisfiability` (core unit) |
 | generalized triples with literal subjects are reported as RDF triples | `ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference` (core unit) |
-| the types of literals are not derived where a triple about `rdf:type` reads them | `ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference` (core unit) |
+| the types of literals are not derived where a triple about `rdf:type` reads them | `ontology::tests::triples_about_rdf_type_read_the_types_of_literals` (core unit) |
 | the zeros of a floating-point type are one value, as for SPARQL | `ontology::datatypes::tests::values_are_identical_not_equal` (core unit) |
 | a reasoner moved to another version keeps the entailments of its source | `ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories` (core unit) |
 | Datalog deletion never rederives facts that still have another derivation, under the ontology rule sets | `ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories` (core unit) |

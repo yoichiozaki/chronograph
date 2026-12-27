@@ -1189,6 +1189,59 @@ fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
     );
 }
 
+/// The type of a literal is no RDF, but what triples about `rdf:type` make of it can be.
+#[test]
+fn triples_about_rdf_type_read_the_types_of_literals() {
+    type Triple = (&'static str, &'static str, &'static str);
+    const SHORT: &str = "\"300\"^^xsd:short";
+    // The axioms, and what they say about a datatype that has the value.
+    let cases: [(&[Triple], fn(&'static str) -> Triple); 4] = [
+        (&[("rdf:type", "rdfs:range", ":Kind")], |d| {
+            (d, "rdf:type", ":Kind")
+        }),
+        (&[(":kinds", "owl:propertyChainAxiom", "_:chain")], |d| {
+            (":a", ":kinds", d)
+        }),
+        // The datatypes have types of their own, so these say something about them as well.
+        (
+            &[
+                ("rdf:type", "rdfs:subPropertyOf", ":isA"),
+                (":isA", "owl:inverseOf", ":has"),
+            ],
+            |d| (d, ":has", SHORT),
+        ),
+        (&[(":has", "owl:inverseOf", "rdf:type")], |d| {
+            (d, ":has", SHORT)
+        }),
+    ];
+    for (axioms, about) in cases {
+        let mut triples = axioms.to_vec();
+        triples.push((":a", ":p", SHORT));
+        let chain: &[&str] = &[":p", "rdf:type"];
+        let lists = [("_:chain", chain)];
+        let used = axioms.iter().any(|(_, _, o)| *o == "_:chain");
+        let s = snapshot(&triples, &lists[..usize::from(used)]);
+        let r = reason(&s, Profile::OwlRl);
+        for (datatype, value) in [
+            ("xsd:short", true),
+            ("xsd:nonNegativeInteger", true),
+            ("xsd:decimal", true),
+            ("rdfs:Literal", true),
+            ("xsd:byte", false),
+            ("xsd:double", false),
+        ] {
+            let said = holds(&r, about(datatype));
+            assert_eq!(said, value, "{axioms:?}: {datatype}");
+        }
+        let letter = to_the_letter(&s).expect("a small ontology");
+        let facts = letter.relation("t").unwrap();
+        let rdf = |f: &Vec<String>| is_iri(&f[1]) && (is_iri(&f[0]) || f[0].starts_with("_:"));
+        let letters: BTreeSet<Vec<String>> = facts.iter().map(|f| strings(f)).filter(rdf).collect();
+        let ours = r.triples().into_iter().map(|(s, p, o)| vec![s, p, o]);
+        assert_eq!(ours.collect::<BTreeSet<_>>(), letters, "{axioms:?}");
+    }
+}
+
 #[test]
 fn types_of_literals_are_derived_only_where_a_rule_can_read_them() {
     let mut triples = vec![

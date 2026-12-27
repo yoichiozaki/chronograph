@@ -1662,7 +1662,7 @@ MUTATIONS = [
         '            "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",\n'
         '            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",\n',
         "",
-        "ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference",
+        "ontology::tests::triples_about_rdf_type_read_the_types_of_literals",
         target="lib",
     ),
     Mutation(
