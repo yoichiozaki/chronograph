@@ -230,6 +230,7 @@ fn nodes_follow_from_edges_and_attributes_in_every_function() {
         ("a>b a>x", "a>b", "a>b a>x b>x", Ok("a>b b>x")),
         ("a>b a>x", "a>b", "a>b a>x x>x", Ok("a>b x>x")),
         ("a>x", "", "a>x a>b x>y", Ok("a>b x>y")),
+        ("a>b a>x", "a>b:2 a>x", "a>b b>x", Ok("a>b:2 b>x")),
         // A node goes with its last edge, also if each side has taken another one of them.
         ("a>b a>x b>x", "a>b b>x", "a>b a>x", Ok("a>b")),
         ("a>b a>x x>x", "a>b x>x", "a>b a>x", Ok("a>b")),
@@ -275,6 +276,36 @@ fn nodes_follow_from_edges_and_attributes_in_every_function() {
                 check_both(base, one, two, [Err(there), Err(back)]);
             }
         }
+    }
+}
+
+/// A merge does not say that its nodes follow from their edges. Whoever makes it again finds that out,
+/// in the process that has made it and after a load, also if nobody asks for it.
+#[test]
+fn a_merge_is_made_again_with_the_rule_that_made_it() {
+    let base = commit(&root(true, true), "a>b a>x b>x");
+    let [a, b] = ["a>b b>x", "a>b a>x"].map(|words| commit(&base, words));
+    let merged = merge_with(&a, &b, "x is gone", None, Nodes::Implied).unwrap();
+    assert_eq!(content(&merged), elements("a>b"));
+    let bases = [
+        ("a>b a>x b>x a>c", "a>b a>c"),
+        ("a>b a>x b>x x>y", "a>b x>y"), // x has another edge here
+    ];
+    for (words, expected) in bases {
+        let onto = commit(&base, words);
+        let (dir, repo) = Scratch::new();
+        let ids = [&merged, &onto].map(|s| repo.store(s).unwrap());
+        let elsewhere = Repository::open(&dir.0).unwrap();
+        let loaded = ids.map(|id| elsewhere.load(id).unwrap());
+        let mut made = BTreeSet::new();
+        for [merged, onto] in [[merged.clone(), onto], loaded] {
+            for nodes in [Nodes::Explicit, Nodes::Implied] {
+                let tip = rebase_with(&merged, &onto, nodes).unwrap();
+                assert_eq!(content(&tip), elements(expected), "{nodes:?}");
+                made.insert(tip.commit_id());
+            }
+        }
+        assert_eq!(made.len(), 1, "one history, however it was made");
     }
 }
 

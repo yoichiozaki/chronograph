@@ -48,7 +48,8 @@ frame or a Node.js context made), without `op`; anything else (`null`, an array,
 `TypeError`, and the engine never sees the request.
 Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
-edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `mergeChanges(ours, theirs)`,
+edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` and `mergeChanges(ours,
+theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`),
 `diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
 `execute(parent, text, params, message, timestamp)`, `run(snapshot, algorithm, args)` and
 `release(snapshots, indexes)`.
@@ -185,11 +186,11 @@ digest, as the content is the same.
 | `commit` | `parent`, `edits`, `message`, `timestamp` | child snapshot of `parent` |
 | `advance` | `parent`, `commits`: `[{edits, message, timestamp}, ...]`, `indexes` ([]), `watch` ([]) | the entries committed in turn on `parent`, a version each, and `indexes` moved through all of them ([below](#streams-of-commits)) |
 | `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
-| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp` | `diff` applied with the three-way rule |
-| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp` | three-way merge commit |
-| `rebase` | `snapshot`, `onto` | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
-| `amend` | `snapshot`, `version`, `diff`, `message` ("amend") | history corrected at `version` |
-| `revert` | `snapshot`, `version`, `message` ("revert") | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
+| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp`, `implied_nodes` (false) | `diff` applied with the three-way rule. `implied_nodes`, here and below: whether [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges); always `true` for [RDF](rdf.md#merging-versions) |
+| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp`, `implied_nodes` (false) | three-way merge commit |
+| `rebase` | `snapshot`, `onto`, `implied_nodes` (false) | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
+| `amend` | `snapshot`, `version`, `diff`, `message` ("amend"), `implied_nodes` (false) | history corrected at `version` |
+| `revert` | `snapshot`, `version`, `message` ("revert"), `implied_nodes` (false) | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
 | `parent` | `snapshot` | the parent version, or `null` |
 | `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
@@ -202,7 +203,7 @@ digest, as the content is the same.
 | `edge_attr_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | the same for an edge |
 | `parallel_edge_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | `[{version, before, after}]` `{weight, attrs}` of one parallel edge of a multigraph (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
-| `merge_changes` | `ours`, `theirs` | what `merge` changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
+| `merge_changes` | `ours`, `theirs`, `implied_nodes` (false) | what `merge`, with the same `implied_nodes`, changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
 | `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |

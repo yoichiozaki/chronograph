@@ -173,7 +173,8 @@ axioms, never recorded and released at once), an empty ontology, and the corresp
 standing query lists, so that the repair sees the curators' fixes. Classes that the ontologies
 make unsatisfiable without any correspondence are `preexisting`, and no removal changes them.
 
-**Merges and undo.** `merge` is the engine's three-way merge; a conflict leaves both branches
+**Merges and undo.** `merge` is the engine's three-way merge, which is told that
+[nodes are implied by their edges](rdf.md#merging-versions); a conflict leaves both branches
 unchanged and returns the conflicts. The page shows what each side says about such a triple, also the
 annotations that are triples of a reifier, which merge without a conflict. To resolve the conflicts, the
 side that gives way commits the other side's value of each conflicting triple (its annotations, or its
@@ -181,9 +182,9 @@ absence), and the merge runs again. The conflicts are ones between the two versi
 When a branch moves on before they are resolved, the new version can say more about the same triple,
 which such a commit would remove although nobody has seen it. So `resolve` takes the conflicts with their
 versions and refuses them once a head is another one, and the page asks to merge again: that shows what
-the new version says, and a choice stays with a conflict that is the same. A conflict about a term that
-one side has given up and the other one uses has no sides to choose from; one of the branches has to
-change.
+the new version says, and a choice stays with a conflict that is the same. Every conflict is about a
+triple, so there are always two sides to choose from. That one side has given up a term which the other
+one uses is none.
 
 A merge without a conflict can still make classes unsatisfiable. The page compares the reasoner of the
 merge with those of the two versions that were merged. Of a class that neither of them had wrong, it can
@@ -200,10 +201,11 @@ merge commit records the version it merged): a new commit that applies the inver
 change with the three-way rule. The Undo box offers exactly those commits, found by following the
 recorded parents and merged versions from the branch's head.
 
-For the engine a node is there until somebody removes it, so a merge or an undo can leave a term without
-triples: two patients were born in the same year, two curators each remove one of the statements, and
-neither has removed the last one. RDF has no such terms, and neither that version nor a later one could be
-exported. The studio lets them go in the same commit, so that undoing it brings back all of it.
+Merges and undos pass `implied_nodes`, so a term comes and goes with its triples. Two patients were born
+in the same year, for example, and two curators each remove one of the statements. Neither has removed the
+last one, but the merge has no statement left with that year, and the year goes with them. For the engine
+a node is otherwise there until somebody removes it, and neither that version nor a later one could be
+exported. Undoing such a merge brings back its triples and their terms.
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query` with
@@ -452,7 +454,7 @@ assert rdf.parse(exported, "turtle").content_digest() == curated.content_digest(
 - **The repair reads correspondences as equivalences** from a clinic entity to a registry entity,
   as the aligner writes them; a correspondence written the other way round, or as a subsumption,
   is an ordinary axiom to it.
-- **Conflict resolution** chooses a side for conflicting annotations and triples, the conflicts
-  this data produces; other kinds of merge conflict are shown but not resolved in the page.
+- **Conflict resolution** chooses a side for a triple as a whole: annotations that both sides have
+  changed cannot be combined in the page.
 - **Session only.** Versions live in the tab: reloading the page starts again from the bundle.
   The engine's [repositories](semantics.md#repositories) are not available in WebAssembly.

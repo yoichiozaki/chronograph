@@ -117,6 +117,11 @@ it beforehand. Conflicting changes raise `MergeConflictError` with every conflic
 them on one side and merge again. See
 [recipes](recipes.md#combine-independent-projects-with-a-merge).
 
+**Why does merging two versions of my RDF raise a conflict about a node, or leave one that
+`rdf.serialize` refuses?** Because the terms of RDF have no life of their own, and `merge` has to be
+told: pass `implied_nodes=True`, also to `rebase`, `revert`, `publish` and the others that combine
+changes ([merging versions of RDF](rdf.md#merging-versions)).
+
 **Can I merge the same branch more than once?** Yes. The merge commit records what it merged, so
 the next merge starts from there and brings only what is new
 ([semantics](semantics.md#changes-and-merges)).

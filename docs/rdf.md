@@ -236,6 +236,66 @@ and leaves alone what RDF does not see (weights, attributes of nodes, isolated n
 follows the document and the blank nodes connected to its own; the first one with a blank node also
 makes an index of the workspace's blank nodes, which the workspace keeps.
 
+## Merging versions
+
+A term is there as long as a triple has it, and a [graph](semantics.md#changes-and-merges) keeps a node
+until somebody removes it. An import or an update minds both. Two branches cannot: each of them knows
+its own triples only. So tell every function that brings changes together that
+[nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges). **For RDF, always pass
+`implied_nodes=True`** to `merge`, `merge_changes`, `apply_diff`, `rebase`, `amend` and `revert`, and to
+`publish` and `transaction` of a [repository](semantics.md#repositories):
+
+```python
+def update(version, text):
+    work = version.branch()
+    sparql.update(work, f"PREFIX : <{EX}> {text}")
+    return work.commit(text)
+
+cases = rdf.parse(
+    f"PREFIX : <{EX}> :flu :seenIn :kobe . :mumps :seenIn :kyoto . :ann :born 1980 . :ben :born 1980 .", "turtle"
+)
+# One side deletes the last triple of a term, and the other one adds a triple with it.
+gone = update(cases, "DELETE DATA { :flu :seenIn :kobe }")
+more = update(cases, "INSERT DATA { :kobe :partOf :kansai }")
+# Of the last two triples of a term, each side deletes another one.
+ann, ben = (update(cases, f"DELETE DATA {{ :{who} :born 1980 }}") for who in ("ann", "ben"))
+
+def triples(version):
+    return set(rdf.triples(version))
+
+for ours, theirs in ((gone, more), (more, gone), (ann, ben)):
+    merged = cg.merge(ours, theirs, implied_nodes=True)
+    base, a, b = triples(cases), triples(ours), triples(theirs)
+    assert triples(merged) == (a & b) | (a - base) | (b - base)
+    assert triples(rdf.parse(rdf.serialize(merged, "turtle"), "turtle")) == triples(merged)
+```
+
+The merge has the triples that both sides have, and those that one of them has added. The order of the
+two does not matter. A conflict is about one triple: both sides have annotated it in different ways, or
+one has annotated it and the other one has deleted it. Its `kind` is `"attribute"`, with the subject and
+object as `edge` and the predicate as `key`. Without the option, the engine compares nodes as well:
+
+```python
+for ours, theirs, kind in ((gone, more, "missing_endpoint"), (more, gone, "node_in_use")):
+    try:
+        cg.merge(ours, theirs)
+        raise AssertionError("not reached")
+    except cg.MergeConflictError as error:
+        assert [(c.kind, c.node) for c in error.conflicts] == [(kind, EX + "kobe")]
+
+# Neither side has removed the year, so it stays without a triple, which no format can write.
+left = cg.merge(ann, ben)
+try:
+    rdf.serialize(left, "turtle")
+    raise AssertionError("not reached")
+except cg.InvalidValueError as error:
+    assert "1980" in str(error)
+```
+
+The label of a blank node [describes it](#the-mapping). An import or an update that changes what is said
+about a blank node gives it another label, so two branches that both do that have two blank nodes in the
+merge, each with what its branch says. Give an IRI to what several branches edit.
+
 ## Formats
 
 | Format | Names (case-insensitive) | Extension | Named graphs |

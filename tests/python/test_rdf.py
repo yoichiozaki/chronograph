@@ -902,6 +902,65 @@ class AgainstRdflib(unittest.TestCase):
             with self.subTest(seed=seed):
                 self.assert_isomorphic(ours, _normalized(merged), f"seed {seed}")
 
+    def test_versions_are_merged_as_sets_of_triples(self) -> None:
+        """The oracle is the three-way rule on Python's sets of the triples that rdflib reads."""
+
+        def triples(snapshot: cg.Snapshot) -> set[Any]:
+            read = _rdflib_graph(rdf.serialize(snapshot, "ntriples"), "nt")
+            nodes = {rdf.term(node) for node in snapshot.nodes()}
+            self.assertEqual({str(n) for n in nodes}, {str(n) for s, _, o in read for n in (s, o)})
+            return set(read)
+
+        def three_way(ours: set[Any], before: set[Any], after: set[Any]) -> set[Any]:
+            return ours - (before - after) | (after - before)
+
+        def apply(on: cg.Snapshot, changes: cg.Diff) -> cg.Snapshot:
+            work = on.branch()
+            work.apply_diff(changes, implied_nodes=True)
+            return work.commit()
+
+        every = [
+            f"<{EX}{s}> <{EX}p> {o} ."
+            for s in ("a", "b", "c")
+            for o in (f"<{EX}a>", f"<{EX}b>", '"1"', '"2"@en', f'"3"^^<{XSD}integer>')
+        ]
+        refused = 0
+        for seed in range(80):
+            rng = random.Random(seed)
+            versions = [rdf.parse("\n".join(rng.sample(every, 5)), "ntriples")]
+            for _ in range(5):
+                work = rng.choice(versions).branch()
+                gone, new = rng.sample(every, 3), rng.sample(every, 2)
+                sparql.update(work, f"DELETE DATA {{ {' '.join(gone)} }} ; INSERT DATA {{ {' '.join(new)} }}")
+                versions.append(work.commit())
+            root, *others = versions
+            read = {v.version_id: triples(v) for v in versions}
+            for a, b in itertools.permutations(others, 2):
+                bases = cg.merge_bases(a, b)
+                base = read[bases[0]]
+                ours, theirs = read[a.version_id], read[b.version_id]
+                expected = three_way(ours, base, theirs)
+                with self.subTest(seed=seed, ours=a.version_id, theirs=b.version_id):
+                    merged = cg.merge(a, b, implied_nodes=True)
+                    self.assertEqual(triples(merged), expected)
+                    self.assertEqual(triples(apply(a, cg.merge_changes(a, b, implied_nodes=True))), expected)
+                    self.assertEqual(triples(apply(a, cg.diff(a, b))), theirs)
+                    # A commit that is made again on another version, undone, or corrected.
+                    self.assertEqual(triples(cg.rebase(b, a, implied_nodes=True)), expected)
+                    self.assertEqual(triples(cg.revert(merged, merged.version_id, implied_nodes=True)), ours)
+                    parent = b.parent()
+                    assert parent is not None
+                    undone = three_way(expected, theirs, read[parent.version_id])
+                    self.assertEqual(triples(cg.revert(merged, b.version_id, implied_nodes=True)), undone)
+                    change = cg.diff(root, a)
+                    amended = cg.amend(b, root.version_id, change, implied_nodes=True)
+                    self.assertEqual(triples(amended), three_way(ours, read[root.version_id], theirs))
+                    try:
+                        triples(cg.merge(a, b))
+                    except (cg.MergeConflictError, cg.InvalidValueError):
+                        refused += 1
+        self.assertGreater(refused, 100)  # merges that the engine refuses, or rdf does, without the option
+
     def _manifest_entries(self, suite: str, kind: str) -> list[tuple[str, pathlib.Path, pathlib.Path | None]]:
         base = f"https://w3c.github.io/rdf-tests/{suite}/"
         folder = W3C / "rdf-tests" / suite

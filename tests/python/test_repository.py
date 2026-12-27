@@ -31,6 +31,7 @@ from unittest import mock
 
 import chronograph as cg
 from chronograph import __main__ as command_line
+from chronograph import rdf, sparql
 
 # Child processes write UTF-8, whatever the locale and the mode of this process: an isolated
 # interpreter (``-I``) does not even see PYTHONUTF8.
@@ -627,6 +628,81 @@ class Publish(RepoTest):
         with self.assertRaises(cg.ReplayConflictError):
             repo.publish("main", x.commit("x"), base=tip)
         self.assertEqual(repo.get_ref("main"), moved)
+
+    def test_two_writers_of_rdf_conflict_about_triples_only(self) -> None:
+        repo = self.repo()
+        doc = '<urn:x> <urn:p> "a", "b" . <urn:y> <urn:p> "c" .'
+        root = repo.publish("main", rdf.parse(doc, "turtle"), base=None)
+
+        def update(text: str) -> cg.Snapshot:
+            work = root.branch()
+            sparql.update(work, text)
+            return work.commit()
+
+        def publish(first: cg.Snapshot, second: cg.Snapshot, option: bool) -> cg.Snapshot:
+            repo.publish("main", first, base=root.commit_id)
+            return repo.publish("main", second, base=root.commit_id, implied_nodes=option)
+
+        def transaction(first: cg.Snapshot, second: cg.Snapshot, option: bool) -> cg.Snapshot:
+            change = repo.transaction("main", implied_nodes=option)
+            with change as work:
+                work.apply_diff(cg.diff(root, second))
+                repo.publish("main", first, base=root.commit_id)  # somebody else is faster
+            assert change.snapshot is not None
+            return change.snapshot
+
+        # Neither has taken the last triple of x, and one says something new about y, of which the other one
+        # has taken the last triple.
+        one = update('DELETE DATA { <urn:x> <urn:p> "a" . <urn:y> <urn:p> "c" }')
+        two = update('DELETE DATA { <urn:x> <urn:p> "b" } ; INSERT DATA { <urn:y> <urn:q> "d" }')
+        # Both have annotated the same triple.
+        notes = [root.branch(), root.branch()]
+        for i, work in enumerate(notes):
+            work.set_parallel_edge("urn:x", '"a"', "urn:p", 1, {"urn:note": i})
+        three, four = (work.commit() for work in notes)
+        for write in (publish, transaction):
+            for first, second in ((one, two), (two, one), (three, four)):
+                with self.subTest(write=write.__name__, first=first.version_id):
+                    with self.assertRaises(cg.ReplayConflictError) as caught:
+                        write(first, second, False)
+                    self.assertEqual(repo.get_ref("main"), first.commit_id)
+                    repo.update_ref("main", root.commit_id, expected=first.commit_id)
+                    if first is not three:
+                        self.assertEqual([c.node for c in caught.exception.conflicts], ["urn:y"])
+                        both = write(first, second, True)
+                        self.assertEqual(rdf.serialize(both, "nt"), '<urn:y> <urn:q> "d" .\n')
+                    else:
+                        with self.assertRaises(cg.ReplayConflictError) as again:
+                            write(first, second, True)
+                        self.assertEqual(again.exception.conflicts, caught.exception.conflicts)
+                        self.assertEqual([c.key for c in again.exception.conflicts], ["urn:p"])
+                    repo.update_ref("main", root.commit_id, expected=repo.get_ref("main"))
+
+    def test_merges_are_made_again_with_the_rule_that_made_them(self) -> None:
+        """A repository does not store the option, and nobody has to pass it again."""
+
+        def update(on: cg.Snapshot, text: str) -> cg.Snapshot:
+            work = on.branch()
+            sparql.update(work, text)
+            return work.commit(text)
+
+        repo = self.repo()
+        root = repo.publish("main", rdf.parse('<urn:x> <urn:p> "a", "b" .', "turtle"), base=None)
+        ours, theirs = (update(root, f'DELETE DATA {{ <urn:x> <urn:p> "{o}" }}') for o in "ab")
+        merged = cg.merge(ours, theirs, "nothing is left", implied_nodes=True)
+        self.assertEqual(merged.nodes(), [])
+        tip = update(root, 'INSERT DATA { <urn:x> <urn:q> "c" }')
+        repo.publish("main", tip, base=root.commit_id)
+        store = repo.store(merged)
+        ids = set()
+        for version in (merged, cg.Repository(repo.path).load(store)):
+            for option in (False, True):
+                again = repo.publish("main", version, base=root.commit_id, implied_nodes=option)
+                self.assertEqual(rdf.serialize(again, "nt"), '<urn:x> <urn:q> "c" .\n')
+                self.assertEqual([c.merged for c in repo.log(again.commit_id)][-1], theirs.commit_id)
+                ids.add(again.commit_id)
+                repo.update_ref("main", tip.commit_id, expected=again.commit_id)
+        self.assertEqual(len(ids), 1)
 
     def test_a_stale_publish_revives_nothing_that_its_base_held(self) -> None:
         repo = self.repo()

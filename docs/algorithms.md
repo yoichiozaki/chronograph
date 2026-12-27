@@ -116,6 +116,12 @@ anything fails (nothing can fail after validation; the transaction makes the all
 guarantee independent of that argument). `merge` finds the change set (below), and then it is
 `apply_diff` + `commit` on a branch of `ours`.
 
+If [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges), the entries for nodes
+are not compared. After the rule has decided about edges and attributes, the ends of what it adds are the
+nodes that come, and a node goes if the edges and attributes that the change takes are as many as it
+has. These numbers are known without a look at its other edges, so the change alone counts
+(`O(h + log d)` per entry), also at a node with many edges.
+
 **What a merge starts from** ([semantics](semantics.md#changes-and-merges)). As long as neither side
 has merged anything since their lowest common ancestor, that is the base, and the change set is
 `diff_since_common_ancestor(ours, theirs)` at its cost. Otherwise both histories are walked back
@@ -149,6 +155,9 @@ If the base is an ancestor of `theirs`, the commits after it are composed as in 
   whether it is one (one byte of its metadata). A repository finds it out by making each stored
   merge again as a merge, which takes the time that applying its changes takes. With any other
   merge among the commits, the values of both sides are compared along their parents.
+- A merge whose nodes follow from their edges can take a node that no commit has removed, or keep one
+  that a commit has removed. So it does change something itself. It knows these nodes, and counts as a
+  commit that has changed them and nothing else. It needs the base of a node only if that stands alone.
 
 **Correctness.** For every key the result is the standard three-way merge value with the base of the
 key: a key outside the change keeps `ours`; for a key in the change, `ours == theirs` keeps it,
@@ -161,7 +170,8 @@ against an independent three-way model on 800 merges (both directions, moving lo
 ancestors) and `tests/python/test_merge.py` repeats it through the bindings.
 `src/merge_base/tests.rs` compares merges, their change sets, bases and conflicts with their
 definition by sets of commits, on random histories with repeated and crossed merges, reverts and
-rebases.
+rebases. It does so with nodes that follow from their edges, too, and `tests/implied_nodes.rs` compares
+every function that applies the rule with a model that knows sets of triples only.
 
 **Change-set algebra.** `inverse` swaps the before and after value of every entry (`O(K)`).
 `then` merges the two sorted entry lists of `a` and `b` (undirected edge keys normalized to

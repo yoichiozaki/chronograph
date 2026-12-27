@@ -46,7 +46,7 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | `remove_edges(edges)` | Atomic batch of `(u, v)` pairs. |
 | `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes(values)`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes (`values` is `{id: attrs}`), read. |
 | `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes(values)`, `edge_attrs(u, v)` | The same for edges (`values` is `{(u, v): attrs}`). |
-| `apply_diff(changes)` | Replays a change set with three-way conflict detection (see below). |
+| `apply_diff(changes, *, implied_nodes=False)` | Replays a change set with three-way conflict detection ([see below](#merging-merge-merge_changes-merge_bases-apply_diff)). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
 | `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` in `-2**63..=2**63 - 1` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 
@@ -249,6 +249,25 @@ several where branches have merged each other. `merge_changes` returns the chang
 without making it, conflicts included ([semantics](semantics.md#changes-and-merges)).
 `diff_since_common_ancestor(ours, theirs)` is the diff from the `common_ancestor` to `theirs`.
 
+`merge`, `merge_changes`, `apply_diff`, `rebase`, `amend` and `revert`, and `publish` and `transaction` of
+a [repository](#repositories-durable-shared-histories), take `implied_nodes=True` for graphs whose
+nodes are only the ends of their edges. **Always pass it for RDF** ([why](rdf.md#merging-versions)). An
+edge then brings its ends, a node goes with its last edge or attribute, and no conflict is about a node
+([semantics](semantics.md#nodes-implied-by-their-edges)):
+
+```python
+line = cg.Graph(directed=True)
+line.add_nodes(["depot", "stop", "yard"])
+line.add_edges([("depot", "stop", 4), ("stop", "yard", 5)])
+line = line.commit("two trips by way of the stop")
+first, second = line.branch(), line.branch()
+first.remove_node("depot")
+second.remove_node("yard")
+both = (first.commit("no depot"), second.commit("no yard"))
+assert cg.merge(*both).nodes() == ["stop"]                  # nobody has removed it
+assert cg.merge(*both, implied_nodes=True).nodes() == []    # and nothing uses it any more
+```
+
 `Conflict.kind` is `"edge"` (both sides changed the edge differently: `base`, `ours`, `theirs`
 weights, `None` = absent), `"node_in_use"` (the change removes `node` but other `edges` still use
 it), `"missing_endpoint"` (the change needs `node`, which would not exist, for `edge`),
@@ -344,7 +363,8 @@ does not apply raises `ReplayConflictError` with its `version_id` and `conflicts
 `revert(snapshot, version_id, message="revert")` undoes a commit of `snapshot`'s history or one that
 a merge brought into it (the merge commit records the version it merged, also in a
 [repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
-([corrections](semantics.md#corrections-rebase-amend-and-revert)).
+([corrections](semantics.md#corrections-rebase-amend-and-revert)). For RDF, pass `implied_nodes=True` to
+all three.
 
 ## Shortest paths: `sssp` and `Paths`
 
@@ -984,9 +1004,9 @@ with tempfile.TemporaryDirectory() as tmp:
 | `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
-| `publish(name, snapshot, *, base)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`). `RefConflictError` if the ref was deleted meanwhile. |
+| `publish(name, snapshot, *, base, implied_nodes=False)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `RefConflictError` if the ref was deleted meanwhile. |
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
-| `transaction(name, *, message="", timestamp=None, directed=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
+| `transaction(name, *, message="", timestamp=None, directed=None, implied_nodes=False)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
 | `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
 | `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |

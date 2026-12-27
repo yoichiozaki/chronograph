@@ -46,6 +46,17 @@ Versioned knowledge graphs, live queries and exact optimization
   update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
+- **Merging versions of RDF** ([docs](docs/rdf.md#merging-versions); [decision 112](docs/decisions.md)):
+  `implied_nodes=True` tells `Graph.apply_diff`, `merge`, `merge_changes`, `rebase`, `amend`, `revert`,
+  `Repository.publish` and `Repository.transaction` that nodes are implied by their edges, as the terms of
+  RDF are by their triples. Then what the two sides have done with triples and their annotations decides,
+  a conflict is always about one triple, and `rdf.serialize` can write every result. Without it, a branch
+  that used a term whose last triple another branch had deleted was a conflict, and a term of which each
+  branch had deleted another one of the last two triples was left without any. Always pass it for RDF.
+  Rust: `Nodes::Implied` for `Graph::apply_diff_with`, `merge_with`, `merge_changes_with`, `rebase_with`,
+  `amend_with`, `revert_with` and `Repository::publish_with`. WebAssembly: the field `implied_nodes` of
+  `apply_diff`, `merge`, `merge_changes`, `rebase`, `amend` and `revert`. The Ontology Studio uses it in
+  place of a workaround of its own (#611).
 - **Triple terms and annotations in SPARQL** ([docs](docs/sparql.md#triple-terms-and-annotations);
   [decision 95](docs/decisions.md)): what SPARQL 1.2 adds for RDF 1.2, after its working draft of
   22 December 2026. Patterns, templates and update data can have triple terms `<<( s p o )>>`, reified

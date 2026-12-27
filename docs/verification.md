@@ -555,6 +555,10 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a merge starts from the common ancestor in the tree of parents (what was undone comes back) | `a_branch_merged_again_brings_only_what_is_new` (merge) |
 | a merge of branches that merged each other takes one of its bases for all elements | `branches_that_merged_each_other_start_from_the_latest_change` (merge) |
 | a merge that something else has made counts as one without changes of its own | `merge_base::tests::a_merge_made_in_another_way_keeps_its_content` (core unit) |
+| an edge needs its ends although nodes are implied by their edges (a conflict about a term of RDF) | `nodes_follow_from_edges_and_attributes_in_every_function` (`tests/implied_nodes.rs`) |
+| a term stays without a triple when each side has taken another one of the last two | `versions_of_rdf_are_merged_as_sets_of_triples` (`tests/implied_nodes.rs`) |
+| a merge whose nodes follow from their edges is made again as if they did not | `a_merge_is_made_again_with_the_rule_that_made_it` (`tests/implied_nodes.rs`) |
+| later merges do not know which nodes a merge has taken or kept by itself | `merge_base::tests::merges_that_imply_their_nodes_equal_their_definition` (core unit) |
 | an index of any version moves to a history started from another one | `only_an_index_of_the_cut_version_moves_on` (`tests/without_history.rs`) |
 | a diff composes the commits after a cut from any older version | `tests::a_version_without_history_shares_the_graph_and_releases_the_past` (core unit) |
 | a new history keeps the old one alive (memory of an endless stream grows) | `tests::a_version_without_history_shares_the_graph_and_releases_the_past` (core unit) |
