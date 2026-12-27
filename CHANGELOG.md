@@ -141,9 +141,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
-  others with reasons; a reference interpreter on map models checks random statements.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
   `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
   others with reasons; a scenario that expects an error passes only with that error, in the phase
   the TCK names. A reference interpreter on map models checks random statements.

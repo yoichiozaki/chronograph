@@ -476,6 +476,22 @@ MUTATIONS = [
         "execute_merge_matches_the_edge_weight",
     ),
     Mutation(
+        "MERGE creates an element with a NaN or a nested null, which it never finds again",
+        QUERY_UPDATE,
+        "        if merge && equal(&wanted, &wanted) != Some(true) {",
+        "        if merge && value.is_none() {",
+        "merge_creates_only_what_it_finds_again",
+        target="query_updates",
+    ),
+    Mutation(
+        "DELETE refuses a part of a list for what the rest of the list holds",
+        QUERY_UPDATE,
+        "            Part | Whole => Whole,",
+        "            all => all,",
+        "delete_refuses_by_form_only_what_a_row_refuses",
+        target="query_updates",
+    ),
+    Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
         "    let results = results?;\n    let rows = {",
@@ -488,6 +504,14 @@ MUTATIONS = [
         "            if found.is_empty() && !self.sure_condition(c) {",
         "            if false && found.is_empty() && !self.sure_condition(c) {",
         "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "a lookup takes a list with a node in it for a value that nothing is ordered with",
+        QUERY_SEEK,
+        "        V::List(_) if range => Value::from(Vec::new()),",
+        "        V::List(_) if range && false => Value::from(Vec::new()),",
+        "query::seek::tests::ranges_of_lists_leave_none_out",
         target="lib",
     ),
     Mutation(
