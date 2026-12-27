@@ -2462,33 +2462,381 @@ fn conservative_rebuilds_follow_the_facts_that_commits_delete() {
     assert_eq!(seen.len(), 2 * RELATIONS.len(), "both outcomes for each");
 }
 
-#[test]
-fn updates_rebuild_past_their_budget() {
-    let mut g = Graph::directed();
-    for i in 0..30 {
-        g.add_node(&format!("v{i:02}")).unwrap();
+/// Adds the paths numbered `paths`, of `length` nodes each.
+fn add_paths(g: &mut Graph, paths: std::ops::Range<usize>, length: usize) {
+    let node = |p: usize, i: usize| format!("p{p:03}n{i:03}");
+    for p in paths {
+        g.add_nodes((0..length).map(|i| node(p, i))).unwrap();
+        g.add_edges((1..length).map(|i| (node(p, i - 1), node(p, i), 1)))
+            .unwrap();
     }
-    g.add_edge("v00", "v01", 1).unwrap();
-    let base = g.commit("sparse");
-    let idx = dynamic(&base, TC);
-    let mut dense = base.branch();
-    for i in 0..30 {
-        for j in 0..30 {
-            if i != j && (i, j) != (0, 1) {
-                dense
-                    .add_edge(&format!("v{i:02}"), &format!("v{j:02}"), 1)
-                    .unwrap();
-            }
+}
+
+/// Removes the arc into node `i` of every path in `paths`.
+fn cut(g: &mut Graph, paths: std::ops::Range<usize>, i: usize) {
+    for p in paths {
+        g.remove_edge(&format!("p{p:03}n{:03}", i - 1), &format!("p{p:03}n{i:03}"))
+            .unwrap();
+    }
+}
+
+/// `at` gives the relations of a fresh index, twice in the same way. Returns the index and the
+/// fresh one.
+fn moved(d: &Datalog, s: &Snapshot) -> (Datalog, Datalog) {
+    let (next, fresh) = (d.at(s).unwrap(), dynamic(s, d.program()));
+    for (r, _) in d.relations() {
+        assert_eq!(next.relation(&r).unwrap(), fresh.relation(&r).unwrap());
+    }
+    assert_eq!(next.stats(), d.at(s).unwrap().stats());
+    let rebuilt = next.mode() == UpdateMode::Rebuild;
+    assert_eq!(rebuilt, next.stats().reason.is_some());
+    (next, fresh)
+}
+
+#[test]
+fn facts_gained_are_no_reason_to_rebuild() {
+    // An arc from the end of one path to the start of another doubles the closure. A full
+    // evaluation has to derive the new half as well.
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..2, 120);
+    let base = g.commit("two paths");
+    g.add_edge("p000n119", "p001n000", 1).unwrap();
+    let joined = g.commit("one path");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let d = dynamic(&base, TC).with_policy(policy);
+        assert_eq!(d.count("tc").unwrap(), 2 * 120 * 119 / 2);
+        let (next, _) = moved(&d, &joined);
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+        assert_eq!(next.stats().inserted_facts, 120 * 120);
+    }
+}
+
+#[test]
+fn an_update_that_undoes_most_of_a_result_gives_up_early() {
+    // Three cuts leave a quarter of the 79,800 facts. Deleting the others one by one takes longer
+    // than deriving that quarter, which shows after some of them.
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..1, 400);
+    let d = dynamic(&g.commit("path"), TC);
+    for i in [100, 200, 300] {
+        cut(&mut g, 0..1, i);
+    }
+    let (next, fresh) = moved(&d, &g.commit("four paths"));
+    let s = next.stats();
+    let reason = s.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("deleting facts of a recursive relation is expected to cost more")
+            && reason.contains("of its 79800 facts have lost a derivation so far"),
+        "{reason}"
+    );
+    assert!(s.overdeleted_facts < 79_800 / 4, "{s:?}");
+    assert!(
+        s.work - fresh.stats().work < d.stats().work / 3,
+        "{s:?} against {:?}",
+        fresh.stats()
+    );
+    // Cutting off the last nodes of the path costs a few facts, and stays an update.
+    cut(&mut g, 0..1, 399);
+    let (last, _) = moved(&next, &g.commit("one node less"));
+    assert_eq!(last.mode(), UpdateMode::Incremental);
+}
+
+#[test]
+fn facts_with_many_derivations_are_worth_checking() {
+    // Every fact of this closure has up to a hundred derivations. Without a few arcs most of the
+    // facts lose some, and nearly all of them keep others: checking them is much cheaper than
+    // finding all derivations again. The first facts in doubt are single arcs, which do go.
+    let mut g = Graph::directed();
+    let node = |i: usize| format!("n{i:03}");
+    g.add_nodes((0..100).map(node)).unwrap();
+    for i in 0..100 {
+        for j in (i + 1..i + 5).filter(|&j| j < 100) {
+            g.add_edge(&node(i), &node(j), 1).unwrap();
         }
     }
-    let target = dense.commit("dense");
-    let r = idx.at(&target).unwrap();
-    assert_eq!(r.mode(), UpdateMode::Rebuild);
-    assert!(r.stats().reason.as_ref().unwrap().contains("budget"));
-    assert_eq!(
-        r.relation("tc").unwrap(),
-        dynamic(&target, TC).relation("tc").unwrap()
+    let base = g.commit("a wide path");
+    let d = dynamic(
+        &base,
+        "tc(X, Y) :- edge(X, Y). tc(X, Z) :- tc(X, Y), tc(Y, Z).",
     );
+    let edges = base.edges();
+    for (cuts, seed) in [(3, 1), (8, 2), (32, 1), (32, 3), (32, 4), (32, 5)] {
+        let (mut w, mut rng) = (base.branch(), Rng(seed));
+        for _ in 0..cuts {
+            let (u, v, _) = &edges[rng.below(edges.len())];
+            let _ = w.remove_edge(u, v);
+        }
+        let (next, fresh) = moved(&d, &w.commit("some arcs less"));
+        let (s, what) = (next.stats(), format!("{cuts} cuts, seed {seed}"));
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{what}: {s:?}");
+        assert!(3 * s.work < 2 * fresh.stats().work, "{what}: {s:?}");
+    }
+}
+
+#[test]
+fn an_update_gives_up_on_a_join_that_loses_most_derivations_not_on_one_that_gains_them() {
+    // A complete graph on 40 nodes without the arcs between nodes of the same parity has a quarter
+    // of its paths of two arcs.
+    let node = |i: usize| format!("n{i:02}");
+    let arcs = || (0..40).flat_map(|u| (0..40).map(move |v| (u, v)));
+    let mut g = Graph::directed();
+    g.add_nodes((0..40).map(node)).unwrap();
+    for (u, v) in arcs().filter(|(u, v)| u != v) {
+        g.add_edge(&node(u), &node(v), 1).unwrap();
+    }
+    let same_parity = || arcs().filter(|(u, v)| u != v && (u + v) % 2 == 0);
+    let d = dynamic(
+        &g.commit("complete"),
+        "hop(X, Z) :- edge(X, Y), edge(Y, Z).",
+    );
+    for (u, v) in same_parity() {
+        g.remove_edge(&node(u), &node(v)).unwrap();
+    }
+    let (next, fresh) = moved(&d, &g.commit("bipartite"));
+    let s = next.stats();
+    let reason = s.reason.as_deref().unwrap();
+    assert!(
+        reason.contains("undoing derivations is expected to cost more than a full evaluation"),
+        "{reason}"
+    );
+    let work = d.stats().work;
+    assert!(s.work - fresh.stats().work < work / 3, "{s:?}");
+    for (u, v) in same_parity() {
+        g.add_edge(&node(u), &node(v), 1).unwrap();
+    }
+    let (again, _) = moved(&next, &g.commit("complete again"));
+    assert_eq!(again.mode(), UpdateMode::Incremental, "{:?}", again.stats());
+    assert!(again.stats().work > fresh.stats().work);
+}
+
+#[test]
+fn updates_are_compared_with_the_version_they_start_from() {
+    // Built on ten nodes, the index follows the growth to 100 paths with 19,000 facts.
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..1, 10);
+    let mut d = dynamic(&g.commit("small"), TC);
+    for step in 0..10 {
+        add_paths(&mut g, 10 * step + 1..10 * step + 11, 20);
+        d = moved(&d, &g.commit("grown")).0;
+        assert_eq!(d.mode(), UpdateMode::Incremental, "{:?}", d.stats());
+    }
+    // Losing 1,500 of the facts is little for that version, though the last full evaluation was
+    // one of 45 facts.
+    let mut w = d.snapshot().branch();
+    cut(&mut w, 1..16, 10);
+    let (next, _) = moved(&d, &w.commit("some paths cut"));
+    assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+    // An index that was built on the grown version follows it back to 40 paths. There 4,000 facts
+    // are more than half of all.
+    let mut d = dynamic(d.snapshot(), TC);
+    for step in 0..12 {
+        let paths = 5 * step + 1..5 * step + 6;
+        g.remove_nodes(paths.flat_map(|p| (0..20).map(move |i| format!("p{p:03}n{i:03}"))))
+            .unwrap();
+        d = moved(&d, &g.commit("shrunk")).0;
+        assert_eq!(d.mode(), UpdateMode::Incremental, "{:?}", d.stats());
+    }
+    cut(&mut g, 61..101, 10);
+    let (next, _) = moved(&d, &g.commit("all paths cut"));
+    assert_eq!(next.mode(), UpdateMode::Rebuild, "{:?}", next.stats());
+}
+
+#[test]
+fn an_index_that_began_empty_knows_what_its_facts_cost() {
+    // The only full evaluation is one of a version without arcs, as at the start of a stream.
+    let check = |program: &str, paths: usize, length: usize, cuts: usize| {
+        let mut g = Graph::directed();
+        g.add_node("start").unwrap();
+        let mut d = dynamic(&g.commit("no arcs"), program);
+        for p in 0..paths {
+            add_paths(&mut g, p..p + 1, length);
+            d = d.at(&g.commit("a path more")).unwrap();
+            assert_eq!(d.mode(), UpdateMode::Incremental, "{:?}", d.stats());
+        }
+        let half = length / 2;
+        cut(&mut g, 0..cuts, half);
+        let (next, _) = moved(&d, &g.commit("some paths cut in the middle"));
+        let st = next.stats();
+        let lost = (cuts * half * half) as u64;
+        assert_eq!(
+            (st.mode, st.deleted_facts),
+            (UpdateMode::Incremental, lost),
+            "{st:?}"
+        );
+    };
+    // Here a fact has twenty derivations, as many as the insertions found.
+    check(
+        "tc(X, Y) :- edge(X, Y).  tc(X, Z) :- tc(X, Y), tc(Y, Z).",
+        12,
+        60,
+        4,
+    );
+    // With negation, insertions do not tell. But every fact is derived and written once at least.
+    check(
+        &format!("{TC}  lonely(X) :- node(X), !edge(X, _), !edge(_, X)."),
+        100,
+        20,
+        20,
+    );
+}
+
+#[test]
+fn an_arc_that_comes_and_goes_does_not_make_full_evaluations_dear() {
+    // The arc to the hub closes no loop, but an update reads the 3,000 arcs from there to see that.
+    let program = "tc(X, Y) :- edge(X, Y, 1).  tc(X, Z) :- tc(X, Y), edge(Y, Z, 1).
+                   loop(X) :- edge(X, Y, 2), edge(Y, Z, 2), edge(Z, X, 2).";
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..100, 20);
+    g.add_nodes(["start", "hub"]).unwrap();
+    for i in 0..3_000 {
+        let end = format!("end{i:04}");
+        g.add_node(&end).unwrap();
+        g.add_edge("hub", &end, 2).unwrap();
+    }
+    let mut d = dynamic(&g.commit("paths and a hub"), program);
+    for _ in 0..60 {
+        g.add_edge("start", "hub", 2).unwrap();
+        d = d.at(&g.commit("comes")).unwrap();
+        assert!(d.stats().work > 3_000, "{:?}", d.stats());
+        g.remove_edge("start", "hub").unwrap();
+        d = d.at(&g.commit("goes")).unwrap();
+        assert_eq!(d.mode(), UpdateMode::Incremental, "{:?}", d.stats());
+    }
+    // A third of the closure goes, which costs an update more than deriving the rest.
+    cut(&mut g, 0..60, 10);
+    let (next, _) = moved(&d, &g.commit("most paths cut in the middle"));
+    assert_eq!(next.mode(), UpdateMode::Rebuild, "{:?}", next.stats());
+}
+
+#[test]
+fn an_update_stops_when_it_reads_a_relation_for_every_change_in_vain() {
+    // No node has both an arc of weight 1 and one of weight 2, so a full evaluation reads the arcs of
+    // weight 1 once and is done. An update begins with an arc of weight 3, which is connected to
+    // neither of the others, and reads all of them for each.
+    let body = "edge(X, Y, 1), edge(X, _, 2), edge(Z, _, 3)";
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..150, 20);
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 2), ("b", "c", 3)]).unwrap();
+    let nodes: Vec<String> = (0..100).map(|i| format!("z{i:03}")).collect();
+    g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
+    let base = g.commit("base");
+    g.add_edge("z000", "a", 3).unwrap();
+    let one = g.commit("an arc");
+    g.add_edges(nodes[1..].iter().map(|z| (z.as_str(), "a", 3)))
+        .unwrap();
+    let many = g.commit("a hundred arcs");
+    g.remove_nodes(nodes.iter().map(String::as_str)).unwrap();
+    let none = g.commit("without them");
+    for program in [
+        format!("pair(Y, Z) :- {body}."),
+        format!("pair(Y, Z) :- {body}.  pair(Y, Z) :- pair(Z, Y)."),
+        format!("n(C) :- C = count : {{ {body} }}."),
+    ] {
+        let (next, _) = moved(&dynamic(&base, &program), &one);
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+        for (from, to) in [(&one, &many), (&many, &none)] {
+            let (next, fresh) = moved(&dynamic(from, &program), to);
+            let stats = next.stats();
+            assert_eq!(stats.mode, UpdateMode::Rebuild, "{stats:?}");
+            assert!(
+                stats.reason.as_ref().unwrap().contains("units of work"),
+                "{stats:?}"
+            );
+            assert!(stats.work < 3 * fresh.stats().work, "{stats:?}");
+        }
+    }
+    // With a relation for the part that is connected, there is nothing to read.
+    let apart = "start(Y) :- edge(X, Y, 1), edge(X, _, 2).  pair(Y, Z) :- start(Y), edge(Z, _, 3).";
+    let (next, _) = moved(&dynamic(&one, apart), &many);
+    assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+    assert!(next.stats().work < 1_000, "{:?}", next.stats());
+}
+
+#[test]
+fn changes_that_cost_more_than_a_full_evaluation_rebuild_at_once() {
+    let check = |d: &Datalog, s: &Snapshot, why: &str| {
+        let (next, fresh) = moved(d, s);
+        let stats = next.stats();
+        assert_eq!(stats.reason.as_deref(), Some(why));
+        // Nothing was tried before.
+        assert_eq!(stats.work, fresh.stats().work);
+        assert_eq!(stats.changed_facts, 300);
+    };
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..30, 20);
+    let base = g.commit("paths");
+    let mut w = base.branch();
+    for i in 1..11 {
+        cut(&mut w, 0..30, i);
+    }
+    let why = "applying 300 changed snapshot facts (300 deleted) is expected to cost more than a full \
+               evaluation (the version before has 1140 facts)";
+    check(
+        &dynamic(&base, "from(X) :- edge(X, _)."),
+        &w.commit("halved"),
+        why,
+    );
+    // The first data of an index that began without any.
+    let mut g = Graph::directed();
+    g.add_node("start").unwrap();
+    let d = dynamic(&g.commit("no arcs"), TC);
+    add_paths(&mut g, 0..20, 16);
+    let why = "applying 300 changed snapshot facts (0 deleted) is expected to cost more than a full \
+               evaluation (the version before has 0 facts)";
+    check(&d, &g.commit("paths"), why);
+}
+
+#[test]
+fn losing_most_snapshot_facts_is_no_reason_to_rebuild_if_little_is_derived_from_them() {
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..1, 300);
+    let things: Vec<String> = (0..2_000).map(|i| format!("thing{i:04}")).collect();
+    g.add_nodes(&things).unwrap();
+    for t in &things {
+        g.set_node_attr(t, "note", "old").unwrap();
+    }
+    let program = format!("{TC}\nnoted(X, V) :- attr(X, \"note\", V).");
+    let d = dynamic(&g.commit("noted"), &program);
+    for t in &things {
+        g.remove_node_attr(t, "note").unwrap();
+    }
+    let (next, fresh) = moved(&d, &g.commit("without notes"));
+    let s = next.stats();
+    assert_eq!((s.mode, s.changed_facts), (UpdateMode::Incremental, 2_000));
+    assert!(20 * s.work < fresh.stats().work, "{s:?}");
+}
+
+#[test]
+fn large_and_small_batches_give_fresh_results_whichever_way_is_taken() {
+    let program = "tc(X, Y) :- edge(X, Y).
+         tc(X, Z) :- tc(X, Y), edge(Y, Z).
+         loop(X) :- tc(X, X).
+         far(X, N) :- node(X), !loop(X), N = count : { tc(X, _) }.";
+    let mut modes = [0, 0];
+    for seed in 0..6 {
+        let mut rng = Rng(100 + seed);
+        let n = 90;
+        let mut g = random_graph(seed, true, n, 200, seed % 2 == 0);
+        let mut d = dynamic(&g.commit(""), program);
+        for _ in 0..12 {
+            let edges = d.snapshot().edges();
+            for _ in 0..[1, 2, 5, 15, 40][rng.below(5)] {
+                let (u, v, _) = &edges[rng.below(edges.len())];
+                let _ = g.remove_edge(u, v);
+            }
+            let edits = [1, 5, 60][rng.below(3)];
+            mutate(&mut g, &mut rng, n, edits);
+            let s = g.commit("");
+            let (next, _) = moved(&d, &s);
+            modes[usize::from(next.mode() == UpdateMode::Rebuild)] += 1;
+            for t in next.relation("tc").unwrap().into_iter().take(3) {
+                assert!(next.explain("tc", &t).unwrap().is_some());
+            }
+            d = next;
+        }
+    }
+    assert!(modes[0] > 15 && modes[1] > 5, "{modes:?}");
 }
 
 /// An index that follows a stream without end keeps the values of its own facts: each value goes

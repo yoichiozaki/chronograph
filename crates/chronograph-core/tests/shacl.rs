@@ -1018,12 +1018,12 @@ fn the_conservative_policy_rebuilds_after_removals_the_shapes_read() {
 }
 
 #[test]
-fn updates_that_reach_most_focus_nodes_rebuild_with_a_reason() {
+fn updates_validate_as_many_focus_nodes_as_a_change_reaches() {
     // Every member reaches every other member through the club: one new member affects all.
     let s = shapes(
         "ex:S a sh:NodeShape ; sh:targetSubjectsOf ex:memberOf ;
            sh:property [ sh:path ( ex:memberOf [ sh:inversePath ex:memberOf ] ) ;
-                         sh:maxCount 400 ] .",
+                         sh:maxCount 300 ] .",
     );
     let mut g = Graph::new_multi(true);
     let members: String = (0..300)
@@ -1034,13 +1034,16 @@ fn updates_that_reach_most_focus_nodes_rebuild_with_a_reason() {
     assert!(v1.conforms());
     load(&mut g, &format!("{members} ex:new ex:memberOf ex:club ."));
     let v2 = v1.at(&g.commit("v2")).unwrap();
-    assert_eq!(v2.mode(), UpdateMode::Rebuild);
-    assert!(
-        v2.stats().reason.as_deref().unwrap().contains("budget"),
-        "{:?}",
-        v2.stats()
+    assert_eq!(v2.results().len(), 301);
+    check_equal_to_fresh(&v2, "every focus node");
+    // A full validation does the same, so all that the update costs on top is the search.
+    let fresh = Validator::build(v2.snapshot(), &s).unwrap();
+    let (st, fresh) = (v2.stats(), fresh.stats());
+    assert_eq!(
+        (st.mode, st.validated_focus_nodes),
+        (UpdateMode::Incremental, 301)
     );
-    check_equal_to_fresh(&v2, "budget");
+    assert!(st.work < fresh.work + fresh.work / 50, "{st:?} {fresh:?}");
     // A change no focus node reads is cheap.
     load(
         &mut g,
@@ -1049,6 +1052,103 @@ fn updates_that_reach_most_focus_nodes_rebuild_with_a_reason() {
     let v3 = v2.at(&g.commit("v3")).unwrap();
     assert_eq!(v3.mode(), UpdateMode::Incremental);
     assert_eq!(v3.stats().affected_focus_nodes, 0);
+}
+
+#[test]
+fn the_budget_of_a_search_grows_with_the_data() {
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+           sh:property [ sh:path ex:name ; sh:minLength 2 ] ;
+           sh:property [ sh:path ex:knows ; sh:class ex:P ] .",
+    );
+    let people = |n: usize, name: &str| -> String {
+        let line =
+            |i| format!("ex:p{i} a ex:P ; ex:name \"{name}\" ; ex:knows ex:p0, ex:p1, ex:p2 .\n");
+        (0..n).map(line).collect()
+    };
+    // The last full validation is one of a few people, or of none, as at the start of a stream.
+    for first in [3, 0] {
+        let mut g = Graph::new_multi(true);
+        load(&mut g, &people(first, "old"));
+        let small = g.commit("the first people");
+        let mut v = Validator::build_with(&small, &s, UpdatePolicy::Dynamic, None).unwrap();
+        for n in 1..=12 {
+            load(&mut g, &people(200 * n, "old"));
+            v = v.at(&g.commit("more people")).unwrap();
+            assert_eq!(v.mode(), UpdateMode::Incremental, "{:?}", v.stats());
+        }
+        load(&mut g, &people(2_400, "x"));
+        v = v.at(&g.commit("other names")).unwrap();
+        let st = v.stats();
+        assert_eq!(
+            (st.mode, st.validated_focus_nodes),
+            (UpdateMode::Incremental, 2_400),
+            "{first} people at first: {st:?}"
+        );
+        assert!(st.search_steps > 4096, "{st:?}");
+        check_equal_to_fresh(&v, "other names");
+    }
+}
+
+#[test]
+fn a_search_that_takes_longer_than_the_validation_rebuilds() {
+    // One focus node at the start of a chain, whose end changes.
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:n0 ;
+           sh:property [ sh:path [ sh:zeroOrMorePath ex:next ] ; sh:maxCount 3000 ] .",
+    );
+    let chain = |n: usize| -> String {
+        let link = |i| format!("ex:n{i} ex:next ex:n{} .\n", i + 1);
+        (0..n).map(link).collect()
+    };
+    let mut g = Graph::new_multi(true);
+    load(&mut g, &chain(500));
+    let v = Validator::build_with(&g.commit("short"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    load(&mut g, &chain(501));
+    let v = v.at(&g.commit("a link more")).unwrap();
+    assert_eq!(v.mode(), UpdateMode::Incremental);
+    load(&mut g, &chain(3_000));
+    let v = v.at(&g.commit("long")).unwrap();
+    let reason = v.stats().reason.clone().unwrap();
+    assert!(
+        reason.contains("search for affected focus nodes exceeded its work budget of 4096"),
+        "{reason}"
+    );
+    assert_eq!(v.results().len(), 1);
+    check_equal_to_fresh(&v, "long");
+}
+
+#[test]
+fn a_focus_node_that_comes_and_goes_does_not_make_validations_dear() {
+    // A thousand focus nodes with nothing to read, and a chain, in the middle of which another one
+    // comes and goes.
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+           sh:property [ sh:path [ sh:zeroOrMorePath ex:next ] ; sh:maxCount 3000 ] .",
+    );
+    let mut data: String = (0..1_000).map(|i| format!("ex:p{i} a ex:P .\n")).collect();
+    data.extend((0..6_000).map(|i| format!("ex:n{i} ex:next ex:n{} .\n", i + 1)));
+    let mut g = Graph::new_multi(true);
+    load(&mut g, &data);
+    let mut v = Validator::build_with(&g.commit("v"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    let no_attributes = || std::iter::empty::<(&str, Value)>();
+    let (node, class) = (ex("n3500"), ex("P"));
+    for _ in 0..30 {
+        g.add_parallel_edge(&node, &class, Some(rdf::RDF_TYPE), 1, no_attributes())
+            .unwrap();
+        v = v.at(&g.commit("comes")).unwrap();
+        assert!(v.stats().work > 2_500, "{:?}", v.stats());
+        g.remove_parallel_edge(&node, &class, rdf::RDF_TYPE)
+            .unwrap();
+        v = v.at(&g.commit("goes")).unwrap();
+        assert_eq!(v.mode(), UpdateMode::Incremental, "{:?}", v.stats());
+    }
+    // To find out that no focus node reaches the end takes longer than to validate all.
+    g.remove_parallel_edge(&ex("n5999"), &ex("n6000"), &ex("next"))
+        .unwrap();
+    v = v.at(&g.commit("a link less")).unwrap();
+    assert_eq!(v.mode(), UpdateMode::Rebuild, "{:?}", v.stats());
+    check_equal_to_fresh(&v, "a link less");
 }
 
 #[test]
@@ -2379,7 +2479,7 @@ fn the_work_of_queries_is_counted() {
              sh:ask \"PREFIX ex: <http://example.org/> ASK { $value ex:knows ?x }\" ] .",
     );
     assert!(work(&ask) < 200, "{}", work(&ask));
-    // The limit concerns everybody. An update that finds out is stopped at its budget.
+    // The limit concerns everybody. An update evaluates the query for each, like a new validation.
     let person = "sh:targetClass ex:Person";
     let limited = shape(
         person,
@@ -2398,16 +2498,14 @@ fn the_work_of_queries_is_counted() {
     let moved = v.at(&g.commit("a lower limit")).unwrap();
     assert_eq!(
         (moved.mode(), moved.result_count()),
-        (UpdateMode::Rebuild, N / 90 * 9)
+        (UpdateMode::Incremental, N / 90 * 9)
     );
-    let reason = moved.stats().reason.clone().unwrap();
-    let budget = format!("exceeded its budget of {} units", fresh / 2);
-    assert!(reason.contains(&budget), "{reason}");
-    let spent = moved.stats().work - fresh;
+    // Whether each is a focus node takes a look at its two triples in both versions.
+    let st = moved.stats();
+    assert_eq!(st.validated_focus_nodes, N as u64);
     assert!(
-        (fresh / 2..fresh / 2 + 10).contains(&spent),
-        "{spent} of {}",
-        fresh / 2
+        (fresh + 4 * N as u64 - 10..fresh + 4 * N as u64 + 10).contains(&st.work),
+        "{st:?}"
     );
     check_equal_to_fresh(&moved, "a lower limit");
     // One age concerns one person.

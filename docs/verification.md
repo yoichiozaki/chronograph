@@ -335,6 +335,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a serializable update compares with a re-read tip (lost update) | `update_reruns_after_a_concurrent_write` |
 | a multigraph projects the most expensive parallel edge | `projection_is_the_cheapest_parallel_edge` |
 | a batch of cheaper parallel edges leaves the projected weight as it was | `projection_is_the_cheapest_parallel_edge` |
+| a version built in one pass takes the order of its IDs for that of their handles | `tests::a_version_filled_in_one_pass_is_the_one_that_edits_make` (core unit) |
 | multigraph change sets are applied to the projected edges directly | `multigraph_merges_recompute_the_projection` |
 | a query binds the same edge twice in one MATCH | `query_relationships_are_used_once` |
 | variable-length patterns stop at their minimum length | `query_variable_length_reaches_the_maximum` |
@@ -416,6 +417,10 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | Datalog deletion keeps a fact supported by premises of its own rank | `datalog_facts_that_only_support_each_other_are_deleted` |
 | Datalog deletion does not recheck the facts derived through a deleted fact | `datalog_deletions_reach_facts_derived_through_deleted_ones` |
 | Datalog counting reads every other literal in the new version (joint changes counted twice) | `datalog_counting_counts_a_derivation_gained_twice_once` |
+| a Datalog update goes on however much of a recursive relation it undoes | `an_update_that_undoes_most_of_a_result_gives_up_early` (`tests/datalog.rs`) |
+| a Datalog update judges a wave of deletions by the first facts in it | `facts_with_many_derivations_are_worth_checking` (`tests/datalog.rs`) |
+| a Datalog update takes the derivations that a join gains for losses | `an_update_gives_up_on_a_join_that_loses_most_derivations_not_on_one_that_gains_them` (`tests/datalog.rs`) |
+| a Datalog update reads a relation for every change that joins with nothing, without end | `an_update_stops_when_it_reads_a_relation_for_every_change_in_vain` (`tests/datalog.rs`) |
 | Datalog ignores changes of negated relations | `datalog_negation_follows_the_negated_relation` |
 | Datalog looks for an aggregate's lost matches in the new version | `datalog_aggregate_groups_follow_lost_matches` |
 | a Datalog `sum` whose additions left 128 bits on the way and came back loses its total | `sums_are_exact_in_every_order` (`tests/datalog.rs`) |

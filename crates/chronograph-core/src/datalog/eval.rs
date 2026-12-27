@@ -16,6 +16,7 @@ use super::compile::{
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
+use super::forecast::{Deletions, Forecast, Losses, Search, Sizes};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -156,6 +157,21 @@ impl Store {
             .map(|(_, r)| r.len() as u64)
             .sum()
     }
+
+    pub(crate) fn sizes(&self, prog: &Program) -> Sizes {
+        let (mut recursive, mut others) = (0, 0);
+        for s in &prog.strata {
+            match s.kind {
+                StratumKind::Recursive => recursive += stratum_size(self, s),
+                _ => others += stratum_size(self, s),
+            }
+        }
+        Sizes {
+            facts: self.rels.iter().map(|r| r.len() as u64).sum(),
+            recursive,
+            others,
+        }
+    }
 }
 
 /// Work and size counters of one evaluation or update.
@@ -174,8 +190,8 @@ pub(crate) struct Counters {
 
 /// Why an evaluation stopped early.
 pub(crate) enum Stop {
-    /// An update exceeded its work budget: the caller rebuilds.
-    Budget,
+    /// An update that takes longer than a full evaluation, for the reason given: the caller rebuilds.
+    Rebuild(String),
     /// No ID is left for another value.
     Full,
     Fail(Error),
@@ -207,22 +223,22 @@ pub(crate) type R<T> = std::result::Result<T, Stop>;
 pub(crate) struct Limits {
     pub(crate) max_facts: u64,
     pub(crate) max_work: u64,
-    /// Work after which an update stops so that the index rebuilds (`u64::MAX`: never).
-    pub(crate) budget: u64,
+    /// For an update: what a full evaluation costs instead.
+    pub(crate) forecast: Option<Forecast>,
 }
 
 fn charge(c: &mut Counters, limits: Limits, n: u64) -> R<()> {
     c.work = c.work.saturating_add(n);
-    if c.work > limits.budget {
-        return Err(Stop::Budget);
+    if c.work <= limits.max_work {
+        return Ok(());
     }
-    if c.work > limits.max_work {
-        return Err(Stop::Fail(Error::LimitExceeded(format!(
-            "the Datalog evaluation exceeded its work limit (max_work = {})",
-            limits.max_work
-        ))));
-    }
-    Ok(())
+    let max_work = limits.max_work;
+    Err(match limits.forecast {
+        Some(_) => Stop::Rebuild(format!("the update's work exceeded max_work ({max_work})")),
+        None => Stop::Fail(Error::LimitExceeded(format!(
+            "the Datalog evaluation exceeded its work limit (max_work = {max_work})"
+        ))),
+    })
 }
 
 fn limit_facts(limits: Limits, count: u64) -> R<()> {
@@ -1097,17 +1113,19 @@ pub(crate) fn update(
             chg[r].push((ids, 1));
         }
     }
+    let mut search = Search::new(env.limits.forecast.expect("an update has a forecast"));
     let mut done = 0u64;
     for stratum in &prog.strata {
         let touched = stratum.reads.iter().any(|r| !chg[*r].is_empty());
         if touched {
+            let (new, chg, search) = (&mut new, &mut chg, &mut search);
             match stratum.kind {
                 StratumKind::Static => {}
-                StratumKind::Count => update_count(env, old, &mut new, &mut chg, stratum)?,
+                StratumKind::Count => update_count(env, old, new, chg, search, stratum)?,
                 StratumKind::Recursive => {
-                    update_recursive(env, old, &mut new, &mut chg, stratum, done)?
+                    update_recursive(env, old, new, chg, search, stratum, done)?
                 }
-                StratumKind::Aggregate(a) => update_aggregate(env, old, &mut new, &mut chg, a)?,
+                StratumKind::Aggregate(a) => update_aggregate(env, old, new, chg, search, a)?,
             }
         }
         done += stratum_size(&new, stratum);
@@ -1133,6 +1151,7 @@ fn update_count(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
+    search: &mut Search,
     stratum: &Stratum,
 ) -> R<()> {
     let prog = env.prog;
@@ -1141,6 +1160,7 @@ fn update_count(
     {
         let Store { dict, rels, .. } = &mut *new;
         let mut ctx = env.ctx(&old.rels, rels, dict);
+        let mut changed = Vec::new();
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
             for (i, lit) in rule.lits.iter().enumerate() {
@@ -1148,20 +1168,26 @@ fn update_count(
                     Some(r) if !chg[r].is_empty() => {}
                     _ => continue,
                 }
-                let entries = ctx.entries(lit, chg)?;
-                let plan = rule.deltas[i].as_ref().expect("planned");
-                ctx.split = Split::At(i);
-                let mut b = vec![0; rule.nvars];
-                for (vals, sign) in &entries {
-                    if !bind(&plan.bind, vals, &mut b) {
-                        continue;
-                    }
+                changed.push((rule, i, ctx.entries(lit, chg)?));
+            }
+        }
+        let forecast = ctx.limits.forecast.expect("an update has a forecast");
+        let mut losses = Losses::new(forecast, changed.iter().map(|x| x.2.len() as u64).sum());
+        for (rule, i, entries) in &changed {
+            let plan = rule.deltas[*i].as_ref().expect("planned");
+            ctx.split = Split::At(*i);
+            let mut b = vec![0; rule.nvars];
+            for (vals, sign) in entries {
+                let (before, known) = (ctx.c.work, ctx.c.derivations);
+                if bind(&plan.bind, vals, &mut b) {
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         *delta.entry(head_tuple(&rule.head_args, b)).or_default() +=
                             i64::from(*sign);
                         Ok(true)
                     })?;
                 }
+                losses.go_on(if *sign < 0 { ctx.c.work - before } else { 0 })?;
+                search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
             }
         }
     }
@@ -1205,6 +1231,7 @@ fn update_recursive(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
+    search: &mut Search,
     stratum: &Stratum,
     done: u64,
 ) -> R<()> {
@@ -1212,6 +1239,8 @@ fn update_recursive(
     let srels = &stratum.rels;
     let lower = |r: RelId| !srels.contains(&r);
     let rank_of = |r: RelId, h: &[Id]| old.rels[r].facts.get(h).copied();
+    let forecast = env.limits.forecast.expect("an update has a forecast");
+    let mut deletions = Deletions::new(forecast, stratum_size(old, stratum));
     // 1. Deletion. Candidates: the facts derived (in the old materialization) through a literal
     //    that became false.
     let mut queue: BTreeSet<(u64, RelId, Vec<Id>)> = BTreeSet::new();
@@ -1233,6 +1262,7 @@ fn update_recursive(
                     if *sign > 0 || !bind(&plan.bind, vals, &mut b) {
                         continue;
                     }
+                    let (before, known) = (ctx.c.work, ctx.c.derivations);
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if let Some(rank) = rank_of(rule.head, &h) {
@@ -1240,6 +1270,8 @@ fn update_recursive(
                         }
                         Ok(true)
                     })?;
+                    search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
+                    deletions.go_on(0, queue.len() as u64, ctx.c)?;
                 }
             }
         }
@@ -1252,6 +1284,7 @@ fn update_recursive(
     let mut decided: BTreeSet<(RelId, Vec<Id>)> = BTreeSet::new();
     let mut gone: Fresh = BTreeMap::new();
     while let Some((rank, r, h)) = queue.pop_first() {
+        deletions.go_on(decided.len() as u64, queue.len() as u64 + 1, env.c)?;
         if !decided.insert((r, h.clone())) {
             continue;
         }
@@ -1345,6 +1378,7 @@ fn update_recursive(
                         continue;
                     }
                     let fresh = &mut fresh;
+                    let (before, known) = (ctx.c.work, ctx.c.derivations);
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if !rels[rule.head].facts.contains(&h) {
@@ -1352,6 +1386,7 @@ fn update_recursive(
                         }
                         Ok(true)
                     })?;
+                    search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
                 }
             }
         }
@@ -1414,6 +1449,7 @@ fn update_aggregate(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
+    search: &mut Search,
     a: usize,
 ) -> R<()> {
     let prog = env.prog;
@@ -1436,10 +1472,12 @@ fn update_aggregate(
                 if !bind(&plan.bind, vals, &mut b) {
                     continue;
                 }
+                let (before, known) = (ctx.c.work, ctx.c.derivations);
                 ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                     affected.insert(agg.key.iter().map(|v| b[*v as usize]).collect());
                     Ok(true)
                 })?;
+                search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
             }
         }
         ctx.split = Split::New;
@@ -1573,7 +1611,7 @@ pub(crate) fn explain(
     let limits = Limits {
         max_facts: u64::MAX,
         max_work: u64::MAX,
-        budget: u64::MAX,
+        forecast: None,
     };
     while let Some(i) = queue.pop_front() {
         let (rel, tuple) = (steps[i].rel, steps[i].tuple.clone());
@@ -1636,7 +1674,7 @@ pub(crate) fn explain(
                 Ok(_) => {}
                 Err(Stop::Fail(e)) => return Err(e),
                 Err(Stop::Full) => return Err(too_many_values()),
-                Err(Stop::Budget) => unreachable!("explanations have no budget"),
+                Err(Stop::Rebuild(_)) => unreachable!("an explanation is no update"),
             }
             if let Some(b) = best {
                 chosen = Some((ri, b));

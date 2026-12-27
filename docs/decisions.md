@@ -647,7 +647,8 @@ order.
     (at least 4,096 units, at most `max_work`), because a unit of incremental deletion work cost
     about twice a unit of evaluation in the benchmark: with the full work as the budget, the two
     adverse deletion batches of the quick benchmark took 3.8 and 7.2 times as long as a fresh
-    evaluation of their target, with half of it 2.1 and 3.9 times. Explanations take the first
+    evaluation of their target, with half of it 2.1 and 3.9 times. (Decision 100 replaced this
+    budget by an estimate.) Explanations take the first
     rule in program order with an instance whose premises in the stratum have lower ranks
     (smallest bindings first), which makes them well-founded; they may differ from those of a
     fresh evaluation.
@@ -864,8 +865,9 @@ order.
       triples, present in the target. An `rdfs:subClassOf` change that alters the subclasses of
       a class the shapes use can change the instances of that class without bound, so it
       rebuilds with the reason; the budget is half the work of the last full validation (at
-      least 4,096 units), as for Datalog; the conservative policy rebuilds when a commit removes
-      a triple whose predicate the shapes read (any triple if a shape is closed), naming it.
+      least 4,096 units; since decision 100 for the search only); the conservative policy
+      rebuilds when a commit removes a triple whose predicate the shapes read (any triple if a
+      shape is closed), naming it.
       Rejected: revalidating every focus node of a shape that reads a changed predicate (one
       changed email would revalidate every person), recording what each validation read (memory
       for everything read, rewritten by every update), and a second search over the previous
@@ -1058,7 +1060,8 @@ order.
       change feed is each commit's alignment diff. The case reports exceed the validator's work
       budget and the integration of the whole registry exceeds the budgets of all three, so they
       rebuild there, with the reason shown; every later commit of the bundled scenario updated
-      all three incrementally. Rejected: fresh indexes per version (the point of the demo is
+      all three incrementally. (Since decision 100 the validator follows the case reports, and the
+      reasoner the integration.) Rejected: fresh indexes per version (the point of the demo is
       that they are not needed) and computing the alignment in JavaScript from the triples (the
       standing query keeps it exact and incremental).
     - **Repair on the current version.** `ontology_repair` takes two ontologies, so the studio
@@ -1978,6 +1981,71 @@ order.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+100. **A version is written in one pass, and an update gives up when its losses will cost more than an
+    evaluation (0.5, #269).** Both were a way of working that is right for one edit and wrong for very many.
+    - **Content is sorted, then written once.** A document, a snapshot file and an import of a multigraph
+      became a version through the calls that edit one: a lookup for each end of an edge, a sorted insert
+      into its bucket, an attribute map of its own. `bulk.rs` takes the content in the order of the IDs and
+      writes tries, buckets and attributes from the leaves up. The handles and the structure are those that
+      the edits would have made, so digests, files, diffs and sharing are what they were; a randomized
+      test compares the two in handles, commit IDs, files, change sets and in what later versions share.
+      Rejected: faster edits (the lookups and sorts for every edge are what costs), a second storage for
+      loaded versions (every reader would have to know both), and a file that is mapped into memory (a new
+      version of the format, to save half a second for a million triples).
+    - **Equal attribute maps are one allocation where that shows without a search.** The edges of an RDF
+      graph differ in the predicate only, those of a multigraph in key and weight, and the equal maps of a
+      file mostly follow each other. That was four fifths of the memory. Rejected: a table of all maps of
+      the lineage (a hash of every map at every edit, and entries to free).
+    - **A document for a workspace that has content is compared in one walk along both**, in the order of
+      the IDs, where hash maps of strings were built from both.
+    - **What an update derives anew is no reason to stop.** An update of a Datalog index had half the work
+      of the last full evaluation as its budget, whatever it spent it on (decision 65). A full evaluation
+      derives what is new as well, so the budget rebuilt after insertions that an update would have
+      followed faster: 43 of the 86 updates of twenty programs that it stopped although they were the
+      better way did nothing but insert. The estimate stops 8 updates that would have been the better
+      way, and none of them only inserts.
+    - **What an update reads in vain has a bound.** Its search starts with the changed facts, in plans that
+      a full evaluation does not have. Over twenty programs it took up to 1.8 times the work of a full
+      evaluation for a derivation. But the datatype rules of decision 99 had a clause with a part that
+      is not connected to the rest, and there every new literal was joined with every `owl:sameAs`:
+      787,671 units instead of 18,057 for a batch of case reports. That clause got a relation for the
+      connected part (`denotes`), and the search of any program ends when it has read as much as a full
+      evaluation without a result. No update of the comparison comes to that. Rejected: a budget for all
+      work again, and an estimate from the first changes, which may be the unusual ones.
+    - **What it loses is estimated while it goes on**, from counters that the update keeps anyway: how many
+      facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
+      evaluation has been spent, how many others each checked one has put in doubt. The rest is compared
+      with a full evaluation of the facts that stay, scaled from the last one to the size of the version.
+      Over 602 updates, `at` took 1.12 times as long as the better of update and evaluation in the mean,
+      and 1.47 times with the budget. It is not better everywhere: 257 of them became faster by more than
+      a tenth, and 28 slower.
+    - **An index learns from its growth what its facts cost.** A stream starts with a version without
+      data, and a full evaluation of that says nothing about the facts that come. An update that only
+      adds facts, to a program without negation and aggregates, makes the derivations that a full
+      evaluation makes for them: over sixteen programs it did 0.6 to 1.8 times that work. So it counts as
+      a continuation of the last evaluation, and what a validator needs for new focus nodes as one of the
+      last validation. Rejected: to learn from every update (with aggregates and negation they did up to
+      78 times that work, since every change computes a group again), and from every insertion (an arc
+      that comes and goes would make evaluations look dearer each time; so only an index that has grown
+      beyond what was evaluated learns).
+    - **The rule was chosen on some graphs and is measured on others.** More than two hundred variants of
+      it were simulated on the traces of a grid of ten programs, and there the choice looks better than it
+      is. The first comparison on new graphs and on five new programs showed that: in a closure by pairs of
+      paths, whose facts have a hundred derivations each, the deletion of ten arcs rebuilt although the
+      update was up to five times as fast. The rule took the cost of a fact in a full evaluation for a
+      measure of the cost of a check, and the first facts of a wave for a sample of all. Both were changed,
+      and the figures in [performance](performance.md#when-an-update-gives-up-05) are of a second comparison,
+      on new graphs again and on five more programs.
+    - Rejected: clocks (the same versions would take different ways); the share of the snapshot facts that
+      change (15% of the arcs of a DAG put 83% of its closure in doubt, while an index can lose most of its
+      snapshot facts and hardly notice, if they are notes that no rule joins); a histogram of the ranks,
+      which tells how long the chains above the current rank are (it saw long waves earlier, but stopped
+      more updates that would have been faster, and ranks stop being lengths when an index follows many
+      versions); another fixed share (deletions stop paying off below 5% of the facts for one program, and
+      still do at a quarter of them for another).
+    - **A validator has a budget for its search only.** It used to stop when validating the affected focus
+      nodes had taken half the work of a full validation (decision 69), and validated all of them then.
+      Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
     #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530).** The checks that decision 89 had
     added looked at less than they claimed, and one of them could wait forever.

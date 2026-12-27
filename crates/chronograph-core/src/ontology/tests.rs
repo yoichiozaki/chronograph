@@ -2089,6 +2089,76 @@ fn commits_to_other_graphs_change_nothing() {
 }
 
 #[test]
+fn a_new_literal_is_not_compared_with_every_node() {
+    let node = |i: usize| id(&format!(":i{i}"));
+    let mut g = Graph::new_multi(true);
+    for i in 0..500 {
+        put(&mut g, &node(i), RDF_TYPE, &id(":C"));
+        put(
+            &mut g,
+            &node(i),
+            &id(":age"),
+            &id(&format!("\"{}\"^^xsd:integer", i % 90)),
+        );
+    }
+    let r = Reasoner::build_with(
+        &g.commit("ages"),
+        Profile::OwlRl,
+        DatalogOptions::new().with_policy(UpdatePolicy::Dynamic),
+    )
+    .unwrap();
+    put(&mut g, &node(0), &id(":age"), &id("\"100\"^^xsd:integer"));
+    let older = g.commit("another age");
+    let r = r.at(&older).unwrap();
+    assert_eq!(r.stats().mode, UpdateMode::Incremental, "{:?}", r.stats());
+    assert!(r.stats().work < 200, "{:?}", r.stats());
+    let entailed = r.triples();
+    assert_eq!(entailed, reason(&older, Profile::OwlRl).triples());
+}
+
+#[test]
+fn an_ontology_may_double_in_an_update_but_not_fall_apart() {
+    // A binary tree of classes, every one with a member.
+    let grow = |g: &mut Graph, classes: std::ops::Range<usize>| {
+        for i in classes {
+            add(g, &format!(":x{i}"), "rdf:type", &format!(":C{i}"));
+            if i > 1 {
+                add(
+                    g,
+                    &format!(":C{i}"),
+                    "rdfs:subClassOf",
+                    &format!(":C{}", i / 2),
+                );
+            }
+        }
+    };
+    let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    for profile in [Profile::Rdfs, Profile::OwlRl] {
+        let mut g = Graph::new_multi(true);
+        grow(&mut g, 1..128);
+        let r = Reasoner::build_with(&g.commit("half"), profile, options).unwrap();
+        // A fresh reasoner has to derive the other half as well.
+        grow(&mut g, 128..256);
+        let r = r.at(&g.commit("whole")).unwrap();
+        assert_eq!(r.mode(), UpdateMode::Incremental, "{:?}", r.stats());
+        assert_same(&r, &reason(r.snapshot(), profile), "doubled");
+        // Without the links near the root, most of what followed from the tree is gone.
+        for i in 2..64 {
+            let (class, above) = (id(&format!(":C{i}")), id(&format!(":C{}", i / 2)));
+            g.remove_parallel_edge(&class, &above, &id("rdfs:subClassOf"))
+                .unwrap();
+        }
+        let r = r.at(&g.commit("pieces")).unwrap();
+        let reason_given = r.stats().reason.clone().unwrap();
+        assert!(
+            reason_given.starts_with("deleting facts of a recursive relation"),
+            "{reason_given}"
+        );
+        assert_same(&r, &reason(r.snapshot(), profile), "fallen apart");
+    }
+}
+
+#[test]
 fn moves_are_checked_and_leave_the_reasoner_unchanged() {
     let s = snapshot(&[(":A", "rdfs:subClassOf", ":B")], &[]);
     let r = reason(&s, Profile::OwlRl);

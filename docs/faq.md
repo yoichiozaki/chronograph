@@ -72,7 +72,9 @@ entries it examines. When that work would cost more than a fresh build — for e
 that closes a cycle through most of the graph, or a removal that no local certificate repair covers
 and whose bypass search would cross most of the graph — the index stops and rebuilds instead.
 Budgets only change speed, never results; the adverse cases are measured in
-[performance](performance.md#analytics-indexes-03).
+[performance](performance.md#analytics-indexes-03). Datalog indexes and reasoners estimate instead,
+while they undo what a version loses, whether that will [cost more](datalog.md#when-an-update-gives-up)
+than a fresh evaluation.
 
 **What is `reused_cut` in max-flow stats?** When an update only inserts edges or raises
 capacities, the index first searches from the new residual arcs leaving the previous minimum cut.

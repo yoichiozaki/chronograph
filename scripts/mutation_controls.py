@@ -66,6 +66,7 @@ FLOW = "crates/chronograph-core/src/flow.rs"
 MSF = "crates/chronograph-core/src/msf.rs"
 DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
+BULK = "crates/chronograph-core/src/bulk.rs"
 ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
 SYMBOLS = "crates/chronograph-core/src/symbols.rs"
 ORDER = "crates/chronograph-core/src/order.rs"
@@ -100,6 +101,7 @@ DATALOG = "crates/chronograph-core/src/datalog/eval.rs"
 DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
 DATALOG_CHANGES = "crates/chronograph-core/src/datalog/changes.rs"
 DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
+DATALOG_FORECAST = "crates/chronograph-core/src/datalog/forecast.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
@@ -424,6 +426,14 @@ MUTATIONS = [
         "                Some((w, _)) if p.least < w => {",
         "                Some((w, _)) if false && p.least < w => {",
         "projection_is_the_cheapest_parallel_edge",
+    ),
+    Mutation(
+        "a version built in one pass takes the order of its IDs for that of their handles",
+        BULK,
+        "        let in_order = handles.is_sorted();",
+        "        let in_order = true;",
+        "tests::a_version_filled_in_one_pass_is_the_one_that_edits_make",
+        target="lib",
     ),
     Mutation(
         "multigraph change sets are applied to the projected edges directly",
@@ -1065,9 +1075,41 @@ MUTATIONS = [
     Mutation(
         "Datalog counting reads every other literal in the new version (joint changes counted twice)",
         DATALOG,
-        "                ctx.split = Split::At(i);",
-        "                ctx.split = Split::At(usize::MAX);",
+        "            ctx.split = Split::At(*i);",
+        "            ctx.split = Split::At(usize::MAX);",
         "datalog_counting_counts_a_derivation_gained_twice_once",
+    ),
+    Mutation(
+        "a Datalog update goes on however much of a recursive relation it undoes",
+        DATALOG_FORECAST,
+        "        if rest > left || spent > whole {",
+        "        if false && rest > left {",
+        "an_update_that_undoes_most_of_a_result_gives_up_early",
+        target="datalog",
+    ),
+    Mutation(
+        "a Datalog update judges a wave of deletions by the first facts in it",
+        DATALOG_FORECAST,
+        "        let more = if spent < whole / EVIDENCE {",
+        "        let more = if false {",
+        "facts_with_many_derivations_are_worth_checking",
+        target="datalog",
+    ),
+    Mutation(
+        "a Datalog update takes the derivations that a join gains for losses",
+        DATALOG,
+        "                losses.go_on(if *sign < 0 { ctx.c.work - before } else { 0 })?;",
+        "                losses.go_on(ctx.c.work - before)?;",
+        "an_update_gives_up_on_a_join_that_loses_most_derivations_not_on_one_that_gains_them",
+        target="datalog",
+    ),
+    Mutation(
+        "a Datalog update reads a relation for every change that joins with nothing, without end",
+        DATALOG_FORECAST,
+        "        if self.work > self.full + 2 * self.derivation * self.found {",
+        "        if false && self.work > self.full {",
+        "an_update_stops_when_it_reads_a_relation_for_every_change_in_vain",
+        target="datalog",
     ),
     Mutation(
         "Datalog ignores changes of negated relations",

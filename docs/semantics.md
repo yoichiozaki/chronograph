@@ -717,8 +717,8 @@ fresh build's and are not exposed.
   recursive ones, and aggregates recompute the groups whose matches changed. Conservative is
   incremental only for programs without negation and aggregates, along commits that delete no
   fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
-  Either way an update whose work exceeds its [work budget](#work-budgets) rebuilds with a
-  reason.
+  Either way an update rebuilds with a reason when what the version loses is [expected to cost
+  more](datalog.md#when-an-update-gives-up) than a full evaluation, or its work exceeds `max_work`.
 - **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative")`,
   both graph kinds; see [standing queries](standing-queries.md)) holds the result of a
   [query](query.md): `result` (equal to `query` on the version, row for row and in order),
@@ -747,8 +747,8 @@ fresh build's and are not exposed.
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose
   predicate the shapes read (any triple if a shape is closed or a query reads every predicate);
   dynamic maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
-  changes alter the subclasses of a class the shapes use, or when its work exceeds its
-  [work budget](#work-budgets). For a [reasoner's
+  changes alter the subclasses of a class the shapes use, or when the search for those pairs
+  exceeds its [work budget](#work-budgets). For a [reasoner's
   entailments](shacl.md#validating-what-an-ontology-entails) the results equal a validation of the
   materialized snapshot, an update starts from the entailed triples that changed, and the class
   hierarchy needs no rebuild; `at` takes a snapshot, or the reasoner of the target version.
@@ -771,13 +771,16 @@ of edges. One update rebuilds with a reason as soon as its work would exceed:
 | `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes) |
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, n + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(n + 2m) / 4⌋)` |
-| `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
-| `shacl.Validator` | work units: adjacency entries (or facts of a reasoner) examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
+| `shacl.Validator` | adjacency entries (or facts of a reasoner) examined by the search for the pairs to validate again, plus its steps; validating them has no budget, since a full validation validates them as well | `max(4096, ⌊w · f / (2 f₀)⌋)`: half of a full validation of the version that the update starts from, which has `f` (shape, focus node) pairs, with `w` the work of the last full validation (build or rebuild) in the validator's history and `f₀` its pairs, both with those pairs that updates added since, as long as the version has more of them than `f₀` |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
 the graph: inserting every edge of a 10-node graph does not make `Triangles` or `CoreNumbers`
 rebuild.
+
+`Datalog` indexes, and with them the [reasoners](ontology.md), have no fixed budget but `max_work`.
+An update compares what it expects its losses to cost with a full evaluation, while it goes on
+([when an update gives up](datalog.md#when-an-update-gives-up)).
 
 ### Incremental PageRank and local measures
 
