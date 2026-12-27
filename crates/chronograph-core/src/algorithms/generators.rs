@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::new_snapshot;
 use super::portable::{ln, ln_1p};
 use super::rng::Rng;
-use crate::cancel::Ticker;
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{MAX_LIVE_NODES, Snapshot};
 
@@ -1095,23 +1095,28 @@ pub fn havel_hakimi_graph(degrees: &[usize]) -> Result<Snapshot> {
 
 /// Whether a degree sequence is realizable by a simple graph (Erdős–Gallai, `O(n log n)`).
 pub fn is_graphical(degrees: &[usize]) -> bool {
-    let mut d: Vec<u128> = degrees.iter().map(|&x| x as u128).collect();
-    d.sort_unstable_by(|a, b| b.cmp(a));
+    let ticker = Ticker::new();
+    let ticks = |_: &_| ticker.tick();
+    let mut d: Vec<u128> = degrees.iter().inspect(ticks).map(|&x| x as u128).collect();
+    cancel::sort_by(&mut d, |a, b| b.cmp(a));
     let n = d.len();
-    if d.iter().sum::<u128>() % 2 != 0 || d.first().is_some_and(|&x| x >= n as u128) {
-        return false;
-    }
     let mut suffix = vec![0u128; n + 1];
     for i in (0..n).rev() {
+        ticker.tick();
         suffix[i] = suffix[i + 1] + d[i];
+    }
+    if !suffix[0].is_multiple_of(2) || d.first().is_some_and(|&x| x >= n as u128) {
+        return false;
     }
     let mut prefix = 0u128;
     // `big`: the number of degrees that are at least k (a prefix of the sorted sequence).
     let mut big = n;
     for k in 1..=n {
+        ticker.tick();
         prefix += d[k - 1];
         let kk = k as u128;
         while big > 0 && d[big - 1] < kk {
+            ticker.tick();
             big -= 1;
         }
         let split = big.max(k);

@@ -365,7 +365,7 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 230 new mutation controls (282 in all), each caught by a named test, and
+- **Verification in 0.5**: 237 new mutation controls (289 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -534,6 +534,10 @@ Versioned knowledge graphs, live queries and exact optimization
   process. The generators admit `2**32 - 2` nodes, as many as a version holds, and no longer one
   more. `balanced_tree`, `binomial_tree` and `hypercube_graph` raise the same error for more, not
   `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
+  Functions with a dense matrix (layouts, spectra, communicability, resistances, tours and others),
+  `non_edges` and link prediction scores for all pairs raise it, too, if there is no memory for that.
+  They ended the process, for example `spring_layout` of 150,000 nodes (#680). `non_edges` returns a
+  `Result` in Rust.
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
 - **Regular expressions** (`REGEX` and `REPLACE`, `sh:pattern`, `chronograph_core::regex`) are safe

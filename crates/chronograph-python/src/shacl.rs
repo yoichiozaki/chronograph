@@ -229,12 +229,9 @@ impl PyValidator {
     }
 
     /// The results of one focus node, sorted.
-    fn results_for(&self, node: &str) -> Vec<ResultTuple> {
-        self.inner
-            .results_for(node)
-            .iter()
-            .map(result_tuple)
-            .collect()
+    fn results_for<'py>(&self, py: Python<'py>, node: &str) -> PyResult<Bound<'py, PyList>> {
+        let results = py.look_up(self.inner.result_count(), || self.inner.results_for(node))?;
+        list(py, results.iter().map(result_tuple))
     }
 
     /// The report graph as the root snapshot of a new lineage.

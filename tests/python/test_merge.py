@@ -4,12 +4,14 @@ randomized comparison with an independent pure-Python three-way merge of plain d
 from __future__ import annotations
 
 import copy
+import inspect
 import pickle
 import random
 import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import chronograph as cg
 from chronograph.typing import AttrInput
@@ -277,6 +279,11 @@ class ChangeSets(unittest.TestCase):
         g = base().branch()
         with self.assertRaises(cg.DuplicateNodeError):
             g.apply_diff(cg.Diff(added_nodes=["x"], removed_nodes=["x"]))
+        # A missing result is not an empty list, whatever the defaults look like.
+        for name in inspect.signature(cg.Diff).parameters:
+            missing: dict[str, Any] = {name: None}
+            with self.subTest(name), self.assertRaises(TypeError):
+                cg.Diff(**missing)
         with self.assertRaises(cg.DuplicateEdgeError):
             g.apply_diff(cg.Diff(added_edges=[("a", "c", 1)], removed_edges=[("a", "c", 1)]))
         with self.assertRaises(cg.InvalidNodeIdError):

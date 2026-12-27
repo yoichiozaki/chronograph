@@ -354,6 +354,14 @@ impl History {
         let multi = self.is_multi();
         let mut nodes = held(&out.content, multi);
         let there = |x: &Element| ours.contains_key(x);
+        // An edge is not gone as long as it has an attribute, which is a conflict then.
+        for (u, v, k) in out.content.keys() {
+            if let (Some(v), Some(_)) = (v, k)
+                && there(&(u.clone(), Some(v.clone()), None))
+            {
+                nodes.extend([node(u), node(v)]);
+            }
+        }
         let stayed = alone(ours, multi);
         let came = alone(theirs, multi).into_iter().filter(|x| !there(x));
         let mut lone: BTreeSet<Element> = stayed.into_iter().chain(came).collect();

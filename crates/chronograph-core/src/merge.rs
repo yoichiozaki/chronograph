@@ -555,8 +555,16 @@ impl Graph {
                 }
             }
         }
-        // Removing an edge must not silently drop attributes the change does not remove.
-        for &(u, v) in &remove {
+        // Removing an edge must not silently drop attributes the change does not remove. An edge with an
+        // attribute in conflict is in conflict, too.
+        let disputed: HashSet<(String, String)> = conflicts
+            .iter()
+            .filter_map(|conflict| match conflict {
+                Conflict::Attribute { u, v: Some(v), .. } => Some(key(u, v)),
+                _ => None,
+            })
+            .collect();
+        remove.retain(|&(u, v)| {
             cancel::poll();
             let lost: Vec<String> = edge_attrs_now(u, v)
                 .map(|m| {
@@ -566,6 +574,7 @@ impl Graph {
                         .collect()
                 })
                 .unwrap_or_default();
+            let goes = lost.is_empty() && !disputed.contains(&key(u, v));
             if !lost.is_empty() {
                 conflicts.push(Conflict::AttributesInUse {
                     u: u.to_string(),
@@ -573,7 +582,8 @@ impl Graph {
                     keys: lost,
                 });
             }
-        }
+            goes
+        });
 
         let mut plan = Plan {
             conflicts,

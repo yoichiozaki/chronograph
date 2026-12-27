@@ -733,8 +733,9 @@ impl PyLinearProgram {
         }
         let (coefs, relation, rhs) = lp.constraint(constraint);
         let f = Fractions::new(py)?;
-        let row = PyDict::new(py);
+        let (row, objects) = (PyDict::new(py), Objects::default());
         for (j, a) in coefs {
+            objects.next(py)?;
             row.set_item(j, f.one(a)?)?;
         }
         Ok((row, relation.as_str(), f.one(rhs)?))

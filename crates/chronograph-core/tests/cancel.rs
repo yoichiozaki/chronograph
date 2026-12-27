@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use chronograph_core::algorithms::{self as alg, generators as make};
 use chronograph_core::cancel::{self, CancelToken};
-use chronograph_core::{Error, ErrorKind, Graph, Snapshot, UpdateMode, execute, query};
+use chronograph_core::query::execute_after;
+use chronograph_core::{
+    Error, ErrorKind, Graph, GraphDiff, Snapshot, UpdateMode, Value, execute, query,
+};
 
 const CANCELLED: Error = Error::Cancelled { timed_out: false };
 const TIMED_OUT: Error = Error::Cancelled { timed_out: true };
@@ -289,15 +292,157 @@ fn a_loop_of_edits_stops_between_two_of_them() {
         }
     });
     assert_eq!(out, Err(CANCELLED));
-    assert!((501..5_000).contains(&versions.len()), "{}", versions.len());
-    // Those before happened.
+    // Those before happened, and none after.
     let last = versions.pop().unwrap();
+    assert_eq!((versions.len(), last.node_count()), (500, 501));
+    assert!(!g.has_uncommitted_edits() && g.parent_id() == Some(last.version_id()));
+}
+
+#[test]
+fn no_edit_begins_after_a_cancellation() {
+    type Edit = fn(&mut Graph) -> chronograph_core::Result<()>;
+    let one = || [("k", Value::Int(1))];
+    let edits: [(&str, Edit); 21] = [
+        ("add_node", |g| g.add_node("new")),
+        ("add_node_with_attrs", |g| {
+            g.add_node_with_attrs("new", [("k", Value::Int(1))])
+        }),
+        ("add_nodes", |g| g.add_nodes(["new"])),
+        ("remove_node", |g| g.remove_node("a")),
+        ("remove_nodes", |g| g.remove_nodes(["a"])),
+        ("set_node_attr", |g| g.set_node_attr("a", "k", 2)),
+        ("set_node_attrs", |g| {
+            g.set_node_attrs([("a", "k", Value::Int(2))])
+        }),
+        ("remove_node_attr", |g| g.remove_node_attr("a", "k")),
+        ("commit", |g| {
+            g.commit("new");
+            Ok(())
+        }),
+        ("commit_at", |g| g.commit_at("new", 1).map(drop)),
+        ("apply_diff", |g| {
+            let added_nodes = vec!["new".into()];
+            g.apply_diff(&GraphDiff {
+                added_nodes,
+                ..GraphDiff::default()
+            })
+        }),
+        ("add_edge", |g| g.add_edge("b", "a", 1)),
+        ("add_edge_with_attrs", |g| {
+            g.add_edge_with_attrs("b", "a", 1, [("k", Value::Int(1))])
+        }),
+        ("add_edges", |g| g.add_edges([("b", "a", 1)])),
+        ("remove_edge", |g| g.remove_edge("a", "b")),
+        ("remove_edges", |g| g.remove_edges([("a", "b")])),
+        ("set_weight", |g| g.set_weight("a", "b", 2)),
+        ("set_weights", |g| g.set_weights([("a", "b", 2)])),
+        ("set_edge_attr", |g| g.set_edge_attr("a", "b", "k", 2)),
+        ("remove_edge_attr", |g| g.remove_edge_attr("a", "b", "k")),
+        ("execute", |g| {
+            execute(g, "CREATE (:New)", &Default::default()).map(drop)
+        }),
+    ];
+    let parallel: [(&str, Edit); 4] = [
+        ("add_parallel_edge", |g| {
+            let none: [(&str, Value); 0] = [];
+            g.add_parallel_edge("a", "b", None, 1, none).map(drop)
+        }),
+        ("add_parallel_edges", |g| {
+            let none: [(&str, Value); 0] = [];
+            g.add_parallel_edges([("a", "b", None::<&str>, 1, none)])
+                .map(drop)
+        }),
+        ("set_parallel_edge", |g| {
+            g.set_parallel_edge("a", "b", "key", 2, [("k", Value::Int(1))])
+        }),
+        ("remove_parallel_edge", |g| {
+            g.remove_parallel_edge("a", "b", "key")
+        }),
+    ];
+    let mut simple = Graph::directed();
+    simple.add_node_with_attrs("a", one()).unwrap();
+    simple.add_node("b").unwrap();
+    simple.add_edge_with_attrs("a", "b", 1, one()).unwrap();
+    let mut multi = Graph::new_multi(true);
+    multi.add_nodes(["a", "b"]).unwrap();
+    multi
+        .add_parallel_edge("a", "b", Some("key"), 1, one())
+        .unwrap();
+    let starts = [simple.commit("start"), multi.commit("start")];
+    let cases = edits.map(|edit| (&starts[0], edit)).into_iter();
+    for (start, (name, edit)) in cases.chain(parallel.map(|edit| (&starts[1], edit))) {
+        // By hand, and because its time is up: after another edit, say, which it did not stop.
+        for by_hand in [true, false] {
+            let mut g = start.branch();
+            g.add_node("staged").unwrap();
+            let token = match by_hand {
+                true => CancelToken::new(),
+                false => CancelToken::with_timeout(millis(5)),
+            };
+            let out = cancel::run(&token, || {
+                match by_hand {
+                    true => token.cancel(),
+                    false => std::thread::sleep(millis(6)),
+                }
+                edit(&mut g).unwrap();
+            });
+            let error = if by_hand { CANCELLED } else { TIMED_OUT };
+            assert_eq!(out, Err(error), "{name}");
+            assert_eq!(g.parent_id(), Some(start.version_id()), "{name}");
+            let kept = chronograph_core::diff(start, &g.commit("kept")).unwrap();
+            assert_eq!(kept.added_nodes, ["staged".into()], "{name}");
+            let nothing_else = GraphDiff {
+                added_nodes: Vec::new(),
+                ..kept
+            };
+            assert!(nothing_else.is_empty(), "{name}: {nothing_else:?}");
+            // Without a cancellation it does something.
+            let mut g = start.branch();
+            edit(&mut g).unwrap();
+            assert!(g.has_uncommitted_edits() || g.parent_id() != Some(start.version_id()));
+        }
+    }
+}
+
+/// The Python binding makes objects of a result, and publishes a version, before the change counts.
+#[test]
+fn what_a_change_is_made_for_can_still_prevent_it() {
+    let failure = || Error::InvalidArgument("not wanted".into());
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let start = g.commit("start");
+    g.add_node("staged").unwrap();
+    let statement = "CREATE (:New) RETURN 'made' AS what";
+    let run = |g: &mut Graph, end: Result<(), Error>| {
+        execute_after(g, statement, &Default::default(), |done| {
+            assert_eq!(
+                (done.rows, done.counters.nodes_created),
+                (vec![vec!["made".into()]], 1)
+            );
+            end
+        })
+    };
+    assert_eq!(run(&mut g, Err(failure())), Err(failure()));
     assert_eq!(
-        (last.node_count(), last.edge_count()),
-        (versions.len() + 1, versions.len())
+        (g.node_count(), g.parent_id()),
+        (2, Some(start.version_id()))
     );
-    let rest = chronograph_core::diff(&last, &g.commit("rest")).unwrap();
-    assert!(rest.added_edges.len() <= rest.added_nodes.len() && rest.added_nodes.len() <= 1);
+    run(&mut g, Ok(())).unwrap();
+    assert_eq!(g.node_count(), 3);
+
+    let mut refused = None;
+    let out: Result<(), Error> = g.commit_if("next", Some(5), |version| {
+        refused = Some(version.commit_id());
+        Err(failure())
+    });
+    assert_eq!(out, Err(failure()));
+    assert!(g.has_uncommitted_edits() && g.parent_id() == Some(start.version_id()));
+    let next = g.commit_if("next", Some(5), |version| Ok::<_, Error>(version.clone()));
+    let next = next.unwrap();
+    assert_eq!(Some(next.commit_id()), refused);
+    assert!(!g.has_uncommitted_edits() && g.parent_id() == Some(next.version_id()));
+    let added = chronograph_core::diff(&start, &next).unwrap().added_nodes;
+    assert_eq!((added.len(), next.timestamp()), (2, Some(5)));
 }
 
 #[test]
