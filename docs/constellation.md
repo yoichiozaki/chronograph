@@ -186,7 +186,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   display; a number that this line does not have, or has no longer, opens nothing, and the page says
   which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
-  those of lost satellites, and `paths_changes` compares their tables.
+  those of lost satellites, and `paths_changes` compares their tables: five times per second while the
+  network runs, and for the very versions on display when it stands still. It is a comparison of the exact
+  tables from one city, so it is made again after every command, and in the third mode there is none.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
 - **Without a graphics card** the processor draws the globe, on the cores that the engine needs. The
   page then draws fewer pixels and spends 30% of the time on it at most. Browsers do not always say

@@ -695,6 +695,58 @@ await check("commands that cross the frames mean what they say in the state that
   await page.stop();
 });
 
+await check("what a branch costs is told of the routes, the mode and the moment on display", async () => {
+  const page = startWorker({ slow: 5 });
+  page.send("play", { playing: true });
+  await page.frame(({ time }) => time > SECOND);
+  page.send("cut");
+  const [{ gone }] = (await page.frame()).answers;
+  /** The cities that are further away without the satellite, by the links of the moment and a Dijkstra from the
+   * source of the frame. */
+  const costs = ({ time, source, lines: [, { begin }] }) => {
+    const [whole, without] = [new Map(), new Map([[gone, begin + 1]])].map((lost) => dijkstra(linksAt(time, lost, Math.max(0, Math.floor(time / STEP) - 1)), net.satellites + source));
+    const cities = whole.map((_, i) => i).filter((i) => i >= net.satellites && without[i] !== whole[i]);
+    const longer = cities.filter((i) => without[i] !== null);
+    return { longer: longer.length, cut: cities.length - longer.length, extra: longer.length ? longer.reduce((sum, i) => sum + without[i] - whole[i], 0) / longer.length : 0 };
+  };
+  // The satellite above Tokyo is on the way of some cities to Tokyo; it moves on, and another one takes over.
+  await page.frame(({ comparison }) => comparison?.longer > 0);
+  page.send("play", { playing: false });
+  const paused = await page.frame();
+  assert.deepEqual(paused.comparison, costs(paused), "at rest");
+  assert.ok(paused.comparison.longer > 0);
+  const told = [];
+  for (const name of ["Cairo", "New York", "Sydney", "Tokyo"]) {
+    page.send("source", { source: city(name) });
+    const frame = await page.frame();
+    assert.deepEqual([frame.source, frame.time], [city(name), paused.time]);
+    assert.deepEqual(frame.comparison, costs(frame), `from ${name}`);
+    told.push(frame.comparison);
+  }
+  assert.deepEqual(told.at(-1), paused.comparison);
+  assert.ok(new Set(told.map((x) => JSON.stringify(x))).size > 1, "it matters where the routes start");
+  // Old tables are not compared, in the past there is nothing to compare, and without a branch either.
+  for (const [mode, same] of [["refresh", false], ["recompute", true], ["follow", true]]) {
+    page.send("mode", { mode });
+    assert.deepEqual((await page.frame()).comparison, same ? paused.comparison : null, mode);
+  }
+  page.send("step", { by: -1 });
+  assert.equal((await page.frame()).comparison, null, "one version back");
+  page.send("step", { by: 1 });
+  assert.deepEqual((await page.frame()).comparison, paused.comparison);
+  // While it runs, the first frame after a command has a comparison of its own.
+  page.send("play", { playing: true });
+  for (const name of ["Cairo", "Tokyo"]) {
+    page.send("source", { source: city(name) });
+    const frame = await page.frame();
+    assert.deepEqual(frame.comparison, costs(frame), `on the way, from ${name}`);
+  }
+  page.send("discard");
+  const { comparison, lines } = await page.frame();
+  assert.deepEqual([comparison, lines.length], [null, 1]);
+  await page.stop();
+});
+
 await check("any commands in any order leave a network that agrees with itself", async () => {
   // Bursts without waiting for a frame; a model of what they mean says what the next frame must show.
   let seed = 489;

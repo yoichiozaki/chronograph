@@ -2529,6 +2529,12 @@ order.
       was on display already, or dropping the branch beside it, moved on from version 18,239 to 18,240.
       Showing a line again does nothing now. Another line keeps the version, too, if both have it, for it is
       the same one there; only if not, the clock decides. A new branch still begins with its own version.
+    - **A comparison is as old as the versions that it compares, at most (#575).** What the failures mean for
+      the cities was computed five times per second and kept. After a pause it was of a moment before; after
+      another city or mode was chosen, it was of routes that nobody saw any more. At rest it is computed for
+      the frame that it goes into. While the network runs it may be 200 ms old (a storm makes it cost two),
+      and any command makes it void, whatever the command does: a list of those that matter would be one more
+      thing to keep complete. The card of a city, whose latency stayed that of the click, follows as well.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
