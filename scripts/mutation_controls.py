@@ -718,8 +718,8 @@ MUTATIONS = [
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
         REMOTE,
-        "        self.stream.set_read_timeout(Some(self.left()?))?;",
-        "        self.stream.set_read_timeout(Some(self.wait))?;",
+        "        unless_reset(self.stream.set_read_timeout(Some(self.left()?)))?;",
+        "        unless_reset(self.stream.set_read_timeout(Some(self.wait)))?;",
         "servers_that_stall_are_given_up",
         target="remote",
     ),
