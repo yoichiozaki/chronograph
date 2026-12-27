@@ -1269,6 +1269,10 @@ that order. What a cell means depends on its column:
   other object that lists them in `columns` or `column_names`; without that, the cut cannot be noticed.
   Other libraries that read a table of `to_arrow` may cut the name as well.
 - An error in a cell or row is that of the first bad row of the table; nodes are read before edges.
+- A table that PyArrow cannot convert is a `TypeError`. What the table itself raises comes through
+  unchanged: when it makes its stream, when an array of a pandas extension type converts itself, or in the
+  batches of a PyArrow reader. Between two libraries an Arrow stream passes on nothing but the text of an
+  error, so an exception in the batches behind one arrives as an error of PyArrow with that text.
 
 `to_arrow` writes `string` and `uint64` columns for the names and the weights and infers one type per
 attribute: `bool`, `int64`, `double`, `string`, `list` of one such type, or `struct` with a field for
@@ -1287,8 +1291,8 @@ below, is a `ChronographError` and also an instance of the built-in exception in
 code written against the built-ins keeps working. Two kinds of exceptions are not
 `ChronographError`s: arguments of the wrong type raise the built-in `TypeError` (the first rows),
 and exceptions raised by your own code that Chronograph runs (an iterable being consumed, `items()`
-of a mapping, `__index__` or `__float__` of a number, the function of `local_index`, the `edit`
-function of `Repository.update`) propagate unchanged.
+of a mapping, `__index__` or `__float__` of a number, `__arrow_c_stream__` of a table, the function of
+`local_index`, the `edit` function of `Repository.update`) propagate unchanged.
 
 An `int` parameter such as a size, a limit, a seed or a timestamp also takes an object that Python
 takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. The same

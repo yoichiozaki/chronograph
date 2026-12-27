@@ -6,6 +6,7 @@ native module copies the memory of whole columns, so no cell becomes a Python ob
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import types
 from collections import Counter
@@ -105,6 +106,37 @@ def _once(title: str, names: Iterable[Any], hint: str = "") -> None:
         raise InvalidValueError(f"the {title} have two columns {repeated[0]!r}{hint}")
 
 
+@contextlib.contextmanager
+def _conversion(pyarrow: Any, title: str) -> Iterator[None]:
+    """TypeError for what PyArrow cannot convert. Nothing of the caller or of another library may run in
+    it: what that raises comes through as it is, also if its class is one of these."""
+    try:
+        yield
+    except (
+        pyarrow.ArrowInvalid,
+        pyarrow.ArrowTypeError,
+        pyarrow.ArrowNotImplementedError,
+        OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
+    ) as exc:
+        raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
+
+
+def _columns_from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
+    """The PyArrow table of the columns of a pandas data frame. The arrays that convert themselves, whose
+    types can be those of any library, do so before PyArrow converts the rest."""
+    arrays = [column.array for _, column in frame.items()]
+    own = {i: pyarrow.array(array) for i, array in enumerate(arrays) if hasattr(array, "__arrow_array__")}
+    if own:
+        frame = frame.copy(deep=False)
+        for i in own:
+            frame.isetitem(i, False)  # a column to be replaced, whose name PyArrow makes a string
+    with _conversion(pyarrow, title):
+        table = pyarrow.Table.from_pandas(frame, preserve_index=False)
+    for i, column in own.items():
+        table = table.set_column(i, table.column_names[i], column)
+    return table
+
+
 def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
     """The PyArrow table of a pandas data frame, in which every level of the index is a column if it has a
     name. (PyArrow itself makes up names for the other levels, and keeps a range in the metadata alone.)"""
@@ -116,21 +148,20 @@ def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
         [*frame.columns, *named.values()],
         ", one of which is the index (rename it, or leave it out with reset_index(drop=True))",
     )
-    tables = [pyarrow.Table.from_pandas(frame, preserve_index=False)]
+    tables = [_columns_from_pandas(pyarrow, title, frame)]
     several = hasattr(index, "levels")
     if named and several:
         # A label that no row has any more may be one that no Arrow type can hold.
         index = index.remove_unused_levels()
     for i, name in named.items():
         labels = index.levels[i] if several else index
-        table = pyarrow.Table.from_pandas(
-            labels.to_frame(index=False, name=0).set_axis([name], axis=1), preserve_index=False
-        )
+        table = _columns_from_pandas(pyarrow, title, labels.to_frame(index=False, name=0).set_axis([name], axis=1))
         if several:
             # The labels and their codes stay apart, as pandas keeps them. Written out by pandas, integers
             # would become floats if a row has no label.
-            labels = table.column(0).combine_chunks()
-            column = pyarrow.DictionaryArray.from_arrays(index.codes[i], labels, from_pandas=True)
+            with _conversion(pyarrow, title):
+                labels = table.column(0).combine_chunks()
+                column = pyarrow.DictionaryArray.from_arrays(index.codes[i], labels, from_pandas=True)
             table = pyarrow.table([column], names=table.column_names)
         tables.append(table)
     return pyarrow.Table.from_arrays(
@@ -149,6 +180,15 @@ def _unnamed_levels(schema: Any) -> set[str]:
         return {field for field in fields if names.get(field, field) is None}
     except (AttributeError, LookupError, TypeError, ValueError):
         return set()
+
+
+class _Stream(NamedTuple):
+    """What a method ``__arrow_c_stream__`` returned, for PyArrow to read."""
+
+    capsule: object
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        return self.capsule
 
 
 def _reader(pyarrow: Any, title: str, data: Any) -> Any:
@@ -174,7 +214,9 @@ def _reader(pyarrow: Any, title: str, data: Any) -> Any:
                 f"the {title} have a column or field {name!r}, whose name would end at the NUL in an Arrow stream; "
                 "rename it"
             )
-    return pyarrow.RecordBatchReader.from_stream(data)
+    stream = _Stream(data.__arrow_c_stream__(None))
+    with _conversion(pyarrow, title):
+        return pyarrow.RecordBatchReader.from_stream(stream)
 
 
 def _bytes(buffer: Any, start: int, stop: int) -> memoryview | None:
@@ -318,15 +360,7 @@ class _Table:
     def __init__(self, pyarrow: Any, title: str, data: ArrowStream, roles: Sequence[tuple[str, str | None, bool]]):
         self.title = title
         self.arrays = _Arrays(pyarrow)
-        try:
-            self.reader = _reader(pyarrow, title, data)
-        except (
-            pyarrow.ArrowInvalid,
-            pyarrow.ArrowTypeError,
-            pyarrow.ArrowNotImplementedError,
-            OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
-        ) as exc:
-            raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
+        self.reader = _reader(pyarrow, title, data)
         schema = self.reader.schema
         names: list[str] = schema.names
         _once(title, names)

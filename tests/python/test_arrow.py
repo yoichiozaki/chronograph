@@ -788,6 +788,43 @@ class Import(ArrowCase):
         with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
             cg.from_arrow(pa.RecordBatchReader.from_batches(schema, cancelled()))
 
+    def test_what_a_provider_raises_comes_through(self) -> None:
+        # The exception itself, also of the classes that tell of a table that PyArrow cannot convert.
+        class Full(OverflowError):
+            pass
+
+        table = pa.table(ENDS)
+        kinds = [LookupError, TypeError, OverflowError, Full]
+        kinds += [pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError]
+        for kind in kinds:
+            error = kind("row counter")
+
+            def fail(*_: Any, error: Exception = error) -> Any:
+                raise error
+
+            def batches(rows: int, error: Exception = error) -> Iterator[Any]:
+                yield from table.slice(0, rows).to_batches()
+                raise error
+
+            providers: list[Any] = [type("Failing", (), {"__arrow_c_stream__": fail})()]
+            for name in ("columns", "column_names", "dtypes"):
+                providers.append(type("Failing", (Stream,), {name: property(fail)})(table))
+            cases = [(provider, None) for provider in providers] + [(table, provider) for provider in providers]
+            cases += [(pa.RecordBatchReader.from_batches(table.schema, batches(rows)), None) for rows in (0, 3)]
+            for i, (edges, nodes) in enumerate(cases):
+                with self.subTest(kind=kind.__name__, case=i):
+                    with self.assertRaises(kind) as caught:
+                        cg.from_arrow(edges, nodes)
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual((error.args, error.__cause__), (("row counter",), None))
+        # What PyArrow says of a stream is about the argument.
+        capsule = table.__arrow_c_stream__()
+        once: Any = types.SimpleNamespace(__arrow_c_stream__=lambda _: capsule)
+        self.assertEqual(cg.from_arrow(once).edge_count, 3)
+        with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: .*released") as refused:
+            cg.from_arrow(once)
+        self.assertIsInstance(refused.exception.__cause__, pa.ArrowInvalid)
+
     def test_names_with_a_nul(self) -> None:
         value = {"k\0l": 1, "k": [{"\0": True}]}
         columns = {"source": ["a"], "target": ["b"], "weight\0note": [7], "x": [value]}
@@ -1310,6 +1347,29 @@ class Pandas(unittest.TestCase):
         edges = [("a", "b", 1, {"mixed": "p", "n": 4}), ("c", "d", 1, {"mixed": "q", "n": 6})]
         self.assertEqual(cg.from_arrow(frame.iloc[[0, 2]]).edges(data=True), edges)
         self.assertEqual(cg.from_arrow(frame.iloc[:0]).edge_count, 0)
+
+    def test_what_an_array_raises_comes_through(self) -> None:
+        # The types of other libraries convert their arrays themselves. Here one of pandas plays the part.
+        import pandas as pd
+
+        ends = {"source": ["a", "b"], "target": ["b", "c"]}
+        frame = pd.DataFrame({**ends, "x": pd.array([1, 2], dtype="Int64")})
+        frames = {
+            "column": frame,
+            "index": frame.set_index("x"),
+            "level": frame.set_index([pd.Index([3, 4]), "x"]),
+        }
+        for kind in (OverflowError, LookupError, pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            error = kind("no such cell")
+            convert = mock.patch.object(pd.arrays.IntegerArray, "__arrow_array__", side_effect=error)
+            for place, edges in frames.items():
+                with self.subTest(kind=kind.__name__, place=place):
+                    with convert, self.assertRaises(kind) as caught:
+                        cg.from_arrow(edges)
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual((error.args, error.__cause__), (("no such cell",), None))
+        for edges in frames.values():
+            self.assertEqual([attrs for *_, attrs in cg.from_arrow(edges).edges(data=True)], [{"x": 1}, {"x": 2}])
 
     def test_random_indexes(self) -> None:
         import pandas as pd

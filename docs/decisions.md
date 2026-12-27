@@ -2309,8 +2309,8 @@ order.
        random target of the test is compared with the same expression behind a `WITH`, where the check
        cannot see it.
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-    #493, #508, #510, #522, #562, #589).** Those of decision 94 lost some of what they were given without an
-    error: the values of a dictionary, the end of a name, an index, the name of a graph.
+    #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
+    an error: the values of a dictionary, the end of a name, an index, the name of a graph.
     - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
       stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
       pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
@@ -2340,6 +2340,13 @@ order.
       did, so the IDs of a table were refused in a form in which attributes were read. One function now
       tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
       writes out for every row what a dictionary holds once.
+    - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
+      that something cannot be converted if PyArrow raises them. The same handler covered the caller's
+      `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
+      others now runs before and outside: the stream is made, and extension arrays of pandas convert
+      themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
+      frames alone, as the issue proposed (PyArrow's classes have the same problem, and extension arrays
+      run within that conversion).
     - **Arguments are converted once and first.** A stream can be read once, and an object that stands
       for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
       leaves the conversion that counts for later.
