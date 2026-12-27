@@ -30,8 +30,11 @@ engine when you open it.
 | History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
-selected branch and then show the new version. Version IDs (`1:25`) count every snapshot of the
-lineage, including the scratch versions a repair creates, so they are not consecutive.
+selected branch and then show the new version. What somebody decides on is what they saw. So if the
+head says something else by then, about a correspondence that is accepted or rejected in an older
+version or about a conflict, or if a repair was computed for another version, nothing is written, and the
+page says where to look. Version IDs (`1:25`) count every snapshot of the lineage, including
+the scratch versions a repair creates, so they are not consecutive.
 
 ## The data
 
@@ -158,10 +161,16 @@ make unsatisfiable without any correspondence are `preexisting`, and no removal 
 **Merges and undo.** `merge` is the engine's three-way merge; a conflict leaves both branches
 unchanged and returns the conflicts. To resolve them, the side that gives way commits the other
 side's value of each conflicting triple (its annotations, or its absence), and the merge runs
-again. Undo is `revert`, which undoes a commit of the branch's history or one that came in
-through a merge (a merge commit records the version it merged): a new commit that applies the
-inverse of the commit's own change with the three-way rule. The Undo box offers exactly those
-commits, found by following the recorded parents and merged versions from the branch's head.
+again. The conflicts are ones between the two versions that were merged. When a branch moves on before
+they are resolved, the new version can say more about the same triple, which such a commit would remove
+although nobody has seen it. So `resolve` takes the conflicts with their versions and refuses them once
+a head is another one, and the page asks to merge again: that shows what the new version says, and a
+choice stays with a conflict that is the same. A conflict about a term that one side has given up and the
+other one uses has no sides to choose from; one of the branches has to change. Undo is `revert`, which
+undoes a commit of the branch's history or one that came in through a merge (a merge commit records the
+version it merged): a new commit that applies the inverse of the commit's own change with the three-way
+rule. The Undo box offers exactly those commits, found by following the recorded parents and merged
+versions from the branch's head.
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query` with
@@ -250,9 +259,9 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
-| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls, what the page shows when an action fails, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on, SPARQL, the export and the history through the page's own controls, what the page shows when an action fails, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 
 ## Run it
 

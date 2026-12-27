@@ -694,9 +694,20 @@ export class Studio {
     return rows;
   }
 
-  /** The edit that writes correspondence `c` as an axiom with `curator`'s provenance. */
-  correspondenceEdit(c, curator, held) {
+  /** The parallel edge `key` from `u` to `v` at the head of `branch`, `{ weight, attrs }` with the types of
+   * its values, or null. */
+  edge(branch, u, v, key) {
+    const query = "MATCH (a)-[r]->(b) WHERE id(a) = $u AND id(b) = $v RETURN r[$key]";
+    const { rows } = this.cg.call("query", { snapshot: this.head(branch).snapshot, query, params: { u, v, key }, typed: true });
+    return rows[0]?.[0] ?? null;
+  }
+
+  /** The edit that writes correspondence `c` as an axiom on `branch`, with `curator`'s provenance. What else
+   * the branch says about the axiom stays. */
+  correspondenceEdit(c, curator, branch) {
+    const held = this.edge(branch, c.source, c.target, axiom(c));
     const attrs = {
+      ...held?.attrs,
       confidence: float(numeric(c.confidence ?? 1)),
       matcher: curator === "aligner" ? c.matcher : "curator",
       provenance: curator,
@@ -704,15 +715,27 @@ export class Studio {
     return { op: held ? "set_parallel_edge" : "add_parallel_edge", u: c.source, v: c.target, key: axiom(c), weight: 1, attrs };
   }
 
+  /** Whoever decides on a row of `candidateTable` has seen what a version says about the correspondence, and
+   * the decision is a commit on the head of `branch`. If the head says something else, somebody has
+   * decided in the meantime: an error, so that nobody undoes that unseen. */
+  decidable(c, branch) {
+    if (c.held === undefined) return;
+    const rec = this.head(branch);
+    const now = this.alignmentOf(rec.version).find((r) => keyOf(r) === keyOf(c)) ?? null;
+    if (formatValue(now) === formatValue(c.held)) return;
+    throw new Error(`${branch} has changed ${this.name(c.source)} = ${this.name(c.target)} since the version on display: look at its head ${rec.version} and decide there`);
+  }
+
   /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */
   accept(c, branch = MAIN, curator = "curator", confidence = 1) {
-    const held = this.alignmentOf(this.branches.get(branch)).find((r) => keyOf(r) === keyOf(c));
-    const edit = this.correspondenceEdit({ ...c, confidence }, curator, held);
+    this.decidable(c, branch);
+    const edit = this.correspondenceEdit({ ...c, confidence }, curator, branch);
     return this.commit(branch, [edit], `Accept ${this.name(c.source)} = ${this.name(c.target)}`, { curator });
   }
 
   /** Rejects a correspondence on `branch`: removes its axiom. */
   reject(c, branch = MAIN, curator = "curator") {
+    this.decidable(c, branch);
     const edit = { op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) };
     return this.commit(branch, [edit], `Reject ${this.name(c.source)} = ${this.name(c.target)}`, { curator });
   }
@@ -785,8 +808,11 @@ export class Studio {
     }
   }
 
-  /** Commits a repair's removals on `branch`. */
+  /** Commits a repair's removals on `branch`, whose head must be the version that the repair was computed
+   * for: in another one the removals can be needless, or undo what a curator wrote since. */
   applyRepair(repair, branch = MAIN) {
+    const head = this.head(branch);
+    if (head.version !== repair.version) throw new Error(`the repair is one of version ${repair.version}, and ${branch} is at ${head.version}: compute the repair of that version`);
     const edits = repair.removed.map(({ index }) => {
       const c = repair.alignment[index];
       return { op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) };
@@ -839,8 +865,7 @@ export class Studio {
       }
       edits.push({ op: "add_parallel_edge", u: s, v: o, key: p, weight: 1 });
     }
-    const held = new Map(this.alignmentOf(head.version).map((r) => [keyOf(r), r]));
-    for (const c of step.accept ?? []) edits.push(this.correspondenceEdit(c, c.curator, held.get(keyOf(c))));
+    for (const c of step.accept ?? []) edits.push(this.correspondenceEdit(c, c.curator, branch));
     return edits;
   }
 
@@ -868,64 +893,59 @@ export class Studio {
     return this.m.scenario[curator].map((step, index) => ({ ...step, index })).filter((s) => !done.has(s.index));
   }
 
-  /** Three-way merge of `from`'s head into `into`'s head: the new version, or the conflicts. */
+  /** Three-way merge of `from`'s head into `into`'s head, the versions `theirs` and `ours`: the new version
+   * as `record`, or the `conflicts` between these two. They are no conflicts of the branches: `resolve`
+   * takes them as long as both are where they were. */
   merge(into, from, message = `Merge ${from} into ${into}`) {
     const ours = this.head(into);
     const theirs = this.head(from);
+    const tried = { into, from, ours, theirs };
     let summary;
     try {
       summary = this.cg.merge(ours.snapshot, theirs.snapshot, message);
     } catch (e) {
-      if (e instanceof ChronographError && e.name === "MergeConflictError") {
-        return { conflicts: e.details.conflicts, ours, theirs };
-      }
+      if (e instanceof ChronographError && e.name === "MergeConflictError") return { ...tried, conflicts: e.details.conflicts };
       throw e;
     }
     const record = this.adopt(summary, ours, { branch: into, kind: "merge", mergeOf: [ours.version, theirs.version] });
-    return { record, ours, theirs };
+    return { ...tried, record };
   }
 
-  /** The edit that sets the parallel edge of an `attribute` conflict to `value` (a record such as
-   * `{attrs, weight}`, or null for absent) on a workspace where it is `present` or not. */
-  static resolution(conflict, value, present) {
-    if (conflict.kind !== "attribute" || !Array.isArray(conflict.edge) || typeof conflict.key !== "string") {
-      throw new Error(`a ${conflict.kind} conflict cannot be resolved by choosing a side here`);
-    }
-    const [u, v] = conflict.edge;
-    if (value === null) return { op: "remove_parallel_edge", u, v, key: conflict.key };
-    const op = present ? "set_parallel_edge" : "add_parallel_edge";
-    return { op, u, v, key: conflict.key, weight: value.weight, attrs: value.attrs };
+  /** The branches that have moved on since a merge of them was tried. */
+  movedSince({ into, from, ours, theirs }) {
+    return [[into, ours], [from, theirs]].filter(([branch, { version }]) => this.branches.get(branch) !== version).map(([branch]) => branch);
   }
 
-  /** Resolves a merge's conflicts with one choice (`"ours"` or `"theirs"`) per conflict: one
-   * commit on each side that gives way sets the elements to the other side's values, then the
-   * merge runs again. */
-  resolve(into, from, conflicts, choices) {
-    const giveway = { ours: [], theirs: [] };
-    conflicts.forEach((c, i) => giveway[choices[i] === "theirs" ? "theirs" : "ours"].push(c));
-    const describe = (cs) => cs.map((c) => this.describeConflict(c)).join("; ");
-    const edits = (branch, cs, keep) =>
-      cs.map((c) => Studio.resolution(c, c[keep], this.hasParallel(this.head(branch).snapshot, c.edge[0], c.edge[1], c.key)));
-    if (giveway.ours.length) {
-      this.commit(from, edits(from, giveway.ours, "ours"), `Resolve: keep ${into}'s ${describe(giveway.ours)}`, {
-        kind: "resolve",
-      });
-    }
-    if (giveway.theirs.length) {
-      this.commit(into, edits(into, giveway.theirs, "theirs"), `Resolve: take ${from}'s ${describe(giveway.theirs)}`, {
-        kind: "resolve",
-      });
-    }
-    return this.merge(into, from);
+  /** Whether a conflict can be resolved by choosing a side: one about a triple can, one about a term that
+   * a side has given up and the other one uses cannot. */
+  static canChoose({ kind, edge, key }) {
+    return kind === "attribute" && Array.isArray(edge) && typeof key === "string";
   }
 
-  hasParallel(snapshot, u, v, key) {
-    const { rows } = this.cg.query(snapshot, "MATCH (a)-[r]->(b) WHERE id(a) = $u AND id(b) = $v RETURN r[$key] IS NOT NULL", {
-      u,
-      v,
-      key,
+
+  /** Resolves the conflicts of a merge (what `merge` returned) with a choice for each, whose side is kept:
+   * `"ours"` or `"theirs"`. One commit on each side that gives way sets the elements to the other side's
+   * values, then the merge runs again. Those values are what the two versions held when the merge was
+   * tried, and somebody has chosen between them. A branch that has moved on can hold more, which the
+   * commit would remove unseen, so that is an error, and nothing is written. */
+  resolve(merge, choices) {
+    const { into, from, ours, theirs, conflicts } = merge;
+    const moved = this.movedSince(merge).map((branch) => `${branch} is at version ${this.branches.get(branch)}`);
+    if (moved.length) throw new Error(`${moved.join(" and ")} now, and these are conflicts of ${ours.version} and ${theirs.version}: merge again to see what is in conflict`);
+    if (choices.length !== conflicts.length || !choices.every((side) => side === "ours" || side === "theirs")) throw new Error("every conflict needs a choice, ours or theirs");
+    const stuck = conflicts.find((c) => !Studio.canChoose(c));
+    if (stuck) throw new Error(`this cannot be resolved by choosing a side: ${stuck.message}`);
+    const kept = (side) => conflicts.filter((_, i) => choices[i] === side);
+    /** Sets the elements to the values of `side` on the branch that gives way; null stands for absent. */
+    const edits = (side, branch) => kept(side).map(({ edge: [u, v], key, [side]: value }) => {
+      if (value === null) return { op: "remove_parallel_edge", u, v, key };
+      const op = this.edge(branch, u, v, key) === null ? "add_parallel_edge" : "set_parallel_edge";
+      return { op, u, v, key, weight: value.weight, attrs: value.attrs };
     });
-    return rows.length > 0 && rows[0][0] === true;
+    const describe = (side) => kept(side).map((c) => this.describeConflict(c)).join("; ");
+    if (kept("ours").length) this.commit(from, edits("ours", from), `Resolve: keep ${into}'s ${describe("ours")}`, { kind: "resolve" });
+    if (kept("theirs").length) this.commit(into, edits("theirs", into), `Resolve: take ${from}'s ${describe("theirs")}`, { kind: "resolve" });
+    return this.merge(into, from);
   }
 
   describeConflict(c) {

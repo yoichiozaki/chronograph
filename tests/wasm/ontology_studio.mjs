@@ -253,7 +253,7 @@ check("rejecting and accepting a correspondence are commits that the indexes fol
   assert.equal(diff[0].after.provenance, "carol");
 });
 
-let conflicts;
+let conflicted;
 check("two curators' branches merge with one structural conflict", () => {
   for (const who of m.scenario.branches) {
     for (const step of studio.pendingSteps(who)) {
@@ -265,19 +265,18 @@ check("two curators' branches merge with one structural conflict", () => {
   }
   const first = studio.merge("main", "alice");
   assert.ok(first.record, "alice merges cleanly");
-  const second = studio.merge("main", "bob");
-  assert.equal(second.record, undefined);
-  conflicts = second.conflicts;
+  conflicted = studio.merge("main", "bob");
+  assert.equal(conflicted.record, undefined);
+  const { conflicts } = conflicted;
   const tb = errata("tuberculosis").classes;
   assert.equal(conflicts.length, 1);
   const [c] = conflicts;
   assert.deepEqual([c.kind, c.edge, c.key, c.base], ["attribute", tb, EQUIVALENT_CLASS, null]);
   assert.deepEqual([c.ours.attrs.provenance, c.theirs.attrs.provenance], ["alice", "bob"]);
-  assert.throws(() => Studio.resolution({ kind: "node_in_use", node: "x" }, null, false), /cannot be resolved/);
 });
 
 check("resolving keeps one side, and the reasoner finds the semantic conflict the merge cannot see", () => {
-  const out = studio.resolve("main", "bob", conflicts, ["ours"]);
+  const out = studio.resolve(conflicted, ["ours"]);
   assert.ok(out.record);
   const tb = errata("tuberculosis").classes;
   const row = studio.alignmentOf(out.record.version).find((r) => r.source === tb[0] && r.target === tb[1]);
@@ -529,13 +528,107 @@ check("a text that only begins like a literal ends no watch", () => {
   studio.stopWatch();
 });
 
-/** Everything that says where the studio is: its history, branches, watched query and live handles. */
-const standing = () => ({
-  order: [...studio.order],
-  versions: [...studio.versions.keys()],
-  branches: [...studio.branches],
-  watch: studio.watch && [studio.watch.version, studio.watch.index.index, studio.watch.feed.length],
+/** Everything that says where a studio is: its history, branches, watched query and live handles. */
+const standing = ({ order, versions, branches, watch } = studio) => ({
+  order: [...order],
+  versions: [...versions.keys()],
+  branches: [...branches],
+  watch: watch && [watch.version, watch.index.index, watch.feed.length],
   handles: cg.call("handles"),
+});
+
+/** A studio of its own, in which the repair is made and the curators have done their steps. */
+function curated() {
+  const own = new Studio(cg, bundle).run();
+  own.applyRepair(own.computeRepair(own.head().version));
+  for (const who of ["alice", "bob"]) for (const step of own.pendingSteps(who)) own.applyStep(who, step.index);
+  return own;
+}
+/** `action` fails, and the studio stays as it was. */
+function refused(own, action, message) {
+  const before = standing(own);
+  assert.throws(action, message);
+  assert.deepEqual(standing(own), before);
+}
+
+check("a conflict is resolved between the versions that it was found between, or not at all", () => {
+  const own = curated();
+  own.merge("main", "alice");
+  const [a, b] = errata("tuberculosis").classes;
+  const about = `?r rdf:reifies <<( <${a}> <${EQUIVALENT_CLASS}> <${b}> )>>`;
+  const sign = (branch, text) => own.update("sparql", branch, `PREFIX rdf: <${RDF}> DELETE { ?r <${ATTR}note> ?old } INSERT { ?r <${ATTR}note> "${text}" } WHERE { ${about} OPTIONAL { ?r <${ATTR}note> ?old } }`);
+  const signed = (branch) => own.query("sparql", own.head(branch).version, `PREFIX rdf: <${RDF}> SELECT ?note { ${about} ; <${ATTR}note> ?note }`).rows.flat();
+  const tried = [own.merge("main", "bob")];
+  assert.deepEqual(own.movedSince(tried[0]), []);
+  // The one branch, the other one, and both.
+  for (const [i, branches] of [["bob"], ["main"], ["main", "bob"]].entries()) {
+    for (const branch of branches) sign(branch, `${branch} ${i}`);
+    for (const merge of tried) {
+      for (const side of ["ours", "theirs"]) refused(own, () => own.resolve(merge, [side]), /merge again/);
+    }
+    assert.deepEqual(own.movedSince(tried.at(-1)), branches);
+    for (const branch of branches) assert.deepEqual(signed(branch), [`"${branch} ${i}"`]);
+    const again = own.merge("main", "bob");
+    const [{ ours, theirs }] = again.conflicts;
+    for (const [branch, { attrs }] of [["main", ours], ["bob", theirs]]) if (branches.includes(branch)) assert.equal(attrs.note, `${branch} ${i}`, "the new conflict shows it");
+    tried.push(again);
+  }
+  // Every conflict wants a choice, of one of the two sides.
+  for (const choices of [[], ["ours", "ours"], ["mine"], [undefined]]) refused(own, () => own.resolve(tried.at(-1), choices), /needs a choice/);
+  const { record } = own.resolve(tried.at(-1), ["theirs"]);
+  assert.deepEqual([own.head("main"), signed("main"), signed("bob")], [record, ['"bob 2"'], ['"bob 2"']]);
+  assert.deepEqual(own.alignmentOf(record.version).filter((r) => r.source === a).map((r) => [r.provenance, r.confidence]), [["bob", 0.95]]);
+
+  // Beside one about a triple, a conflict about a term that one side has given up and the other one uses:
+  // that has no sides, and neither of the two commits is made.
+  own.update("sparql", "main", "INSERT DATA { <urn:x> <urn:p> <urn:y> }");
+  own.branch("carol");
+  sign("main", "main 3");
+  own.update("sparql", "main", "DELETE DATA { <urn:x> <urn:p> <urn:y> }");
+  sign("carol", "carol 3");
+  own.update("sparql", "carol", "INSERT DATA { <urn:z> <urn:q> <urn:x> }");
+  const merge = own.merge("main", "carol");
+  assert.deepEqual(sorted(merge.conflicts.map((c) => `${c.kind} ${Studio.canChoose(c)}`)), ["attribute true", "missing_endpoint false"]);
+  for (const first of ["ours", "theirs"]) for (const second of ["ours", "theirs"]) refused(own, () => own.resolve(merge, [first, second]), /cannot be resolved by choosing a side/);
+});
+
+check("a repair and a decision about a correspondence are ones about a version, too", () => {
+  const own = new Studio(cg, bundle).run();
+  const { version } = own.head();
+  const repair = own.computeRepair(version);
+  const removed = repair.removed.map(({ index }) => repair.alignment[index]);
+  const row = (at, c) => own.candidateTable(at).find((r) => r.source === c.source && r.target === c.target);
+  const [first, second] = removed;
+  // A curator signs a correspondence that the repair would remove, and that somebody else looks at in the
+  // version before.
+  const signed = own.accept(first, "main", "carol", 0.7);
+  refused(own, () => own.applyRepair(repair), /the repair is one of version .*, and main is at .*/);
+  refused(own, () => own.reject(row(version, first)), /has changed .* since the version on display/);
+  assert.equal(row(signed.version, first).held.provenance, "carol");
+  // What has not changed since can be decided there, and what has changed at the head.
+  own.reject(row(version, second));
+  own.reject(row(own.head().version, first));
+  assert.deepEqual([first, second].map((c) => row(own.head().version, c).held), [null, null]);
+  // Accepting one that the version on display lacks and the head has would overwrite what the head says.
+  const lacking = own.head().version;
+  own.accept(second, "main", "dora", 0.6);
+  refused(own, () => own.accept(row(lacking, second), "main", "erin"), /has changed/);
+  assert.equal(own.computeRepair(own.head().version).removed.length, 2);
+  own.applyRepair(own.computeRepair(own.head().version));
+  assert.equal(own.head().reasoner.unsatisfiable, 0);
+});
+
+check("whoever accepts what is there already keeps what else is said about it", () => {
+  const own = new Studio(cg, bundle).run();
+  const [a, b] = errata("tuberculosis").classes;
+  const about = (values) => `PREFIX rdf: <${RDF}> INSERT { ${values} } WHERE { ?r rdf:reifies <<( <${a}> <${EQUIVALENT_CLASS}> <${b}> )>> }`;
+  own.update("sparql", "main", about(`?r <${ATTR}note> "seen"@en ; <${ATTR}votes> 3.0E0 ; <urn:when> "2026-12-27"^^<http://www.w3.org/2001/XMLSchema#date>`));
+  const { attrs } = own.edge("main", a, b, EQUIVALENT_CLASS);
+  assert.deepEqual(Object.keys(attrs).sort(), ["confidence", "matcher", "note", "provenance", "urn:when", "votes"]);
+  for (const step of own.pendingSteps("alice").slice(0, 2)) own.applyStep("alice", step.index);
+  const after = own.edge("alice", a, b, EQUIVALENT_CLASS).attrs;
+  assert.deepEqual([after.provenance, after.matcher, Number(after.confidence)], ["alice", "curator", 1]);
+  for (const name of ["note", "votes", "urn:when"]) assert.deepEqual(after[name], attrs[name], name);
 });
 
 /** Runs `action` while the engine fails the `nth` call after its commit, or after another operation. */

@@ -540,7 +540,7 @@ function renderReasoning(panel) {
 function renderRepair(panel) {
   const rec = viewed();
   const result = S.repair;
-  const stale = result && result.version !== rec.version;
+  const head = studio.head(S.branch);
   const children = [
     h("h2", { tabindex: "-1" }, "Repair"),
     h("p", {}, "The repair reads every correspondence the viewed version holds as its OWL axiom and finds the correspondences to remove so that no class becomes unsatisfiable, losing as little confidence as possible (exact: a minimum-weight hitting set of the conflicts; greedy: in order of confidence). It reasons over the version's own ontologies, curators' fixes included. Applying it is a commit."),
@@ -561,7 +561,7 @@ function renderRepair(panel) {
       h(
         "div",
         { class: "box" },
-        h("h3", {}, `Repair of version ${result.version}`, stale ? h("span", { class: "muted small" }, ` (viewing ${rec.version})`) : null),
+        h("h3", {}, `Repair of version ${result.version}`, result.version !== rec.version ? h("span", { class: "muted small" }, ` (viewing ${rec.version})`) : null),
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
@@ -572,7 +572,10 @@ function renderRepair(panel) {
             const out = studio.applyRepair(result, S.branch);
             S.repair = null;
             return committed(out);
-          }), { class: "act primary", id: "apply-repair", disabled: stale && studio.head(S.branch).version !== result.version })
+          }), { class: "act primary", id: "apply-repair", disabled: head.version !== result.version })
+          : null,
+        removed.length && head.version !== result.version
+          ? h("p", { class: "small muted" }, `${S.branch} is at version ${head.version}, for which this repair was not computed.`)
           : null,
       ),
     );
@@ -721,10 +724,7 @@ function renderCurators(panel) {
             const from = $("merge-from").value;
             const into = $("merge-into").value;
             if (from === into) throw new Error("choose two different branches");
-            const out = studio.merge(into, from);
-            S.merge = { into, from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
-            if (out.conflicts) return `${plural(out.conflicts.length, "conflict")}: nothing was merged yet.`;
-            return committed(out.record);
+            return tried(studio.merge(into, from));
           }), { class: "act primary", id: "merge" }))
         : h("p", { class: "muted" }, "Commit a curator's first step to start their branch."),
       merge?.conflicts ? conflictView(merge) : null,
@@ -749,29 +749,46 @@ function record(value) {
   return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x)]) : "no annotations");
 }
 
+/** Shows what came of a merge: the new version, or its conflicts, each with the choice that was made for
+ * it already if it is just what it was at the last try. */
+function tried(merge) {
+  const made = new Map((S.merge?.conflicts ?? []).map((c, i) => [formatValue(c), S.merge.choices[i]]));
+  S.merge = { ...merge, choices: (merge.conflicts ?? []).map((c) => made.get(formatValue(c)) ?? "ours") };
+  return merge.record ? committed(merge.record) : `${plural(merge.conflicts.length, "conflict")}: nothing was merged yet.`;
+}
+
 function conflictView(merge) {
+  const { into, from, ours, theirs, conflicts, choices } = merge;
+  const found = `The three-way merge of ${from} (${theirs.version}) into ${into} (${ours.version}) found ${plural(conflicts.length, "conflict")}`;
+  const moved = studio.movedSince(merge);
+  if (moved.length) {
+    return h(
+      "div",
+      {},
+      h("p", { id: "merge-moved" }, `${found}. Since then, ${moved.map((b) => `${b} has moved on to ${studio.head(b).version} (${studio.head(b).message})`).join(", and ")}: what is in conflict now can be something else. Merge again to see it.`),
+      button(`Merge ${from} into ${into} again`, () => act(() => tried(studio.merge(into, from))), { class: "act primary", id: "merge-again" }),
+    );
+  }
+  const stuck = conflicts.filter((c) => !Studio.canChoose(c)).length;
+  const row = (c, i) => h("tr", {},
+    h("td", {}, term(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", term(c.edge[1])),
+    h("td", {}, record(c.base ?? null)),
+    h("td", {}, record(c.ours ?? null)),
+    h("td", {}, record(c.theirs ?? null)),
+    h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
+      ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: choices[i] === side, onchange: () => { choices[i] = side; } }), ` ${side === "ours" ? into : from}`)))),
+  );
   return h(
     "div",
     {},
-    h("p", {}, `The three-way merge of ${merge.from} (${merge.theirs.version}) into ${merge.into} (${merge.ours.version}) found ${plural(merge.conflicts.length, "conflict")}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
+    h("p", {}, `${found}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
     wide(h("table", {},
       h("caption", {}, "Conflicts"),
-      h("thead", {}, h("tr", {}, ["Element", "Base", merge.into, merge.from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
-      h("tbody", {}, merge.conflicts.map((c, i) => h("tr", {},
-        h("td", {}, Array.isArray(c.edge) ? [term(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", term(c.edge[1])] : c.message),
-        h("td", {}, record(c.base ?? null)),
-        h("td", {}, record(c.ours ?? null)),
-        h("td", {}, record(c.theirs ?? null)),
-        h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
-          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
-      ))),
+      h("thead", {}, h("tr", {}, ["Element", "Base", into, from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
+      h("tbody", {}, conflicts.map((c, i) => (Studio.canChoose(c) ? row(c, i) : h("tr", {}, h("td", { colspan: "5" }, c.message))))),
     )),
-    button("Resolve and merge", () => act(() => {
-      const out = studio.resolve(merge.into, merge.from, merge.conflicts, merge.choices);
-      S.merge = { into: merge.into, from: merge.from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
-      if (out.conflicts) return `${plural(out.conflicts.length, "conflict")} remain.`;
-      return committed(out.record);
-    }), { class: "act primary", id: "resolve" }),
+    stuck ? h("p", { class: "small" }, `${plural(stuck, "conflict")} of these cannot be resolved by choosing a side: one branch uses a term that the other one has given up. Change one of them, then merge again.`) : null,
+    button("Resolve and merge", () => act(() => tried(studio.resolve(merge, choices))), { class: "act primary", id: "resolve", disabled: stuck > 0 }),
   );
 }
 

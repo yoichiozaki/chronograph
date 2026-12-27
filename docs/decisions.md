@@ -2455,6 +2455,14 @@ order.
       which is the view of the exported text. Rejected: counting in the text (once per format), and
       knowing in the page how the engine divides them. The price is an export with entailments that takes
       about 50 ms longer, for the first SPARQL query on that version.
+    - **A decision is about the version that was on display.** The third review lost a curator's note: the
+      Studio resolved a conflict that was found between two versions on the branches, one of which had
+      moved on, and wrote the old values over the new ones. A conflict goes with its two versions now, a
+      repair with the version that it was computed for, and accepting or rejecting a correspondence with
+      what the row said. The method that writes compares, not the page, and writes nothing if the head says
+      something else. Rejected: merging again without a word when a branch has moved (whoever has read the
+      choices once would not read them again); refusing every action while an older version is on display
+      (what has not changed since can be decided there).
     - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
       it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
       the engine cannot follow, and for no other reason. Names that come from a query are looked up

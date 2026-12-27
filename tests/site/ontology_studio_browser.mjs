@@ -182,6 +182,21 @@ await browserChecks(page, async (t) => {
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
   await evaluate(`document.querySelectorAll("#repair details").forEach((d) => { d.open = true; })`);
   await narrow("the repair with its derivations");
+  // It is the repair of that version, wherever the branch goes and whatever is on display.
+  const applicable = () => evaluate(`!document.getElementById("apply-repair").disabled`);
+  const computed = await evaluate(`document.getElementById("version").value`);
+  const appliable = [await applicable()];
+  await show("query");
+  await update("INSERT DATA { <urn:elsewhere> <urn:p> <urn:q> }");
+  await language("cypher");
+  await show("repair");
+  appliable.push(await applicable());
+  await choose("version", computed);
+  appliable.push(await applicable());
+  await choose("version", await evaluate(`studio.head("main").version`));
+  await click("compute-repair");
+  appliable.push(await applicable());
+  check("a repair is committed on the version that it was computed for only", appliable.join() === "true,false,false,true", appliable.join());
   await click("apply-repair");
   check("applying the repair commits, and the reasoner follows incrementally", /reasoner incremental/.test(await status()), await status());
   check("when the last control of a task is done with, the heading has the focus", (await focus()) === "H2 Repair", await focus());
@@ -199,6 +214,32 @@ await browserChecks(page, async (t) => {
   await click("merge");
   check("bob's merge reports a conflict", /conflict/.test(await status()) && (await evaluate(`document.querySelectorAll("#curators tbody input[type=radio]").length`)) >= 2, await status());
   await narrow("a merge conflict");
+  // The conflict is one between the two versions that were merged. When a branch moves on, there is nothing
+  // to resolve before the merge has run again and shows what the new versions say.
+  const conflict = () => evaluate(`({
+    buttons: [...document.querySelectorAll("#merge-again, #resolve")].map((e) => e.id).join(),
+    moved: document.getElementById("merge-moved")?.textContent ?? "",
+    sides: [...document.querySelectorAll("#curators tbody tr td:nth-child(-n+4)")].slice(2, 4).map((e) => e.textContent),
+    kept: document.querySelector("#curators tbody input:checked")?.value,
+    commits: studio.order.length,
+  })`);
+  const seen = [];
+  for (const [branch, text] of [["bob", `INSERT { ?r <https://yoichiozaki.github.io/chronograph/attr#note> "signed off" } WHERE { ?r <https://yoichiozaki.github.io/chronograph/attr#provenance> "bob" ; <https://yoichiozaki.github.io/chronograph/attr#confidence> ?c FILTER(?c < 1) }`], ["main", "INSERT DATA { <urn:elsewhere> <urn:p> <urn:o> }"]]) {
+    await show("query");
+    await choose("branch", branch);
+    await update(text);
+    await language("cypher");
+    await show("curators");
+    const stale = await conflict();
+    await click("merge-again");
+    seen.push([stale, await conflict()]);
+    await evaluate(`document.getElementById("keep-0-theirs").click()`);
+  }
+  const [[one, other], [two, last]] = seen;
+  check("a conflict cannot be resolved after a branch has moved on", one.buttons === "merge-again" && /bob has moved on to \d+:\d+ \(SPARQL update\)/.test(one.moved) && two.buttons === "merge-again" && /main has moved on to/.test(two.moved), JSON.stringify([one, two]));
+  check("the merge runs again and shows what was written since", other.buttons === "resolve" && other.commits === one.commits && other.sides[1].includes('note "signed off"') && !other.sides[0].includes("note") && last.commits === two.commits && !(await alert()), JSON.stringify([other, last]));
+  check("a choice stays with a conflict that is the same", other.kept === "ours" && last.kept === "theirs" && JSON.stringify(last.sides) === JSON.stringify(other.sides), JSON.stringify([other, last]));
+  await evaluate(`document.getElementById("keep-0-ours").click()`);
   await click("resolve");
   check("resolving merges", /Merge bob into main/.test(await status()), await status());
   check("the reasoner shows the semantic conflict of the merge", (await evaluate(`document.querySelector("#curators").textContent.includes("unsatisfiable")`)) === true);
