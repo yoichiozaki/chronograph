@@ -3078,10 +3078,12 @@ module instance, and times every step around its engine calls with `performance.
 the curation commits stayed incremental and that the merge finds the semantic conflict. After the last
 timed step it compares the reasoner, the validator and the standing query of each of the 7 versions that
 the timed steps made with fresh ones (those of the table, where it has one): every entailed and every
-inferred triple, the unsatisfiable classes, the inconsistencies, every field of every validation result
-and every row. On the day of the figures below it compared less: the numbers of triples and of results of
-the integrated version, and the reasoner after the curation commits. A run with all 21 comparisons on
-2026-12-26 found no difference. The browser column is the page's own timing table (`window.studio.timings`) from three runs of
+inferred triple, the unsatisfiable classes, the inconsistencies and every field of every validation result
+as sets, and the standing query as a table, its columns and its rows in their order. On the day of the
+figures below it compared less: the numbers of triples and of results of the integrated version, and the
+reasoner after the curation commits. A run with all 21 comparisons on 2026-12-26 found no difference, nor
+did one on 2026-12-27 that compares the order too. The browser column is the page's own timing table
+(`window.studio.timings`) from three runs of
 `tests/site/ontology_studio_browser.mjs` in headless Chrome 159 on the built site. Windows 11,
 Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other builds were running on the
 machine, so the times are indicative. The raw output is under the ignored

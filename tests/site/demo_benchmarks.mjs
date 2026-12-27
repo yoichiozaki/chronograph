@@ -256,6 +256,37 @@ await check("the Ontology Studio's benchmark compares whole results, with the fr
   }
 });
 
+await check("the standing query is compared as a table, with its columns and rows in their order", async () => {
+  let change = () => undefined;
+  const cg = await engine((...request) => change(...request));
+  const done = studio.run(cg);
+  const once = () => ({ figures: done.figures, compared: studio.verify(cg, done) });
+  const main = () => studio.main(["--repetitions", "1", "--wasm", wasm, "--out", out], once);
+  const swap = (rows) => ([rows[7], rows[8]] = [rows[8], rows[7]]);
+  for (const [question, spoil] of [
+    ["columns", ({ columns }) => columns.reverse()],
+    ["rows of the standing query", ({ rows }) => rows.reverse()],
+    ["rows of the standing query", ({ rows }) => swap(rows)],
+  ]) {
+    // The index that followed is read first, then the fresh one.
+    for (const side of [0, 1]) {
+      let reads = 0;
+      change = (op, fields, answer) => void (op === "index_read" && answer.columns && reads++ === side && spoil(answer));
+      const differ = new RegExp(`^Error: the integrated version: the alignment .* and a fresh one differ in their ${question}: `);
+      assert.deepEqual(await withReport(() => assert.rejects(main, differ)), earlier);
+    }
+  }
+  // Triples, classes and validation results have no order.
+  const followed = new Set(done.versions.flatMap(([, { reasoner, validator }]) => [reasoner.index, validator.index]));
+  let reversed = 0;
+  change = (op, { index }, answer) => {
+    if (op !== "index_read" || !followed.has(index)) return;
+    (answer.triples ?? answer.classes ?? answer.inconsistencies ?? answer.results).reverse();
+    reversed++;
+  };
+  assert.deepEqual([studio.verify(cg, done), reversed], [3 * done.versions.length, 5 * done.versions.length]);
+});
+
 // ---------------------------------------------------------------- the clock
 
 await check("comparing the results is not part of any figure", async () => {
