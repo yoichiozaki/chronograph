@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { graphsIn, pathEdges, template, visualize } from "../../site/playground/algorithms.js";
+import { graphsIn, nodeValues, pathEdges, template, visualize } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
@@ -389,6 +389,47 @@ check("every algorithm runs with the arguments that the page proposes, and its r
   }
   assert.deepEqual([null, 5, {}, { graph: 1 }].map((args) => graphsIn("is_isomorphic", args)), [[], [], [], []]);
   cg.release([...new Set(samples.map((s) => s.snapshot))]);
+});
+check("numbers of nodes are those that the engine gives to nodes, whatever these are called", () => {
+  const every = [["a", "b", 1], ["a", "c", 1], ["a", "d", 1], ["b", "c", 1], ["b", "d", 1], ["c", "d", 1]];
+  const shapes = [
+    [false, [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1]]], [true, [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1]]],
+    [true, [["a", "b", 1], ["b", "c", 1], ["c", "d", 1], ["d", "a", 1]]], [false, every.filter(([u, v]) => v.charCodeAt() - u.charCodeAt() === 1)], [false, every], [true, every],
+  ];
+  // The same graph twice, the second time with the names of triads, which triadic_census counts.
+  const names = new Map([["a", "003"], ["b", "012"], ["c", "021C"], ["d", "021D"]]);
+  const twins = shapes.map(([directed, edges]) => [[...names.keys()], [...names.values()]].map((ids, i) => ({ ids, ...graph(directed, ids, i ? edges.map(([u, v, w]) => [names.get(u), names.get(v), w]) : edges) })));
+  const pairs = (x) => (Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === "string" && /^(number|bigint)$/.test(typeof p[1])) ? x : null);
+  const scoring = [];
+  for (const name of cg.version().algorithms) {
+    let runs = 0;
+    for (const twin of twins) {
+      try {
+        const [one, two] = twin.map(({ ids, directed, version, snapshot }) => {
+          const args = template(name, { ids, snapshot });
+          const result = cg.run(snapshot, name, args);
+          // A string is no node because there happens to be one of that name: all could be.
+          const drawings = [new Set(ids), { has: (x) => typeof x === "string" }].map((known) => visualize(name, result, args, { ids: known, directed, version }));
+          assert.deepEqual(drawings[1], drawings[0], name);
+          assert.equal(drawings[0].values !== null, nodeValues(name, result) !== null, name);
+          if (result?.snapshot !== undefined) cg.release([result.snapshot]);
+          return { found: pairs(result?.scores ?? result?.authorities ?? result), said: nodeValues(name, result) };
+        });
+        // The names of nodes are others in the second graph; all other names stay.
+        const ofNodes = one.found !== null && JSON.stringify(two.found.map(([id]) => id)) === JSON.stringify(one.found.map(([id]) => names.get(id)));
+        assert.deepEqual([one.said, two.said], ofNodes ? [one.found, two.found] : [null, null], name);
+        if (ofNodes && !scoring.includes(name)) scoring.push(name);
+        runs += 1;
+      } catch (e) {
+        if (!e.kind) throw e; // not every algorithm takes every kind of graph
+      }
+    }
+    assert.ok(runs, `${name} runs on none of the samples`);
+  }
+  assert.ok(scoring.length > 20 && scoring.includes("greedy_color") && !scoring.includes("triadic_census"), scoring.join());
+  // Where the arguments name one node there is one number, and no ranking.
+  assert.equal(nodeValues("eccentricity", cg.run(twins[0][0].snapshot, "eccentricity", { v: "a" })), null);
+  cg.release(twins.flat().map((t) => t.snapshot));
 });
 check("the selected nodes are the arguments, one node twice wherever the engine takes it", () => {
   const edges = [["a", "b", 2], ["b", "c", 3], ["c", "a", 4], ["c", "d", 1], ["b", "b", 1]];

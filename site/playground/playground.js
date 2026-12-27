@@ -1,7 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, graphsIn, needsAnother, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, graphsIn, needsAnother, nodeValues, pathEdges, template, valueName, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
@@ -1593,10 +1593,10 @@ function runAlgorithm() {
     const ids = new Set(content(rec).nodes.map((n) => n.id));
     const marks = visualize(name, result, args, { ids, directed: rec.directed, version: rec.version });
     const out = [];
-    const values = nodeValues(result, ids);
+    const values = nodeValues(name, result);
     if (values) {
       const pairs = [...values].sort((p, q) => largestFirst(p[1], q[1])).slice(0, 15);
-      out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
+      out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, valueName(name)))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
     }
     out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
     answer("algorithm", rec, marks, out);

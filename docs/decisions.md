@@ -2701,6 +2701,13 @@ order.
      - **A proposal is for the graph that is viewed.** What it was made of, the selection of that moment
        included, is kept, and another version gets the same proposal with nodes that it has. After a look
        at an older version the arguments are the former ones again. What the user has written stays.
+     - **Which algorithms give nodes a number is written down** (fourth review, #632). The page had taken
+       every list of pairs for that if the first of each was the name of a node, and in a graph with nodes
+       named after the 16 kinds of triads the census of the whole graph became a ranking of nodes. The
+       canvas and the table ask the same list now, so `hits` has a table, too. A test finds out from the
+       engine which algorithms belong there: it runs each on a graph and on the same graph with other
+       names, which the names of nodes follow and those of triads do not. Rejected: naming the one
+       exception (the next algorithm that returns pairs would be the second).
 108. **A page has one place for each fact, and says what that place says (0.5, second and third review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between

@@ -1326,6 +1326,21 @@ await browserChecks(page, async (t) => {
   const likely = await evaluate(`(() => { act.sample("rail"); $("#algorithm").value = "jaccard_coefficient"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); return [all("#canvas .link").length, all("#canvas .link text").every((e) => Number(e.textContent) > 0), all("#canvas .edge.marked").length, all("#legend > span").map((e) => e.textContent)]; })()`);
   check("of the scores for pairs without an edge the best are drawn", same(likely, [10, true, 0, ["jaccard_coefficient: the best 10 of 299 pairs", "no edge of the graph"]]), JSON.stringify(likely));
 
+  // --- A node has a number only if the algorithm gives it one, not if it is called like something else.
+  const triads = "003 012 021C 021D 021U 030C 030T 102 111D 111U 120C 120D 120U 201 210 300".split(" ");
+  await evaluate(`act.open("triads.cgs", ${JSON.stringify([...triads.map((id) => ({ op: "add_node", id })), ...[["012", "003"], ["021C", "003"], ["021D", "003"], ["021U", "012"]].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))])})`);
+  const scores = await evaluate(`["triadic_census", "in_degree_centrality", "hits"].map((name) => {
+    $("#algorithm").value = name;
+    $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    $("#run-algorithm").click();
+    return [all("#algorithm-result th").map((e) => e.textContent).join(), all("#algorithm-result tbody tr").map((r) => [...r.cells].map((c) => c.textContent).join(" ")).slice(0, name === "hits" ? 1 : 2), all("#canvas .node .value").length, $('#canvas .node[data-id="003"]').getAttribute("aria-label"), $("#algorithm-result pre").textContent.match(/"[0-9]{3}[CDTU]?"/g).length, $("#legend").textContent.split(":")[0]];
+  })`);
+  check("the triads of a census are no nodes, also if there are nodes of these names, and what has a number is ranked", same(scores, [
+    ["", [], 0, "003", 16, "Marks from queries, algorithms, diffs and indexes appear here."],
+    ["node,value", ["003 0.2000", "012 0.0667"], 16, "003, 0.2000", 16, "in_degree_centrality"],
+    ["node,authority", ["003 1.0000"], 16, "003, 1.0000", 32, "hits (authority)"],
+  ]), JSON.stringify(scores));
+
   // --- The selected nodes as arguments, and those that the page proposes.
   await useSelection(t);
   await proposals(t);

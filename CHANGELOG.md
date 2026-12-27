@@ -772,6 +772,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Arguments that the page proposes can be run as they stand after another version or graph is viewed:
   the nodes in them are those of the graph on display, and the one that `is_isomorphic` compares with
   stays as long as they name it, where a second run had found it released (#631).
+  Only what gives nodes a number is drawn and ranked as such: a census of triads was, too, if the graph
+  had nodes with the names of all kinds of triads (#632). `hits` has a table of the authorities.
   A graph that is shown as a whole stays so when the window changes its size or another version is
   viewed, and a table of the largest values no longer begins with NaN.
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or

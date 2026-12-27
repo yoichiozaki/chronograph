@@ -102,12 +102,25 @@ const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => 
 const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
 const isEdgeList = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length >= 2 && ids.has(p[0]) && ids.has(p[1]));
 
-/** The `[node, number]` pairs of a result that gives every node a number, or null. */
-export function nodeValues(result, ids) {
-  const x = result?.scores ?? result;
-  const pairs = Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && ids.has(p[0]) && (typeof p[1] === "number" || typeof p[1] === "bigint"));
-  return pairs ? x : null;
+/** The algorithms that give nodes a number. Their results cannot be told from others by the look of them:
+ * the pairs of triadic_census, a kind of triad and how many there are, are the same in a graph with nodes
+ * of these names. */
+const NODE_NUMBERS = new Set([
+  "pagerank", "personalized_pagerank", "degree_centrality", "in_degree_centrality", "out_degree_centrality", "closeness_centrality",
+  "harmonic_centrality", "betweenness_centrality", "eigenvector_centrality", "katz_centrality", "hits", "laplacian_centrality",
+  "triangles", "clustering", "square_clustering", "average_neighbor_degree", "core_number", "onion_layers", "greedy_color",
+  "single_source_shortest_path_length", "eccentricity", "fiedler_vector", "constraint", "earliest_arrival_times", "shortest_temporal_distances",
+]);
+
+/** The `[node, number]` pairs of a result, for the canvas and for a table alike, or null if the algorithm
+ * has given no numbers to nodes. Of the two numbers that hits gives to each it is the authority. */
+export function nodeValues(name, result) {
+  const pairs = result?.scores ?? result?.authorities ?? result;
+  return NODE_NUMBERS.has(name) && Array.isArray(pairs) && pairs.length > 0 ? pairs : null;
 }
+
+/** What such a number is, where that is not said by the name of the algorithm. */
+export const valueName = (name) => (name === "hits" ? "authority" : "value");
 
 /** Results that name the nodes of a cycle once each. Tours and closed walks end with the node that
  * they begin with. */
@@ -180,6 +193,12 @@ export function visualize(name, result, args, { ids, directed, version }) {
     if (best.length < result.length) marks.label = `${name}: the best ${best.length} of ${result.length} pairs`;
     return marks;
   }
+  const values = nodeValues(name, result);
+  if (values) {
+    marks.values = new Map(values);
+    if (name === "hits") marks.label = `${name} (${valueName(name)})`;
+    return marks;
+  }
   const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
   let r = result;
   if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
@@ -189,9 +208,7 @@ export function visualize(name, result, args, { ids, directed, version }) {
     return marks;
   }
   if (r && typeof r === "object" && !Array.isArray(r)) {
-    if (r.scores) r = r.scores;
-    else if (r.authorities) r = r.authorities;
-    else if (r.communities) r = r.communities;
+    if (r.communities) r = r.communities;
     else if (r.cells) r = r.cells.map(([, members]) => members);
     else if (r.partition) r = r.partition;
     else if (r.flows) {
@@ -204,8 +221,6 @@ export function visualize(name, result, args, { ids, directed, version }) {
   if (isLayout(r, ids)) {
     marks.layout = r;
     marks.label = `${name} applied to the canvas`;
-  } else if (nodeValues(r, ids)) {
-    marks.values = new Map(r);
   } else if (asPath && isNodeList(r, ids)) {
     marks.path = r;
   } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
