@@ -17,7 +17,7 @@ import threading
 import unittest
 from collections.abc import Callable, Iterator, Sequence
 from fractions import Fraction
-from typing import Any, Literal, cast
+from typing import Any, Literal, SupportsIndex, cast
 
 import chronograph as cg
 from chronograph import _native
@@ -486,7 +486,7 @@ class LinearPrograms(HighsTestCase):
         class Ratio:
             numerator, denominator = Whole(3), Whole(2)
 
-        costs = [Whole(2), cast(Fraction, Ratio())]
+        costs: list[SupportsIndex | Fraction] = [Whole(2), cast(Fraction, Ratio())]
         res = alg.linear_program(costs, [((Whole(1), 1), ">=", Whole(5))], bounds=(0, Whole(4)))
         self.assertEqual((res.x, res.objective), ([1, 4], 8))
 
