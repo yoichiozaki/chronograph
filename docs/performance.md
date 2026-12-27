@@ -2775,93 +2775,161 @@ build, 2026-12-27; other builds were running on the machine, so the times are in
 An update of a Datalog index, and so of a reasoner, stopped when its work reached half the work of the
 last full evaluation. It now [estimates what the losses of the new version will still
 cost](datalog.md#when-an-update-gives-up), and stops when that is more than a full evaluation
-([decision 100](decisions.md), #269). Both rules ran on a grid: ten programs, batches of 1 to 10,000
-random insertions, deletions or half of each (at most two thirds of the arcs), and three versions for
-each batch. The base index followed every version (dynamic policy), with the rule and once more with an
-update that never stops, and a fresh evaluation gave the time to beat. Each is the best of three runs,
-and all of them gave the same facts. Intel Core i7-12700K, Windows 11, release builds without LTO,
-2026-12-27. Five programs ran at the same time, on a machine that others used as well. The harness,
-which patches a switch into the engine that keeps updates from stopping, and its raw output are under
-the ignored `build/grid/`.
+([decision 100](decisions.md), #269).
+
+**Both rules in turn.** The engine of commit 83022604 and that of this change ran as they are, and with a
+switch, patched into a copy, that keeps updates from stopping: twenty programs, batches of 1 to 10,000
+random insertions, deletions or half of each (at most two thirds of the arcs), and three versions for each
+batch. The base index followed every version (dynamic policy); the update that never stops and a fresh
+evaluation gave the times to beat. The engines took turns (before, after, after, before) with two
+repetitions each time. A time is the best of an engine's four, a ratio has both of its times from the same
+engine, and all three ways gave the same facts. Intel Core i7-12700K, Windows 11, release builds without
+LTO, 2026-12-27; five programs ran at the same time, beside other work on the machine. The harness and its
+raw output are under the ignored `build/grid/`.
+
+**Graphs that the rule was not made for.** The rule and its weights are the best of more than two hundred
+variants that were simulated on the first ten programs, with other graphs and batches. A choice looks
+better where it was made: the loss that the next table gives was 1.07 there. So a first comparison had new
+graphs and five more programs (*pairs* to *loads*), and found a mistake. In *pairs*, whose facts have many
+derivations, batches with 3 to 10 deletions rebuilt, although the update would have been 2.5 to 5.3 times
+as fast. The rule was changed for that. The numbers here are of graphs and batches that were drawn after
+the change, and the last five programs were written after it.
+
+The 602 updates that take at least a tenth of a fresh evaluation if they never stop, against the better of
+the two ways (geometric means of the ratios, 1.00 would be the right choice every time without any cost),
+and all updates that a rule gave up although they were faster than a fresh evaluation:
+
+| Programs | Updates | Loss before | Loss after | Given up although faster |
+|---|---:|---:|---:|---:|
+| the ten of the choice, other graphs | 299 | 1.36 | 1.09 | 41 → 2 |
+| the five of the first comparison, other graphs | 150 | 1.65 | 1.14 | 19 → 3 |
+| five that were written after the change | 153 | 1.53 | 1.16 | 26 → 3 |
+| all twenty | 602 | 1.47 | 1.12 | 86 → 8 |
+
+- **Insertions are followed.** 43 of the 86 updates that the old rule gave up although they were faster only
+  inserted, and a fresh evaluation has the work for what is new as well. None of the 8 that are left did. Of
+  these, 4 would have been faster by more than a tenth: they would have run at 1.2 to 1.9 times the speed
+  of a fresh evaluation, and ran at 0.65 to 0.88 times.
+- **Deletions that undo most of a result are given up earlier.** The attempt before a rebuild cost 0.14
+  evaluations of the base in the median, and 0.68 before.
+- **Not every update gained.** Of the 602, 257 are faster than before by more than a tenth, and 28 are slower
+  by more than a tenth. The worst are two of the three mixed batches of 300 on *bounded*: the old rule
+  followed them at 1.5 and 1.6 times the speed, and the new one gives up and reaches 0.83. Insertions that
+  multiply a relation, as in *sg/tree*, are followed at 0.8 to 0.9 times the speed, where the old rule
+  rebuilt soon and reached 0.97: a new fact costs an update somewhat more than a fresh evaluation.
+- **What no estimate avoids.** An update has to see some of its losses before it knows. Half of the arcs of the
+  DAG hold up all but 2% of its closure. Without them a fresh evaluation takes 5 ms and `at` 50 ms, a tenth of
+  the evaluation of the base (it took 0.4 s before). Without recursion the changed facts themselves are most of
+  the work: batches of 10,000 on *hops*, *triangles* and *aggregates*, a seventh to four ninths of the arcs,
+  run at 0.5 to 1.0 times the speed.
+- **Larger relations** behave alike. For 32 batches of deletions on a closure of 1.6 million facts, on 123,460
+  same-generation facts and on the RDFS closure of 2,000 classes, the loss fell from 1.68 to 1.19.
+- **Small batches cost what they did.** Batches of 1 and 3 on seven programs (105 updates, 8 rounds of both
+  engines in turn) took 0.98 times as long as before by their best times and 1.01 times by the medians of the
+  rounds. For 1 to 10 deletions on eleven recursive programs (99 updates, 4 rounds) it was 0.99 and 1.00.
+  Single programs differed by up to a quarter in either direction, and not the same way in another run.
 
 | Program | On | Facts | Fresh evaluation |
 |---|---|---:|---:|
-| tc/dag | transitive closure; 1,000 nodes with 2 arcs each to one of the next 12 | 405,154 | 522 ms |
-| tc/tree | transitive closure; a tree of 12,000 nodes, each below a random earlier one | 101,608 | 116 ms |
-| tc/cyclic | transitive closure; 300 nodes, 900 random arcs | 78,357 | 98 ms |
-| sg/tree | same generation; a tree of 4,000 nodes, each below one of the 40 before it | 79,650 | 91 ms |
-| reach | the nodes reachable from one; 40,000 nodes, 80,000 random arcs | 31,868 | 87 ms |
-| rdfs | the reasoner's RDFS rules; 500 classes, 4,000 individuals | 84,083 | 334 ms |
-| owl-rl | the reasoner's OWL 2 RL rules; the same ontology | 93,447 | 1,103 ms |
-| hops | paths of two arcs; 12,000 nodes, 48,000 random arcs | 191,797 | 77 ms |
-| triangles | triangles; 900 nodes, 22,500 random arcs | 14,733 | 120 ms |
-| aggregates | degrees, hubs by degree, and their neighbors that are none; 12,000 nodes, 72,000 random arcs | 60,310 | 72 ms |
+| tc/dag | transitive closure; 1,000 nodes with 2 arcs each to one of the next 12 | 407,592 | 516 ms |
+| tc/tree | transitive closure; a tree of 12,000 nodes, each below a random earlier one | 103,612 | 106 ms |
+| tc/cyclic | transitive closure; 300 nodes, 900 random arcs | 80,943 | 113 ms |
+| sg/tree | same generation; a tree of 4,000 nodes, each below one of the 40 before it | 76,140 | 85 ms |
+| reach | the nodes reachable from one; 40,000 nodes, 80,000 random arcs | 31,988 | 83 ms |
+| rdfs | the reasoner's RDFS rules; 500 classes, 4,000 individuals | 76,140 | 261 ms |
+| owl-rl | the reasoner's OWL 2 RL rules; the same ontology | 84,517 | 963 ms |
+| hops | paths of two arcs; 12,000 nodes, 48,000 random arcs | 192,378 | 79 ms |
+| triangles | triangles; 900 nodes, 22,500 random arcs | 15,303 | 117 ms |
+| aggregates | degrees, hubs by degree, and their neighbors that are none; 12,000 nodes, 72,000 random arcs | 60,389 | 66 ms |
+| pairs | transitive closure by pairs of paths; 250 nodes with 2 arcs each to one of the next 12 | 23,334 | 331 ms |
+| parity | paths of an odd and of an even length, by mutual recursion; 500 nodes, arcs as before | 186,247 | 206 ms |
+| roots | the nodes reachable from those that no arc enters; 4,000 nodes, 4,000 random arcs | 31,165 | 32 ms |
+| squares | cycles of four arcs; 500 nodes, 6,000 random arcs | 19,518 | 154 ms |
+| loads | arcs between nodes with a large sum of weights; 8,000 nodes, 48,000 random arcs | 36,415 | 69 ms |
+| bounded | paths of up to five arcs with their length; 3,000 nodes, 6,000 random arcs | 178,485 | 215 ms |
+| mutual | pairs of nodes that reach each other, over a closure; 300 nodes, 600 random arcs | 89,732 | 88 ms |
+| filtered | a closure over the arcs of nodes with at most two; 2,000 nodes, 3,000 random arcs | 15,470 | 12 ms |
+| cocited | pairs of nodes with a common predecessor; 6,000 nodes, 48,000 random arcs | 190,869 | 139 ms |
+| connected | connected components as pairs of nodes; 600 nodes, 450 random arcs | 128,886 | 176 ms |
 
-How many times as fast as a fresh evaluation `at` was, with the old rule → with the new one, and in
-brackets the update that never stops (medians of the three versions; – where it had taken more than five
-times as long as a fresh evaluation on a smaller batch):
+How many times as fast as a fresh evaluation `at` was, before → after, and in brackets the update that never
+stops (medians of the three versions; – where it had taken more than five times as long as a fresh
+evaluation on a smaller batch, and was not tried):
 
-| Program | Batch | 30 | 100 | 300 | 1,000 | 3,000 | 10,000 |
-|---|---|---:|---:|---:|---:|---:|---:|
-| tc/dag | insert | 32 → 30 (31) | 14 → 13 (14) | 5.6 → 5.8 (5.8) | 0.74 → 2.6 (2.7) |  |  |
-| tc/dag | delete | 1.8 → 1.8 (1.7) | 0.53 → 0.95 (0.56) | 0.45 → 0.93 (0.17) | 0.01 → 0.13 (–) |  |  |
-| tc/dag | mixed | 2.9 → 2.5 (2.7) | 0.57 → 0.96 (0.98) | 0.55 → 0.97 (0.26) | 0.48 → 0.96 (0.19) |  |  |
-| tc/tree | insert | 59 → 57 (59) | 12 → 12 (13) | 6.3 → 7.1 (7.2) | 2.4 → 2.6 (2.4) | 0.75 → 1.2 (1.2) |  |
-| tc/tree | delete | 25 → 25 (25) | 5.6 → 5.0 (5.3) | 1.9 → 2.0 (1.9) | 0.32 → 0.89 (0.45) | 0.20 → 0.73 (0.11) |  |
-| tc/tree | mixed | 37 → 32 (39) | 8.3 → 8.2 (8.2) | 2.4 → 3.1 (2.6) | 0.92 → 0.75 (0.86) | 0.41 → 0.83 (0.37) |  |
-| tc/cyclic | insert | 22 → 21 (21) | 7.1 → 7.5 (7.4) | 4.1 → 3.6 (3.6) |  |  |  |
-| tc/cyclic | delete | 0.56 → 1.1 (1.1) | 0.55 → 0.95 (0.43) | 0.36 → 0.92 (0.14) |  |  |  |
-| tc/cyclic | mixed | 2.1 → 2.6 (2.2) | 0.61 → 0.95 (0.79) | 0.57 → 0.96 (0.36) |  |  |  |
-| sg/tree | insert | 0.81 → 1.5 (1.4) | 0.93 → 1.1 (1.0) | 0.97 → 0.86 (0.88) | 1.0 → 0.88 (0.83) |  |  |
-| sg/tree | delete | 0.44 → 0.58 (0.80) | 0.35 → 0.63 (0.18) | 0.17 → 0.75 (0.05) | 0.09 → 0.59 (–) |  |  |
-| sg/tree | mixed | 0.76 → 1.0 (1.0) | 0.50 → 0.61 (0.45) | 0.54 → 0.76 (0.27) | 0.42 → 0.88 (0.13) |  |  |
-| reach | insert | 331 → 416 (425) | 100 → 99 (110) | 34 → 35 (37) | 12 → 13 (12) | 5.1 → 5.0 (4.9) | 2.0 → 2.0 (2.0) |
-| reach | delete | 107 → 141 (146) | 22 → 17 (20) | 9.1 → 10 (10) | 2.4 → 2.5 (2.6) | 1.0 → 1.0 (1.1) | 0.39 → 0.90 (0.41) |
-| reach | mixed | 103 → 98 (105) | 31 → 25 (30) | 21 → 22 (21) | 5.0 → 5.0 (4.9) | 1.5 → 1.5 (1.5) | 0.45 → 0.63 (0.65) |
-| rdfs | insert | 16 → 17 (17) | 5.5 → 5.8 (6.1) | 0.74 → 2.1 (2.1) | 0.89 → 1.2 (1.2) |  |  |
-| rdfs | delete | 8.2 → 10 (11) | 0.75 → 1.4 (1.3) | 0.73 → 0.94 (0.45) | 0.47 → 0.95 (0.13) |  |  |
-| rdfs | mixed | 4.9 → 4.8 (4.5) | 0.82 → 1.9 (1.7) | 0.73 → 1.0 (0.70) | 0.85 → 1.0 (0.52) |  |  |
-| owl-rl | insert | 15 → 14 (14) | 4.5 → 4.3 (4.4) | 0.93 → 1.4 (1.5) |  |  |  |
-| owl-rl | delete | 12 → 12 (11) | 0.78 → 1.6 (1.9) | 0.79 → 0.97 (0.52) |  |  |  |
-| owl-rl | mixed | 4.6 → 5.2 (5.3) | 0.77 → 2.1 (2.2) | 0.93 → 0.97 (0.95) |  |  |  |
-| hops | insert | 119 → 116 (128) | 36 → 38 (39) | 12 → 15 (14) | 5.7 → 5.8 (5.6) | 2.3 → 2.4 (2.5) | 0.91 → 0.89 (0.92) |
-| hops | delete | 148 → 191 (181) | 50 → 45 (46) | 19 → 19 (19) | 6.2 → 6.2 (6.2) | 2.2 → 2.4 (2.3) | 0.52 → 0.89 (0.54) |
-| hops | mixed | 114 → 129 (139) | 43 → 40 (43) | 15 → 16 (15) | 5.3 → 5.7 (5.7) | 2.1 → 2.2 (2.2) | 0.55 → 0.72 (0.61) |
-| triangles | insert | 180 → 154 (166) | 54 → 48 (46) | 16 → 18 (17) | 6.1 → 6.4 (6.7) | 2.4 → 2.4 (2.4) | 0.68 → 1.0 (0.98) |
-| triangles | delete | 198 → 194 (202) | 54 → 55 (58) | 19 → 18 (18) | 5.8 → 5.7 (5.7) | 1.8 → 1.7 (1.7) | 0.32 → 0.51 (0.25) |
-| triangles | mixed | 147 → 160 (163) | 48 → 49 (51) | 18 → 17 (17) | 6.0 → 5.8 (5.8) | 2.0 → 2.1 (2.0) | 0.54 → 0.74 (0.61) |
-| aggregates | insert | 118 → 142 (161) | 42 → 42 (44) | 15 → 16 (17) | 6.0 → 6.0 (6.4) | 2.4 → 2.3 (2.4) | 1.0 → 0.93 (0.96) |
-| aggregates | delete | 168 → 146 (174) | 51 → 48 (54) | 17 → 17 (18) | 5.4 → 6.4 (6.3) | 2.1 → 2.3 (2.2) | 0.79 → 0.89 (0.77) |
-| aggregates | mixed | 169 → 151 (164) | 46 → 45 (46) | 14 → 17 (15) | 6.0 → 5.9 (5.9) | 2.5 → 2.3 (2.3) | 0.86 → 0.87 (0.92) |
+| Program | Batch | 10 | 30 | 100 | 300 | 1,000 | 3,000 | 10,000 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| tc/dag | insert | 89 → 87 (89) | 30 → 30 (30) | 12 → 12 (12) | 5.9 → 5.7 (5.9) | 0.77 → 2.6 (2.7) |  |  |
+| tc/dag | delete | 1.7 → 1.8 (1.8) | 0.54 → 0.67 (0.46) | 0.54 → 0.80 (0.31) | 0.49 → 0.91 (0.18) | 0.01 → 0.11 (–) |  |  |
+| tc/dag | mixed | 44 → 42 (44) | 0.57 → 1.1 (1.1) | 0.55 → 0.67 (0.55) | 0.55 → 0.85 (0.25) | 0.54 → 0.92 (0.19) |  |  |
+| tc/tree | insert | 49 → 52 (51) | 61 → 62 (63) | 16 → 16 (18) | 6.6 → 6.4 (6.8) | 2.4 → 2.3 (2.3) | 0.78 → 1.2 (1.2) |  |
+| tc/tree | delete | 72 → 52 (55) | 35 → 33 (34) | 8.1 → 7.9 (7.9) | 1.3 → 1.3 (1.4) | 0.36 → 0.88 (0.48) | 0.21 → 0.72 (0.12) |  |
+| tc/tree | mixed | 68 → 61 (61) | 60 → 65 (59) | 9.2 → 9.9 (8.6) | 3.6 → 3.5 (3.4) | 1.0 → 0.74 (1.0) | 0.44 → 0.84 (0.43) |  |
+| tc/cyclic | insert | 70 → 70 (72) | 28 → 30 (31) | 8.2 → 7.9 (8.0) | 3.9 → 4.0 (3.9) |  |  |  |
+| tc/cyclic | delete | 3.7 → 3.6 (3.8) | 0.59 → 1.2 (1.2) | 0.54 → 0.92 (0.40) | 0.41 → 0.91 (0.16) |  |  |  |
+| tc/cyclic | mixed | 7.5 → 7.9 (7.9) | 2.1 → 2.1 (2.1) | 0.60 → 0.82 (0.70) | 0.57 → 0.92 (0.35) |  |  |  |
+| sg/tree | insert | 0.77 → 1.7 (1.7) | 6.2 → 6.2 (6.1) | 0.96 → 0.87 (0.89) | 0.98 → 0.85 (0.83) | 0.97 → 0.81 (0.79) |  |  |
+| sg/tree | delete | 5.2 → 5.6 (5.1) | 1.7 → 1.6 (1.7) | 0.41 → 0.60 (0.39) | 0.22 → 0.60 (0.07) | 0.10 → 0.42 (–) |  |  |
+| sg/tree | mixed | 18 → 18 (18) | 4.2 → 4.1 (4.1) | 0.72 → 0.79 (0.77) | 0.66 → 0.88 (0.41) | 0.61 → 0.92 (0.24) |  |  |
+| reach | insert | 1138 → 1076 (1244) | 276 → 264 (422) | 97 → 96 (127) | 37 → 37 (38) | 14 → 13 (12) | 5.2 → 5.3 (5.2) | 2.0 → 2.0 (2.0) |
+| reach | delete | 360 → 394 (530) | 47 → 42 (45) | 34 → 33 (34) | 13 → 12 (12) | 2.8 → 2.8 (2.8) | 1.2 → 1.2 (1.2) | 0.41 → 0.86 (0.39) |
+| reach | mixed | 719 → 692 (923) | 138 → 130 (160) | 56 → 53 (59) | 22 → 21 (21) | 4.1 → 4.1 (4.2) | 2.1 → 2.0 (2.1) | 0.45 → 0.66 (0.48) |
+| rdfs | insert | 47 → 46 (45) | 19 → 18 (19) | 6.0 → 6.1 (6.3) | 0.75 → 2.1 (2.1) | 0.92 → 1.2 (1.2) |  |  |
+| rdfs | delete | 31 → 30 (30) | 8.4 → 8.9 (8.7) | 0.76 → 2.1 (2.1) | 0.70 → 0.89 (0.44) | 0.49 → 0.94 (0.16) |  |  |
+| rdfs | mixed | 88 → 89 (90) | 12 → 12 (12) | 0.78 → 2.2 (2.1) | 0.82 → 1.1 (1.1) | 0.87 → 0.92 (0.56) |  |  |
+| owl-rl | insert | 40 → 37 (40) | 17 → 15 (17) | 5.2 → 4.4 (4.9) | 0.79 → 1.4 (1.4) |  |  |  |
+| owl-rl | delete | 40 → 42 (43) | 10 → 9.9 (10) | 0.81 → 2.6 (2.6) | 0.77 → 0.89 (0.61) |  |  |  |
+| owl-rl | mixed | 106 → 102 (105) | 13 → 13 (13) | 0.82 → 2.6 (2.7) | 0.85 → 1.2 (1.2) |  |  |  |
+| hops | insert | 344 → 312 (468) | 117 → 115 (136) | 36 → 37 (38) | 15 → 16 (15) | 5.7 → 5.8 (5.7) | 2.4 → 2.4 (2.4) | 0.94 → 0.95 (0.94) |
+| hops | delete | 417 → 427 (580) | 151 → 151 (192) | 48 → 48 (50) | 19 → 18 (19) | 6.3 → 6.2 (6.5) | 2.2 → 2.2 (2.2) | 0.55 → 0.88 (0.57) |
+| hops | mixed | 345 → 395 (454) | 132 → 122 (153) | 41 → 41 (42) | 16 → 16 (16) | 5.8 → 5.7 (5.6) | 2.1 → 2.3 (2.2) | 0.70 → 0.73 (0.73) |
+| triangles | insert | 456 → 485 (567) | 155 → 169 (176) | 50 → 50 (51) | 18 → 18 (18) | 6.0 → 6.0 (6.0) | 2.4 → 2.4 (2.4) | 0.75 → 1.0 (1.0) |
+| triangles | delete | 557 → 538 (624) | 166 → 177 (190) | 53 → 54 (54) | 19 → 18 (19) | 5.6 → 5.7 (5.6) | 1.7 → 1.7 (1.7) | 0.32 → 0.50 (0.26) |
+| triangles | mixed | 486 → 511 (596) | 155 → 158 (176) | 51 → 49 (50) | 18 → 18 (17) | 6.1 → 5.8 (6.0) | 2.0 → 2.0 (2.0) | 0.58 → 0.75 (0.63) |
+| aggregates | insert | 382 → 412 (475) | 142 → 126 (170) | 44 → 43 (44) | 16 → 16 (17) | 6.0 → 6.0 (6.0) | 2.4 → 2.3 (2.3) | 0.98 → 0.93 (0.93) |
+| aggregates | delete | 435 → 474 (629) | 147 → 145 (173) | 47 → 48 (51) | 18 → 17 (18) | 6.2 → 6.0 (6.0) | 2.4 → 2.3 (2.3) | 0.79 → 0.87 (0.77) |
+| aggregates | mixed | 377 → 346 (512) | 140 → 133 (164) | 42 → 46 (46) | 16 → 17 (17) | 5.8 → 5.8 (5.8) | 2.4 → 2.4 (2.3) | 0.90 → 0.94 (0.91) |
+| pairs | insert | 50 → 47 (48) | 14 → 14 (14) | 6.0 → 6.0 (5.9) | 0.80 → 3.5 (3.4) |  |  |  |
+| pairs | delete | 0.68 → 1.6 (1.9) | 0.62 → 0.93 (1.0) | 0.36 → 0.96 (0.16) | 0.00 → 0.07 (0.00) |  |  |  |
+| pairs | mixed | 3.2 → 3.2 (3.2) | 0.70 → 2.0 (2.0) | 0.63 → 0.97 (0.77) | 0.54 → 0.98 (0.25) |  |  |  |
+| parity | insert | 38 → 38 (42) | 19 → 19 (18) | 5.1 → 5.2 (5.2) | 3.1 → 3.0 (3.1) |  |  |  |
+| parity | delete | 5.9 → 6.1 (6.0) | 0.54 → 0.92 (0.94) | 0.55 → 0.92 (0.30) | 0.25 → 0.76 (0.06) |  |  |  |
+| parity | mixed | 9.4 → 8.1 (8.3) | 2.9 → 2.8 (2.9) | 0.63 → 0.52 (0.52) | 0.55 → 0.93 (0.31) |  |  |  |
+| roots | insert | 17 → 15 (15) | 7.6 → 7.8 (7.8) | 2.0 → 1.9 (2.0) | 0.83 → 1.0 (1.0) | 0.97 → 0.97 (0.85) |  |  |
+| roots | delete | 24 → 23 (23) | 3.0 → 3.0 (3.0) | 0.80 → 0.59 (0.82) | 0.31 → 0.71 (0.22) | 0.18 → 0.60 (0.07) |  |  |
+| roots | mixed | 14 → 14 (14) | 4.4 → 5.3 (5.8) | 1.4 → 1.3 (1.3) | 0.47 → 0.66 (0.54) | 0.51 → 0.85 (0.28) |  |  |
+| squares | insert | 117 → 113 (115) | 40 → 42 (42) | 13 → 14 (14) | 4.8 → 4.9 (4.9) | 0.76 → 1.7 (1.8) | 0.83 → 0.86 (0.88) |  |
+| squares | delete | 128 → 122 (128) | 44 → 44 (45) | 13 → 13 (12) | 4.3 → 4.3 (4.3) | 0.52 → 0.92 (0.95) | 0.18 → 0.48 (0.11) |  |
+| squares | mixed | 121 → 118 (122) | 39 → 43 (42) | 13 → 14 (14) | 4.4 → 4.6 (4.5) | 0.65 → 1.4 (1.4) | 0.66 → 0.89 (0.48) |  |
+| loads | insert | 204 → 213 (249) | 68 → 65 (71) | 22 → 23 (24) | 8.5 → 8.8 (8.8) | 2.9 → 3.0 (3.0) | 1.2 → 1.2 (1.2) |  |
+| loads | delete | 247 → 253 (312) | 79 → 81 (88) | 27 → 25 (26) | 9.7 → 10 (9.9) | 3.3 → 3.2 (3.3) | 1.2 → 1.3 (1.2) |  |
+| loads | mixed | 227 → 244 (282) | 75 → 81 (82) | 24 → 25 (24) | 8.9 → 8.8 (8.9) | 3.0 → 3.1 (3.1) | 1.3 → 1.3 (1.2) |  |
+| bounded | insert | 59 → 63 (61) | 22 → 22 (23) | 7.2 → 6.9 (7.1) | 2.9 → 3.1 (3.1) | 0.75 → 1.3 (1.4) | 0.95 → 0.91 (0.91) |  |
+| bounded | delete | 26 → 26 (28) | 12 → 11 (12) | 2.9 → 2.9 (2.9) | 0.53 → 0.85 (0.97) | 0.39 → 0.76 (0.21) | 0.12 → 0.35 (0.02) |  |
+| bounded | mixed | 46 → 49 (49) | 15 → 15 (15) | 4.4 → 4.5 (4.3) | 1.6 → 0.83 (1.7) | 0.58 → 0.87 (0.53) | 0.60 → 0.86 (0.25) |  |
+| mutual | insert | 18 → 18 (19) | 6.7 → 6.6 (7.2) | 2.5 → 2.8 (2.8) | 0.72 → 1.5 (1.5) |  |  |  |
+| mutual | delete | 1.9 → 1.8 (1.8) | 0.50 → 0.85 (0.84) | 0.35 → 0.88 (0.22) | 0.02 → 0.31 (0.01) |  |  |  |
+| mutual | mixed | 3.7 → 3.8 (3.7) | 2.0 → 2.0 (2.2) | 0.51 → 0.86 (0.56) | 0.54 → 0.92 (0.30) |  |  |  |
+| filtered | insert | 24 → 21 (23) | 0.84 → 1.7 (1.8) | 0.77 → 1.1 (1.1) | 0.68 → 0.56 (0.59) | 0.54 → 0.59 (0.22) |  |  |
+| filtered | delete | 19 → 20 (17) | 3.4 → 3.4 (3.3) | 0.77 → 1.4 (1.5) | 0.67 → 0.77 (0.37) | 0.45 → 0.56 (0.16) |  |  |
+| filtered | mixed | 11 → 11 (12) | 5.0 → 3.6 (3.4) | 0.72 → 1.4 (1.3) | 0.69 → 0.76 (0.57) | 0.56 → 0.62 (0.23) |  |  |
+| cocited | insert | 533 → 500 (682) | 180 → 187 (204) | 61 → 61 (63) | 24 → 25 (24) | 9.4 → 9.2 (9.2) | 3.7 → 3.8 (3.9) |  |
+| cocited | delete | 782 → 745 (989) | 237 → 246 (329) | 81 → 80 (85) | 29 → 29 (30) | 10 → 10 (10) | 3.4 → 3.3 (3.4) |  |
+| cocited | mixed | 609 → 570 (671) | 208 → 202 (235) | 66 → 68 (69) | 26 → 26 (26) | 9.5 → 9.5 (9.4) | 3.5 → 3.4 (3.4) |  |
+| connected | insert | 12 → 12 (12) | 5.2 → 5.0 (5.0) | 0.74 → 1.8 (1.8) |  |  |  |  |
+| connected | delete | 0.93 → 0.96 (0.13) | 0.84 → 0.89 (0.04) | 0.34 → 0.58 (–) |  |  |  |  |
+| connected | mixed | 0.95 → 0.96 (0.43) | 0.93 → 0.96 (0.07) | 0.88 → 0.94 (–) |  |  |  |  |
 
-- **What a version gains stops no update any more.** The old rule stopped 40 of the 663 updates although
-  they would have been faster than a fresh evaluation, 34 of them by more than a tenth, and half of them
-  insertions, whose work a fresh evaluation has as well. The new one stopped 2, which would have been
-  7% and 11% faster.
-- **An update that loses gives up earlier.** Against the better of the two ways, the 299 updates that
-  cost at least a tenth of a fresh evaluation took 1.40 times as long with the old rule and 1.07 times as
-  long with the new one (geometric means). The worst took 6.4 times and 2.0 times as long.
-- **Where it still loses.** An update has to see some of its losses before it knows. Deleting a hundred
-  arcs of the tree takes half of the same-generation facts, and `at` takes 1.6 times as long as a fresh
-  evaluation. Deleting half of the arcs of the DAG leaves so little that a fresh evaluation takes 4 ms; the
-  attempt takes 31 ms, a seventeenth of the last full evaluation. In programs without
-  recursion the changes themselves are most of the work, and batches that change a fifth of the facts
-  run at 0.7 to 0.9 times the speed.
-- **Small batches cost what they did.** In 8 runs of either build in turn, batches of 1 and 3 changes took
-  0.999 times as long as before on reach, hops, triangles and aggregates. In 5 runs in turn, 1 to 10 deletions took
-  0.91 times as long on the others (best times, geometric means).
+**Validators.** A [validator](shacl.md) had the same budget: when validating the affected focus nodes had taken
+half the work of a full validation, it stopped and validated all of them. Now only the search for them has a
+budget. How many times as fast as a fresh validation `at` was, before → after, on 8,000 people, generated as in
+the [section above](#shacl-validation-05) (52,567 triples and 10,697 focus nodes; a fresh validation of the base
+takes 77 ms; both engines in turn as before, three repetitions each time; nothing was fitted here):
 
-A [validator](shacl.md) had the same budget: when validating the affected focus nodes had taken half the
-work of a full validation, it stopped and validated all of them. Now only the search for them has a
-budget. How many times as fast as a fresh validation `at` was on 8,000 people, generated as in the
-[section above](#shacl-validation-05) (52,567 triples, 10,697 focus nodes, and a fresh validation of the
-base in 75 and 51 ms in the two runs):
-
-| Batch | 1,000 | 3,000 | 10,000 | 30,000 |
-|---|---:|---:|---:|---:|
-| insert | 4.8 → 4.5 | 0.66 → 1.8 | 0.60 → 0.82 | 0.56 → 0.60 |
-| delete | 4.6 → 4.3 | 0.67 → 1.4 | 0.49 → 0.58 | 0.19 → 0.20 |
-| mixed | 4.4 → 4.3 | 0.63 → 1.7 | 0.57 → 0.76 | 0.41 → 0.42 |
+| Batch | 100 | 1,000 | 3,000 | 10,000 | 30,000 |
+|---|---:|---:|---:|---:|---:|
+| insert | 49 → 52 | 4.7 → 4.3 | 0.66 → 1.9 | 0.62 → 0.85 | 0.56 → 0.61 |
+| delete | 43 → 42 | 4.2 → 4.1 | 0.63 → 1.3 | 0.49 → 0.66 | 0.20 → 0.19 |
+| mixed | 43 → 44 | 4.4 → 4.4 | 0.64 → 1.7 | 0.57 → 0.76 | 0.37 → 0.41 |
 
 What is left of the loss is the price of the difference: an update has to find the changed triples, and the
 focus nodes that they reach, before it can validate those.

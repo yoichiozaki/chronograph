@@ -1976,3 +1976,52 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+100. **A version is written in one pass, and an update gives up when its losses will cost more than an
+    evaluation (0.5, #269).** Both were a way of working that is right for one edit and wrong for very many.
+    - **Content is sorted, then written once.** A document, a snapshot file and an import of a multigraph
+      became a version through the calls that edit one: a lookup for each end of an edge, a sorted insert
+      into its bucket, an attribute map of its own. `bulk.rs` takes the content in the order of the IDs and
+      writes tries, buckets and attributes from the leaves up. The handles and the structure are those that
+      the edits would have made, so digests, files, diffs and sharing are what they were; a randomized
+      test compares the two in handles, commit IDs, files, change sets and in what later versions share.
+      Rejected: faster edits (the lookups and sorts for every edge are what costs), a second storage for
+      loaded versions (every reader would have to know both), and a file that is mapped into memory (a new
+      version of the format, to save half a second for a million triples).
+    - **Equal attribute maps are one allocation where that shows without a search.** The edges of an RDF
+      graph differ in the predicate only, those of a multigraph in key and weight, and the equal maps of a
+      file mostly follow each other. That was four fifths of the memory. Rejected: a table of all maps of
+      the lineage (a hash of every map at every edit, and entries to free).
+    - **A document for a workspace that has content is compared in one walk along both**, in the order of
+      the IDs, where hash maps of strings were built from both.
+    - **What an update derives anew is no reason to stop.** An update of a Datalog index had half the work
+      of the last full evaluation as its budget, whatever it spent it on (decision 65). A full evaluation
+      derives what is new as well, so the budget rebuilt after insertions that an update would have
+      followed faster: 43 of the 86 updates of twenty programs that it stopped although they were the
+      better way did nothing but insert. The estimate stops 8 updates that would have been the better
+      way, and none of them only inserts.
+    - **What it loses is estimated while it goes on**, from counters that the update keeps anyway: how many
+      facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
+      evaluation has been spent, how many others each checked one has put in doubt. The rest is compared
+      with a full evaluation of the facts that stay, scaled from the last one to the size of the version.
+      An index that has grown since it was built is no longer compared with the small version that it
+      began with. Over 602 updates, `at` took 1.12 times as long as the better of update and evaluation
+      in the mean, and 1.47 times with the budget. It is not better everywhere: 257 of them became faster
+      by more than a tenth, and 28 slower.
+    - **The rule was chosen on some graphs and is measured on others.** More than two hundred variants of
+      it were simulated on the traces of a grid of ten programs, and there the choice looks better than it
+      is. The first comparison on new graphs and on five new programs showed that: in a closure by pairs of
+      paths, whose facts have a hundred derivations each, the deletion of ten arcs rebuilt although the
+      update was up to five times as fast. The rule took the cost of a fact in a full evaluation for a
+      measure of the cost of a check, and the first facts of a wave for a sample of all. Both were changed,
+      and the figures in [performance](performance.md#when-an-update-gives-up-05) are of a second comparison,
+      on new graphs again and on five more programs.
+    - Rejected: clocks (the same versions would take different ways); the share of the snapshot facts that
+      change (15% of the arcs of a DAG put 83% of its closure in doubt, while an index can lose most of its
+      snapshot facts and hardly notice, if they are notes that no rule joins); a histogram of the ranks,
+      which tells how long the chains above the current rank are (it saw long waves earlier, but stopped
+      more updates that would have been faster, and ranks stop being lengths when an index follows many
+      versions); another fixed share (deletions stop paying off below 5% of the facts for one program, and
+      still do at a quarter of them for another).
+    - **A validator has a budget for its search only.** It used to stop when validating the affected focus
+      nodes had taken half the work of a full validation (decision 69), and validated all of them then.
+      Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
