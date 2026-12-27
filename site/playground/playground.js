@@ -1,9 +1,9 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, needsAnother, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
-import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
+import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
@@ -31,12 +31,13 @@ const S = {
   positions: new Map(),
   selected: [], // a node, or the two ends of an edge (the same node twice for a loop)
   cursor: null, // the node where the Tab key enters the graph
-  marks: emptyMarks(),
+  marks: emptyMarks(), // of the last run, `by` a query or an algorithm
+  answers: {}, // tool -> { version, question, failed }: what its last run was about (see labelAnswer)
   cache: new Map(), // snapshot handle -> content
   diffs: new Map(), // "old->new" -> diff
   derived: new Set(), // handles of operator results not kept as branches
   resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
-  index: null,
+  index: null, // the live index: { index, version, branch, kind, source, marks }, marks until they are cleared
   order: 0,
   transform: { x: 0, y: 0, k: 1 },
 };
@@ -86,12 +87,26 @@ const field = (form, name) => form.elements.namedItem(name);
 /** The string that a field for an ID or a key holds, exactly; the forms never trim or parse it
  * otherwise (see readText). */
 const textOf = (form, name, what) => readText(field(form, name).value, what);
+/** What the page has written into such fields for the last selection. */
+const filled = new Map();
 /** Writes a string into such a field so that textOf reads the same one: assigned as it is, the
  * ID "A\nB" would lose its line break and name the node AB. */
-const fill = (form, name, text) => { field(form, name).value = fieldText(text); };
+function fill(form, name, text) {
+  const input = field(form, name);
+  input.value = fieldText(text);
+  filled.set(input, input.value);
+}
+/** Empties the fields that still hold what the page has written there. */
+function unfill() {
+  for (const [input, text] of filled) if (input.value === text) input.value = "";
+  filled.clear();
+}
 const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
 const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));
 const isHeadView = () => !S.view?.derived && S.view?.version === S.branches.get(S.branch);
+/** What is drawn over a version: the marks of the last run if it was on that version, or else those of
+ * the live index if it is at that version. */
+const marksOn = (version) => [S.marks, S.index?.marks].find((marks) => marks?.version === version) ?? emptyMarks(version);
 
 function remember(summary, extra = {}) {
   const rec = { ...summary, branch: S.branch, mergeOf: null, order: S.order++, ...extra };
@@ -246,7 +261,7 @@ const SAMPLES = {
 function freshState() {
   return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
-    compare: null, pending: [], positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), cache: new Map(),
+    compare: null, pending: [], positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), answers: {}, cache: new Map(),
     diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
   };
 }
@@ -268,7 +283,7 @@ function replaceSession(build) {
   let result;
   try {
     result = build();
-    viewVersion(S.branches.get(S.branch));
+    S.view = { version: S.branches.get(S.branch) };
     relayout(false);
     refreshAll();
   } catch (e) {
@@ -281,10 +296,11 @@ function replaceSession(build) {
   $("index-log").replaceChildren();
   showError("index-error", null);
   renderIndexState();
-  for (const id of ["query-result", "algorithm-result"]) {
-    $(id).replaceChildren();
-    delete $(id).dataset.version;
-  }
+  for (const tool of ["query", "algorithm"]) forget(tool);
+  // What the page has filled in was about the former graph; what the user wrote stays.
+  unfill();
+  renderEdgeForm();
+  if ($("algorithm-args").value === proposed) proposeArguments(false);
   return result;
 }
 
@@ -304,8 +320,9 @@ function loadSample(key) {
   }
 }
 
-/** Notes that the user works on the current graph, so that a file still being read must not
- * replace it. */
+/** Notes that the user goes on with the current graph, so that a file still being read must not
+ * replace it: whoever stages, unstages, commits, branches, merges or reverts does, also if the engine
+ * refuses it. Looking around (other versions, queries, algorithms) does not count. */
 function touch() {
   if (opening) opening.changed = true;
 }
@@ -339,29 +356,37 @@ function collectDerived(keep) {
 }
 
 function viewVersion(version) {
+  const { derived, home } = S.view ?? {};
+  // A derived graph keeps its places only if this is the branch that starts from it.
+  if (home && S.byHandle.get(derived.snapshot) !== version) Object.assign(S, home);
   S.view = { version };
   S.compare = null;
   collectDerived(null);
   refreshView();
 }
 
+/** Shows a derived graph. It has places and a view of its own: `home` is what they were before. */
 function viewDerived(summary, title) {
-  S.view = { derived: summary, title };
+  const { positions, transform } = S;
+  S.view = { derived: summary, title, home: S.view.home ?? { positions, transform } };
+  S.positions = new Map(positions);
   S.compare = null;
-  S.marks = emptyMarks();
   collectDerived(summary.snapshot);
+  relayout(false);
   refreshView();
+}
+
+/** Draws what is viewed, also if it has nodes that have not been drawn before. */
+function draw() {
+  const placed = placeNewNodes(model());
+  render();
+  reveal(placed);
 }
 
 function refreshView() {
   const rec = viewed();
   if (!rec) return;
-  // The live index draws its overlay whenever its own version is viewed (and nothing newer was
-  // computed on that version); other versions show no marks of another version.
-  if (S.index && S.index.version === rec.version && S.marks.version !== rec.version) S.marks = indexMarks();
-  const placed = placeNewNodes(content(rec));
-  render();
-  if (placed && S.positions.size > placed) fit();
+  draw();
   renderTitle();
   renderBanner();
   renderLog();
@@ -369,25 +394,7 @@ function refreshView() {
   renderInspector();
   // The staged edits and the edge form are about the head, which may be another one now.
   renderPending();
-  for (const id of ["query-result", "algorithm-result"]) labelStale(id, rec);
-}
-
-/** Labels a result panel that was computed on another version than the viewed one. */
-function labelStale(id, rec) {
-  const panel = $(id);
-  const version = panel.dataset.version;
-  const stale = Boolean(version) && version !== rec.version;
-  panel.classList.toggle("stale", stale);
-  let note = panel.querySelector(":scope > .pg-stale-note");
-  if (!stale) {
-    note?.remove();
-    return;
-  }
-  if (!note) {
-    note = h("p", { class: "pg-stale-note" });
-    panel.prepend(note);
-  }
-  note.textContent = `Computed on v${version}; the canvas shows v${rec.version}, so its marks are hidden.`;
+  for (const tool of ["query", "algorithm"]) labelAnswer(tool);
 }
 
 function refreshAll() {
@@ -558,10 +565,19 @@ function ensureVersion(version) {
 
 // ---------------------------------------------------------------- branches, merges
 
+/** Makes a branch the one that commits go to, and shows its head. */
+function checkout(name) {
+  S.branch = name;
+  showError("index-error", null); // that was about the head of another branch
+  viewVersion(S.branches.get(name));
+  renderBranches();
+}
+
 /** Creates a branch at the viewed graph and checks it out; both the branch form and the banner
  * buttons come here. A derived graph (an operator result) starts a new lineage, so it is first
  * remembered as the branch's root commit. */
 function newBranch() {
+  touch();
   const input = field($("form-branch"), "name");
   const name = input.value.trim() || `branch-${S.branchOrder.length}`;
   if (S.branches.has(name)) return setStatus(`A branch named “${name}” already exists.`, true);
@@ -579,23 +595,20 @@ function newBranch() {
     }
   }
   if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
-  touch();
   branchAt(name, version);
   input.value = "";
-  S.branch = name;
-  viewVersion(S.branches.get(name));
-  renderBranches();
+  checkout(name);
   setStatus(`Created and checked out branch “${name}”. Commits now go on top of it.${misfits()}`);
 }
 
 function mergeBranch() {
   const other = $("merge-from").value;
   if (!other || !S.branches.has(other)) return setStatus("Create another branch first.", true);
+  touch();
   const ours = head();
   const theirs = head(other);
   try {
     const rec = remember(cg.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
-    touch();
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
@@ -607,9 +620,9 @@ function mergeBranch() {
 
 function revertViewed() {
   if (S.view.derived) return;
+  touch();
   try {
     const rec = remember(cg.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
-    touch();
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
@@ -662,20 +675,20 @@ function staged() {
 
 /** Stages an edit. One that cannot be applied after those before it is an error. */
 function stage(edit) {
+  touch();
   const pending = [...S.pending, edit];
   const { problem } = replay(head(), content(head()), pending).steps.at(-1);
   if (problem) throw new Error(problem);
-  touch();
   setPending(pending);
 }
 
+/** Puts a longer or a shorter list of staged edits in the place of the present one. */
 function setPending(pending) {
+  if (pending.length === S.pending.length) return; // there was nothing to discard
+  touch();
   S.pending = pending;
-  const { nodes, pairs } = staged();
-  const placed = placeNewNodes({ nodes: [...nodes.keys()].map((id) => ({ id })), edges: [...pairs.values()].filter((pair) => pair.edges.size > 0) });
   renderPending();
-  render();
-  if (placed && S.positions.size > placed) fit();
+  draw();
 }
 
 function unstage(edit) {
@@ -758,13 +771,14 @@ function pickEdge(key) {
   const [edge, attr] = [$("form-edge"), $("form-attr")];
   fill(edge, "key", key);
   fill(attr, "parallel", key);
-  for (const name of ["u", "v"]) field(attr, name).value = field(edge, name).value;
+  for (const name of ["u", "v"]) fill(attr, name, textOf(edge, name));
   setAttrKind("edge");
   resetEdgeForm();
   field(edge, "weight").focus();
 }
 
 function commitPending(message, timestamp) {
+  touch();
   const { steps } = staged();
   let rec;
   try {
@@ -779,7 +793,6 @@ function commitPending(message, timestamp) {
     setStatus(`Nothing was committed. ${describe(e)}`, true);
     return false;
   }
-  touch();
   S.branches.set(S.branch, rec.version);
   S.pending = [];
   // The commit exists from here on: a failure below is a display problem, not a lost commit.
@@ -813,27 +826,41 @@ function centroid(ids) {
   return n ? { x: x / n, y: y / n } : null;
 }
 
-/** Positions nodes seen for the first time near their neighbors; returns how many were placed. */
-function placeNewNodes(data) {
-  let placed = 0;
-  const neighbors = new Map();
-  for (const e of data.edges) {
-    neighbors.set(e.u, [...(neighbors.get(e.u) ?? []), e.v]);
-    neighbors.set(e.v, [...(neighbors.get(e.v) ?? []), e.u]);
+/** Gives nodes that are drawn for the first time a free place among their neighbours, or without any
+ * in the middle of what the user sees. Returns their IDs. */
+function placeNewNodes({ nodes, edges }) {
+  const neighbors = new Map([...nodes.keys()].filter((id) => !S.positions.has(id)).map((id) => [id, []]));
+  if (neighbors.size === 0) return [];
+  for (const { u, v } of edges.values()) {
+    neighbors.get(u)?.push(v);
+    neighbors.get(v)?.push(u);
   }
-  for (const n of data.nodes) {
-    if (S.positions.has(n.id)) continue;
-    const c = centroid(neighbors.get(n.id) ?? []);
-    const angle = Math.random() * Math.PI * 2;
-    S.positions.set(n.id, c ? { x: c.x + 40 * Math.cos(angle), y: c.y + 40 * Math.sin(angle) } : { x: 260 * Math.cos(angle), y: 260 * Math.sin(angle) });
-    placed++;
-  }
-  return placed;
+  const { x, y, k } = S.transform;
+  const { clientWidth, clientHeight } = $("canvas");
+  const middle = { x: (clientWidth / 2 - x) / k, y: (clientHeight / 2 - y) / k };
+  for (const [id, others] of neighbors) S.positions.set(id, freePlace(centroid(others) ?? middle, [...S.positions.values()]));
+  return [...neighbors.keys()];
+}
+
+/** Shows the whole graph if one of these nodes is drawn outside the canvas. */
+function reveal(ids) {
+  const { x, y, k } = S.transform;
+  const { clientWidth, clientHeight } = $("canvas");
+  const outside = (at, size) => at < 15 || at > size - 15;
+  const hidden = ids.filter((id) => elements.nodes.has(id)).map((id) => S.positions.get(id));
+  if (hidden.some((p) => outside(p.x * k + x, clientWidth) || outside(p.y * k + y, clientHeight))) fit();
 }
 
 function relayout(animate = true) {
   const rec = viewed();
-  if (!rec || rec.nodes === 0) return;
+  if (!rec) return;
+  if (rec.nodes === 0) {
+    // Nothing to lay out, but the view may be that of another graph.
+    render();
+    fit();
+    return;
+  }
+  if (S.marks.layout) S.marks = emptyMarks(S.marks.version); // the canvas has another layout now
   let layout;
   try {
     layout = cg.run(rec.snapshot, rec.nodes <= 60 ? "kamada_kawai_layout" : "spring_layout", rec.nodes <= 60 ? { weighted: false } : { seed: 1, iterations: 120 });
@@ -843,7 +870,12 @@ function relayout(animate = true) {
   applyLayout(layout, animate);
 }
 
+let motion = null; // the layout that is being applied: { view }, the view as the page has left it
+
+/** Moves the nodes to the places of a layout and shows the whole graph. What the user does meanwhile
+ * comes later, so a node that is dragged stays there, and so does a view that is moved or zoomed. */
 function applyLayout(pairs, animate = true) {
+  motion = null;
   const scale = 300 * Math.max(1, Math.sqrt(pairs.length / 30));
   const target = new Map(pairs.map(([id, [x, y]]) => [id, { x: x * scale, y: y * scale }]));
   if (!animate) {
@@ -852,20 +884,27 @@ function applyLayout(pairs, animate = true) {
     fit();
     return;
   }
-  const start = new Map([...target.keys()].map((id) => [id, { ...(S.positions.get(id) ?? target.get(id)) }]));
-  const t0 = performance.now();
   const { positions } = S;
+  const start = new Map(positions);
+  const last = new Map(positions); // where the steps have put the nodes
+  const t0 = performance.now();
+  const mine = { view: S.transform };
+  motion = mine;
   const step = (now) => {
-    if (S.positions !== positions) return; // another graph has taken the place of this one
+    if (motion !== mine || S.positions !== positions) return; // another layout or another graph has come
     const t = Math.min(1, (now - t0) / 500);
     const ease = t * (2 - t);
     for (const [id, p] of target) {
-      const s = start.get(id);
-      S.positions.set(id, { x: s.x + (p.x - s.x) * ease, y: s.y + (p.y - s.y) * ease });
+      if (positions.get(id) !== last.get(id)) continue;
+      const s = start.get(id) ?? p;
+      const place = { x: s.x + (p.x - s.x) * ease, y: s.y + (p.y - s.y) * ease };
+      positions.set(id, place);
+      last.set(id, place);
     }
     render();
-    if (t < 1) requestAnimationFrame(step);
-    else fit();
+    if (t < 1) return requestAnimationFrame(step);
+    if (S.transform === mine.view) fit();
+    motion = null;
   };
   requestAnimationFrame(step);
 }
@@ -919,8 +958,7 @@ function render() {
   const rec = viewed();
   if (!rec) return;
   const m = model();
-  // Marks computed on another version (before a checkout, a scrub or a commit) are not drawn.
-  const marks = S.marks.version === rec.version ? S.marks : emptyMarks(rec.version);
+  const marks = marksOn(rec.version);
   const values = marks.values;
   // Exact extremes for the legend; approximate numbers only place values on the color and radius
   // scale (distinct 64-bit values may share a color, never a label).
@@ -972,7 +1010,7 @@ function render() {
     const classes = ["edge"];
     if (e.state) classes.push(e.state);
     if (onPath.has(key)) classes.push("path");
-    if (marks.edges.has(key)) classes.push("marked");
+    if (marks.edges.has(key) || marks.links.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
     const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);
     const group = marks.edgeGroups.get(key);
@@ -984,13 +1022,23 @@ function render() {
     if (e.state === "staged") line.setAttribute("stroke-dasharray", "5 4");
     // A line is too thin to point at.
     const hit = svg("path", { class: "hit" }, g);
-    const extra = marks.edgeLabels.get(key);
-    const text = showWeights || extra !== undefined ? svg("text", {}, g) : null;
-    if (text) text.textContent = extra !== undefined ? `${e.label} · ${extra}` : e.label;
+    const extra = marks.edgeLabels.get(key) ?? marks.links.get(key);
+    const text = showWeights || extra ? svg("text", {}, g) : null;
+    if (text) text.textContent = extra ? `${e.label} · ${extra}` : e.label;
     const title = svg("title", {}, g);
     title.textContent = `${fieldText(e.u)} ${m.directed ? "→" : "–"} ${fieldText(e.v)}: ${e.label}${Object.keys(e.attrs ?? {}).length ? `\n${formatValue(e.attrs)}` : ""}`;
     const twin = m.directed && e.u !== e.v && m.edges.has(edgeKey(e.v, e.u, true));
     elements.edges.push({ e, lines: [line, hit], text, ends, twin, around: e.u === e.v ? around.get(e.u) : null });
+  }
+  const links = [...marks.links].map(([key, label]) => [...JSON.parse(key), key, label]).filter(([u, v, key]) => !m.edges.has(key) && u !== v && m.nodes.has(u) && m.nodes.has(v));
+  for (const [u, v, key, label] of links) {
+    const g = svg("g", { class: "link", "data-link": key }, edgeLayer);
+    const line = svg("path", { class: "line" }, g);
+    if (m.directed) line.setAttribute("marker-end", "url(#arrow)");
+    const text = label ? svg("text", {}, g) : null;
+    if (text) text.textContent = label;
+    // It bends like one of two opposite edges, or it would run along the edges and nodes between its ends.
+    elements.edges.push({ e: { u, v }, lines: [line], text, ends: { end: m.directed }, twin: true, around: null });
   }
   for (const n of m.nodes.values()) {
     const classes = ["node"];
@@ -1022,7 +1070,7 @@ function render() {
   }
   updatePositions();
   if (focused) elements.nodes.get(S.cursor)?.g.focus({ preventScroll: true });
-  renderLegend(marks, least, most);
+  renderLegend(marks, least, most, links.length > 0);
 }
 
 function updatePositions() {
@@ -1043,7 +1091,7 @@ function updatePositions() {
   }
 }
 
-function renderLegend(marks, least, most) {
+function renderLegend(marks, least, most, dotted) {
   const box = $("legend");
   const items = [];
   if (S.compare) {
@@ -1057,6 +1105,7 @@ function renderLegend(marks, least, most) {
     items.push(h("span", {}, marks.label), ...marks.parts.map((part, i) => h("span", {}, h("i", { style: `background:${PALETTE[i % PALETTE.length]}` }), part)));
     if (marks.edgeGroups.size && marks.edgeGroups.size < marks.edges.size) items.push(h("span", {}, h("i", { style: "background:var(--mark)" }), "several"));
   }
+  if (dotted) items.push(h("span", {}, h("i", { class: "dotted" }), "no edge of the graph"));
   if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
   if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
   box.replaceChildren(...items);
@@ -1064,23 +1113,22 @@ function renderLegend(marks, least, most) {
 
 function fit() {
   const canvas = $("canvas");
-  const ids = [...elements.nodes.keys()];
-  if (!ids.length) {
+  const places = [...elements.nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
+  if (!places.length) {
     S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
     render();
     return;
   }
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const id of ids) {
-    const p = S.positions.get(id);
-    if (!p) continue;
+  for (const p of places) {
     minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
   }
   const w = canvas.clientWidth || 800;
   const hgt = canvas.clientHeight || 600;
-  const pad = 60;
+  const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
   S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
+  if (motion) motion.view = S.transform;
   render();
 }
 
@@ -1217,6 +1265,7 @@ function setSelection(selected) {
   const edge = $("form-edge");
   const attr = $("form-attr");
   if (a !== undefined) {
+    unfill(); // one node has no second end, which an edge selected before had
     fill(node, "node", a);
     fill(edge, "u", a);
     fill(attr, "node", a);
@@ -1342,6 +1391,70 @@ function setupPickers() {
   second.addEventListener("change", choose);
 }
 
+// ---------------------------------------------------------------- answers
+
+/** What the fields of a tool ask for at the moment. */
+function question(tool) {
+  if (tool === "algorithm") return `${$("algorithm").value} ${$("algorithm-args").value.trim() || "{}"}`;
+  const params = $("query-params").value.trim();
+  return $("query-text").value.trim() + (/^(\{\s*\})?$/.test(params) ? "" : ` with ${params}`);
+}
+
+/** Takes back all that the last run of a tool has left: the answer or the error, the time, the marks
+ * and a graph that the panel offered. Nothing of it may be taken for a part of the next one. */
+function forget(tool) {
+  delete S.answers[tool];
+  $(`${tool}-result`).replaceChildren();
+  showError(`${tool}-error`, null);
+  if (S.marks.by === tool) S.marks = emptyMarks(S.marks.version);
+  if (tool === "algorithm") {
+    $("algorithm-time").textContent = "";
+    S.resultDerived = null;
+    collectDerived(S.view?.derived?.snapshot ?? null);
+  }
+}
+
+/** Shows what a tool has found out about a version, in its panel and on the canvas. */
+function answer(tool, rec, marks, children) {
+  S.answers[tool] = { version: rec.version, question: question(tool) };
+  S.marks = { ...marks, by: tool };
+  $(`${tool}-result`).replaceChildren(...children);
+  labelAnswer(tool);
+  render();
+}
+
+/** Shows why a tool has no answer. */
+function fail(tool, rec, e) {
+  S.answers[tool] = { version: rec.version, question: question(tool), failed: true };
+  showError(`${tool}-error`, e);
+  render();
+}
+
+/** Says what the answer of a tool is about if that is not what its fields ask for, or not the version
+ * that is viewed. An error about another version is of no use any more. */
+function labelAnswer(tool) {
+  const rec = viewed();
+  if (S.answers[tool]?.failed && S.answers[tool].version !== rec.version) forget(tool);
+  const given = S.answers[tool]?.failed ? undefined : S.answers[tool];
+  const elsewhere = given !== undefined && given.version !== rec.version;
+  const other = given !== undefined && given.question !== question(tool);
+  const panel = $(`${tool}-result`);
+  panel.classList.toggle("stale", elsewhere);
+  panel.querySelector(":scope > .pg-stale-note")?.remove();
+  if (elsewhere || other) {
+    panel.prepend(h("p", { class: "pg-stale-note" },
+      other ? ["This is the answer to ", h("code", {}, truncate(given.question, 300)), ". "] : [],
+      elsewhere ? `Computed on v${given.version}; the canvas shows v${rec.version}, so its marks are hidden.` : []));
+  }
+  if (tool === "algorithm") $("algorithm-time").hidden = elsewhere || other;
+}
+
+/** The page has filled in the fields of a tool anew: an error was about what they held before. */
+function askAnew(tool) {
+  if (S.answers[tool]?.failed) forget(tool);
+  labelAnswer(tool);
+}
+
 // ---------------------------------------------------------------- queries
 
 const QUERIES = [
@@ -1354,17 +1467,11 @@ const QUERIES = [
 ];
 
 function runQuery() {
-  showError("query-error", null);
+  forget("query");
   const rec = viewed();
-  let params;
-  try {
-    params = jsonInput($("query-params").value, "Parameters") ?? {};
-  } catch (e) {
-    showError("query-error", e);
-    return;
-  }
   const text = $("query-text").value;
   try {
+    const params = jsonInput($("query-params").value, "Parameters") ?? {};
     const t0 = performance.now();
     const result = cg.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
     const ms = performance.now() - t0;
@@ -1378,19 +1485,14 @@ function runQuery() {
       }
     }
     marks.label = `query: ${result.rows.length} row(s)`;
-    S.marks = marks;
-    render();
-    const panel = $("query-result");
-    panel.dataset.version = rec.version;
-    panel.classList.remove("stale");
     const shown = result.rows.slice(0, 500);
-    panel.replaceChildren(
+    answer("query", rec, marks, [
       h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
         h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),
-    );
+    ]);
   } catch (e) {
-    showError("query-error", e);
+    fail("query", rec, e);
     if (e instanceof ChronographError && Number.isInteger(e.details.position)) {
       const area = $("query-text");
       area.focus();
@@ -1401,66 +1503,62 @@ function runQuery() {
 
 // ---------------------------------------------------------------- algorithms
 
-/** Fills in the arguments that the page proposes for the chosen algorithm: from the selected nodes,
- * as far as the viewed version has them. */
-function proposeArguments() {
+/** The arguments as the page has filled them in last. */
+let proposed = null;
+
+/** Fills in the arguments that the page proposes for the chosen algorithm. They name the selected nodes,
+ * unless the viewed version lacks one of them. "Use selection" (`asked`) takes those nodes in any case,
+ * and also for arguments that can be left out: the engine says what it cannot find. */
+function proposeArguments(asked) {
   const rec = viewed();
+  const name = $("algorithm").value;
   const ids = content(rec).nodes.map((n) => n.id);
-  const selected = S.selected.filter((id) => ids.includes(id));
-  $("algorithm-args").value = formatValue(template($("algorithm").value, { ids, selected, snapshot: rec.snapshot }));
+  const selected = asked || S.selected.every((id) => ids.includes(id)) ? S.selected : [];
+  proposed = formatValue(template(name, { ids, selected, snapshot: rec.snapshot, optional: asked }));
+  $("algorithm-args").value = proposed;
+  askAnew("algorithm");
+  if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
+  else if (asked && selected.length === 0) setStatus("No node is selected, so the arguments are what the page proposes.");
 }
 
 function runAlgorithm() {
-  showError("algorithm-error", null);
+  forget("algorithm");
   const rec = viewed();
   const name = $("algorithm").value;
-  let args;
   try {
-    args = jsonInput($("algorithm-args").value, "Arguments") ?? {};
-  } catch (e) {
-    showError("algorithm-error", e);
-    return;
-  }
-  try {
+    const args = jsonInput($("algorithm-args").value, "Arguments") ?? {};
     const t0 = performance.now();
     const result = cg.run(rec.snapshot, name, args);
-    const ms = performance.now() - t0;
-    $("algorithm-time").textContent = `${ms.toFixed(1)} ms`;
-    const out = [];
-    const derived = result && typeof result === "object" && "digest" in result && "snapshot" in result;
-    // The panel now shows this result: a derived graph it showed before can be released (unless
-    // it is viewed or kept as a branch), and a new one belongs to the panel until the next run.
-    S.resultDerived = derived ? result.snapshot : null;
-    collectDerived(S.view?.derived?.snapshot ?? null);
-    if (derived) {
+    $("algorithm-time").textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+    if (result && typeof result === "object" && "digest" in result && "snapshot" in result) {
+      // The new graph belongs to the panel until its next run (see forget).
       S.derived.add(result.snapshot);
+      S.resultDerived = result.snapshot;
       const view = () => {
         if (!S.derived.has(result.snapshot) && !S.byHandle.has(result.snapshot)) {
           return setStatus("That graph was released; run the algorithm again to view it.", true);
         }
         viewDerived(result, name);
-        relayout(false);
       };
-      out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
-        h("button", { type: "button", class: "primary", onclick: view }, "View it"));
-    } else {
-      const ids = new Set(content(rec).nodes.map((n) => n.id));
-      S.marks = visualize(name, result, args, { ids, directed: rec.directed, version: rec.version });
-      render();
-      if (S.marks.layout) applyLayout(S.marks.layout);
-      const values = nodeValues(result, ids);
-      if (values) {
-        const pairs = [...values].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
-        out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
-      }
-      out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
+      answer("algorithm", rec, emptyMarks(rec.version), [
+        h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
+        h("button", { type: "button", class: "primary", onclick: view }, "View it"),
+      ]);
+      return;
     }
-    const panel = $("algorithm-result");
-    panel.dataset.version = rec.version;
-    panel.classList.remove("stale");
-    panel.replaceChildren(...out);
+    const ids = new Set(content(rec).nodes.map((n) => n.id));
+    const marks = visualize(name, result, args, { ids, directed: rec.directed, version: rec.version });
+    const out = [];
+    const values = nodeValues(result, ids);
+    if (values) {
+      const pairs = [...values].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
+      out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
+    }
+    out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
+    answer("algorithm", rec, marks, out);
+    if (marks.layout) applyLayout(marks.layout);
   } catch (e) {
-    showError("algorithm-error", e);
+    fail("algorithm", rec, e);
   }
 }
 
@@ -1473,12 +1571,6 @@ function logIndex(label, info) {
     s.reason ? h("div", { class: "stats" }, `reason: ${s.reason}`) : null,
     h("div", { class: "stats" }, counters || "no work counters"),
     info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${info.error_bound.toExponential(2)}`) : null));
-}
-
-function indexOverlay() {
-  if (!S.index) return;
-  S.marks = indexMarks();
-  render();
 }
 
 /** What the live index maintains, in words. */
@@ -1495,7 +1587,6 @@ function renderIndexState() {
 function indexMarks() {
   const data = cg.call("index_read", { index: S.index.index });
   const marks = emptyMarks(S.index.version);
-  marks.ofIndex = true;
   if (S.index.kind === "shortest_paths") {
     const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
     marks.values = new Map(data.distances);
@@ -1543,22 +1634,26 @@ function buildIndex() {
   }
   dropIndex();
   S.index = { ...info, kind, source, branch: S.branch };
-  if (kind === "shortest_paths") $("index-source").value = fieldText(source);
+  S.index.marks = indexMarks();
+  S.marks = emptyMarks(); // the index is newer than the last run
+  // An empty field stays empty: it stands for the node that is selected when the next index is built.
+  if (kind === "shortest_paths" && $("index-source").value !== "") $("index-source").value = fieldText(source);
   logIndex(`${indexName(S.index)}, built on “${rec.message}”`, info);
   renderIndexState();
   viewVersion(rec.version);
-  indexOverlay();
   setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
 }
 
 /** Moves the live index to `rec`, a new head of its branch. Returns what the status line has to add:
  * an index that cannot follow (its source node was removed, for example) stops. */
 function advanceIndex(rec) {
+  showError("index-error", null); // that was about the head before
   if (!S.index || S.index.branch !== S.branch) return "";
   try {
     const info = cg.call("index_at", { index: S.index.index, snapshot: rec.snapshot });
     cg.release([], [S.index.index]);
     S.index = { ...S.index, ...info };
+    S.index.marks = indexMarks();
     logIndex(rec.message || "(no message)", info);
     return "";
   } catch (e) {
@@ -1575,7 +1670,6 @@ function advanceIndex(rec) {
 function dropIndex() {
   if (S.index) cg.release([], [S.index.index]);
   S.index = null;
-  if (S.marks.ofIndex) S.marks = emptyMarks();
   renderIndexState();
 }
 
@@ -1611,7 +1705,7 @@ async function importFile(file) {
   if (opening !== request) return;
   opening = null;
   if (failure) return setStatus(`Cannot read ${file.name}: ${failure.name}: ${failure.message}. The previous graph is unchanged.`, true);
-  if (request.changed) return setStatus(`${file.name} was not opened, because this graph changed while it was being read. Open it again to replace this graph.`, true);
+  if (request.changed) return setStatus(`${file.name} was not opened, because you went on with this graph while it was being read. Open it again to replace this graph.`, true);
   try {
     let binary = "";
     for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -1759,9 +1853,7 @@ function setup(version) {
   $("export").addEventListener("click", download);
   $("import").addEventListener("change", (event) => { const f = event.target.files?.[0]; if (f) importFile(f); event.target.value = ""; });
   $("branch").addEventListener("change", (event) => {
-    S.branch = event.target.value;
-    viewVersion(S.branches.get(S.branch));
-    renderBranches();
+    checkout(event.target.value);
     if (misfits()) setStatus(misfits().trim(), true);
   });
   $("form-branch").addEventListener("submit", (event) => { event.preventDefault(); newBranch(); });
@@ -1776,13 +1868,20 @@ function setup(version) {
   $("zoom-in").addEventListener("click", () => zoom(1.25));
   $("zoom-out").addEventListener("click", () => zoom(0.8));
   $("fit").addEventListener("click", fit);
-  $("clear-highlight").addEventListener("click", () => { S.marks = emptyMarks(); S.compare = null; S.selected = []; refreshView(); });
+  $("clear-highlight").addEventListener("click", () => {
+    S.marks = emptyMarks();
+    if (S.index) S.index.marks = null; // it draws again when it has followed the next commit
+    S.compare = null;
+    S.selected = [];
+    refreshView();
+  });
   $("show-weights").addEventListener("change", render);
   $("show-labels").addEventListener("change", render);
   $("query-examples").replaceChildren(...QUERIES.map(([title], i) => h("option", { value: i }, title)));
   const setQuery = (i) => { $("query-text").value = QUERIES[i][1]; $("query-params").value = QUERIES[i][2]; };
-  $("query-examples").addEventListener("change", (event) => setQuery(Number(event.target.value)));
+  $("query-examples").addEventListener("change", (event) => { setQuery(Number(event.target.value)); askAnew("query"); });
   setQuery(0);
+  for (const id of ["query-text", "query-params", "algorithm-args"]) $(id).addEventListener("input", () => labelAnswer(id.split("-")[0]));
   $("run-query").addEventListener("click", runQuery);
   const algorithms = $("algorithm");
   const rest = version.algorithms.filter((a) => !FEATURED.includes(a)).sort();
@@ -1790,10 +1889,10 @@ function setup(version) {
     h("optgroup", { label: "Featured" }, FEATURED.filter((a) => version.algorithms.includes(a)).map((a) => h("option", { value: a }, a))),
     h("optgroup", { label: `All ${version.algorithms.length} algorithms` }, rest.map((a) => h("option", { value: a }, a))),
   );
-  algorithms.addEventListener("change", proposeArguments);
-  $("fill-args").addEventListener("click", proposeArguments);
+  algorithms.addEventListener("change", () => proposeArguments(false));
+  $("fill-args").addEventListener("click", () => proposeArguments(true));
   $("run-algorithm").addEventListener("click", runAlgorithm);
-  $("index-kind").addEventListener("change", showIndexFields);
+  $("index-kind").addEventListener("change", () => { showIndexFields(); showError("index-error", null); });
   showIndexFields(); // a browser may restore the choice when the page is loaded again
   $("build-index").addEventListener("click", buildIndex);
   $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
@@ -1815,7 +1914,7 @@ async function main() {
     engine.classList.add("ready");
     setup(version);
     loadSample("rail");
-    proposeArguments();
+    proposeArguments(false);
     window.chronograph = cg; // for exploration from the developer console
   } catch (e) {
     engine.textContent = `engine failed to load: ${e.message}`;

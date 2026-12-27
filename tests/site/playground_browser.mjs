@@ -276,6 +276,345 @@ async function staging({ evaluate, check }, { engine, saved }) {
   check("staging, unstaging, commits, reverts, merges and checkouts in any order agree with the engine", !wrong && ["add", "remove", "weight", "set", "unset", "attrs", "unstage", "commit", "refusal", "revert", "merge", "conflict", "checkout", "marked"].every((kind) => counts[kind] >= 3), JSON.stringify(wrong ?? counts));
 }
 
+/** While a file is read the user goes on with the graph at hand: whatever they do to it, to its
+ * branches or to the staged edits is work that the file must not replace. Looking around is not. */
+async function goingOn({ evaluate, check }) {
+  const during = (before, does) => evaluate(`(async () => {
+    act.sample("rail");
+    ${before}
+    const staged = () => all("#pending li").map((e) => e.firstChild.textContent).join();
+    const file = act.slow("late.cgs");
+    ${does}
+    const [title, pending] = [$("#view-title").textContent, staged()];
+    await file.finish();
+    return [$("#status").textContent.replace(/^late\\.cgs was not opened.*$/, "kept").replace(/^Opened late\\.cgs.*$/, "opened"), $("#view-title").textContent === title && staged() === pending, staged()];
+  })()`);
+  const two = `for (const node of ["one", "two"]) act.submit("#form-node", "add", { node, attrs: "" });`;
+  const wrong = `act.submit("#form-node", "remove", { node: "nowhere" });`;
+  for (const [what, before, does, left] of [
+    ["one of two staged edits is unstaged", two, `$("#pending button").click();`, "+ node two"],
+    ["all of them are discarded", two, `$("#form-commit [name=discard]").click();`, ""],
+    ["a commit is refused", wrong, `act.commit();`, "− node nowhere"],
+    ["an edit is refused", `act.sample("timetable"); ${two}`, `act.submit("#form-edge", "remove", { u: "Tokyo", v: "Osaka", key: "ship" });`, "+ node one,+ node two"],
+    ["a branch is made", two, `act.submit("#form-branch", "", { name: "side" });`, "+ node one,+ node two"],
+    ["a branch is merged", "", `$("#merge").click();`, ""],
+    ["a commit is reverted", "", `$("#revert").click();`, ""],
+  ]) {
+    const got = await during(before, does);
+    check(`a file being read replaces nothing after ${what}`, same(got, ["kept", true, left]), JSON.stringify(got));
+  }
+  const looked = await during(two, `act.query("MATCH (n) RETURN n"); $("#run-algorithm").click(); $("#build-index").click(); $("#relayout").click(); $("#branch").value = "maglev"; $("#branch").dispatchEvent(new Event("change")); all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click")); $("#form-commit [name=discard]").focus();`);
+  const idle = await during("", `$("#form-commit [name=discard]").click();`);
+  check("but it is opened after a look around, or if there was nothing to discard", same([looked, idle], [["opened", false, ""], ["opened", false, ""]]), JSON.stringify([looked, idle]));
+}
+
+/** New nodes appear where the user looks, however small the canvas is and whatever it showed before. */
+async function places({ evaluate, check, emulate, mouse }) {
+  /** What is drawn: how many dots are inside the canvas, the boxes of the dots and of the names, the view. */
+  const look = () => evaluate(`(() => {
+    const c = $("#canvas").getBoundingClientRect();
+    const box = (e) => { const b = e.getBoundingClientRect(); return [b.left - c.left, b.top - c.top, b.right - c.left, b.bottom - c.top].map(Math.round); };
+    const nodes = all("#world .node");
+    const dots = nodes.map((n) => box(n.querySelector(".dot")));
+    return { nodes: nodes.length, inside: dots.filter(([l, t, r, b]) => l >= 0 && t >= 0 && r <= c.width && b <= c.height).length, dots, names: nodes.map((n) => box(n.querySelector("text"))), size: [c.width, c.height].map(Math.round), view: $("#world").getAttribute("transform") };
+  })()`);
+  const add = (node) => evaluate(`act.submit("#form-node", "add", { node: "${node}", attrs: "" })`);
+  const shows = ({ nodes, inside }, n) => nodes === n && inside === n;
+  await emulate({ size: [320, 480] });
+  for (const [label, before] of [["on an empty canvas", ""], ["after a graph that was zoomed in", `act.sample("rail"); for (let i = 0; i < 6; i++) $("#zoom-in").click();`]]) {
+    await evaluate(before);
+    await evaluate(`act.sample("empty")`);
+    await add("only");
+    const staged = await look();
+    await evaluate("act.commit()");
+    const committed = await look();
+    check(`the first node is visible at once and stays where it is, ${label}`, shows(staged, 1) && same(staged, committed), JSON.stringify([staged, committed]));
+  }
+  for (const node of ["two", "three", "four", "five"]) await add(node);
+  const five = await look();
+  const apart = ([a, b, c, d], [e, f, g, i]) => c <= e || g <= a || d <= f || i <= b;
+  const boxes = [...five.dots, ...five.names];
+  check("the next ones are beside it, none on another or on its name", shows(five, 5) && boxes.every((b, i) => boxes.every((c, j) => i === j || apart(b, c))), JSON.stringify(five));
+
+  await emulate({ size: [1440, 900] });
+  await evaluate(`act.sample("rail"); for (let i = 0; i < 4; i++) $("#zoom-in").click()`);
+  const zoomed = await look();
+  await add("new");
+  const beside = await look();
+  check("a new node does not take the user's view away", zoomed.inside < zoomed.nodes && beside.view === zoomed.view && beside.inside === zoomed.inside + 1, JSON.stringify([zoomed.view, beside.view, zoomed.inside, beside.inside]));
+  const [x, y] = await evaluate(`(() => { const c = $("#canvas").getBoundingClientRect(); return [c.left + 25, c.top + 25]; })()`);
+  await mouse("mousePressed", x, y, { clickCount: 1 });
+  await mouse("mouseReleased", x, y, { clickCount: 1 });
+  await mouse("mousePressed", x, y, { clickCount: 2 });
+  await mouse("mouseReleased", x, y, { clickCount: 2 });
+  const clicked = await look();
+  const [l, t, r, b] = clicked.dots.at(-1);
+  check("a double-click puts one where it was", clicked.nodes === beside.nodes + 1 && clicked.view === beside.view && Math.hypot((l + r) / 2 - 25, (t + b) / 2 - 25) < 3, JSON.stringify([clicked.dots.at(-1), clicked.view]));
+
+  // A graph that an algorithm builds has places and a view of its own.
+  const press = (text) => evaluate(`all("#algorithm-result button, #banner button").find((b) => b.textContent === "${text}").click()`);
+  const derive = async () => {
+    await evaluate(`$("#algorithm").value = "subgraph"; $("#algorithm-args").value = '{"nodes": ["0", "1", "2"]}'; $("#run-algorithm").click()`);
+    await press("View it");
+  };
+  await evaluate(`act.sample("scalefree")`);
+  const home = await look();
+  await derive();
+  const derived = await look();
+  await press("Back to branch head");
+  const back = await look();
+  check("the graph is where it was after a look at one that is derived from it", shows(home, 80) && shows(derived, 3) && same(home, back), JSON.stringify([derived.view, home.view, back.view, back.inside]));
+  await derive();
+  await add("staged");
+  await press("Back to branch head");
+  const staged = await look();
+  check("so is a node that was staged meanwhile, in the middle", shows(staged, 81) && same(staged.dots.slice(0, 80), home.dots), JSON.stringify([staged.view, staged.dots.at(-1)]));
+  await evaluate(`$("#form-commit [name=discard]").click()`);
+  await derive();
+  await press("Start a branch from it");
+  check("a branch that starts from the derived graph looks like it", same(await look(), derived), JSON.stringify([derived, await look()]));
+
+  // A layout moves the nodes for half a second. What happens meanwhile comes later.
+  await evaluate(`act.sample("rail")`);
+  const moving = await evaluate(`(async () => {
+    const canvas = $("#canvas");
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const node = (id) => all("#canvas .node").find((n) => n.dataset.id === id);
+    const where = () => all("#canvas .node").map((n) => n.getAttribute("transform").replace(/\\d+\\.\\d+/g, (x) => Math.round(x)));
+    const view = () => $("#world").getAttribute("transform");
+    const settled = async () => {
+      for (let before, now = ""; before !== now; now = JSON.stringify([where(), view()])) {
+        before = now;
+        for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+        await wait(50);
+      }
+    };
+    const circle = async () => { $("#algorithm").value = "circular_layout"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); };
+    await circle(); await settled();
+    const round = where();
+    $("#relayout").click(); await settled();
+    const calm = [where(), view()];
+    await circle(); $("#relayout").click(); await settled();
+    const last = [where(), view()];
+
+    await circle(); await settled();
+    $("#relayout").click(); await wait(150);
+    canvas.setPointerCapture = () => {}; // which there is only for a real pointer
+    const dot = node("Tokyo").querySelector(".dot").getBoundingClientRect();
+    const fire = (type, on, d) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, clientX: dot.left + d, clientY: dot.top + d }));
+    fire("pointerdown", node("Tokyo").querySelector(".dot"), 0); fire("pointermove", canvas, 70); fire("pointerup", canvas, 70);
+    delete canvas.setPointerCapture;
+    const dropped = node("Tokyo").getAttribute("transform");
+    await settled();
+    const dragged = [node("Tokyo").getAttribute("transform") === dropped, where().filter((p, i) => p !== calm[0][i]).length];
+
+    await circle(); await settled();
+    $("#relayout").click(); await wait(150);
+    $("#zoom-in").click();
+    const zoomed = view();
+    await settled();
+    return { moved: round.filter((p, i) => p !== calm[0][i]).length, last: JSON.stringify(last) === JSON.stringify(calm), dragged, zoomed: view() === zoomed, there: where().filter((p, i) => p !== calm[0][i]).length };
+  })()`);
+  check("a node that is dragged and a view that is zoomed while a layout moves the nodes stay, and the last of two layouts wins", moving.moved > 20 && moving.last && same(moving.dragged, [true, 1]) && moving.zoomed && moving.there === 0, JSON.stringify(moving));
+  for (const size of [[320, 256], [320, 180], [341, 160]]) {
+    await emulate({ size });
+    await evaluate(`act.sample("rail")`);
+    const low = await look();
+    const extent = (i) => Math.max(...low.dots.map((d) => d[i + 2])) - Math.min(...low.dots.map((d) => d[i]));
+    check(`the graph fills a canvas of ${low.size.join(" by ")} pixels, and is not mirrored`, shows(low, 26) && extent(1) > low.size[1] / 3 && / scale\(0\.\d+\)/.test(low.view), JSON.stringify([low.view, extent(0), extent(1)]));
+  }
+  await emulate({});
+}
+
+/** "Use selection" asks about the nodes that are selected, and about no others without a word. */
+async function useSelection({ evaluate, check, key }) {
+  await evaluate(`act.open("loop.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat([["a", "a"], ["a", "b"], ["b", "a"], ["b", "c"]].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
+  await evaluate(`act.use = (name) => { $("#algorithm").value = name; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true })); const proposed = $("#algorithm-args").value; $("#fill-args").click(); const { value } = $("#algorithm-args"); $("#run-algorithm").click(); return [proposed, value, $("#algorithm-result").innerText, $("#algorithm-error").textContent, $("#status").textContent]; }`);
+  const focus = () => evaluate(`all("#canvas .node").find((n) => n.dataset.id === "a").focus()`);
+  await focus();
+  await key("Enter");
+  const lone = await evaluate(`act.use("shortest_path").slice(1, 4)`);
+  await focus();
+  await key("Enter", { shift: true });
+  const heading = await evaluate(`$("#inspector h3").textContent`);
+  const loop = await evaluate(`act.use("shortest_path").slice(1, 4)`);
+  check("a loop is selected as both ends of a path, one node as its start", heading === "Edge a → a" && same(lone, ['{"source": "a", "target": "c"}', '["a", "b", "c"]', ""]) && same(loop, ['{"source": "a", "target": "a"}', '["a"]', ""]), JSON.stringify([heading, lone, loop]));
+  const flow = await evaluate(`act.use("maximum_flow_value")`);
+  check("where two different nodes are needed the page says that it proposes one", same(flow.slice(1), ['{"source": "a", "sink": "c"}', "1", "", "maximum_flow_value needs two different nodes, so the page proposes the second one."]), JSON.stringify(flow));
+  const pick = (a, b) => evaluate(`(() => { $("#inspect-node").value = ${JSON.stringify(a)}; $("#inspect-second").value = ${JSON.stringify(b)}; $("#inspect-node").dispatchEvent(new Event("change")); })()`);
+  await pick("b", "a");
+  const cut = await evaluate(`act.use("minimum_edge_cut").slice(0, 3)`);
+  check("arguments that can be left out are filled in as well when the user asks for it", same(cut, ["{}", '{"s": "b", "t": "a"}', '[["b", "a"]]']), JSON.stringify(cut));
+  // The selection stays when a version is viewed that lacks one of its nodes.
+  await evaluate(`act.submit("#form-node", "add", { node: "new", attrs: "" }); act.commit()`);
+  await pick("new", "a");
+  await evaluate(`all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click"))`);
+  const [proposed, taken, , missing] = await evaluate(`act.use("shortest_path")`);
+  check("a selected node that the version lacks is not replaced by another", same([proposed, taken, missing], ['{"source": "a", "target": "c"}', '{"source": "new", "target": "a"}', 'NodeNotFoundError: node "new" not found']), JSON.stringify([proposed, taken, missing]));
+  await evaluate(`$("#clear-highlight").click()`);
+  const none = await evaluate(`act.use("shortest_path")`);
+  check("without a selection the page says whose arguments they are", none[1] === '{"source": "a", "target": "c"}' && none[4] === "No node is selected, so the arguments are what the page proposes.", JSON.stringify(none));
+}
+
+/** Marks belong to a run or to the live index, and to one version. What is cleared stays away. */
+async function marks({ evaluate, check }) {
+  await evaluate(`act.sample("rail"); $("#tab-index").click()`);
+  await evaluate(`act.marks = () => [$("#legend").textContent.replace(/(\\(index\\)|^shortest_path).*/, "$1"), all("#canvas .edge.marked, #canvas .edge.path, #canvas .node .value").length > 0]`);
+  await evaluate(`act.look = (which) => { const rows = all("#graph-log .commit"); const row = which === "head" ? rows.find((r) => r.getAttribute("aria-label").includes("head of main")) : rows.at(-1); row.dispatchEvent(new MouseEvent("click")); }`);
+  const nothing = ["Marks from queries, algorithms, diffs and indexes appear here.", false];
+  const ofIndex = ["distance from Tokyo (index)", true];
+  const cleared = await evaluate(`(() => {
+    $("#index-source").value = "Tokyo"; $("#build-index").click();
+    const steps = [act.marks()];
+    $("#clear-highlight").click();
+    steps.push(act.marks());
+    act.look("oldest"); act.look("head");
+    steps.push(act.marks());
+    act.submit("#form-node", "add", { node: "Haneda", attrs: "" });
+    steps.push(act.marks()[1], act.handles().indexes, $("#index-state").textContent.replace(/, at .*/, ""));
+    act.commit();
+    steps.push(act.marks(), $("#index-log").children.length);
+    return steps;
+  })()`);
+  check("marks of the live index that are cleared stay away until it follows a commit", same(cleared, [ofIndex, nothing, nothing, false, 1, "Following “main”: shortest paths from Tokyo", ofIndex, 2]), JSON.stringify(cleared));
+  const both = await evaluate(`(() => {
+    const steps = [];
+    act.look("oldest");
+    $("#algorithm").value = "shortest_path"; $("#algorithm-args").value = '{"source": "Tokyo", "target": "Nagoya"}'; $("#run-algorithm").click();
+    steps.push(act.marks());
+    act.look("head"); steps.push(act.marks());
+    act.look("oldest"); steps.push(act.marks());
+    $("#clear-highlight").click(); steps.push(act.marks());
+    act.look("head"); steps.push(act.marks());
+    $("#drop-index").click();
+    return steps;
+  })()`);
+  check("a look at the version of the index leaves the marks of a run on another one alone", same(both, [["shortest_path", true], ofIndex, ["shortest_path", true], nothing, nothing]), JSON.stringify(both));
+  const layout = await evaluate(`(async () => { $("#algorithm").value = "circular_layout"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); const says = $("#legend").textContent; await new Promise((r) => setTimeout(r, 700)); $("#relayout").click(); await new Promise((r) => setTimeout(r, 700)); return [says, $("#legend").textContent]; })()`);
+  check("the legend names a layout only as long as the canvas has it", same(layout, ["circular_layout applied to the canvas", nothing[0]]), JSON.stringify(layout));
+  await evaluate(`$("#tab-edit").click()`);
+}
+
+/** What the panels show belongs to the last run, to what the fields ask for and to the graph at hand,
+ * or it says what it belongs to. */
+async function answers({ evaluate, check }) {
+  await evaluate(`act.path = () => act.open("path.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat([["a", "b"], ["b", "c"]].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
+  await evaluate(`act.shown = (tool) => {
+    const [panel, error, time] = ["result", "error", "time"].map((part) => $("#" + tool + "-" + part));
+    const text = (e) => (e && !e.hidden ? e.textContent : "").replace(/[\\d.]+ ms/, "N ms");
+    const note = panel.querySelector(".pg-stale-note")?.textContent ?? "";
+    return { result: panel.textContent.slice(note.length).replace(/[\\d.]+ ms/, "N ms"), note, error: text(error).split(":")[0], time: text(time), marks: all("#canvas .marked, #canvas .path").length };
+  }`);
+  await evaluate(`act.write = (id, text) => { $(id).value = text; $(id).dispatchEvent(new Event("input", { bubbles: true })); }`);
+  await evaluate(`act.ask = (query, params = "{}") => { act.write("#query-text", query); act.write("#query-params", params); $("#run-query").click(); return act.shown("query"); }`);
+  await evaluate(`act.run = (name, args) => { if ($("#algorithm").value !== name) { $("#algorithm").value = name; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true })); } if (args) act.write("#algorithm-args", args); $("#run-algorithm").click(); return act.shown("algorithm"); }`);
+  const nothing = { result: "", note: "", error: "", time: "", marks: 0 };
+  const rows = 'MATCH (n) WHERE id(n) = "a" RETURN id(n) AS x';
+  const good = { ...nothing, result: "1 row(s) in N msxa", marks: 1 };
+  const queries = await evaluate(`act.path().then(() => [act.ask(${JSON.stringify(rows)}), act.ask("bad query"), act.ask(${JSON.stringify(rows)}), act.ask("RETURN 1", "{oops")])`);
+  check("a query that fails leaves nothing of the answer before it", same(queries, [good, { ...nothing, error: "QuerySyntaxError" }, good, { ...nothing, error: "Parameters is not valid JSON" }]), JSON.stringify(queries));
+  const found = { ...nothing, result: '["a", "b", "c"]', time: "N ms", marks: 5 };
+  const runs = await evaluate(`[act.run("shortest_path", '{"source": "a", "target": "c"}'), act.run("shortest_path", '{"source": "a", "target": "absent"}'), act.run("shortest_path", '{"source": "a", "target": "c"}'), act.run("shortest_path", '{"source": ')]`);
+  check("nor does an algorithm that fails", same(runs, [found, { ...nothing, error: "NodeNotFoundError" }, found, { ...nothing, error: "Arguments is not valid JSON" }]), JSON.stringify(runs));
+  const switched = await evaluate(`(() => { act.ask("bad query"); act.run("shortest_path", '{"source": "a", "target": "absent"}'); $("#index-source").value = "absent"; $("#build-index").click(); act.sample("rail"); return [act.shown("query"), act.shown("algorithm"), $("#index-error").textContent]; })()`);
+  check("another graph starts without the errors of the one before", same(switched, [nothing, nothing, ""]), JSON.stringify(switched));
+
+  // What the fields ask for can change after the run.
+  await evaluate(`act.path()`);
+  const asked = await evaluate(`(() => {
+    act.ask(${JSON.stringify(rows)}, '{"p": 1}');
+    act.write("#query-text", ${JSON.stringify(rows.replace('"a"', '"b"'))});
+    const steps = [act.shown("query").note];
+    act.write("#query-text", ${JSON.stringify(rows)});
+    steps.push(act.shown("query").note);
+    act.run("shortest_path", '{"source": "a", "target": "c"}');
+    $("#algorithm").value = "pagerank"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    const { note, time, result } = act.shown("algorithm");
+    steps.push(note, time, result);
+    $("#algorithm").value = "shortest_path"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    act.write("#algorithm-args", '{"source": "a", "target": "c"}');
+    steps.push(act.shown("algorithm").note, act.shown("algorithm").time);
+    return steps;
+  })()`);
+  check("an answer says what it answers as soon as the fields ask for something else", same(asked, [`This is the answer to ${rows} with {"p": 1}. `, "", 'This is the answer to shortest_path {"source": "a", "target": "c"}. ', "", '["a", "b", "c"]', "", "N ms"]), JSON.stringify(asked));
+  const later = await evaluate(`(() => {
+    const steps = [];
+    act.run("shortest_path", '{"source": "a", "target": "d"}'); act.ask("bad query");
+    act.submit("#form-node", "add", { node: "d", attrs: "" }); act.commit();
+    steps.push(act.shown("algorithm").error, act.shown("query").error);
+    act.run("shortest_path", '{"source": "a", "target": "c"}');
+    all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click"));
+    const { note, time } = act.shown("algorithm");
+    steps.push(note.replace(/v\\d+/g, "v"), time);
+    act.run("shortest_path", '{"source": "a", "target": "d"}');
+    $("#algorithm").value = "pagerank"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    steps.push(act.shown("algorithm").error);
+    return steps;
+  })()`);
+  check("an error goes with the version or the arguments that it was about", same(later, ["", "", "Computed on v:1; the canvas shows v:0, so its marks are hidden.", "", ""]), JSON.stringify(later));
+  const built = await evaluate(`act.path().then(() => {
+    const steps = [];
+    act.ask(${JSON.stringify(rows)});
+    act.run("shortest_path", '{"source": "a", "target": "c"}');
+    const before = act.handles().snapshots;
+    steps.push(act.run("reverse", "{}").marks, act.handles().snapshots - before);
+    steps.push(act.run("shortest_path", '{"source": "a", "target": "absent"}').marks, act.handles().snapshots - before);
+    act.ask(${JSON.stringify(rows)});
+    steps.push(act.run("shortest_path", '{"source": "a", "target": "absent"}').marks);
+    return steps;
+  })`);
+  check("a run takes back the marks and the graph of the last one, but not the marks of a query", same(built, [0, 1, 0, 0, 1]), JSON.stringify(built));
+
+  // What the page itself has filled in is about the graph at hand, what the user wrote stays.
+  const fields = await evaluate(`(() => {
+    const args = () => $("#algorithm-args").value;
+    act.sample("rail");
+    act.run("pagerank");
+    act.run("shortest_path");
+    const steps = [args()];
+    act.sample("karate");
+    steps.push(args(), act.run("shortest_path").error);
+    act.write("#algorithm-args", '{"source": "0", "target": "5"}');
+    act.sample("grid");
+    steps.push(args());
+    act.sample("rail");
+    const pick = (id) => { $("#inspect-node").value = id; $("#inspect-second").value = ""; $("#inspect-node").dispatchEvent(new Event("change")); };
+    $("#index-source").value = "";
+    for (const id of ["Tokyo", "Kyoto"]) { pick(id); $("#build-index").click(); steps.push($("#index-state").textContent.replace(/^.*?: |, at .*/g, "")); }
+    act.sample("karate");
+    $("#build-index").click();
+    steps.push($("#index-error").textContent, $("#index-source").value);
+    $("#index-source").value = "absent"; $("#build-index").click();
+    steps.push($("#index-error").textContent.split(":")[0]);
+    act.submit("#form-branch", "", { name: "side" });
+    steps.push($("#index-error").textContent);
+    $("#build-index").click();
+    act.submit("#form-node", "add", { node: "absent", attrs: "" }); act.commit();
+    steps.push($("#index-error").textContent);
+    $("#index-source").value = "";
+    return steps;
+  })()`);
+  check("what the page has filled in itself is renewed with the graph", same(fields, ['{"source": "Atami", "target": "Toyohashi"}', '{"source": "0", "target": "9"}', "", '{"source": "0", "target": "5"}', "shortest paths from Tokyo", "shortest paths from Kyoto", "", "", "NodeNotFoundError", "", ""]), JSON.stringify(fields));
+  const names = await evaluate(`(() => {
+    const form = { "#form-node": ["node"], "#form-edge": ["u", "v", "key"], "#form-attr": ["node", "u", "v", "parallel"] };
+    const now = () => Object.entries(form).flatMap(([id, names]) => names.map((name) => $(id).elements[name].value)).join();
+    const pick = (u, v = "") => { $("#inspect-node").value = u; $("#inspect-second").value = v; $("#inspect-node").dispatchEvent(new Event("change")); };
+    act.sample("timetable");
+    pick("Tokyo", "Osaka");
+    all("#parallel button").at(-1).click();
+    const steps = [now()];
+    pick("Osaka");
+    steps.push(now());
+    pick("Tokyo", "Osaka");
+    $("#form-edge").elements.v.value = "Fukuoka";
+    act.sample("karate");
+    steps.push(now());
+    for (const id of Object.keys(form)) $(id).reset();
+    return steps;
+  })()`);
+  check("the forms name what is selected, and nothing of an edge or a graph from before", same(names, ["Tokyo,Tokyo,Osaka,rail,Tokyo,Tokyo,Osaka,rail", "Osaka,Osaka,,,Osaka,Osaka,,", ",,Fukuoka,,,,,"]), JSON.stringify(names));
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -417,6 +756,7 @@ await browserChecks(page, async (t) => {
     return act.state();
   })()`);
   check("work on the current graph while a file is read is kept, and the page says so", edited[2] === "kept" && edited[0].startsWith("later.cgs was not opened"), JSON.stringify(edited));
+  await goingOn(t);
 
   // --- The live index goes on after a mistake in its replacement.
   await evaluate(`act.sample("rail")`);
@@ -454,6 +794,9 @@ await browserChecks(page, async (t) => {
   await evaluate(`$("#index-source").value = "Hakata"; $("#build-index").click(); $("#tab-edit").click()`);
   const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
+
+  await marks(t);
+  await answers(t);
 
   // --- The tools are tabs: one stop of the Tab key, the arrow keys between them, named panels.
   await evaluate(`act.sample("rail")`);
@@ -597,6 +940,9 @@ await browserChecks(page, async (t) => {
   await t.emulate({});
   await evaluate(`$("#tab-edit").click()`);
 
+  // --- New nodes, on canvases of all sizes.
+  await places(t);
+
   // --- Opposite arcs and loops: each has a stroke and a weight of its own, and can be picked.
   await evaluate(`(() => {
     act.sample("empty");
@@ -708,6 +1054,30 @@ await browserChecks(page, async (t) => {
   })()`);
   const [triangle, single] = [await cycle([["a", "b"], ["b", "c"], ["c", "a"]]), await cycle([["a", "a"], ["a", "b"]])];
   check("a cycle is drawn closed, and a loop as the edge that it is", same(triangle, ['[["a", "b", "c"]]', '["a","b"] ["b","c"] ["c","a"]', 3]) && same(single, ['[["a"]]', '["a","a"]', 1]), JSON.stringify([triangle, single]));
+
+  // --- Pairs of a result that are no edges have lines of their own, and mark no edge the other way.
+  const linked = async (edges, name, args) => {
+    await evaluate(`act.open("links.cgs", [..."abcde"].map((id) => ({ op: "add_node", id })).concat(${JSON.stringify(edges)}.map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
+    return evaluate(`(() => {
+      $("#algorithm").value = ${JSON.stringify(name)};
+      $("#algorithm-args").value = ${JSON.stringify(JSON.stringify(args))};
+      $("#run-algorithm").click();
+      const links = all("#canvas .link");
+      return { edges: all("#canvas .edge.marked").map((g) => g.dataset.edge).join(" "), links: links.map((g) => g.dataset.link).join(" "), drawn: links.every((g) => { const line = g.querySelector(".line"); return line.getTotalLength() > 20 && line.getAttribute("marker-end") === "url(#arrow)" && all("#canvas .edge .line").every((e) => e.getAttribute("d") !== line.getAttribute("d")); }), legend: all("#legend > span").map((e) => e.textContent) };
+    })()`);
+  };
+  const says = "dominator_tree: from the immediate dominator of a node to the node";
+  const chain = await linked([["a", "a"], ["a", "b"], ["b", "a"], ["b", "c"]], "dominator_tree", { root: "a" });
+  check("a dominator tree is marked along the arcs, not against them", same(chain, { edges: '["a","b"] ["b","c"]', links: "", drawn: true, legend: [says] }), JSON.stringify(chain));
+  const diamond = await linked([["a", "b"], ["a", "c"], ["b", "d"], ["c", "d"], ["d", "a"], ["d", "e"], ["e", "d"]], "dominator_tree", { root: "a" });
+  check("a dominator without an arc to the node has a dotted line there, beside the arc back", same(diamond, { edges: '["a","b"] ["a","c"] ["d","e"]', links: '["a","d"]', drawn: true, legend: [says, "no edge of the graph"] }), JSON.stringify(diamond));
+  const against = await linked([["b", "a"], ["c", "b"], ["a", "c"], ["a", "b"]], "bfs_edges", { source: "a", reverse: true });
+  check("a search against the arcs marks the arcs that it follows", same([against.edges, against.links], ['["b","a"] ["c","b"]', ""]), JSON.stringify(against));
+  const likely = await evaluate(`(() => { act.sample("rail"); $("#algorithm").value = "jaccard_coefficient"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); return [all("#canvas .link").length, all("#canvas .link text").every((e) => Number(e.textContent) > 0), all("#canvas .edge.marked").length, all("#legend > span").map((e) => e.textContent)]; })()`);
+  check("of the scores for pairs without an edge the best are drawn", same(likely, [10, true, 0, ["jaccard_coefficient: the best 10 of 299 pairs", "no edge of the graph"]]), JSON.stringify(likely));
+
+  // --- The selected nodes as arguments.
+  await useSelection(t);
 
   // --- Flows: complete arguments, and marks for what every commodity uses.
   const flow = (args) => evaluate(`(() => {

@@ -2227,6 +2227,41 @@ order.
       any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
       frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
       read through its own iteration, because proxies and drafts keep their entries elsewhere.
+    - **What the page shows belongs to what the user did last** (third review, #564–#569). An answer,
+      its time, its marks on the canvas and a graph that it built are one thing: the next run of the
+      same tool takes them back before it begins, so nothing of them can stand beside an error. While
+      the fields are only being edited the answer stays, for it is still right, and says which question
+      it answers. An error goes when the page fills in the fields or another version is viewed. What the
+      page has filled in by itself goes with the graph or the selection that it was for, and what the
+      user has written stays. Rejected: emptying the answer at the first keystroke (whoever changes a
+      number wants to compare).
+    - **Whoever changes a graph goes on with it**, and whoever tries to: staging, unstaging, commits,
+      branches, merges and reverts count, also when the engine refuses them, and a file that is still
+      being read does not replace the graph then. Looking around does not count, be it at versions or
+      with queries and algorithms. Rejected: counting that too (a file that takes a minute would hardly
+      ever open), and counting only what succeeded (a refused commit is work as well).
+    - **Marks have an owner.** The last run and the live index each have their own, for one version, and
+      what is cleared comes back only with something new: a run, a new index, or a commit that the index
+      has followed. Rejected: marks of the index that are made whenever its version is viewed, which
+      nothing could clear.
+    - **Two nodes in a result are not an edge.** A node and its dominator, or two nodes that are likely
+      to be linked, are marked along the edge between them if the graph has it and with a dotted line
+      otherwise. A search against the arcs marks the arcs that it followed. Of the scores for all pairs
+      without an edge the ten best are drawn. Rejected: the arc in the opposite direction (it says that
+      the node dominates its dominator), a line for every pair, and no marks at all.
+    - **A selection is the question.** "Use selection" takes the selected nodes as they are, one node as
+      both ends if it is selected as both, and fills in arguments that can be left out as well. The page
+      proposes nodes only where one is needed and none is selected. Whether an algorithm takes the same
+      node twice is for the engine to say, and a test asks it about every one. Only flows and cuts
+      refuse; for them the page proposes a second node, and says so. An algorithm that is merely chosen
+      gets the selection only if the viewed version has all of it.
+    - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
+      of the view, at a distance at which neither it nor its name covers another. The view stays unless
+      the node would be outside of it. A graph that an algorithm has built has places and a view of its
+      own, so the way back leads to the former ones. A layout that is still moving the nodes gives way
+      to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
+      on top of each other), and showing the whole graph after every node (the user's own view would be
+      gone).
 96. **Exact programs at the speed of floating point, solved again from a basis (#459, #269).** Decision
     67 left a plain simplex behind, which took minutes for a concurrent flow on a 30 × 30 grid, and a
     solver that knew nothing of the program before.

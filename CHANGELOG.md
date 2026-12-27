@@ -753,7 +753,7 @@ Versioned knowledge graphs, live queries and exact optimization
   IDs and keys reach the engine as they were entered, spaces, line breaks and the empty key included;
   a text that starts with a quote is read as a JSON string (#378, #382).
   A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
-  (#421).
+  (#421, #564).
   A mistake in a new live index no longer ends the current one (#379).
   The tools are tabs with names and arrow keys (#381).
   Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
@@ -762,6 +762,18 @@ Versioned knowledge graphs, live queries and exact optimization
   `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
   with its amounts (#389).
   A cycle is drawn with the edge that closes it, which is all there is of a loop (#517).
+  New nodes appear in the middle of what the user sees, one beside the other. The first one was
+  outside of the canvas on a phone, a very low canvas shrank the graph to a point, and a look at a
+  graph that an algorithm had built moved the nodes of the former one. A node that is dragged, or a
+  view that is zoomed, while a layout moves the nodes stays as the user left it (#565).
+  `dominator_tree` marks the arcs from each dominator, where it marked those that lead back; pairs that
+  a result names without an edge, such as distant dominators and likely links, are dotted lines (#566).
+  "Use selection" takes the selected nodes as they are: the ends of a loop as well, and also for
+  arguments that can be left out, such as the two sides of a cut (#567).
+  "Clear marks" clears those of the live index too, until it has followed the next commit (#568).
+  A query or algorithm that fails no longer stands beside the answer, the time and the marks of the
+  one before, and an answer says which question it is about once the fields ask for another. Another
+  graph starts without the errors, arguments and names that belonged to the last one (#569).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
