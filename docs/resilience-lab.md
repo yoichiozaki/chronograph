@@ -156,9 +156,8 @@ keeps the worse factors. Every day on which that changes is a commit on one chai
 its timestamp. The change set is the `diff` between the two days, applied with `apply_diff`; the
 flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
 done for single events: 63 with their goods (the 40 worst of all and the 15 worst of each hazard, by
-the demand that is unserved on the day), and
-for all others the report holds the *course* of the event, the checkpoint at which every element
-comes back, from which the page replays them without goods.
+the demand that is unserved on the day), and for all others the report holds the *course* of the event,
+the checkpoint at which every element comes back, from which the page replays them without goods.
 
 **Goods.** A maximum flow is not unique, and the incremental index vouches only for its value. To
 have something to look at, every state of a replay is solved a second time from scratch: a
@@ -220,8 +219,8 @@ bounds the flow whatever else is built. A search that ends has proved its portfo
 the planning sample. One that stops at its limit has the best portfolio that it saw, and the bound,
 which is rounded up; without a search the greedy portfolio stands beside the bound alone. The page
 calls a portfolio the best one only in the first case. The portfolio is assessed on a second, independent
-stratified sample (annual figures) and on the 2,000 main events (per event), none of which the
-planner used.
+stratified sample (annual figures) and on the 2,000 main events (per event), none of which the planner
+used.
 
 ## Product families
 
@@ -473,28 +472,25 @@ Options: `--seed`, `--density` (delivery points: a positive finite scale, with 5
 every prefecture), `--events`, `--quarter-events`,
 `--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
 (events per stratum at least; 0 lets strata stay empty, and the report and the page state the share of
-the generator that the others cover), `--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every
-k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound search may
-evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of the greedy
-gap instead of a proof), `--replay-years` (simulated years from which the shown ones are picked) and
-`--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst of all; events
-without a loss are not among them). A
-value out of range is a usage error that names the option, and nothing is run or written; `Params`
-refuses the same values with a `ValueError`.
-The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,
-`events` (one compact row per event, plus index statistics and the recovery
-of the worst events), `annual`, `plan`, `families` (the product families of the reference events),
-`replay` (the states of the replayed years and events with their goods, and the course of every
-event) and `engine`; it is deterministic for given parameters except for the timings. The full run
-takes just under two minutes, almost half of it for the product families and a quarter for the
-replays.
+the generator that the others cover), `--budget` (billion yen; 0 builds nothing), `--check-every`
+(recompute every k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound
+search may evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of
+the greedy gap instead of a proof), `--replay-years` (simulated years from which the shown ones are
+picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst of
+all; events without a loss are not among them). A value out of range is a usage error that names the
+option, and nothing is run or written; `Params` refuses the same values with a `ValueError`. The report
+is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`, `events` (one compact
+row per event, plus index statistics and the recovery of the worst events), `annual`, `plan`, `families`
+(the product families of the reference events), `replay` (the states of the replayed years and events
+with their goods, and the course of every event) and `engine`; it is deterministic for given parameters
+except for the timings. The full run takes just under two minutes, almost half of it for the product
+families and a quarter for the replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `timeline.js` turns the report into timelines, states and captions, `claims.js` says in words what the
-report proves, whatever its parameters, `player.js` moves the time, the
-goods and the hazards, `app.js` draws the map and the panels, and `../frames.js` keeps wide tables in
-frames. To look at a report of your own, put it next to the page as `data.json` and serve the site.
-The tests:
+report proves, whatever its parameters, `player.js` moves the time, the goods and the hazards, `app.js`
+draws the map and the panels, and `../frames.js` keeps wide tables in frames. To look at a report of your
+own, put it next to the page as `data.json` and serve the site. The tests:
 
 ```bash
 node tests/site/resilience_lab.mjs                                             # the playback logic
@@ -522,10 +518,10 @@ node tests/site/resilience_lab_browser.mjs build/site                          #
   area the events follow the generator, typhoons have one national rate, and the annual magnitude
   law only reweights the sampled magnitudes (truncated at each zone's maximum).
 - **Sampling error.** Stratification with a floor (`--plan-floor`) guarantees that every stratum is
-  represented, not that the rarest damage is: a project that helps in one sampled event has a standard error as large as
-  its gain, and losses rarer than the sample's rarest event do not appear (the return levels stop
-  growing). The exact search is optimal for the planning sample, not for the hazard model itself;
-  the independent sample shows how the portfolio fares outside it.
+  represented, not that the rarest damage is: a project that helps in one sampled event has a standard
+  error as large as its gain, and losses rarer than the sample's rarest event do not appear (the return
+  levels stop growing). The exact search is optimal for the planning sample, not for the hazard model
+  itself; the independent sample shows how the portfolio fares outside it.
 - **Attribution.** Shortfalls are split evenly over the lanes in every minimum cut, a convention;
   lanes in some minimum cuts but not all get nothing (none in the reference run).
 - **Connectivity rebuilds.** The fragment count no longer needs the connectivity index per event,

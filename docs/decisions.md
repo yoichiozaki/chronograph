@@ -1974,3 +1974,45 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+108. **A page has one place for each fact, and says what that place says (0.5, second review of the
+    demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
+    second review found the same defect one step further out: between the page and its worker, between
+    the ways that lead to one version, and between a sentence and the report that it describes.
+    - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
+      what a click meant depended on which of the two had changed last. Commands are numbered now, carried
+      out in their order and judged by the state that they find; a frame tells the whole state and the
+      last command in it. A command says what is wanted (a city, a step), not where it stood on the
+      screen. Rejected: waiting for the answer to each command (a key held down would be as slow as the
+      slowest frame); correcting the page's copy where a finding showed it wrong (three places, and
+      the next control would be the fourth).
+    - **A version has one state, however one gets to it.** A table that is due at a multiple of 15
+      seconds comes into use with the next change, so it belongs to versions like everything else that the
+      page says about them. A branch begins when its version was made. Rejected: the clock as part of the
+      state (one version would then have two tables, and its number would not say which); a refresh as a
+      version of its own (the numbers would depend on the mode). The costs: a table comes 0.6 ms late on
+      average, and in a network where nothing changes any more it would never come.
+    - **What stands still is computed from scratch.** The index that follows the changes gives a shortest
+      route, and of two equally fast ones it can keep another than a new index takes. While the network
+      moves nobody can tell; but a version that was the newest one when the clock stopped had one route
+      then and the other when somebody came back to it. So it gets a new index at rest, like the versions
+      of the past.
+    - **The Studio counts statements, not properties.** An annotation is what a reifier of a triple says.
+      The model keeps most of them as attributes of an edge and some as triples, so a query over either
+      part miscounts, and one over names takes ordinary data for annotations. SPARQL has one view of both,
+      which is the view of the exported text. Rejected: counting in the text (once per format), and
+      knowing in the page how the engine divides them. The price is an export with entailments that takes
+      about 50 ms longer, for the first SPARQL query on that version.
+    - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
+      it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
+      the engine cannot follow, and for no other reason. Names that come from a query are looked up
+      among the own properties of a row, because every object inherits `constructor`.
+    - **A sentence about a report says what the report proves.** The Lab's page was written for the report
+      on the site, and other parameters made its sentences false: a search that was skipped or stopped, a
+      sample without a floor, a single year. The sentences that depend on parameters are functions of the
+      report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
+      What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
+      data for other programs too); refusing the parameters (a run without the search is the quick one).
+    - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
+      is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
+      median from one function. The published figures stay as they were measured, with a note on what the
+      old median was.

@@ -57,11 +57,11 @@ can compute tomorrow's tables today and switch to them in time. Failures, weathe
 and they are the reason to follow a graph change by change.
 
 In its third mode the page computes a table from scratch at every multiple of 15 seconds of the network's
-time. The table comes into use with the next change, 0.6 ms later on average, and stays in use until the
-one after it does. So a version that lasts from before such a moment until after it keeps the table that
-it had: a table belongs to versions, not to the clock. What it is worth follows from its routes and the
-changes since: which links of them are gone, and how long the others take now. That is a matter of the
-version alone. So the counter, the routes, the globe and the timeline say the same about a version,
+time. The table comes into use with the next change, 0.6 ms later on average, and is replaced by the next
+one in the same way. So a version that lasts from before such a moment until after it keeps the table
+that it had: a table belongs to versions, not to the clock. What it is worth follows from its routes and
+the changes since: which links of them are gone, and how long the others take now. That is a matter of
+the version alone. So the counter, the routes, the globe and the timeline say the same about a version,
 whether one watched it, goes back to its moment, asks for its number, or chooses the mode only then, and
 a branch goes on with the table that is in use where it begins. The exact table follows underneath all
 the while; back in the first mode, nothing is missing.
@@ -180,8 +180,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
   others follow in its microsecond, the branch makes their changes next. It begins when that version was
   made, not at the moment that the clock shows, so it is the same however one got there, and its own
-  versions are numbered on from there. How many can be opened, and which numbers, is said of the line on display; a number that
-  this line does not have, or has no longer, opens nothing, and the page says which ones there are.
+  versions are numbered on from there. How many can be opened, and which numbers, is said of the line on
+  display; a number that this line does not have, or has no longer, opens nothing, and the page says
+  which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
@@ -243,9 +244,9 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the
   field, the buttons, the keys and the cells, how many there are on each line and what a number without
-  a version leads to, the storm, the keyboard, small screens, reduced motion,
-  what is chosen while the engine loads, quick clicks and keys with a slow worker, a machine without a
-  graphics card, a browser without WebGL, and that it asks no other server for anything.
+  a version leads to, the storm, the keyboard, small screens, reduced motion, what is chosen while the
+  engine loads, quick clicks and keys with a slow worker, a machine without a graphics card, a browser
+  without WebGL, and that it asks no other server for anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

@@ -153,7 +153,6 @@ export function measure(cg, now) {
   return { figures: done.figures, compared: verify(cg, done) };
 }
 
-
 /** The script with the arguments `argv`; `once` is what a repetition does with a new engine. */
 export async function main(argv, once = measure) {
   const { repetitions, wasm, out } = readOptions(argv, OPTIONS);

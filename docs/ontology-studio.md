@@ -163,24 +163,22 @@ commits, found by following the recorded parents and merged versions from the br
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query` with
-`typed`, which tells floats from integers;
-Datalog builds a `datalog` index and keeps it for `explain` while its answer is on display; SPARQL
-is enabled when the engine has the `sparql_query` operation, reads its JSON results back into node
-IDs, and commits `sparql_update` requests on the selected branch (the update examples repair the
-malformed case IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A
-new language is one more entry. The parameters of a query are a JSON object that is read as exactly
-as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53, `1.0` is a
-float, and a repeated name is an error.
+`typed`, which tells floats from integers; Datalog builds a `datalog` index and keeps it for `explain`
+while its answer is on display; SPARQL is enabled when the engine has the `sparql_query` operation, reads
+its JSON results back into node IDs, and commits `sparql_update` requests on the selected branch (the
+update examples repair the malformed case IDs and the uncoded sexes, and the validator re-checks only the
+cases they touch). A new language is one more entry. The parameters of a query are a JSON object that is
+read as exactly as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53,
+`1.0` is a float, and a repeated name is an error.
 
 The table of an answer shows resources by their labels and literals as RDF tells them apart: the text
 in quotes with its language and direction (`"Leber"@de`) or its datatype (`"2.50"^^xsd:decimal`), as in
 the reports, derivations and differences of the other views. Numbers keep all their digits, and a float
-its decimal point: `1.0` is not the integer `1`, also in a list or a map. Every
-string of a SPARQL answer is an RDF term, and a variable that a solution leaves unbound is empty,
-whatever its name; a string of Cypher or Datalog is read as a literal only if the
-version has that node, because `'"quoted" text'` is a text like any other, also with an escape that
-N-Triples does not have. *Exact values* shows the same rows in full: canonical N-Triples terms (`UNDEF`
-for an unbound variable) for SPARQL, JSON for the others.
+its decimal point: `1.0` is not the integer `1`, also in a list or a map. Every string of a SPARQL answer
+is an RDF term, and a variable that a solution leaves unbound is empty, whatever its name; a string of
+Cypher or Datalog is read as a literal only if the version has that node, because `'"quoted" text'` is a
+text like any other, also with an escape that N-Triples does not have. *Exact values* shows the same rows
+in full: canonical N-Triples terms (`UNDEF` for an unbound variable) for SPARQL, JSON for the others.
 
 A watched Cypher query is one more standing query, which every later commit on the branch moves. It
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
