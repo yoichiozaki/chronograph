@@ -2,6 +2,76 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Three reviews by two models (complete, 2026-12-28)
+
+The owner asked for two models, gpt-6.3-astra and Gemini 4 Neon, to look for anything that is left to do, for their
+findings as issues, and for all of them to be dealt with (milestone "Two-model review of 0.5"). Each round looked at what
+the one before had changed.
+
+| Round | Commit | Findings | Issues |
+|---|---|---|---|
+| 1: the whole repository | `59c0f32` | 217 (astra 158, Neon 59; 28 of them by both) | #273–#461 |
+| 2: what the fixes had changed (70,000 lines) | `7f10af2` | 88 (astra 76, Neon 12) | #463–#541 |
+| 3: what the second fixes had changed (49,000 lines) | `364435b`, `048cf38` | 74 (astra 68, Neon 6, one of them wrong) | #542–#610 |
+
+All of them are closed, and so are #462 and #611, which came up on the way: a merge after an earlier merge compared with
+too old a version, and merges of RDF versions left terms without triples or found conflicts that RDF does not have.
+#3 and #7 stay BLOCKED: they need a machine with Microsoft's C++ tools, and one that nobody else uses.
+
+- **Refused work.** The service that runs astra refused parts of it with "flagged for possible cybersecurity risk": the core
+  of the library in round 2 (twice), the query languages in round 3 (twice, after 20 and 9 minutes) and the pages (once).
+  Neon took over what was left; astra did the pages after the request had been put in other words.
+- **Wrong or half right.** Times that name one instant in two time zones are two values in OWL 2 (section 4.7 of its
+  specification has the same example), so that finding was not filed. Where a solution differs from the proposal, the
+  issue says so (#283, #462, #474, #536, #538, #540).
+- **Our own fixes had defects, too.** Rounds 2 and 3 found most of them, and CI some more: a stack overflow in debug
+  builds with Microsoft's tools, an error code that only macOS has, a half-made copy of a repository on a slow ARM
+  runner, and two mutation controls that later changes had made powerless.
+
+What had been wrong, at its worst:
+- **Data lost or changed.** `publish` brought back what somebody else had deleted (#275). A SPARQL update that inserted a
+  blank node erased attributes, nodes and weights (#341). `save(3, path)` replaced a snapshot with one invalid byte
+  (#398). Ontology functions made snapshots that cannot be read (#464). `from_arrow` used the values of another
+  dictionary (#467) and cut names at a NUL, which made an attribute the weight (#470). The Studio resolved a
+  conflict over newer edits (#585).
+- **Crashes.** Deep nesting in SPARQL, Cypher, Datalog and regular expressions overflowed the stack (#428, #432, #434,
+  #438), and large numbers in a linear program ended in a panic (#276).
+- **Wrong answers.** An assignment changed when its costs were rescaled (#281), a count of spanning trees was off by a
+  factor of 2,048 (#284), a linear program accepted an infeasible solution (#387), and SHACL passed what fails
+  (#466, #543).
+
+What came on top: calls that Ctrl+C or a time limit stops and leaves nothing half-done, SPARQL 1.2 (triple terms and
+annotations), SHACL constraints written in SPARQL and recursive shapes, tables and data frames through Arrow, rdflib
+graphs, indexes for lookups in Cypher, exact linear programs at the speed of floating point, merges that know earlier
+merges, `implied_nodes` for RDF, and change feeds of every index ([changelog](CHANGELOG.md)).
+
+| Check | At `59c0f32` | Now |
+|---|---:|---:|
+| Native tests (`cargo test`, 5 ignored) | 881 | 1,433 |
+| Python tests (CPython 3.13, 1 skipped) | 524 | 798 |
+| Mutation controls, each caught by a named test | 116 | 282 |
+| Checks of the pages in a browser | 117 on three pages | 455 on six |
+
+Local verification of the final code and documents (`03f7377`):
+- `python scripts/verify.py --profile quick`: PASS 20/20 (`build/evidence/quick-20261227T155047Z`).
+- `--profile dist --pythons 3.13`: PASS 28/28 (`build/evidence/dist-20261227T155712Z`), with `stubtest`, `mypy --strict` and the
+  1,353 tests of the packed crate.
+- The documentation gate of CI (`RUSTDOCFLAGS=-D warnings cargo doc ...`): pass. `node tests/wasm/smoke.mjs`: 52 + 21 + 41
+  checks.
+- The built site, each page with and without `--disable-gpu`: documentation 51, Playground 116, demo 31, Resilience Lab
+  91, Ontology Studio 111, Constellation 55 checks.
+- [0.5 beside 0.4.0 in one night](docs/performance.md#05-against-040): shortest paths and connectivity take as long as
+  before (geometric means 0.98 to 1.01), and the speedups of the other indexes changed by −20% to +11%.
+
+Evidence for `main` at `a6019ac`, which has all fixes:
+- **CI run 52114931801: 27 of 27 jobs pass**, the full profile and all 282 mutation controls among them.
+- **macOS run 52114931813: pass. Pages run 52114931937:** deployed after its checks.
+- After it came `multigraph=` for `Repository.transaction`, measurements and documents. The runs of the commit that adds
+  this entry are the first with them.
+
+Next commands: `gh run list --limit 5` after a push; `python scripts/bench_indexes.py --profile standard` for the speed of the
+indexes; `python scripts/decisions.py --sort` after merging branches that add decisions.
+
 ## Icon (2026-12-26)
 
 The owner asked for an icon of the project, placed in the README, on the documentation site and wherever else it belongs
