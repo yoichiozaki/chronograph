@@ -60,6 +60,40 @@ await browserChecks(page, async (t) => {
         return { period, told, drawn: [":not(.after)", ".after"].map((line) => drawn(chart?.querySelector("path.line" + line), period)) };
       });
     })()`);
+  /** What is wrong with the maps of the quarters, forward and then backward. A lane is there, for the eye and for the
+   * pointer, if its capacity history says so, or dashed if it goes in this quarter; a hub or depot is if one of its
+   * lanes is. */
+  const quarterMaps = async ({ geo, quarters }) => {
+    const order = new Map(quarters.map((q, i) => [q.version_id, i])), wrong = [];
+    const opened = (id) => quarters.findIndex((q) => q.changes?.rows.some(([kind, , v, before]) => kind === "supply" && v === id && before == null));
+    await press("#tab-history");
+    for (const at of [...quarters.keys(), ...[...quarters.keys()].reverse()]) {
+      await evaluate(`window.lab.player.seek(window.lab.player.timeline.segments[${at}].start)`);
+      const map = await evaluate(`(() => {
+        const all = (selector) => [...document.querySelectorAll("#map " + selector)], seen = (e) => getComputedStyle(e).display !== "none";
+        const sites = all("[data-site]").sort((a, b) => a.dataset.site - b.dataset.site);
+        const look = (e) => (!seen(e) ? "hidden" : getComputedStyle(e).strokeDasharray === "none" ? "solid" : "dashed");
+        return { lanes: all(".lane:not(.hit)").map(look), hits: all(".lane.hit").map(seen), sites: sites.map(seen), plants: sites.map((e) => e.classList.contains("plant")), goods: [...window.lab.player.timeline.steps[${at}].goods] };
+      })()`);
+      const ends = new Set();
+      geo.lanes.forEach(({ u, v, history }, i) => {
+        const last = history.filter(([version]) => order.get(version) <= at).at(-1), there = last?.[2] != null;
+        if (there) ends.add(u).add(v);
+        const look = there ? "solid" : order.get(last?.[0]) === at ? "dashed" : "hidden";
+        if (map.lanes[i] !== look || map.hits[i] !== (look !== "hidden") || (map.goods[i] && look !== "solid")) wrong.push(`${quarters[at].label}: ${u}–${v} ${map.lanes[i]} ${map.hits[i]} ${map.goods[i]}`);
+      });
+      geo.sites.forEach(([id, kind], i) => {
+        if ((kind !== "point" && map.sites[i] !== ends.has(id)) || map.plants[i] !== (id in geo.production && opened(id) <= at)) wrong.push(`${quarters[at].label}: ${id} ${map.sites[i]} ${map.plants[i]}`);
+      });
+    }
+    return wrong;
+  };
+  /** The lines of the tooltip of something on the map, but for its name and the hint. */
+  const tooltip = (selector) => evaluate(`(() => {
+    const e = document.querySelector(${JSON.stringify(selector)}), { left, top, width, height } = e.getBoundingClientRect(), tip = document.getElementById("tooltip");
+    e.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: left + width / 2, clientY: top + height / 2 }));
+    return tip.hidden ? "" : tip.innerText.split("\\n").slice(1).filter((line) => line !== "click for history").join(" | ");
+  })()`);
   const load = async (hash, options = {}) => {
     await t.emulate(options);
     await t.open(`${PATH}?${encodeURIComponent(hash)}-${t.requests.length}#${hash}`);
@@ -183,6 +217,22 @@ await browserChecks(page, async (t) => {
   await evaluate(`window.lab.player.pause(); window.lab.player.seek(window.lab.player.timeline.segments[2].start)`);
   check("without computed goods none are drawn", (await canvas()).ink === 0 && /goods were computed for/.test(await text("#event-detail")));
   check("its damage is", (await evaluate(`document.querySelectorAll("#map .lane.failed:not(.hit)").length`)) === local[column.failed].length);
+  // Its marks look as the legend says: a sea route that is slowed, and a lane that the plan has built and that is cut.
+  const planFailed = report.replay.course_columns.indexOf("plan_failed"), marks = [];
+  const slowed = report.events.rows.find((row) => row[column.degraded].some((i) => report.geo.lanes[i].kind === "sea"));
+  const severed = report.events.rows.find((_, i) => report.replay.courses[i][planFailed].length);
+  for (const [row, network] of [[slowed, "now"], [severed, "plan"]]) {
+    await load(`events/${row[column.id]}`);
+    await press(`[data-network="${network}"]`);
+    await evaluate(`window.lab.player.pause(); window.lab.player.seek(window.lab.player.timeline.segments[2].start)`);
+    marks.push(await evaluate(`(() => {
+      const colors = new Map([...document.querySelectorAll("#legend span")].map((e) => [e.textContent, getComputedStyle(e.firstChild).color]));
+      const { failed, degraded } = window.lab.player.timeline.tracks["${network}"][0], lanes = document.querySelectorAll("#map .lane:not(.hit)");
+      const looks = (list) => [...list].map((i) => getComputedStyle(lanes[i])).map((s) => [s.stroke, s.strokeDasharray === "none" ? "solid" : "dashed"].join(" "));
+      return { count: failed.size + degraded.size, odd: [...looks(failed).filter((x) => x !== colors.get("lane cut") + " solid"), ...looks(degraded).filter((x) => x !== colors.get("slowed") + " dashed")] };
+    })()`));
+  }
+  check("damaged lanes look as in the legend, on the sea and in the plan, too", marks.every((x) => x.count > 0 && !x.odd.length), JSON.stringify(marks));
   await press(`[data-event="${typhoon}"]`);
   await until(`window.lab.player.playing && window.lab.player.timeline.id === ${typhoon}`, "the chosen event to play");
   check("choosing an event plays it", (await evaluate(`location.hash`)) === `#events/${typhoon}`);
@@ -304,6 +354,38 @@ await browserChecks(page, async (t) => {
   await key("ArrowRight");
   const quarter = report.quarters[2];
   check("the history steps through the quarters", (await text("#clock")) === quarter.label && (await text("#panel")).includes(quarter.note) && (await evaluate("location.hash")) === "#history/2");
+  // The map has the network of the quarter, not today's: the ferry carries goods until it goes, the depots open and
+  // close, and the tooltips have the figures of the time.
+  const stray = await quarterMaps(report);
+  check("every quarter is drawn on the network of its time", stray.length === 0, `${stray.length}: ${stray.slice(0, 4).join("; ")}`);
+  const { lanes, sites, production } = report.geo, laneOf = (u, v) => lanes.findIndex((l) => l.u === u && l.v === v);
+  const onLane = (i) => `[data-lane="${i}"]`, onSite = (id) => `[data-site="${sites.findIndex((s) => s[0] === id)}"]`;
+  const step = (at) => () => evaluate(`window.lab.player.seek(window.lab.player.timeline.segments[${at}].start)`);
+  /** The tooltips that do not end as they should, for a list of what to do, what to point at, and how it should. */
+  const wrongTips = async (list) => {
+    const wrong = [];
+    for (const [go, target, end] of list) {
+      await go();
+      const tip = await tooltip(target);
+      if (!tip.endsWith(end)) wrong.push(`${await text("#clock")}: ${tip}, not ${end}`);
+    }
+    return wrong.join("; ");
+  };
+  const [, u, v, pallets, , minutes] = report.quarters[2].changes.rows[0], ferry = laneOf(u, v);
+  const [, point, , ordered, orders] = report.quarters[6].changes.rows.find(([kind]) => kind === "demand");
+  const busiest = lanes.reduce((a, b, i) => (b.critical[0] > lanes[a].critical[0] ? i : a), 0), busy = ` · ${fmt(lanes[busiest].minutes)} min`;
+  const tips = await wrongTips([
+    [step(1), onLane(ferry), `sea route · ${fmt(pallets)} pallets/day · ${fmt(minutes)} min`],
+    [step(2), onLane(ferry), "sea route · not in the network of 2025 Q3"],
+    [step(2), onSite("hub:Kumamoto"), "regional hub"],
+    [step(3), onSite("hub:Kumamoto"), `regional hub | plant: ${fmt(production["hub:Kumamoto"])} pallets/day`],
+    [step(5), onSite(point), `delivery point · ${fmt(ordered)} pallets/day`],
+    [step(6), onSite(point), `delivery point · ${fmt(orders)} pallets/day`],
+    [step(6), onLane(busiest), busy],
+    [step(7), onLane(busiest), `${busy} | in every minimum cut of ${fmt(lanes[busiest].critical[0])} events`],
+  ]);
+  await step(0)();
+  check("the tooltips of a quarter have the figures of its time, and go with it", !tips && (await evaluate(`document.getElementById("tooltip").hidden`)), tips);
   await press(`#tab-plan`);
   const rounds = report.replay.rounds.length;
   const built = () => evaluate(`document.querySelectorAll("#panel li[data-built]:not(.later)").length`);
@@ -313,6 +395,48 @@ await browserChecks(page, async (t) => {
   await key("Home");
   await key("ArrowRight");
   check("its rounds build one project at a time", (await text("#clock")) === "Round 1" && (await built()) === 1 && (await evaluate(`document.querySelectorAll("#map .lane.chosen:not(.hit)").length`)) > 0);
+  // Pointing at a project shows it with the whole plan, and then the round is back as it was. One that is chosen stays.
+  const pointed = [];
+  for (const at of [1, rounds - 1]) {
+    await step(at)();
+    pointed.push(await evaluate(`(() => {
+      const look = () => [...document.querySelectorAll("#map .lane, #map .site")].map((e) => e.getAttribute("class") + e.getAttribute("style")).join() + document.getElementById("legend").textContent;
+      const row = document.querySelector('tr[data-project="${report.plan.projects.at(-1).id}"]'), point = (type) => (row.dispatchEvent(new MouseEvent(type)), look());
+      const before = look(), over = point("mouseenter"), after = point("mouseleave");
+      row.click();
+      const chosen = [look(), point("mouseleave")];
+      row.click();
+      return { shown: over !== before, back: after === before, stays: chosen[0] === chosen[1] || ${at} > 1, free: point("mouseleave") === before };
+    })()`));
+  }
+  check("pointing at a project leaves the round as it was", pointed.every((x) => Object.values(x).every(Boolean)), JSON.stringify(pointed));
+  // The lanes, capacities and stock points of the plan are on its map, in its rounds and in the replays, and on no other.
+  const [added, wider, stock] = ["add", "capacity", "supply"].map((kind) => report.plan.changes.flatMap((x) => x.rows).find((row) => row[0] === kind));
+  const [bridge, road, hub] = [laneOf(added[1], added[2]), laneOf(wider[1], wider[2]), onSite(stock[2])], since = report.plan.changes.findIndex((x) => x.rows.includes(added)) + 1;
+  const spare = report.plan.projects.filter((p) => !report.plan.portfolio.includes(p.id)).map((p) => laneOf(...p.lanes[0])).find((i) => lanes[i]?.capacity === null);
+  const cuts = lanes[road].critical[0] ? ` | in every minimum cut of ${fmt(lanes[road].critical[0])} events` : "";
+  const planTips = await wrongTips([
+    [step(since), onLane(bridge), ` · ${fmt(added[4])} pallets/day · ${fmt(added[5])} min`],
+    [step(rounds - 1), onLane(spare), " · not in the network with the plan"],
+    [step(rounds - 1), onLane(road), ` · ${fmt(wider[4])} pallets/day · ${fmt(lanes[road].minutes)} min`],
+    [() => load("replay/typhoon"), hub, "regional hub"],
+    [() => press(`[data-network="plan"]`), hub, `regional hub | plant: ${fmt(stock[4])} pallets/day`],
+    [() => {}, onLane(bridge), ` · ${fmt(added[4])} pallets/day · ${fmt(added[5])} min`],
+    [() => {}, onLane(road), ` · ${fmt(wider[4])} pallets/day · ${fmt(lanes[road].minutes)} min`],
+    [() => press(`[data-network="now"]`), onLane(road), ` · ${fmt(wider[3])} pallets/day · ${fmt(lanes[road].minutes)} min${cuts}`],
+  ]);
+  // Its new lanes are solid, and dashed are those that are not there: other candidates, and what the history closed.
+  await press("#tab-plan");
+  const drawnSolid = await evaluate(`[...document.querySelectorAll("#map .lane:not(.hit)")].map((e) => getComputedStyle(e).strokeDasharray === "none")`);
+  const news = report.plan.changes.flatMap((x) => x.rows).filter(([kind]) => kind === "add").map(([, u, v]) => laneOf(u, v));
+  const odd = lanes.filter((l, i) => drawnSolid[i] !== (l.capacity !== null || news.includes(i))).map((l) => `${l.u}–${l.v}`);
+  await load("replay/typhoon");
+  const plants = [];
+  for (const network of ["plan", "now"]) {
+    await press(`[data-network="${network}"]`);
+    plants.push(await evaluate(`document.querySelector('${hub}').classList.contains("plant")`));
+  }
+  check("the map with the plan has its lanes, capacities and stock points", !planTips && !odd.length && plants.join() === "true,false", `${planTips} ${odd} ${plants}`);
 
   // What the page says about the plan is what the report proves: the one of the site, and reports that
   // other parameters make (without a search, with one that stops, without a stratum floor).
@@ -559,6 +683,8 @@ await browserChecks(page, async (t) => {
     const { edges } = other.replay.simulated, bins = other.replay.years.map((y) => edges.findLastIndex((e) => e <= y.added_up[0]));
     const touching = names.flatMap((a, i) => names.slice(i + 1).filter((b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom).map((b) => `${a.name} and ${b.name}`));
     if (touching.length || names.map((x) => `${x.name} ${x.bin} ${x.above}`).join() !== ["Typical", "Bad", "Disaster"].map((name, i) => `${name} ${bins[i]} true`).join()) wrong.push(`${touching.join(", ")}; ${JSON.stringify(names)}`);
+    // Every quarter has the network of its time on the map, with a lane for all goods.
+    wrong.push(...(await quarterMaps(other)));
     // The replay of an event tells of goods and of regions that go short if the report has the goods, and says that it
     // does not know them otherwise, as the Events view does.
     for (const id of other.replay.featured) {

@@ -636,6 +636,56 @@ class ResilienceLab(unittest.TestCase):
         ):
             plans.history(*network.generate(7, density=0.03))
 
+    def test_a_change_set_leads_from_either_version_to_the_other(self) -> None:
+        # The report has today's network and the change sets of the quarters and of the plan's projects. The page
+        # follows them to the network that it draws: lanes, their capacity and minutes, sites, production, demand.
+        net, counters = network.generate(SMALL.seed, density=SMALL.density)
+        quarters = [version for _, version, _ in plans.history(net, counters)]
+        projects = {p.id: p for p in plans.PROJECTS}
+
+        def built(portfolio: Sequence[str]) -> list[network.Version]:
+            out = [quarters[-1]]
+            for name in portfolio:
+                version, _ = plans.project_version(projects[name], quarters[-1], net, counters)
+                out.append(network.merge(out[-1], version, name, counters))
+            return out
+
+        def state(version: network.Version) -> dict[str, Any]:
+            lanes = [k for k, link in net.registry.links.items() if link.kind != "last" and version.has_lane(*k)]
+            return {
+                "lanes": {k: [version.capacity(*k), version.time.weight(*k)] for k in lanes},
+                "supply": dict(version.cap.neighbors(network.SRC)),
+                "demand": version.demand(),
+                "sites": set(version.cap.nodes()) - {network.SRC, network.SINK},
+            }
+
+        def follow(version: network.Version, changes: dict[str, Any], back: bool) -> dict[str, Any]:
+            out = state(version)
+            came, left = set(changes["added_sites"]), set(changes["removed_sites"])
+            out["sites"] = out["sites"] - came | left if back else out["sites"] - left | came
+            for kind, u, v, before, after, *minutes in changes["rows"]:
+                value = before if back else after
+                if kind in ("supply", "demand"):
+                    out[kind][v if kind == "supply" else u] = value
+                elif kind in ("capacity", "minutes") and (u, v) in out["lanes"]:
+                    out["lanes"][u, v][kind == "minutes"] = value
+                elif kind in ("add", "remove") and net.registry.links[u, v].kind != "last":
+                    out["lanes"][u, v] = value and [value, *minutes]
+            return {k: x if k == "sites" else {i: y for i, y in x.items() if y is not None} for k, x in out.items()}
+
+        plan = self.report["plan"]
+        sets = [*(q["changes"] for q in self.report["quarters"][1:]), *plan["changes"]]
+        pairs = [*itertools.pairwise(quarters), *itertools.pairwise(built(plan["portfolio"]))]
+        # Projects with lanes: one that is there again, a new one, two that are widened.
+        more = [*itertools.pairwise(built(["osaka-kyushu-ferry", "kanto-ring", "tomei-4"]))]
+        for (old, new), changes in zip([*pairs, *more], [*sets, *(lab._changes(*x) for x in more)], strict=True):
+            with self.subTest(old=old.label, new=new.label):
+                self.assertEqual(follow(new, changes, back=True), state(old))
+                self.assertEqual(follow(old, changes, back=False), state(new))
+        geo = self.report["geo"]
+        today = {(x["u"], x["v"]): [x["capacity"], x["minutes"]] for x in geo["lanes"] if x["capacity"] is not None}
+        self.assertEqual((today, geo["production"]), (state(quarters[-1])["lanes"], state(quarters[-1])["supply"]))
+
     def test_every_loss_is_the_loss_of_an_event(self) -> None:
         # Seed 0 and one event: undamaged, the network used to leave 341 pallets a day undelivered. Every year
         # lost them on top until its last repair, and on the page until its last day.

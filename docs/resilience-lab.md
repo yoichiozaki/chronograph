@@ -48,8 +48,8 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
 - **What can be played.** The worst typhoon, earthquake, flood and snowfall; three whole years
   (a typical one, one that only one year in ten exceeds, and one that only one in a hundred
   exceeds); any of the 2,000 events in the *Events* view; the two years of network changes in the
-  *History* view, quarter by quarter; and the investment plan in the *Plan* view, project by
-  project.
+  *History* view, quarter by quarter, each on the map of its time; and the investment plan in the
+  *Plan* view, project by project.
 - **Today or with the plan.** The time axis draws the undelivered demand of both networks, and a
   table counts both. The switch below the axis shows either network on the map: with the plan, the
   regions that would go short today are green, with the pallets they get.
@@ -210,7 +210,9 @@ Two pairs are mutually exclusive because they change the same lanes differently.
 a small `--density`, some quarters would leave customers short before anything has happened: a depot
 closes, and the feeders of the next one are too thin for the points that move there. Such a quarter also
 widens the lanes in the way, those of the minimum cut, by what is missing, in the same commit, and its
-note says so. The default parameters need none of that.
+note says so. The default parameters need none of that. The report has the network of the last quarter,
+which is today's, and the change sets of all quarters and of the projects in the plan. From these the page
+finds the network whose goods it shows: that of a quarter, today's, or the one with the plan.
 
 **Planner** ([`planning.py`](../examples/resilience_lab/planning.py),
 [`lab.py`](../examples/resilience_lab/lab.py)). The planner minimises the EAL on a stratified

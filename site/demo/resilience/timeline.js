@@ -105,6 +105,43 @@ export function courseStates(report, position, network) {
   );
 }
 
+// ------------------------------------------------------------------ networks
+
+/** The networks that the map draws: `now`, `plan`, those of the `quarters`, of which the last one is `now`, and of the
+ * planner's `rounds`, which go from `now` to `plan`. Each has a `name`; its lanes with their `capacity` and `minutes`,
+ * null for a lane that is not there; and its sites, whether they are `present`, with their `demand` and `production`.
+ * The report has today's network and change sets, which lead back to every quarter and on to every round. */
+export function networks(report) {
+  const { geo } = report;
+  const lane = new Map(geo.lanes.map(({ u, v }, i) => [`${u}|${v}`, i]));
+  const site = new Map(geo.sites.map(([id], i) => [id, i]));
+  const now = {
+    name: "current network",
+    lanes: geo.lanes.map(({ capacity, minutes }) => ({ capacity, minutes })),
+    sites: geo.sites.map(([id, , , , , demand, present]) => ({ present: Boolean(present), demand, production: geo.production[id] ?? 0 })),
+  };
+  /** The other end of a change set, from the network before it or, with `back`, after it. */
+  const follow = (network, changes, name, back = false) => {
+    const [lanes, sites] = [[...network.lanes], [...network.sites]];
+    const set = (list, i, values) => (list[i] = { ...list[i], ...values });
+    for (const [kind, u, v, before, after, minutes] of changes.rows) {
+      const value = back ? before : after, i = lane.get(`${u}|${v}`);
+      if (kind === "supply") set(sites, site.get(v), { production: value ?? 0 });
+      else if (kind === "demand") set(sites, site.get(u), { demand: value ?? 0 });
+      else if (i === undefined) continue; // the map has no lanes of the last mile
+      else if (kind === "capacity" || kind === "minutes") set(lanes, i, { [kind]: value });
+      else set(lanes, i, { capacity: value, minutes: value == null ? null : minutes });
+    }
+    for (const id of changes.added_sites) set(sites, site.get(id), { present: !back });
+    for (const id of changes.removed_sites) set(sites, site.get(id), { present: back });
+    return { name, lanes, sites };
+  };
+  const quarters = [now], rounds = [now];
+  for (let i = report.quarters.length - 1; i > 0; i--) quarters.unshift(follow(quarters[0], report.quarters[i].changes, `network of ${report.quarters[i - 1].label}`, true));
+  report.plan.changes.forEach((changes, i, { length }) => rounds.push(follow(rounds[i], changes, i + 1 < length ? `network of round ${i + 1}` : "network with the plan")));
+  return { now, plan: rounds.at(-1), quarters, rounds };
+}
+
 // ------------------------------------------------------------------ timelines
 
 function finish(timeline) {

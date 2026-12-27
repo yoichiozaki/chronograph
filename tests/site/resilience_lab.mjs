@@ -320,6 +320,40 @@ test("quarters and planning rounds are steps of equal length", () => {
   assert.equal(T.stepCaption(report, rounds, 1), "Bay ferry (¥12B): the average yearly loss falls from 900 to 250 pallet-days.");
 });
 
+test("the networks of the quarters and of the plan follow from today's", () => {
+  // A depot opens with its feeder, then the road is widened and becomes faster. At last the ferry goes with the pier,
+  // the south gets a plant and orders more. The plan brings the ferry back, faster, and widens the road; then the
+  // depot becomes a plant.
+  const lanes = [["North", "South", 150, 50], ["North", "Pier", null, null], ["Bay", "South", 40, 20], ["North", "Bay", null, null]];
+  const sites = [["North", 0, 1], ["South", 0, 1], ["Bay", 0, 1], ["Pier", 0, 0], ["Shop", 45, 1]];
+  const geo = {
+    lanes: lanes.map(([u, v, capacity, minutes]) => ({ u, v, capacity, minutes })),
+    sites: sites.map(([id, demand, present]) => [id, "", "", 0, 0, demand, present]),
+    production: { North: 100, South: 20 },
+  };
+  const change = (rows, added_sites = [], removed_sites = []) => ({ rows, added_sites, removed_sites });
+  const quarters = [
+    null,
+    change([["add", "Bay", "South", null, 40, 20], ["add", "Bay", "Shop", null, 9, 5]], ["Bay"]),
+    change([["capacity", "North", "South", 100, 150], ["minutes", "North", "South", 60, 50]]),
+    change([["remove", "North", "Pier", 70, null, 300], ["supply", "SRC", "North", 120, 100], ["supply", "SRC", "South", null, 20], ["demand", "Shop", "SINK", 30, 45]], [], ["Pier"]),
+  ].map((changes, i) => ({ label: `Q${i + 1}`, changes }));
+  const plan = { changes: [change([["add", "North", "Pier", null, 80, 200], ["capacity", "North", "South", 150, 210]], ["Pier"]), change([["supply", "SRC", "Bay", null, 5]])] };
+  const given = JSON.stringify([geo, quarters, plan]);
+  const all = T.networks({ geo, quarters, plan }), told = [...all.quarters, ...all.rounds.slice(1)];
+  assert.ok(all.now === all.quarters.at(-1) && all.now === all.rounds[0] && all.plan === all.rounds.at(-1));
+  assert.deepEqual(told.map((n) => n.name), ["network of Q1", "network of Q2", "network of Q3", "current network", "network of round 1", "network with the plan"]);
+  assert.deepEqual(told.map((n) => n.lanes.map((l) => l.capacity)), [[100, 70, null, null], [100, 70, 40, null], [150, 70, 40, null], [150, null, 40, null], [210, 80, 40, null], [210, 80, 40, null]]);
+  assert.deepEqual(told.map((n) => n.lanes.map((l) => l.minutes)), [[60, 300, null, null], [60, 300, 20, null], [50, 300, 20, null], [50, null, 20, null], [50, 200, 20, null], [50, 200, 20, null]]);
+  assert.deepEqual(told.map((n) => n.sites.map((s) => Number(s.present)).join("")), ["11011", "11111", "11111", "11101", "11111", "11111"]);
+  assert.deepEqual(told.map((n) => n.sites.map((s) => s.production).slice(0, 3)), [[120, 0, 0], [120, 0, 0], [120, 0, 0], [100, 20, 0], [100, 20, 0], [100, 20, 5]]);
+  assert.deepEqual(told.map((n) => n.sites[4].demand), [30, 30, 30, 45, 45, 45]);
+  assert.equal(JSON.stringify([geo, quarters, plan]), given);
+  // Without a plan, its network is today's.
+  const none = T.networks({ geo, quarters, plan: { changes: [] } });
+  assert.ok(none.plan === none.now && none.rounds.length === 1);
+});
+
 test("days of a year read as dates", () => {
   const months = report.replay.month_days;
   assert.deepEqual([0, 30, 31, 58, 59, 364, 365, 400].map((d) => T.dateOf(d, months)), ["1 Jan", "31 Jan", "1 Feb", "28 Feb", "1 Mar", "31 Dec", "1 Jan, next year", "5 Feb, next year"]);
@@ -573,6 +607,29 @@ if (process.argv[2]) {
     for (const { id, tracks } of timelines) {
       for (const n of T.NETWORKS) for (const s of tracks[n]) assert.ok(!s.goods || [...s.failed].every((lane) => !s.goods[lane]), `${id}, ${n}, day ${s.day}`);
     }
+  });
+
+  test("every network has room for its goods, and in every quarter the lanes of its history", () => {
+    const all = T.networks(real), order = new Map(real.quarters.map((q, i) => [q.version_id, i]));
+    const total = (list) => list.reduce((a, b) => a + b, 0);
+    const carries = (network, goods, label) => goods.forEach((n, i) => assert.ok(Math.abs(n) <= (network.lanes[i].capacity ?? 0), `${label}: ${n} pallets on lane ${i} for ${network.lanes[i].capacity}`));
+    T.quarterTimeline(real).steps.forEach(({ goods }, at) => carries(all.quarters[at], goods, all.quarters[at].name));
+    T.roundTimeline(real).steps.forEach(({ goods }, at) => carries(all.rounds[at], goods, all.rounds[at].name));
+    for (const n of T.NETWORKS) {
+      for (const x of [...real.replay.years, ...Object.values(real.replay.events)]) for (const s of T.trackStates(real, x[n], n)) carries(all[n], s.goods, `${x.id ?? "event"}, ${n}, day ${s.day}`);
+    }
+    for (const [at, { lanes, sites, name }] of all.quarters.entries()) {
+      lanes.forEach(({ capacity, minutes }, i) => {
+        assert.equal(capacity, real.geo.lanes[i].history.filter(([version]) => order.get(version) <= at).at(-1)?.[2] ?? null, `${name}, lane ${i}`);
+        assert.equal(minutes > 0, capacity != null, `${name}, lane ${i}`);
+      });
+      assert.equal(total(sites.map((s) => s.demand)), real.quarters[at].kpi.demand, name);
+    }
+    for (const { sites, name } of [...all.quarters, ...all.rounds]) {
+      assert.ok(total(sites.map((s) => s.production)) >= total(sites.map((s) => s.demand)), name);
+      assert.ok(sites.every((s) => s.present || !(s.demand || s.production)), name);
+    }
+    assert.equal(all.rounds.length, real.plan.portfolio.length + 1);
   });
 
   test("what is short is what is missing", () => {

@@ -65,6 +65,7 @@ import * as T from "./timeline.js";
   const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false, opener: null };
   let D, sites, siteIndex, lanes, laneIndex, events, eventById, quarterByVid, panel, map, player;
   let scenarios, planLanes, chapters, routed; // `routed`: how many single events have their goods in the report
+  let networks; // that the map can draw
   // What the player calls when the scene of the current view changes, and on every frame.
   const painters = {};
 
@@ -87,10 +88,11 @@ import * as T from "./timeline.js";
 
   function init(data) {
     D = data;
-    sites = D.geo.sites.map((r, i) => ({ i, id: r[0], kind: r[1], pref: r[2], lat: r[3], lon: r[4], demand: r[5], present: !!r[6] }));
+    sites = D.geo.sites.map((r, i) => ({ i, id: r[0], kind: r[1], pref: r[2], lat: r[3], lon: r[4], demand: r[5] }));
     siteIndex = new Map(sites.map((s) => [s.id, s]));
     lanes = D.geo.lanes.map((l, i) => ({ ...l, i, present: l.capacity != null }));
     laneIndex = new Map(lanes.map((l) => [laneKey(l.u, l.v), l]));
+    networks = T.networks(D);
     const c = Object.fromEntries(D.events.columns.map((n, i) => [n, i]));
     events = D.events.rows.map((r) => ({
       id: r[c.id], kind: r[c.kind], label: r[c.label], severity: r[c.severity], fp: r[c.footprint],
@@ -216,7 +218,7 @@ import * as T from "./timeline.js";
   function createMap() {
     const root = $("map");
     const inset = D.geo.inset;
-    const production = D.geo.production;
+    let network = null; // the one on the map
     for (const s of sites) {
       const lat = s.lat + (s.pref === "Okinawa" ? inset[0] : 0);
       const lon = s.lon + (s.pref === "Okinawa" ? inset[1] : 0);
@@ -277,16 +279,14 @@ import * as T from "./timeline.js";
     for (const l of lanes) {
       const a = siteIndex.get(l.u), b = siteIndex.get(l.v);
       const geom = { x1: a.x, y1: a.y, x2: b.x, y2: b.y };
-      l.base = `lane ${l.kind}${l.present ? "" : " absent"}`;
-      l.el = svg("line", { ...geom, class: l.base }, gLane);
-      l.hit = svg("line", { ...geom, class: `lane hit${l.present ? "" : " absent"}`, "data-lane": l.i }, gHit);
+      l.el = svg("line", geom, gLane);
+      l.hit = svg("line", { ...geom, "data-lane": l.i }, gHit);
     }
     const radius = { point: 4.2, depot: 6.5, hub: 9.5 };
     for (const kind of ["point", "depot", "hub"]) {
       for (const s of sites) {
         if (s.kind !== kind) continue;
-        s.base = `site ${kind}${s.present ? "" : " absent"}${production[s.id] ? " plant" : ""}`;
-        s.el = svg("circle", { cx: s.x, cy: s.y, r: radius[kind], class: s.base, "data-site": s.i }, gSite);
+        s.el = svg("circle", { cx: s.x, cy: s.y, r: radius[kind], "data-site": s.i }, gSite);
       }
     }
     for (const name of LABELS) {
@@ -298,8 +298,8 @@ import * as T from "./timeline.js";
     const tip = $("tooltip");
     const wrap = root.parentElement;
     const tipFor = (t) => {
-      if (t.dataset.lane != null) return laneTip(lanes[Number(t.dataset.lane)]);
-      if (t.dataset.site != null) return siteTip(sites[Number(t.dataset.site)]);
+      if (t.dataset.lane != null) return laneTip(lanes[Number(t.dataset.lane)], network);
+      if (t.dataset.site != null) return siteTip(sites[Number(t.dataset.site)], network);
       if (t.dataset.tip) return t.dataset.tip;
       return null;
     };
@@ -423,7 +423,7 @@ import * as T from "./timeline.js";
       }
     }
 
-    return Object.assign(api, {
+    Object.assign(api, {
       root,
       insetBox: insetRect,
       project,
@@ -450,13 +450,20 @@ import * as T from "./timeline.js";
         tags = list;
         placeTags();
       },
-      reset() {
+      /** Draws a network and nothing else. */
+      reset(next = networks.now) {
+        if (next !== network) tip.hidden = true; // it told of the other one
+        network = next;
         for (const l of lanes) {
-          l.el.setAttribute("class", l.base);
+          const absent = network.lanes[l.i].capacity == null ? " absent" : "";
+          l.el.setAttribute("class", `lane ${l.kind}${absent}`);
           l.el.removeAttribute("style");
-          l.hit.setAttribute("class", `lane hit${l.present ? "" : " absent"}`);
+          l.hit.setAttribute("class", `lane hit${absent}`);
         }
-        for (const s of sites) s.el.setAttribute("class", s.base);
+        for (const s of sites) {
+          const { present, production } = network.sites[s.i];
+          s.el.setAttribute("class", `site ${s.kind}${present ? "" : " absent"}${production ? " plant" : ""}`);
+        }
         gFoot.replaceChildren();
         gFootInset.replaceChildren();
         gBubble.replaceChildren();
@@ -468,14 +475,14 @@ import * as T from "./timeline.js";
       },
       lane(l, cls) {
         l.el.classList.add(cls);
-        if (!l.present) l.hit.classList.remove("absent");
+        l.hit.classList.remove("absent");
       },
       laneStyle(l, style) {
         Object.assign(l.el.style, style);
       },
       site(s, cls) {
         s.el.classList.add(cls);
-        if (!s.present) s.el.classList.remove("absent");
+        s.el.classList.remove("absent");
       },
       cross(s, tip) {
         const t = svg("text", { x: s.x, y: s.y, class: "xmark", "text-anchor": "middle", "dominant-baseline": "central", "font-size": 30, "data-tip": tip }, gMark);
@@ -514,6 +521,8 @@ import * as T from "./timeline.js";
       },
       inspect: (l) => inspectLane(l),
     });
+    api.reset();
+    return api;
   }
 
   function convexHull(points) {
@@ -555,16 +564,18 @@ import * as T from "./timeline.js";
     return out;
   }
 
-  function laneTip(l) {
-    const crit = l.critical[0] ? `<br>in every minimum cut of ${T.plural(l.critical[0], "event")}` : "";
-    const cap = l.present ? `${fmt(l.capacity)} pallets/day · ${fmt(l.minutes)} min` : "not in the current network";
+  function laneTip(l, network) {
+    const { capacity, minutes } = network.lanes[l.i];
+    // These are the cuts of today's network.
+    const crit = network === networks.now && l.critical[0] ? `<br>in every minimum cut of ${T.plural(l.critical[0], "event")}` : "";
+    const cap = capacity == null ? `not in the ${esc(network.name)}` : `${fmt(capacity)} pallets/day · ${fmt(minutes)} min`;
     return `<b>${esc(laneName(l.u, l.v))}</b><br>${esc(kindLabel(l.kind))} · ${cap}${crit}<br><span style="opacity:.75">click for history</span>`;
   }
 
-  function siteTip(s) {
-    const prod = D.geo.production[s.id];
-    const kind = s.kind === "point" ? `delivery point · ${fmt(s.demand)} pallets/day` : s.kind === "hub" ? "regional hub" : "depot";
-    return `<b>${esc(siteName(s.id))}</b><br>${kind}${prod ? `<br>plant: ${fmt(prod)} pallets/day` : ""}${s.present ? "" : "<br>closed in the current network"}`;
+  function siteTip(s, network) {
+    const { present, demand, production } = network.sites[s.i];
+    const kind = s.kind === "point" ? `delivery point · ${fmt(demand)} pallets/day` : s.kind === "hub" ? "regional hub" : "depot";
+    return `<b>${esc(siteName(s.id))}</b><br>${kind}${production ? `<br>plant: ${fmt(production)} pallets/day` : ""}${present ? "" : `<br>not in the ${esc(network.name)}`}`;
   }
 
   function selectLane(i) {
@@ -589,8 +600,8 @@ import * as T from "./timeline.js";
     box.innerHTML = `<div class="box"><button class="close" aria-label="Close" id="lane-close">×</button>
       <h3>${esc(laneName(l.u, l.v))} <span class="chip">${esc(kindLabel(l.kind))}</span></h3>
       <div class="stats">
-        <div class="stat"><b>${l.present ? fmt(l.capacity) : "–"}</b><span>capacity, pallets/day</span></div>
-        <div class="stat"><b>${l.present ? fmt(l.minutes) : "–"}</b><span>transit, minutes</span></div>
+        <div class="stat"><b>${l.present ? fmt(l.capacity) : "–"}</b><span>capacity now, pallets/day</span></div>
+        <div class="stat"><b>${l.present ? fmt(l.minutes) : "–"}</b><span>transit now, minutes</span></div>
         <div class="stat"><b>${fmt(l.critical[0])}</b><span>events where it is in every min cut</span></div>
         <div class="stat"><b>${fmt(l.critical[1], 2)}</b><span>expected shortfall attributed</span></div>
       </div>
@@ -699,7 +710,7 @@ import * as T from "./timeline.js";
   // One moment of a replay: the damage present, what was just repaired, and who goes short.
   function paintReplay(scene) {
     const { state, today, network, broken, back, events: active } = scene;
-    map.reset();
+    map.reset(networks[network]);
     paintGoods(state.goods);
     if (network === "plan") for (const l of planLanes) map.lane(l, "built");
     for (const e of active) map.footprint(e.fp, e.kind, esc(e.label));
@@ -1302,11 +1313,11 @@ import * as T from "./timeline.js";
           ${metric("Served within a day, intact", k0 ? k0.within_day * 100 : null, k1.within_day * 100, 2, "higher", "%")}
           ${metric("Demand (pallets/day)", k0?.demand, k1.demand, 0, "none")}
         </tbody></table></div>
-        ${changes || `<p class="small">The generated network: ${fmt(D.network.sites)} sites in the current version.</p>`}
+        ${changes || `<p class="small">The generated network, with ${fmt(networks.quarters[0].sites.filter((s) => s.present).length)} sites.</p>`}
       </div>`;
     wireLaneLinks(panel);
 
-    map.reset();
+    map.reset(networks.quarters[S.quarter]);
     map.dim(true);
     map.showAbsent(false);
     if (q.changes) {
@@ -1415,9 +1426,15 @@ import * as T from "./timeline.js";
           ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)}${p.gain_se == null ? "" : ` <span class="muted">± ${fmt(p.gain_se)}</span>`}</td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
         </tbody></table></div>
       </div>`;
+    // The round on the clock again, unless a project was chosen: that one stays on the map of the whole plan.
+    const rest = () => {
+      if (S.tab !== "plan") return; // a row loses the focus with its view, too
+      if (S.project && player.scene.index < P.portfolio.length) highlightProject(S.project);
+      else painters.plan(player.scene);
+    };
     for (const tr of panel.querySelectorAll("tr[data-project]")) {
       for (const type of ["mouseenter", "focusin"]) tr.addEventListener(type, () => highlightProject(tr.dataset.project));
-      for (const type of ["mouseleave", "focusout"]) tr.addEventListener(type, () => highlightProject(S.project));
+      for (const type of ["mouseleave", "focusout"]) tr.addEventListener(type, rest);
       tr.addEventListener("click", () => {
         S.project = S.project === tr.dataset.project ? null : tr.dataset.project;
         history.replaceState(null, "", S.project ? `#plan/${S.project}` : "#plan");
@@ -1431,7 +1448,7 @@ import * as T from "./timeline.js";
 
     // The network after some rounds: the projects built so far, the newest one marked.
     function paintRound(built) {
-      map.reset();
+      map.reset(networks.rounds[built]);
       const mark = (id, cls) => {
         for (const [u, v] of byId.get(id).lanes) {
           const l = u === "SRC" ? null : laneIndex.get(laneKey(u, v));
@@ -1453,7 +1470,7 @@ import * as T from "./timeline.js";
       paintGoods(scene.goods);
     };
     function paint() {
-      map.reset();
+      map.reset(networks.plan);
       map.dim(true);
       map.showAbsent(true);
       const rank = { project: 0, conflicting: 1, chosen: 2 };

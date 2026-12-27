@@ -146,6 +146,8 @@ main.lab { max-width: 1480px; padding-top: .7rem; --below: 4.2rem; }
 .lane.hit.absent { display: none; }
 .show-absent .lane.absent:not(.hit) { display: inline; opacity: .55; stroke-dasharray: 3 4; }
 .lane.heat { stroke: var(--fail); }
+/* damage comes after what the plan has built: a new lane that is cut is a cut lane */
+.lane.built { stroke: var(--add) !important; stroke-width: 3.2 !important; opacity: 1 !important; display: inline; }
 .lane.failed { stroke: var(--fail) !important; stroke-width: 3.4 !important; opacity: 1 !important; stroke-dasharray: none; display: inline; }
 .lane.degraded { stroke: var(--warn) !important; stroke-width: 2.8 !important; opacity: 1 !important; stroke-dasharray: 2 3; }
 .lane.bottleneck { stroke: var(--cut) !important; stroke-width: 4 !important; opacity: 1 !important; }
@@ -155,10 +157,9 @@ main.lab { max-width: 1480px; padding-top: .7rem; --below: 4.2rem; }
 .lane.project { stroke: var(--proposed) !important; stroke-width: 3.4 !important; opacity: 1 !important; display: inline; }
 .lane.chosen { stroke: var(--add) !important; stroke-width: 4 !important; opacity: 1 !important; display: inline; stroke-dasharray: none; }
 .lane.conflicting { stroke: var(--conflict) !important; stroke-width: 4 !important; opacity: 1 !important; display: inline; }
-.lane.built { stroke: var(--add) !important; stroke-width: 3.2 !important; opacity: 1 !important; display: inline; }
 .live .lane { transition: opacity .3s; }
 .live .lane.road, .live .lane.feeder, .live .lane.ring { stroke: color-mix(in srgb, var(--goods) 34%, var(--edge)); }
-.live .lane.sea { stroke-dasharray: none; }
+.live .lane.sea:not(:where(.degraded, .removed)) { stroke-dasharray: none; }
 .lane.repaired { stroke: var(--add) !important; opacity: 1 !important; display: inline; stroke-width: 6 !important; }
 .lane.selected { stroke-width: 6 !important; opacity: 1 !important; filter: drop-shadow(0 0 3px var(--accent)); }
 .dim .lane:not(.failed):not(.degraded):not(.bottleneck):not(.added):not(.removed):not(.changed):not(.project):not(.chosen):not(.conflicting):not(.selected):not(.hit) { opacity: .28; }

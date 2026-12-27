@@ -706,6 +706,9 @@ Versioned knowledge graphs, live queries and exact optimization
   kind, such as a seed of 0.5 or `True`, whose report the command line could not make again (#657).
   `lab.comparable` gives what two reports with the same parameters have in common: all but the timings
   and, which the guide had not said, the lineage numbers in the version IDs (#658).
+  The *History* view draws every quarter on the network of its time. It marked the changes on the map of
+  today: a ferry was missing in the two quarters in which it still carried 489 pallets a day, and a
+  depot and a plant stood there before they opened (#667).
   The *Plan* view calls a portfolio the best one only
   where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
   gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out

@@ -1816,6 +1816,19 @@ order.
       browser check reads the loss of every return period from the line that is drawn. Rejected: keeping
       the steps around the periods of the table only (between them the chart would be as wrong, and nobody
       would notice); calling the chart approximate (it shows a few hundred numbers).
+    - **The map has the network whose goods it shows (#667).** It knew today's network only. In the
+      *History* view a ferry was missing in the two quarters in which it still carried 489 pallets a day,
+      and a depot in all five that it had left, while another depot and a plant stood there before they
+      opened. With the plan, its stock point in Okinawa was no plant, and the tooltip of a road that it
+      widens had the capacity of today. The report has today's network and the change sets of all quarters
+      and of the projects in the plan, each with all that it takes to follow it in either direction, and
+      the page follows them to the network of a view. A test does so between the versions themselves.
+      Pointing at a project shows it on the whole plan, and then the round on the clock comes back. The box
+      of a lane says that its figures are today's. Damage is drawn over what the plan has built (406 of the
+      2,000 events cut or slow a new lane, and it stayed green), and a sea route that is slowed or goes is
+      dashed as in the legend. Rejected: a list of lanes and sites for each of these networks in the report
+      (226 and 1,420, of which a few differ); the capacity histories of the lanes, which the report has as
+      well (they know nothing of depots, plants and transit times).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.

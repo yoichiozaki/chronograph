@@ -8,6 +8,7 @@ version IDs; :func:`comparable` gives what they have in common.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -221,7 +222,8 @@ def _footprint(fp: Footprint) -> list[Any]:
 def _changes(old: Version, new: Version) -> dict[str, Any]:
     """Lane-level change set between two versions: rows ``[kind, u, v, before, after]`` with kind
     ``add``/``remove``/``capacity``/``minutes`` for lanes, ``supply`` for ``SRC`` arcs and
-    ``demand`` for ``SINK`` arcs (``None`` for absent)."""
+    ``demand`` for ``SINK`` arcs (``None`` for absent). The rows of ``add`` and ``remove`` are about
+    the capacity and end with the minutes, so that either version follows from the other one."""
     cap, tim = cg.diff(old.cap, new.cap), cg.diff(old.time, new.time)
     rows: dict[tuple[str, str, str], list[Any]] = {}
 
@@ -243,6 +245,9 @@ def _changes(old: Version, new: Version) -> dict[str, Any]:
     for u, v, w0, w1 in tim.weight_changes:
         if SRC not in (u, v):
             put("minutes", u, v, w0, w1)
+    for kind, a, b in rows:
+        if kind in ("add", "remove"):
+            rows[kind, a, b].append((new if kind == "add" else old).time.weight(a, b))
     order = {"add": 0, "remove": 1, "capacity": 2, "minutes": 3, "supply": 4, "demand": 5}
     return {
         "added_sites": cap.added_nodes,
@@ -528,6 +533,7 @@ class Lab:
                 ],
                 "steps": steps,
                 "portfolio": list(plan.projects),
+                "changes": [_changes(a, b) for a, b in itertools.pairwise(rounds)],  # of each of them, in this order
                 "spent": plan.cost,
                 "eal_after": round(plan.value, 1),
                 "final_version_id": plan.version.cap.version_id,
