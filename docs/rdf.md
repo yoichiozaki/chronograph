@@ -272,8 +272,9 @@ for ours, theirs in ((gone, more), (more, gone), (ann, ben)):
 
 The merge has the triples that both sides have, and those that one of them has added. The order of the
 two does not matter. A conflict is about one triple: both sides have annotated it in different ways, or
-one has annotated it and the other one has deleted it. Its `kind` is `"attribute"`, with the subject and
-object as `edge` and the predicate as `key`. Without the option, the engine compares nodes as well:
+one has changed its annotation and the other one has deleted it. Its `kind` is `"attribute"`, with the
+subject and the object as `edge` and the triple's [edge key](#the-mapping) as `key`. Without the option,
+the engine compares nodes as well:
 
 ```python
 for ours, theirs, kind in ((gone, more, "missing_endpoint"), (more, gone, "node_in_use")):

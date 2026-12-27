@@ -864,9 +864,8 @@ check("whoever accepts what is there already keeps what else is said about it", 
   for (const name of ["note", "votes", "urn:when"]) assert.deepEqual(after[name], attrs[name], name);
 });
 
-/** Runs `action` on a studio while the engine fails the `nth` call after its commit, or after another
- * operation. */
-function broken(nth, action, after = ["commit", "sparql_update"], own = studio) {
+/** Runs `action` while the engine fails the `nth` call after its commit, or after another operation. */
+function broken(nth, action, after = ["commit", "sparql_update"]) {
   let left = null;
   const call = (op, fields) => {
     if (left !== null && --left === 0) throw new Error(`no ${op}`);
@@ -874,18 +873,11 @@ function broken(nth, action, after = ["commit", "sparql_update"], own = studio) 
     if (after.includes(op)) left = nth;
     return result;
   };
-  own.cg = {
-    call,
-    query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }),
-    merge: (ours, theirs, message, timestamp, options) => call("merge", { ...options, ours, theirs, message, timestamp }),
-    content: (s) => cg.content(s),
-    diff: (a, b) => cg.diff(a, b),
-    release: (...handles) => cg.release(...handles),
-  };
+  studio.cg = { call, query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }), content: (s) => cg.content(s), diff: (a, b) => cg.diff(a, b), release: (...handles) => cg.release(...handles) };
   try {
     return action();
   } finally {
-    own.cg = cg;
+    studio.cg = cg;
     assert.equal(left, 0, "the call that was to fail was made");
   }
 }
@@ -971,8 +963,9 @@ check("no merge and no undo leaves a term without triples", () => {
     const read = (query) => sorted(cg.query(rec.snapshot, query).rows.flat());
     assert.deepEqual([read("MATCH (a)-->(b) RETURN id(a) + ' ' + id(b)"), read("MATCH (n) RETURN id(n)")], [sorted(triples), sorted(ends(triples))], what);
     assert.equal(rec.parentVersion, versions[1]);
-    const other = [[nodes, ends(triples)], [ends(triples), nodes]].map(([some, others]) => [...some].some((id) => !others.has(id)));
-    other.forEach((met_, i) => { met[what][i] += met_; });
+    const beyond = (some, others) => [...some].some((id) => !others.has(id));
+    const other = [beyond(nodes, ends(triples)), beyond(ends(triples), nodes)];
+    met[what] = met[what].map((n, i) => n + other[i]);
     if (other.includes(true)) assert.ok(readsBack(small, rec.version));
   };
   for (let round = 0; round < 200; round++) {
