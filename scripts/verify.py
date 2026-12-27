@@ -250,7 +250,8 @@ KILLED = 0x40010004 if os.name == "nt" else -signal.SIGKILL
 def process_tree(argv: Sequence[str], **options: Any) -> Iterator[tuple[subprocess.Popen[bytes], Callable[[], None]]]:
     """A command that has been started, and a function that ends it with every process that comes from it. That
     includes those that it leaves behind, whose parent is gone: on Windows a job object holds them all, elsewhere a
-    process group (which a process can leave)."""
+    process group (which a process can leave). The job object also ends them if this process ends before the command,
+    however that happens; elsewhere see end_by_exception()."""
     if os.name != "nt":
         proc = subprocess.Popen(argv, start_new_session=True, **options)
 
@@ -265,16 +266,42 @@ def process_tree(argv: Sequence[str], **options: Any) -> Iterator[tuple[subproce
     import ctypes
     from ctypes import wintypes
 
+    class Basic(ctypes.Structure):
+        """JOBOBJECT_BASIC_LIMIT_INFORMATION."""
+
+        _fields_ = (
+            ("times", wintypes.LARGE_INTEGER * 2),
+            ("flags", wintypes.DWORD),
+            ("working_set", ctypes.c_size_t * 2),
+            ("processes", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t),
+            ("classes", wintypes.DWORD * 2),
+        )
+
+    class Extended(ctypes.Structure):
+        """JOBOBJECT_EXTENDED_LIMIT_INFORMATION."""
+
+        _fields_ = (("basic", Basic), ("io", ctypes.c_ulonglong * 6), ("memory", ctypes.c_size_t * 4))
+
     kernel32, ntdll = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll")
     kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
     kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel32.CloseHandle.argtypes = ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
+
+    def limit(flags: int) -> bool:
+        extended = Extended(basic=Basic(flags=flags))
+        return bool(kernel32.SetInformationJobObject(job, 9, ctypes.byref(extended), ctypes.sizeof(extended)))
+
+    kill_on_close = 0x2000
     try:
+        if not limit(kill_on_close):
+            raise ctypes.WinError(ctypes.get_last_error())
         # Suspended until it is in the job, for a process belongs to the job of the one that starts it.
         create_suspended = 0x4
         proc = subprocess.Popen(argv, creationflags=create_suspended, **options)
@@ -285,7 +312,21 @@ def process_tree(argv: Sequence[str], **options: Any) -> Iterator[tuple[subproce
             raise error
         yield proc, lambda: kernel32.TerminateJobObject(job, KILLED)
     finally:
+        # A command that has come to its end may leave a service behind that other builds use (mspdbsrv.exe of MSVC).
+        limit(0)
         kernel32.CloseHandle(job)
+
+
+def end_by_exception() -> None:
+    """Makes the signals that ask this process to end raise an exception, as Ctrl+C does, so that execute() ends the
+    command that runs. It has a process group of its own, which the signal does not reach."""
+
+    def end(number: int, _: object) -> None:
+        sys.exit(128 + number)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), end)
 
 
 def joined(thread: threading.Thread, timeout: float) -> bool:
@@ -357,6 +398,7 @@ class Runner:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.results: list[StepResult] = []
         self.extra: dict[str, object] = {}
+        self._write_summary("UNFINISHED")
 
     def _log_path(self, name: str) -> Path:
         return self.out_dir / f"{len(self.results):02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:80]}.log"
@@ -2114,6 +2156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
+    end_by_exception()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument(

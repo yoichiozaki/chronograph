@@ -1797,6 +1797,7 @@ def selected(shard: str = "1/1", match: str = "") -> list[int]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    verify.end_by_exception()
     parser = argparse.ArgumentParser(description="Deliberate defects that one named test each must catch.")
     parser.add_argument("--shard", default="1/1", metavar="K/N", help="only part K of N (default: %(default)s)")
     parser.add_argument("--match", default="", metavar="TEXT", help="only names, files and tests that contain TEXT")

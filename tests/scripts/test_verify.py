@@ -999,6 +999,7 @@ class RunnerGate(unittest.TestCase):
 
     def test_the_evidence_is_there_before_the_run_ends(self) -> None:
         # Somebody may end the run from outside, as a CI job at its limit.
+        self.assertEqual((self.summary()["result"], self.summary()["steps"]), ("UNFINISHED", []))
         self.run_step("")
         look = (
             "import json, pathlib, time\n"
@@ -1014,6 +1015,31 @@ class RunnerGate(unittest.TestCase):
         log = (verify.ROOT / step.log).read_text(encoding="utf-8")
         self.assertEqual(log, "so far\nso far UNFINISHED 1\n")
         self.assertEqual((self.summary()["result"], len(self.summary()["steps"])), ("PASS", 2))
+
+    def test_a_run_that_is_ended_leaves_no_process_behind(self) -> None:
+        # Its command would go on without anybody who watches the time limit.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            beat = Path(tmp) / "beat"
+            work = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
+            command = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"
+            script = (
+                f"import os, pathlib, sys\nsys.path.insert(0, {str(REAL_ROOT / 'scripts')!r})\nimport verify\n"
+                f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
+                "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
+                f"verify.profile_quick = lambda r: r.run('works', [sys.executable, '-c', {command!r}])\n"
+                "verify.main(['--profile', 'quick'])\n"
+            )
+            run = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 60
+            while not beat.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(beat.exists())
+            run.terminate()
+            self.assertNotEqual(run.wait(60), 0)
+            time.sleep(0.5)
+            beat.unlink()
+            time.sleep(1.5)
+            self.assertFalse(beat.exists())
 
 
 class SiteTests(unittest.TestCase):

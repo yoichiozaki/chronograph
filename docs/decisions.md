@@ -1981,10 +1981,11 @@ order.
     added looked at less than they claimed, and one of them could wait forever.
     - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
       Windows a job object has all of these processes, because a command starts suspended until it is in
-      there; elsewhere a process group has them. A process can leave its group, so the wait for the output
-      after the limit has an end as well, and the result says that something may still run. Rejected:
-      `taskkill /T` (it looks for the children of a process that may be gone), and the output in a file (a
-      command would count as done while its children still write).
+      there; elsewhere a process group has them. The job also ends them when somebody ends the script itself;
+      the group does not, so there the script answers to the signal. A process can leave its group, so the wait
+      for the output after the limit has an end as well, and the result says that something may still run.
+      Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
+      file (a command would count as done while its children still write).
     - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
       two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
       have several times that, and a test compares the two. A mutant that is ended is not caught, because
