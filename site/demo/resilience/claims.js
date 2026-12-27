@@ -30,6 +30,14 @@ export function sampleText(sample) {
   return `${plural(events, "event")} ${generator}. <b>Only ${number(covered)} of the strata ${have} any</b>: ${stand} for ${percent(coverage)} of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones${absent.length ? `; the sample has ${absent.join(" and ")}` : ""}.`;
 }
 
+/** Which single events have their goods in a report, `count` of them: `worst` of all and `each` of every
+ * hazard at most, for an event without a loss is none of them. */
+export function goodsText(count, { top_events: worst, replay_per_kind: each }) {
+  if (!count) return "the goods of single events were not computed";
+  const chosen = [[worst, "of all"], [each, "of each hazard"]].filter(([n]) => n).map(([n, of]) => `the ${n === 1 ? "" : `${number(n)} `}worst ${of}`);
+  return `the goods were computed for ${plural(count, "event")} only: those with a loss among ${chosen.join(" and ")}, by the demand that is unserved on the day`;
+}
+
 /** What the exact search says about the greedy portfolio at one budget (a row of `plan.exact`): `gap`, the
  * part of the best portfolio's savings that it misses, or a bound of that, and how the search ended. */
 export function searchResult({ gap, nodes, proved }) {

@@ -344,6 +344,14 @@ test("a sample stands for the strata that it has events of", () => {
   assert.match(words(claims.sampleText({ ...partial, by_kind: whole.by_kind })), /which are the rarest ones\.$/);
 });
 
+test("the goods are those of events that are among the worst of all or of their hazard", () => {
+  const text = (count, worst, each) => claims.goodsText(count, { top_events: worst, replay_per_kind: each });
+  assert.equal(text(63, 40, 15), "the goods were computed for 63 events only: those with a loss among the 40 worst of all and the 15 worst of each hazard, by the demand that is unserved on the day");
+  assert.equal(text(1, 40, 0), "the goods were computed for 1 event only: those with a loss among the 40 worst of all, by the demand that is unserved on the day");
+  assert.match(text(4, 0, 1), /among the worst of each hazard, by/);
+  assert.equal(text(0, 40, 15), "the goods of single events were not computed");
+});
+
 if (process.argv[2]) {
   const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
@@ -402,6 +410,14 @@ if (process.argv[2]) {
       assert.ok(timeline.seconds > 30 && timeline.seconds < 120, `${timeline.seconds} s`);
     }
     assert.equal(real.replay.years.length, 3);
+  });
+
+  test("the goods are there for the events that the page names", () => {
+    const { top_events: worst, replay_per_kind: each } = real.meta.params;
+    const ranked = rows.filter((row) => row[column.unserved]).sort((a, b) => b[column.unserved] - a[column.unserved] || a[column.id] - b[column.id]);
+    const place = (row, among) => among.indexOf(row);
+    const chosen = ranked.filter((row) => place(row, ranked) < worst || place(row, ranked.filter((r) => r[column.kind] === row[column.kind])) < each);
+    assert.deepEqual(sorted(chosen.map((row) => String(row[column.id]))), sorted(Object.keys(real.replay.events)));
   });
 
   test("what the page says about the plan is what the report proves", () => {

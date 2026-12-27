@@ -144,6 +144,19 @@ await browserChecks(page, async (t) => {
   await press(`[data-event="${typhoon}"]`);
   await until(`window.lab.player.playing && window.lab.player.timeline.id === ${typhoon}`, "the chosen event to play");
   check("choosing an event plays it", (await evaluate(`location.hash`)) === `#events/${typhoon}`);
+  // They are those of the worst events of all and of every hazard. So a severe event can be without them
+  // while a milder one has them, and the page says why.
+  const ranked = report.events.rows.filter((row) => row[column.unserved]).sort((a, b) => b[column.unserved] - a[column.unserved] || a[column.id] - b[column.id]);
+  const routed = Object.keys(report.replay.events).length;
+  const severe = ranked.slice(0, routed).find((row) => !report.replay.events[row[column.id]]);
+  const milder = ranked.slice(routed).find((row) => report.replay.events[row[column.id]]);
+  const notes = [];
+  for (const row of [severe, milder]) {
+    await load(`events/${row[column.id]}`);
+    notes.push((await text("#event-detail p")).replace(/\s+/g, " "));
+  }
+  const { top_events: top, replay_per_kind: each } = report.meta.params;
+  check("an event without goods says which events have them", notes[0].includes(`the goods were computed for ${routed} events only: those with a loss among the ${top} worst of all and the ${each} worst of each hazard`) && !notes[1].includes("goods"), JSON.stringify(notes));
 
   // The list of events is one stop for Tab; within it the arrow keys move, and the focus, the
   // selection, the details and the address stay together.

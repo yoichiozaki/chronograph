@@ -155,7 +155,8 @@ events overlaps: an element hit twice comes back with its later repair, and a la
 keeps the worse factors. Every day on which that changes is a commit on one chain with the day as
 its timestamp. The change set is the `diff` between the two days, applied with `apply_diff`; the
 flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
-done for single events: 63 with their goods (the 40 worst and the 15 worst of each hazard), and
+done for single events: 63 with their goods (the 40 worst of all and the 15 worst of each hazard, by
+the demand that is unserved on the day), and
 for all others the report holds the *course* of the event, the checkpoint at which every element
 comes back, from which the page replays them without goods.
 
@@ -476,7 +477,8 @@ the generator that the others cover), `--budget` (billion yen; 0 builds nothing)
 k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound search may
 evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of the greedy
 gap instead of a proof), `--replay-years` (simulated years from which the shown ones are picked) and
-`--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst ones). A
+`--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst of all; events
+without a loss are not among them). A
 value out of range is a usage error that names the option, and nothing is run or written; `Params`
 refuses the same values with a `ValueError`.
 The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`,

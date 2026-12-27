@@ -1202,7 +1202,7 @@ import * as T from "./timeline.js";
       <h2><span class="chip ${e.kind}">${KIND_LABEL[e.kind]}</span> ${esc(e.label)}</h2>
       <p class="muted small">Event #${e.id}${e.cached ? " · outcome reused from an identical branch (content-digest cache)" : ""}
         · <button class="mini" id="zoom-event">Zoom to the event</button>${eventTimeline(id).goods ? "" : `
-        · its replay shows lanes, sites and cut-off customers; the goods were computed for the ${fmt(Object.keys(D.replay.events).length)} worst events`}</p>
+        · its replay shows lanes, sites and cut-off customers; ${claims.goodsText(Object.keys(D.replay.events).length, D.meta.params)}`}</p>
       <div class="stats">
         ${stat(fmt(e.unserved), "unserved pallets/day", pct(e.unserved / N.demand, 2))}
         ${stat(fmt(e.isolated), "cut off from every plant")}
