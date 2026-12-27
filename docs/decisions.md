@@ -3009,9 +3009,9 @@ order.
        too, and would need twins); a property of the lineage (it would have to be a part of the format and
        of every commit ID).
      - **`merge_changes` takes it, too.** With one base, `apply_diff` finds the nodes by itself. With
-       several, each element is decided alone, and a node could come without its edges. With the option the
-       change set names the nodes that come and go with everything in it that is no conflict, so it equals
-       the difference between `ours` and the merge.
+       several, each element is decided alone, and a node can come without its edges (in 5 of 958 merges
+       of random histories). With the option the change set names the nodes that come and go with
+       everything in it that is no conflict, so it equals the difference between `ours` and the merge.
      - **A merge knows the nodes that it has decided about.** A merge used to have no change of its own
        (decision 101), and later merges rest on that. Now it can take a node that no commit has removed.
        It keeps a list of these nodes, and later merges take it for a commit that has changed them. So
@@ -3019,15 +3019,16 @@ order.
        that, others nothing. A node with edges needs no base, so a search for it that takes too long is no
        error here. Rejected: a mark that a merge has changed nodes, without saying which (every later merge
        would compare all nodes along the parents, back to that merge).
-     - **How a merge was made is found out, not stored.** Repositories store no option, and the commit IDs
-       of one content must not differ. Whoever makes a merge again tries the ordinary rule first and then
-       this one. If only this one gives the content of the merge, it is made again with it, also when
-       nobody has asked for the option: what was no conflict must not become one, and no triple may come
-       or go. That holds in the process that made the merge as well, so a loaded history behaves like the
-       one that was stored. Rejected: a mark in memory (it would be gone after a load), and replaying such
-       a merge as the changes of an ordinary commit (what the new base has undone would come back).
-     - **How it is tested.** A model that knows sets of triples only follows random histories through every
-       function, both orders, and two writers of a repository before and after a load. A second one
-       defines merges by sets of commits, for any graph, also with nodes that stand alone, crossed merges and
-       merges with and without the option in one history. In 4,000 histories it agreed on 699,205 merges, 10,163
-       of which take or keep a node other than the rule for nodes would.
+     - **How a merge was made is found out, not stored.** Repositories do not know the option, and commit
+       IDs do not depend on it. Whoever makes a merge again tries the ordinary rule first and then this one.
+       If only this one gives the content of the merge, it is made again with it, also when nobody has
+       asked for the option: what was no conflict must not become one, and no triple may come or go. That
+       holds in the process that made the merge as well, so a loaded history behaves like the one that was
+       stored. Rejected: a mark in memory (it would be gone after a load), and replaying such a merge as
+       the changes of an ordinary commit (what the new base has undone would come back).
+     - **How it is tested.** A model that knows sets of triples only follows random histories through
+       every function, both orders, and two writers of a repository before and after a load. A second one
+       defines merges by sets of commits, for any graph, also with nodes that stand alone, crossed merges
+       and merges with and without the option in one history. The first one agreed on all 238,993 merges
+       of 2,000 histories, the second one on all 699,205 merges of 4,000 histories. In 7,554 and 10,163 of
+       these, a node goes or stays that the rule for nodes would have kept or taken.
