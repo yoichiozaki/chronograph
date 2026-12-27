@@ -51,7 +51,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::hash::Hash;
@@ -97,6 +97,11 @@ const MARKER_TEXT: &str = "chronograph repository, format 1\n";
 const PUBLISH_ATTEMPTS: usize = 1000;
 /// How often other work starts again because a garbage collection got in between.
 const COLLECTED_ATTEMPTS: usize = 100;
+/// How often [`Repository::look_up`] looks at a ref that moves whenever it looks. Moving a ref takes
+/// much longer than a look, so this many are never needed; but a look has to end.
+const REF_LOOKS: usize = 100;
+/// How many refs [`Repository::refs`] looks at together. On POSIX, their files are open meanwhile.
+const REFS_AT_ONCE: usize = if cfg!(unix) { 16 } else { 256 };
 
 /// Content-addressed ID of a commit together with its whole history: the SHA-256 of its
 /// canonical object (see the module documentation). Displayed as 64 lowercase hex digits.
@@ -713,7 +718,14 @@ fn write_atomic(
         let written = ready().and_then(|()| {
             #[cfg(test)]
             tests::step("write: ready");
-            let written = file.write_all(data).and_then(|()| file.sync_all());
+            let written = file.write_all(data).and_then(|()| {
+                if cfg!(not(unix)) && !keep_existing {
+                    // Readers tell it from the file it replaces by this time (see [`RefFile`]). The
+                    // file system takes it from a clock that stands still for milliseconds.
+                    let _ = file.set_modified(SystemTime::now());
+                }
+                file.sync_all()
+            });
             written.map_err(|e| io_error(&tmp, e))
         });
         drop(file);
@@ -749,6 +761,86 @@ fn write_atomic(
     #[cfg(test)]
     tests::step("write: done");
     sync_dir(dir)
+}
+
+/// A ref file as it was read. Writers replace or delete such a file, but never change it.
+struct RefFile {
+    content: Vec<u8>,
+    /// Device and inode number, which no other file gets while this one is open.
+    #[cfg(unix)]
+    id: (u64, u64),
+    #[cfg(unix)]
+    _open: fs::File,
+    /// The time it was written. Elsewhere the standard library tells no numbers of files, but
+    /// writers give every ref file a time of its own ([`write_atomic`]).
+    #[cfg(not(unix))]
+    id: SystemTime,
+}
+
+impl RefFile {
+    /// Reads the file of a ref; `None` if there is none.
+    fn read(path: &Path) -> Result<Option<RefFile>> {
+        let read = || -> io::Result<_> {
+            let mut file = fs::File::open(path)?;
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            let metadata = file.metadata()?;
+            Ok(Some(RefFile {
+                content,
+                #[cfg(unix)]
+                id: {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.dev(), metadata.ino())
+                },
+                #[cfg(unix)]
+                _open: file,
+                #[cfg(not(unix))]
+                id: metadata.modified()?,
+            }))
+        };
+        let read = retrying(|| match read() {
+            // Absent, below a ref (a file where a directory would be), or a directory: it holds the
+            // refs nested below the name, which is not a ref itself.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::IsADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            // Windows does not say that it is a directory.
+            Err(_) if path.is_dir() => Ok(None),
+            other => other,
+        });
+        read.map_err(|e| io_error(path, e))
+    }
+
+    /// Whether `other` is this file.
+    fn is(&self, other: &RefFile) -> bool {
+        self.id == other.id && self.content == other.content
+    }
+
+    /// The commit that this file of ref `name` holds.
+    fn commit(&self, name: &str) -> Result<CommitId> {
+        let text = std::str::from_utf8(&self.content).ok();
+        text.and_then(|text| text.trim_end().parse().ok())
+            .ok_or_else(|| invalid(format!("ref {name:?} is corrupted")))
+    }
+}
+
+/// `name` with the case of every letter swapped.
+fn swap_case(name: &str) -> String {
+    let swap = |c: char| {
+        if c.is_ascii_uppercase() {
+            c.to_ascii_lowercase()
+        } else {
+            c.to_ascii_uppercase()
+        }
+    };
+    name.chars().map(swap).collect()
 }
 
 /// The first bytes of an object: enough for [`links_in`].
@@ -791,41 +883,60 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 /// reported as done before it would survive a crash. Elsewhere (Windows) the standard library
 /// cannot sync a directory, and the file system's metadata journal is relied upon.
 fn sync_dir(dir: &Path) -> Result<()> {
+    try_sync_dir(dir).map_err(|e| io_error(dir, e))
+}
+
+/// [`sync_dir`] for callers that act on the kind of the error.
+fn try_sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::observe_sync(dir)?;
     if cfg!(unix) {
-        fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| io_error(dir, e))?;
+        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
 
 /// Creates directory `dir` and its missing ancestors, syncing the parent of every directory it
 /// creates (see [`sync_dir`]), so that each new directory is durable before anything is written
-/// into it.
+/// into it. Starts again if another writer removes one of them meanwhile
+/// ([`Repository::prune_ref_dirs`]).
 fn create_dirs(dir: &Path) -> Result<()> {
-    let mut missing = Vec::new();
-    let mut cur = dir;
-    while !cur.as_os_str().is_empty() && !cur.is_dir() {
-        missing.push(cur);
-        match cur.parent() {
-            Some(parent) => cur = parent,
-            None => break,
+    let mut attempts = 0;
+    loop {
+        let is_there = |dir: &Path| dir.as_os_str().is_empty() || dir.is_dir();
+        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !is_there(d)).collect();
+        let mut from_above = missing.iter().rev();
+        match from_above.try_for_each(|d| create_dir(d).map_err(|e| (*d, e))) {
+            // Unless the whole path does not exist, the one above was there a moment ago.
+            Err((_, e))
+                if e.kind() == io::ErrorKind::NotFound
+                    && missing.last().is_some_and(|d| d.parent().is_some())
+                    && attempts < 100 =>
+            {
+                attempts += 1;
+            }
+            done => return done.map_err(|(d, e)| io_error(d, e)),
         }
     }
-    for d in missing.into_iter().rev() {
-        match fs::create_dir(d) {
-            Ok(()) => {}
-            // Created by another writer at the same moment: sync its entry all the same.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
-            Err(e) => return Err(io_error(d, e)),
-        }
-        #[cfg(test)]
-        tests::observe(tests::Event::Created(d.to_path_buf()));
-        sync_dir(parent_dir(d))?;
+}
+
+/// Creates directory `dir` and syncs the one it is in; `NotFound` if either is not there (any more).
+fn create_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::look("dirs");
+    match retrying(|| fs::create_dir(dir)) {
+        Ok(()) => {}
+        // Created by another writer at the same moment: sync its entry all the same.
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && retrying(|| fs::metadata(dir))?.is_dir() => {}
+        Err(e) => return Err(e),
     }
-    Ok(())
+    #[cfg(test)]
+    tests::observe(tests::Event::Created(dir.to_path_buf()));
+    #[cfg(test)]
+    tests::look("dirs");
+    try_sync_dir(parent_dir(dir))
 }
 
 /// The names in directory `dir`, and whether each one is a directory or a link to one (what is
@@ -863,21 +974,27 @@ fn entries_in(dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
     }
 }
 
-/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise fails,
-/// keeping every directory that holds one.
-fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
+/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise keeps
+/// every directory that holds one and returns a file, which is a lock file only if all of them are.
+fn remove_empty_dirs(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut lock = None;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove_empty_dirs(&entry.path())?;
+        let held = if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::DirectoryNotEmpty,
-                "the directory holds a ref or a lock",
-            ));
+            Some(entry.path())
+        };
+        if held.as_deref().is_some_and(is_lock) {
+            lock = held;
+        } else if held.is_some() {
+            return Ok(held);
         }
     }
-    remove_empty_dir(dir)
+    if lock.is_none() {
+        remove_empty_dir(dir)?;
+    }
+    Ok(lock)
 }
 
 /// Removes directory `dir` if it is empty. A link to a directory stays: Windows would remove the
@@ -892,18 +1009,25 @@ fn remove_empty_dir(dir: &Path) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
+/// Whether this is the name of a lock file.
+fn is_lock(path: &Path) -> bool {
+    path.extension().is_some_and(|end| end == "lock")
+}
+
 /// An exclusive lock file, removed on drop.
 struct LockFile(PathBuf);
 
 impl LockFile {
-    fn acquire(path: PathBuf, timeout: Duration) -> Result<LockFile> {
+    /// Creates the lock file `path`, waiting for others that hold it (`Locked` after `timeout`).
+    /// `None` if there is no directory to create it in.
+    fn acquire(path: PathBuf, timeout: Duration) -> Result<Option<LockFile>> {
         let start = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(LockFile(path));
+                    return Ok(Some(LockFile(path)));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
                     if start.elapsed() >= timeout {
@@ -912,6 +1036,7 @@ impl LockFile {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(20));
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(io_error(&path, e)),
             }
         }
@@ -920,7 +1045,8 @@ impl LockFile {
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Left behind, it would keep out every writer until somebody deletes it by hand.
+        let _ = retrying(|| fs::remove_file(&self.0));
     }
 }
 
@@ -980,6 +1106,8 @@ pub(crate) fn check_ref_name(name: &str) -> Result<()> {
 /// ```
 pub struct Repository {
     root: PathBuf,
+    /// Where the `refs` directory really is, if known (see [`Repository::is_told`]).
+    real_refs: PathBuf,
     lock_timeout: Duration,
     /// Remembered versions, one per commit (see [`Repository::remember`]). With a commit, its
     /// whole history is remembered.
@@ -1017,8 +1145,10 @@ impl Repository {
     /// Opens an existing repository; `Io` if `path` is not one. A relative `path` is resolved
     /// against the current directory now (see [`Repository::path`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Repository> {
+        let root = absolute(path.as_ref())?;
         let repo = Repository {
-            root: absolute(path.as_ref())?,
+            real_refs: fs::canonicalize(root.join("refs")).unwrap_or_default(),
+            root,
             lock_timeout: Duration::from_secs(10),
             loaded: Mutex::new(HashMap::new()),
         };
@@ -1505,64 +1635,95 @@ impl Repository {
     /// The commit a ref points to, `None` if there is no such ref. Names are compared exactly, also
     /// where the file system ignores case: `MAIN` is not `main`.
     pub fn get_ref(&self, name: &str) -> Result<Option<CommitId>> {
-        self.read_ref(name, true)
+        Ok(self.look_up(&[name])?[0])
     }
 
-    /// The commit in the file of ref `name`. Where the file system ignores case, the file opens
-    /// under other spellings of its name, too; with `exact` those are no refs.
-    fn read_ref(&self, name: &str, exact: bool) -> Result<Option<CommitId>> {
-        let path = self.ref_path(name)?;
-        // A directory holds the refs nested below `name`, which is not a ref itself.
-        if path.is_dir() {
-            return Ok(None);
-        }
-        match read_retrying(&path) {
-            Ok(_) if exact && !self.is_spelled(name)? => Ok(None),
-            Ok(bytes) => std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|text| text.trim_end().parse().ok())
-                .map(Some)
-                .ok_or_else(|| invalid(format!("ref {name:?} is corrupted"))),
-            // Absent, or below a ref (a file where a directory would be).
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
+    /// The commits that refs `names` point to, `None` for each one that does not exist.
+    fn look_up(&self, names: &[&str]) -> Result<Vec<Option<CommitId>>> {
+        let mut out = vec![None; names.len()];
+        let mut files = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let path = self.ref_path(name)?;
+            if let Some(file) = RefFile::read(&path)? {
+                files.push((i, path, file));
             }
-            Err(_) if path.is_dir() => Ok(None),
-            Err(e) => Err(io_error(&path, e)),
         }
+        // Where the file system ignores case, a file opens under every spelling of its name. So ask
+        // how it is spelled, and then read it again: if others have deleted or replaced it
+        // meanwhile, the answer was about another file, or about none.
+        let mut looks = 0;
+        while let Some((_, path, _)) = files.first() {
+            if looks == REF_LOOKS {
+                return Err(Error::Io {
+                    path: path.display().to_string(),
+                    message: "the ref moves faster than it can be read".into(),
+                });
+            }
+            looks += 1;
+            #[cfg(test)]
+            tests::look("read");
+            let mut listed = HashMap::new();
+            let mut moved = Vec::new();
+            for (i, path, before) in files {
+                let name = names[i];
+                let exact =
+                    names.len() == 1 && self.is_told(name) || self.is_listed(name, &mut listed)?;
+                #[cfg(test)]
+                tests::look("asked");
+                match RefFile::read(&path)? {
+                    Some(after) if after.is(&before) => {
+                        if exact {
+                            out[i] = Some(before.commit(name)?);
+                        }
+                    }
+                    Some(after) => moved.push((i, path, after)),
+                    None => {}
+                }
+            }
+            files = moved;
+        }
+        Ok(out)
     }
 
-    /// Whether ref `name`, whose file exists under some spelling, has exactly this one.
-    fn is_spelled(&self, name: &str) -> Result<bool> {
-        let refs = self.root.join("refs");
-        // Windows knows the real name of an open file; asking for it saves reading directories.
-        if cfg!(windows)
-            && let Ok(real) = fs::canonicalize(refs.join(name))
-            && real.ends_with(name)
-        {
-            return Ok(true);
-        }
-        let swap = |c: char| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else {
-                c.to_ascii_uppercase()
-            }
-        };
-        let other: String = name.chars().map(swap).collect();
-        if other == name || !refs.join(other).exists() {
-            return Ok(true); // No letters, or a file system that tells the two apart.
-        }
-        let mut dir = refs;
+    /// Whether the file system tells that the file of ref `name` is spelled like this. That saves
+    /// reading directories, but only some do, and none tells the name of a link.
+    fn is_told(&self, name: &str) -> bool {
+        // Windows and macOS tell the real name. Linux only repeats the question; therefore they are
+        // asked with the other spelling.
+        fs::canonicalize(self.root.join("refs").join(swap_case(name))).is_ok_and(|real| {
+            real.strip_prefix(&self.real_refs)
+                .is_ok_and(|real| real == Path::new(name))
+        })
+    }
+
+    /// Whether the file of ref `name`, which exists under some spelling, has exactly this one in the
+    /// directories. They are read unless they are in `listed`, and added to it.
+    fn is_listed(
+        &self,
+        name: &str,
+        listed: &mut HashMap<PathBuf, HashSet<OsString>>,
+    ) -> Result<bool> {
+        #[cfg(test)]
+        tests::look("not told");
+        let mut dir = self.root.join("refs");
         for part in name.split('/') {
-            let entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
-            if !entries.iter().any(|(name, _)| *name == part) {
-                return Ok(false);
+            let other = swap_case(part);
+            // Without letters there is one spelling. If the other one is not found although the file
+            // is there, the file system tells the two apart. On Windows, files of earlier versions
+            // may have equal times, so the file may have been gone for a moment: look for its name.
+            let alone = other == part
+                || cfg!(unix)
+                    && fs::symlink_metadata(dir.join(other))
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            if !alone {
+                if !listed.contains_key(&dir) {
+                    let entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
+                    let names = entries.into_iter().map(|(name, _)| name).collect();
+                    listed.insert(dir.clone(), names);
+                }
+                if !listed[&dir].contains(OsStr::new(part)) {
+                    return Ok(false);
+                }
             }
             dir.push(part);
         }
@@ -1581,7 +1742,25 @@ impl Repository {
                 path: path.display().to_string(),
                 message,
             }),
+            Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
         }
+    }
+
+    /// Checks that nobody holds the lock of a ref with another spelling of `name` or of the
+    /// directories in it (`Locked`). Where the file system tells case apart, such a writer has
+    /// another lock than the one that creates `name`, and it keeps it until its ref is there.
+    fn check_other_locks(&self, name: &str) -> Result<()> {
+        let mut dir = self.root.join("refs");
+        for part in name.split('/') {
+            for (found, _) in entries_in(&dir).map_err(|e| io_error(&dir, e))? {
+                let other = found.to_str().and_then(|found| found.strip_suffix(".lock"));
+                if other.is_some_and(|other| other != part && other.eq_ignore_ascii_case(part)) {
+                    return Err(Error::Locked(dir.join(found).display().to_string()));
+                }
+            }
+            dir.push(part);
+        }
+        Ok(())
     }
 
     /// What keeps ref `name` from being created, if anything does. An empty directory left behind
@@ -1605,16 +1784,19 @@ impl Repository {
         let mut above = String::new();
         for part in name.split('/') {
             for (found, _) in entries_in(&path).map_err(|e| io_error(&path, e))? {
-                if found != part
-                    && found.eq_ignore_ascii_case(part)
-                    && remove_empty_dirs(&path.join(&found)).is_err()
-                    && path.join(&found).exists()
-                {
-                    return refuse(format!(
-                        "\"{above}{}\" exists, and names that differ only in letter case are the \
-                         same file on many systems",
-                        found.to_string_lossy()
-                    ));
+                if found != part && found.eq_ignore_ascii_case(part) {
+                    match remove_empty_dirs(&path.join(&found)) {
+                        Ok(None) => {}
+                        Ok(Some(lock)) if is_lock(&lock) => return Ok(Some(Obstacle::Lock(lock))),
+                        _ if !path.join(&found).exists() => {}
+                        _ => {
+                            return refuse(format!(
+                                "\"{above}{}\" exists, and names that differ only in letter case \
+                                 are the same file on many systems",
+                                found.to_string_lossy()
+                            ));
+                        }
+                    }
                 }
             }
             path.push(part);
@@ -1626,7 +1808,7 @@ impl Repository {
                 above.push('/');
             }
         }
-        if path.is_dir() && remove_empty_dirs(&path).is_err() && path.is_dir() {
+        if path.is_dir() && !matches!(remove_empty_dirs(&path), Ok(None)) && path.is_dir() {
             return nested(path, "refs nested below it exist".into());
         }
         Ok(None)
@@ -1657,15 +1839,14 @@ impl Repository {
         }
         #[cfg(test)]
         tests::step("refs: listed");
+        names.retain(|name| check_ref_name(name).is_ok());
         names.sort();
         let mut out = Vec::new();
-        for name in names {
-            if check_ref_name(&name).is_err() {
-                continue;
-            }
-            // The directories say how the names are spelled.
-            if let Some(id) = self.read_ref(&name, false)? {
-                out.push((name, id));
+        for names in names.chunks(REFS_AT_ONCE) {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            // A ref with another spelling may have taken the place of one that was listed.
+            for (name, id) in names.iter().zip(self.look_up(&names)?) {
+                out.extend(id.map(|id| (name.to_string(), id)));
             }
         }
         Ok(out)
@@ -1681,12 +1862,41 @@ impl Repository {
     ///
     /// Many file systems ignore the case of names, so on every one of them a ref cannot be
     /// created beside a ref or a directory of refs whose name differs from its own only in case
-    /// (`InvalidArgument`).
+    /// (`InvalidArgument`). While another writer holds the lock of such a ref, this waits as it does
+    /// for the lock of `name`.
     pub fn update_ref(
         &self,
         name: &str,
         new: Option<CommitId>,
         expected: Option<CommitId>,
+    ) -> Result<()> {
+        let begun = Instant::now();
+        let mut pause = 1000;
+        loop {
+            let patience = self.lock_timeout.saturating_sub(begun.elapsed());
+            match self.try_update_ref(name, new, expected, patience) {
+                // Two writers that create other spellings of a name have given way to each other.
+                // Pauses of random length let one of them go first.
+                Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {
+                    use std::hash::BuildHasher;
+                    let random = std::hash::RandomState::new().hash_one(name);
+                    std::thread::sleep(Duration::from_micros(random % pause));
+                    pause = (pause * 2).min(20_000);
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// [`Repository::update_ref`], waiting for the ref's own lock as long as `patience` lasts. If
+    /// another writer may be about to create a ref with another spelling of a name that this one
+    /// creates, it gives up its lock and fails at once (`Locked`).
+    fn try_update_ref(
+        &self,
+        name: &str,
+        new: Option<CommitId>,
+        expected: Option<CommitId>,
+        patience: Duration,
     ) -> Result<()> {
         let path = self.ref_path(name)?;
         if let Some(id) = new
@@ -1716,10 +1926,13 @@ impl Repository {
         let mut attempts = 0;
         let held = loop {
             create_dirs(dir)?;
-            match LockFile::acquire(lock.clone(), self.lock_timeout) {
+            #[cfg(test)]
+            tests::look("dirs");
+            match LockFile::acquire(lock.clone(), patience)? {
+                Some(held) => break held,
                 // A writer removed the (empty) directory meanwhile: create it again.
-                Err(Error::Io { .. }) if !dir.is_dir() && attempts < 100 => attempts += 1,
-                other => break other?,
+                None if attempts < 100 => attempts += 1,
+                None => return Err(io_error(dir, io::ErrorKind::NotFound.into())),
             }
         };
         #[cfg(test)]
@@ -1734,9 +1947,13 @@ impl Repository {
         }
         if actual.is_none() {
             // Nothing to delete (`path` may be the directory of other refs, which stay), or a
-            // name that cannot be created.
+            // name that cannot be created. Whoever no longer holds the lock of another spelling has
+            // its ref in place, so look for locks first.
             let refused = match new {
-                Some(_) => self.check_new_ref(name).err(),
+                Some(_) => self
+                    .check_other_locks(name)
+                    .and_then(|()| self.check_new_ref(name))
+                    .err(),
                 None => None,
             };
             if new.is_none() || refused.is_some() {
@@ -1764,7 +1981,7 @@ impl Repository {
                 written
             }
             None => {
-                match fs::remove_file(&path) {
+                match retrying(|| fs::remove_file(&path)) {
                     Ok(()) => {
                         #[cfg(test)]
                         tests::observe(tests::Event::Removed(path.clone()));
@@ -2188,7 +2405,11 @@ impl Repository {
         for (name, id) in &refs {
             let check = || self.check_fast_forward(name, *id);
             if copying(remote, self, *id, true, check)?.is_none() {
-                self.check_new_ref(name)?;
+                match self.check_new_ref(name) {
+                    // No ref is there yet; the move waits for whoever holds the lock.
+                    Err(Error::Locked(_)) => {}
+                    checked => checked?,
+                }
                 new.push(name.as_str());
             }
         }
@@ -2208,6 +2429,8 @@ pub(crate) enum Obstacle {
     Name(String),
     /// Another ref at this path, or refs in the directory there: `a` and `a/b` cannot both exist.
     Nested(PathBuf, String),
+    /// The lock file of a writer that may be about to create a ref with another spelling.
+    Lock(PathBuf),
 }
 
 /// `tip` as the last version of a history that begins at `cut`, one of its ancestors (see
@@ -2685,7 +2908,8 @@ impl Remote for Repository {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     use super::*;
     use crate::graph::Graph;
@@ -2704,6 +2928,7 @@ mod tests {
         static FAIL_SYNC: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FORCED_TEMP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
         static ON_STEP: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static LOOKS: Cell<bool> = const { Cell::new(false) };
     }
 
     type Hook = Box<dyn FnMut(&str)>;
@@ -2714,6 +2939,14 @@ mod tests {
         if let Some(mut hook) = ON_STEP.with(|h| h.borrow_mut().take()) {
             hook(at);
             ON_STEP.with(|h| *h.borrow_mut() = Some(hook));
+        }
+    }
+
+    /// A step of a look at refs ([`Repository::look_up`]). Every operation takes many of them, so
+    /// only the test of these looks gets to see them.
+    pub(super) fn look(at: &str) {
+        if LOOKS.get() {
+            step(at);
         }
     }
 
@@ -2739,9 +2972,9 @@ mod tests {
     }
 
     /// Records a directory sync, or fails it if the test asked for that.
-    pub(super) fn observe_sync(dir: &Path) -> Result<()> {
+    pub(super) fn observe_sync(dir: &Path) -> io::Result<()> {
         if FAIL_SYNC.with(|f| f.borrow().as_deref() == Some(dir)) {
-            return Err(io_error(dir, io::Error::other("injected sync failure")));
+            return Err(io::Error::other("injected sync failure"));
         }
         observe(Event::Synced(dir.to_path_buf()));
         Ok(())
@@ -2925,6 +3158,252 @@ mod tests {
             "x"
         );
         drop(others);
+    }
+
+    /// A file below `refs` at one moment: its name and its content.
+    type State = Option<(&'static str, &'static str)>;
+
+    /// Runs `f`, which looks at refs, in state `begin`; at the steps given it changes to those of
+    /// `plan`. Returns the result and the states there were. With `coarse`, all files have the same
+    /// time.
+    fn while_changing<T>(
+        repo: &Repository,
+        begin: State,
+        plan: &[(usize, State)],
+        coarse: bool,
+        f: impl FnOnce() -> T,
+    ) -> (T, Vec<State>) {
+        let refs = repo.path().join("refs");
+        let change = move |from: State, to: State| {
+            if let Some((name, _)) = from {
+                fs::remove_file(refs.join(name)).unwrap();
+                if let Some((dir, _)) = name.split_once('/') {
+                    fs::remove_dir(refs.join(dir)).unwrap();
+                }
+            }
+            if let Some((name, content)) = to {
+                let path = refs.join(name);
+                create_dirs(parent_dir(&path)).unwrap();
+                write_atomic(&path, content.as_bytes(), false, || Ok(())).unwrap();
+                if coarse {
+                    let file = OpenOptions::new().write(true).open(&path).unwrap();
+                    file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+                }
+            }
+        };
+        change(None, begin);
+        let states = Rc::new(RefCell::new(vec![begin]));
+        let (seen, plan, others) = (states.clone(), plan.to_vec(), change.clone());
+        let mut steps = 0;
+        let hook = move |_: &str| {
+            for (_, state) in plan.iter().filter(|(at, _)| *at == steps) {
+                let last = *seen.borrow().last().unwrap();
+                others(last, *state);
+                seen.borrow_mut().push(*state);
+            }
+            steps += 1;
+        };
+        LOOKS.set(true);
+        let out = interleaved(hook, f);
+        LOOKS.set(false);
+        let states = states.take();
+        change(*states.last().unwrap(), None);
+        (out, states)
+    }
+
+    /// Others create, move and delete refs while somebody looks at them, and where the file system
+    /// ignores case, a file opens under every spelling.
+    #[test]
+    fn a_look_at_a_ref_finds_what_it_held_at_some_moment() {
+        const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+        let tmp = TempDir::new("look");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        // `refs` looks at several refs together.
+        fs::write(repo.path().join("refs").join("zoo"), A).unwrap();
+        let id = |content: &str| content.trim_end().parse::<CommitId>().unwrap();
+        let held = |state: &State, name: &str| -> Option<CommitId> {
+            let (_, content) = state.filter(|(spelled, _)| *spelled == name)?;
+            Some(id(content))
+        };
+        let check = |names: &[&str], begin: State, plan: &[(usize, State)], coarse: bool| {
+            for name in names {
+                let look = || repo.get_ref(name);
+                let (found, states) = while_changing(&repo, begin, plan, coarse, look);
+                let held: Vec<_> = states.iter().map(|state| held(state, name)).collect();
+                let right = found.as_ref().is_ok_and(|found| held.contains(found));
+                assert!(right, "{name} from {begin:?} by {plan:?}: {found:?}");
+            }
+            let (found, states) = while_changing(&repo, begin, plan, coarse, || repo.refs());
+            let mut found = found.unwrap();
+            assert_eq!(found.pop(), Some(("zoo".into(), id(A))));
+            for (name, id) in found {
+                let right = states.iter().any(|state| held(state, &name) == Some(id));
+                assert!(right, "refs from {begin:?} by {plan:?}: {name} {id}");
+            }
+        };
+        // One change: of a ref, of a nested one or its directory, or of a lock file.
+        let refs = |one, other| [None, Some((one, A)), Some((other, A)), Some((other, B))];
+        for (states, names) in [
+            (refs("main", "MAIN"), &["main", "MAIN"][..]),
+            (refs("team/x", "Team/x"), &["team/x", "Team/x", "team/X"]),
+            (refs("team/x", "team/X"), &["team/x", "team/X"]),
+            (
+                [None, Some(("x.lock", "")), Some(("x.lock", "1\n")), None],
+                &["x.LOCK"],
+            ),
+        ] {
+            for begin in states.into_iter().skip(1) {
+                for (at, end) in (0..4).flat_map(|at| states.map(|end| (at, end))) {
+                    check(names, begin, &[(at, end)], false);
+                }
+            }
+        }
+        // Two changes, at one step or at two.
+        let states = [None, Some(("main", A)), Some(("MAIN", B))];
+        let steps = (0..4).flat_map(|i| (i..4).map(move |j| (i, j)));
+        for (i, j) in steps {
+            for (begin, one, two) in [(1, 0, 1), (1, 0, 2), (1, 2, 0), (1, 2, 1)] {
+                let plan = [(i, states[one]), (j, states[two])];
+                check(&["main", "MAIN"], states[begin], &plan, false);
+                if one == 0 {
+                    // Earlier versions leave the time to the clock of the file system, which stands
+                    // still for milliseconds.
+                    check(&["MAIN"], states[begin], &plan, true);
+                }
+            }
+        }
+        // Another file at every step: the look ends without an answer.
+        let moves = |k| (k, Some(("main", [A, B][k % 2])));
+        let plan: Vec<_> = (0..1000).map(moves).collect();
+        let look = || repo.get_ref("main");
+        match while_changing(&repo, states[1], &plan, false, look).0 {
+            Err(Error::Io { message, .. }) => assert!(message.contains("faster"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// While one writer creates a ref, another one cannot create it with another spelling, also
+    /// where the two have different lock files.
+    #[test]
+    fn a_ref_is_not_created_beside_one_that_is_being_created() {
+        let tmp = TempDir::new("spellings");
+        let id = Graph::directed().commit("root");
+        for (i, (one, other)) in [
+            ("main", "MAIN"),
+            ("MAIN", "main"),
+            ("team/x", "team/X"),
+            ("Team/x", "team/x"),
+            ("Team/x", "team/y"),
+            ("a", "A/b"),
+            ("A/b", "a"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = tmp.0.join(i.to_string());
+            let repo = Repository::init(&path).unwrap();
+            let id = repo.store(&id).unwrap();
+            let late = Repository::open(&path).unwrap();
+            let late = late.with_lock_timeout(Duration::from_millis(30));
+            let found = Rc::new(RefCell::new(Vec::new()));
+            let results = found.clone();
+            let hook = move |at: &str| {
+                if at == "ref: locked" && results.borrow().is_empty() {
+                    let result = late.update_ref(other, Some(id), None);
+                    results.borrow_mut().push(result);
+                }
+            };
+            interleaved(hook, || repo.update_ref(one, Some(id), None)).unwrap();
+            let late = found.take().pop().unwrap();
+            assert!(matches!(late, Err(Error::Locked(_))), "{other}: {late:?}");
+            assert_eq!(repo.refs().unwrap(), [(one.to_string(), id)]);
+            let late = repo.update_ref(other, Some(id), None);
+            assert!(late.is_err(), "{one}, {other}");
+        }
+    }
+
+    /// Another writer that deletes the last ref in a directory removes it, although somebody is
+    /// about to create a ref there.
+    #[test]
+    fn a_ref_is_created_whoever_removes_its_directories() {
+        let tmp = TempDir::new("dirs");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let steps = Rc::new(Cell::new(0));
+        let mut at = 0;
+        while at <= steps.get() {
+            // Yet another one may create them again.
+            for again in [false, true] {
+                let (dir, count) = (repo.path().join("refs").join("p"), steps.clone());
+                count.set(0);
+                let hook = move |step: &str| {
+                    if step == "dirs" {
+                        if count.get() == at && remove_empty_dirs(&dir).is_ok() && again {
+                            fs::create_dir_all(dir.join("q")).unwrap();
+                        }
+                        count.set(count.get() + 1);
+                    }
+                };
+                LOOKS.set(true);
+                let made = interleaved(hook, || repo.update_ref("p/q/c", Some(id), None));
+                LOOKS.set(false);
+                assert!(made.is_ok(), "{at} {again}: {made:?}");
+                assert_eq!(repo.refs().unwrap(), [("p/q/c".to_string(), id)]);
+                repo.update_ref("p/q/c", None, Some(id)).unwrap();
+            }
+            at += 1;
+        }
+        // Before and after each of the two directories is created, and before the lock file is.
+        assert_eq!(steps.get(), 5);
+    }
+
+    /// On Windows, a program that reads a file can keep others from deleting it meanwhile.
+    #[cfg(windows)]
+    #[test]
+    fn locks_and_refs_are_deleted_although_somebody_reads_them() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let read_for_a_while = |path: &Path| {
+            let mut options = OpenOptions::new();
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            let file = options.read(true).open(path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(file);
+            });
+        };
+        let tmp = TempDir::new("read-meanwhile");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let refs = repo.path().join("refs");
+        let lock = refs.join("main.lock");
+        let held = lock.clone();
+        let hook = move |at: &str| {
+            if at == "ref: locked" {
+                read_for_a_while(&held);
+            }
+        };
+        interleaved(hook, || repo.update_ref("main", Some(id), None)).unwrap();
+        assert!(!lock.exists());
+        read_for_a_while(&refs.join("main"));
+        repo.update_ref("main", None, Some(id)).unwrap();
+        assert_eq!(repo.refs().unwrap(), []);
+    }
+
+    /// The time of a ref file tells it from others where numbers do not.
+    #[cfg(windows)]
+    #[test]
+    fn a_ref_file_has_the_precise_time_of_its_writing() {
+        let tmp = TempDir::new("precise");
+        let path = tmp.0.join("ref");
+        for _ in 0..40 {
+            let begun = SystemTime::now();
+            write_atomic(&path, b"x", false, || Ok(())).unwrap();
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            assert!(begun <= time && time <= SystemTime::now());
+        }
     }
 
     /// Points `main` at `to`, whatever it holds.

@@ -11,7 +11,7 @@ use chronograph_core as core;
 use core::Remote;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyString};
 
 use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, to_py_err, type_name};
 
@@ -580,9 +580,9 @@ impl PyRepository {
     /// races (``publish``) and of shortened histories (``compact_ref``) take up space until this
     /// runs.
     ///
-    /// The histories of all refs and of ``keep_commits`` (commit IDs) stay, and so does every
-    /// commit younger than ``min_age_seconds``, with its history: the age counts from when the
-    /// commit was last stored or fetched, or from when a ref let go of it. The minimum age
+    /// The histories of all refs and of ``keep_commits`` (an iterable of commit IDs) stay, and so
+    /// does every commit younger than ``min_age_seconds``, with its history: the age counts from
+    /// when the commit was last stored or fetched, or from when a ref let go of it. The minimum age
     /// protects commits that are held by their IDs alone, for example between ``store`` and
     /// ``update_ref``. ``dry_run`` changes nothing and reports what would be deleted.
     ///
@@ -604,6 +604,13 @@ impl PyRepository {
     ) -> PyResult<PyGcReport> {
         let mut keep = Vec::new();
         if let Some(ids) = keep_commits {
+            // One ID would be taken apart, and an empty text would keep nothing.
+            if ids.is_instance_of::<PyString>() || ids.is_instance_of::<PyBytes>() {
+                return Err(PyTypeError::new_err(format!(
+                    "keep_commits must be an iterable of commit IDs, not {}",
+                    type_name(ids)
+                )));
+            }
             for id in ids.try_iter()? {
                 keep.push(parse_id(&id?.extract::<String>()?)?);
             }
