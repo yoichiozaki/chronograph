@@ -550,4 +550,89 @@ await browserChecks(page, async (t) => {
     await click("merge");
   }
   check("a conflict shows what the versions say in triples, too", JSON.stringify((await conflict()).sides) === JSON.stringify(['confidence 1.0; matcher "curator"; provenance "alice"', 'confidence 0.95; matcher "curator"; provenance "bob"; source <urn:report>']), JSON.stringify(await conflict()));
+  await evaluate(`document.getElementById("keep-0-ours").click()`);
+  await click("resolve");
+  check("and the side that gives way gives up all of it", (await alert()) === "" && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { ?s <${attr}provenance> 'bob' ; <${attr}source> ?report }").rows.length`)) === 0, `${await status()} ${await alert()}`);
+
+  // A side that has withdrawn a triple still says something about it: the annotation that it left, which is part
+  // of the choice, and what a reifier with a name says, which merges whichever side is kept.
+  await t.open("demo/ontology/index.html?beside#query");
+  await until(`location.search === "?beside" && document.getElementById("status")?.textContent.startsWith("Ready")`, "the pipeline");
+  const write = async (branch, text) => {
+    await show("query");
+    await choose("branch", branch);
+    await update(text);
+    await show("curators");
+  };
+  await write("main", 'INSERT DATA { <urn:x> <urn:p> <urn:y> {| <urn:source> "base" |} . <urn:x> <urn:other> <urn:y> . <urn:z> <urn:p> <urn:y> {| <urn:note> "one" |} {| <urn:note> "two" |} }');
+  await click("step-alice-0");
+  await write("main", `DELETE WHERE { <urn:x> <urn:p> ?o } ; DELETE DATA { <urn:z> <urn:p> <urn:y> } ; INSERT DATA { <urn:person> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; <urn:note> "on main" }`);
+  await write("alice", 'DELETE { ?r <urn:source> "base" } INSERT { ?r <urn:source> "alice" } WHERE { ?r <urn:source> "base" } ; DELETE { ?r ?p ?o } WHERE { ?r <urn:note> "one" ; ?p ?o }');
+  await choose("merge-from", "alice");
+  await choose("merge-into", "main");
+  await click("merge");
+  const table = await evaluate(`[...document.querySelectorAll("#curators table")].find((e) => e.caption?.textContent === "Conflicts").innerHTML && [...[...document.querySelectorAll("#curators table")].find((e) => e.caption?.textContent === "Conflicts").tBodies[0].rows].map((row) => [...row.cells].slice(0, 4).map((cell) => cell.innerText.trim().replace(/\\n+/g, " / ")))`);
+  check("a side without the triple shows what it says about it, apart from what merges by itself", JSON.stringify(table[0]) === JSON.stringify(["<urn:x> <urn:p> <urn:y>", 'urn:source "base"', 'absent, but annotated: urn:source "base" / beside it: urn:note "on main"', 'urn:source "alice"']), JSON.stringify(table));
+  check("the base has its annotations in triples, too", JSON.stringify(table[1]) === JSON.stringify(["<urn:z> <urn:p> <urn:y>", 'urn:note "one"; urn:note "two"', 'absent, but annotated: urn:note "one"; urn:note "two"', 'urn:note "two"']), JSON.stringify(table));
+  check("the page says what merges by itself", await evaluate(`/What stands beside a triple is said by others and merges by itself/.test(document.getElementById("curators").textContent)`));
+  await evaluate(`document.querySelectorAll("#curators input[value=theirs]").forEach((e) => e.click())`);
+  await click("resolve");
+  const notes = await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?r ?p ?o { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; ?p ?o FILTER(!isTRIPLE(?o)) } ORDER BY ?o").rows.map(([r, ...rest]) => [r.startsWith("_:") ? "own" : r, ...rest].join(" ")).join()`);
+  check("it is there after the merge, and the annotation is that of the side that was kept", notes === 'own urn:source "alice",urn:person urn:note "on main"' && (await evaluate(`studio.holds(studio.head("main").version, ["urn:x", "urn:p", "urn:y"])`)) && (await alert()) === "", `${notes} ${await status()} ${await alert()}`);
+
+  // The pairs that the aligner missed are those of the reference that it does not propose, whatever a version holds.
+  await show("alignment");
+  await choose("branch", "main");
+  await choose("align-filter", "missed");
+  const missing = () => evaluate(`[document.querySelectorAll("#alignment [data-list=pairs]").length, studio.candidateEvaluation.false_negatives, document.querySelectorAll("#alignment .scroll tr.held").length]`);
+  const misses = [await missing()];
+  await evaluate(`(() => { const e = document.getElementById("align-threshold"); e.value = "1"; e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  await click("run-align");
+  misses.push(await missing());
+  await click(await evaluate(`document.querySelector("#alignment tr:not(.held) [data-list=pairs]").id`));
+  misses.push(await missing());
+  await click(await evaluate(`document.querySelector("#alignment tr.held [data-list=pairs]").id`));
+  misses.push(await missing());
+  check("the pairs that the aligner missed are as many as its score says, before and after a decision", misses.every(([shown, counted]) => shown === counted) && misses[1][0] > misses[0][0] && misses[1][2] > 0 && misses[2][2] === misses[1][2] + 1 && misses[3][2] === misses[1][2] && (await alert()) === "", `${JSON.stringify(misses)} ${await alert()}`);
+
+  // A long difference says how much of it is shown, and the rest is one click away.
+  await show("history");
+  const compared = async (old, now) => {
+    await choose("diff-old", await evaluate(`studio.order[${old}]`));
+    await choose("diff-new", await evaluate(`studio.order[${now}]`));
+    await click("diff");
+  };
+  const listed = () => evaluate(`(() => {
+    const table = [...document.querySelectorAll("#history table")].at(-1);
+    return { caption: table.caption.textContent, rows: table.tBodies[0].rows.length, last: [...table.tBodies[0].rows].at(-1).innerText.replace(/\\s+/g, " ").trim(), more: document.getElementById("diff-all")?.textContent ?? "" };
+  })()`);
+  await compared(1, 2);
+  const [reports, integrated] = await evaluate(`studio.order.slice(1, 3)`);
+  const changes = await evaluate(`studio.diff(studio.order[1], studio.order[2]).length`);
+  const count = changes.toLocaleString("en-US");
+  const part = await listed();
+  await click("diff-all");
+  const complete = await listed();
+  const [u, , v] = await evaluate(`studio.diff(studio.order[1], studio.order[2]).at(-1).triple`);
+  check("a difference that is cut says so", changes > 1000 && part.rows === 1000 && part.caption === `${count} changes from ${reports} to ${integrated}, the first 1,000 shown` && part.more === `Show all ${count} changes`, JSON.stringify(part));
+  check("and the rest can be shown", complete.rows === changes && complete.caption === `${count} changes from ${reports} to ${integrated}` && complete.more === "" && complete.last.includes(await evaluate(`studio.name(${JSON.stringify(u)}, studio.order[2])`)) && complete.last.includes(await evaluate(`studio.name(${JSON.stringify(v)}, studio.order[2])`)) && (await focus()) === "diff", `${JSON.stringify(complete)} ${await focus()}`);
+  await write("main", "INSERT DATA { GRAPH <urn:graph> { <urn:a> <urn:p> <urn:b> } }");
+  await show("history");
+  await compared(await evaluate(`studio.order.indexOf(studio.head("main").parentVersion)`), await evaluate(`studio.order.length - 1`));
+  const short = await listed();
+  check("a short one is there as a whole, with the graph of a triple", short.rows === 1 && short.more === "" && /^1 change from \S+ to \S+$/.test(short.caption) && short.last === "added <urn:a> <urn:p> in <urn:graph> <urn:b> no annotations", JSON.stringify(short));
+
+  // The box offers what the engine can undo on the branch, an undo as well, and suggests the last commit.
+  await write("alice", "INSERT DATA { <urn:test> <urn:p> <urn:hers> }");
+  await write("main", 'INSERT DATA { <urn:test> <urn:p> "keep me" }');
+  const undoing = () => evaluate(`(() => {
+    const offered = [...document.getElementById("undo-version").options].map((o) => o.value);
+    return { offered: offered.join(), contained: studio.order.filter((v) => studio.undoable("main").has(v)).join(), hers: offered.includes(studio.head("alice").version), chosen: document.getElementById("undo-version").value, head: studio.head("main").version, digest: studio.head("main").digest };
+  })()`);
+  const undone = [await undoing()];
+  for (let i = 0; i < 2; i++) {
+    await click("undo");
+    undone.push(await undoing());
+  }
+  check("a commit can be undone, and the undo, too", undone.every((x) => x.offered === x.contained && !x.hers && x.chosen === x.head) && undone[1].digest !== undone[0].digest && undone[2].digest === undone[0].digest && /^Undo: Undo: SPARQL update/.test(await status()) && (await alert()) === "", `${JSON.stringify(undone)} ${await status()} ${await alert()}`);
 });

@@ -3467,6 +3467,11 @@ comparisons per run found a difference. The browser column is the page's own tim
   ontologies and then makes 20 incremental updates while it minimizes the conflicts.
 - An export with the entailments counts what it wrote in the graph, for every format alike. That is the
   first SPARQL query on the new version and about 50 ms of the 199.
+- Resolving a conflict takes longer now than in the table. Before and after the change, five alternating runs
+  of 5 repetitions each on a busy machine had medians of 19.0 and 26.4 ms (2026-12-28, Node.js). It asks both
+  versions in SPARQL [what belongs to the triple](ontology-studio.md#how-it-works), and the first SPARQL query
+  on a version takes about 4 ms by itself. Accepting and rejecting are SPARQL updates since then: 3.8 ms for
+  the commit where the edits took 0.05, beside about 6 ms for the content digest in either case.
 - WebAssembly in Chrome took 1.1–1.5 times as long as in Node.js for the same steps (one thread
   in both), and 2.6 times for loading the documents.
 

@@ -37,6 +37,7 @@ const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/format
  * entity equivalent to a registry entity, as classes or as properties, with what its annotation says. */
 export const ALIGNMENT_QUERY = `MATCH (a)-[r]->(b)
 WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
+// An edge holds one annotation of its triple. A second one, for example, is in triples: SPARQL sees both.
 UNWIND [['class', r[$eqc]], ['property', r[$eqp]]] AS axiom
 WITH id(a) AS source, id(b) AS target, axiom[0] AS kind, axiom[1] AS edge
 WHERE edge IS NOT NULL
@@ -76,25 +77,6 @@ export function timed(fn, now = clock) {
   const t0 = now();
   const result = fn();
   return [result, now() - t0];
-}
-
-const NUMBERS = new Set(["decimal", "integer", "float", "double", "long", "int", "short", "byte", "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte", "nonNegativeInteger", "positiveInteger", "nonPositiveInteger", "negativeInteger"].map((name) => XSD + name));
-
-/** The number that a value of an attribute is: a number, a Float64, or an RDF value object of a numeric
- * datatype (`{"@value": "0.75", "@type": ...}`, as a non-canonical literal comes back). NaN for anything
- * else: `true`, `"1"` and `"1"@en` are no numbers in RDF. */
-export function numeric(x) {
-  if (x instanceof Float64) return x.value;
-  if (typeof x === "number" || typeof x === "bigint") return Number(x);
-  const { "@value": text, "@type": datatype } = x ?? {};
-  return NUMBERS.has(datatype) && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(text) ? Number(text) : NaN;
-}
-
-/** How sure a correspondence is, by the values of its confidence: the highest number from 0 to 1 among
- * them, or null if there is none. Its annotations can be anything that RDF can say. */
-export function confidenceOf(values) {
-  const sure = values.map(numeric).filter((x) => x >= 0 && x <= 1);
-  return sure.length ? Math.max(...sure) : null;
 }
 
 // ---------------------------------------------------------------- terms
@@ -178,8 +160,18 @@ export function exactText(value, rdf = false) {
   return /^(?:"|_:|<<)/.test(value) ? value : `<${value}>`;
 }
 
-/** The node ID of a triple as a term, for a parallel edge `key` from `u` to `v`. */
-const tripleTerm = (u, key, v) => `<<( ${exactText(u, true)} <${key}> ${exactText(v, true)} )>>`;
+/** A triple `[subject, predicate, object]` of node IDs as SPARQL writes it. */
+const spo = ([s, p, o]) => `${exactText(s, true)} <${p}> ${exactText(o, true)}`;
+
+/** The node ID of a triple as a term. */
+const tripleTerm = (triple) => `<<( ${spo(triple)} )>>`;
+
+/** The predicate and the graph, `null` for the default graph, in the key of a parallel edge: `predicate graph`. */
+const splitKey = (key) => (key.includes(" ") ? [key.slice(0, key.indexOf(" ")), key.slice(key.indexOf(" ") + 1)] : [key, null]);
+
+/** Triples as the rows of `VALUES`, for the variables of `ANY`. */
+const rowsOf = (triples) => `VALUES (?s ?q ?v) { ${triples.map((triple) => `(${spo(triple)})`).join(" ")} }`;
+const ANY = "?s ?q ?v";
 
 /** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
  * angle brackets otherwise; literals, blank nodes and triple terms are returned unchanged. */
@@ -192,6 +184,17 @@ export function curie(iri, prefixes) {
     }
   }
   return best ? `${best[0]}:${iri.slice(best[1].length)}` : `<${iri}>`;
+}
+
+/** Statements `[reifier, property, value]` as an edge has them for its attributes, `[name, value]`, without the
+ * triples that they are about. */
+export const asAttributes = (statements) =>
+  statements.filter(([, property]) => property !== REIFIES).map(([, property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
+
+/** The compact names of the predicate and the graph in the key of a parallel edge. */
+export function keyText(key, prefixes) {
+  const [predicate, graph] = splitKey(key);
+  return `${curie(predicate, prefixes)}${graph === null ? "" : ` in ${curie(graph, prefixes)}`}`;
 }
 
 /** The names of resources, by their IDs, from triples `[resource, property, literal]`. Of several names, the
@@ -242,16 +245,33 @@ function alignmentParams(m) {
 }
 
 const cypherExamples = (m) => [
-  { title: "The alignment with its provenance", text: ALIGNMENT_QUERY, params: alignmentParams(m) },
+  { title: "The alignment with the annotations that its edges hold", text: ALIGNMENT_QUERY, params: alignmentParams(m) },
   {
     title: "Correspondences a curator wrote",
     text: `MATCH (a)-[r]->(b)
+WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
 UNWIND $axioms AS axiom
-WITH id(a) AS clinic, id(b) AS registry, r[axiom].attrs AS said
-WHERE said.provenance IS NOT NULL AND said.provenance <> 'aligner'
-RETURN clinic, registry, said.provenance AS curator, said.confidence AS confidence
-ORDER BY clinic, registry`,
-    params: { axioms: [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY] },
+WITH id(a) AS clinic, id(b) AS registry, axiom, r[axiom] AS edge
+WHERE edge IS NOT NULL
+// The edge holds one annotation. Others are triples of reifiers, which lead to the triple as a term.
+OPTIONAL MATCH (reifier)-[about]->(triple)
+WHERE id(triple) = '<<( <' + clinic + '> <' + axiom + '> <' + registry + '> )>>'
+  AND about[$reifies] IS NOT NULL
+OPTIONAL MATCH (reifier)-[named]->(who) WHERE named[$provenance] IS NOT NULL
+OPTIONAL MATCH (reifier)-[rated]->(number) WHERE rated[$confidence] IS NOT NULL
+UNWIND [[edge.attrs.provenance, edge.attrs.confidence], [id(who), id(number)]] AS said
+WITH DISTINCT clinic, registry, said[0] AS curator, said[1] AS confidence, axiom
+WHERE NOT curator IN ['aligner', '"aligner"']
+RETURN clinic, registry, curator, confidence, axiom
+ORDER BY clinic, registry, axiom, curator`,
+    params: {
+      clinic: m.ontologies.clinic.namespace,
+      registry: m.ontologies.registry.namespace,
+      axioms: [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY],
+      reifies: REIFIES,
+      provenance: `${ATTR}provenance`,
+      confidence: `${ATTR}confidence`,
+    },
   },
   {
     title: "Most frequent diagnosis codes",
@@ -288,9 +308,11 @@ const datalogExamples = (m) => [
 up(X, Y) :- triple(X, rdfs:subClassOf, Y).
 up(X, Y) :- triple(X, owl:equivalentClass, Y).
 up(X, Y) :- triple(Y, owl:equivalentClass, X).
+coded(C, D) :- triple(C, case:diagnosis, D).
+// No step is needed from a diagnosis to itself, as in the shapes: it can be Disease.
+reach(D, D) :- coded(_, D).
 reach(X, Y) :- up(X, Y).
 reach(X, Z) :- reach(X, Y), up(Y, Z).
-coded(C, D) :- triple(C, case:diagnosis, D).
 explained(D) :- coded(_, D), reach(D, clinic:Disease).
 explained(D) :- coded(_, D), reach(D, clinic:Injury).
 unexplained(C, D) :- coded(C, D), !explained(D).`,
@@ -302,6 +324,8 @@ unexplained(C, D) :- coded(C, D), !explained(D).`,
 up(X, Y) :- triple(X, rdfs:subClassOf, Y).
 up(X, Y) :- triple(X, owl:equivalentClass, Y).
 up(X, Y) :- triple(Y, owl:equivalentClass, X).
+// A diagnosis can be a chapter itself.
+reach(D, D) :- triple(_, case:diagnosis, D).
 reach(X, Y) :- up(X, Y).
 reach(X, Z) :- reach(X, Y), up(Y, Z).
 chapter(Ch) :- triple(Ch, rdfs:subClassOf, clinic:Disease).
@@ -331,9 +355,13 @@ SELECT ?case ?code WHERE {
     title: "Correspondences by curator (what reifiers say about their triples)",
     text: `${sparqlPrefixes(m)}
 SELECT ?curator (COUNT(*) AS ?correspondences) WHERE {
-  VALUES ?equivalent { owl:equivalentClass owl:equivalentProperty }
-  ?clinic ?equivalent ?registry .
-  ?r rdf:reifies <<( ?clinic ?equivalent ?registry )>> ; attr:provenance ?curator .
+  # An axiom counts once for everybody who is named for it, in however many annotations.
+  SELECT DISTINCT ?curator ?clinic ?equivalent ?registry WHERE {
+    VALUES ?equivalent { owl:equivalentClass owl:equivalentProperty }
+    ?clinic ?equivalent ?registry .
+    FILTER(STRSTARTS(STR(?clinic), STR(clinic:)) && STRSTARTS(STR(?registry), STR(rd:)))
+    ?r rdf:reifies <<( ?clinic ?equivalent ?registry )>> ; attr:provenance ?curator .
+  }
 } GROUP BY ?curator ORDER BY DESC(?correspondences) ?curator`,
   },
   {
@@ -494,18 +522,44 @@ export const SHOWN = 500;
 
 /** A row of `alignmentOf` as the engine takes it (`ontology_evaluate`, `ontology_repair`): what it is about,
  * and its weight. An axiom that nobody has given a confidence from 0 to 1 counts as certain. */
-const correspondence = ({ source, target, kind, confidence }) => ({ source, target, relation: "=", kind, confidence: confidenceOf(confidence) ?? 1 });
+const correspondence = ({ source, target, kind, sure }) => ({ source, target, relation: "=", kind, confidence: sure ?? 1 });
 
 /** What a correspondence is: two entities can be equivalent as classes and, by another axiom, as
  * properties. */
 const keyOf = (c) => `${c.kind} ${c.source} ${c.target}`;
 const axiom = (c) => (c.kind === "property" ? EQUIVALENT_PROPERTY : EQUIVALENT_CLASS);
-const removed = (u, key, v) => ({ op: "remove_parallel_edge", u, v, key });
+const tripleOf = (c) => [c.source, axiom(c), c.target];
+const edgeOf = (c) => ({ edge: [c.source, c.target], key: axiom(c) });
 /** What the studio reads of the annotations of a correspondence, and writes with a curator's. */
 const SAID = ["confidence", "matcher", "provenance"];
+const WORD = SAID.map((name) => `<${ATTR}${name}>`);
+
+/** SPARQL for a pattern in a graph, `null` for the default graph. */
+const inGraph = (graph, pattern) => (graph === null ? pattern : `GRAPH ${exactText(graph, true)} { ${pattern} }`);
+
+/** A group of SPARQL that finds the own reifiers `?r` of the triples `?s ?q ?v` that `where` binds, in a graph:
+ * blank nodes that are about one of them there and nothing else, and that nothing mentions. What they say is the
+ * annotation of the triple, whether its edge can hold it (docs/rdf.md, "The mapping") or not, and goes with it.
+ * A reifier with a name, or one that is about other triples too, stands for itself. */
+const ownReifiers = (where, graph = null) => {
+  const about = (triple) => inGraph(graph, `?r <${REIFIES}> ${triple}`);
+  const elsewhere = graph === null ? "GRAPH ?graph { ?r ?x ?y }" : `{ ?r ?x ?y } UNION { GRAPH ?graph { ?r ?x ?y } FILTER(?graph != ${exactText(graph, true)}) }`;
+  // Both ends of every triple that is a term: they are looked through once, and not for every reifier.
+  const inTerms = `${everyGraph("?a ?b <<( ?m ?y ?n )>>")} VALUES ?end { 0 1 } BIND(IF(?end = 0, ?m, ?n) AS ?r)`;
+  return `{ SELECT DISTINCT ?r { ${where} ${about(`<<( ${ANY} )>>`)}
+    FILTER(isBlank(?r) && NOT EXISTS { ${about("?t")} FILTER(!sameTerm(?t, <<( ${ANY} )>>)) } && NOT EXISTS { ${elsewhere} } && NOT EXISTS { ${everyGraph("?a ?b ?r")} })
+    MINUS { ${inTerms} } } }`;
+};
+
+/** The operations of SPARQL that delete triples, as far as a version has them, with their own annotations. */
+const removing = (triples) =>
+  triples.length ? [`DELETE { ?r ?p ?o } WHERE { ${ownReifiers(`${rowsOf(triples)} ${ANY} .`)} ?r ?p ?o }`, `DELETE DATA { ${triples.map(spo).join(" . ")} }`] : [];
+
 /** For merges and undos: what two sides have done with triples counts, and a term comes and goes with its
  * triples. For the engine a node is there until somebody removes it, unless it is told so. */
 const OF_TRIPLES = { implied_nodes: true };
+/** The indexes that follow every version. */
+const INDEXES = ["reasoner", "validator", "alignment"];
 
 export class Studio {
   /** `bundle` is the manifest (`bundle.json`) plus `texts`, the four documents by name. */
@@ -653,31 +707,46 @@ export class Studio {
     return rec;
   }
 
-  /** Moves the three indexes to a new version (a child of `parent`) and records it. If one of them
-   * cannot follow, nothing is recorded: the version is released with what was made for it, and
-   * the branch, the history and the watched query stay where they were. */
-  adopt(summary, parent, extra = {}) {
+  /** Moves the three indexes to a new version (a child of `parent`). Its record is ready then, and no part of the
+   * history yet. If one of the indexes cannot follow, the version is released with what was made for it. */
+  prepare(summary, parent, extra = {}) {
     const { cg } = this;
     const rec = this.draft(summary, { branch: parent.branch, ...extra });
-    const made = [];
     try {
-      for (const name of ["reasoner", "validator", "alignment"]) {
+      for (const name of INDEXES) {
         [rec[name], rec.timing[name]] = timed(() => cg.call("index_at", { index: parent[name].index, snapshot: rec.snapshot }), this.now);
-        made.push(rec[name].index);
       }
       rec.feed = cg.call("standing_changes", { index: parent.alignment.index, other: rec.alignment.index });
       this.measure(rec);
     } catch (e) {
-      cg.release([rec.snapshot], made);
+      this.discard(rec);
       throw e;
     }
-    this.install(rec);
-    if (this.watch?.branch === rec.branch) this.follow(rec);
     return rec;
   }
 
+  /** Releases what was prepared for a version that will not be published. */
+  discard(rec) {
+    this.cg.release([rec.snapshot], INDEXES.filter((name) => rec[name]).map((name) => rec[name].index));
+  }
+
+  /** Makes prepared versions part of the history, each as the head of its branch, and lets the watched query
+   * follow. Nothing of that can fail. */
+  publish(...recs) {
+    for (const rec of recs) {
+      this.install(rec);
+      if (this.watch?.branch === rec.branch) this.follow(rec);
+    }
+    return recs.at(-1);
+  }
+
+  /** Makes a new version (a child of `parent`) the head of its branch, or releases it if an index cannot follow. */
+  adopt(summary, parent, extra) {
+    return this.publish(this.prepare(summary, parent, extra));
+  }
+
   measure(rec) {
-    rec.triples = numeric(this.cg.query(rec.snapshot, TRIPLE_COUNT).rows[0]?.[0] ?? 0);
+    rec.triples = Number(this.cg.query(rec.snapshot, TRIPLE_COUNT).rows[0]?.[0] ?? 0);
   }
 
   head(branch = MAIN) {
@@ -696,46 +765,78 @@ export class Studio {
     return this.versions.get(version);
   }
 
-  /** Commits `edits` on the head of `branch` and moves the indexes along. RDF has no terms but those of its
-   * triples, and a graph with others could not be exported: a term goes with its last triple. */
-  commit(branch, edits, message, extra = {}) {
+  /** Commits a change on the head of `branch`: triples to `remove`, with their own annotations, triples to
+   * `add`, and correspondences to `accept`, with the word of their `curator`. What is so already stays as it is.
+   * The change is a SPARQL update, so the version is what a reader makes of its text: a term comes with its
+   * first triple and goes with its last one, an edge holds an annotation if it can and there is no other, and
+   * the label of a blank node follows from what is said about it. */
+  change(branch, { remove = [], add = [], accept = [] }, message, extra = {}) {
     const parent = this.head(branch);
-    const summary = this.cg.call("commit", { parent: parent.snapshot, edits: [...edits, ...this.leftover(parent, edits)], message });
+    const adding = add.length ? [`INSERT DATA { ${add.map(spo).join(" . ")} }`] : [];
+    const operations = [...removing(remove), ...adding, ...accept.flatMap((c) => this.accepting(c, parent.version))];
+    const summary = this.cg.call("sparql_update", { parent: parent.snapshot, update: operations.join(" ;\n"), message });
     return this.adopt(summary, parent, { branch, kind: "curation", ...extra });
   }
 
-  /** The edits that remove the terms of which `edits` take the last triple. */
-  leftover(parent, edits) {
-    const ends = (op) => edits.filter((e) => e.op === op).flatMap(({ u, v }) => [...new Set([u, v])]);
-    const lost = ends("remove_parallel_edge");
-    const written = new Set(ends("add_parallel_edge"));
-    const ids = [...new Set(lost)].filter((id) => !written.has(id));
-    if (!ids.length) return [];
-    const { rows } = this.cg.query(parent.snapshot, "MATCH (n)-[r]-() WHERE id(n) IN $ids RETURN id(n), sum(size(keys(r)))", { ids });
-    return rows.filter(([id, triples]) => numeric(triples) === lost.filter((x) => x === id).length).map(([id]) => ({ op: "remove_node", id }));
+  /** The operations of SPARQL that write correspondence `c` as an axiom of a version, with its curator's word in
+   * the place of the former confidence, matcher and provenance. If one annotation had them, the word stands
+   * there, beside whatever else it says. If none had them, or several, it is an annotation of its own, and one
+   * that has nothing left to say goes. */
+  accepting(c, version) {
+    const triple = spo(tripleOf(c));
+    const values = [`"${canonicalDouble(Number(c.confidence))}"^^<${XSD}double>`, ...["curator", c.curator].map((value) => termOfBinding({ type: "literal", value }))];
+    const word = WORD.map((property, i) => `${property} ${values[i]}`).join(" ; ");
+    const statements = `${ownReifiers(rowsOf([tripleOf(c)]))} ?r ?p ?o`;
+    const isWord = `?p IN (${WORD.join(", ")})`;
+    const [{ own }] = this.said(version, [edgeOf(c)]);
+    const authors = new Set(own.filter(([, property]) => WORD.includes(`<${property}>`)).map(([reifier]) => reifier));
+    if (authors.size === 1) return [`DELETE { ?r ?p ?o } INSERT { ?r ${word} } WHERE { ${statements} FILTER(${isWord}) }`, `INSERT DATA { ${triple} }`];
+    const silent = `?p = <${REIFIES}> && NOT EXISTS { ?r ?q ?v FILTER(?q NOT IN (${[...WORD, `<${REIFIES}>`].join(", ")})) }`;
+    return [`DELETE { ?r ?p ?o } WHERE { ${statements} FILTER(${isWord} || (${silent})) }`, `INSERT DATA { ${triple} {| ${word} |} }`];
   }
 
   // ------------------------------------------------------------ the alignment
 
-  /** The correspondences a version holds, a row for every axiom, with all values that the graph gives for
-   * its `confidence`, `matcher` and `provenance`. The rows of the standing query say what the edge of an
-   * axiom holds: one annotation, of literals. An IRI, a second value, a second annotation or a reifier
-   * with a name are triples, which are read beside it. */
+  /** The correspondences a `version` holds, a row for every axiom, with all values that the graph gives for
+   * its `confidence`, `matcher` and `provenance`, and how `sure` that makes it. The rows of the standing
+   * query say what the edge of an axiom holds: one annotation, of literals. An IRI, a second value, a second
+   * annotation or a reifier with a name are triples, which are read beside it. */
   alignmentOf(version) {
     const { snapshot, alignment } = this.record(version);
     const { columns, rows } = this.cg.call("index_read", { index: alignment.index });
     const held = new Map();
     for (const values of rows) {
       const { source, target, kind, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
-      const row = { source, target, kind };
+      const row = { source, target, kind, version };
       for (const name of SAID) row[name] = said[name] === null ? [] : [said[name]];
-      held.set(tripleTerm(source, axiom(row), target), row);
+      held.set(tripleTerm(tripleOf(row)), row);
     }
     for (const [triple, , property, value] of this.statements(snapshot, `<<( <${this.m.ontologies.clinic.namespace}`)) {
       const name = SAID.find((x) => property === ATTR + x);
       if (name && held.has(triple)) held.get(triple)[name].push(valueOfTerm(value));
     }
-    return [...held.values()];
+    return this.weigh([...held.values()]);
+  }
+
+  /** Says of rows how `sure` their correspondences are: the highest number from 0 to 1 among the confidences, or
+   * null if there is none. Integers and doubles in canonical form are numbers already. What another literal is
+   * worth depends on its datatype, and the engine knows that: "0.01" is no xsd:integer, 0 is no
+   * xsd:positiveInteger, and a decimal just above 1 is not 1. */
+  weigh(rows) {
+    const term = (x) => (x?.["@type"] === undefined ? null : termOfBinding({ type: "literal", value: x["@value"], datatype: x["@type"] }));
+    const terms = new Set(rows.flatMap((row) => row.confidence.map(term)).filter((id) => id !== null));
+    const worth = new Map();
+    if (terms.size) {
+      const query = `SELECT ?x (<${XSD}double>(?x) AS ?number) { VALUES ?x { ${[...terms].join(" ")} } FILTER(isNumeric(?x) && ?x >= 0 && ?x <= 1) }`;
+      const { bindings } = this.cg.call("sparql_query", { snapshot: this.empty.snapshot, query }).results;
+      for (const { x, number } of bindings) worth.set(termOfBinding(x), Number(number.value));
+    }
+    const isNumber = (x) => typeof x === "number" || typeof x === "bigint" || x instanceof Float64;
+    for (const row of rows) {
+      const numbers = row.confidence.map((x) => (isNumber(x) ? Number(x) : worth.get(term(x)))).filter((x) => x >= 0 && x <= 1);
+      row.sure = numbers.length ? numbers.reduce((a, b) => Math.max(a, b)) : null;
+    }
+    return rows;
   }
 
   /** What reifiers say in triples of their own about the triples whose terms begin with `about`:
@@ -747,11 +848,32 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return this.cg.query(snapshot, query, { about, reifies: REIFIES }).rows;
   }
 
-  /** What triples say in a version about the triple of a parallel edge, beside the annotation that the edge
-   * holds: `[name, value]`, named as the edge names its attributes. */
-  beside(version, [u, v], key) {
-    const about = this.statements(this.record(version).snapshot, tripleTerm(u, key, v)).filter(([, , property]) => property !== REIFIES);
-    return about.map(([, , property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
+  /** Whether a version has a triple `[subject, predicate, object]` in the default graph. */
+  holds(version, triple) {
+    return this.query("sparql", version, `ASK { ${spo(triple)} }`).rows[0][0];
+  }
+
+  /** All that a version says about some triples, each given by the `edge` and the `key` of its parallel edge, as a
+   * conflict is: whether it `holds`, its `own` annotations and what `others` say about it (see `ownReifiers`),
+   * lists of `[reifier, property, value]`. SPARQL reads the annotation that an edge holds like those in triples. */
+  said(version, edges) {
+    const said = edges.map(() => ({ holds: false, own: [], others: [] }));
+    const graphs = new Map();
+    for (const [i, { edge: [u, v], key }] of edges.entries()) {
+      const [predicate, graph] = splitKey(key);
+      if (!graphs.has(graph)) graphs.set(graph, []);
+      graphs.get(graph).push([[u, predicate, v], said[i]]);
+    }
+    for (const [graph, triples] of graphs) {
+      const [rows, of] = [rowsOf(triples.map(([triple]) => triple)), new Map(triples.map(([triple, about]) => [tripleTerm(triple), about]))];
+      const ask = (variables, pattern) => this.query("sparql", version, `SELECT ${variables} { ${pattern} } ORDER BY ${variables}`).rows;
+      for (const triple of ask(ANY, `${rows} ${inGraph(graph, ANY)}`)) of.get(tripleTerm(triple)).holds = true;
+      const own = new Set(ask("?r", ownReifiers(rows, graph)).flat());
+      for (const [r, p, o, ...triple] of ask(`?r ?p ?o ${ANY}`, `${rows} ${inGraph(graph, `?r <${REIFIES}> <<( ${ANY} )>> ; ?p ?o`)}`)) {
+        of.get(tripleTerm(triple))[own.has(r) ? "own" : "others"].push([r, p, o]);
+      }
+    }
+    return said;
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
@@ -764,17 +886,19 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return this.referenceKeys.has(keyOf(c));
   }
 
-  /** The correspondences that the aligner proposes, those that the version holds (`held` is their row of
-   * `alignmentOf`, else null) and those that only the reference has (`missed`). A row says what the version
-   * says about the correspondence, or if it does not hold it, what the aligner says. */
+  /** The correspondences that the aligner proposes, those that the `version` holds (`held` is their row of
+   * `alignmentOf`, else null) and those of the reference. A row says what the version says about the
+   * correspondence, or if it does not hold it, what the aligner says. The aligner has `missed` what the
+   * reference has and it does not propose, whether the version holds it or not. */
   candidateTable(version) {
     const held = new Map(this.alignmentOf(version).map((r) => [keyOf(r), r]));
-    const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher] }));
-    const missed = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], missed: true }));
+    const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher], sure: confidence }));
+    const wanted = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], sure: null }));
+    const found = new Set(proposed.map(keyOf));
     const rows = new Map();
-    for (const c of [...proposed, ...held.values(), ...missed]) {
-      const key = keyOf(c);
-      if (!rows.has(key)) rows.set(key, { missed: false, ...c, ...held.get(key), held: held.get(key) ?? null, reference: this.inReference(c) });
+    for (const c of [...proposed, ...held.values(), ...wanted]) {
+      const [key, reference] = [keyOf(c), this.inReference(c)];
+      if (!rows.has(key)) rows.set(key, { ...c, ...held.get(key), version, held: held.get(key) ?? null, reference, missed: reference && !found.has(key) });
     }
     return [...rows.values()];
   }
@@ -787,62 +911,34 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return rows[0]?.[0] ?? null;
   }
 
-  /** The triples at the head of `branch` in which blank nodes speak about the axiom of `c` and about no other
-   * triple, `[u, key, v]`. Like those that its edge holds, they are the annotations of the axiom. Whatever
-   * has a name, or is about other triples too, stands for itself. */
-  annotations(c, branch) {
-    const { snapshot } = this.head(branch);
-    const reifiers = new Map();
-    for (const [, reifier, property, value] of this.statements(snapshot, tripleTerm(c.source, axiom(c), c.target))) {
-      if (reifier.startsWith("_:")) reifiers.set(reifier, [...(reifiers.get(reifier) ?? []), [reifier, property, value]]);
-    }
-    if (!reifiers.size) return [];
-    const mentioned = new Set(this.cg.query(snapshot, "MATCH ()-->(r) WHERE id(r) IN $ids RETURN DISTINCT id(r)", { ids: [...reifiers.keys()] }).rows.flat());
-    // The key of a triple in a named graph has the name of the graph, after a space.
-    const own = ([r, triples]) => !mentioned.has(r) && triples.filter(([, key]) => key === REIFIES).length === 1 && !triples.some(([, key]) => key.includes(" "));
-    return [...reifiers].filter(own).flatMap(([, triples]) => triples);
-  }
-
-  /** The edits that write correspondence `c` as an axiom on `branch`, with `curator`'s word for it in place
-   * of what its annotations said. What else they say stays. */
-  written(c, curator, branch) {
-    const held = this.edge(branch, c.source, c.target, axiom(c));
-    const attrs = { ...held?.attrs, confidence: float(c.confidence), matcher: "curator", provenance: curator };
-    const old = this.annotations(c, branch).filter(([, property]) => SAID.some((x) => property === ATTR + x));
-    return [{ op: held ? "set_parallel_edge" : "add_parallel_edge", u: c.source, v: c.target, key: axiom(c), weight: 1, attrs }, ...old.map((triple) => removed(...triple))];
-  }
-
-  /** The edits that remove the axiom of `c` from `branch` with its annotations. */
-  taken(c, branch) {
-    return [removed(c.source, axiom(c), c.target), ...this.annotations(c, branch).map((triple) => removed(...triple))];
-  }
-
   /** What a version calls a correspondence. */
   title(c, version) {
     return `${this.name(c.source, version)} = ${this.name(c.target, version)}${c.kind === "property" ? " (as properties)" : ""}`;
   }
 
-  /** Whoever decides on a row of `candidateTable` has seen what a version says about the correspondence, and
-   * the decision is a commit on the head of `branch`. If the head says something else, somebody has
-   * decided in the meantime: an error, so that nobody undoes that unseen. */
+  /** Whoever decides on a row has seen a version, and the decision is a commit on the head of `branch`. It takes
+   * away what is said about the correspondence, also what has no column in a table. So if the head says
+   * anything else about it than that version, somebody has been there in the meantime: an error, so that
+   * nobody undoes that unseen. */
   decidable(c, branch) {
-    if (c.held === undefined) return;
-    const rec = this.head(branch);
-    const now = this.alignmentOf(rec.version).find((r) => keyOf(r) === keyOf(c)) ?? null;
-    if (formatValue(now) === formatValue(c.held)) return;
-    throw new Error(`${branch} has changed ${this.title(c, rec.version)} since the version on display: look at its head ${rec.version} and decide there`);
+    const { version } = this.head(branch);
+    if (c.version === undefined || c.version === version) return;
+    const [seen, now] = [c.version, version].map((v) => formatValue(this.said(v, [edgeOf(c)])));
+    if (seen !== now) throw new Error(`${branch} has changed ${this.title(c, version)} since the version on display: look at its head ${version} and decide there`);
   }
 
   /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */
   accept(c, branch = MAIN, curator = "curator", confidence = 1) {
     this.decidable(c, branch);
-    return this.commit(branch, this.written({ ...c, confidence }, curator, branch), `Accept ${this.title(c, this.branches.get(branch))}`, { curator });
+    return this.change(branch, { accept: [{ ...c, curator, confidence }] }, `Accept ${this.title(c, this.branches.get(branch))}`, { curator });
   }
 
-  /** Rejects a correspondence on `branch`: removes its axiom. */
+  /** Rejects a correspondence on `branch`: removes its axiom with its annotations. */
   reject(c, branch = MAIN, curator = "curator") {
     this.decidable(c, branch);
-    return this.commit(branch, this.taken(c, branch), `Reject ${this.title(c, this.branches.get(branch))}`, { curator });
+    const { version } = this.head(branch);
+    if (!this.holds(version, tripleOf(c))) throw new Error(`${branch} does not hold ${this.title(c, version)}`);
+    return this.change(branch, { remove: [tripleOf(c)] }, `Reject ${this.title(c, version)}`, { curator });
   }
 
   // ------------------------------------------------------------ reasoning
@@ -899,7 +995,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   computeRepair(version, method = "auto") {
     const rec = this.record(version);
     const held = this.alignmentOf(version);
-    const edits = held.map((c) => removed(c.source, axiom(c), c.target));
+    const edits = held.map((c) => ({ op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) }));
     const scratch = this.cg.call("commit", { parent: rec.snapshot, edits, message: "scratch", digest: false });
     try {
       const [result, ms] = timed(
@@ -909,7 +1005,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
       this.timings.push({ step: "repair", ms });
       // Its numbers are those of the engine's list, which is in another order.
       const rows = new Map(held.map((c) => [keyOf(c), c]));
-      const unsure = held.filter((c) => confidenceOf(c.confidence) === null).length;
+      const unsure = held.filter((c) => c.sure === null).length;
       return { ...result, alignment: result.alignment.map((c) => rows.get(keyOf(c))), unsure, ms, version };
     } finally {
       this.cg.release([scratch.snapshot]);
@@ -921,9 +1017,9 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   applyRepair(repair, branch = MAIN) {
     const head = this.head(branch);
     if (head.version !== repair.version) throw new Error(`the repair is one of version ${repair.version}, and ${branch} is at ${head.version}: compute the repair of that version`);
-    const edits = repair.removed.flatMap(({ index }) => this.taken(repair.alignment[index], branch));
+    const remove = repair.removed.map(({ index }) => tripleOf(repair.alignment[index]));
     const what = repair.removed.length === 1 ? "1 correspondence" : `${repair.removed.length} correspondences`;
-    return this.commit(branch, edits, `Repair: remove ${what} (${repair.method})`, { kind: "repair" });
+    return this.change(branch, { remove }, `Repair: remove ${what} (${repair.method})`, { kind: "repair" });
   }
 
   // ------------------------------------------------------------ validation
@@ -955,33 +1051,15 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
 
   // ------------------------------------------------------------ curators and merges
 
-  /** Turns a scenario step (triples to remove and to add, correspondences to accept) into edits
-   * on the head of `branch`: what is left to do there, for the branch can have started from a version
-   * into which another curator has brought the same change. */
-  stepEdits(step, branch) {
-    const head = this.head(branch);
-    const there = ([s, p, o]) => this.edge(branch, s, o, p) !== null;
-    const edits = (step.remove ?? []).filter(there).map((triple) => removed(...triple));
-    const known = new Set(this.cg.content(head.snapshot).nodes.map((n) => n.id));
-    for (const [s, p, o] of (step.add ?? []).filter((triple) => !there(triple))) {
-      for (const n of [s, o]) {
-        if (known.has(n)) continue;
-        edits.push({ op: "add_node", id: n });
-        known.add(n);
-      }
-      edits.push({ op: "add_parallel_edge", u: s, v: o, key: p, weight: 1 });
-    }
-    for (const c of step.accept ?? []) edits.push(...this.written(c, c.curator, branch));
-    return edits;
-  }
-
-  /** Commits step `index` of a curator's scenario on their branch (started at main's head). */
+  /** Commits step `index` of a curator's scenario on their branch (started at main's head): what is left to do
+   * there, for the branch can have started from a version into which another curator has brought the same
+   * change. */
   applyStep(curator, index) {
     const step = this.m.scenario[curator][index];
     const starts = !this.branches.has(curator);
     if (starts) this.branch(curator);
     try {
-      return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
+      return this.change(curator, step, `${curator}: ${step.message}`, {
         curator,
         scenario: { curator, index },
       });
@@ -999,22 +1077,24 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return this.m.scenario[curator].map((step, index) => ({ ...step, index })).filter((s) => !done.has(s.index));
   }
 
+  /** The three-way merge of the version `theirs`, of the branch `from`, into the version `ours`, prepared to be the
+   * next one of the branch `into`. */
+  threeWay({ into, from, ours, theirs }, message = `Merge ${from} into ${into}`) {
+    const summary = this.cg.merge(ours.snapshot, theirs.snapshot, message, undefined, OF_TRIPLES);
+    return this.prepare(summary, ours, { branch: into, kind: "merge", mergeOf: [ours.version, theirs.version], merged: [into, from] });
+  }
+
   /** Three-way merge of `from`'s head into `into`'s head, the versions `theirs` and `ours`: the new version
    * as `record`, or the `conflicts` between these two. They are no conflicts of the branches: `resolve`
    * takes them as long as both are where they were. */
-  merge(into, from, message = `Merge ${from} into ${into}`) {
-    const ours = this.head(into);
-    const theirs = this.head(from);
-    const tried = { into, from, ours, theirs };
-    let summary;
+  merge(into, from, message) {
+    const tried = { into, from, ours: this.head(into), theirs: this.head(from) };
     try {
-      summary = this.cg.merge(ours.snapshot, theirs.snapshot, message, undefined, OF_TRIPLES);
+      return { ...tried, record: this.publish(this.threeWay(tried, message)) };
     } catch (e) {
       if (e instanceof ChronographError && e.name === "MergeConflictError") return { ...tried, conflicts: e.details.conflicts };
       throw e;
     }
-    const record = this.adopt(summary, ours, { branch: into, kind: "merge", mergeOf: [ours.version, theirs.version], merged: [into, from] });
-    return { ...tried, record };
   }
 
   /** What a merge did to the classes, by the reasoners of the two versions that were merged, `inputs`:
@@ -1037,51 +1117,90 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     };
   }
 
+  /** The version from which two branches went their ways, `ours` and `theirs` of a merge that was tried, or null if
+   * there are several: after merges in both directions, each triple can have a base of its own. */
+  base({ ours, theirs }) {
+    const bases = this.cg.call("merge_bases", { a: ours.snapshot, b: theirs.snapshot });
+    return bases.length === 1 ? this.record(bases[0]) : null;
+  }
+
   /** The branches that have moved on since a merge of them was tried. */
   movedSince({ into, from, ours, theirs }) {
     return [[into, ours], [from, theirs]].filter(([branch, { version }]) => this.branches.get(branch) !== version).map(([branch]) => branch);
   }
 
+  /** What is different between two versions about the triples of `conflicts` and their own annotations, as a change
+   * set that brings it from the version `one` to the version `other`. */
+  difference(one, other, conflicts) {
+    const name = (...ids) => JSON.stringify(ids);
+    const concerned = new Set(conflicts.map(({ edge, key }) => name(...edge, key)));
+    for (const { version } of [one, other]) {
+      for (const [i, { own }] of this.said(version, conflicts).entries()) {
+        const graph = conflicts[i].key.slice(splitKey(conflicts[i].key)[0].length); // with its space
+        for (const [r, property, value] of own) concerned.add(name(r, value, property + graph));
+      }
+    }
+    const { edge_attr_changes: triples, added_edges, removed_edges } = this.cg.diff(one.snapshot, other.snapshot);
+    const isConcerned = ([u, v, key]) => concerned.has(name(u, v, key));
+    // Two nodes that no other triple links have an edge that comes and goes with these.
+    const [changed, left] = [isConcerned, (triple) => !isConcerned(triple)].map((some) => new Set(triples.filter(some).map(([u, v]) => name(u, v))));
+    return {
+      edge_attr_changes: triples.filter(isConcerned),
+      added_edges: added_edges.filter(([u, v]) => changed.has(name(u, v))),
+      removed_edges: removed_edges.filter(([u, v]) => changed.has(name(u, v)) && !left.has(name(u, v))),
+    };
+  }
+
   /** Resolves the conflicts of a merge (what `merge` returned) with a choice for each, whose side is kept:
-   * `"ours"` or `"theirs"`. One commit on each side that gives way sets the elements to the other side's
-   * values, then the merge runs again. Those values are what the two versions held when the merge was
-   * tried, and somebody has chosen between them. A branch that has moved on can hold more, which the
-   * commit would remove unseen, so that is an error, and nothing is written. */
+   * `"ours"` or `"theirs"`. One commit on each side that gives way brings the triple and its own annotations to
+   * what the other side has, then the merge runs again. All of these versions are ready before any of them is
+   * published, so if one of them cannot be made, nothing has changed. What the sides have is what the two
+   * versions had when the merge was tried, and somebody has chosen between them. A branch that has moved on can
+   * hold more, which the commit would remove unseen, so that is an error, and nothing is written. */
   resolve(merge, choices) {
     const { into, from, ours, theirs, conflicts } = merge;
     const moved = this.movedSince(merge).map((branch) => `${branch} is at version ${this.branches.get(branch)}`);
     if (moved.length) throw new Error(`${moved.join(" and ")} now, and these are conflicts of ${ours.version} and ${theirs.version}: merge again to see what is in conflict`);
     if (choices.length !== conflicts.length || !choices.every((side) => side === "ours" || side === "theirs")) throw new Error("every conflict needs a choice, ours or theirs");
-    /** The commit that sets the elements to the values of `side` on the branch that gives way. */
-    const giveWay = (side, branch, verdict) => {
+    const made = [];
+    const ready = (rec) => made[made.push(rec) - 1];
+    /** The version of the branch that gives way in the conflicts where `side` is kept, if there are any. */
+    const giveWay = (side, branch, version, other, verdict) => {
       const kept = conflicts.filter((_, i) => choices[i] === side);
-      const edits = kept.map(({ edge: [u, v], key, [side]: value }) => {
-        if (value === null) return removed(u, key, v); // it is absent there
-        const op = this.edge(branch, u, v, key) === null ? "add_parallel_edge" : "set_parallel_edge";
-        return { op, u, v, key, weight: value.weight, attrs: value.attrs };
-      });
-      return { branch, edits, message: `Resolve: ${verdict} ${kept.map((c) => this.describeConflict(merge, c)).join("; ")}` };
+      if (!kept.length) return version;
+      const message = `Resolve: ${verdict} ${kept.map((c) => this.describeConflict(merge, c)).join("; ")}`;
+      const summary = this.cg.call("apply_diff", { snapshot: version.snapshot, diff: this.difference(version, other, kept), message, ...OF_TRIPLES });
+      return ready(this.prepare(summary, version, { branch, kind: "resolve" }));
     };
-    const commits = [giveWay("ours", from, `keep ${into}'s`), giveWay("theirs", into, `take ${from}'s`)];
-    for (const { branch, edits, message } of commits) if (edits.length) this.commit(branch, edits, message, { kind: "resolve" });
-    return this.merge(into, from);
+    const tried = { into, from };
+    try {
+      tried.theirs = giveWay("ours", from, theirs, ours, `keep ${into}'s`);
+      tried.ours = giveWay("theirs", into, ours, theirs, `take ${from}'s`);
+      tried.record = ready(this.threeWay(tried));
+    } catch (e) {
+      for (const rec of made) this.discard(rec);
+      throw e;
+    }
+    this.publish(...made);
+    return tried;
   }
 
   /** The triple of a conflict that `merge` found, by the names of the two versions. */
   describeConflict({ ours, theirs }, { edge: [u, v], key }) {
     const [subject, object] = [u, v].map((id) => this.name(id, ours.version, theirs.version));
-    return `${subject} ${curie(key, this.prefixes)} ${object}`;
+    return `${subject} ${keyText(key, this.prefixes)} ${object}`;
   }
 
   /** The commits `revert` undoes on the head of `branch`: those of its history and those that
    * merges brought into it, found by following the recorded parents and merged versions as the
-   * engine follows its parent links and merge records. */
+   * engine follows its parent links and merge records. The first version of all is none of them, for
+   * nothing was there before it. */
   undoable(branch = MAIN) {
     const found = new Set();
     const pending = [this.branches.get(branch)];
     while (pending.length) {
       const rec = this.versions.get(pending.pop());
-      if (!rec || found.has(rec.version)) continue;
+      if (rec.parentVersion === null || found.has(rec.version)) continue;
       found.add(rec.version);
       pending.push(rec.parentVersion);
       if (rec.mergeOf) pending.push(rec.mergeOf[1]);
@@ -1219,7 +1338,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
         if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
         return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
       }, this.now);
-      const kept = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
+      const kept = made ? Number(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
       const count = (query) => Number(this.cg.call("sparql_query", { snapshot: (made ?? rec).snapshot, query }).results.bindings[0].n.value);
       const { triples, provenance, marked } = TEXT_COUNTS;
       return { data, ms, triples: count(triples), kept, provenance: count(provenance), marked: count(marked), format, inferred };
@@ -1274,7 +1393,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   /** Figures of a source ontology: its triples (counted by a query) and its vocabulary. */
   sourceStats(name) {
     const vocab = this.sources[`${name}Vocabulary`];
-    const triples = numeric(this.cg.query(this.sources[name].snapshot, TRIPLE_COUNT).rows[0][0]);
+    const triples = Number(this.cg.query(this.sources[name].snapshot, TRIPLE_COUNT).rows[0][0]);
     const synonyms = [...vocab.synonyms.values()].reduce((n, xs) => n + xs.length, 0);
     const unlabeled = [...vocab.classes].filter((c) => !vocab.labels.has(c)).sort();
     return { triples, classes: vocab.classes.size, properties: vocab.properties.size, synonyms, unlabeled, vocab };
@@ -1284,7 +1403,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   caseStats() {
     const s = this.sources.cases.snapshot;
     const typed = (cls) =>
-      numeric(
+      Number(
         this.cg.query(s, "MATCH (x)-[r]->(t) WHERE r[$type] IS NOT NULL AND id(t) = $cls RETURN count(*)", { type: TYPE, cls })
           .rows[0][0],
       );
@@ -1294,7 +1413,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return {
       cases: typed(`${CASE}Case`),
       patients: typed(`${CASE}Patient`),
-      bySource: bySource.map(([source, n]) => [parseLiteral(source)?.value ?? source, numeric(n)]),
+      bySource: bySource.map(([source, n]) => [parseLiteral(source)?.value ?? source, Number(n)]),
       triples: this.record(this.sources.cases.version).triples,
     };
   }
