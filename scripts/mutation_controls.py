@@ -1079,6 +1079,14 @@ MUTATIONS = [
         target="datalog",
     ),
     Mutation(
+        "a Datalog update reads a relation for every change that joins with nothing, without end",
+        DATALOG_FORECAST,
+        "        if self.work > self.full + 2 * self.derivation * self.found {",
+        "        if false && self.work > self.full {",
+        "an_update_stops_when_it_reads_a_relation_for_every_change_in_vain",
+        target="datalog",
+    ),
+    Mutation(
         "Datalog ignores changes of negated relations",
         DATALOG,
         "                    if was != is {",

@@ -390,7 +390,7 @@ impl Datalog {
         let (store, c) = fresh(&program, snapshot, options)?;
         let mut stats = DatalogStats::new(UpdateMode::Build);
         stats.add(&c);
-        let full = Evaluation::new(c.work, store.sizes(&program));
+        let full = Evaluation::new(&c, store.sizes(&program));
         Ok(Datalog {
             inner: Arc::new(Inner {
                 program,
@@ -410,7 +410,7 @@ impl Datalog {
         stats.reason = Some(reason);
         stats.add(&c);
         stats.copied_blocks = 0;
-        let full = Evaluation::new(c.work, store.sizes(&inner.program));
+        let full = Evaluation::new(&c, store.sizes(&inner.program));
         Ok(Datalog {
             inner: Arc::new(Inner {
                 program: inner.program.clone(),
@@ -496,7 +496,7 @@ impl Datalog {
                 stats.copied_blocks = c.copies;
                 let mut full = inner.full;
                 if prog.monotone && deleted.is_empty() {
-                    full = full.continued(c.work, from, store.sizes(prog));
+                    full = full.continued(&c, from, store.sizes(prog));
                 }
                 Ok(Datalog {
                     inner: Arc::new(Inner {

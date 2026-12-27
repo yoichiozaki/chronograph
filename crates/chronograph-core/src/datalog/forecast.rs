@@ -3,7 +3,8 @@
 //! What a version derives anew costs a full evaluation as much as an update, so it is no reason to
 //! stop. What it loses costs only the update something: it goes through the derivations that go,
 //! where a full evaluation goes through those that stay. So an update gives up as soon as the losses
-//! still to come are expected to cost more than a full evaluation.
+//! still to come are expected to cost more than a full evaluation. It also gives up if it reads as much
+//! as one without finding anything.
 //!
 //! Costs are counted, not timed, so the decision depends on the versions alone. A cost is a number of
 //! work units ([`Counters::work`]) and a weight for every fact that enters or leaves a persistent
@@ -41,29 +42,31 @@ pub(crate) struct Sizes {
     pub(crate) others: u64,
 }
 
-/// A full evaluation: its cost, and the facts it stored.
+/// A full evaluation: its cost, the derivations it found and the facts it stored.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evaluation {
     cost: u64,
+    derivations: u64,
     facts: u64,
 }
 
 impl Evaluation {
-    /// An evaluation of a version with these `sizes` in `work` units.
-    pub(crate) fn new(work: u64, sizes: Sizes) -> Evaluation {
+    /// The evaluation of a version with these `sizes`, which counted `c`.
+    pub(crate) fn new(c: &Counters, sizes: Sizes) -> Evaluation {
         let written = WRITTEN * sizes.recursive;
         Evaluation {
-            cost: (work + written).saturating_sub(sizes.others),
+            cost: (c.work + written).saturating_sub(sizes.others),
+            derivations: c.derivations,
             facts: sizes.facts,
         }
     }
 
-    /// This evaluation, continued by an update of `work` units that only added facts: it made the
+    /// This evaluation, continued by an update that counted `c` and only added facts: it made the
     /// derivations that a full evaluation makes for the version `after` it and not for the one
     /// `before`. So an index that began with little learns what its facts cost. Only versions with
     /// more facts than were evaluated so far count, or facts that come and go again would count
     /// every time.
-    pub(crate) fn continued(self, work: u64, before: Sizes, after: Sizes) -> Evaluation {
+    pub(crate) fn continued(self, c: &Counters, before: Sizes, after: Sizes) -> Evaluation {
         if after.facts <= self.facts {
             return self;
         }
@@ -72,9 +75,10 @@ impl Evaluation {
             recursive: after.recursive - before.recursive,
             others: after.others - before.others,
         };
-        let more = Evaluation::new(work, added);
+        let more = Evaluation::new(c, added);
         Evaluation {
             cost: self.cost.saturating_add(more.cost),
+            derivations: self.derivations + more.derivations,
             facts: self.facts + more.facts,
         }
     }
@@ -114,6 +118,46 @@ impl Forecast {
                 self.from.facts
             )
         })
+    }
+}
+
+/// The search for the derivations that changed premises give or take. It starts with the premise, and a
+/// full evaluation joins in an order of its own. Where that finds at once that nothing joins, an update
+/// may read a whole relation for every change.
+pub(crate) struct Search {
+    /// The cost of a full evaluation of the version that the update starts from, and of a derivation
+    /// in the last one.
+    full: u64,
+    derivation: u64,
+    work: u64,
+    found: u64,
+}
+
+impl Search {
+    pub(crate) fn new(forecast: Forecast) -> Search {
+        let last = forecast.full;
+        Search {
+            full: forecast.after(0, 0),
+            derivation: (last.cost / last.derivations.max(1)).max(1),
+            work: 0,
+            found: 0,
+        }
+    }
+
+    /// Counts a changed premise that took `work` units and gave `found` derivations, and stops the
+    /// update once the search has read as much as a full evaluation in vain. A derivation may take
+    /// twice as long as there: with programs whose rules are connected it was up to 1.8 times.
+    pub(crate) fn go_on(&mut self, work: u64, found: u64) -> R<()> {
+        self.work += work;
+        self.found += found;
+        if self.work > self.full + 2 * self.derivation * self.found {
+            return Err(Stop::Rebuild(format!(
+                "the search from the changed facts read more than a full evaluation in vain ({} units \
+                 of work for {} derivations)",
+                self.work, self.found
+            )));
+        }
+        Ok(())
     }
 }
 

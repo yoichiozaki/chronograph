@@ -16,7 +16,7 @@ use super::compile::{
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
-use super::forecast::{Deletions, Forecast, Losses, Sizes};
+use super::forecast::{Deletions, Forecast, Losses, Search, Sizes};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -1113,17 +1113,19 @@ pub(crate) fn update(
             chg[r].push((ids, 1));
         }
     }
+    let mut search = Search::new(env.limits.forecast.expect("an update has a forecast"));
     let mut done = 0u64;
     for stratum in &prog.strata {
         let touched = stratum.reads.iter().any(|r| !chg[*r].is_empty());
         if touched {
+            let (new, chg, search) = (&mut new, &mut chg, &mut search);
             match stratum.kind {
                 StratumKind::Static => {}
-                StratumKind::Count => update_count(env, old, &mut new, &mut chg, stratum)?,
+                StratumKind::Count => update_count(env, old, new, chg, search, stratum)?,
                 StratumKind::Recursive => {
-                    update_recursive(env, old, &mut new, &mut chg, stratum, done)?
+                    update_recursive(env, old, new, chg, search, stratum, done)?
                 }
-                StratumKind::Aggregate(a) => update_aggregate(env, old, &mut new, &mut chg, a)?,
+                StratumKind::Aggregate(a) => update_aggregate(env, old, new, chg, search, a)?,
             }
         }
         done += stratum_size(&new, stratum);
@@ -1149,6 +1151,7 @@ fn update_count(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
+    search: &mut Search,
     stratum: &Stratum,
 ) -> R<()> {
     let prog = env.prog;
@@ -1175,7 +1178,7 @@ fn update_count(
             ctx.split = Split::At(*i);
             let mut b = vec![0; rule.nvars];
             for (vals, sign) in entries {
-                let before = ctx.c.work;
+                let (before, known) = (ctx.c.work, ctx.c.derivations);
                 if bind(&plan.bind, vals, &mut b) {
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         *delta.entry(head_tuple(&rule.head_args, b)).or_default() +=
@@ -1184,6 +1187,7 @@ fn update_count(
                     })?;
                 }
                 losses.go_on(if *sign < 0 { ctx.c.work - before } else { 0 })?;
+                search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
             }
         }
     }
@@ -1227,6 +1231,7 @@ fn update_recursive(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
+    search: &mut Search,
     stratum: &Stratum,
     done: u64,
 ) -> R<()> {
@@ -1257,6 +1262,7 @@ fn update_recursive(
                     if *sign > 0 || !bind(&plan.bind, vals, &mut b) {
                         continue;
                     }
+                    let (before, known) = (ctx.c.work, ctx.c.derivations);
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if let Some(rank) = rank_of(rule.head, &h) {
@@ -1264,6 +1270,7 @@ fn update_recursive(
                         }
                         Ok(true)
                     })?;
+                    search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
                     deletions.go_on(0, queue.len() as u64, ctx.c)?;
                 }
             }
@@ -1371,6 +1378,7 @@ fn update_recursive(
                         continue;
                     }
                     let fresh = &mut fresh;
+                    let (before, known) = (ctx.c.work, ctx.c.derivations);
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if !rels[rule.head].facts.contains(&h) {
@@ -1378,6 +1386,7 @@ fn update_recursive(
                         }
                         Ok(true)
                     })?;
+                    search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
                 }
             }
         }
@@ -1440,6 +1449,7 @@ fn update_aggregate(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
+    search: &mut Search,
     a: usize,
 ) -> R<()> {
     let prog = env.prog;
@@ -1462,10 +1472,12 @@ fn update_aggregate(
                 if !bind(&plan.bind, vals, &mut b) {
                     continue;
                 }
+                let (before, known) = (ctx.c.work, ctx.c.derivations);
                 ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                     affected.insert(agg.key.iter().map(|v| b[*v as usize]).collect());
                     Ok(true)
                 })?;
+                search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
             }
         }
         ctx.split = Split::New;

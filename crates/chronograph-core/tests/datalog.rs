@@ -2709,6 +2709,51 @@ fn an_arc_that_comes_and_goes_does_not_make_full_evaluations_dear() {
 }
 
 #[test]
+fn an_update_stops_when_it_reads_a_relation_for_every_change_in_vain() {
+    // No node has both an arc of weight 1 and one of weight 2, so a full evaluation reads the arcs of
+    // weight 1 once and is done. An update begins with an arc of weight 3, which is connected to
+    // neither of the others, and reads all of them for each.
+    let body = "edge(X, Y, 1), edge(X, _, 2), edge(Z, _, 3)";
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..150, 20);
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 2), ("b", "c", 3)]).unwrap();
+    let nodes: Vec<String> = (0..100).map(|i| format!("z{i:03}")).collect();
+    g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
+    let base = g.commit("base");
+    g.add_edge("z000", "a", 3).unwrap();
+    let one = g.commit("an arc");
+    g.add_edges(nodes[1..].iter().map(|z| (z.as_str(), "a", 3)))
+        .unwrap();
+    let many = g.commit("a hundred arcs");
+    g.remove_nodes(nodes.iter().map(String::as_str)).unwrap();
+    let none = g.commit("without them");
+    for program in [
+        format!("pair(Y, Z) :- {body}."),
+        format!("pair(Y, Z) :- {body}.  pair(Y, Z) :- pair(Z, Y)."),
+        format!("n(C) :- C = count : {{ {body} }}."),
+    ] {
+        let (next, _) = moved(&dynamic(&base, &program), &one);
+        assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+        for (from, to) in [(&one, &many), (&many, &none)] {
+            let (next, fresh) = moved(&dynamic(from, &program), to);
+            let stats = next.stats();
+            assert_eq!(stats.mode, UpdateMode::Rebuild, "{stats:?}");
+            assert!(
+                stats.reason.as_ref().unwrap().contains("units of work"),
+                "{stats:?}"
+            );
+            assert!(stats.work < 3 * fresh.stats().work, "{stats:?}");
+        }
+    }
+    // With a relation for the part that is connected, there is nothing to read.
+    let apart = "start(Y) :- edge(X, Y, 1), edge(X, _, 2).  pair(Y, Z) :- start(Y), edge(Z, _, 3).";
+    let (next, _) = moved(&dynamic(&one, apart), &many);
+    assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+    assert!(next.stats().work < 1_000, "{:?}", next.stats());
+}
+
+#[test]
 fn changes_that_cost_more_than_a_full_evaluation_rebuild_at_once() {
     let check = |d: &Datalog, s: &Snapshot, why: &str| {
         let (next, fresh) = moved(d, s);

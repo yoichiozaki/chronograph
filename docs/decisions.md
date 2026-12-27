@@ -2003,6 +2003,14 @@ order.
       followed faster: 43 of the 86 updates of twenty programs that it stopped although they were the
       better way did nothing but insert. The estimate stops 8 updates that would have been the better
       way, and none of them only inserts.
+    - **What an update reads in vain has a bound.** Its search starts with the changed facts, in plans that
+      a full evaluation does not have. Over twenty programs it took up to 1.8 times the work of a full
+      evaluation for a derivation. But the datatype rules of decision 99 had a clause with a part that
+      is not connected to the rest, and there every new literal was joined with every `owl:sameAs`:
+      787,671 units instead of 18,057 for a batch of case reports. That clause got a relation for the
+      connected part (`denotes`), and the search of any program ends when it has read as much as a full
+      evaluation without a result. No update of the comparison comes to that. Rejected: a budget for all
+      work again, and an estimate from the first changes, which may be the unusual ones.
     - **What it loses is estimated while it goes on**, from counters that the update keeps anyway: how many
       facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
       evaluation has been spent, how many others each checked one has put in doubt. The rest is compared

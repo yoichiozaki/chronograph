@@ -417,6 +417,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a Datalog update goes on however much of a recursive relation it undoes | `an_update_that_undoes_most_of_a_result_gives_up_early` (`tests/datalog.rs`) |
 | a Datalog update judges a wave of deletions by the first facts in it | `facts_with_many_derivations_are_worth_checking` (`tests/datalog.rs`) |
 | a Datalog update takes the derivations that a join gains for losses | `an_update_gives_up_on_a_join_that_loses_most_derivations_not_on_one_that_gains_them` (`tests/datalog.rs`) |
+| a Datalog update reads a relation for every change that joins with nothing, without end | `an_update_stops_when_it_reads_a_relation_for_every_change_in_vain` (`tests/datalog.rs`) |
 | Datalog ignores changes of negated relations | `datalog_negation_follows_the_negated_relation` |
 | Datalog looks for an aggregate's lost matches in the new version | `datalog_aggregate_groups_follow_lost_matches` |
 | a Datalog `sum` whose additions left 128 bits on the way and came back loses its total | `sums_are_exact_in_every_order` (`tests/datalog.rs`) |

@@ -263,7 +263,7 @@ abandoned update, both):
 ### When an update gives up
 
 What a version derives anew costs a full evaluation as much work as an update, so it is no reason to
-stop, however much it is. What a version loses costs only the update something: it goes through the
+stop. What a version loses costs only the update something: it goes through the
 derivations that go, where a full evaluation goes through those that stay. An update therefore
 estimates what its losses will still cost, and rebuilds when that is more than a full evaluation:
 
@@ -279,6 +279,15 @@ estimates what its losses will still cost, and rebuilds when that is more than a
   evaluation.
 - **In a relation without recursion**, by the changed premises that are done. Their share of the work
   says what undoing all lost derivations will take, and a full evaluation saves about that much.
+
+What an update reads in vain is bounded, too. It starts a rule with the changed fact, where a full
+evaluation joins in an order of its own. In `pair(Y, Z) :- edge(X, Y, 1), edge(X, _, 2), edge(Z, _, 3)`
+the last arc shares no variable with the others. If no node has arcs of weight 1 and 2, a full
+evaluation reads the arcs of weight 1 once and is done, but an update reads all of them for every new
+arc of weight 3. It rebuilds once this search has read as much as a full evaluation without a
+result (for each derivation that it finds, twice of what one takes in a full evaluation is granted). A
+relation for the connected part keeps such updates small: `start(Y) :- edge(X, Y, 1), edge(X, _, 2)` and
+`pair(Y, Z) :- start(Y), edge(Z, _, 3)`.
 
 The other side of the comparison is the last full evaluation in the index's history, scaled to the
 number of facts that the version before the update has, less those that are expected to go. Updates
