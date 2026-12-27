@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use super::ATTRIBUTE_NAMESPACE;
+use super::check::Kind;
 use super::dataset::Labelled;
 use super::iri;
 use super::term::{Iri, Literal, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple, write_node_id};
@@ -37,6 +38,21 @@ pub(crate) fn edge_key(predicate: &str, graph: Option<&str>) -> String {
         None => predicate.to_string(),
         Some(g) => format!("{predicate} {g}"),
     }
+}
+
+/// The key of the edges that can be triples with this predicate in this graph (`None`: the default graph).
+/// `None` if there is no such key: a predicate is an IRI, and a graph name an IRI or a blank node.
+///
+/// Whoever looks for edges by a predicate or a graph that comes from elsewhere asks here, because the text
+/// of any other term can be the key of an edge that is no triple.
+pub(crate) fn key_of(predicate: &str, graph: Option<&str>) -> Option<String> {
+    let is_key = iri::is_absolute(predicate) && graph.is_none_or(is_graph_name);
+    is_key.then(|| edge_key(predicate, graph))
+}
+
+/// Whether a graph can have the name with this node ID.
+pub(crate) fn is_graph_name(id: &str) -> bool {
+    Kind::of(id) == Kind::Resource
 }
 
 /// The predicate and the graph name's node ID of an edge key.

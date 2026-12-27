@@ -156,6 +156,8 @@ and targets of [SHACL](shacl.md) shapes, and, for whole graphs, a shapes graph, 
   nor a blank node. It is not counted as a triple, and not left out without a word either.
 - An edge that does not fit does not matter, and nor do weights, attributes of nodes and nodes without
   triples.
+- No edge fits a predicate that is no IRI (a literal, say, that a parameter or an earlier pattern of a query
+  gives a variable) or a graph name that no graph can have, even if the key of an edge is the same text.
 - The attributes of an edge are the triples of a reifier for SPARQL. If RDF cannot represent them (a list,
   or attributes of an edge that is no triple), a pattern that fits one of these triples is an error.
 

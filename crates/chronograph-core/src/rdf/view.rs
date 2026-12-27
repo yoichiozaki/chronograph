@@ -217,8 +217,12 @@ impl RdfView {
     ) -> Option<Arc<Attrs>> {
         let (hs, ho) = (self.snapshot.find(subject)?, self.snapshot.find(object)?);
         let records = self.snapshot.state().edge_attr_map((hs, ho))?;
-        let rec = records.get(edge_key(predicate, graph).as_str())?;
-        decode_record(rec).map(|(_, a)| a)
+        let key = edge_key(predicate, graph);
+        if split_key(&key) != (predicate, graph) {
+            // `predicate` has a space, and the key would be that of a quad in a named graph.
+            return None;
+        }
+        decode_record(records.get(key.as_str())?).map(|(_, a)| a)
     }
 
     /// Whether the quad is in the snapshot.

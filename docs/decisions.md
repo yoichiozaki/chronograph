@@ -2561,7 +2561,8 @@ order.
        nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
        the ref; and writing the name into the file (a format that earlier versions cannot read).
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #484, #485, #533, #536).** A second review found places where the engine did not keep its own rules.
+    #484, #485, #533, #536, #547, #549).** Two reviews found places where the engine did not keep its own
+    rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2575,6 +2576,12 @@ order.
       answers incomplete, and nobody would know), and checking the whole snapshot first (nobody could ask
       a workspace that holds other data beside its triples, and a `LIMIT 1` would cost a pass over all
       edges of every version).
+    - **One function says which key a triple has (#547, #549).** `VALUES ?p { "cost" } ?s ?p ?o` found an edge
+      whose key is the text `"cost"`: the index was asked for the node ID of the literal. The same pattern
+      from a given subject found nothing. A union of graphs had the empty string as the name of the default
+      graph, so the key `urn:q ` (with a space) was a triple of it there and nowhere else. A predicate and a
+      graph have a key now, or none if the one is no IRI or the other no name, and every plan asks for it.
+      Rejected: an error for such a predicate, because no edge fits, and the literal can come from the data.
     - **A path starts where its first step fits.** `?a :p+ ?b` went through all nodes of the graph, and so
       through all of its edges. It reads those of `:p` first. Only `:p*` and `:p?` need every node, for the
       paths of length zero.

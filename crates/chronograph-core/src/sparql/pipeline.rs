@@ -29,7 +29,7 @@ use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
 use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
 use crate::cancel::{Large, Ticker};
-use crate::rdf::mapping::graph_name;
+use crate::rdf::mapping::{graph_name, is_graph_name};
 
 /// The solutions of an operator, one after the other.
 pub(crate) struct Cursor<'q> {
@@ -373,7 +373,10 @@ impl<'q> Graphs<'q> {
             self.done += 1;
             let next = match &self.only {
                 None => Some(self.done - 1),
-                Some(only) if self.done == 1 => graphs.binary_search(only).ok(),
+                // (No graph has another term as its name, even if a key says so.)
+                Some(only) if self.done == 1 && is_graph_name(only) => {
+                    graphs.binary_search(only).ok()
+                }
                 Some(_) => None,
             };
             let Some(name) = next.and_then(|i| graphs.get(i)) else {

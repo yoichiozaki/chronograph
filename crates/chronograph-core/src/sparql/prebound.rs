@@ -486,15 +486,9 @@ impl Runner {
     pub(crate) fn new(snapshot: &Snapshot, graphs: &Graphs) -> Runner {
         let mut store = Store::of_snapshot(snapshot);
         store.leave_out_annotations();
-        let mut names: Vec<Option<&str>> = graphs.iter().collect();
-        let graph = match (names.len(), names.pop().flatten()) {
-            (1, None) => GraphSel::Default,
-            (1, Some(g)) => GraphSel::Named(g.into()),
-            _ => GraphSel::Union(graphs.iter().map(|g| g.unwrap_or("").into()).collect()),
-        };
         Runner {
             store,
-            graph,
+            graph: GraphSel::of(graphs),
             prepared: HashMap::new(),
             runs: 0,
         }

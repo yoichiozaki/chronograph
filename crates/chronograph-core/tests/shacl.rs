@@ -2770,6 +2770,92 @@ fn queries_read_what_a_reasoner_entails_from_its_graphs() {
     assert_eq!(untitled(&v), ["bob logic"]);
 }
 
+/// Keys of parallel edges that begin like the triples of `urn:q` or have the text of the literal `"q"`,
+/// each with the graph of its triple if it is one.
+const KEYS_OF_Q: [(&str, Option<Option<&str>>); 7] = [
+    ("urn:q", Some(None)),
+    ("urn:q urn:g", Some(Some("urn:g"))),
+    ("urn:q urn:h", Some(Some("urn:h"))),
+    ("urn:q ", None),
+    ("urn:q \"g\"", None),
+    ("\"q\"", None),
+    ("\"q\" urn:g", None),
+];
+
+/// Queries read the edges that are triples of the selected graphs, whether they look for them from a
+/// node or by a predicate, whatever the other parallel edges between the same nodes are called.
+#[test]
+fn queries_find_the_triples_of_the_selected_graphs_by_their_keys() {
+    let shapes = shapes(
+        "ex:Without a sh:ConstraintComponent ; sh:parameter [ sh:path ex:without ] ;
+           sh:validator [ a sh:SPARQLAskValidator ; sh:ask \"ASK { FILTER NOT EXISTS { ?s $without ?o } }\" ] .
+         ex:WithoutOne a sh:ConstraintComponent ; sh:parameter [ sh:path ex:withoutOne ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask \"ASK { FILTER NOT EXISTS { $this $withoutOne ?o } }\" ] .
+         ex:value sh:targetNode <urn:x> ; sh:sparql [ sh:select \"SELECT $this ?value { $this <urn:q> ?value }\" ] .
+         ex:known sh:targetNode <urn:x> ; sh:sparql [ sh:select \"SELECT $this { $this <urn:q> <urn:o> }\" ] .
+         ex:any sh:targetNode <urn:x> ; ex:without <urn:q> .
+         ex:one sh:targetNode <urn:x> ; ex:withoutOne <urn:q> .
+         ex:literal sh:targetNode <urn:x> ; ex:without 'q' ; ex:withoutOne 'q' .",
+    );
+    let selections = [
+        vec![None],
+        vec![Some("urn:g")],
+        vec![None, Some("urn:g")],
+        vec![Some("urn:g"), Some("urn:h")],
+        vec![None, Some("urn:g"), Some("urn:none")],
+    ]
+    .map(|graphs| Graphs::union(graphs).unwrap());
+    let mut rng = Rng(549);
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(["urn:x", "urn:o", "urn:y"]).unwrap();
+    let first = g.commit("");
+    let build = |s: &Snapshot, graphs| {
+        Validator::build_on(s, graphs, &shapes, UpdatePolicy::Dynamic).unwrap()
+    };
+    let mut moved = selections.each_ref().map(|graphs| build(&first, graphs));
+    let mut there: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut results = [0; 2];
+    for step in 0..400 {
+        for _ in 0..1 + rng.below(2) {
+            let o = ["urn:o", "urn:o", "urn:y"][rng.below(3)];
+            let (key, _) = KEYS_OF_Q[rng.below(7)];
+            if there.insert((o, key)) {
+                let none = Vec::<(&str, Value)>::new();
+                g.add_parallel_edge("urn:x", o, Some(key), 1, none).unwrap();
+            } else {
+                there.remove(&(o, key));
+                g.remove_parallel_edge("urn:x", o, key).unwrap();
+            }
+        }
+        let version = g.commit("");
+        for v in &mut moved {
+            *v = v.at(&version).unwrap();
+            let graph_of = |key: &str| KEYS_OF_Q.iter().find(|(k, _)| *k == key).unwrap().1;
+            let selected = |key: &str| graph_of(key).is_some_and(|g| v.graphs().contains(g));
+            let ends = there.iter().filter(|(_, key)| selected(key));
+            let ends: BTreeSet<&str> = ends.map(|(o, _)| *o).collect();
+            let x = Some("urn:x");
+            let mut expected: BTreeSet<(String, Option<&str>)> = BTreeSet::new();
+            expected.extend(ends.iter().map(|o| (ex("value"), Some(*o))));
+            expected.extend(ends.contains("urn:o").then(|| (ex("known"), x)));
+            expected.extend((!ends.is_empty()).then(|| (ex("any"), x)));
+            expected.extend((!ends.is_empty()).then(|| (ex("one"), x)));
+            let what = format!("step {step}, {:?}: {there:?}", v.graphs());
+            let found = v.results();
+            let found: Vec<(String, Option<&str>)> = found
+                .iter()
+                .map(|r| (r.source_shape().to_string(), r.value()))
+                .collect();
+            assert_eq!(found.len(), expected.len(), "{what}: {found:?}");
+            assert_eq!(BTreeSet::from_iter(found), expected, "{what}");
+            check_equal_to_fresh(v, &what);
+            results[usize::from(!expected.is_empty())] += 1;
+        }
+    }
+    assert!(results.iter().all(|&n| n > 100), "{results:?}");
+}
+
 #[test]
 fn queries_nest_as_deep_as_sparql_allows() {
     // What comes before, what opens a level, the innermost part, what closes a level and what comes

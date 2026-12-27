@@ -26,8 +26,8 @@ use crate::graph::{EdgeAttrBucket, Graph, GraphState, Snapshot, edge_attrs_to};
 use crate::multi::decode_record;
 use crate::once::Once;
 use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
-use crate::rdf::mapping::{attribute_triples, mark_blanks, reifier, split_key};
-use crate::rdf::{Iri, Quad, RDF_REIFIES, Term, Triple};
+use crate::rdf::mapping::{attribute_triples, key_of, mark_blanks, reifier, split_key};
+use crate::rdf::{Graphs, Iri, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
 
@@ -469,37 +469,50 @@ fn annotation(
 pub(crate) enum GraphSel {
     /// The store's default graph.
     Default,
-    /// The merge of these graphs, named ones (`FROM` clauses) as node IDs in order and the default
-    /// graph as `""`. Its blank nodes are those of the graphs unless [`Store::merge`] says otherwise.
-    Union(Arc<[Arc<str>]>),
+    /// The merge of these graphs (`FROM` clauses, or the graphs of a validation). Its blank nodes are
+    /// those of the graphs unless [`Store::merge`] says otherwise.
+    Union(Graphs),
     /// One named graph, by node ID.
     Named(Arc<str>),
 }
 
 impl GraphSel {
+    pub(crate) fn of(graphs: &Graphs) -> GraphSel {
+        let mut names = graphs.iter();
+        match (names.next(), names.next()) {
+            (Some(one), None) => GraphSel::one(one),
+            _ => GraphSel::Union(graphs.clone()),
+        }
+    }
+
+    /// The graph with this name, `None` for the default graph.
+    fn one(graph: Option<&str>) -> GraphSel {
+        graph.map_or(GraphSel::Default, |g| GraphSel::Named(g.into()))
+    }
+
+    /// Whether these graphs have the triples of the edges with this graph in their key.
     fn admits(&self, graph: Option<&str>) -> bool {
-        match (self, graph) {
-            (GraphSel::Default, None) => true,
-            (GraphSel::Named(g), Some(x)) => **g == *x,
-            (GraphSel::Union(gs), x) => {
-                let x = x.unwrap_or("");
-                gs.binary_search_by(|g| (**g).cmp(x)).is_ok()
-            }
-            _ => false,
+        match self {
+            GraphSel::Default => graph.is_none(),
+            GraphSel::Named(g) => graph == Some(g),
+            GraphSel::Union(gs) => gs.contains(graph),
         }
     }
 
     fn is_union(&self) -> bool {
         matches!(self, GraphSel::Union(gs) if gs.len() > 1)
     }
-}
 
-/// The key of the edges with the predicate `pred` in a graph of a [`GraphSel::Union`].
-fn key_in(pred: &str, graph: &str) -> Arc<str> {
-    if graph.is_empty() {
-        return pred.into();
+    /// The keys of the edges that can be triples with the predicate `p` in these graphs, one for each
+    /// graph, and none if `p` is no predicate.
+    fn keys(&self, p: &str) -> Vec<Arc<str>> {
+        let one = |graph| Vec::from_iter(key_of(p, graph).map(Arc::from));
+        match self {
+            GraphSel::Default => one(None),
+            GraphSel::Named(g) => one(Some(g)),
+            GraphSel::Union(gs) => gs.keys(p).map(Arc::from).collect(),
+        }
     }
-    format!("{pred} {graph}").into()
 }
 
 /// What an edge key says.
@@ -795,12 +808,8 @@ impl Store {
     pub(crate) fn predicate_count(&self, p: Tid, sel: &GraphSel) -> u64 {
         let index = self.index();
         let pred = self.id(p);
-        let count = |key: &str| index.by_key.get(key).map_or(0, |pairs| pairs.len());
-        let edges: usize = match sel {
-            GraphSel::Default => count(pred),
-            GraphSel::Named(g) => count(&format!("{pred} {g}")),
-            GraphSel::Union(gs) => gs.iter().map(|g| count(&key_in(pred, g))).sum(),
-        };
+        let count = |key: &Arc<str>| index.by_key.get(key).map_or(0, |pairs| pairs.len());
+        let edges: usize = sel.keys(pred).iter().map(count).sum();
         let a = &index.annotations;
         let annotations = a
             .by_pred
@@ -832,16 +841,20 @@ impl Store {
 
     /// Makes `graphs` the graphs that `GraphSel::Union` merges, in a dataset with the named
     /// graphs `named`.
-    pub(crate) fn merge(&mut self, graphs: &Arc<[Arc<str>]>, named: &BTreeSet<Arc<str>>) {
+    pub(crate) fn merge(&mut self, graphs: &Graphs, named: &BTreeSet<Arc<str>>) {
         let index = self.index();
-        let dataset: HashSet<&Arc<str>> = graphs.iter().chain(named).collect();
+        let names = named.iter().map(|g| &**g);
+        let dataset: HashSet<&str> = graphs.iter().flatten().chain(names).collect();
         let shared = index.shared_blanks(&self.src).iter().filter(|(_, list)| {
             self.tick();
-            let of_dataset = list.iter().filter(|&&g| dataset.contains(&index.graphs[g]));
+            let of_dataset = list
+                .iter()
+                .filter(|&&g| dataset.contains(&*index.graphs[g]));
             of_dataset.count() > 1
         });
         let shared: HashSet<Arc<str>> = shared.map(|(blank, _)| blank.clone()).collect();
-        let named: Vec<bool> = graphs.iter().map(|g| named.contains(g)).collect();
+        let is_named = |g: Option<&str>| g.is_some_and(|g| named.contains(g));
+        let named: Vec<bool> = graphs.iter().map(is_named).collect();
         self.merge = (named.contains(&true) || !shared.is_empty()).then(|| Merge {
             named,
             shared,
@@ -1175,7 +1188,7 @@ enum Candidates {
 
 /// A merge that renames blank nodes: graph by graph, each triple once.
 struct Merged {
-    graphs: Arc<[Arc<str>]>,
+    graphs: Graphs,
     /// The graph that comes next.
     graph: usize,
     /// The triples of the graph before it.
@@ -1303,17 +1316,13 @@ impl Keys {
         let index = store.index();
         let of_graph =
             |g: Option<Arc<str>>| index.keys_by_graph.get(&g).into_iter().flatten().cloned();
-        let keys: Vec<Arc<str>> = match (p.map(|p| store.id_arc(p)), sel) {
-            (Some(pred), GraphSel::Default) => vec![pred],
-            (Some(pred), GraphSel::Named(g)) => vec![format!("{pred} {g}").into()],
-            (Some(pred), GraphSel::Union(gs)) => gs.iter().map(|g| key_in(&pred, g)).collect(),
+        let keys: Vec<Arc<str>> = match (p, sel) {
+            (Some(p), _) => sel.keys(store.id(p)),
             (None, GraphSel::Default) => of_graph(None).collect(),
             (None, GraphSel::Named(g)) => of_graph(Some(g.clone())).collect(),
             (None, GraphSel::Union(gs)) => {
-                let mut keys: Vec<Arc<str>> = gs
-                    .iter()
-                    .flat_map(|g| of_graph((!g.is_empty()).then(|| g.clone())))
-                    .collect();
+                let mut keys: Vec<Arc<str>> =
+                    gs.iter().flat_map(|g| of_graph(g.map(Arc::from))).collect();
                 keys.sort_unstable();
                 keys.dedup();
                 keys
@@ -1465,7 +1474,7 @@ impl Merged {
                 None => Ok(Some(None)),
             };
             if let (Some(s), Some(o)) = (source(pattern[0])?, source(pattern[2])?) {
-                self.scan = Some(store.scan([s, pattern[1], o], &GraphSel::Named(g.clone())));
+                self.scan = Some(store.scan([s, pattern[1], o], &GraphSel::one(g)));
             }
         }
     }

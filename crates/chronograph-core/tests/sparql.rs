@@ -1919,6 +1919,256 @@ fn a_pattern_is_an_error_if_something_fits_that_is_no_triple() {
     );
 }
 
+/// Keys of parallel edges: some of triples, and some of other edges. Terms have the text of some of the others.
+const KEYS: [&str; 6] = [
+    "urn:p",
+    "urn:q",
+    "urn:p urn:g",
+    "urn:q urn:g",
+    "urn:p urn:h",
+    "urn:p _:x",
+];
+const NO_KEYS: [&str; 10] = [
+    "knows",
+    "\"1\"",
+    "_:x",
+    TERMS[5],
+    "urn:q ",
+    "urn:p bad",
+    "urn:p \"1\"",
+    "\"1\" urn:g",
+    "_:x urn:g",
+    "",
+];
+
+/// The graphs that a pattern reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reads {
+    Default,
+    /// `GRAPH <...>`, or `GRAPH ?g` inside an `EXISTS` that gives `?g` a value.
+    One(&'static str),
+    /// `GRAPH ?g`. The value, if there is one, comes from the other side of a join.
+    Each(Option<&'static str>),
+    /// The merge of the graphs of `FROM` clauses.
+    From(&'static [&'static str]),
+}
+
+/// The triples `[s, p, o, graph]` with the terms `given` among the parallel edges `[s, key, o]`, by
+/// looking at all of them, and whether each edge that a pattern with the terms `asked` fits is a triple.
+fn look_at_all_edges(
+    edges: &BTreeSet<[&'static str; 3]>,
+    given: [Option<&str>; 3],
+    asked: [Option<&str>; 3],
+    reads: Reads,
+) -> (Vec<[String; 4]>, bool) {
+    let is_iri = |id: &str| id.starts_with("urn:") && !id.contains(' ');
+    let is_name = |id: &str| is_iri(id) || id == "_:x";
+    let (mut rows, mut rdf_only) = (Vec::new(), true);
+    for &[s, key, o] in edges {
+        let (p, graph) = key
+            .split_once(' ')
+            .map_or((key, None), |(p, g)| (p, Some(g)));
+        let there = match reads {
+            Reads::Default => graph.is_none(),
+            Reads::One(name) => is_name(name) && graph == Some(name),
+            Reads::Each(_) => {
+                rdf_only &= graph.is_none_or(is_name);
+                graph.is_some_and(is_name)
+            }
+            Reads::From(names) => graph.is_some_and(|g| names.contains(&g)),
+        };
+        // The text of a term that is no predicate says nothing about a key.
+        let fits = |[s2, p2, o2]: [Option<&str>; 3]| {
+            let of_ends = s2.is_none_or(|t| t == s) && o2.is_none_or(|t| t == o);
+            of_ends && p2.is_none_or(|t| is_iri(t) && t == p)
+        };
+        rdf_only &= !(there && fits(asked)) || is_iri(p) && is_name(s);
+        if !there || !fits(given) {
+            continue;
+        }
+        let graph = match reads {
+            Reads::Each(None) => graph.unwrap(),
+            Reads::Each(Some(name)) if graph != Some(name) => continue,
+            Reads::Each(Some(name)) => name,
+            _ => "",
+        };
+        rows.push([s, p, o, graph].map(str::to_string));
+    }
+    rows.sort();
+    if let Reads::From(_) = reads {
+        rows.dedup();
+    }
+    (rows, rdf_only)
+}
+
+#[test]
+fn a_term_finds_the_same_triples_wherever_it_comes_from() {
+    let mut rng = Rng(547);
+    let (mut solutions, mut errors, mut nothing) = (0, 0, 0);
+    for round in 0..3_000 {
+        let names = ["urn:g", "urn:h", "_:x", "\"1\"", TERMS[5]];
+        let reads = match rng.below(8) {
+            0 | 1 => Reads::Default,
+            2 => Reads::One("urn:g"),
+            3 => Reads::Each(None),
+            4 => Reads::Each(Some(names[rng.below(5)])),
+            5 => Reads::From(&["urn:g"]),
+            6 => Reads::From(&["urn:g", "urn:h"]),
+            _ => Reads::From(&["urn:g", "urn:h", "urn:nothing"]),
+        };
+        // (A merge renames blank nodes that its graphs share.)
+        let blank = !matches!(reads, Reads::From(names) if names.len() > 1);
+        let mut edges: BTreeSet<[&'static str; 3]> = BTreeSet::new();
+        for _ in 0..1 + rng.below(12) {
+            let s = match rng.below(30) {
+                0 => "\"1\"",
+                n if n < 10 && blank => "_:x",
+                n => ["urn:a", "urn:b"][n % 2],
+            };
+            let key = match rng.below(12) {
+                0 => NO_KEYS[rng.below(10)],
+                _ => KEYS[rng.below(6)],
+            };
+            let o = TERMS[rng.below(6)];
+            edges.insert([s, key, if o == "_:x" && !blank { "urn:a" } else { o }]);
+        }
+        let mut g = Graph::new_multi(true);
+        for &[s, key, o] in &edges {
+            for n in [s, o] {
+                if !g.has_node(n) {
+                    g.add_node(n).unwrap();
+                }
+            }
+            g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
+                .unwrap();
+        }
+        let s = g.commit("mixed");
+        let predicates = ["urn:p", "urn:q", "\"1\"", "_:x", TERMS[5], "urn:none"];
+        let mut given = [
+            ["urn:a", "urn:b", "_:x", "\"1\""][rng.below(4)],
+            predicates[rng.below(6)],
+            TERMS[rng.below(6)],
+        ]
+        .map(|t| (rng.below(2) == 0).then_some(t));
+        if !blank {
+            // (Nor does a merge have a blank node that a parameter names.)
+            given = given.map(|t| t.filter(|t| *t != "_:x"));
+        }
+
+        // Each term is in the pattern, in a solution before it, or a parameter.
+        let written = |t: &str| match t.starts_with(['"', '<']) {
+            true => t.to_string(),
+            false => format!("<{t}>"),
+        };
+        let mut before = String::new();
+        let mut bindings = QueryOptions::default().bindings;
+        let mut give = |rng: &mut Rng, var: &str, t: &str, constant: bool| -> String {
+            match rng.below(4) {
+                0 if constant => return written(t),
+                0 | 1 if !t.starts_with("_:") => {
+                    before += &format!("VALUES ?{var} {{ {} }} ", written(t))
+                }
+                2 if !t.starts_with("_:") => before += &format!("BIND({} AS ?{var}) ", written(t)),
+                _ => bindings.push((var.into(), Term::from_node_id(t).unwrap())),
+            }
+            format!("?{var}")
+        };
+        let mut pattern = ["s", "p", "o"].map(|var| format!("?{var}"));
+        let mut asked = given;
+        for (i, var) in ["s", "p", "o"].into_iter().enumerate() {
+            if let Some(t) = given[i] {
+                let iri = !t.starts_with(['_', '"', '<']);
+                let constant = iri || i == 2 && !t.starts_with('_');
+                pattern[i] = give(&mut rng, var, t, constant);
+                // A solution goes on in a basic graph pattern, and is joined to a `GRAPH`.
+                let of_graph = matches!(reads, Reads::One(_) | Reads::Each(_));
+                asked[i] = asked[i].filter(|_| !of_graph || !pattern[i].starts_with('?'));
+            }
+        }
+        let text = pattern.join(" ");
+        let (text, from) = match reads {
+            Reads::Default => (text, String::new()),
+            Reads::One(name) => (format!("GRAPH <{name}> {{ {text} }}"), String::new()),
+            Reads::Each(name) => {
+                if let Some(name) = name {
+                    give(&mut rng, "g", name, false);
+                }
+                (format!("GRAPH ?g {{ {text} }}"), String::new())
+            }
+            Reads::From(names) => {
+                let from = names.iter().map(|g| format!("FROM <{g}> "));
+                (text, from.collect())
+            }
+        };
+        let options = QueryOptions {
+            bindings: bindings.clone(),
+            ..QueryOptions::default()
+        };
+        let query = format!("SELECT * {from}{{ {before}{text} }}");
+        let shown = || format!("round {round}: {query}\n{bindings:?}\n{edges:#?}");
+
+        let (rows, rdf_only) = look_at_all_edges(&edges, given, asked, reads);
+        match sparql::query(&s, &query, &options) {
+            Err(e) => {
+                assert!(matches!(e, Error::InvalidArgument(_)), "{e}: {}", shown());
+                assert!(!rdf_only, "{e}: {}", shown());
+                errors += 1;
+            }
+            Ok(r) => {
+                assert!(rdf_only, "{}", shown());
+                let r = r.solutions().unwrap();
+                let mut got: Vec<[String; 4]> = (0..r.len())
+                    .map(|i| {
+                        ["s", "p", "o", "g"].map(|var| {
+                            let at = ["s", "p", "o"].iter().position(|v| *v == var);
+                            match r.get(i, var) {
+                                Some(t) => t.to_node_id(),
+                                None => at.map_or("", |at| given[at].unwrap()).to_string(),
+                            }
+                        })
+                    })
+                    .collect();
+                got.sort();
+                assert_eq!(got, rows, "{}", shown());
+                solutions += rows.len();
+                nothing += usize::from(rows.is_empty() && given[1].is_some());
+            }
+        }
+
+        // Nor does an update write anything because of an edge that is no triple.
+        if from.is_empty() && bindings.is_empty() {
+            let mut w = s.branch();
+            let insert = format!("INSERT {{ <urn:new> <urn:p> 1 }} WHERE {{ {before}{text} }}");
+            match sparql::update(&mut w, &insert, &UpdateOptions::default()) {
+                Err(e) => assert!(!rdf_only, "{insert}: {e}: {}", shown()),
+                Ok(stats) => {
+                    let written = usize::from(!rows.is_empty());
+                    assert_eq!(stats.inserted, written, "{insert}: {}", shown());
+                }
+            }
+        }
+
+        // `EXISTS` gives its terms to the pattern, the name of a graph included.
+        let reads = match reads {
+            Reads::Each(Some(name)) => Reads::One(name),
+            other => other,
+        };
+        let (rows, rdf_only) = look_at_all_edges(&edges, given, given, reads);
+        let ask = format!("ASK {from}{{ {before}FILTER EXISTS {{ {text} }} }}");
+        match sparql::query(&s, &ask, &options) {
+            Err(e) => assert!(!rdf_only, "{ask}: {e}: {}", shown()),
+            Ok(r) => {
+                assert_eq!(r.boolean(), Some(!rows.is_empty()), "{ask}: {}", shown());
+                assert!(rdf_only || !rows.is_empty(), "{ask}: {}", shown());
+            }
+        }
+    }
+    assert!(
+        solutions > 1_000 && errors > 250 && nothing > 700,
+        "{solutions} {errors} {nothing}"
+    );
+}
+
 #[test]
 fn whatever_reads_an_edge_that_is_no_triple_fails() {
     // An edge, and which of the operations below read it.
