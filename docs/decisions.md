@@ -2710,8 +2710,9 @@ order.
        shows the whole graph, wherever the user has been in between, and only moving or zooming it ends
        that. The page fits such a view again when the canvas has another size, when a part of what it draws
        would be outside, such as after another branch is checked out, and when the keyboard gets to a node
-       that was dragged out. Rejected: fitting it with every change (the picture would jump although
-       nothing is hidden).
+       that was dragged out. The smallest scale for zooming is 0.1 or that of the whole graph, whichever is
+       smaller: a large graph in a small window needs less than 0.1, and "−" had made it larger there
+       (#685). Rejected: fitting it with every change (the picture would jump although nothing is hidden).
      - **A graph that an algorithm has built lives as long as something leads to it** (fourth review, #631):
        the view, the panel that offers it, a branch, or arguments that name it. The page proposes the viewed
        graph as the one that `is_isomorphic` compares with. The run released what the panel had offered

@@ -523,6 +523,36 @@ async function places({ evaluate, check, emulate, mouse, key }) {
   await sized(1440, 900);
   const panned = [await drag(await corner(), [30, 40]), await sized(390, 740)];
   check("a click that trembles and a wheel that turns sideways move nothing, dragging the background does", same(still[0], still[1]) && same(still[0], still[2]) && shows(still[3], 26) && panned[0].view !== still[0].view && panned[0].view === panned[1].view, views([...still, ...panned]));
+  // The buttons and the wheel do what they say at any scale, also where the whole graph needs less than 0.1.
+  const scaleOf = ({ view }) => Number(view.match(/scale\((.*)\)/)[1]);
+  const zoomBy = async (id, times) => {
+    const seen = [];
+    for (let i = 0; i < times; i++) {
+      await evaluate(`$("#zoom-${id}").click()`);
+      seen.push(await look());
+    }
+    return seen;
+  };
+  await sized(341, 160);
+  await evaluate(`act.sample("scalefree")`);
+  const all = await look();
+  const [out] = await zoomBy("out", 1);
+  await mouse("mouseWheel", ...(await corner()), { button: "none", clickCount: 0, deltaX: 0, deltaY: 200 });
+  const turned = await look();
+  const bigger = await sized(1440, 900);
+  await sized(341, 160);
+  const [into, back_out] = [(await zoomBy("in", 6)).map(scaleOf), (await zoomBy("out", 12)).map(scaleOf)];
+  await sized(1440, 900);
+  back_out.push(...(await zoomBy("out", 1)).map(scaleOf)); // where the whole graph would be larger
+  await sized(341, 160);
+  check("zooming out ends where the whole graph is shown, and never makes it larger", scaleOf(all) < 0.09 && shows(all, 80) && same(out, all) && same(turned, all) && shows(bigger, 80), views([all, out, turned, bigger]));
+  check("so it does step by step from closer by", into.every((k, i) => k > (into[i - 1] ?? scaleOf(all))) && back_out.every((k, i) => k <= (back_out[i - 1] ?? into.at(-1))) && back_out.at(-1) === scaleOf(all), JSON.stringify([scaleOf(all), into, back_out]));
+  await evaluate(`act.sample("rail")`);
+  const least = (await zoomBy("out", 12)).map(scaleOf);
+  // The whole graph fits a larger window at a larger scale, but this view is the user's own by now.
+  await sized(1440, 900);
+  const own_view = scaleOf((await zoomBy("out", 1))[0]);
+  check("a graph that needs no less than 0.1 is not made smaller than that", least.every((k, i) => k <= (least[i - 1] ?? 1)) && least.at(-1) === 0.1 && own_view === 0.1, JSON.stringify([least, own_view]));
   await sized(1440, 900);
   await evaluate(`act.sample("rail")`);
   const [i, left, top] = await evaluate(`all("#canvas .node").map((n, i) => { const b = n.querySelector(".dot").getBoundingClientRect(); return [i, b.x + b.width / 2, b.y + b.height / 2]; }).sort((p, q) => p[1] - q[1])[0]`);

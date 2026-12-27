@@ -1132,17 +1132,12 @@ function renderLegend(marks, least, most, dotted) {
   box.replaceChildren(...items);
 }
 
-/** Shows the whole graph. The page keeps it that way (see draw and refit) until the user moves or
- * zooms the view (see moveView). */
-function fit() {
+/** The view of the whole graph in the canvas as it is now. */
+function wholeView() {
   const canvas = $("canvas");
   const fits = { width: canvas.clientWidth, height: canvas.clientHeight };
   const places = [...model().nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
-  if (!places.length) {
-    S.transform = { x: fits.width / 2, y: fits.height / 2, k: 1, fits };
-    render();
-    return;
-  }
+  if (!places.length) return { x: fits.width / 2, y: fits.height / 2, k: 1, fits };
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
   for (const p of places) {
     minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
@@ -1151,7 +1146,13 @@ function fit() {
   const hgt = fits.height || 600;
   const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
-  S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k, fits };
+  return { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k, fits };
+}
+
+/** Shows the whole graph. The page keeps it that way (see draw and refit) until the user moves or
+ * zooms the view (see moveView). */
+function fit() {
+  S.transform = wholeView();
   if (motion) motion.moved = false;
   render();
 }
@@ -1170,10 +1171,12 @@ function moveView(x, y, k) {
   $("world")?.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
 }
 
-/** Zooms by `factor` around a point of the canvas, its middle by default. */
+/** Zooms by `factor` around a point of the canvas, its middle by default. The smallest scale is 0.1, or
+ * that of the whole graph if it needs less. */
 function zoom(factor, px = $("canvas").clientWidth / 2, py = $("canvas").clientHeight / 2) {
   const { x, y, k } = S.transform;
-  const nk = Math.min(6, Math.max(0.1, k * factor));
+  let nk = Math.min(6, k * factor);
+  if (nk < 0.1) nk = Math.max(nk, Math.min(0.1, k, wholeView().k));
   if (nk !== k) moveView(px - ((px - x) / k) * nk, py - ((py - y) / k) * nk, nk);
 }
 

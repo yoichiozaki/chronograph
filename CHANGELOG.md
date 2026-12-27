@@ -781,6 +781,7 @@ Versioned knowledge graphs, live queries and exact optimization
   had nodes with the names of all kinds of triads (#632). `hits` has a table of the authorities.
   A graph that is shown as a whole stays so when the window changes its size or another version is
   viewed, and a table of the largest values no longer begins with NaN.
+  Zooming out goes as far as the whole graph needs; below a scale of 0.1 it had zoomed in (#685).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
