@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 /// Maximum nesting depth of arrays and objects in a request.
 pub(crate) const MAX_DEPTH: usize = 128;
 
-/// A parsed JSON value. Objects keep their entries in document order.
+/// A JSON value. Objects keep their entries in document order.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Json {
     Null,
@@ -22,6 +22,9 @@ pub(crate) enum Json {
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
+    /// A document that the library has written, for a response. The parser never gives one, and it can
+    /// nest deeper than a request.
+    Written(String),
 }
 
 impl Json {
@@ -35,6 +38,7 @@ impl Json {
             Json::Str(_) => "a string",
             Json::Arr(_) => "an array",
             Json::Obj(_) => "an object",
+            Json::Written(_) => "a document",
         }
     }
 
@@ -75,6 +79,7 @@ impl Json {
                 }
                 out.push('}');
             }
+            Json::Written(document) => out.push_str(document),
         }
     }
 

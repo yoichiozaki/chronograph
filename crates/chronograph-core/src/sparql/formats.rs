@@ -281,9 +281,30 @@ mod tests {
     use crate::rdf::{BaseDirection, Triple};
 
     fn solutions(variables: &[&str], rows: Vec<Vec<Option<Term>>>) -> Solutions {
-        Solutions {
-            variables: variables.iter().map(|v| v.to_string()).collect(),
-            rows,
+        Solutions::new(variables.iter().map(|v| v.to_string()).collect(), rows).unwrap()
+    }
+
+    #[test]
+    fn solutions_are_tables_of_terms_under_names_of_variables() {
+        let table = |names: &[&str], widths: &[usize]| {
+            let names = names.iter().map(|v| v.to_string()).collect();
+            let rows = widths.iter().map(|&n| vec![None; n]).collect();
+            Solutions::new(names, rows)
+        };
+        assert_eq!(table(&["a", "b"], &[2, 2]).unwrap().len(), 2);
+        assert_eq!(table(&[], &[0]).unwrap().len(), 1);
+        for (names, widths) in [
+            (vec!["a\tb"], vec![]),
+            (vec!["?a"], vec![]),
+            (vec!["a", "b", "a"], vec![]),
+            (vec!["a", "b"], vec![2, 1]),
+            (vec!["a"], vec![1, 2]),
+        ] {
+            let result = table(&names, &widths);
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(_))),
+                "{names:?} {widths:?}"
+            );
         }
     }
 

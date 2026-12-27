@@ -24,7 +24,7 @@ from typing import Any
 from unittest import mock
 
 import chronograph as cg
-from chronograph import rdf, sparql
+from chronograph import ontology, rdf, shacl, sparql
 from test_arguments import overriding
 
 try:
@@ -387,6 +387,48 @@ class Mapping(unittest.TestCase):
         for wrong in ("g", "", f'"{EX}g"', EX + "g ", rdf.triple_term(EX + "a", EX + "p", EX + "b")):
             with self.subTest(wrong), self.assertRaises(cg.InvalidValueError):
                 rdf.triples(s, wrong)
+
+    def test_what_reads_an_edge_that_is_no_triple_fails(self) -> None:
+        shapes = shacl.Shapes(f"@prefix sh: <{shacl.SH}> . <urn:S> sh:targetSubjectsOf <urn:p> .", "turtle")
+        insert = "INSERT { <urn:new> <urn:p> 1 } WHERE { ?s <urn:p> ?o }"
+        # By a letter, whatever reads triples.
+        readers: dict[str, Callable[[cg.Snapshot], object]] = {
+            "t": rdf.triples,
+            "g": lambda s: rdf.triples(s, "urn:g"),
+            "q": rdf.quads,
+            "n": rdf.graphs,
+            "a": lambda s: sparql.query(s, "ASK { ?s ?p ?o }"),
+            "c": lambda s: sparql.query(s, "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?o }"),
+            "o": lambda s: sparql.query(s, "SELECT ?o { ?s <urn:p> ?o }"),
+            "u": lambda s: sparql.update(s.branch(), insert),
+            "s": lambda s: shacl.validator(s, shapes),
+            "r": ontology.reasoner,
+            "d": lambda s: shacl.Shapes(s),
+        }
+        for edge, fail in {
+            ("bad id", "urn:b", "urn:p"): "tqacousrd",
+            ('"text"', "urn:b", "urn:p"): "tqacousrd",
+            (rdf.triple_term("urn:a", "urn:p", "urn:b"), "urn:b", "urn:p"): "tqacousrd",
+            ("urn:a", "bad id", "urn:p"): "tqacousrd",
+            ("urn:a", '"text"@EN', "urn:p"): "tqacousrd",
+            ("urn:a", "urn:b", "knows"): "tqard",
+            ("urn:a", "bad id", "urn:p urn:g"): "gqn",
+            ("urn:a", "urn:b", "urn:p bad"): "qn",
+            ("urn:a", "urn:b", 'urn:p "g"'): "qn",
+            ("urn:a", "urn:b", "urn:p urn:g"): "",
+        }.items():
+            g = cg.Graph(multigraph=True)
+            g.add_nodes([*edge[:2], "alone"])
+            g.set_node_attr("alone", "rank", 1)
+            g.add_parallel_edge(*edge[:2], 7, key=edge[2])
+            s = g.commit()
+            for name, read in readers.items():
+                with self.subTest(edge=edge, reader=name):
+                    if name not in fail:
+                        read(s)
+                        continue
+                    with self.assertRaisesRegex(cg.InvalidValueError, "is read as a triple, but "):
+                        read(s)
 
 
 class Terms(unittest.TestCase):

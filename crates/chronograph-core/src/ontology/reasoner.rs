@@ -9,6 +9,7 @@ use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, S
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
+use crate::rdf::check::check_graphs;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
@@ -235,7 +236,7 @@ fn inconsistency(fact: &[Term]) -> Inconsistency {
 impl Reasoner {
     /// The entailments of `snapshot` (a directed multigraph holding RDF; `RequiresDirected` /
     /// `RequiresMultigraph` otherwise) under `profile`, with the default options (conservative
-    /// policy).
+    /// policy). `InvalidArgument` if a parallel edge of the graph that it reads is no triple.
     pub fn build(snapshot: &Snapshot, profile: Profile) -> Result<Self> {
         Self::build_with(snapshot, profile, DatalogOptions::default())
     }
@@ -278,6 +279,7 @@ impl Reasoner {
         options: DatalogOptions,
     ) -> Result<Self> {
         RdfView::new(snapshot)?;
+        check_graphs(snapshot, graphs, None)?;
         let program = rules::program(profile);
         let index = Datalog::build_on(snapshot, graphs, &program.text, options)?;
         Ok(Reasoner {
@@ -294,8 +296,10 @@ impl Reasoner {
     /// incrementally when the policy allows it and rebuilt otherwise (see [`Datalog::at`]).
     /// `UnrelatedLineage` / `NotDescendant` for other snapshots; this reasoner is unchanged.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
+        let index = self.index.at(target)?;
+        check_graphs(target, &self.shared.graphs, Some(self.snapshot()))?;
         Ok(Reasoner {
-            index: self.index.at(target)?,
+            index,
             shared: self.shared.clone(),
         })
     }

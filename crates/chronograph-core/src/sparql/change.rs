@@ -507,23 +507,25 @@ impl<'a> Region<'a> {
             if let Some((key, copy, node)) = parse_stable_label(label) {
                 let family = families.entry(key.into()).or_default();
                 family.free.insert(copy);
-                family.node = node.map(|_| 0);
+                family.nodes.insert(node);
             }
         }
         for c in self.components(quads, &fixed)? {
             let family = families.entry(c.key().into()).or_default();
-            family.node = (c.nodes.len() > 1).then_some(0);
+            family
+                .nodes
+                .extend(c.nodes.iter().map(|(_, n)| end(&c, *n)));
             family.components.push(c);
         }
 
         let mut last: HashSet<Arc<str>> = HashSet::new();
         for (key, family) in &families {
             if family.components.len() < family.free.len() {
-                let copies = self.copies(key, family.node);
+                let copies = self.copies(key, family);
                 let gone = family.free.range(..copies).count();
                 let left = copies - gone + family.components.len();
                 let numbers = (left..copies).filter(|n| !family.free.contains(n));
-                last.extend(numbers.map(|n| stable_label(key, n, family.node).into()));
+                last.extend(numbers.filter_map(|n| self.member(key, n, family)));
             }
         }
         if !last.is_empty() {
@@ -552,11 +554,11 @@ impl<'a> Region<'a> {
             if family.components.is_empty() {
                 continue;
             }
-            let more = (self.copies(key, family.node)..).filter(|n| !family.free.contains(n));
+            let more = (self.copies(key, family)..).filter(|n| !family.free.contains(n));
             let mut numbers = family.free.iter().copied().chain(more);
             for c in &family.components {
                 let label = |copy: usize, n: usize| -> Arc<str> {
-                    stable_label(key, copy, family.node.map(|_| n)).into()
+                    stable_label(key, copy, end(c, n)).into()
                 };
                 let unused = |label: &Arc<str>| free.contains(label) || !self.exists(label);
                 let copy = numbers
@@ -653,10 +655,18 @@ impl<'a> Region<'a> {
         n
     }
 
+    /// The label of a blank node that the workspace has of the copy number `copy` of a component. It
+    /// need not have all of them, whatever their canonical numbers are: attributes can stand for a
+    /// reifier.
+    fn member(&self, key: &str, copy: usize, family: &Family) -> Option<Arc<str>> {
+        let mut labels = family.nodes.iter().map(|&n| stable_label(key, copy, n));
+        labels.find(|label| self.exists(label)).map(Arc::from)
+    }
+
     /// How many copies of a component the workspace has, by their labels: the mapping numbers them
     /// without a gap. (After edits by hand there can be one; then this is the end of some run.)
-    fn copies(&self, key: &str, node: Option<usize>) -> usize {
-        let there = |copy: usize| self.exists(&stable_label(key, copy, node));
+    fn copies(&self, key: &str, family: &Family) -> usize {
+        let there = |copy: usize| self.member(key, copy, family).is_some();
         if !there(0) {
             return 0;
         }
@@ -683,9 +693,15 @@ impl<'a> Region<'a> {
 struct Family {
     /// Numbers of copies that the workspace has and that lose their labels.
     free: BTreeSet<usize>,
-    /// `Some(0)` if there is more than one blank node: the labels end with canonical numbers.
-    node: Option<usize>,
+    /// What the labels of the blank nodes of a copy end with (see [`stable_label`]): of all of them if
+    /// `components` has one, else of those that the workspace has.
+    nodes: BTreeSet<Option<usize>>,
     components: Vec<Component>,
+}
+
+/// What the label of the blank node with the canonical number `n` of a component ends with.
+fn end(c: &Component, n: usize) -> Option<usize> {
+    (c.nodes.len() > 1).then_some(n)
 }
 
 /// The label in a region of the reifier that the attributes of its edge number `i` stand for.
