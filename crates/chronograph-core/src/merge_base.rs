@@ -45,12 +45,12 @@
 //!
 //! # Nodes that follow from their edges
 //!
-//! In a merge with [`crate::Nodes::Implied`], edges and attributes are decided as above, and the nodes
-//! are those that they need. So a merge can take a node that no commit has removed, and keep one that a
+//! In a merge with [`crate::Nodes::Implied`], edges and attributes are decided as above, and nodes
+//! follow from them. Such a merge can take a node that no commit has removed, and keep one that a
 //! commit has removed. It counts as a commit that has changed these nodes, which it knows
-//! ([`CommitDelta::own_nodes`]). That way, what is said above holds for later merges, too, whatever they
-//! do with nodes. All that the elements themselves can tell about nodes is needed there for those that
-//! stand alone, without edges and attributes.
+//! ([`CommitDelta::own_nodes`]), so what is said above holds for later merges as well, whether they
+//! decide about nodes or not. Only nodes that stand alone, without edges and attributes, are still
+//! decided like the other elements: nothing else tells whether they are there.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};

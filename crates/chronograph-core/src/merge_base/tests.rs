@@ -950,15 +950,31 @@ enum Habit {
 }
 
 /// Two branches after `n` rounds, with a commit each since then. At the end of every round both merge
-/// `shared` other branches, which have a commit each, too.
-fn rounds(habit: Habit, shared: usize, n: i64) -> [Snapshot; 2] {
+/// `shared` other branches, which have a commit each, too. If nodes follow from their edges, each side
+/// also takes one of the last two edges of the same node, and brings it back a round later: the merge
+/// takes this node, which no commit does.
+fn rounds(habit: Habit, shared: usize, n: i64, nodes: Nodes) -> [Snapshot; 2] {
     let commit = |on: &Snapshot, node: &str, i: i64| {
         let mut w = on.branch();
         w.set_node_attr(node, "k", i).unwrap();
+        if nodes == Nodes::Implied && ["main", "dev"].contains(&node) {
+            match w.has_node("shared") && w.has_edge("shared", node) {
+                true => w.remove_edge("shared", node).unwrap(),
+                false => {
+                    let _ = w.add_node("shared");
+                    w.add_edge("shared", node, 1).unwrap();
+                }
+            }
+        }
         w.commit("commit")
     };
+    let merge = |ours: &Snapshot, theirs: &Snapshot, message: &str| {
+        merge_with(ours, theirs, message, None, nodes)
+    };
     let mut g = Graph::directed();
-    g.add_nodes(["main", "dev", "x", "y"]).unwrap();
+    g.add_nodes(["main", "dev", "x", "y", "shared"]).unwrap();
+    g.add_edges([("shared", "main", 1), ("shared", "dev", 1)])
+        .unwrap();
     let root = g.commit("root");
     let (mut main, mut dev) = (root.clone(), root.clone());
     let mut others: Vec<_> = ["x", "y"].map(|node| (node, root.clone())).into();
@@ -967,6 +983,9 @@ fn rounds(habit: Habit, shared: usize, n: i64) -> [Snapshot; 2] {
         main = commit(&main, "main", i);
         dev = commit(&dev, "dev", i);
         let merged = merge(&main, &dev, "dev into main").unwrap();
+        let gone = nodes == Nodes::Implied && i % 2 == 1;
+        assert_eq!(merged.has_node("shared"), !gone);
+        assert_eq!(merged.meta().delta.own_nodes().len(), usize::from(gone));
         match habit {
             Habit::OneWay => {}
             Habit::InTurn => dev = merge(&dev, &merged, "main into dev").unwrap(),
@@ -993,32 +1012,34 @@ fn taken() -> usize {
 
 #[test]
 fn a_merge_takes_the_same_work_after_any_number_of_merges() {
-    let work = |[main, dev]: [Snapshot; 2]| {
+    let work = |[main, dev]: [Snapshot; 2], nodes| {
         taken();
-        let merged = merge(&main, &dev, "merge").unwrap();
+        let merged = merge_with(&main, &dev, "merge", None, nodes).unwrap();
         let work = taken();
         let values = ["main", "dev"].map(|node| merged.node_attr(node, "k").unwrap());
         assert_eq!(values, [Some(Value::Int(-1)), Some(Value::Int(-1))]);
         work
     };
     let habits = [Habit::OneWay, Habit::InTurn, Habit::Crossed];
-    for (habit, shared) in habits.into_iter().flat_map(|h| [0, 1, 2].map(|n| (h, n))) {
-        let case = format!("{habit:?}, {shared} other branches");
-        let [few, many] = [40, 400].map(|n| work(rounds(habit, shared, n)));
+    let cases = habits.into_iter().flat_map(|h| [0, 1, 2].map(|n| (h, n)));
+    let rules = [Nodes::Explicit, Nodes::Implied];
+    for ((habit, shared), rule) in cases.flat_map(|c| rules.map(|rule| (c, rule))) {
+        let case = format!("{habit:?}, {shared} other branches, {rule:?}");
+        let [few, many] = [40, 400].map(|n| work(rounds(habit, shared, n, rule), rule));
         assert!(few == many && few < 200, "{case}: {few}, {many}");
         // The same from a repository, whichever branch is loaded first. The merges are made again
         // there, which takes the same work for each.
         let loads = [15, 30].map(|n| {
             let dir = TempDir::new();
             let repo = Repository::init(dir.0.join("repo")).unwrap();
-            let ids = rounds(habit, shared, n).map(|v| repo.store(&v).unwrap());
+            let ids = rounds(habit, shared, n, rule).map(|v| repo.store(&v).unwrap());
             [0, 1].map(|first| {
                 let repo = Repository::open(repo.path()).unwrap();
                 taken();
                 repo.load(ids[first]).unwrap();
                 let loaded = ids.map(|id| repo.load(id).unwrap());
                 let load = taken();
-                let after = work(loaded);
+                let after = work(loaded, rule);
                 assert!(after < few + 5, "{case}: {few}, {after}");
                 load
             })
@@ -1074,6 +1095,93 @@ fn a_search_for_a_base_that_takes_too_long_is_an_error() {
     assert_eq!(settled.node_attr("a", "k"), Ok(Some(Value::Int(round))));
     let next = merge(&settled, &commit(&dev, -5), "merge").unwrap();
     assert_eq!(next.node_attr("a", "k"), Ok(Some(Value::Int(-5))));
+}
+
+/// The same for a node, which `main` adds or takes in every round, and `dev` does so and back. If it
+/// follows from its edges, another one in each round, its base does not matter. Alone, it is an element
+/// like any other.
+#[test]
+fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
+    let toggle = |on: &Snapshot, edge: Option<&str>| {
+        let mut w = on.branch();
+        if w.has_node("x") {
+            w.remove_node("x").unwrap();
+        } else {
+            w.add_node("x").unwrap();
+            edge.map_or(Ok(()), |to| w.add_edge("x", to, 1)).unwrap();
+        }
+        w.commit("commit")
+    };
+    let ids: Vec<String> = (0..2 * super::MAX_PAIRS).map(|i| format!("n{i}")).collect();
+    let first_error = |nodes: Nodes, alone: bool| {
+        let mut g = Graph::directed();
+        g.add_nodes(ids.iter()).unwrap();
+        // These stay, whatever is linked to them.
+        g.set_node_attrs(ids.iter().map(|id| (id, "k", Value::Int(1))))
+            .unwrap();
+        let root = g.commit("root");
+        let (mut main, mut dev) = (root.clone(), root);
+        for (round, id) in ids.iter().enumerate() {
+            let last = round.checked_sub(1).map(|n| ids[n].as_str());
+            main = toggle(&main, (!alone).then_some(id));
+            dev = toggle(&dev, None);
+            dev = toggle(&dev, last.filter(|_| !alone));
+            let merged = [(&main, &dev), (&dev, &main)]
+                .map(|(ours, theirs)| merge_with(ours, theirs, "", None, nodes));
+            let [Ok(ours), Ok(theirs)] = merged else {
+                return Some((round, merged.map(|m| m.unwrap_err())));
+            };
+            assert!(
+                [&ours, &theirs]
+                    .iter()
+                    .all(|m| content(m) == content(&main))
+            );
+            (main, dev) = (ours, theirs);
+        }
+        None
+    };
+    assert_eq!(first_error(Nodes::Implied, false), None);
+    for (nodes, alone) in [(Nodes::Explicit, false), (Nodes::Implied, true)] {
+        let (round, errors) = first_error(nodes, alone).unwrap();
+        assert!(round >= super::MAX_PAIRS - 1, "{round}");
+        for error in errors {
+            let expected = "node \"x\" has changed on both sides";
+            assert!(
+                matches!(&error, Error::LimitExceeded(m) if m.starts_with(expected)),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// The nodes at both ends of an edge that goes are not searched for other edges.
+#[test]
+fn a_change_takes_the_same_work_at_a_hub() {
+    /// Every step of a loop polls.
+    fn polls(f: impl Fn()) -> usize {
+        let stopped = |n: &usize| crate::cancel::run_until(*n, &f).is_some();
+        (0..).find(stopped).unwrap()
+    }
+    let steps = [100, 10_000].map(|n| {
+        let mut g = Graph::directed();
+        let ids: Vec<String> = (0..n).map(|i| format!("n{i:05}")).collect();
+        g.add_nodes(ids.iter().map(String::as_str).chain(["hub"]))
+            .unwrap();
+        g.add_edges(ids.iter().map(|id| ("hub", id.as_str(), 1)))
+            .unwrap();
+        let base = g.commit("base");
+        let without = |id: &str| {
+            let mut w = base.branch();
+            w.remove_node(id).unwrap();
+            w.commit(id)
+        };
+        let [a, b] = ["n00003", "n00005"].map(without);
+        polls(|| {
+            let merged = merge_with(&a, &b, "", None, Nodes::Implied).unwrap();
+            assert_eq!(merged.node_count(), n - 1); // the hub, and all but two of its neighbors
+        })
+    });
+    assert_eq!(steps[0], steps[1]);
 }
 
 /// A repository can hold a merge that something else has made. Its content stays, whatever a merge of
