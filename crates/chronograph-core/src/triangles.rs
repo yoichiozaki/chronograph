@@ -3,7 +3,7 @@
 //! The index stores the number of triangles at every node in a persistent trie
 //! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle and are ignored
 //! (they do not count towards degrees either). Builds use the degree-ordered "forward"
-//! algorithm: every edge is directed from the endpoint of smaller `(degree, handle)` to the
+//! algorithm: every edge is directed from the endpoint of smaller `(degree, ID)` to the
 //! larger one (one pass over the adjacency builds these forward lists), and each triangle is
 //! found once from its smallest vertex by intersecting forward lists, which hold at most
 //! `√(2m)` entries each: `O(n + m^{3/2})` in total, `O(n + m)` on a star.
@@ -16,8 +16,8 @@
 //! `O(min(deg u, deg v) · log max(deg u, deg v))`; only nodes whose count changes are written.
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason; `Dynamic`
 //! repairs removals the same way. An update whose adjacency scans exceed
-//! `max(4096, 2 (bound + 2m))` entries (`bound`: one past the largest node handle the target's
-//! history stored) rebuilds with a reason instead.
+//! `max(4096, 2 (n + 2m))` entries rebuilds with a reason instead. The changed edges are
+//! processed in ID order (see [`crate::order`]).
 //!
 //! Counts are unique, so every incremental result equals a fresh build.
 
@@ -29,6 +29,7 @@ use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NamesView};
@@ -183,9 +184,12 @@ impl Triangles {
         let ticker = Ticker::new();
         let state = snapshot.state();
         let n = state.bound;
-        let degree: Vec<usize> = (0..n).map(|h| state.out(h as Handle).len()).collect();
-        let higher = |a: Handle, b: Handle| (degree[a as usize], a) < (degree[b as usize], b);
-        // Forward lists (compressed): the neighbors of larger (degree, handle), so each edge
+        let ranks = snapshot.node_ranks();
+        let place: Vec<(usize, u32)> = (0..n)
+            .map(|h| (state.out(h as Handle).len(), ranks[h]))
+            .collect();
+        let higher = |a: Handle, b: Handle| place[a as usize] < place[b as usize];
+        // Forward lists (compressed): the neighbors of larger (degree, ID), so each edge
         // appears once and self-loops never. Reading every adjacency entry once builds them.
         let mut start = Vec::with_capacity(n + 1);
         let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
@@ -310,13 +314,14 @@ impl Triangles {
                         _ => {}
                     }
                 }
-                removed.sort_unstable();
-                inserted.sort_unstable();
             }
         }
+        let order = IdOrder::new(target, removed.len() + inserted.len());
+        order.sort_edges(&mut removed, false);
+        order.sort_edges(&mut inserted, false);
         let state = target.state();
         let names = target.names();
-        let budget = ((state.bound + 2 * state.edge_count) * 2).max(4096) as u64;
+        let budget = budget((state.node_count() + 2 * state.edge_count) * 2, 4096);
         let mut delta: BTreeMap<Handle, i64> = BTreeMap::new();
         let mut total = i128::from(self.inner.total);
         // Removals against the previous version minus the removals already processed.
@@ -329,7 +334,7 @@ impl Triangles {
                 continue;
             }
             let common = common_neighbors(old, &names, &gone, u, v, &mut stats.scanned_edges);
-            gone.insert((u, v));
+            gone.insert(key(u, v));
             stats.removed_edges += 1;
             stats.changed_triangles += common.len() as u64;
             total -= common.len() as i128;
@@ -344,14 +349,14 @@ impl Triangles {
             }
         }
         // Insertions against the target minus the insertions not processed yet.
-        let mut pending: HashSet<(Handle, Handle)> =
-            inserted.iter().copied().filter(|&(u, v)| u != v).collect();
+        let proper = inserted.iter().filter(|(u, v)| u != v);
+        let mut pending: HashSet<_> = proper.map(|&(u, v)| key(u, v)).collect();
         for &(u, v) in &inserted {
             ticker.tick();
             if u == v {
                 continue;
             }
-            pending.remove(&(u, v));
+            pending.remove(&key(u, v));
             let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);
             stats.inserted_edges += 1;
             stats.changed_triangles += common.len() as u64;

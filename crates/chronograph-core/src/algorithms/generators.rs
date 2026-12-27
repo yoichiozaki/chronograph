@@ -47,6 +47,16 @@ pub(super) fn nodes_product(a: usize, b: usize) -> Result<usize> {
     nodes(a.checked_mul(b).ok_or(Error::CapacityExceeded)?)
 }
 
+/// The node count `2^exponent`, `CapacityExceeded` if it overflows or exceeds one version.
+fn nodes_power_of_two(exponent: usize) -> Result<usize> {
+    let shift = u32::try_from(exponent).ok();
+    nodes(
+        shift
+            .and_then(|s| 1usize.checked_shl(s))
+            .ok_or(Error::CapacityExceeded)?,
+    )
+}
+
 /// An empty vector with room for `len` items, reserved fallibly: `Overflow(what)` if that
 /// much memory cannot be reserved (instead of a capacity panic or an aborted process).
 pub(super) fn room<T>(len: u128, what: &'static str) -> Result<Vec<T>> {
@@ -245,13 +255,11 @@ pub fn grid_2d_graph(m: usize, n: usize) -> Result<Snapshot> {
 /// `"0"` (NetworkX returns the null graph, although `Q_n` has `2**n` nodes).
 pub fn hypercube_graph(n: usize) -> Result<Snapshot> {
     let ticker = Ticker::new();
-    if n > 20 {
-        return Err(Error::InvalidArgument("n must be at most 20".into()));
-    }
+    let count = nodes_power_of_two(n)?;
     let id = |x: usize| -> Arc<str> { format!("{x:0width$b}", width = n.max(1)).into() };
-    let count = 1usize << n;
-    let nodes: Vec<Arc<str>> = (0..count).map(id).collect();
-    let mut edges: Edges = Vec::new();
+    let mut nodes = room(count as u128, "node count")?;
+    let mut edges: Edges = room(n as u128 * count as u128 / 2, "edge count")?;
+    nodes.extend((0..count).inspect(|_| ticker.tick()).map(id));
     for x in 0..count {
         for b in 0..n {
             ticker.tick();
@@ -324,21 +332,20 @@ pub fn lollipop_graph(m: usize, n: usize) -> Result<Snapshot> {
 
 /// Full `r`-ary tree of height `h` (root `"0"`, nodes numbered breadth-first).
 pub fn balanced_tree(r: usize, h: usize) -> Result<Snapshot> {
-    let too_large = || Error::InvalidArgument("the tree is too large".into());
     let n = match r {
         0 => 1,
-        1 => h.checked_add(1).ok_or_else(too_large)?,
+        1 => nodes_sum(h, 1)?,
         _ => {
-            let exp = u32::try_from(h)
-                .ok()
-                .and_then(|h| h.checked_add(1))
-                .ok_or_else(too_large)?;
-            (r.checked_pow(exp).ok_or_else(too_large)? - 1) / (r - 1)
+            // Every level has at least twice the nodes of the one above, so that the sum passes
+            // the limit within 32 of them, whatever `h` is.
+            let (mut n, mut level) = (1, 1);
+            for _ in 0..h {
+                level = nodes_product(level, r)?;
+                n = nodes_sum(n, level)?;
+            }
+            n
         }
     };
-    if n > MAX_LIVE_NODES {
-        return Err(too_large());
-    }
     full_rary_tree(r, n)
 }
 
@@ -359,15 +366,16 @@ pub fn full_rary_tree(r: usize, n: usize) -> Result<Snapshot> {
 /// Binomial tree of order `n` (`2**n` nodes): order `k + 1` joins two copies of order `k` by an
 /// edge between their roots.
 pub fn binomial_tree(n: usize) -> Result<Snapshot> {
-    if n > 20 {
-        return Err(Error::InvalidArgument("n must be at most 20".into()));
-    }
+    edges_fit(nodes_power_of_two(n)? as u128 - 1)?;
+    let ticker = Ticker::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     let mut size = 1;
     for _ in 0..n {
-        let shifted: Vec<(usize, usize)> =
-            pairs.iter().map(|&(u, v)| (u + size, v + size)).collect();
-        pairs.extend(shifted);
+        for i in 0..pairs.len() {
+            ticker.tick();
+            let (u, v) = pairs[i];
+            pairs.push((u + size, v + size));
+        }
         pairs.push((0, size));
         size *= 2;
     }

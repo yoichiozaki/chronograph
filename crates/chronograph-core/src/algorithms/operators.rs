@@ -576,17 +576,28 @@ enum Product {
     Lexicographic,
 }
 
-/// The number of edges of a product, without those that self-loops add.
+/// The number of edges of a product whose nodes fit a version, so that nothing here overflows.
 fn product_edges(a: &Frozen, b: &Frozen, kind: Product) -> u128 {
     let (na, nb) = (a.n() as u128, b.n() as u128);
     let (ea, eb) = (plain_edges(a), plain_edges(b));
-    let cartesian = ea * nb + na * eb;
-    let tensor = ea * eb * if a.directed { 1 } else { 2 };
+    let (la, lb) = (a.edges as u128 - ea, b.edges as u128 - eb);
+    // The self-loops of both factors meet at the pairs of their nodes.
+    let cartesian = ea * nb + na * eb + la * nb + na * lb - la * lb;
+    // Undirected edges cross in two ways.
+    let crossing = ea * eb * if a.directed { 1 } else { 2 };
     match kind {
         Product::Cartesian => cartesian,
-        Product::Tensor => tensor,
-        Product::Strong => cartesian + tensor,
-        Product::Lexicographic => (ea * nb).saturating_mul(nb).saturating_add(na * eb),
+        Product::Tensor => crossing + ea * lb + la * eb + la * lb,
+        Product::Strong => cartesian + crossing,
+        Product::Lexicographic => {
+            // A self-loop joins all nodes of its copy of the second factor with each other.
+            let copy = if a.directed {
+                nb * nb
+            } else {
+                nb * (nb + 1) / 2
+            };
+            ea * nb * nb + la * copy + (na - la) * (eb + lb)
+        }
     }
 }
 
@@ -850,9 +861,7 @@ mod tests {
                 Product::Lexicographic,
             ] {
                 let made = size(product(&a, &b, kind, ","));
-                let known = product_edges(&ga, &gb, kind);
-                // Self-loops add edges, but nothing that fits is refused.
-                assert!(made == known || (loops && made > known), "{round}");
+                assert_eq!(made, product_edges(&ga, &gb, kind), "{round}");
             }
         }
     }

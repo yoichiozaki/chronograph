@@ -14,13 +14,14 @@
 //! doubly linked list; a second persistent trie, indexed by core number, holds each level's size
 //! and endpoints, so an update path-copies only the levels it changes and shares the others
 //! (all of them when no core number changes). Builds peel a node of minimum remaining degree at
-//! every step (smallest-last order, the paper's "small `deg+` first" heuristic), which yields
-//! the core numbers, a k-order and every `deg+` in `O(n + m)`.
+//! every step (smallest-last order, the paper's "small `deg+` first" heuristic), at first the
+//! one with the smallest ID, which yields the core numbers, a k-order and every `deg+` in
+//! `O(n + m)`.
 //!
 //! Advancing to a descendant processes the changed edges one at a time against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
-//! far". For an edge `{u, v}` let `K` be the smaller of the two core numbers; only nodes with
-//! core number `K` can change, by exactly one (Sarıyüce et al.; Li, Yu and Mao).
+//! far", in ID order. For an edge `{u, v}` let `K` be the smaller of the two core numbers; only
+//! nodes with core number `K` can change, by exactly one (Sarıyüce et al.; Li, Yu and Mao).
 //!
 //! * **Insertion** (OrderInsert): the endpoint that comes first in the k-order gains a neighbor
 //!   after it. While it has at most `K` neighbors after it the order stays valid and no core
@@ -39,10 +40,10 @@
 //! Position labels are `u64` values with gaps; when the gap after a node runs out, the nodes
 //! that follow it in its level are spread out again ([`CoreStats::relabeled_nodes`]).
 //! `Conservative` (default) rebuilds on any node or edge removal with a reason. An update whose
-//! work (adjacency entries scanned plus nodes relabeled) would exceed `max(4096, bound + 2m)`
-//! (`bound`: one past the largest node handle the target's history stored) rebuilds with a
-//! reason instead. Core numbers are unique, so every incremental result equals a fresh
-//! build; the k-order itself is an internal certificate and may differ from a fresh build's.
+//! work (adjacency entries scanned plus nodes relabeled) would exceed `max(4096, n + 2m)`
+//! rebuilds with a reason instead. Core numbers are unique, so every incremental result equals a
+//! fresh build; the k-order itself is an internal certificate and may differ from a fresh
+//! build's, but no handle decides it (see [`crate::order`]).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -53,6 +54,7 @@ use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::Handle;
@@ -727,7 +729,7 @@ impl Cx<'_> {
             if u == v {
                 continue;
             }
-            gone.insert((u, v));
+            gone.insert(key(u, v));
             self.stats.removed_edges += 1;
             self.remove(old, &gone, u, v)?;
         }
@@ -749,13 +751,13 @@ impl Cx<'_> {
             self.push_back(h, 0)?;
         }
         // Insertions against the target minus the insertions not processed yet.
-        let mut pending: HashSet<(Handle, Handle)> =
-            inserted.iter().copied().filter(|&(u, v)| u != v).collect();
+        let proper = inserted.iter().filter(|(u, v)| u != v);
+        let mut pending: HashSet<_> = proper.map(|&(u, v)| key(u, v)).collect();
         for &(u, v) in inserted {
             if u == v {
                 continue;
             }
-            pending.remove(&(u, v));
+            pending.remove(&key(u, v));
             self.stats.inserted_edges += 1;
             self.insert(new, &pending, u, v)?;
         }
@@ -767,19 +769,19 @@ impl Cx<'_> {
 /// a node of minimum remaining degree at every step. The running maximum of those degrees is
 /// the core number, the removal order is a k-order and each node's remaining degree when it is
 /// removed is its number of neighbors after it. Returns the entries and the levels indexed by
-/// core number (the last one is the largest core number). `O(n + m)` with a bucket queue.
-fn decompose(state: &GraphState, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec<Option<Level>>) {
+/// core number (the last one is the largest core number). `O(n + m)` with a bucket queue, plus
+/// ordering the nodes by ID.
+fn decompose(snapshot: &Snapshot, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec<Option<Level>>) {
+    let state = snapshot.state();
     let n = state.bound;
     let mut degree = vec![0u32; n];
-    let mut present = Vec::new();
+    let present = snapshot.nodes_by_id();
     let ticker = Ticker::new();
-    for (h, _) in state.nodes.iter() {
+    for &h in &present {
         ticker.tick();
-        let h = h as Handle;
         let adj = state.out(h);
         *scanned += adj.len() as u64;
         degree[h as usize] = adj.iter().filter(|a| a.node != h).count() as u32;
-        present.push(h);
     }
     let max = present
         .iter()
@@ -864,7 +866,7 @@ impl CoreNumbers {
     }
 
     fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: CoreStats) -> Self {
-        let (dense, levels) = decompose(snapshot.state(), &mut stats.scanned_edges);
+        let (dense, levels) = decompose(snapshot, &mut stats.scanned_edges);
         CoreNumbers {
             inner: Arc::new(CoreInner {
                 snapshot: snapshot.clone(),
@@ -951,12 +953,14 @@ impl CoreNumbers {
                         _ => {}
                     }
                 }
-                removed.sort_unstable();
-                inserted.sort_unstable();
-                removed_nodes.sort_unstable();
             }
         }
-        added_nodes.sort_unstable();
+        let changes = removed.len() + inserted.len() + removed_nodes.len() + added_nodes.len();
+        let order = IdOrder::new(target, changes);
+        order.sort_edges(&mut removed, false);
+        order.sort_edges(&mut inserted, false);
+        order.sort(&mut removed_nodes);
+        order.sort(&mut added_nodes);
         let state = target.state();
         let mut cx = Cx {
             base: &self.inner.nodes,
@@ -965,7 +969,7 @@ impl CoreNumbers {
             level_copies: CopyStats::default(),
             raised: 0,
             stats,
-            budget: ((state.bound + 2 * state.edge_count) as u64).max(4096),
+            budget: budget(state.node_count() + 2 * state.edge_count, 4096),
             ticker: Ticker::new(),
         };
         if let Err(abort) = cx.apply(
@@ -1100,7 +1104,7 @@ impl CoreNumbers {
     pub(crate) fn check_invariants(&self) -> std::result::Result<(), String> {
         let inner = &self.inner;
         let state = inner.snapshot.state();
-        let (fresh, _) = decompose(state, &mut 0);
+        let (fresh, _) = decompose(&inner.snapshot, &mut 0);
         let entries: Vec<Option<Entry>> = (0..state.bound)
             .map(|h| inner.nodes.get(h).copied().flatten())
             .collect();

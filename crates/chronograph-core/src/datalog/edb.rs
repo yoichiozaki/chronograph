@@ -8,6 +8,7 @@ use crate::cancel::{self, Ticker};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
+use crate::order::end_ids;
 use crate::rdf::Graphs;
 use crate::rdf::mapping::split_key;
 use crate::symbols::{Handle, NamesView};
@@ -135,8 +136,8 @@ const EDGE_RELATIONS: [Builtin; 8] = [
     Builtin::PAttr,
 ];
 
-/// The facts about the edge with canonical key `(u, v)` (if present in `s`), in both
-/// orientations for an undirected edge between two different nodes: `edge`, `eattr` and, for
+/// The facts about the edge from `u` to `v` (if present in `s`), first in this and then in the
+/// other orientation for an undirected edge between two different nodes: `edge`, `eattr` and, for
 /// multigraphs, `pedge`, `triple`, `quad` and `pattr`.
 pub(crate) fn edge_facts(
     s: &Snapshot,
@@ -153,7 +154,7 @@ pub(crate) fn edge_facts(
     let Some(w) = weight.or_else(|| state.edge_weight(u, v, names)) else {
         return;
     };
-    let attrs = state.edge_attr_map((u, v));
+    let attrs = state.edge_attr_map(s.edge_key(u, v));
     let multi = s.is_multigraph();
     let orientations: &[(Handle, Handle)] = if !s.is_directed() && u != v {
         &[(u, v), (v, u)]
@@ -248,7 +249,9 @@ pub(crate) fn edge_facts(
 }
 
 /// Every snapshot fact of `s` in the relations `used`, node by node in ID order (each node's
-/// facts, then those of the edges whose canonical key starts with it, neighbours in ID order).
+/// facts, then those of the edges that it is the tail or, if undirected, the smaller ID of,
+/// neighbours in ID order). A build numbers the values in this order, and the numbers decide in
+/// which order later updates find facts, so it must not follow handles.
 pub(crate) fn all_facts(s: &Snapshot, used: Used, f: &mut dyn FnMut(&mut Vec<Fact>)) {
     let names = s.names();
     let state = s.state();
@@ -260,7 +263,7 @@ pub(crate) fn all_facts(s: &Snapshot, used: Used, f: &mut dyn FnMut(&mut Vec<Fac
         if used.any(&EDGE_RELATIONS) {
             for a in state.out(h).iter() {
                 ticker.tick();
-                if s.edge_key(h, a.node) == (h, a.node) {
+                if s.is_directed() || names.get(h) <= names.get(a.node) {
                     edge_facts(s, &names, (h, a.node), Some(a.weight()), used, &mut out);
                 }
             }
@@ -325,13 +328,6 @@ pub(crate) fn changes(
             edges.insert(*k);
         }
     }
-    // Visit the elements in ID order, so that the values are interned in an order that does not
-    // depend on the handles other branches of the lineage assigned.
-    let mut nodes: Vec<Handle> = nodes.into_iter().collect();
-    cancel::sort_by(&mut nodes, |a, b| names.get(*a).cmp(names.get(*b)));
-    let mut edges: Vec<(Handle, Handle)> = edges.into_iter().collect();
-    let ids = |edge: &(Handle, Handle)| (names.get(edge.0), names.get(edge.1));
-    cancel::sort_by(&mut edges, |a, b| ids(a).cmp(&ids(b)));
     let (mut before, mut after) = (Vec::new(), Vec::new());
     for &h in &nodes {
         cancel::poll();
@@ -343,6 +339,7 @@ pub(crate) fn changes(
         edge_facts(old, &names, k, None, used, &mut before);
         edge_facts(new, &names, k, None, used, &mut after);
     }
+    // Sorted by value, so that nothing depends on the handles.
     let (before, after) = (resolve(before, &names), resolve(after, &names));
     let deleted = before
         .iter()
@@ -357,10 +354,6 @@ pub(crate) fn changes(
         .cloned()
         .collect();
     (deleted, inserted)
-}
-
-fn quoted(names: &NamesView, h: Handle) -> String {
-    format!("{:?}", names.get(h))
 }
 
 /// Whether turning the record `before` of the parallel edge `key` into `after` deletes a fact.
@@ -389,8 +382,13 @@ struct Labels<'a> {
 }
 
 impl Labels<'_> {
-    /// Follows a commit; returns the first label that a node had before it and lacks after it.
-    fn follow(&mut self, meta: &VersionMeta) -> Option<(Handle, Arc<str>)> {
+    /// Follows a commit; returns the first label that a node had before it and lacks after it, of
+    /// several such nodes the one with the smallest ID.
+    fn follow<'n>(
+        &mut self,
+        meta: &VersionMeta,
+        names: &'n NamesView,
+    ) -> Option<(&'n str, Arc<str>)> {
         let mut before: BTreeMap<Handle, Vec<Arc<str>>> = BTreeMap::new();
         for c in meta.delta.node_attrs() {
             let slot = match &*c.key {
@@ -407,14 +405,13 @@ impl Labels<'_> {
                 .or_insert_with(|| labels(now[0].as_ref(), now[1].as_ref()));
             now[slot] = c.after.clone();
         }
-        before.into_iter().find_map(|(h, before)| {
+        let lost = before.into_iter().filter_map(|(h, before)| {
             let now = &self.now[&h];
             let after = labels(now[0].as_ref(), now[1].as_ref());
-            before
-                .into_iter()
-                .find(|l| !after.contains(l))
-                .map(|l| (h, l))
-        })
+            let label = before.into_iter().find(|l| !after.contains(l))?;
+            Some((names.get(h), label))
+        });
+        lost.min()
     }
 }
 
@@ -427,14 +424,12 @@ pub(crate) fn first_deletion(
     path: &[&VersionMeta],
     used: Used,
 ) -> Option<String> {
-    let names = new.names();
-    let multi = new.is_multigraph();
     let mut labels = Labels {
         old,
         now: HashMap::new(),
     };
     path.iter().find_map(|meta| {
-        let what = deletion(meta, &names, multi, used, &mut labels)?;
+        let what = deletion(meta, new, used, &mut labels)?;
         let version = meta.id();
         Some(format!(
             "{what} in version {version} (snapshot facts deleted)"
@@ -442,50 +437,45 @@ pub(crate) fn first_deletion(
     })
 }
 
-/// The first change of commit `meta` that deletes a fact of a relation in `used`.
+/// The first change of commit `meta`, on the way to `new`, that deletes a fact of a relation in
+/// `used`; of several of a kind the one with the smallest IDs (see [`crate::order`]).
 fn deletion(
     meta: &VersionMeta,
-    names: &NamesView,
-    multi: bool,
+    new: &Snapshot,
     used: Used,
     labels: &mut Labels<'_>,
 ) -> Option<String> {
+    let (names, multi) = (&new.names(), new.is_multigraph());
+    let ends = |u, v| end_ids(names, new.is_directed(), (u, v));
     let delta = &meta.delta;
+    let removed = delta.nodes.iter().filter(|c| c.before && !c.after);
     if used.has(Builtin::Node)
-        && let Some(c) = delta.nodes.iter().find(|c| c.before && !c.after)
+        && let Some(node) = removed.map(|c| names.get(c.node)).min()
     {
-        return Some(format!("node {} removed", quoted(names, c.node)));
+        return Some(format!("node {node:?} removed"));
     }
-    for c in delta.edges.iter() {
-        let Some(before) = c.before else { continue };
+    let edges = delta.edges.iter().filter_map(|c| {
+        let before = c.before?;
         let what = match c.after {
             None if used.any(&[Builtin::Edge, Builtin::WEdge]) => "removed",
             Some(after) if after != before && used.has(Builtin::WEdge) => "reweighted",
-            _ => continue,
+            _ => return None,
         };
-        return Some(format!(
-            "edge ({}, {}) {what}",
-            quoted(names, c.u),
-            quoted(names, c.v)
-        ));
+        Some((ends(c.u, c.v), what))
+    });
+    if let Some(((u, v), what)) = edges.min() {
+        return Some(format!("edge ({u:?}, {v:?}) {what}"));
     }
+    let attrs = delta.node_attrs().iter().filter(|c| c.before.is_some());
     if used.has(Builtin::Attr)
-        && let Some(c) = delta.node_attrs().iter().find(|c| c.before.is_some())
+        && let Some((node, key)) = attrs.map(|c| (names.get(c.node), &*c.key)).min()
     {
-        return Some(format!(
-            "attribute {:?} of node {} changed",
-            &*c.key,
-            quoted(names, c.node)
-        ));
+        return Some(format!("attribute {key:?} of node {node:?} changed"));
     }
     if used.has(Builtin::Label)
-        && let Some((node, label)) = labels.follow(meta)
+        && let Some((node, label)) = labels.follow(meta, names)
     {
-        return Some(format!(
-            "label {:?} of node {} removed",
-            &*label,
-            quoted(names, node)
-        ));
+        return Some(format!("label {:?} of node {node:?} removed", &*label));
     }
     let loses = |c: &&EdgeAttrChange| {
         c.before.as_ref().is_some_and(|before| {
@@ -493,12 +483,7 @@ fn deletion(
                 || (multi && record_loses(&c.key, before, c.after.as_ref(), used))
         })
     };
-    delta.edge_attrs().iter().find(loses).map(|c| {
-        format!(
-            "attribute {:?} of edge ({}, {}) changed",
-            &*c.key,
-            quoted(names, c.u),
-            quoted(names, c.v)
-        )
-    })
+    let attrs = delta.edge_attrs().iter().filter(loses);
+    let ((u, v), key) = attrs.map(|c| (ends(c.u, c.v), &*c.key)).min()?;
+    Some(format!("attribute {key:?} of edge ({u:?}, {v:?}) changed"))
 }

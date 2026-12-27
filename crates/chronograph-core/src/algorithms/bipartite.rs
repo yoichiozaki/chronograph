@@ -421,6 +421,9 @@ pub fn bipartite_projected_graph(
             }
         }
         touched.sort_unstable();
+        edges
+            .try_reserve(touched.len())
+            .map_err(|_| Error::Overflow("edge count"))?;
         for v in touched {
             edges.push((g.id(u), g.id(v), if weighted { count[v] } else { 1 }));
             count[v] = 0;

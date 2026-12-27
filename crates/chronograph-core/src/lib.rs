@@ -90,6 +90,7 @@ mod msf;
 pub mod multi;
 mod once;
 pub mod ontology;
+mod order;
 mod pmap;
 mod pvec;
 pub mod query;

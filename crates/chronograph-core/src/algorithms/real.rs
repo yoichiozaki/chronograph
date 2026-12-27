@@ -20,9 +20,9 @@
 //! Bellman–Ford and Johnson compare path costs exactly (as integers counting units of the lowest
 //! set bit of any cost, see [`fixed`](super::fixed)), so a cycle is negative exactly when its
 //! costs add up to less than zero, however much rounding the float sums would lose. Dijkstra's
-//! algorithm compares float sums, and exact ones if every cost is a whole number and a path can
-//! cost more than `2^53`. The spanning forests and the choice of the cheapest parallel edge
-//! compare single costs, exactly.
+//! algorithm compares exact costs, too, if the whole numbers along a path can add up to more than
+//! `2^53`, and float sums otherwise: those hold every sum of whole numbers. The spanning forests
+//! and the choice of the cheapest parallel edge compare single costs, exactly.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -79,7 +79,7 @@ pub(crate) struct Costs {
     float: Vec<f64>,
     /// [`Cost::rest`] of every slot, empty while all of them are 0.
     rest: Vec<i16>,
-    /// Every cost is a whole number, and float sums along a path could skip some.
+    /// Whole numbers can add up to more along a path than floats hold exactly.
     large_integers: bool,
 }
 
@@ -143,10 +143,13 @@ impl Costs {
                 Ok(())
             })?;
         }
-        let finite = || out.float.iter().filter(|c| c.is_finite());
-        let largest = finite().fold(0.0f64, |m, c| m.max(c.abs()));
-        out.large_integers =
-            largest * g.n() as f64 > WHOLE_FLOATS as f64 && finite().all(|c| c.trunc() == *c);
+        // Every float from 2^52 on is a whole number, so this bounds the other sums, too.
+        let whole = out
+            .float
+            .iter()
+            .filter(|c| c.is_finite() && c.trunc() == **c);
+        let largest = whole.fold(0.0f64, |m, c| m.max(c.abs()));
+        out.large_integers = largest * g.n() as f64 > WHOLE_FLOATS as f64;
         Ok(out)
     }
 
@@ -348,10 +351,9 @@ fn forest_path(g: &Frozen, pred: &[u32], v: usize) -> Path {
 
 /// Dijkstra from `sources` (costs must be nonnegative), stopping at `target` once settled.
 /// Ties between equal distances settle the smaller index first; a node keeps the first
-/// predecessor that reached its final distance. Whole-number costs too large for float sums are
-/// searched on exact costs. If the float sum of finite costs overflows before some node of
-/// interest (`target`, or every node) is reached, the search is repeated on exact costs, so such
-/// a node is reached with an infinite float cost rather than lost.
+/// predecessor that reached its final distance. Costs too large for float sums (see
+/// [`Costs::large_integers`]) are compared exactly, so that a node whose float cost overflows is
+/// reached with an infinite one rather than lost.
 fn dijkstra(
     g: &Frozen,
     costs: &Costs,
@@ -366,7 +368,6 @@ fn dijkstra(
     let mut dist = vec![f64::INFINITY; n];
     let mut pred = vec![NONE; n];
     let mut settled = vec![false; n];
-    let mut lost = Vec::new();
     let mut heap = BinaryHeap::new();
     for &s in sources {
         dist[s] = 0.0;
@@ -386,19 +387,12 @@ fn dijkstra(
             if cutoff.is_some_and(|k| next > k) {
                 continue;
             }
-            if next == f64::INFINITY && c < f64::INFINITY && dist[v] == f64::INFINITY {
-                lost.push(v);
-            }
             if next < dist[v] {
                 dist[v] = next;
                 pred[v] = u as u32;
                 heap.push(Reverse((TotalF64(next), v)));
             }
         }
-    }
-    let missed = |v: usize| dist[v] == f64::INFINITY;
-    if lost.iter().any(|&v| missed(v)) && target.is_none_or(missed) {
-        return exact_search(g, costs, sources, cutoff, target);
     }
     Tree::of_floats(dist, pred)
 }

@@ -797,7 +797,7 @@ fn removal(s: &str, p: &str, o: &str, how: &str, version: VersionId) -> String {
 }
 
 /// The first commit on the way that removes a triple the shapes read (the conservative policy
-/// rebuilds after such removals), described for the rebuild reason.
+/// rebuilds after such removals) and the smallest such triple, described for the rebuild reason.
 fn first_removal(
     c: &Compiled,
     target: &Snapshot,
@@ -805,21 +805,18 @@ fn first_removal(
     graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
-    for meta in path {
-        for ch in meta.delta.edge_attrs().iter() {
+    path.iter().find_map(|meta| {
+        let removed = meta.delta.edge_attrs().iter().filter_map(|ch| {
             if ch.before.is_none() || ch.after.is_some() {
-                continue;
+                return None;
             }
-            let Some(p) = graphs.predicate_of(&ch.key) else {
-                continue;
-            };
-            if c.reads_predicate(p) {
-                let (s, o) = (names.get(ch.u), names.get(ch.v));
-                return Some(removal(s, p, o, "removed", meta.id()));
-            }
-        }
-    }
-    None
+            let p = graphs.predicate_of(&ch.key)?;
+            c.reads_predicate(p)
+                .then(|| (names.get(ch.u), p, names.get(ch.v)))
+        });
+        let (s, p, o) = removed.min()?;
+        Some(removal(s, p, o, "removed", meta.id()))
+    })
 }
 
 /// Updates rebuild once their work exceeds half the work of the last full validation, or this

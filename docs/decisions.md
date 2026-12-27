@@ -2361,3 +2361,41 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
       median from one function. The published figures stay as they were measured, with a note on what the
       old median was.
+110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
+    #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
+    in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
+    out what loops add.
+    - **No handle decides what an index does (#532).** A handle is the place at which the lineage first
+      saw an ID, so it depends on branches that are long dropped. Builds now start from the nodes,
+      updates take their changes, and searches break ties, in the order of the IDs, and a budget grows
+      with the nodes and edges of the version instead of its largest handle. A test follows every kind of
+      index along random histories on two lineages that differ in dropped branches only, with budgets
+      small enough to run out, and compares modes, reasons, counters and results. The price is a sort of
+      the changes, and a table of ID ranks for the first build of a lineage that has none (strong
+      components of 200,000 nodes and a million arcs: 264 ms instead of 185 ms, once). Rejected: new
+      handles for small branches (see decision 84); calling the counters approximate (they also decide
+      between an update and a rebuild, which differ in seconds).
+    - **The storage still follows handles.** They are the indexes of the persistent vectors, so which nodes
+      share a block (`copied_blocks`), and how many writes pay for a dense array as long as the largest
+      handle (`densified`), depends on them. Neither changes a result or a decision to rebuild.
+    - **A repair may cost what the search can cost (#532).** Repairing the certificate of a strong
+      component reads the list of one end of the removed arc, a search from the other end perhaps two
+      entries. A repair therefore reads at most 64 entries more than the shorter of the two lists has.
+      Before, it could take half of what was left of the budget, so an update that removed arcs at
+      several hubs ran out of it and rebuilt. Rejected: no repair at hubs (the component would lose its
+      certificate, and every later removal would need a search).
+    - **Small residuals are scaled, not watched (#538).** Near the smallest float a push rounds as much
+      into the residuals as it takes out, so the push method went round in circles. Residuals, thresholds
+      and scores are kept times 2¹⁰⁰⁰, and the smallest `epsilon` takes the pushes that the method needs
+      in exact arithmetic. Rejected: an error when the residuals stop shrinking (there is a right result);
+      a smallest `epsilon` (it would depend on the weights).
+    - **The graph decides how Dijkstra adds real costs, not the search (#540).** It adds exactly if the
+      largest whole cost times the number of nodes exceeds 2⁵³, whatever other costs there are; below
+      that, float sums of whole numbers are exact. All functions therefore compare the same paths in the
+      same way. Rejected: exact sums along the paths that a float search found (it can find a wrong path
+      or cross a cutoff); exact sums for every graph (slower where they change nothing).
+    - **A size check counts exactly, or the memory is asked (#534, #539).** The edges of a product follow
+      from the degrees and loops of its factors, so the check has no margin that a loop could slip
+      through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
+      in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
+      version holds.

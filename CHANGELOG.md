@@ -527,8 +527,11 @@ Versioned knowledge graphs, live queries and exact optimization
   `all_topological_sorts` with a `limit`, `power` with a small `k`, and `complete_multipartite_graph`
   and `turan_graph` with few edges.
 - **Sizes**: graph products, `line_graph` and `complement` raise `LimitExceededError` for a result that
-  a version or the memory cannot hold, instead of filling the memory. The generators admit
-  `2**32 - 2` nodes, as many as a version holds, and no longer one more.
+  a version or the memory cannot hold, instead of filling the memory, and `transitive_closure` and
+  `bipartite_projected_graph` raise it when their result outgrows the memory, instead of ending the
+  process. The generators admit `2**32 - 2` nodes, as many as a version holds, and no longer one
+  more. `balanced_tree`, `binomial_tree` and `hypercube_graph` raise the same error for more, not
+  `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
 
@@ -658,8 +661,8 @@ Versioned knowledge graphs, live queries and exact optimization
     estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
   - `kemeny_constant` stays finite and accurate for walks that seldom leave a node or a group of
     nodes; it became infinite (#285).
-  - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
-    spanning forests and the choice of a parallel edge (#287).
+  - Integer costs in edge attributes are exact beyond `2**53`, also beside fractional ones, in
+    negative cycles, shortest paths, spanning forests and the choice of a parallel edge (#287).
   - `laplacian_spectrum`, `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` and
     `spectral_layout` keep light edges next to heavy ones: every eigenvalue has a small relative
     error, and the zeros are exact. A unit edge between two heavy pairs could give a connectivity
@@ -681,7 +684,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
   (#289).
 - `approximate_personalized_pagerank` and `pagerank_nibble` raise `LimitExceededError` for an
-  `alpha` and `epsilon` that need more than `2**32` pushes; they never returned (#454).
+  `alpha` and `epsilon` that need more than `2**32` pushes, and take no more pushes for the smallest
+  `epsilon` than they need; they never returned (#454).
 - Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
   exponential time (#283).
 - Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
@@ -766,8 +770,12 @@ Versioned knowledge graphs, live queries and exact optimization
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
 - Dynamic `connectivity` and `strong_components` updates search for another way around a removed
   edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
-  the hub, and then rebuild, where two entries are enough; whether they did depended on the order
-  in which other branches had interned the two (#295).
+  the hub, and then rebuild, where two entries are enough (#295).
+- What other branches of a lineage did, dropped ones included, no longer changes how an index is
+  updated. All incremental indexes could process changes in another order, do other work or rebuild
+  instead, because their work budgets grew with the IDs that any branch had added and ties went by
+  the order of those additions. Both follow the version now: its nodes and edges, and the order of
+  the IDs, which also decides which of several changes the reason for a rebuild names (#532).
 - `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
   an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
   one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and

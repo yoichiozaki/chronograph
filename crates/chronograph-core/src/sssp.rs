@@ -55,6 +55,7 @@ use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
+use crate::order::{IdOrder, end_ids};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, VersionMeta, descendant_path};
@@ -287,8 +288,38 @@ pub(crate) struct PathChanges {
     pub(crate) added_nodes: Vec<Handle>,
     /// Distinct changed logical edges of any kind.
     pub(crate) changed_edges: u64,
-    /// First unsupported change, if any.
+    /// First unsupported change, if any (see [`first_loss`]).
     pub(crate) reason: Option<String>,
+}
+
+/// The change that a conservative update cannot follow in the commit `meta` on the way to `target`,
+/// as a rebuild reason: the removed node with the smallest ID, or else the smallest edge that was
+/// removed or whose weight changed in a way that `worse` holds for, `change` being its name.
+pub(crate) fn first_loss(
+    meta: &VersionMeta,
+    target: &Snapshot,
+    worse: impl Fn(u64, u64) -> bool,
+    [what, change]: [&str; 2],
+) -> Option<String> {
+    let (names, directed) = (target.names(), target.is_directed());
+    let removed = meta.delta.nodes.iter().filter(|c| c.before && !c.after);
+    if let Some(node) = removed.map(|c| names.get(c.node)).min() {
+        return Some(format!("node {node:?} removed in version {}", meta.id()));
+    }
+    let lost = meta.delta.edges.iter().filter_map(|c| {
+        let before = c.before?;
+        if c.after.is_some_and(|after| !worse(before, after)) {
+            return None;
+        }
+        Some((end_ids(&names, directed, (c.u, c.v)), before, c.after))
+    });
+    lost.min().map(|((u, v), before, after)| match after {
+        None => format!("edge ({u:?}, {v:?}) removed in version {}", meta.id()),
+        Some(after) => format!(
+            "{what} of edge ({u:?}, {v:?}) {change} from {before} to {after} in version {}",
+            meta.id()
+        ),
+    })
 }
 
 /// Scans the path once. `weights_matter = false` treats reweights as irrelevant (connectivity).
@@ -297,60 +328,27 @@ pub(crate) fn classify(
     target: &Snapshot,
     weights_matter: bool,
 ) -> PathChanges {
-    let names = target.names();
     let mut arcs = BTreeMap::new();
     let mut all = HashSet::new();
     let mut added_nodes = Vec::new();
     let mut seen_nodes = HashSet::new();
     let mut reason: Option<String> = None;
     for meta in path {
+        if reason.is_none() {
+            let heavier = |before, after| weights_matter && after > before;
+            reason = first_loss(meta, target, heavier, ["weight", "increased"]);
+        }
         for c in meta.delta.nodes.iter() {
-            if c.before && !c.after {
-                reason.get_or_insert_with(|| {
-                    format!(
-                        "node {:?} removed in version {}",
-                        names.get(c.node),
-                        meta.id()
-                    )
-                });
-            } else if !c.before && c.after && seen_nodes.insert(c.node) {
+            if !c.before && c.after && seen_nodes.insert(c.node) {
                 added_nodes.push(c.node);
             }
         }
         for c in meta.delta.edges.iter() {
             all.insert((c.u, c.v));
-            match (c.before, c.after) {
-                (Some(_), None) => {
-                    reason.get_or_insert_with(|| {
-                        format!(
-                            "edge ({:?}, {:?}) removed in version {}",
-                            names.get(c.u),
-                            names.get(c.v),
-                            meta.id()
-                        )
-                    });
-                }
-                (Some(b), Some(a)) if a > b => {
-                    if weights_matter {
-                        reason.get_or_insert_with(|| {
-                            format!(
-                                "weight of edge ({:?}, {:?}) increased from {b} to {a} in version {}",
-                                names.get(c.u),
-                                names.get(c.v),
-                                meta.id()
-                            )
-                        });
-                    }
-                }
-                (Some(_), Some(a)) => {
-                    if weights_matter {
-                        arcs.insert((c.u, c.v), a);
-                    }
-                }
-                (None, Some(a)) => {
-                    arcs.insert((c.u, c.v), a);
-                }
-                (None, None) => {}
+            if let Some(after) = c.after
+                && (c.before.is_none() || weights_matter)
+            {
+                arcs.insert((c.u, c.v), after);
             }
         }
     }
@@ -552,18 +550,18 @@ impl ShortestPaths {
             UpdatePolicy::Dynamic => {
                 let (_, edges) = compose(&path);
                 stats.changed_edges = edges.len() as u64;
-                let mut changed: Vec<_> = edges.into_iter().filter(|(_, (b, a))| b != a).collect();
-                changed.sort_unstable_by_key(|&(key, _)| key);
                 let mut raised = Vec::new();
                 let mut seeds = Vec::new();
-                for ((u, v), (before, after)) in changed {
+                for ((u, v), (before, after)) in edges {
                     match (before, after) {
+                        (Some(b), Some(a)) if a == b => {}
                         (Some(b), Some(a)) if a > b => raised.extend(view.orient(u, v)),
                         (Some(_), None) => raised.extend(view.orient(u, v)),
                         (_, Some(a)) => seeds.extend(view.orient(u, v).map(|(x, y)| (x, y, a))),
                         (None, None) => {}
                     }
                 }
+                IdOrder::new(target, raised.len()).sort_arcs(&mut raised);
                 let limit = self.inner.labels.len() / 2;
                 match self.affected_region(&raised, limit, &mut stats) {
                     Some(region) => self.update(target, &region, &seeds, stats, dense_at),
@@ -621,9 +619,9 @@ impl ShortestPaths {
 
     /// Repairs labels for `target`: invalidates `affected`, re-seeds it from incoming arcs,
     /// relaxes the improvement `seeds` and settles everything with Dijkstra. Ties use the
-    /// lineage's rank table only when it already covers `target`; computing one (`O(n log n)`)
-    /// is never part of an incremental update. Both tie orders, both distance widths and both
-    /// label representations produce identical labels.
+    /// lineage's rank table only when it already covers `target`: how many labels will tie is not
+    /// known here, and computing one costs `O(n log n)`. Both tie orders, both distance widths and
+    /// both label representations produce identical labels.
     fn update(
         &self,
         target: &Snapshot,

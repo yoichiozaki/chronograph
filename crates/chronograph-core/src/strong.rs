@@ -7,15 +7,15 @@
 //! a label *span*: every arc between two different components goes from a smaller to a larger
 //! label (the labels order the condensation topologically), and each component owns the label
 //! interval `[label, label + span)`, disjoint from the interval of every other component.
-//! Builds run Tarjan's algorithm and space labels `2^32` apart.
+//! Builds run Tarjan's algorithm from the nodes in ID order and space labels `2^32` apart.
 //!
 //! Two more persistent structures, both kept per component with several nodes, make updates
 //! local:
 //!
-//! * **Boundary lists**: the sorted members with an arc to another component, and those with an
-//!   arc from one. A list may still hold members that lost such arcs since; a list that would
-//!   exceed 4,096 members is dropped. Searches cross a component through its lists instead of
-//!   walking its members.
+//! * **Boundary lists**: the members with an arc to another component, and those with an arc from
+//!   one. A list may still hold members that lost such arcs since; a list that would exceed 4,096
+//!   members is dropped. Searches cross a component through its lists instead of walking its
+//!   members.
 //! * **Certificates**: for every member, its parent in an *out-tree* and in an *in-tree* rooted
 //!   at one member (the tree root), with a level per tree. An out-parent `p` of `v` has an arc
 //!   `p → v` and a lower out-level; an in-parent `q` of `v` has an arc `v → q` and a lower
@@ -47,15 +47,14 @@
 //!   the rest of the graph correctly ordered. Cost: the boundary arcs of the components of
 //!   `F ∪ B` that have lists, and every arc of the others. A merged component has the combined
 //!   boundary lists of its parts and no certificate. The searches of one update share a budget
-//!   of `max(1024, (bound + m) / 4)` adjacency entries (`bound`: one past the largest node handle
-//!   the target's history stored; `m`: its arcs), since a search step costs a few times a step
-//!   of Tarjan's algorithm; past it, for insertions that close cycles through much of the graph,
-//!   the index rebuilds with a recorded reason. Arcs whose label interval covers at least a
-//!   quarter of the labels in use are processed first, and the searches of each may examine at
-//!   most `max(1024, (bound + m) / 64)` entries: such an arc may close a cycle through a quarter
-//!   of the graph, and an update whose cycles run through most of the graph has to rewrite the
-//!   union-find entries of most nodes, which costs about as much as a rebuild, so it should
-//!   rebuild after little work.
+//!   of `max(1024, (n + m) / 4)` adjacency entries, for the `n` nodes and `m` arcs of the target,
+//!   since a search step costs a few times a step of Tarjan's algorithm; past it, for insertions
+//!   that close cycles through much of the graph, the index rebuilds with a recorded reason. Arcs
+//!   whose label interval covers at least a quarter of the labels in use are processed first, and
+//!   the searches of each may examine at most `max(1024, (n + m) / 64)` entries: such an arc may
+//!   close a cycle through a quarter of the graph, and an update whose cycles run through most of
+//!   the graph has to rewrite the union-find entries of most nodes, which costs about as much as
+//!   a rebuild, so it should rebuild after little work.
 //!
 //! **Removals** depend on the [`UpdatePolicy`]. `Conservative` (default) rebuilds on any node
 //! or edge removal with a reason. `Dynamic` repairs them: an arc between two components never
@@ -63,10 +62,12 @@
 //! component `C` with a certificate, nothing is to be done when the arc is in neither tree;
 //! when it is `y`'s out-tree arc, `y` takes another predecessor in `C` with a lower out-level
 //! as its parent (and `x`, likewise, another successor with a lower in-level when the arc is
-//! its in-tree arc). Only when no such neighbor exists, and for every removal inside a component
+//! its in-tree arc). Only when it finds no such neighbor, and for every removal inside a component
 //! without a certificate, the index searches for another path `x ⇝ y` inside `C`, from both
-//! ends and always on the side that has read less. Repairs and searches of one update share a
-//! second budget of the same size. If every removed arc of `C` is covered this way, `C` stays
+//! ends and always on the side that has read less. That can take a few entries where one end is a
+//! hub, so a repair reads at most 64 neighbors more than the end with fewer arcs has. Repairs and
+//! searches of one update share a second budget of the same size. If every removed arc of `C` is
+//! covered this way, `C` stays
 //! strongly connected: by induction over the levels, every member is still reached from the tree
 //! root and reaches it (a member whose parent arc was bypassed is reached through the bypass from
 //! its old parent, whose level is lower), or, without a certificate, any path through a removed
@@ -75,13 +76,14 @@
 //! Tarjan's algorithm restricted to its members, which also gives every piece its certificate
 //! and boundary lists; the pieces receive consecutive sub-intervals of `C`'s label interval in
 //! topological order, so the order of the whole graph stays valid.
-//! Recomputing components that hold more than half of the target's live nodes (not of its
-//! handle bound), an exhausted label interval or work over budget rebuilds with a recorded
-//! reason.
+//! Recomputing components that hold more than half of the target's nodes, an exhausted label
+//! interval or work over budget rebuilds with a recorded reason.
 //!
 //! Partitions are unique, so every incremental result equals a fresh build: the same
 //! components, counts, acyclicity and reachability answers. Labels, lists and certificates are
-//! internal.
+//! internal, but they decide what an update costs. They follow the IDs of the nodes, the order in
+//! which a search that starts from them finds others, and each other, and never the handles (see
+//! [`crate::order`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -94,6 +96,7 @@ use crate::diff::{ValueChange, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
@@ -105,6 +108,10 @@ const GAP: u64 = 1 << 32;
 /// Longest boundary list a component keeps; a longer one is dropped, and searches then walk the
 /// component node by node.
 const BOUNDARY_CAP: usize = 4096;
+
+/// How many neighbors more than the end of a removed arc with fewer arcs has the repair of a
+/// certificate reads (see [`Cx::repair`]).
+const REPAIR_READS: usize = 64;
 
 /// Depth-first index of a node a scan has not reached.
 const UNVISITED: u32 = u32::MAX;
@@ -250,7 +257,7 @@ impl Slot for Tree {
     }
 }
 
-/// Sorted members of one component (a boundary list).
+/// Members of one component, each once, in an order that no handle decides (a boundary list).
 type List = Arc<[Handle]>;
 
 fn empty_list() -> List {
@@ -258,17 +265,13 @@ fn empty_list() -> List {
     EMPTY.get_or_init(|| Arc::from(Vec::new())).clone()
 }
 
-/// A boundary list of `members`, or `None` past the cap.
-fn list_of(mut members: Vec<Handle>) -> Option<List> {
-    if members.len() > BOUNDARY_CAP {
-        return None;
+/// A boundary list of `members`, all different, or `None` past the cap.
+fn list_of(members: Vec<Handle>) -> Option<List> {
+    match members.len() {
+        0 => Some(empty_list()),
+        1..=BOUNDARY_CAP => Some(members.into()),
+        _ => None,
     }
-    if members.is_empty() {
-        return Some(empty_list());
-    }
-    members.sort_unstable();
-    members.dedup();
-    Some(members.into())
 }
 
 /// Counters describing how one [`StrongComponents`] version was produced.
@@ -616,7 +619,7 @@ fn boundary(comp: &[Handle], marks: &impl Marks) -> (Option<List>, Option<List>)
     (flagged(|m| m.exit), flagged(|m| m.entry))
 }
 
-/// Node and arc changes to apply, each list sorted by handle.
+/// Node and arc changes to apply, each list in ID order.
 #[derive(Default)]
 struct Ops {
     removed_nodes: Vec<Handle>,
@@ -630,6 +633,7 @@ struct Cx<'a> {
     old: &'a StrongInner,
     state: &'a GraphState,
     names: NamesView,
+    order: IdOrder,
     dsu: PVec<Entry>,
     trees: PVec<Tree>,
     exits: PVec<Option<List>>,
@@ -667,7 +671,7 @@ impl Cx<'_> {
     /// The handle with the smallest ID.
     fn first_by_id(&self, handles: impl Iterator<Item = Handle>) -> Handle {
         handles
-            .min_by(|&a, &b| self.names.get(a).cmp(self.names.get(b)))
+            .min_by(|&a, &b| self.order.cmp(a, b))
             .expect("components are nonempty")
     }
 
@@ -701,14 +705,16 @@ impl Cx<'_> {
     /// as much as a rebuild.
     fn remove(&mut self, ops: &Ops) -> Result<Option<String>> {
         let removed: Set<Handle> = ops.removed_nodes.iter().copied().collect();
-        let mut recompute = BTreeSet::new();
+        // Roots of the components to recompute, in the order in which the changes hit them.
+        let mut recompute = Vec::new();
+        let mut hit: Set<Handle> = Set::default();
         let mut singletons = Vec::new();
         for &r in &ops.removed_nodes {
             let root = self.find_old(r);
             if root_entry(&self.old.dsu, root).size == 1 {
                 singletons.push(r);
-            } else {
-                recompute.insert(root);
+            } else if hit.insert(root) {
+                recompute.push(root);
             }
         }
         let mut checks = Vec::new();
@@ -726,11 +732,12 @@ impl Cx<'_> {
             }
         }
         let names = self.names.clone();
-        let mut budget = ((self.state.bound + self.state.edge_count) / 4).max(1024) as u64;
+        let nodes = self.state.node_count();
+        let mut budget = budget((nodes + self.state.edge_count) / 4, 1024);
         // Components whose certificate needed a bypass search.
         let mut bypassed = BTreeSet::new();
         for (x, y, root) in checks {
-            if recompute.contains(&root) {
+            if hit.contains(&root) {
                 continue;
             }
             if self.trees.get(root as usize).is_some() {
@@ -743,7 +750,8 @@ impl Cx<'_> {
             match self.reconnects(x, y, root, &mut budget) {
                 Reach::Connected => self.stats.verified_removals += 1,
                 Reach::Disconnected => {
-                    recompute.insert(root);
+                    hit.insert(root);
+                    recompute.push(root);
                 }
                 Reach::OverBudget => {
                     return Ok(Some(format!(
@@ -758,9 +766,6 @@ impl Cx<'_> {
             .iter()
             .map(|&r| u64::from(root_entry(&self.old.dsu, r).size))
             .sum();
-        // Compare with the nodes of the target version, not the handle bound: handles of other
-        // branches and of removed nodes leave holes that must not change the decision.
-        let nodes = self.state.node_count();
         if size as usize > nodes / 2 {
             return Ok(Some(format!(
                 "removals split strongly connected components holding {size} nodes (more than \
@@ -768,7 +773,7 @@ impl Cx<'_> {
             )));
         }
         for root in bypassed {
-            if !recompute.contains(&root) {
+            if !hit.contains(&root) {
                 self.set_tree(root, Tree::vacant());
             }
         }
@@ -788,12 +793,16 @@ impl Cx<'_> {
 
     /// Covers the removal of `x → y` inside the old component `root` with its certificate, if
     /// the arc was in neither tree or each tree that held it finds another parent. Otherwise the
-    /// certificate has a gap, and a search has to find another path.
+    /// certificate has a gap, and a search has to find another path. That search starts at both
+    /// ends, so it can be much cheaper than the whole list of a hub: a repair reads little more
+    /// than the shorter list, although the component keeps no certificate without it.
     fn repair(&mut self, x: Handle, y: Handle, root: Handle, budget: &mut u64) -> bool {
+        let shorter = self.state.out(x).len().min(self.state.inc(y).len());
+        let reads = REPAIR_READS + shorter;
         let mut covered = true;
         let ty = self.tree(y);
         if ty.out_parent == x {
-            match self.reparent(y, root, false, u64::from(ty.out_level), budget) {
+            match self.reparent(y, root, false, u64::from(ty.out_level), reads, budget) {
                 Some(w) => {
                     self.set_tree(
                         y,
@@ -809,7 +818,7 @@ impl Cx<'_> {
         }
         let tx = self.tree(x);
         if tx.in_parent == y {
-            match self.reparent(x, root, true, tx.in_level, budget) {
+            match self.reparent(x, root, true, tx.in_level, reads, budget) {
                 Some(w) => {
                     self.set_tree(x, Tree { in_parent: w, ..tx });
                     self.stats.tree_repairs += 1;
@@ -823,20 +832,20 @@ impl Cx<'_> {
     /// Another parent for `z`, a member of the old component `root`: a member with a level
     /// below `level` joined to `z` by an arc that is not pending, among `z`'s successors
     /// (in-tree) or predecessors (out-tree). Each entry examined costs one budget unit and
-    /// counts as scanned. After half of what is left of the budget it gives up: if `z` is a hub,
-    /// the search from the other end of the removed arc can be much cheaper than `z`'s list.
+    /// counts as scanned. Gives up after `reads` entries, or half of what is left of the budget.
     fn reparent(
         &mut self,
         z: Handle,
         root: Handle,
         in_tree: bool,
         level: u64,
+        reads: usize,
         budget: &mut u64,
     ) -> Option<Handle> {
         let state = self.state;
         let adj = if in_tree { state.out(z) } else { state.inc(z) };
-        let share = usize::try_from(*budget / 2).unwrap_or(usize::MAX);
-        for a in adj.iter().take(share) {
+        let half = usize::try_from(*budget / 2).unwrap_or(usize::MAX);
+        for a in adj.iter().take(reads.min(half)) {
             *budget -= 1;
             self.stats.scanned_edges += 1;
             let w = a.node;
@@ -900,7 +909,6 @@ impl Cx<'_> {
                 }
             }
         }
-        members.sort_unstable();
         let old = root_entry(&self.old.dsu, root);
         let live: Set<Handle> = members
             .iter()
@@ -956,7 +964,8 @@ impl Cx<'_> {
         self.nontrivial -= 1;
         for (i, piece) in pieces.iter().enumerate() {
             let position = k - 1 - i as u64;
-            let proot = *piece.iter().min().expect("components are nonempty");
+            // The member that the scan entered the piece by.
+            let proot = *piece.last().expect("components are nonempty");
             for &h in piece {
                 self.set(h, Entry::member(proot));
             }
@@ -965,9 +974,8 @@ impl Cx<'_> {
             self.set(proot, Entry::root(first, piece.len() as u32, label, sub));
             if piece.len() > 1 {
                 self.nontrivial += 1;
-                let first = *piece.last().expect("components are nonempty");
                 for &h in piece {
-                    let t = marks.get(h).expect("scanned member").tree(h == first);
+                    let t = marks.get(h).expect("scanned member").tree(h == proot);
                     self.set_tree(h, t);
                 }
                 let (out, inc) = boundary(piece, &marks);
@@ -1086,33 +1094,29 @@ impl Cx<'_> {
             cycle || forward.keys().all(|r| !backward.contains_key(r)),
             "without a cycle the forward and backward regions are disjoint"
         );
-        let merged: Vec<(Handle, Entry)> = if cycle {
-            forward
-                .iter()
-                .filter(|(r, _)| backward.contains_key(r))
-                .map(|(&r, &e)| (r, e))
-                .collect()
+        let in_merge: Set<Handle> = if cycle {
+            let both = forward.keys().filter(|r| backward.contains_key(r));
+            both.copied().collect()
         } else {
-            Vec::new()
+            Set::default()
         };
-        let in_merge: Set<Handle> = merged.iter().map(|&(r, _)| r).collect();
         let mut pool: Vec<(u64, u64)> = forward
             .iter()
             .chain(backward.iter().filter(|(r, _)| !forward.contains_key(r)))
             .map(|(_, e)| (e.label, e.span))
             .collect();
         pool.sort_unstable();
-        let by_label = |side: &BTreeMap<Handle, Entry>| {
+        let by_label = |side: &BTreeMap<Handle, Entry>, merged: bool| {
             let mut v: Vec<(Handle, Entry)> = side
                 .iter()
-                .filter(|(r, _)| !in_merge.contains(r))
+                .filter(|(r, _)| in_merge.contains(r) == merged)
                 .map(|(&r, &e)| (r, e))
                 .collect();
             v.sort_unstable_by_key(|&(_, e)| e.label);
             v
         };
-        let before = by_label(&backward);
-        let after = by_label(&forward);
+        let before = by_label(&backward, false);
+        let after = by_label(&forward, false);
         let mut slot = pool.iter().copied();
         for &(r, e) in &before {
             let (label, span) = slot.next().expect("pool covers every component");
@@ -1120,7 +1124,7 @@ impl Cx<'_> {
         }
         if cycle {
             let (label, span) = slot.next().expect("pool covers the merged component");
-            self.merge(&merged, label, span)?;
+            self.merge(&by_label(&forward, true), label, span)?;
         }
         let top = &pool[pool.len() - after.len()..];
         for (&(r, e), &(label, span)) in after.iter().zip(top) {
@@ -1199,8 +1203,8 @@ impl Cx<'_> {
 
     /// Processing order of the inserted arcs: those that need a search across a wide label
     /// interval in the current order come first, widest first (so that an update whose cycles
-    /// run through much of the graph spends little before rebuilding), then the others in handle
-    /// order.
+    /// run through much of the graph spends little before rebuilding), then the others. Arcs that
+    /// this does not tell apart keep their order.
     fn insertion_order(&mut self, arcs: &[(Handle, Handle)]) -> Vec<(Handle, Handle)> {
         let mut wide = Vec::new();
         let mut rest = Vec::with_capacity(arcs.len());
@@ -1212,17 +1216,14 @@ impl Cx<'_> {
                     root_entry(&self.dsu, ry).label,
                 );
                 if lx > ly && self.is_wide(ly, lx) {
-                    wide.push((std::cmp::Reverse(lx - ly), x, y));
+                    wide.push((lx - ly, (x, y)));
                     continue;
                 }
             }
             rest.push((x, y));
         }
-        wide.sort_unstable();
-        wide.into_iter()
-            .map(|(_, x, y)| (x, y))
-            .chain(rest)
-            .collect()
+        wide.sort_by_key(|&(width, _)| std::cmp::Reverse(width));
+        wide.into_iter().map(|(_, arc)| arc).chain(rest).collect()
     }
 
     /// Records the processed arc `x → y`, between the components rooted at `rx` and `ry`, in
@@ -1236,16 +1237,10 @@ impl Cx<'_> {
         let Some(list) = self.list(root, exits) else {
             return;
         };
-        let Err(at) = list.binary_search(&h) else {
+        if list.contains(&h) {
             return;
-        };
-        let grown = (list.len() < BOUNDARY_CAP).then(|| {
-            let mut v = Vec::with_capacity(list.len() + 1);
-            v.extend_from_slice(&list[..at]);
-            v.push(h);
-            v.extend_from_slice(&list[at..]);
-            List::from(v)
-        });
+        }
+        let grown = (list.len() < BOUNDARY_CAP).then(|| list.iter().copied().chain([h]).collect());
         self.set_list(root, exits, grown);
     }
 
@@ -1256,13 +1251,13 @@ impl Cx<'_> {
         }
     }
 
-    /// Merges the components `merged` (roots with their entries) into one component with the
-    /// given label interval: union by size, ties to the smallest handle. The merged component
+    /// Merges the components `merged` (roots with their entries, by label) into one component with
+    /// the given label interval: union by size, ties to the smallest label. The merged component
     /// has no certificate and the combined boundary lists of its parts.
     fn merge(&mut self, merged: &[(Handle, Entry)], label: u64, span: u64) -> Result<()> {
         let &(new_root, _) = merged
             .iter()
-            .max_by_key(|&&(r, e)| (e.size, std::cmp::Reverse(r)))
+            .max_by_key(|(_, e)| (e.size, std::cmp::Reverse(e.label)))
             .expect("a cycle merges at least two components");
         let mut total = 0u32;
         for &(r, e) in merged {
@@ -1311,8 +1306,6 @@ impl Cx<'_> {
                 candidates.extend(self.list(r, exits)?.iter().copied());
             }
         }
-        candidates.sort_unstable();
-        candidates.dedup();
         let state = self.state;
         let mut kept = Vec::new();
         for c in candidates {
@@ -1354,10 +1347,9 @@ impl StrongComponents {
         let state = snapshot.state();
         let mut marks = DenseMarks(vec![Mark::UNVISITED; state.bound]);
         let mut self_loops = 0;
-        let roots = state.nodes.iter().map(|(h, _)| h as Handle);
         let comps = scan(
             state,
-            roots,
+            snapshot.nodes_by_id(),
             |_, _| Step::Follow,
             &mut marks,
             &mut stats.scanned_edges,
@@ -1371,7 +1363,8 @@ impl StrongComponents {
         let mut nontrivial = 0;
         // Tarjan emits sinks first: the i-th component gets the (c - 1 - i)-th label.
         for (i, comp) in comps.iter().enumerate() {
-            let root = *comp.iter().min().expect("components are nonempty");
+            // The member that the scan entered the component by.
+            let root = *comp.last().expect("components are nonempty");
             for &h in comp {
                 dense[h as usize] = Entry::member(root);
             }
@@ -1380,9 +1373,8 @@ impl StrongComponents {
             dense[root as usize] = Entry::root(root, comp.len() as u32, label, GAP);
             if comp.len() > 1 {
                 nontrivial += 1;
-                let first = *comp.last().expect("components are nonempty");
                 for &h in comp {
-                    trees[h as usize] = marks.0[h as usize].tree(h == first);
+                    trees[h as usize] = marks.0[h as usize].tree(h == root);
                 }
                 let (out, inc) = boundary(comp, &marks);
                 exits.set(root as usize, out, &mut copies);
@@ -1485,17 +1477,21 @@ impl StrongComponents {
                         _ => {}
                     }
                 }
-                ops.removed_nodes.sort_unstable();
-                ops.added_nodes.sort_unstable();
-                ops.removed_arcs.sort_unstable();
-                ops.inserted_arcs.sort_unstable();
             }
         }
+        let order = IdOrder::new(target, stats.changed_edges as usize + ops.added_nodes.len());
+        order.sort(&mut ops.removed_nodes);
+        order.sort(&mut ops.added_nodes);
+        order.sort_arcs(&mut ops.removed_arcs);
+        order.sort_arcs(&mut ops.inserted_arcs);
         let old = &*self.inner;
+        let state = target.state();
+        let size = state.node_count() + state.edge_count;
         let mut cx = Cx {
             old,
-            state: target.state(),
+            state,
             names: target.names(),
+            order,
             dsu: old.dsu.clone(),
             trees: old.trees.clone(),
             exits: old.exits.clone(),
@@ -1512,9 +1508,8 @@ impl StrongComponents {
                 .copied()
                 .filter(|&(x, y)| x != y)
                 .collect(),
-            search_budget: ((target.state().bound + target.state().edge_count) / 4).max(1024)
-                as u64,
-            wide_budget: ((target.state().bound + target.state().edge_count) / 64).max(1024) as u64,
+            search_budget: budget(size / 4, 1024),
+            wide_budget: budget(size / 64, 1024),
             ticker: Ticker::new(),
         };
         if let Some(reason) = cx.remove(&ops)? {
@@ -1797,8 +1792,10 @@ impl StrongComponents {
                 let Some(Some(l)) = lists.get(r as usize) else {
                     continue;
                 };
-                if list.len() < 2 || l.windows(2).any(|w| w[0] >= w[1]) {
-                    return Err(format!("boundary list of {r} is misplaced or unsorted"));
+                if list.len() < 2 || l.iter().collect::<BTreeSet<_>>().len() < l.len() {
+                    return Err(format!(
+                        "boundary list of {r} is misplaced or has duplicates"
+                    ));
                 }
                 for &h in list {
                     let crosses = if exits {
@@ -1806,7 +1803,7 @@ impl StrongComponents {
                     } else {
                         state.inc(h).iter().any(|a| !inside(a.node, &mut steps))
                     };
-                    if crosses && l.binary_search(&h).is_err() {
+                    if crosses && !l.contains(&h) {
                         return Err(format!("boundary list of {r} misses {h} (exits: {exits})"));
                     }
                 }

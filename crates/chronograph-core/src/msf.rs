@@ -34,10 +34,10 @@
 //!
 //! Neither rule has a polylogarithmic bound: a tree path or a cut side can hold most of the
 //! graph. The link reads and writes and the adjacency entries of one update share a budget of
-//! `max(4096, bound + 2m)` units (`bound`: one past the largest node handle the target's history
-//! stored; `m`: its number of edges); an update that would exceed it rebuilds with a reason.
+//! `max(4096, n + 2m)` units; an update that would exceed it rebuilds with a reason.
 //! `Conservative` (default) rebuilds with a reason on any node or edge removal or weight
-//! increase on the way; `Dynamic` repairs them with the cut rule.
+//! increase on the way; `Dynamic` repairs them with the cut rule. How the trees are rooted decides
+//! what later updates cost, so no handle decides that (see [`crate::order`]).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -49,10 +49,11 @@ use crate::cancel::{self, Ticker};
 use crate::diff::compose;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::structure::WeightedEdge;
-use crate::symbols::{Handle, NO_HANDLE, NamesView};
+use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, descendant_path};
 
 /// The forest edge from a node to its parent; a root is its own parent.
@@ -211,40 +212,18 @@ struct Edge {
 }
 
 /// The order of [`crate::minimum_spanning_forest`]: weight, then smaller endpoint ID, then
-/// larger endpoint ID. Compares IDs through the lineage's rank table when it covers the
-/// version (interning never changes the relative order of IDs), by their bytes otherwise.
-struct EdgeOrder {
-    names: NamesView,
-    ranks: Option<Arc<[u32]>>,
-}
+/// larger endpoint ID.
+struct EdgeOrder(IdOrder);
 
 impl EdgeOrder {
-    fn new(snapshot: &Snapshot) -> Self {
-        EdgeOrder {
-            names: snapshot.names(),
-            ranks: snapshot.tie_ranks(false),
-        }
-    }
-
-    fn nodes(&self, a: Handle, b: Handle) -> Ordering {
-        match &self.ranks {
-            Some(r) => r[a as usize].cmp(&r[b as usize]),
-            None => self.names.get(a).cmp(self.names.get(b)),
-        }
-    }
-
     /// The endpoints in ID order.
     fn ends(&self, e: Edge) -> (Handle, Handle) {
-        if self.nodes(e.a, e.b) == Ordering::Greater {
-            (e.b, e.a)
-        } else {
-            (e.a, e.b)
-        }
+        self.0.ends(e.a, e.b)
     }
 
     /// A key with the edge order, if the rank table is available.
     fn ranked(&self, e: Edge) -> Option<(u64, u32, u32)> {
-        let r = self.ranks.as_ref()?;
+        let r = self.0.ranks()?;
         let (a, b) = (r[e.a as usize], r[e.b as usize]);
         Some(if a < b { (e.w, a, b) } else { (e.w, b, a) })
     }
@@ -255,7 +234,7 @@ impl EdgeOrder {
         }
         x.w.cmp(&y.w).then_with(|| {
             let ((xa, xb), (ya, yb)) = (self.ends(x), self.ends(y));
-            self.nodes(xa, ya).then_with(|| self.nodes(xb, yb))
+            self.0.cmp(xa, ya).then_with(|| self.0.cmp(xb, yb))
         })
     }
 }
@@ -568,10 +547,12 @@ impl Cx {
     /// Cycle rule: the forest of the graph plus `e` (whose endpoints differ).
     fn offer(&mut self, e: Edge) -> Step<()> {
         self.stats.inserted_edges += 1;
-        let (c, meet) = self.climb(e.a, e.b)?;
+        let (a, b) = self.order.ends(e);
+        let (c, meet) = self.climb(a, b)?;
         match meet {
             Meet::Apart => {
-                // Join the trees, re-rooting the shallower endpoint's.
+                // Join the trees, re-rooting the shallower endpoint's (on a tie the one that has
+                // the smaller ID).
                 let s = usize::from(c[1].nodes.len() < c[0].nodes.len());
                 self.reverse(&c[s].nodes, &c[s].weights)?;
                 self.set(c[s].nodes[0], Link::to(c[1 - s].nodes[0], e.w));
@@ -858,15 +839,16 @@ impl SpanningForest {
         let mut stats = SpanningForestStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let state = target.state();
+        let changes = path.iter().map(|meta| meta.delta.edges.len()).sum();
         let mut cx = Cx {
             links: self.inner.links.clone(),
             copies: CopyStats::default(),
-            order: EdgeOrder::new(target),
+            order: EdgeOrder(IdOrder::new(target, changes)),
             hash: HandleHash::default(),
             edges: self.inner.edges,
             total: self.inner.total,
             stats,
-            budget: ((state.bound + 2 * state.edge_count) as u64).max(4096),
+            budget: budget(state.node_count() + 2 * state.edge_count, 4096),
             ticker: Ticker::new(),
         };
         let mut plan = Plan::default();
@@ -915,14 +897,7 @@ impl SpanningForest {
                         _ => {}
                     }
                 }
-                let order = &cx.order;
-                plan.cuts.sort_unstable_by(|&(a, b), &(c, d)| {
-                    let (x, y) = (
-                        order.ends(Edge { w: 0, a, b }),
-                        order.ends(Edge { w: 0, a: c, b: d }),
-                    );
-                    order.nodes(x.0, y.0).then_with(|| order.nodes(x.1, y.1))
-                });
+                cx.order.0.sort_edges(&mut plan.cuts, false);
             }
         }
         let order = &cx.order;
@@ -1124,7 +1099,7 @@ mod tests {
         Cx {
             links: index.inner.links.clone(),
             copies: CopyStats::default(),
-            order: EdgeOrder::new(target),
+            order: EdgeOrder(IdOrder::new(target, 0)),
             hash: HandleHash::default(),
             edges: index.inner.edges,
             total: index.inner.total,
@@ -1393,12 +1368,9 @@ mod tests {
         }
         let s = g.commit("");
         SpanningForest::build(&s).unwrap(); // computes the lineage's rank table
-        let ranked = EdgeOrder::new(&s);
-        assert!(ranked.ranks.is_some());
-        let bytes = EdgeOrder {
-            names: s.names(),
-            ranks: None,
-        };
+        let ranked = EdgeOrder(IdOrder::new(&s, 0));
+        assert!(ranked.0.ranks().is_some());
+        let bytes = EdgeOrder(IdOrder::by_bytes(&s));
         let edges: Vec<(Edge, (u64, String, String))> = s
             .edges()
             .into_iter()

@@ -1029,6 +1029,115 @@ fn dijkstra_and_spanning_forests_compare_large_integers_exactly() {
     }
 }
 
+/// A random graph with nonnegative costs around `2^53` beside small fractions, its exact costs in
+/// halves.
+fn mixed_case(rng: &mut Rng, directed: bool) -> Integers {
+    let n = 2 + rng.below(6) as usize;
+    let mut g = Graph::new(directed);
+    g.add_nodes((0..n).map(name)).unwrap();
+    let mut arcs = BTreeMap::new();
+    for _ in 0..rng.below(14) {
+        let (u, v) = (rng.below(n as u64) as usize, rng.below(n as u64) as usize);
+        if arcs.contains_key(&(u, v)) {
+            continue;
+        }
+        let (value, halves) = if rng.below(3) == 0 {
+            let odd = [1, 3, (1 << 41) + 1][rng.below(3) as usize];
+            (Value::Float(odd as f64 / 2.0), odd)
+        } else {
+            let whole = rng.pick(&LARGE[..3]).max(rng.pick(&LARGE[8..])).to_owned();
+            let whole = if rng.below(2) == 0 { whole } else { 1 };
+            (Value::Int(whole), 2 * i128::from(whole))
+        };
+        g.add_edge(&name(u), &name(v), 1).unwrap();
+        g.set_edge_attr(&name(u), &name(v), "cost", value).unwrap();
+        arcs.insert((u, v), halves);
+        if !directed {
+            arcs.insert((v, u), halves);
+        }
+    }
+    Integers {
+        n,
+        arcs,
+        edges: Vec::new(),
+        snapshot: g.commit("mixed"),
+    }
+}
+
+/// One fractional cost anywhere once made Dijkstra's algorithm add and compare floats everywhere.
+#[test]
+fn dijkstra_adds_large_integers_exactly_beside_fractions() {
+    let big = 1i64 << 53;
+    for (first, ones) in [(big + 1, 1), (big, 100)] {
+        let mut g = Graph::directed();
+        g.add_nodes((0..=ones + 1).map(name)).unwrap();
+        g.add_edge("n0", "n1", first as u64).unwrap();
+        g.add_edges((1..=ones).map(|i| (name(i), name(i + 1), 1)))
+            .unwrap();
+        g.add_nodes(["x", "y"]).unwrap();
+        g.add_edge("x", "y", 1).unwrap();
+        g.set_edge_attr("x", "y", "cost", Value::Float(0.5))
+            .unwrap();
+        let (s, end) = (g.commit("chain"), name(ones + 1));
+        let want = (first + ones as i64) as f64;
+        assert_eq!(
+            bellman_ford_path_length(&s, "n0", &end, "cost"),
+            Ok(Some(want))
+        );
+        assert_eq!(dijkstra_path_length(&s, "n0", &end, "cost"), Ok(Some(want)));
+        for lengths in [
+            single_source_dijkstra(&s, "n0", "cost", None).unwrap().0,
+            single_source_dijkstra_path_length(&s, "n0", "cost", None).unwrap(),
+            multi_source_dijkstra_path_length(&s, &["n0", "x"], "cost", None).unwrap(),
+            all_pairs_dijkstra_path_length(&s, "cost", None).unwrap()["n0"].clone(),
+        ] {
+            assert_eq!(lengths[end.as_str()], want);
+        }
+    }
+    let mut rng = Rng::new(0x540);
+    for round in 0..400 {
+        let case = mixed_case(&mut rng, round % 2 == 0);
+        let s = &case.snapshot;
+        // Whole numbers add up exactly and are rounded once; from the first fraction on, floats do.
+        let reported = |path: &[Arc<str>]| {
+            let costs = path.windows(2).map(|w| case.cost(w));
+            costs.fold((Some(0), 0.0), |(whole, sum): (Option<i128>, f64), c| {
+                let whole = whole.filter(|_| c % 2 == 0).map(|x| x + c);
+                (
+                    whole,
+                    whole.map_or(sum + c as f64 / 2.0, |x| (x / 2) as f64),
+                )
+            })
+        };
+        for (u, row) in case.distances().iter().enumerate() {
+            let source = name(u);
+            let (lengths, paths) = single_source_dijkstra(s, &source, "cost", None).unwrap();
+            let near = single_source_dijkstra_path_length(s, &source, "cost", Some(big as f64));
+            let near = near.unwrap();
+            for (v, want) in row.iter().enumerate() {
+                let v = name(v);
+                let path = paths.get(v.as_str());
+                assert_eq!(path.map(|p| case.cost(p)), *want, "round {round}");
+                assert_eq!(
+                    lengths.get(v.as_str()).copied(),
+                    path.map(|p| reported(p).1)
+                );
+                let path = dijkstra_path(s, &source, &v, "cost").unwrap();
+                assert_eq!(path.as_ref().map(|p| case.cost(p)), *want, "round {round}");
+                assert_eq!(
+                    dijkstra_path_length(s, &source, &v, "cost").unwrap(),
+                    path.map(|p| reported(&p).1)
+                );
+                assert_eq!(
+                    near.contains_key(v.as_str()),
+                    want.is_some_and(|d| d <= 2 * i128::from(big)),
+                    "round {round}"
+                );
+            }
+        }
+    }
+}
+
 /// The cheapest of two parallel edges whose costs round to one float.
 #[test]
 fn the_cheapest_parallel_edge_is_chosen_by_exact_cost() {

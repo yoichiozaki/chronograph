@@ -32,14 +32,15 @@
 //!   level search over the old source side would examine, at least 4,096), or `S` may have
 //!   shrunk; and when the repairs leave a flow of 0 and the sink can still be reached.
 //!
-//! The flow value and the cut are unique, so every incremental result equals a fresh build.
-//! Repairs whose rerouting searches exceed `max(4096, 4 (bound + 2m))` adjacency entries
-//! (`bound`: one past the largest node handle the target's history stored) rebuild with a
-//! reason. Dinic phases are not budgeted. Continuing from a feasible flow keeps Dinic's own
-//! bound (at most `n − 1` phases, each a BFS and a blocking flow), but not the work of a solve
-//! from zero on the same version: the previous flow can force augmenting paths of many
-//! different lengths, one phase each (`k` disjoint alternating chains whose old matching is
-//! shifted need `k + 1` phases where a fresh solve needs two).
+//! The flow value and the cut are unique, so every incremental result equals a fresh build. The
+//! flow is not, but it follows from the version and its history: searches start from nodes and
+//! arcs in ID order (see [`crate::order`]). Repairs whose rerouting searches exceed
+//! `max(4096, 4 (n + 2m))` adjacency entries rebuild with a reason. Dinic phases are not budgeted.
+//! Continuing from a feasible flow keeps Dinic's own bound (at most `n − 1` phases, each a BFS
+//! and a blocking flow), but not the work of a solve from zero on the same version: the previous
+//! flow can force augmenting paths of many different lengths, one phase each (`k` disjoint
+//! alternating chains whose old matching is shifted need `k + 1` phases where a fresh solve
+//! needs two).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -49,8 +50,9 @@ use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
-use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::sssp::{UpdateMode, UpdatePolicy, first_loss};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{VersionId, VersionMeta, descendant_path};
 
@@ -540,7 +542,11 @@ impl<'a> Solver<'a> {
     /// path whose arcs were all removed leaves none), and by flow decomposition every remaining
     /// surplus has a residual path to a deficit or a terminal, and every remaining deficit one from
     /// a terminal. `Ok(false)` if an imbalance finds no such path.
-    fn repair(&mut self, reductions: &[Reduction]) -> std::result::Result<bool, OverBudget> {
+    fn repair(
+        &mut self,
+        reductions: &[Reduction],
+        order: &IdOrder,
+    ) -> std::result::Result<bool, OverBudget> {
         let (s, t) = (self.source, self.sink);
         // Net imbalance per node: positive when it now receives more than it sends.
         let mut imbalance: BTreeMap<Handle, i128> = BTreeMap::new();
@@ -557,11 +563,12 @@ impl<'a> Solver<'a> {
         // Terminals and removed nodes need no conservation.
         let removed = &self.removed;
         imbalance.retain(|&h, v| *v != 0 && h != s && h != t && !removed.contains(&h));
-        let surplus: Vec<Handle> = imbalance
+        let mut surplus: Vec<Handle> = imbalance
             .iter()
             .filter(|&(_, &v)| v > 0)
             .map(|(&h, _)| h)
             .collect();
+        order.sort(&mut surplus);
         for x in surplus {
             while imbalance[&x] > 0 {
                 let open =
@@ -582,11 +589,12 @@ impl<'a> Solver<'a> {
                 }
             }
         }
-        let deficit: Vec<Handle> = imbalance
+        let mut deficit: Vec<Handle> = imbalance
             .iter()
             .filter(|&(_, &v)| v < 0)
             .map(|(&h, _)| h)
             .collect();
+        order.sort(&mut deficit);
         for y in deficit {
             while imbalance[&y] < 0 {
                 let Some(path) = self.find_path(y, false, |h| h == s || h == t)? else {
@@ -815,43 +823,15 @@ impl MaxFlow {
     fn zero_flow_budget(side_len: usize, state: &GraphState) -> u64 {
         let nodes = state.node_count().max(1) as u128;
         let estimate = side_len as u128 * state.edge_count as u128 / (2 * nodes);
-        estimate.clamp(4096, u128::from(u64::MAX)) as u64
+        budget(usize::try_from(estimate).unwrap_or(usize::MAX), 4096)
     }
 
-    /// First commit on `path` that removes something or lowers a capacity (conservative).
+    /// What the first commit on `path` that removes something or lowers a capacity does
+    /// (conservative).
     fn first_reduction(path: &[&VersionMeta], target: &Snapshot) -> Option<String> {
-        let names = target.names();
-        for meta in path {
-            if let Some(c) = meta.delta.nodes.iter().find(|c| c.before && !c.after) {
-                return Some(format!(
-                    "node {:?} removed in version {}",
-                    names.get(c.node),
-                    meta.id()
-                ));
-            }
-            for c in meta.delta.edges.iter() {
-                match (c.before, c.after) {
-                    (Some(_), None) => {
-                        return Some(format!(
-                            "edge ({:?}, {:?}) removed in version {}",
-                            names.get(c.u),
-                            names.get(c.v),
-                            meta.id()
-                        ));
-                    }
-                    (Some(b), Some(a)) if a < b => {
-                        return Some(format!(
-                            "capacity of edge ({:?}, {:?}) lowered from {b} to {a} in version {}",
-                            names.get(c.u),
-                            names.get(c.v),
-                            meta.id()
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        None
+        let lower = |before, after| after < before;
+        path.iter()
+            .find_map(|meta| first_loss(meta, target, lower, ["capacity", "lowered"]))
     }
 
     /// Index for `target` (same version or a strict descendant). Same error contract as
@@ -891,8 +871,9 @@ impl MaxFlow {
                 }
             }
         }
-        // `edges` is a hash map: sort so the search, and therefore the stats, are deterministic.
-        increased.sort_unstable();
+        // The search from these arcs, and with it the stats, follow their order.
+        let order = IdOrder::new(target, edges.len());
+        order.sort_arcs(&mut increased);
         let mut reductions = Vec::new();
         let mut removed = Vec::new();
         match self.inner.policy {
@@ -907,14 +888,13 @@ impl MaxFlow {
                     .filter(|&(_, (before, after))| before && !after)
                     .map(|(h, _)| h)
                     .collect();
-                removed.sort_unstable();
-                let mut keys: Vec<_> = edges
+                let changed = edges
                     .into_iter()
-                    .map(|((u, v), (b, a))| (u, v, b.unwrap_or(0), a.unwrap_or(0)))
-                    .filter(|&(u, v, before, after)| u != v && after < before)
-                    .collect();
-                keys.sort_unstable();
-                for (x, y, before, after) in keys {
+                    .map(|((u, v), (b, a))| (u, v, b.unwrap_or(0), a.unwrap_or(0)));
+                for (x, y, before, after) in changed {
+                    if x == y || after >= before {
+                        continue;
+                    }
                     let r = Reduction {
                         x,
                         y,
@@ -928,7 +908,7 @@ impl MaxFlow {
                 }
             }
         }
-        let budget = ((state.bound + 2 * state.edge_count) * 4).max(4096) as u64;
+        let budget = budget((state.node_count() + 2 * state.edge_count) * 4, 4096);
         let inner = &self.inner;
         let terminals = (inner.source, inner.sink);
         let mut solver = Solver::new(target, terminals, &inner.flows, &removed, stats, budget);
@@ -1008,7 +988,7 @@ impl MaxFlow {
             );
         }
         // A failed repair rebuilds with the work it already did in the stats.
-        match solver.repair(&reductions) {
+        match solver.repair(&reductions, &order) {
             Ok(true) => {}
             Ok(false) => {
                 return self.rebuild(
