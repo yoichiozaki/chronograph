@@ -587,6 +587,125 @@ async function useSelection({ evaluate, check, key }) {
   check("without a selection the page says whose arguments they are", none[1] === '{"source": "a", "target": "c"}' && none[4] === "No node is selected, so the arguments are what the page proposes.", JSON.stringify(none));
 }
 
+/** What the page proposes can be run as it stands, whatever has been run and viewed since: a graph
+ * that the arguments name lives as long as they do, and nodes are those of the graph that is viewed. */
+async function proposals({ evaluate, check }) {
+  await evaluate(`act.choose_algorithm = (name) => { $("#algorithm").value = name; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true })); return $("#algorithm-args").value; }`);
+  await evaluate(`act.write_args = (text) => { $("#algorithm-args").value = text; $("#algorithm-args").dispatchEvent(new Event("input", { bubbles: true })); }`);
+  await evaluate(`act.answer = () => { $("#run-algorithm").click(); return $("#algorithm-error").textContent.split(":")[0] || $("#algorithm-result").textContent.replace(/\\s+/g, " "); }`);
+  await evaluate(`act.go = (text) => all("#algorithm-result button, #banner button").find((b) => b.textContent === text).click()`);
+  await evaluate(`act.derive = (name) => { act.choose_algorithm(name); act.answer(); act.go("View it"); }`);
+  /** Runs the steps on the first sample; every number is that of the graphs beside its five versions. */
+  const steps = (body) => evaluate(`(() => { act.sample("rail"); const { snapshots } = act.handles(); const more = () => act.handles().snapshots - snapshots; ${body} })()`);
+
+  const compared = await steps(`
+    act.derive("complement");
+    const args = act.choose_algorithm("is_isomorphic");
+    const says = $("#status").textContent;
+    act.go("Back to branch head");
+    const out = [says, $("#algorithm-args").value === args, act.answer(), act.answer(), more()];
+    act.choose_algorithm("pagerank");
+    return [...out, more()];
+  `);
+  check("a graph that the proposed arguments name is there for every run, until they name another", same(compared, ["The arguments name the graph that you view now. View another one and run is_isomorphic there to compare the two.", true, "false", "false", 1, 0]), JSON.stringify(compared));
+  const itself = await steps(`
+    act.derive("complement");
+    act.choose_algorithm("is_isomorphic");
+    const out = [act.answer(), more()];
+    act.go("Back to branch head");
+    return [...out, act.answer(), more()];
+  `);
+  check("also if the panel shows another answer when the user goes on", same(itself, ["true", 1, "false", 1]), JSON.stringify(itself));
+  const edited = await steps(`
+    act.derive("complement");
+    const args = act.choose_algorithm("is_isomorphic");
+    act.go("Back to branch head");
+    act.write_args(args.replace("}", ', "weighted": true,}'));
+    const out = [act.answer(), more()];
+    act.write_args(args.replace("}", ', "weighted": true}'));
+    out.push(act.answer(), act.answer(), more());
+    act.write_args('{"other": 0}');
+    return [...out, act.answer(), more()];
+  `);
+  check("and if the user adds to them, with a slip on the way", same(edited, ["Arguments is not valid JSON", 1, "false", "false", 1, "HandleError", 0]), JSON.stringify(edited));
+  const many = await steps(`
+    const counts = [];
+    for (let i = 0; i < 4; i++) {
+      act.derive("complement");
+      act.derive("line_graph");
+      act.choose_algorithm("is_isomorphic");
+      act.go("Back to branch head");
+      act.answer();
+      counts.push(more());
+    }
+    act.derive("complement");
+    act.go("Start a branch from it");
+    act.choose_algorithm("is_isomorphic");
+    $("#branch").value = "main"; $("#branch").dispatchEvent(new Event("change"));
+    return [...counts, act.answer(), act.choose_algorithm("pagerank"), more()];
+  `);
+  check("nothing piles up, and a graph that has become a branch stays", same(many, [1, 1, 1, 1, "false", "{}", 1]), JSON.stringify(many));
+
+  await evaluate(`act.view = (i) => all("#graph-log .commit").at(i).dispatchEvent(new MouseEvent("click"))`);
+  const offered = await steps(`
+    act.choose_algorithm("complement");
+    act.answer();
+    act.choose_algorithm("is_isomorphic");
+    act.view(-1);
+    act.view(0);
+    const out = [more()];
+    act.go("View it");
+    return [...out, $("#view-title").textContent.split(" ")[1], more()];
+  `);
+  check("the graph that the panel offers can be viewed until its next run", same(offered, [1, "complement", 1]), JSON.stringify(offered));
+
+  // Nodes of another graph would be missing in the one that is viewed.
+  const ends = (source, target) => `{"source": "${source}", "target": "${target}"}`;
+  const renewed = await steps(`
+    act.derive("line_graph");
+    const out = [act.choose_algorithm("shortest_path"), act.answer().startsWith('[ "Atami|Mishima", ')];
+    act.go("Back to branch head");
+    out.push($("#algorithm-args").value, act.answer().startsWith('["Atami", '));
+    act.choose_algorithm("modularity");
+    out.push(act.answer());
+    act.view(-1);
+    out.push(act.answer());
+    act.view(0);
+    return out;
+  `);
+  check("proposed nodes are those of the graph that is viewed", same(renewed, [ends("Atami|Mishima", "Shinagawa|Tokyo"), true, ends("Atami", "Toyohashi"), true, "0", "0"]), JSON.stringify(renewed));
+  const looked = await steps(`
+    const args = () => $("#algorithm-args").value;
+    const look = () => { const out = [args()]; act.view(-1); out.push(args()); act.view(0); return [...out, args()]; };
+    const pick = (a, b) => { $("#inspect-node").value = a; $("#inspect-second").value = b; $("#inspect-node").dispatchEvent(new Event("change")); };
+    pick("Kanazawa", "Tokyo");
+    act.choose_algorithm("shortest_path");
+    act.answer();
+    pick("Omiya", "Tokyo");
+    const out = [look(), $("#algorithm-result .pg-stale-note") === null];
+    pick("Kanazawa", "Tokyo");
+    $("#fill-args").click();
+    out.push(look());
+    act.write_args('{"source": "Kanazawa"}');
+    out.push(look());
+    $("#clear-highlight").click();
+    return out;
+  `);
+  const next = await steps(`
+    act.choose_algorithm("is_isomorphic");
+    act.sample("karate");
+    const out = [act.answer()];
+    act.sample("rail");
+    $("#inspect-node").value = "Tokyo"; $("#inspect-node").dispatchEvent(new Event("change"));
+    act.choose_algorithm("shortest_path");
+    $("#fill-args").click();
+    act.sample("karate");
+    return [...out, $("#algorithm-args").value];
+  `);
+  check("another graph has proposals of its own", same(next, ["true", ends("0", "9")]), JSON.stringify(next));
+  check("a look at a version without them changes neither the question for good nor what the user has asked for", same(looked, [[ends("Kanazawa", "Tokyo"), ends("Atami", "Toyohashi"), ends("Kanazawa", "Tokyo")], true, Array(3).fill(ends("Kanazawa", "Tokyo")), Array(3).fill('{"source": "Kanazawa"}')]), JSON.stringify(looked));
+}
+
 /** Marks belong to a run or to the live index, and to one version. What is cleared stays away. */
 async function marks({ evaluate, check }) {
   await evaluate(`act.sample("rail"); $("#tab-index").click()`);
@@ -1207,8 +1326,9 @@ await browserChecks(page, async (t) => {
   const likely = await evaluate(`(() => { act.sample("rail"); $("#algorithm").value = "jaccard_coefficient"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); return [all("#canvas .link").length, all("#canvas .link text").every((e) => Number(e.textContent) > 0), all("#canvas .edge.marked").length, all("#legend > span").map((e) => e.textContent)]; })()`);
   check("of the scores for pairs without an edge the best are drawn", same(likely, [10, true, 0, ["jaccard_coefficient: the best 10 of 299 pairs", "no edge of the graph"]]), JSON.stringify(likely));
 
-  // --- The selected nodes as arguments.
+  // --- The selected nodes as arguments, and those that the page proposes.
   await useSelection(t);
+  await proposals(t);
 
   // --- Flows: complete arguments, and marks for what every commodity uses.
   const flow = (args) => evaluate(`(() => {

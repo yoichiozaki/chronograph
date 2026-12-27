@@ -1,7 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, needsAnother, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, graphsIn, needsAnother, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
@@ -300,7 +300,7 @@ function replaceSession(build) {
   // What the page has filled in was about the former graph; what the user wrote stays.
   unfill();
   renderEdgeForm();
-  if ($("algorithm-args").value === proposed) proposeArguments(false);
+  if ($("algorithm-args").value === proposed.text) proposeArguments(false);
   return result;
 }
 
@@ -345,11 +345,12 @@ function branchAt(name, version) {
 
 // ---------------------------------------------------------------- viewing
 
-/** Releases derived graphs (operator results) that are neither viewed (`keep`), shown in the
- * algorithm panel (which owns its result until the next run) nor kept as a branch, and forgets
- * their cached content. */
-function collectDerived(keep) {
-  const live = (h) => h === keep || h === S.resultDerived || S.byHandle.has(h);
+/** Releases the derived graphs (operator results) that nothing leads to any more, and forgets their
+ * cached content. One is in use as long as it is viewed, the algorithm panel offers it (until the next
+ * run), the arguments there name it, or it is kept as a branch. */
+function collectDerived() {
+  const used = [S.view?.derived?.snapshot, S.resultDerived, ...argumentGraphs()];
+  const live = (h) => used.includes(h) || S.byHandle.has(h);
   const drop = [...S.derived].filter((h) => !live(h));
   if (drop.length) cg.release(drop);
   for (const h of drop) S.cache.delete(h);
@@ -362,7 +363,7 @@ function viewVersion(version) {
   if (home && S.byHandle.get(derived.snapshot) !== version) Object.assign(S, home);
   S.view = { version };
   S.compare = null;
-  collectDerived(null);
+  collectDerived();
   refreshView();
 }
 
@@ -373,7 +374,7 @@ function viewDerived(summary, title) {
   S.view = { derived: summary, title, home: S.view.home ?? { positions, transform } };
   S.positions = new Map(positions);
   S.compare = null;
-  collectDerived(summary.snapshot);
+  collectDerived();
   relayout(false);
   refreshView();
 }
@@ -398,6 +399,7 @@ function refreshView() {
   renderInspector();
   // The staged edits and the edge form are about the head, which may be another one now.
   renderPending();
+  renewArguments();
   for (const tool of ["query", "algorithm"]) labelAnswer(tool);
 }
 
@@ -1426,7 +1428,7 @@ function forget(tool) {
   if (tool === "algorithm") {
     $("algorithm-time").textContent = "";
     S.resultDerived = null;
-    collectDerived(S.view?.derived?.snapshot ?? null);
+    collectDerived();
   }
 }
 
@@ -1519,22 +1521,48 @@ function runQuery() {
 
 // ---------------------------------------------------------------- algorithms
 
-/** The arguments as the page has filled them in last. */
-let proposed = null;
+/** The arguments as the page has filled them in last (`text`), and what for: the `selected` nodes,
+ * whether the user has `asked` for these, and the `snapshot` that was viewed. */
+let proposed = { text: null };
 
 /** Fills in the arguments that the page proposes for the chosen algorithm. They name the selected nodes,
  * unless the viewed version lacks one of them. "Use selection" (`asked`) takes those nodes in any case,
  * and also for arguments that can be left out: the engine says what it cannot find. */
 function proposeArguments(asked) {
-  const rec = viewed();
-  const name = $("algorithm").value;
-  const ids = content(rec).nodes.map((n) => n.id);
-  const selected = asked || S.selected.every((id) => ids.includes(id)) ? S.selected : [];
-  proposed = formatValue(template(name, { ids, selected, snapshot: rec.snapshot, optional: asked }));
-  $("algorithm-args").value = proposed;
+  const { name, args, selected } = fillArguments({ selected: S.selected, asked, snapshot: viewed().snapshot });
   askAnew("algorithm");
+  collectDerived(); // what the field held before may have named one
   if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
   else if (asked && selected.length === 0) setStatus("No node is selected, so the arguments are what the page proposes.");
+  else if (graphsIn(name, args).length) setStatus(`The arguments name the graph that you view now. View another one and run ${name} there to compare the two.`);
+}
+
+/** Fills in the arguments for these nodes and this snapshot on the viewed version, and returns them with
+ * the nodes that were taken. */
+function fillArguments({ selected: wanted, asked, snapshot }) {
+  const name = $("algorithm").value;
+  const ids = content(viewed()).nodes.map((n) => n.id);
+  const selected = asked || wanted.every((id) => ids.includes(id)) ? wanted : [];
+  const args = template(name, { ids, selected, snapshot, optional: asked });
+  proposed = { selected: wanted, asked, snapshot, text: formatValue(args) };
+  $("algorithm-args").value = proposed.text;
+  return { name, args, selected };
+}
+
+/** Makes the same proposal for the version that is viewed now, which can lack the nodes of the last one.
+ * What the user has written stays. So does a graph that the arguments name: it is the one to compare
+ * this one with. */
+function renewArguments() {
+  if ($("algorithm-args").value === proposed.text) fillArguments(proposed);
+}
+
+/** The graphs that the arguments in the field name. While they cannot be read, that can be any. */
+function argumentGraphs() {
+  try {
+    return graphsIn($("algorithm").value, jsonInput($("algorithm-args").value, "Arguments"));
+  } catch {
+    return [...S.derived];
+  }
 }
 
 function runAlgorithm() {

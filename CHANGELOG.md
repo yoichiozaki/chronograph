@@ -769,6 +769,9 @@ Versioned knowledge graphs, live queries and exact optimization
   A query or algorithm that fails no longer stands beside the answer, the time and the marks of the
   one before, and an answer says which question it is about once the fields ask for another. Another
   graph starts without the errors, arguments and names that belonged to the last one (#569).
+  Arguments that the page proposes can be run as they stand after another version or graph is viewed:
+  the nodes in them are those of the graph on display, and the one that `is_isomorphic` compares with
+  stays as long as they name it, where a second run had found it released (#631).
   A graph that is shown as a whole stays so when the window changes its size or another version is
   viewed, and a table of the largest values no longer begins with NaN.
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or

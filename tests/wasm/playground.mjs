@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { pathEdges, template, visualize } from "../../site/playground/algorithms.js";
+import { graphsIn, pathEdges, template, visualize } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
@@ -383,7 +383,11 @@ check("every algorithm runs with the arguments that the page proposes, and its r
       }
     }
     assert.ok(runs, `${name} runs on none of the samples`);
+    // A snapshot that it proposes is known as one, so that it stays as long as the arguments name it.
+    const args = template(name, { ids: [..."abcde"], snapshot: 987654321 });
+    assert.deepEqual(graphsIn(name, args), JSON.stringify(args).includes("987654321") ? [987654321] : [], name);
   }
+  assert.deepEqual([null, 5, {}, { graph: 1 }].map((args) => graphsIn("is_isomorphic", args)), [[], [], [], []]);
   cg.release([...new Set(samples.map((s) => s.snapshot))]);
 });
 check("the selected nodes are the arguments, one node twice wherever the engine takes it", () => {

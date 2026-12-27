@@ -2690,6 +2690,17 @@ order.
        would be outside, such as after another branch is checked out, and when the keyboard gets to a node
        that was dragged out. Rejected: fitting it with every change (the picture would jump although
        nothing is hidden).
+     - **A graph that an algorithm has built lives as long as something leads to it** (fourth review, #631):
+       the view, the panel that offers it, a branch, or arguments that name it. The page proposes the viewed
+       graph as the one that `is_isomorphic` compares with. The run released what the panel had offered
+       before it read its arguments, so after a step back to the branch the proposal failed. Whenever one of
+       the four changes, the page asks all of them, and releases what none has. While the arguments cannot
+       be read they may name any. Rejected: holding the graph for the length of the run (pressing "Run" once
+       more would fail), and proposing the graph that is viewed after each step (it would always be compared
+       with itself; to go to another version with the arguments in place is how two are compared).
+     - **A proposal is for the graph that is viewed.** What it was made of, the selection of that moment
+       included, is kept, and another version gets the same proposal with nodes that it has. After a look
+       at an older version the arguments are the former ones again. What the user has written stays.
 108. **A page has one place for each fact, and says what that place says (0.5, second and third review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between

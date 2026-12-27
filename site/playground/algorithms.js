@@ -94,6 +94,9 @@ export function template(name, { ids, selected = [], snapshot, optional = false 
   }
 }
 
+/** The graphs that these arguments name beside the one that the algorithm runs on, by their handles. */
+export const graphsIn = (name, args) => (name === "is_isomorphic" && args?.other !== undefined ? [args.other] : []);
+
 const isNodeList = (x, ids) => Array.isArray(x) && x.every((v) => typeof v === "string" && ids.has(v));
 const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => isNodeList(g, ids));
 const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
