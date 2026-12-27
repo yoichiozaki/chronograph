@@ -2571,8 +2571,8 @@ order.
        nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
        the ref; and writing the name into the file (a format that earlier versions cannot read).
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #484, #485, #533, #536, #547, #549, #552).** Two reviews found places where the engine did not keep its
-    own rules.
+    #484, #485, #533, #536, #547, #549, #552, #553).** Two reviews found places where the engine did not
+    keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2614,6 +2614,11 @@ order.
     - **A parameter has the name of a variable (#479).** The results show the names of parameters, and a
       line break in one made a header of two lines. The parser's rule for names decides now what a name is.
       Rejected: an escape in the header, because the format has none.
+    - **Parameters keep their blank nodes (#553).** A new blank node gets a label that nothing uses. The
+      engine asked the terms that it knew for that, and a triple term is one term: nobody saw the blank node
+      in `<<( _:sparql1 :p :o )>>`, and `CONSTRUCT { [] :says ?t }` made another `_:sparql1`, unless
+      something had taken the term apart before. The labels in parameters are taken from the start now, at
+      any depth. The text of a query cannot name blank nodes, and queries of SHACL shapes cannot make any.
     - **Results have one writer (#533).** Python had writers of its own for every format. The one for XML
       searched the finished document for an attribute to see whether a literal has a base direction, and
       found it in the text of a literal. Python hands its table to the Rust writers now, which takes a

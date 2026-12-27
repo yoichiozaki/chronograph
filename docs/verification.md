@@ -488,6 +488,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a SPARQL query checks all parallel edges between two nodes before it gives the first | `what_comes_after_the_answer_can_be_anything` (`tests/sparql.rs`) |
 | a SPARQL path between two given nodes reads every triple of the first one | `a_limit_reads_the_edges_that_its_answers_need` (`tests/sparql.rs`) |
 | a SPARQL path gives a node again to which several ways lead | `a_limit_reads_the_edges_that_its_answers_need` (`tests/sparql.rs`) |
+| a new blank node gets the label of one inside a triple term that is a parameter | `new_blank_nodes_are_none_of_those_in_parameters` (`tests/sparql.rs`) |
 | the functions `RAND`, `STRUUID` and `BNODE` are called as solutions are asked for, not step by step | `the_order_of_solutions_is_the_one_of_evaluating_step_by_step` (`tests/sparql.rs`) |
 | a SPARQL join compares every left solution with all right ones that share a variable with it | `sparql::pipeline::tests::joins_compare_only_solutions_that_can_agree` (core unit) |
 | a SPARQL pattern finds a triple term inside another one only if a triple has it as its object | `patterns_match_triple_terms_like_a_search_through_all_triples` (`tests/sparql.rs`) |

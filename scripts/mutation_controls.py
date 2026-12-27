@@ -1759,6 +1759,14 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a new blank node gets the label of one inside a triple term that is a parameter",
+        SPARQL_ALGEBRA,
+        "            self.store.reserve(t);\n",
+        "            let _ = t;\n",
+        "new_blank_nodes_are_none_of_those_in_parameters",
+        target="sparql",
+    ),
+    Mutation(
         "the functions RAND, STRUUID and BNODE are called as solutions are asked for, not step by step",
         SPARQL_EVAL,
         "        self.eager = stateful(op);",

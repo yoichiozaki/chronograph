@@ -584,6 +584,8 @@ pub(crate) struct Store {
     merge: Option<Merge>,
     /// Whether the annotations of triples are data as well.
     annotated: bool,
+    /// The labels of blank nodes that come from outside (see [`Store::reserve`]).
+    reserved: HashSet<Arc<str>>,
     /// Work counter: quads produced by pattern matching (for limits and stats).
     pub(crate) matched: u64,
     /// Work counter: pairs of solutions that joins and `MINUS` compared.
@@ -621,6 +623,7 @@ impl Store {
             ends: Ends::default(),
             merge: None,
             annotated: true,
+            reserved: HashSet::new(),
             matched: 0,
             compared: 0,
             ticker: Ticker::new(),
@@ -696,6 +699,12 @@ impl Store {
             Term::Iri(i) => self.intern_id(i.as_str()),
             other => self.intern_id(&other.to_node_id()),
         }
+    }
+
+    /// Keeps the labels of the blank nodes in a term that comes from outside, such as a parameter, for
+    /// them. Inside a triple term nobody would find them until something takes it apart.
+    pub(crate) fn reserve(&mut self, t: &Term) {
+        mark_blanks(t, &mut self.reserved);
     }
 
     /// The ID of a term known not to be a node, if it already has one.
@@ -1138,10 +1147,12 @@ impl Store {
         Some(a.graph.as_deref() == graph.as_deref() && a.quads.iter().any(same))
     }
 
-    /// Whether a blank node of the data (a node, inside a triple term or the name of a graph) or
-    /// of the query has this label.
+    /// Whether a blank node of the data (a node, inside a triple term or the name of a graph), of the
+    /// query or of its parameters has this label.
     pub(crate) fn uses_label(&self, label: &str) -> bool {
-        self.find_term(&format!("_:{label}")).is_some() || self.index().hidden.contains(label)
+        self.reserved.contains(label)
+            || self.find_term(&format!("_:{label}")).is_some()
+            || self.index().hidden.contains(label)
     }
 }
 

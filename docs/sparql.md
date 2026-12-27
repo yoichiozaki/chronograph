@@ -87,8 +87,9 @@ that `rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date
 else is a `TypeError`, and a name that no query can write (`"x y"`) is an `InvalidValueError`. They form the
 initial solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
-`?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
-the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
+`?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. A new blank node (of `BNODE()`, or of `[]`
+in a template) is none of those in a parameter, not even inside a triple term. `base` resolves relative IRIs
+(a `BASE` in the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
 may produce: `LimitExceededError` beyond it, instead of a runaway join that exhausts the memory. A
 step that [stops early](#stopping-early) does not produce the others.
 

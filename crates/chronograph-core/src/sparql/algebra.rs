@@ -363,6 +363,9 @@ impl<'s> Translator<'s> {
         if bindings.is_empty() {
             return;
         }
+        for (_, t) in bindings {
+            self.store.reserve(t);
+        }
         let values = ast::Values {
             vars: bindings.iter().map(|(v, _)| v.clone()).collect(),
             rows: vec![bindings.iter().map(|(_, t)| Some(t.clone())).collect()],

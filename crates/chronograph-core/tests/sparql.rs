@@ -237,6 +237,72 @@ fn generated_blank_nodes_are_new() {
 }
 
 #[test]
+fn new_blank_nodes_are_none_of_those_in_parameters() {
+    // A blank node is in two graphs, so their merge has two, which get new labels.
+    let s = parse(
+        "PREFIX : <urn:> :g { _:b :p :o } :h { _:b :p :q }",
+        Format::TriG,
+    );
+    let shared = select(&s, "SELECT ?s { GRAPH ?g { ?s ?p <urn:o> } }")[0][0].clone();
+    // The labels that the engine gives to new blank nodes, at any depth of a parameter.
+    let labels = [
+        "_:sparql1".into(),
+        "_:sparql2".into(),
+        format!("{shared}-1"),
+        format!("{shared}-2"),
+    ];
+    let depths = [
+        "@",
+        "<<( @ <urn:p> <urn:o> )>>",
+        "<<( <urn:s> <urn:p> @ )>>",
+        "<<( @ <urn:p> <<( <urn:s> <urn:p> @ )>> )>>",
+        "<<( _:other <urn:p> <<( <urn:s> <urn:p> <<( <urn:s> <urn:p> @ )>> )>> )>>",
+    ];
+    for (label, depth) in labels
+        .iter()
+        .flat_map(|label| depths.map(|depth| (label, depth)))
+    {
+        let t = depth.replace('@', label);
+        let options = QueryOptions {
+            bindings: vec![("t".into(), Term::from_node_id(&t).unwrap())],
+            ..QueryOptions::default()
+        };
+        let run = |q: &str| sparql::query(&s, q, &options).unwrap_or_else(|e| panic!("{e}: {q}"));
+        // Whether something has looked into the parameter before does not matter.
+        for look in [
+            "",
+            "BIND(SUBJECT(?t) AS ?inside)",
+            "BIND(OBJECT(OBJECT(?t)) AS ?inside)",
+        ] {
+            let q =
+                format!("CONSTRUCT {{ [] <urn:says> ?t }} WHERE {{ VALUES ?i {{ 1 2 }} {look} }}");
+            let expected = format!("_:new1 <urn:says> {t} .\n_:new2 <urn:says> {t} .\n");
+            let expected = rdf::parse_dataset(&expected, Format::NQuads, None).unwrap();
+            let got = run(&q).to_dataset().unwrap();
+            assert!(
+                got.is_isomorphic(&expected, &Default::default()).unwrap(),
+                "{q}, {t}: {}",
+                got.to_nquads()
+            );
+            for new in ["BNODE()", "BNODE(\"x\")"] {
+                let q = format!("SELECT (BNODE() AS ?a) ({new} AS ?b) {{ {look} }}");
+                for row in rows_of(run(&q)) {
+                    let new: BTreeSet<_> = row.iter().flatten().collect();
+                    assert!(new.len() == 2 && !new.contains(label), "{q}, {t}: {row:?}");
+                }
+            }
+        }
+        let q = "SELECT ?s FROM <urn:g> FROM <urn:h> { ?s <urn:p> ?o }";
+        let merged = rows_of(run(q)).concat();
+        let merged: BTreeSet<_> = merged.iter().flatten().collect();
+        assert!(
+            merged.len() == 2 && !merged.contains(label),
+            "{t}: {merged:?}"
+        );
+    }
+}
+
+#[test]
 fn named_graphs_are_edge_keys() {
     let s = parse(
         "PREFIX : <http://example.org/>
