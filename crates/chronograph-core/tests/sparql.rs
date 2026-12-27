@@ -1985,6 +1985,21 @@ fn a_pattern_is_an_error_if_something_fits_that_is_no_triple() {
     );
 }
 
+/// A snapshot of parallel edges `[s, key, o]`, whatever they are.
+fn snapshot_of<'e>(edges: impl IntoIterator<Item = &'e [&'e str; 3]>) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    for [s, key, o] in edges {
+        for n in [s, o] {
+            if !g.has_node(n) {
+                g.add_node(n).unwrap();
+            }
+        }
+        g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+    }
+    g.commit("edges")
+}
+
 /// Keys of parallel edges: some of triples, and some of other edges. Terms have the text of some of the others.
 const KEYS: [&str; 6] = [
     "urn:p",
@@ -2098,17 +2113,7 @@ fn a_term_finds_the_same_triples_wherever_it_comes_from() {
             let o = TERMS[rng.below(6)];
             edges.insert([s, key, if o == "_:x" && !blank { "urn:a" } else { o }]);
         }
-        let mut g = Graph::new_multi(true);
-        for &[s, key, o] in &edges {
-            for n in [s, o] {
-                if !g.has_node(n) {
-                    g.add_node(n).unwrap();
-                }
-            }
-            g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
-                .unwrap();
-        }
-        let s = g.commit("mixed");
+        let s = snapshot_of(&edges);
         let predicates = ["urn:p", "urn:q", "\"1\"", "_:x", TERMS[5], "urn:none"];
         let mut given = [
             ["urn:a", "urn:b", "_:x", "\"1\""][rng.below(4)],
@@ -2233,21 +2238,6 @@ fn a_term_finds_the_same_triples_wherever_it_comes_from() {
         solutions > 1_000 && errors > 250 && nothing > 700,
         "{solutions} {errors} {nothing}"
     );
-}
-
-/// A snapshot of parallel edges `[s, key, o]`, whatever they are.
-fn snapshot_of<'e>(edges: impl IntoIterator<Item = &'e [&'e str; 3]>) -> Snapshot {
-    let mut g = Graph::new_multi(true);
-    for [s, key, o] in edges {
-        for n in [s, o] {
-            if !g.has_node(n) {
-                g.add_node(n).unwrap();
-            }
-        }
-        g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
-            .unwrap();
-    }
-    g.commit("edges")
 }
 
 /// The values of the variables in every solution, in order.
