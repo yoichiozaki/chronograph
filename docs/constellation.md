@@ -69,6 +69,9 @@ the same however many others there are: the time of the version says which table
 [`as_of`](semantics.md#timestamps-and-time-travel) finds the version for which that was computed. The exact
 table follows underneath all the while; back in the first mode, nothing is missing.
 
+The page draws the way to a city that is cut off in red. That is what the table still has, but no route: it
+has no hops to count, and none to cut.
+
 ## How many satellites can fail
 
 The storm takes out satellites in random order until 90% are gone. The latency of a route rises
@@ -191,7 +194,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables: five times per second while the
   network runs, and for the very versions on display when it stands still. It is a comparison of the exact
-  tables from one city, so it is made again after every command, and in the third mode there is none.
+  tables from one city, so it is made again after every command, and in the third mode there is none. New
+  failures begin a new branch, which replaces the one before. A satellite that has failed already cannot fail
+  again: taking it out changes nothing, and what is still to fail on the branch does.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
 - **Without a graphics card** the processor draws the globe, on the cores that the engine needs. The
   page then draws fewer pixels and spends 30% of the time on it at most. Browsers do not always say

@@ -2847,15 +2847,25 @@ order.
      The fourth review found that two of these rules did not hold everywhere.
 
      - **What an old table says does not depend on who looks (#645).** The example computed a table when
-       somebody looked at the very moment at which it was due, and put it to use at a later look. After a look
-       that came too late there was none, and a look when the next one was due replaced the one that still
-       waited. The bundled run looks four times per second at 1,700 changes, so its figures were right; whoever
-       looked only when a table was due found 57 cities cut off after 30 seconds instead of 28. Now the time of
-       the version says which table it has, and `as_of` finds the version for which that is computed; `look`
-       is not told the time any more. The history has to reach back to that version, so the example looks
-       before it cuts its history, and a table that nobody can know any more is an error. Rejected: only
-       putting the waiting table to use before the next one is computed (a look that misses the moment would
-       still find none); showing every version to the tables (a call per change, in the loop that is timed).
+       somebody looked at the very moment at which it was due, and put it to use at a later look. After a
+       look that came too late there was none, and a look when the next one was due replaced the one that
+       still waited. The bundled run looks four times per second at 1,700 changes, so its figures were
+       right; whoever looked only when a table was due found 57 cities cut off after 30 seconds instead of
+       28. Now the time of the version says which table it has, and `as_of` finds the version for which that
+       is computed; `look` is not told the time any more. The history has to reach back to that version, so
+       the example looks before it cuts its history, and a table that nobody can know any more is an error.
+       Rejected: only putting the waiting table to use before the next one is computed (a look that misses
+       the moment would still find none); showing every version to the tables (a call per change, in the
+       loop that is timed).
+     - **A way that is only drawn is no route (#646).** An old table keeps the way to a city that is cut
+       off, so that the page can draw it in red. It was in the field of the routes, and every reader had to
+       know that. *Cut the first hop* did not: it reported a satellite that had failed before, let the
+       network run on, and began a new branch, which had forgotten the rest of the storm. The list of the
+       page did not either and counted hops beside "cut off". The field has a route or nothing now, in every
+       mode, and what is left to draw has one of its own. Rejected: asking in the worker whether the route
+       is whole (the next reader would have to ask again). The other way to lose the rest of a storm was to
+       take out a satellite that it had reached before the click: nothing changes then, because nothing is
+       left to lose.
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
      #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
      #602).** The checks that decision 89 had

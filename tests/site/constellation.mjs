@@ -105,9 +105,9 @@ function tableOf(network, index) {
   return Array.from(latency, (x) => (Number.isNaN(x) ? null : x));
 }
 
-/** The page's worker in a thread, as a browser runs it. `send` gives it a command; `frame` waits for
- * one that knows of all commands so far and that `good` accepts. The page draws every frame `slow` ms
- * after it came. */
+/** The page's worker in a thread, as a browser runs it. `send` gives it a command and returns its number, under
+ * which `answers` has what the worker says to it; `frame` waits for one that knows of all commands so far
+ * and that `good` accepts. The page draws every frame `slow` ms after it came. */
 function startWorker({ slow = 0, ...options } = {}) {
   const module = new URL("../../site/demo/constellation/worker.js", import.meta.url).href;
   const thread = new Worker(
@@ -126,15 +126,19 @@ function startWorker({ slow = 0, ...options } = {}) {
     { eval: true },
   );
   let [asked, last, waiting] = [0, null, []];
-  const errors = [];
+  const [errors, answers] = [[], new Map()];
   thread.on("message", (message) => {
     if (message.type === "ready") return;
     if (message.type === "error") errors.push(message.message);
     else last = message;
+    for (const { n, ...answer } of message.answers ?? []) answers.set(n, answer);
     waiting = waiting.filter((look) => !look());
     if (message.type === "frame") setTimeout(() => thread.postMessage({ type: "drawn" }), slow);
   });
-  const send = (type, fields = {}) => thread.postMessage({ type, n: ++asked, ...fields });
+  const send = (type, fields = {}) => {
+    thread.postMessage({ type, n: ++asked, ...fields });
+    return asked;
+  };
   const frame = (good = () => true, n = asked) =>
     new Promise((ok, fail) => {
       const look = () => {
@@ -146,7 +150,7 @@ function startWorker({ slow = 0, ...options } = {}) {
       if (!look()) waiting.push(look);
     });
   send("start", { cities: earth.cities, targets: everywhere, seconds: 20, engine: pathToFileURL(wasm).href, source: city("Tokyo"), mode: "follow", speed: 30, visible: true, ...options });
-  return { send, frame, stop: () => thread.terminate() };
+  return { send, frame, answers, stop: () => thread.terminate() };
 }
 
 /** Lets the clock run `seconds` of network time at a time budget that never ends. */
@@ -695,6 +699,32 @@ await check("commands that cross the frames mean what they say in the state that
   await page.stop();
 });
 
+await check("a way that is only drawn is no route: there is nothing to cut, and what is to fail still fails", async () => {
+  const route = ({ routes, target }) => routes.find((r) => r.city === target);
+  const state = ({ version, last, time, playing, shown, lines, routes }) => ({ version, last, time, playing, shown, lines, routes });
+  // The way that the old table has to London breaks at its first hop, or further on; another satellite fails later.
+  for (const hop of [1, 3]) {
+    const page = startWorker({ mode: "refresh", speed: 1, slow: 3 });
+    const { target, routes } = await page.frame();
+    const { path } = route({ routes, target });
+    page.send("lose", { losses: [{ after: 0, satellite: path[hop] }, { after: 5 * SECOND, satellite: 42 }] });
+    page.send("play", { playing: true });
+    await page.frame(({ lines }) => lines[1].lost === 1);
+    page.send("play", { playing: false });
+    const paused = await page.frame();
+    assert.deepEqual(route(paused), { city: target, latency: null, path: [], broken: path });
+    // Nor is there anything to lose in a satellite that is gone: the storm may have been faster than the click.
+    const cut = page.send("cut");
+    page.send("lose", { losses: [{ after: 0, satellite: path[hop] }] });
+    const still = await page.frame();
+    assert.deepEqual([page.answers.get(cut), state(still)], [{ gone: null, target }, state(paused)]);
+    page.send("speed", { speed: 30 });
+    page.send("play", { playing: true });
+    assert.equal((await page.frame(({ time }) => time > 6 * SECOND)).lines[1].lost, 2, "the other satellite fails as well");
+    await page.stop();
+  }
+});
+
 await check("what a branch costs is told of the routes, the mode and the moment on display", async () => {
   const page = startWorker({ slow: 5 });
   page.send("play", { playing: true });
@@ -766,33 +796,42 @@ await check("any commands in any order leave a network that agrees with itself",
     },
     mode: () => ({ mode: (model.mode = ["follow", "recompute", "refresh"][random(3)]) }),
     speed: () => ({ speed: (model.speed = [1, 10, 30][random(3)]) }),
-    play: () => ({ playing: (model.playing = random(3) > 0) }),
+    play: () => ({ playing: random(3) > 0 }),
     seek: () => (random(2) ? { time: random(3 * SECOND) } : { by: random(2 * SECOND) - SECOND }),
     open: () => ({ version: random(4000) }),
     step: () => ({ by: random(3) - 1 }),
     show: () => ({ line: random(2) }),
-    lose: () => ({ losses: Array.from({ length: random(3) }, (_, i) => ({ after: 1000 * i, satellite: random(net.satellites) })) }),
-    cut: () => {
-      model.playing = true;
-      return {};
+    // None, one or two, or a storm, which breaks most of the ways of an old table.
+    lose: () => {
+      const [count, first] = [random(2) ? random(3) : 1500, random(net.satellites)];
+      return { losses: Array.from({ length: count }, (_, i) => ({ after: i >> 5, satellite: (first + 7 * i) % net.satellites })) };
     },
+    cut: () => ({}),
     discard: () => ({}),
     visible: () => ({ visible: true }),
   };
   const names = Object.keys(commands);
   let previous = 0;
   for (let burst = 0; burst < 120; burst++) {
+    const sent = [];
     for (let i = random(6); i >= 0; i--) {
       const name = names[random(names.length)];
-      page.send(name, commands[name]());
+      const fields = commands[name]();
+      sent.push([name, page.send(name, fields), fields]);
       // The city that takes the place of a target which became the source is the network's choice.
       if (model.target === model.source) model.target = null;
     }
     const frame = await page.frame();
+    for (const [name, n, { playing }] of sent) {
+      if (name === "play") model.playing = playing;
+      // The network goes on without the first hop, if there is a route to take it from.
+      if (name === "cut" && page.answers.get(n).gone !== null) model.playing = true;
+    }
     const { source, target, mode, speed, playing } = frame;
     assert.deepEqual({ source, target: model.target === null ? null : target, mode, speed, playing }, model, `burst ${burst}`);
     model.target = target;
     assert.ok(target !== source && frame.routes.some((r) => r.city === target) && frame.routes.every((r) => r.city !== source));
+    assert.ok(frame.routes.every(({ latency, path, broken }) => (latency === null) === (path.length === 0) && (broken === null || latency === null)));
     const line = frame.lines[frame.shown];
     assert.ok(frame.first <= frame.version && frame.version <= frame.last && line.oldest <= frame.time && frame.time <= line.time);
     assert.equal(frame.kept, frame.last - Math.max(frame.first, 1) + 1);
@@ -964,10 +1003,11 @@ function assertWorn(network, expected, label) {
   assert.equal(network.outage().cut, cut, `cities cut off ${label}`);
   const field = network.field();
   assert.deepEqual(Array.from(field.latency, (x) => (Number.isNaN(x) ? null : x)), latency, `the table ${label}`);
-  for (const { city: c, latency: far, cut: off, path } of network.routes()) {
+  for (const { city: c, latency: far, path, broken } of network.routes()) {
     const way = [net.satellites + c];
     while (next.has(way[0])) way.unshift(next.get(way[0]));
-    assert.deepEqual([far, off, path], [latency[way.at(-1)], latency[way.at(-1)] === null, way.length > 1 ? way : []], `${net.ids[way.at(-1)]} ${label}`);
+    const whole = latency[way.at(-1)] !== null;
+    assert.deepEqual([far, path, broken], [latency[way.at(-1)], whole ? way : [], whole || way.length === 1 ? null : way], `${net.ids[way.at(-1)]} ${label}`);
   }
 }
 
@@ -1242,7 +1282,7 @@ await check("on a branch the old table stays in use, and is computed again when 
   network.seek(20 * SECOND);
   assert.equal(network.clock, 20 * SECOND);
   const cut = network.outage().cut;
-  const { path } = network.routes().find((r) => !r.cut);
+  const { path } = network.routes().find((r) => r.broken === null);
   const through = net.cities.filter((_, c) => network.old().users[path[1]]?.includes(c) && !network.old().missing[c]).length;
   network.lose([{ after: 0, satellite: path[1] }]);
   assert.equal(network.outage().cut, cut, "the same table to begin with");
@@ -1260,7 +1300,7 @@ await check("on a branch the old table stays in use, and is computed again when 
   // A link that comes back takes its cities back, at its new latency; this happens in no real minute.
   network.seek(29 * SECOND);
   const old = network.old();
-  const [a, b] = network.routes().find((r) => !r.cut).path;
+  const [a, b] = network.routes().find((r) => r.broken === null).path;
   const [usual, off, far] = [old.users[b].filter((c) => !old.missing[c]), old.cut, old.latency.slice()];
   old.apply({ kind: DISAPPEARS, a, b, latency: 0 });
   assert.equal(old.cut, off + usual.length);

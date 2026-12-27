@@ -377,6 +377,20 @@ await browserChecks(
     await t.text(",");
     const byNumber = await worth(25587);
     check("a version has one table, by its time and by its number", byTime.clock === "0:15.0" && byTime.state === byNumber.state && byTime.state.includes("32 of 119 cities were cut off") && renewed.state.includes(" 0 of 119 cities were cut off"), JSON.stringify([byTime, renewed, byNumber]));
+    // No route leads to a city that is cut off: it has no hops, and there is nothing to take out. The way that the old
+    // table has is only drawn.
+    const listed = await evaluate(`[...document.querySelectorAll("#routes tr")].map((r) => [0, 1, 3].map((i) => r.children[i].textContent))`);
+    const [unreached] = listed.find(([, latency]) => latency === "cut off");
+    await evaluate(`[...document.querySelectorAll("#routes button")].find((b) => b.textContent === "${unreached}").click()`);
+    await until(`${text("strip-title")}.startsWith("Tokyo to ${unreached}")`, `the target ${unreached}`);
+    const position = () => evaluate(`[${text("pace")}, ${text("clock")}, document.getElementById("version").value, document.getElementById("branch-row").hidden].join()`);
+    const stood = await position();
+    await evaluate(click("#first-hop"));
+    await until(`${text("say")}.includes("${unreached}")`, "the answer").catch(() => {});
+    await t.sleep(300);
+    const [said, stands] = [await evaluate(text("say")), await position()];
+    check("a city that is cut off has no hops", listed.every(([, latency, hops]) => (latency === "cut off" ? hops === "–" : Number(hops) >= 2)), JSON.stringify(listed));
+    check("and nothing is taken out on the way there", said === `No route leads to ${unreached}, so no satellite is taken out.` && stands === stood && stood === "paused,0:14.9,25587,true", JSON.stringify([said, stood, stands]));
 
     // The engine takes two seconds to load. What can be chosen before counts, the rest has to wait.
     let undo = await t.before(`window.Worker = class extends Worker {

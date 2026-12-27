@@ -254,9 +254,9 @@ function drawRoutes() {
   const color = frame.shown ? BRANCH : ROUTE;
   const chosenLast = [...frame.routes].sort((a, b) => (a.city === frame.target) - (b.city === frame.target));
   globe.setRoutes(
-    chosenLast.map(({ city, path, cut }) => {
+    chosenLast.map(({ city, path, broken }) => {
       const chosen = city === frame.target;
-      return { path, color: cut ? CUT : color.map((x) => x * (chosen ? 1 : 0.62)), width: chosen ? 2.3 : 1.25, packets: !cut };
+      return { path: broken ?? path, color: broken ? CUT : color.map((x) => x * (chosen ? 1 : 0.62)), width: chosen ? 2.3 : 1.25, packets: !broken };
     }),
   );
 }
