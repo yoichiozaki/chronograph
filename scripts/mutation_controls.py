@@ -691,10 +691,18 @@ MUTATIONS = [
     Mutation(
         "a ref is created beside one whose name differs only in letter case",
         REPO,
-        "                    && found.eq_ignore_ascii_case(part)\n",
-        "                    && false && found.eq_ignore_ascii_case(part)\n",
+        "                if found != part && found.eq_ignore_ascii_case(part) {\n",
+        "                if false && found != part && found.eq_ignore_ascii_case(part) {\n",
         "names_that_differ_only_in_case_never_share_a_ref",
         target="repository",
+    ),
+    Mutation(
+        "two writers create refs whose names differ only in letter case at the same moment",
+        REPO,
+        "                    .check_other_locks(name)\n                    .and_then(|()| self.check_new_ref(name))\n",
+        "                    .check_new_ref(name)\n",
+        "repo::tests::a_ref_is_not_created_beside_one_that_is_being_created",
+        target="lib",
     ),
     Mutation(
         "a look at a ref counts although another file has taken its place",

@@ -185,6 +185,13 @@ tell files apart, and the reader keeps the first file open, so that no other one
 Elsewhere the content and the time of the last change do, and for that a writer sets the time of a
 new ref file from the precise clock of the system.
 
+Where file names tell case apart, refs whose names differ only in case have different locks. So that
+no two of them are created at the same moment, a writer that creates a ref looks, while it holds its
+lock, first for locks and then for refs, and directories of refs, with other spellings of the name or
+of the directories in it. If it finds a ref, the name is refused. If there is only a lock, another
+writer may be about to create such a ref: the writer gives up its own lock and starts again after a
+short pause of random length, until its lock timeout has passed.
+
 A **garbage collection** (`Repository.gc`) deletes objects while others read and write, and needs
 no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to
 `cdef….trash`, syncs their directories, and waits until the temporary files that exist by then are

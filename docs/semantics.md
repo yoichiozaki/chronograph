@@ -931,7 +931,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
   which stay. Waiting longer than `lock_timeout` seconds (default 10) for another writer raises
   `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
-  deleted by hand. Reading refs and objects takes no lock.
+  deleted by hand. Creating a ref also waits for writers that hold the lock of a name that differs
+  from its own only in letter case, so only one of them comes into being. Reading refs and objects
+  takes no lock.
 - `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
   the snapshot was built from) to it. If another writer moved the ref first, the writer's own
   commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is retried:

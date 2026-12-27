@@ -907,21 +907,27 @@ fn entries_in(dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
     }
 }
 
-/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise fails,
-/// keeping every directory that holds one.
-fn remove_empty_dirs(dir: &Path) -> io::Result<()> {
+/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise keeps
+/// every directory that holds one and returns a file, which is a lock file only if all of them are.
+fn remove_empty_dirs(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut lock = None;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove_empty_dirs(&entry.path())?;
+        let held = if entry.file_type()?.is_dir() {
+            remove_empty_dirs(&entry.path())?
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::DirectoryNotEmpty,
-                "the directory holds a ref or a lock",
-            ));
+            Some(entry.path())
+        };
+        if held.as_deref().is_some_and(is_lock) {
+            lock = held;
+        } else if held.is_some() {
+            return Ok(held);
         }
     }
-    remove_empty_dir(dir)
+    if lock.is_none() {
+        remove_empty_dir(dir)?;
+    }
+    Ok(lock)
 }
 
 /// Removes directory `dir` if it is empty. A link to a directory stays: Windows would remove the
@@ -934,6 +940,11 @@ fn remove_empty_dir(dir: &Path) -> io::Result<()> {
         ));
     }
     fs::remove_dir(dir)
+}
+
+/// Whether this is the name of a lock file.
+fn is_lock(path: &Path) -> bool {
+    path.extension().is_some_and(|end| end == "lock")
 }
 
 /// An exclusive lock file, removed on drop.
@@ -1658,7 +1669,25 @@ impl Repository {
                 path: path.display().to_string(),
                 message,
             }),
+            Some(Obstacle::Lock(path)) => Err(Error::Locked(path.display().to_string())),
         }
+    }
+
+    /// Checks that nobody holds the lock of a ref with another spelling of `name` or of the
+    /// directories in it (`Locked`). Where the file system tells case apart, such a writer has
+    /// another lock than the one that creates `name`, and it keeps it until its ref is there.
+    fn check_other_locks(&self, name: &str) -> Result<()> {
+        let mut dir = self.root.join("refs");
+        for part in name.split('/') {
+            for (found, _) in entries_in(&dir).map_err(|e| io_error(&dir, e))? {
+                let other = found.to_str().and_then(|found| found.strip_suffix(".lock"));
+                if other.is_some_and(|other| other != part && other.eq_ignore_ascii_case(part)) {
+                    return Err(Error::Locked(dir.join(found).display().to_string()));
+                }
+            }
+            dir.push(part);
+        }
+        Ok(())
     }
 
     /// What keeps ref `name` from being created, if anything does. An empty directory left behind
@@ -1682,16 +1711,19 @@ impl Repository {
         let mut above = String::new();
         for part in name.split('/') {
             for (found, _) in entries_in(&path).map_err(|e| io_error(&path, e))? {
-                if found != part
-                    && found.eq_ignore_ascii_case(part)
-                    && remove_empty_dirs(&path.join(&found)).is_err()
-                    && path.join(&found).exists()
-                {
-                    return refuse(format!(
-                        "\"{above}{}\" exists, and names that differ only in letter case are the \
-                         same file on many systems",
-                        found.to_string_lossy()
-                    ));
+                if found != part && found.eq_ignore_ascii_case(part) {
+                    match remove_empty_dirs(&path.join(&found)) {
+                        Ok(None) => {}
+                        Ok(Some(lock)) if is_lock(&lock) => return Ok(Some(Obstacle::Lock(lock))),
+                        _ if !path.join(&found).exists() => {}
+                        _ => {
+                            return refuse(format!(
+                                "\"{above}{}\" exists, and names that differ only in letter case \
+                                 are the same file on many systems",
+                                found.to_string_lossy()
+                            ));
+                        }
+                    }
                 }
             }
             path.push(part);
@@ -1703,7 +1735,7 @@ impl Repository {
                 above.push('/');
             }
         }
-        if path.is_dir() && remove_empty_dirs(&path).is_err() && path.is_dir() {
+        if path.is_dir() && !matches!(remove_empty_dirs(&path), Ok(None)) && path.is_dir() {
             return nested(path, "refs nested below it exist".into());
         }
         Ok(None)
@@ -1757,12 +1789,41 @@ impl Repository {
     ///
     /// Many file systems ignore the case of names, so on every one of them a ref cannot be
     /// created beside a ref or a directory of refs whose name differs from its own only in case
-    /// (`InvalidArgument`).
+    /// (`InvalidArgument`). While another writer holds the lock of such a ref, this waits as it does
+    /// for the lock of `name`.
     pub fn update_ref(
         &self,
         name: &str,
         new: Option<CommitId>,
         expected: Option<CommitId>,
+    ) -> Result<()> {
+        let begun = Instant::now();
+        let mut pause = 1000;
+        loop {
+            let patience = self.lock_timeout.saturating_sub(begun.elapsed());
+            match self.try_update_ref(name, new, expected, patience) {
+                // Two writers that create other spellings of a name have given way to each other.
+                // Pauses of random length let one of them go first.
+                Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {
+                    use std::hash::BuildHasher;
+                    let random = std::hash::RandomState::new().hash_one(name);
+                    std::thread::sleep(Duration::from_micros(random % pause));
+                    pause = (pause * 2).min(20_000);
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// [`Repository::update_ref`], waiting for the ref's own lock as long as `patience` lasts. If
+    /// another writer may be about to create a ref with another spelling of a name that this one
+    /// creates, it gives up its lock and fails at once (`Locked`).
+    fn try_update_ref(
+        &self,
+        name: &str,
+        new: Option<CommitId>,
+        expected: Option<CommitId>,
+        patience: Duration,
     ) -> Result<()> {
         let path = self.ref_path(name)?;
         if let Some(id) = new
@@ -1792,7 +1853,7 @@ impl Repository {
         let mut attempts = 0;
         let held = loop {
             create_dirs(dir)?;
-            match LockFile::acquire(lock.clone(), self.lock_timeout) {
+            match LockFile::acquire(lock.clone(), patience) {
                 // A writer removed the (empty) directory meanwhile: create it again.
                 Err(Error::Io { .. }) if !dir.is_dir() && attempts < 100 => attempts += 1,
                 other => break other?,
@@ -1810,9 +1871,13 @@ impl Repository {
         }
         if actual.is_none() {
             // Nothing to delete (`path` may be the directory of other refs, which stay), or a
-            // name that cannot be created.
+            // name that cannot be created. Whoever no longer holds the lock of another spelling has
+            // its ref in place, so look for locks first.
             let refused = match new {
-                Some(_) => self.check_new_ref(name).err(),
+                Some(_) => self
+                    .check_other_locks(name)
+                    .and_then(|()| self.check_new_ref(name))
+                    .err(),
                 None => None,
             };
             if new.is_none() || refused.is_some() {
@@ -2264,7 +2329,11 @@ impl Repository {
         for (name, id) in &refs {
             let check = || self.check_fast_forward(name, *id);
             if copying(remote, self, *id, true, check)?.is_none() {
-                self.check_new_ref(name)?;
+                match self.check_new_ref(name) {
+                    // No ref is there yet; the move waits for whoever holds the lock.
+                    Err(Error::Locked(_)) => {}
+                    checked => checked?,
+                }
                 new.push(name.as_str());
             }
         }
@@ -2284,6 +2353,8 @@ pub(crate) enum Obstacle {
     Name(String),
     /// Another ref at this path, or refs in the directory there: `a` and `a/b` cannot both exist.
     Nested(PathBuf, String),
+    /// The lock file of a writer that may be about to create a ref with another spelling.
+    Lock(PathBuf),
 }
 
 /// `tip` as the last version of a history that begins at `cut`, one of its ancestors (see
@@ -3132,6 +3203,46 @@ mod tests {
         match while_changing(&repo, states[1], &plan, false, look).0 {
             Err(Error::Io { message, .. }) => assert!(message.contains("faster"), "{message}"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// While one writer creates a ref, another one cannot create it with another spelling, also
+    /// where the two have different lock files.
+    #[test]
+    fn a_ref_is_not_created_beside_one_that_is_being_created() {
+        let tmp = TempDir::new("spellings");
+        let id = Graph::directed().commit("root");
+        for (i, (one, other)) in [
+            ("main", "MAIN"),
+            ("MAIN", "main"),
+            ("team/x", "team/X"),
+            ("Team/x", "team/x"),
+            ("Team/x", "team/y"),
+            ("a", "A/b"),
+            ("A/b", "a"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = tmp.0.join(i.to_string());
+            let repo = Repository::init(&path).unwrap();
+            let id = repo.store(&id).unwrap();
+            let late = Repository::open(&path).unwrap();
+            let late = late.with_lock_timeout(Duration::from_millis(30));
+            let found = Rc::new(RefCell::new(Vec::new()));
+            let results = found.clone();
+            let hook = move |at: &str| {
+                if at == "ref: locked" && results.borrow().is_empty() {
+                    let result = late.update_ref(other, Some(id), None);
+                    results.borrow_mut().push(result);
+                }
+            };
+            interleaved(hook, || repo.update_ref(one, Some(id), None)).unwrap();
+            let late = found.take().pop().unwrap();
+            assert!(matches!(late, Err(Error::Locked(_))), "{other}: {late:?}");
+            assert_eq!(repo.refs().unwrap(), [(one.to_string(), id)]);
+            let late = repo.update_ref(other, Some(id), None);
+            assert!(late.is_err(), "{one}, {other}");
         }
     }
 

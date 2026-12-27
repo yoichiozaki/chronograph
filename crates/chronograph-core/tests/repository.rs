@@ -1191,21 +1191,26 @@ fn names_that_differ_only_in_case_never_share_a_ref() {
     ));
 }
 
+/// Creates directory `dir`, in which file names tell case apart if they can.
+fn tell_case_apart(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    if cfg!(windows) {
+        // An empty directory of NTFS can be told to.
+        let _ = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .output();
+    }
+}
+
 /// Where a file system tells case apart, earlier versions could create refs whose names differ only in
 /// case: they stay separate refs that can be read, moved and deleted.
 #[test]
 fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
     let tmp = TempDir::new("both-cases");
     let refs = tmp.path("r").join("refs");
-    if cfg!(windows) {
-        // An empty directory of NTFS can be told to tell case apart.
-        std::fs::create_dir_all(&refs).unwrap();
-        let _ = std::process::Command::new("fsutil")
-            .args(["file", "setCaseSensitiveInfo"])
-            .arg(&refs)
-            .arg("enable")
-            .output();
-    }
+    tell_case_apart(&refs);
     let repo = Repository::init(tmp.path("r")).unwrap();
     let versions = history(14, 3);
     let ids: Vec<CommitId> = versions.iter().map(|s| repo.store(s).unwrap()).collect();
@@ -1247,6 +1252,46 @@ fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
     }
     let copy = Repository::open(tmp.path("copy")).unwrap();
     assert_eq!(copy.refs().unwrap(), []);
+}
+
+/// Writers that create a ref at the same moment under different spellings: one of them does.
+#[test]
+fn one_spelling_of_a_ref_is_created_at_a_time() {
+    let tmp = TempDir::new("case-create");
+    let refs = tmp.path("r").join("refs");
+    tell_case_apart(&refs);
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let id = repo.store(&history(23, 1)[0]).unwrap();
+    for names in [
+        ["main", "MAIN", "Main"],
+        ["team/x", "team/X", "Team/x"],
+        ["a", "A/b", "A/c"],
+    ] {
+        for round in 0..20 {
+            let barrier = std::sync::Barrier::new(names.len());
+            let create = |name| {
+                barrier.wait();
+                repo.update_ref(name, Some(id), None)
+            };
+            let results = std::thread::scope(|s| {
+                let writers = names.map(|name| s.spawn(move || create(name)));
+                writers.map(|writer| writer.join().unwrap())
+            });
+            let refs = repo.refs().unwrap();
+            let created: Vec<&str> = refs.iter().map(|(name, _)| name.as_str()).collect();
+            // `A/b` and `A/c` differ in more than case.
+            let one = created.len() == 1 || created == ["A/b", "A/c"];
+            assert!(one, "{round}: {created:?} {results:?}");
+            for (name, result) in names.iter().zip(&results) {
+                let done = result.is_ok() == created.contains(name);
+                let done = done && !matches!(result, Err(Error::Locked(_)));
+                assert!(done, "{round}: {created:?} {results:?}");
+            }
+            for (name, _) in refs {
+                repo.update_ref(&name, None, Some(id)).unwrap();
+            }
+        }
+    }
 }
 
 /// A link is spelled as it is here, whatever the directory is called that it leads to.
