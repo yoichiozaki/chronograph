@@ -167,8 +167,10 @@ await browserChecks(page, async (t) => {
   const names = await answer("sparql", `SELECT ?constructor ?toString ?__proto__ WHERE { VALUES (?constructor ?toString ?__proto__) { (UNDEF "a" UNDEF) ("b" UNDEF <urn:c>) } }`);
   check("a variable that is not bound is empty, whatever its name", JSON.stringify(names) === JSON.stringify(['[["–","\\"a\\"","–"],["\\"b\\"","–","<urn:c>"]]', '[["UNDEF","\\"a\\"","UNDEF"],["\\"b\\"","UNDEF","<urn:c>"]]']), `${names} ${await alert()}`);
   const values = await answer("cypher", `RETURN 0.0001 AS rate, 0.0 AS zero, 9007199254740993 AS big, '"quoted" text' AS quoted, '"no node"@en' AS like, '' AS none, [9007199254740993, 0.25] AS list, null AS missing`);
-  check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
-  check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
+  check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0.0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
+  check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0.0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
+  const numbers = await answer("cypher", "RETURN 1 AS a, 1.0 AS b, -0.0 AS c, [1, 1.0, {x: 2.0}] AS d");
+  check("a float is not taken for an integer", numbers.every((rows) => rows === JSON.stringify([["1", "1.0", "-0.0", '[1, 1.0, {"x": 2.0}]']])), numbers.join(" "));
 
   const texts = ['"\\Uffffffff"', '"\\uZZZZ"@en'];
   const almost = await answer("cypher", `RETURN ${texts.map((text) => JSON.stringify(text)).join(" AS a, ")} AS b`);

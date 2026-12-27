@@ -382,6 +382,22 @@ check("parameters typed as JSON are as exact as the literals of a query, watched
   for (const bad of ["{", "{} x", '{"x": 1, "x": 2}', "{x: 1}"]) assert.throws(() => parseParams(bad), /not valid JSON/, bad);
 });
 
+check("an answer keeps the type of its numbers, and its exact text is a parameter that is the same", () => {
+  const v = main().version;
+  // Literals of the query and parameters from the form, alone and inside of collections.
+  const values = ["1", "1.0", "-0.0", "0", "9007199254740992", "9007199254740992.0", "[1, 1.0, [2.0, 2]]", '{"list": [-0.0, 0], "n": 3, "x": 3.0}'];
+  const literals = values.map((text) => text.replaceAll('"', ""));
+  const { rows, columns } = studio.ask("cypher", v, `RETURN ${literals.join(", ")}`);
+  assert.deepEqual([rows[0].map((x) => exactText(x)), columns.length], [values, values.length]);
+  for (const [i, text] of values.entries()) {
+    const params = parseParams(`{"value": ${text}}`);
+    assert.equal(exactText(studio.ask("cypher", v, "RETURN $value", params).rows[0][0]), text);
+    if (i < 4) assert.deepEqual(studio.ask("cypher", v, "RETURN toString($value)", params).rows, [[text]], "the engine's own word for it");
+  }
+  assert.deepEqual(studio.ask("cypher", v, "UNWIND [1, 1.0] AS x RETURN x").rows.map(([x]) => typeof x), ["number", "object"]);
+  studio.forget();
+});
+
 check("literals with one text stay apart, and only literals are read as such", () => {
   const v = main().version;
   const tag = (id) => literalTag(parseLiteral(id), studio.prefixes);

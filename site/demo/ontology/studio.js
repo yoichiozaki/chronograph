@@ -376,7 +376,8 @@ export const QUERY_BACKENDS = [
     available: () => true,
     examples: cypherExamples,
     run(cg, snapshot, text, params = {}) {
-      return cg.query(snapshot, text, params);
+      // Typed: the float 1.0 is no integer, and both would be the number 1 of JavaScript.
+      return cg.call("query", { snapshot, query: text, params, typed: true });
     },
   },
   {
