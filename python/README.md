@@ -94,7 +94,7 @@ The baseline stays as it is, and so does every other version. The
   [data frames](https://yoichiozaki.github.io/chronograph/docs/semantics.html#arrow-tables)
   (PyArrow, Polars, pandas, DuckDB).
 - **Python**: type stubs, exceptions that are also the built-in ones, the GIL released during native work,
-  and workspaces that threads can share.
+  workspaces that threads can share, and calls that Ctrl+C or a time limit stops without a trace.
 
 Chronograph is alpha software: see what is
 [stable](https://yoichiozaki.github.io/chronograph/docs/stability.html), and the
