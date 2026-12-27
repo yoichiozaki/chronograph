@@ -1098,8 +1098,8 @@ fn a_search_for_a_base_that_takes_too_long_is_an_error() {
 }
 
 /// The same for a node, which `main` adds or takes in every round, and `dev` does so and back. If it
-/// follows from its edges, another one in each round, its base does not matter. Alone, it is an element
-/// like any other.
+/// follows from its edges, another one in each round, its base does not matter, and the merge says that
+/// it has decided about the node itself. Alone, it is an element like any other.
 #[test]
 fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
     let toggle = |on: &Snapshot, edge: Option<&str>| {
@@ -1113,7 +1113,9 @@ fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
         w.commit("commit")
     };
     let ids: Vec<String> = (0..2 * super::MAX_PAIRS).map(|i| format!("n{i}")).collect();
-    let first_error = |nodes: Nodes, alone: bool| {
+    // The rounds after which a merge knows such a node, and the first one that fails, with its errors.
+    let play = |nodes: Nodes, alone: bool| {
+        let mut own = Vec::new();
         let mut g = Graph::directed();
         g.add_nodes(ids.iter()).unwrap();
         // These stay, whatever is linked to them.
@@ -1129,21 +1131,24 @@ fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
             let merged = [(&main, &dev), (&dev, &main)]
                 .map(|(ours, theirs)| merge_with(ours, theirs, "", None, nodes));
             let [Ok(ours), Ok(theirs)] = merged else {
-                return Some((round, merged.map(|m| m.unwrap_err())));
+                return (own, Some((round, merged.map(|m| m.unwrap_err()))));
             };
-            assert!(
-                [&ours, &theirs]
-                    .iter()
-                    .all(|m| content(m) == content(&main))
-            );
+            let made = [&ours, &theirs];
+            assert!(made.iter().all(|m| content(m) == content(&main)));
+            if made.iter().any(|m| !m.meta().delta.own_nodes().is_empty()) {
+                own.push(round);
+            }
             (main, dev) = (ours, theirs);
         }
-        None
+        (own, None)
     };
-    assert_eq!(first_error(Nodes::Implied, false), None);
+    let (own, error) = play(Nodes::Implied, false);
+    assert_eq!(error, None);
     for (nodes, alone) in [(Nodes::Explicit, false), (Nodes::Implied, true)] {
-        let (round, errors) = first_error(nodes, alone).unwrap();
+        let (none, error) = play(nodes, alone);
+        let (round, errors) = error.unwrap();
         assert!(round >= super::MAX_PAIRS - 1, "{round}");
+        assert_eq!((none, own.first()), (Vec::new(), Some(&round)));
         for error in errors {
             let expected = "node \"x\" has changed on both sides";
             assert!(
