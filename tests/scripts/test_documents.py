@@ -14,10 +14,6 @@ import mutation_controls
 import verify
 
 ROOT = Path(__file__).resolve().parents[2]
-# The branches of a review add decisions and mutation controls side by side. Until the last one is merged, the entries
-# stand in the order of the merges, some are still to come, and the totals are behind. Whoever has put that right finds
-# the tests with this mark as "unexpected successes", which fail the suite, and takes the mark away.
-pending = unittest.expectedFailure
 
 
 def page(name: str) -> str:
@@ -152,7 +148,6 @@ class Decisions(unittest.TestCase):
         self.assertEqual(sorted(after.replace("<!-- -->", "").split()), sorted(log.replace("<!-- -->", "").split()))
         self.assertEqual(decisions.problems(after, {}), [])
 
-    @pending
     def test_every_entry_is_found_by_its_number(self) -> None:
         pages = [*verify.markdown_pages(), *ROOT.glob("crates/*/src/**/*.rs"), *ROOT.glob("crates/*/tests/*.rs")]
         pages += [*ROOT.glob("scripts/*.py"), *ROOT.glob("tests/python/*.py"), *ROOT.glob(".github/workflows/*.yml")]
@@ -181,7 +176,6 @@ class Controls(unittest.TestCase):
         self.assertEqual(wrong_totals(60, guide, ""), ["the changelog says [], not [('8', '60')]"])
         self.assertEqual(len(wrong_totals(60, guide * 2, changes.replace("8", "9"))), 2)
 
-    @pending
     def test_the_documents_have_the_number_of_the_controls(self) -> None:
         total = len(mutation_controls.MUTATIONS)
         self.assertEqual(wrong_totals(total, page("docs/verification.md"), release()), [])

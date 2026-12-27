@@ -338,7 +338,6 @@ order.
     Rejected: warm-started power iteration (still `O(m)` per iteration and no locality),
     Monte-Carlo random-walk maintenance (randomized results) and incremental betweenness
     (exact incremental algorithms keep shortest-path data per source: at least quadratic memory).
-
 56. **WebAssembly through a JSON protocol, not generated bindings.** The browser build compiles
     the unchanged core to `wasm32-unknown-unknown` in a separate crate (`chronograph-wasm`) with
     no dependencies and no imports, and exposes one request/response protocol over three exports
@@ -1291,98 +1290,61 @@ order.
       `<!-- header -->`: the hand-copied ones had drifted apart.
     - Rejected: a documentation framework (its build tools and theme for what 300 lines do), and
       collapsing the thirty links behind a button (still no groups and no search).
-82. **Datalog: results that do not depend on the way to a version, and limits instead of a crash**
-    (review of 59c0f32: #328, #329, #336, #337, #342, #355, #359, #364, #434, #435). Corrects and
-    extends decision 65.
-    - **A sum is a wrapped 128-bit integer and the number of times it wrapped.** Checked addition gave
-      up at the first overflow on the way, and the order of the additions follows from the history of
-      the index, so an updated index and a fresh one could disagree. Now only the total has to fit, in
-      constant space. Rejected: adding in the order of values (a sort per group, and a total that fits
-      can still overflow on the way) and big integers (the same answers, with allocations).
-    - **A string test is true, false or neither.** Without two strings it is neither, and the literal
-      fails with or without a negation, as documented for every expression without a value. Otherwise a
-      rule that excludes records by their text admits those whose conversion failed.
-    - **Depth is limited, length is not.** At most 128 levels of parentheses, calls and signs, counted in
-      one place of the parser: the common limit of the languages. A chain of operators is one node, and
-      the filters of a body run in a loop. Its atoms, negated atoms and aggregates are limited to 128
-      too, because each has a join plan of its own over the whole body, and a join recurses once per atom.
-    - **The conservative policy looks for deleted facts, not for edits.** A `label` that the `labels` still
-      provide, or an edge without attributes under a program that reads `eattr`, deletes nothing. The
-      check stays commit by commit: a fact that a later commit brings back was deleted.
-    - **How much changed is counted before deciding how to update.** It is a property of the two versions,
-      so an update that rebuilds, at once or over its budget, reports the same number as one that does
-      not. SHACL and standing queries follow the same rule.
-    - **The dictionary counts the uses of its values and gives free IDs out again**, so an index is as
-      large as its facts, however long the stream it follows. An update reads two versions under one
-      dictionary; an ID that is free in the version it starts from occurs in none of that version's
-      facts, so reuse is safe. Rejected: rebuilding a dictionary that is mostly dead (now and then an
-      update as expensive as a build) and IDs that only grow (the vector and the 32-bit IDs run out).
-    - **Explanations are numbered after the search**, so that every step comes before all of its premises,
-      as documented, and the list read backwards is a proof. Rejected: documenting the exception.
-    - **Integral floats keep their type in JavaScript** where values are sent back: a fact to test or to
-      explain, rows that a feed applies to. The results of `query` stay plain numbers.
-    - **`quad(S, P, O, G)` is a relation of its own.** `triple` keeps the whole key, on which the
-      reasoner's rules rely. `""` is the default graph, since no graph has an empty name. `quad` is not
-      reserved, because programs that have nothing to do with RDF may use the name for their own facts.
-89. **A check looks at what it names, and a package stands on its own.** The review of 0.5 found checks
-    that passed without looking (a fingerprint without files, a benchmark that compared a replacement,
-    metadata that was searched for words) and packages that needed the repository around them.
-    - **The fingerprint is a list of inputs, and a test knows the rest.** Names below the checkout and raw
-      bytes decide, so the place, the operating system and the case of names do not. Everything that git
-      tracks would have been simpler, but then writing a result into `STATUS.md` would outdate it, and a
-      source archive has no git. Instead a self-test sorts every tracked file into the inputs or the few
-      that nothing reads. Line endings count: 74 files of the W3C suites have CRLF on purpose.
-    - **The core crate is published as its directory is**, with the vendored suites that its tests read, and
-      the dist profile runs all its tests from the packed archive. Rejected: leaving the conformance tests
-      out of the package (who packages the crate for a distribution could not check it, and other tests read
-      the same data), and a crate of its own for them, which would have to be published or left untested.
-    - **PyPI gets a page of its own.** Relative links are right in the README: they follow a branch or a
-      fork. On a registry they are dead. `python/README.md` is short, has absolute links and names no
-      version. Rejected: absolute links in the README, and rewriting it while building, for which maturin
-      has no step and which would put a page into the package that nobody has read.
-    - **Vendored suites change as a whole.** The refresh takes files only from a clone whose files are
-      those of its commit, prepares the new suite beside the old one and exchanges them by renaming.
-    - **A benchmark writes nothing until everything is measured and compared**, and compares the objects
-      that it timed, before it releases them. Constellation's reference is not the engine: the orbits give
-      the links of any moment, and Dijkstra's algorithm in JavaScript the routes. Comparing every version
-      would take more than a hundred times as long as making them, so the performance page says which are
-      compared.
-    - **`chronograph.typing`** has the types that annotations need, defined once and at run time; the stubs
-      import them. The package does not import it, because the name would hide the standard library's after
-      `from chronograph import *`. Rejected: 25 more names in `chronograph` itself, and names that exist
-      for type checkers only (`typing.get_type_hints` cannot resolve them).
-    - **Where the documentation says which version this is, a check compares it**, and `SECURITY.md` does
-      not say it: the same sentence had been wrong in two releases.
-87. **Results hold over the whole range of the inputs that the documentation admits.** A review found
-    linear programs, statistics, random graphs and layouts that were right for ordinary numbers only.
-    Each was repaired at its cause, not at the value that showed it.
-    - **Floating point proposes, exact arithmetic answers.** The guiding simplex may fail in any way
-      but three: panic, change a result, or cost much more than the exact solve. So it stops at the first
-      number beyond the range of a float, and its basis is dropped; it has a limit of pivots that grows
-      with the program; and after a degenerate step it reads all columns, because partial pricing had
-      made it cycle up to that limit. Rejected: scaling rows and columns first (it moves the limit of
-      the range and does not remove it), and a limit of time (the pivots would depend on the machine).
-    - **Differences come before rounding.** A correlation depends on differences only, so weighted
-      degrees are summed and subtracted as integers and values are taken relative to the first one.
-      Rejected: rational arithmetic for all of it (the root is rounded anyway) and compensated sums (the
-      digits were lost before the summation). Likewise `modularity` multiplies shares of at most 1 and
-      the resolution last. Louvain does so too, in the order in which it had added up its gains, so
-      that the default resolution gives the same communities as before.
-    - **Random graphs have the distribution that their name promises**, which the tests compare with the
-      exact one on small graphs. `powerlaw_cluster_graph` draws by degree and joins distinct nodes.
-      `random_regular_graph` pairs edge ends as before, then switches random pairs of edges, four times
-      for each edge: the uniform distribution is the only one that this leaves as it is, and on all
-      graphs of up to 8 nodes the distance from it is then below one in a million. Dense graphs are
-      complements of sparse ones. Rejected: the complement alone (among the 4-regular graphs on 7 nodes
-      it is further from uniform than the pairing), and pairing until no edge has to be paired again
-      (uniform, but it succeeds once in `exp((d^2 - 1) / 4)` times). Both functions give other graphs
-      for a seed than before.
-    - **Isomorphism does nothing twice.** Colors are refined class by class instead of in rounds, the
-      matching order comes from a heap, and a node starts at the first candidate that its predecessor of
-      the same kind did not have to skip. The first match of a star or a path takes nearly linear time;
-      the mappings and their order are the same as before.
-    - **Sizes are checked before the work**, for operators as for generators, and layouts return finite
-      coordinates or an error, whatever the graph.
+79. **SPARQL updates write what differs, and answers follow the Recommendation to the letter (0.5,
+    #315–#327, #340, #341, #344, #348, #358, #366, #371, #432, #433).** A review found 22 places where
+    answers or updates departed from the text of SPARQL 1.1 or from the promises of our own page. These
+    are the choices behind the fixes.
+    - **An update writes the quads that differ (#341).** An operation comes down to a set of quads to
+      delete and one to insert. A ground quad without an annotation is one parallel edge. For the
+      others the update reads the part of the workspace that the mapping derives them from: the
+      components of their blank nodes and the reifiers of their triples. It labels and folds that part
+      with the code that loading uses, and writes the parallel edges that differ. The former path
+      loaded the whole dataset again, which lost what RDF does not see and cost as much as the first
+      load.
+    - **Labels stay those of loading the result.** Equal content has equal snapshots only if a blank
+      node gets its label from its component, however it came about, so an update renames the blank
+      nodes of the components it changes. If copies of a structure go, the last copies take over their
+      numbers. Rejected: labels that stay once given. That would be simpler, but a workspace would then
+      differ from its own serialization, and diffs and merges between the two would show every blank
+      node.
+    - **What RDF does not see pins the labels.** Weights, attributes, nodes without triples and edges
+      that are no triples stay where they are, and no document describes a component that has some. Its
+      blank nodes keep their labels, and new ones connected to them are labelled as if those were
+      constants. Rejected: moving the attributes to a node with a new label (whoever holds the node ID
+      would lose it), and refusing such workspaces as `rdf::serialize` does. Triples next to the
+      weights and attributes of a property graph are a legitimate use, and what an update has to say
+      about triples does not depend on them. Queries do not refuse them either; a pattern is an error
+      only if it reads something that is no triple.
+    - **The index of hidden blank nodes travels with the state.** No adjacency list leads from a blank
+      node to the triple terms that contain it or to the graph it names. One pass over the node IDs and
+      edge keys finds these places. Persistent B+ trees keep them together with the state they
+      describe, and the next update brings them up to date by what that state and the current one do
+      not share. Only the first update that needs the index costs a pass. Rejected: a pass per update,
+      and an index in every graph from the start (most hold no RDF).
+    - **New blank nodes have labels that no data can have** until the update writes them (they contain
+      a space), so nothing has to be searched for a free one. The results of queries keep valid labels,
+      checked against nodes, triple terms, names of graphs and annotations.
+    - **Nesting is counted, length is not (#432).** At most 128 levels, all constructs together, as in
+      the other languages. What repeats without nesting (sums, groups with thousands of elements) is a
+      list in the tree, not a chain of nodes, so it costs no stack in any phase.
+    - **A solution has an identity (#318).** `BNODE("x")` is one blank node for one solution, whatever
+      expression asks for it, and equal solutions are different ones. A number that filters,
+      assignments and sorting keep and joins renew says which solution a row is.
+    - **`EXISTS` substitutes, also into subqueries (#433).** The values of the solution at hand take
+      the place of the variables in the whole pattern, projected or not, which is the literal reading
+      of section 18.6. Those of `MINUS` inside are constants then, not shared variables.
+    - **Estimates depend on the content only (#320).** The planner used the index of edge keys if an
+      earlier query had built one, and so the order of solutions without `ORDER BY` depended on the
+      past. An estimate now reads the index only where the scan that follows needs it anyway.
+    - **Merges rename only what is shared (#322).** The RDF merge of several `FROM` graphs keeps blank
+      nodes of different graphs apart. Only those that two graphs share get new labels, so that a
+      result still names nodes of the snapshot wherever it can.
+    - **Counts and random numbers belong to the request (#325, #358).** `deleted` and `inserted` are
+      the net effect of each operation, summed. `RAND()`, `UUID()` and `STRUUID()` are one sequence for
+      all operations.
+    - **Oracles.** rdflib shares some of these mistakes, so section 18.4 is transcribed as Python for
+      the multisets of paths, and updates are compared with sets of quads that are loaded afresh. The
+      harness of the W3C suite now compares the variables of a result too (#371).
 80. **Documents and patterns that somebody else wrote (0.5, #343, #345, #360, #361, #367, #368,
     #428–#431).** RDF documents and regular expressions come from strangers. What they contain must
     not end the process or take its memory, and must not be confused with what is there already.
@@ -1451,131 +1413,78 @@ order.
       "all graphs" as the meaning of no selection (`None` is the default graph in the whole API).
       With this, the reason of decision 72 for keeping the cases of the Studio in the default graph
       is gone; the Studio stays as it is, because its story needs no second concept.
-88. **What crosses the Python binding is checked, copied and named.** The native classes kept their
-    contracts, but the Python classes, the results and the options that grew around them in 0.5 each
-    broke some: a caller could change a cached result, a truth value decided whether arguments counted,
-    `save(3, path)` wrote a file, and most integers out of range were no `ChronographError`.
-    - **Lists and dicts belong to whoever asked.** Whatever an object of the library returns is new, so
-      no reader can change what the next one sees. A standing query keeps its result only when nothing
-      in it can be changed; the native code knows that when it converts the rows. The price is a copy
-      per access of a property such as `LinearProgramResult.x`, which the documentation says. Results
-      that are plain data (`QueryResult`, `PageRankResult`) are made per call and never kept.
-    - **One reader for numbers** (`arg.rs`), which names the argument. A number that the native type
-      cannot hold is a `LimitExceededError`, also a negative size: the range belongs to the type, while
-      `InvalidValueError` says that a representable value makes no sense. `True` is no number, as it
-      never was a weight. The reader asks whether an int converts, not which exception PyO3 raised:
-      that depends on the ABI of the build, and the free-threaded one differs.
-    - **Types before effects.** Python methods of the same name do not make a snapshot, so `save` and
-      `to_networkx` ask for the class before they touch a file or import NetworkX. `None` alone means
-      that an optional mapping is absent. Items of an iterable are converted before the next is asked
-      for, because a generator may reuse its buffer.
-    - **Annotations hold at run time**, without importing NetworkX: `nx.Graph` in them is a protocol of
-      what `from_networkx` needs.
-    - **Integers have no limit of digits here.** The interpreter's limit is a setting of the process and
-      stays as it is. Long integers go through `Decimal` or in groups of digits, and a `repr` gives the
-      size of a long number.
-    - **The signatures are the tests.** `tests/python/test_arguments.py` calls everything in the API
-      reference with arguments made from the annotations, and then with wrong ones, so that a new
-      function is covered when its stub is written.
-    - Rejected: read-only containers (a list that raises on `append` is no list, and existing code
-      sorts what it gets); copying `PageRankResult.scores` on every access (a loop over the scores would
-      take quadratic time); raising the interpreter's digit limit during a call (it is global to all
-      threads); accepting whatever has the right methods in `save` (an `int` has `to_bytes`).
-86. **Rounding may blur a result, but not decide it.** The review of the algorithm library found a
-    common cause of seven wrong answers: an algorithm subtracted or compared numbers that rounding had
-    already changed. Weights are `u64`, so those that meet in one sum can differ by nineteen orders of
-    magnitude.
-    - **Comparisons are exact.** Bellman–Ford, Johnson, the assignment problem, and Dijkstra on large
-      whole numbers compare sums of integers that count the lowest bit of any cost, in the narrowest
-      of five widths. Rejected: scaling the costs (it rounds the small ones away) and tolerances
-      (what is noise in one graph is the difference in another).
-    - **Nothing is subtracted that need not be.** The Laplacian's eigenpairs come from an elimination
-      that only adds, multiplies and divides nonnegative numbers, and from one-sided Jacobi rotations,
-      which keep relative accuracy. The resistances, Kemeny's constant and the matrix exponential
-      follow the same rule. On graphs of 100 to 800 nodes the eigenpairs take up to twice as long as with
-      the former solver, and Kemeny's constant, which needs none any more, a fifth of the time or less.
-      Rejected: refining the small eigenpairs of the matrix afterwards, since a light edge next to a
-      heavy one is no longer in the matrix at all.
-    - **Large counts are computed modulo primes.** The number of spanning trees needs as many primes of
-      62 bits as an estimate without subtractions says. Rejected: elimination with big integers, whose
-      entries grow to the size of the result, and a determinant in floats, which cancellation spoils.
-    - **One set of bits.** Exponentials, logarithms, cube roots, sines and cosines are written in
-      operations that IEEE 754 fixes, because one different bit can swap two nodes or change a random
-      choice. For the same reason nodes with equal coordinates in a spectral ordering are found by a
-      bound on the errors: sort first, then sort each run of neighbors within the bound by ID, which
-      no pairwise comparison with a tolerance could do consistently. Rejected: rounding the
-      coordinates (equal ones can lie on both sides of a boundary) and a crate for the functions (the
-      core has no dependencies).
-    - **A repeated eigenvalue has one Fiedler vector**, the projection of the first node. The
-      alternative was to document that the vector is arbitrary, and with it the ordering of every
-      cycle and complete graph.
-    - **Path lengths add up as in Python**: whole numbers exactly, other costs as floats. A correctly
-      rounded sum would differ from NetworkX in the last digit.
-    - **A\* keeps expanding nodes again** when an estimate is not consistent, and the page on the library
-      says what that can cost. Martelli's variant bounds the work, but it overrides estimates that
-      are too large, which callers use on purpose to find a good path sooner.
-91. **The parts of a demo's page tell one story.** The review of the three demos found pages that
-    contradicted themselves: routes of the past beside a counter of the present, a branch that had moved
-    beside the version before, versions that were counted and could not be opened, figures that were
-    zero for some formats only. In each case two parts of the page derived the same thing in two ways.
-    - **Constellation numbers its versions.** A moment stands for the last version of its microsecond, and
-      changes share microseconds. The worker writes down in 11 bytes what made each version, and
-      `as_of` and `parent` lead from there to it. Rejected: a handle for every version (half a million
-      snapshots); a clock with more digits (the model has none to give); the engine's version
-      identifiers (they are opaque, and a history that was cut has others); saying "moments" instead
-      (one version per change is what the page is about).
-    - **A route table that is refreshed every 15 seconds is a function of the version.** It is due at
-      multiples of 15 seconds of the network's time and is computed from scratch, because a table that
-      followed the changes can keep another of two equally fast routes. The log says what it is worth at
-      a version. Routes, counter, globe and timeline read that one table. Rejected: a recording of
-      what was on display (nothing for the time before the mode was chosen) and exact routes with the
-      counter hidden (the comparison is what the mode is for).
-    - **The Ontology Studio records a commit whole or not at all.** All indexes follow first; then
-      history, branch and indexes change in one step. A watched query that cannot follow ends there with
-      its reason, and the commit stands: the data are as asked for, and only the query fails on them.
-      Rejected: taking the commit back (nobody asked for that) and keeping a query that is behind (its
-      rows would look current).
-    - **What is made for the display has an owner.** The studio, not the page, holds the answer on display
-      and lets go of it; what a computation needs only for itself is released on every way out. The test
-      lets each call to the engine fail once and counts what is left.
-    - **Values look like what they are.** Literals have quotes and their language, direction or datatype,
-      numbers all their digits, and a switch shows an answer exactly. Rejected: exact terms everywhere
-      (nobody reads tables of IRIs).
-    - **The keyboard keeps its place.** A long list is one stop for Tab. A view is drawn anew after an
-      action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
-      tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
-      updating views in place (much more code for the same effect) and pages of their own for phones.
-90. **A rejected request leaves no trace, and a form can name every value.** The review of the
-    WebAssembly build and of the Playground found one weakness in many places: something was lost or
-    changed on the way, without a word.
-    - **Rejected requests are taken back, not checked in advance.** A branch interns node IDs and takes
-      version numbers from its lineage. Both outlived a failure, and they matter: budgets follow the
-      number of known IDs, so a later update chose another path. A session owns every object of its
-      lineages, so a savepoint per request can note the length of the table and the next number, in
-      constant time, and return to them once everything that the request made is dropped. Rejected:
-      validating first (a long edit list, a statement or a stream fails late by nature, and each new
-      operation would have to know the rule), and a private table for every branch (each lookup in the
-      core would pay for it).
-    - **A NaN keeps its bits** in a `Float64` object, the wrapper's form for what a JavaScript number
-      cannot hold. Rejected: one NaN for all (the snapshot format and the digests of Python and Rust
-      tell them apart, so a change set would not replay).
-    - **`typed` is an option of the request.** The engine tells `1.0` from `1`, JavaScript does not.
-      Results stay plain numbers, with which programs compute; whoever sends attributes back or shows
-      their type asks for it. Rejected: typed results for all (every caller would have to unwrap them).
-    - **One notation for IDs and keys.** A field takes the text as it stands, spaces included, and a
-      text that starts with a quote as a JSON string. So every string can be entered, also the empty
-      one and one with a line break, and the page shows it in the form in which it can be entered.
-      Rejected: trimming (it names another node), and quotes around everything (nobody should need JSON
-      for `Tokyo`).
-    - **The last request wins.** A file that is still being read yields to the next request, and to work
-      on the current graph. Rejected: locking the page meanwhile, and asking whether to replace it.
-    - **The graph is one stop of the Tab key**, a list box in which the arrow keys, Home, End and the
-      first letters of an ID go from node to node. Two lists beside it name a node or an edge as well,
-      also on a touch screen, which has no Shift key. Rejected: a stop for every node (hundreds of
-      them before the next control).
-    - **A multigraph is drawn as the algorithms see it**, one edge per pair with the smallest weight and
-      the number of edges behind it; the edges themselves are in the forms and the inspector. Rejected:
-      a curve for each (results refer to pairs, so there would be nothing to mark).
+82. **Datalog: results that do not depend on the way to a version, and limits instead of a crash**
+    (review of 59c0f32: #328, #329, #336, #337, #342, #355, #359, #364, #434, #435). Corrects and
+    extends decision 65.
+    - **A sum is a wrapped 128-bit integer and the number of times it wrapped.** Checked addition gave
+      up at the first overflow on the way, and the order of the additions follows from the history of
+      the index, so an updated index and a fresh one could disagree. Now only the total has to fit, in
+      constant space. Rejected: adding in the order of values (a sort per group, and a total that fits
+      can still overflow on the way) and big integers (the same answers, with allocations).
+    - **A string test is true, false or neither.** Without two strings it is neither, and the literal
+      fails with or without a negation, as documented for every expression without a value. Otherwise a
+      rule that excludes records by their text admits those whose conversion failed.
+    - **Depth is limited, length is not.** At most 128 levels of parentheses, calls and signs, counted in
+      one place of the parser: the common limit of the languages. A chain of operators is one node, and
+      the filters of a body run in a loop. Its atoms, negated atoms and aggregates are limited to 128
+      too, because each has a join plan of its own over the whole body, and a join recurses once per atom.
+    - **The conservative policy looks for deleted facts, not for edits.** A `label` that the `labels` still
+      provide, or an edge without attributes under a program that reads `eattr`, deletes nothing. The
+      check stays commit by commit: a fact that a later commit brings back was deleted.
+    - **How much changed is counted before deciding how to update.** It is a property of the two versions,
+      so an update that rebuilds, at once or over its budget, reports the same number as one that does
+      not. SHACL and standing queries follow the same rule.
+    - **The dictionary counts the uses of its values and gives free IDs out again**, so an index is as
+      large as its facts, however long the stream it follows. An update reads two versions under one
+      dictionary; an ID that is free in the version it starts from occurs in none of that version's
+      facts, so reuse is safe. Rejected: rebuilding a dictionary that is mostly dead (now and then an
+      update as expensive as a build) and IDs that only grow (the vector and the 32-bit IDs run out).
+    - **Explanations are numbered after the search**, so that every step comes before all of its premises,
+      as documented, and the list read backwards is a proof. Rejected: documenting the exception.
+    - **Integral floats keep their type in JavaScript** where values are sent back: a fact to test or to
+      explain, rows that a feed applies to. The results of `query` stay plain numbers.
+    - **`quad(S, P, O, G)` is a relation of its own.** `triple` keeps the whole key, on which the
+      reasoner's rules rely. `""` is the default graph, since no graph has an empty name. `quad` is not
+      reserved, because programs that have nothing to do with RDF may use the name for their own facts.
+83. **The query language keeps its promises on every graph (0.5, #330–#332, #346, #347, #351–#354, #365,
+    #369, #438).** A second review found statements whose outcome depended on what the graph held, on the
+    order of rows or on the length of their text, although the page said otherwise.
+    - **Nesting is counted in one place, and nothing else recurses.** 128 levels, as in the other
+      languages; the 129th is a syntax error at its position. Operators of one precedence are one node of
+      the tree, however many there are, chains within chains wait in a list, and the matcher and the
+      pipeline of clauses keep stacks of their own, so conditions and scripts that a program writes have
+      no limit. The worst combination of constructs at 128 levels takes 565 KiB of the 1 MiB that Windows
+      and WebAssembly give. The matcher of standing queries still recurses, once per step: beyond 128
+      steps they are recomputed.
+    - **What is wrong with the text is an error before the data is read**: aggregates where there are no
+      groups, `type` in a property map, something that `DELETE` can never delete, on an empty graph too.
+      Type errors still wait for a row.
+    - **An aggregate reads the rows of its group, everything else in `ORDER BY` the columns.** `query` and
+      the standing queries had disagreed about `RETURN m AS n, count(*) ORDER BY sum(n.v)`; the rows are
+      what an aggregate goes through in the items, too.
+    - **A relationship is its two ends and the time.** The graph has no IDs for relationships, so a deleted
+      one and the one created after it between the same nodes looked alike. The working copy numbers its
+      deletions, and a row knows how many there were when it was bound.
+    - **The weight is no attribute, also where that is inconvenient.** `MERGE` compares it, because it
+      writes it, and copies between relationships leave it alone. `r.weight` and `MATCH ()-[{weight: 3}]->()`
+      still read an attribute of that name: making them read the weight would change queries on graphs
+      that have one.
+    - **Replacing the properties of an element assigns all of them**, those that the map leaves out to
+      null. Two rows with different maps therefore always conflict, and never add up to a third one.
+    - **`DELETE` takes lists**, which openCypher does not. The page had promised it, and the trail of a
+      variable-length relationship is a list.
+    - **`avg` is exact and rounded once**, with the integers and fractions of the linear programs, and
+      strings become integers digit by digit. Scaling the values first would only have avoided the
+      overflow, and the result would still depend on their order.
+    - **A scenario of the TCK that expects an error passes with that error, in its phase.** Any error had
+      been enough, so an unknown function hid what the scenario was about. 535 of 637 scenarios pass
+      instead of 540, and the runner proves on itself that a wrong error fails.
+    - **Two interpreters.** The one that checks random statements shares no code with the engine and
+      now has `FOREACH`, `WITH`, `MERGE` of relationships and copies between elements; each of the errors
+      above that it can express makes it fail.
+    - Rejected: a thread with a large stack for deep statements (WebAssembly has none), a limit on the
+      length of statements (it refuses harmless ones), and refusing lists in `DELETE` (the documentation
+      was the better behaviour).
 84. **Nothing of a failed operation stays, and work follows the change (0.5 review of the core
     engine).** Most of its fifteen findings had one pattern: an operation did, kept or reported more
     than its own change explains, because of what a failed attempt, another branch or an older
@@ -1622,45 +1531,6 @@ order.
     - **No public persistent map for extensions (#291).** The example histogram copies one entry per
       distinct degree when a degree changes. The guide says so, and how to split a larger state. A
       public map would be an interface to keep for good, for one example of at most `2√m + 1` entries.
-83. **The query language keeps its promises on every graph (0.5, #330–#332, #346, #347, #351–#354, #365,
-    #369, #438).** A second review found statements whose outcome depended on what the graph held, on the
-    order of rows or on the length of their text, although the page said otherwise.
-    - **Nesting is counted in one place, and nothing else recurses.** 128 levels, as in the other
-      languages; the 129th is a syntax error at its position. Operators of one precedence are one node of
-      the tree, however many there are, chains within chains wait in a list, and the matcher and the
-      pipeline of clauses keep stacks of their own, so conditions and scripts that a program writes have
-      no limit. The worst combination of constructs at 128 levels takes 565 KiB of the 1 MiB that Windows
-      and WebAssembly give. The matcher of standing queries still recurses, once per step: beyond 128
-      steps they are recomputed.
-    - **What is wrong with the text is an error before the data is read**: aggregates where there are no
-      groups, `type` in a property map, something that `DELETE` can never delete, on an empty graph too.
-      Type errors still wait for a row.
-    - **An aggregate reads the rows of its group, everything else in `ORDER BY` the columns.** `query` and
-      the standing queries had disagreed about `RETURN m AS n, count(*) ORDER BY sum(n.v)`; the rows are
-      what an aggregate goes through in the items, too.
-    - **A relationship is its two ends and the time.** The graph has no IDs for relationships, so a deleted
-      one and the one created after it between the same nodes looked alike. The working copy numbers its
-      deletions, and a row knows how many there were when it was bound.
-    - **The weight is no attribute, also where that is inconvenient.** `MERGE` compares it, because it
-      writes it, and copies between relationships leave it alone. `r.weight` and `MATCH ()-[{weight: 3}]->()`
-      still read an attribute of that name: making them read the weight would change queries on graphs
-      that have one.
-    - **Replacing the properties of an element assigns all of them**, those that the map leaves out to
-      null. Two rows with different maps therefore always conflict, and never add up to a third one.
-    - **`DELETE` takes lists**, which openCypher does not. The page had promised it, and the trail of a
-      variable-length relationship is a list.
-    - **`avg` is exact and rounded once**, with the integers and fractions of the linear programs, and
-      strings become integers digit by digit. Scaling the values first would only have avoided the
-      overflow, and the result would still depend on their order.
-    - **A scenario of the TCK that expects an error passes with that error, in its phase.** Any error had
-      been enough, so an unknown function hid what the scenario was about. 535 of 637 scenarios pass
-      instead of 540, and the runner proves on itself that a wrong error fails.
-    - **Two interpreters.** The one that checks random statements shares no code with the engine and
-      now has `FOREACH`, `WITH`, `MERGE` of relationships and copies between elements; each of the errors
-      above that it can express makes it fail.
-    - Rejected: a thread with a large stack for deep statements (WebAssembly has none), a limit on the
-      length of statements (it refuses harmless ones), and refusing lists in `DELETE` (the documentation
-      was the better behaviour).
 85. **Repositories: commits are compared by ID, peers are not waited for, and a collection asks nobody
     for a lock (issues #275, #290, #293, #296, #426, #427, #442, #443, #446, #447, #448).** A review
     found writes that undid what others had written, clients that a server could keep busy forever,
@@ -1708,61 +1578,270 @@ order.
       collecting by itself after some writes (deleting is a decision). Rejected for names: folding
       their case (it changes what existing repositories mean), and refusing only where the file system
       ignores case (a repository from Linux could not be cloned on Windows).
-79. **SPARQL updates write what differs, and answers follow the Recommendation to the letter (0.5,
-    #315–#327, #340, #341, #344, #348, #358, #366, #371, #432, #433).** A review found 22 places where
-    answers or updates departed from the text of SPARQL 1.1 or from the promises of our own page. These
-    are the choices behind the fixes.
-    - **An update writes the quads that differ (#341).** An operation comes down to a set of quads to
-      delete and one to insert. A ground quad without an annotation is one parallel edge. For the
-      others the update reads the part of the workspace that the mapping derives them from: the
-      components of their blank nodes and the reifiers of their triples. It labels and folds that part
-      with the code that loading uses, and writes the parallel edges that differ. The former path
-      loaded the whole dataset again, which lost what RDF does not see and cost as much as the first
-      load.
-    - **Labels stay those of loading the result.** Equal content has equal snapshots only if a blank
-      node gets its label from its component, however it came about, so an update renames the blank
-      nodes of the components it changes. If copies of a structure go, the last copies take over their
-      numbers. Rejected: labels that stay once given. That would be simpler, but a workspace would then
-      differ from its own serialization, and diffs and merges between the two would show every blank
-      node.
-    - **What RDF does not see pins the labels.** Weights, attributes, nodes without triples and edges
-      that are no triples stay where they are, and no document describes a component that has some. Its
-      blank nodes keep their labels, and new ones connected to them are labelled as if those were
-      constants. Rejected: moving the attributes to a node with a new label (whoever holds the node ID
-      would lose it), and refusing such workspaces as `rdf::serialize` does. Triples next to the
-      weights and attributes of a property graph are a legitimate use, and what an update has to say
-      about triples does not depend on them. Queries do not refuse them either; a pattern is an error
-      only if it reads something that is no triple.
-    - **The index of hidden blank nodes travels with the state.** No adjacency list leads from a blank
-      node to the triple terms that contain it or to the graph it names. One pass over the node IDs and
-      edge keys finds these places. Persistent B+ trees keep them together with the state they
-      describe, and the next update brings them up to date by what that state and the current one do
-      not share. Only the first update that needs the index costs a pass. Rejected: a pass per update,
-      and an index in every graph from the start (most hold no RDF).
-    - **New blank nodes have labels that no data can have** until the update writes them (they contain
-      a space), so nothing has to be searched for a free one. The results of queries keep valid labels,
-      checked against nodes, triple terms, names of graphs and annotations.
-    - **Nesting is counted, length is not (#432).** At most 128 levels, all constructs together, as in
-      the other languages. What repeats without nesting (sums, groups with thousands of elements) is a
-      list in the tree, not a chain of nodes, so it costs no stack in any phase.
-    - **A solution has an identity (#318).** `BNODE("x")` is one blank node for one solution, whatever
-      expression asks for it, and equal solutions are different ones. A number that filters,
-      assignments and sorting keep and joins renew says which solution a row is.
-    - **`EXISTS` substitutes, also into subqueries (#433).** The values of the solution at hand take
-      the place of the variables in the whole pattern, projected or not, which is the literal reading
-      of section 18.6. Those of `MINUS` inside are constants then, not shared variables.
-    - **Estimates depend on the content only (#320).** The planner used the index of edge keys if an
-      earlier query had built one, and so the order of solutions without `ORDER BY` depended on the
-      past. An estimate now reads the index only where the scan that follows needs it anyway.
-    - **Merges rename only what is shared (#322).** The RDF merge of several `FROM` graphs keeps blank
-      nodes of different graphs apart. Only those that two graphs share get new labels, so that a
-      result still names nodes of the snapshot wherever it can.
-    - **Counts and random numbers belong to the request (#325, #358).** `deleted` and `inserted` are
-      the net effect of each operation, summed. `RAND()`, `UUID()` and `STRUUID()` are one sequence for
-      all operations.
-    - **Oracles.** rdflib shares some of these mistakes, so section 18.4 is transcribed as Python for
-      the multisets of paths, and updates are compared with sets of quads that are loaded afresh. The
-      harness of the W3C suite now compares the variables of a result too (#371).
+86. **Rounding may blur a result, but not decide it.** The review of the algorithm library found a
+    common cause of seven wrong answers: an algorithm subtracted or compared numbers that rounding had
+    already changed. Weights are `u64`, so those that meet in one sum can differ by nineteen orders of
+    magnitude.
+    - **Comparisons are exact.** Bellman–Ford, Johnson, the assignment problem, and Dijkstra on large
+      whole numbers compare sums of integers that count the lowest bit of any cost, in the narrowest
+      of five widths. Rejected: scaling the costs (it rounds the small ones away) and tolerances
+      (what is noise in one graph is the difference in another).
+    - **Nothing is subtracted that need not be.** The Laplacian's eigenpairs come from an elimination
+      that only adds, multiplies and divides nonnegative numbers, and from one-sided Jacobi rotations,
+      which keep relative accuracy. The resistances, Kemeny's constant and the matrix exponential
+      follow the same rule. On graphs of 100 to 800 nodes the eigenpairs take up to twice as long as with
+      the former solver, and Kemeny's constant, which needs none any more, a fifth of the time or less.
+      Rejected: refining the small eigenpairs of the matrix afterwards, since a light edge next to a
+      heavy one is no longer in the matrix at all.
+    - **Large counts are computed modulo primes.** The number of spanning trees needs as many primes of
+      62 bits as an estimate without subtractions says. Rejected: elimination with big integers, whose
+      entries grow to the size of the result, and a determinant in floats, which cancellation spoils.
+    - **One set of bits.** Exponentials, logarithms, cube roots, sines and cosines are written in
+      operations that IEEE 754 fixes, because one different bit can swap two nodes or change a random
+      choice. For the same reason nodes with equal coordinates in a spectral ordering are found by a
+      bound on the errors: sort first, then sort each run of neighbors within the bound by ID, which
+      no pairwise comparison with a tolerance could do consistently. Rejected: rounding the
+      coordinates (equal ones can lie on both sides of a boundary) and a crate for the functions (the
+      core has no dependencies).
+    - **A repeated eigenvalue has one Fiedler vector**, the projection of the first node. The
+      alternative was to document that the vector is arbitrary, and with it the ordering of every
+      cycle and complete graph.
+    - **Path lengths add up as in Python**: whole numbers exactly, other costs as floats. A correctly
+      rounded sum would differ from NetworkX in the last digit.
+    - **A\* keeps expanding nodes again** when an estimate is not consistent, and the page on the library
+      says what that can cost. Martelli's variant bounds the work, but it overrides estimates that
+      are too large, which callers use on purpose to find a good path sooner.
+87. **Results hold over the whole range of the inputs that the documentation admits.** A review found
+    linear programs, statistics, random graphs and layouts that were right for ordinary numbers only.
+    Each was repaired at its cause, not at the value that showed it.
+    - **Floating point proposes, exact arithmetic answers.** The guiding simplex may fail in any way
+      but three: panic, change a result, or cost much more than the exact solve. So it stops at the first
+      number beyond the range of a float, and its basis is dropped; it has a limit of pivots that grows
+      with the program; and after a degenerate step it reads all columns, because partial pricing had
+      made it cycle up to that limit. Rejected: scaling rows and columns first (it moves the limit of
+      the range and does not remove it), and a limit of time (the pivots would depend on the machine).
+    - **Differences come before rounding.** A correlation depends on differences only, so weighted
+      degrees are summed and subtracted as integers and values are taken relative to the first one.
+      Rejected: rational arithmetic for all of it (the root is rounded anyway) and compensated sums (the
+      digits were lost before the summation). Likewise `modularity` multiplies shares of at most 1 and
+      the resolution last. Louvain does so too, in the order in which it had added up its gains, so
+      that the default resolution gives the same communities as before.
+    - **Random graphs have the distribution that their name promises**, which the tests compare with the
+      exact one on small graphs. `powerlaw_cluster_graph` draws by degree and joins distinct nodes.
+      `random_regular_graph` pairs edge ends as before, then switches random pairs of edges, four times
+      for each edge: the uniform distribution is the only one that this leaves as it is, and on all
+      graphs of up to 8 nodes the distance from it is then below one in a million. Dense graphs are
+      complements of sparse ones. Rejected: the complement alone (among the 4-regular graphs on 7 nodes
+      it is further from uniform than the pairing), and pairing until no edge has to be paired again
+      (uniform, but it succeeds once in `exp((d^2 - 1) / 4)` times). Both functions give other graphs
+      for a seed than before.
+    - **Isomorphism does nothing twice.** Colors are refined class by class instead of in rounds, the
+      matching order comes from a heap, and a node starts at the first candidate that its predecessor of
+      the same kind did not have to skip. The first match of a star or a path takes nearly linear time;
+      the mappings and their order are the same as before.
+    - **Sizes are checked before the work**, for operators as for generators, and layouts return finite
+      coordinates or an error, whatever the graph.
+88. **What crosses the Python binding is checked, copied and named.** The native classes kept their
+    contracts, but the Python classes, the results and the options that grew around them in 0.5 each
+    broke some: a caller could change a cached result, a truth value decided whether arguments counted,
+    `save(3, path)` wrote a file, and most integers out of range were no `ChronographError`.
+    - **Lists and dicts belong to whoever asked.** Whatever an object of the library returns is new, so
+      no reader can change what the next one sees. A standing query keeps its result only when nothing
+      in it can be changed; the native code knows that when it converts the rows. The price is a copy
+      per access of a property such as `LinearProgramResult.x`, which the documentation says. Results
+      that are plain data (`QueryResult`, `PageRankResult`) are made per call and never kept.
+    - **One reader for numbers** (`arg.rs`), which names the argument. A number that the native type
+      cannot hold is a `LimitExceededError`, also a negative size: the range belongs to the type, while
+      `InvalidValueError` says that a representable value makes no sense. `True` is no number, as it
+      never was a weight. The reader asks whether an int converts, not which exception PyO3 raised:
+      that depends on the ABI of the build, and the free-threaded one differs.
+    - **Types before effects.** Python methods of the same name do not make a snapshot, so `save` and
+      `to_networkx` ask for the class before they touch a file or import NetworkX. `None` alone means
+      that an optional mapping is absent. Items of an iterable are converted before the next is asked
+      for, because a generator may reuse its buffer.
+    - **Annotations hold at run time**, without importing NetworkX: `nx.Graph` in them is a protocol of
+      what `from_networkx` needs.
+    - **Integers have no limit of digits here.** The interpreter's limit is a setting of the process and
+      stays as it is. Long integers go through `Decimal` or in groups of digits, and a `repr` gives the
+      size of a long number.
+    - **The signatures are the tests.** `tests/python/test_arguments.py` calls everything in the API
+      reference with arguments made from the annotations, and then with wrong ones, so that a new
+      function is covered when its stub is written.
+    - Rejected: read-only containers (a list that raises on `append` is no list, and existing code
+      sorts what it gets); copying `PageRankResult.scores` on every access (a loop over the scores would
+      take quadratic time); raising the interpreter's digit limit during a call (it is global to all
+      threads); accepting whatever has the right methods in `save` (an `int` has `to_bytes`).
+89. **A check looks at what it names, and a package stands on its own.** The review of 0.5 found checks
+    that passed without looking (a fingerprint without files, a benchmark that compared a replacement,
+    metadata that was searched for words) and packages that needed the repository around them.
+    - **The fingerprint is a list of inputs, and a test knows the rest.** Names below the checkout and raw
+      bytes decide, so the place, the operating system and the case of names do not. Everything that git
+      tracks would have been simpler, but then writing a result into `STATUS.md` would outdate it, and a
+      source archive has no git. Instead a self-test sorts every tracked file into the inputs or the few
+      that nothing reads. Line endings count: 74 files of the W3C suites have CRLF on purpose.
+    - **The core crate is published as its directory is**, with the vendored suites that its tests read, and
+      the dist profile runs all its tests from the packed archive. Rejected: leaving the conformance tests
+      out of the package (who packages the crate for a distribution could not check it, and other tests read
+      the same data), and a crate of its own for them, which would have to be published or left untested.
+    - **PyPI gets a page of its own.** Relative links are right in the README: they follow a branch or a
+      fork. On a registry they are dead. `python/README.md` is short, has absolute links and names no
+      version. Rejected: absolute links in the README, and rewriting it while building, for which maturin
+      has no step and which would put a page into the package that nobody has read.
+    - **Vendored suites change as a whole.** The refresh takes files only from a clone whose files are
+      those of its commit, prepares the new suite beside the old one and exchanges them by renaming.
+    - **A benchmark writes nothing until everything is measured and compared**, and compares the objects
+      that it timed, before it releases them. Constellation's reference is not the engine: the orbits give
+      the links of any moment, and Dijkstra's algorithm in JavaScript the routes. Comparing every version
+      would take more than a hundred times as long as making them, so the performance page says which are
+      compared.
+    - **`chronograph.typing`** has the types that annotations need, defined once and at run time; the stubs
+      import them. The package does not import it, because the name would hide the standard library's after
+      `from chronograph import *`. Rejected: 25 more names in `chronograph` itself, and names that exist
+      for type checkers only (`typing.get_type_hints` cannot resolve them).
+    - **Where the documentation says which version this is, a check compares it**, and `SECURITY.md` does
+      not say it: the same sentence had been wrong in two releases.
+90. **A rejected request leaves no trace, and a form can name every value.** The review of the
+    WebAssembly build and of the Playground found one weakness in many places: something was lost or
+    changed on the way, without a word.
+    - **Rejected requests are taken back, not checked in advance.** A branch interns node IDs and takes
+      version numbers from its lineage. Both outlived a failure, and they matter: budgets follow the
+      number of known IDs, so a later update chose another path. A session owns every object of its
+      lineages, so a savepoint per request can note the length of the table and the next number, in
+      constant time, and return to them once everything that the request made is dropped. Rejected:
+      validating first (a long edit list, a statement or a stream fails late by nature, and each new
+      operation would have to know the rule), and a private table for every branch (each lookup in the
+      core would pay for it).
+    - **A NaN keeps its bits** in a `Float64` object, the wrapper's form for what a JavaScript number
+      cannot hold. Rejected: one NaN for all (the snapshot format and the digests of Python and Rust
+      tell them apart, so a change set would not replay).
+    - **`typed` is an option of the request.** The engine tells `1.0` from `1`, JavaScript does not.
+      Results stay plain numbers, with which programs compute; whoever sends attributes back or shows
+      their type asks for it. Rejected: typed results for all (every caller would have to unwrap them).
+    - **One notation for IDs and keys.** A field takes the text as it stands, spaces included, and a
+      text that starts with a quote as a JSON string. So every string can be entered, also the empty
+      one and one with a line break, and the page shows it in the form in which it can be entered.
+      Rejected: trimming (it names another node), and quotes around everything (nobody should need JSON
+      for `Tokyo`).
+    - **The last request wins.** A file that is still being read yields to the next request, and to work
+      on the current graph. Rejected: locking the page meanwhile, and asking whether to replace it.
+    - **The graph is one stop of the Tab key**, a list box in which the arrow keys, Home, End and the
+      first letters of an ID go from node to node. Two lists beside it name a node or an edge as well,
+      also on a touch screen, which has no Shift key. Rejected: a stop for every node (hundreds of
+      them before the next control).
+    - **A multigraph is drawn as the algorithms see it**, one edge per pair with the smallest weight and
+      the number of edges behind it; the edges themselves are in the forms and the inspector. Rejected:
+      a curve for each (results refer to pairs, so there would be nothing to mark).
+91. **The parts of a demo's page tell one story.** The review of the three demos found pages that
+    contradicted themselves: routes of the past beside a counter of the present, a branch that had moved
+    beside the version before, versions that were counted and could not be opened, figures that were
+    zero for some formats only. In each case two parts of the page derived the same thing in two ways.
+    - **Constellation numbers its versions.** A moment stands for the last version of its microsecond, and
+      changes share microseconds. The worker writes down in 11 bytes what made each version, and
+      `as_of` and `parent` lead from there to it. Rejected: a handle for every version (half a million
+      snapshots); a clock with more digits (the model has none to give); the engine's version
+      identifiers (they are opaque, and a history that was cut has others); saying "moments" instead
+      (one version per change is what the page is about).
+    - **A route table that is refreshed every 15 seconds is a function of the version.** It is due at
+      multiples of 15 seconds of the network's time and is computed from scratch, because a table that
+      followed the changes can keep another of two equally fast routes. The log says what it is worth at
+      a version. Routes, counter, globe and timeline read that one table. Rejected: a recording of
+      what was on display (nothing for the time before the mode was chosen) and exact routes with the
+      counter hidden (the comparison is what the mode is for).
+    - **The Ontology Studio records a commit whole or not at all.** All indexes follow first; then
+      history, branch and indexes change in one step. A watched query that cannot follow ends there with
+      its reason, and the commit stands: the data are as asked for, and only the query fails on them.
+      Rejected: taking the commit back (nobody asked for that) and keeping a query that is behind (its
+      rows would look current).
+    - **What is made for the display has an owner.** The studio, not the page, holds the answer on display
+      and lets go of it; what a computation needs only for itself is released on every way out. The test
+      lets each call to the engine fail once and counts what is left.
+    - **Values look like what they are.** Literals have quotes and their language, direction or datatype,
+      numbers all their digits, and a switch shows an answer exactly. Rejected: exact terms everywhere
+      (nobody reads tables of IRIs).
+    - **The keyboard keeps its place.** A long list is one stop for Tab. A view is drawn anew after an
+      action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
+      tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
+      updating views in place (much more code for the same effect) and pages of their own for phones.
+92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
+    the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
+    cannot fail, would have needed a parameter and an error path for it.
+    - **The stack is unwound.** The loops of the library call `cancel::poll`. When the call has to stop, that
+      unwinds with a private payload up to `cancel::run`, like the queries of rust-analyzer. So no
+      signature changes, a function that cannot fail still cannot, and a partial result has no way out.
+      There is no panic message, and a `catch_unwind` in between only delays the end until the next poll.
+    - **A poll has to cost next to nothing.** A thread-local variable is slow to reach on some platforms
+      (25 ns on Windows with GNU tools), so a counter of the whole process says whether any call runs under
+      a token, and a loop counts its polls in a variable of its own. A look at the token comes after up to
+      1,024 of them, and sooner when the last ones were more than 4 ms apart: steps can become a thousand
+      times longer within one computation. The counting makes the library 2 to 3 % slower; two innermost
+      loops that polled through the thread-local variable were 8 and 10 % slower.
+    - **What was collected is released elsewhere.** A query that has made a hundred million rows needs
+      a second and more to release them, which counts for whoever waits for its end. The unwinding hands
+      the large collections to a thread of their own. (In the usual case the call releases them itself, so
+      that its memory is free when it returns.)
+    - **Whatever is half-written is thrown away or finished.** `Graph::transaction` restores the
+      workspace and takes back its new IDs in a destructor, not only for errors. Batches are made
+      on a draft or run without looking at the token. What a version computes once and keeps is a cell
+      that the next one fills if the first one was stopped. Nobody polls with a lock in hand: the
+      question to the program around may need the interpreter, which another thread can hold while it
+      waits for that lock. Tests stop a statement, an index update, a pull and other operations at every
+      single poll, one after the other, and compare what is left with an operation that was not
+      stopped.
+    - **Edits and commits finish, and statements are undone.** An edit has nothing to compute that is
+      worth giving up, so it only looks before it begins, which ends a loop of edits. (Importers are
+      stopped in the middle of a batch: nobody else has the workspace that they fill.) A statement can
+      compute for hours, and has the transaction that errors need anyway. Operations of a repository can
+      wait for a slow server or a lock, so they stop as well, but only between files: whatever a broken
+      connection can leave behind is allowed, and nothing else.
+    - **Python looks for signals itself.** The main thread attaches to the interpreter every 50 ms of a
+      computation and lets it run the handlers. What they raise stops the call and is raised by it. No
+      thread watches from outside, and calls in other threads never attach.
+    - **A block belongs to a context, and ends for everybody.** The innermost `cancellation` is in a
+      context variable, so asyncio tasks do not get in each other's way and `asyncio.to_thread` just
+      works. A task can outlive the block that it was started in and keeps its context, but a block that
+      has been left does not count any more. Neither does its time: nobody waits for that result.
+    - **The workspace of a Python `Graph` moves to the call that uses it.** The lock is held for moments
+      only, so a second thread can be interrupted while it waits, and a signal handler that needs the same
+      graph gets an error instead of waiting for itself.
+    - Rejected: a `cancel` parameter for every function; a result with what was computed so far (an
+      approximation has functions of its own, with stated errors); a helper process for each call (it would
+      copy the graph); a deadline in the options of single functions (Datalog, SPARQL and others have limits
+      of work instead, which do not depend on the speed of the machine); `extern "C-unwind"` handlers that
+      leave a call from inside of a signal.
+93. **Every index says what changed (issues #449, #452, #460).** `Paths.diff` and
+    `StandingQuery.changes` compared two versions of an index in time that follows the change. The other
+    indexes made their callers read two whole results.
+    - **The same two shapes everywhere.** An index with an answer per node (or edge) has `diff`: `{node:
+      (old, new)}` for the nodes of both versions. One that holds sets has `changes`: what was added and
+      removed. Both take any two versions of a lineage in any order, because the persistent structures
+      of siblings share blocks as well as those of a version and its child, and both refuse indexes
+      that answer different questions (`IndexMismatchError`).
+    - **A component is named by its smallest ID.** Component indexes have no answer per node of their
+      own, so `diff` needed a name for a component that depends on the version alone. The root of the
+      union-find keeps it in the field that held the root itself, without more memory. Rejected: the
+      changed components as lists of nodes (one node that joins would list the largest component
+      twice), and lists of children in the union-find, which would find the renamed nodes without
+      reading a component but double the index.
+    - **No `diff` for PageRank.** Its scores are approximations, and every update moves nearly all of
+      them by less than the error bound; the difference would say nothing.
+    - **Feeds come from the trees, not from a log.** Datalog, SHACL and the reasoner compare the
+      persistent trees of their two versions and skip the nodes that both have. A standing query
+      records the rows of its last update instead, which costs memory in every version and knows only
+      the step from a version to its child. Datalog numbers values per version, and a number whose value
+      is gone goes to the next new value, so facts compare by value and not by number.
+    - **The questions are compared, not the objects.** Two validators have the same shapes when their
+      compiled shapes are equal, not only when they share one `Shapes`: a process that loads the shapes
+      again can compare with a validator that it made before.
+    - **A validator reads a reasoner's relation, not a materialized snapshot.** `materialize` makes a
+      child on a side branch, so a validator of the closures could not follow the versions (decision
+      72). The entailed triples have the column orders that validation needs, because the rules for
+      subclasses join in them, so a second way to read triples was all that validation needed; the
+      difference of the relation is the change that starts an update. Class membership is one lookup
+      there: the closure has the types of the superclasses. So a change of the class hierarchy is a set
+      of changed types, and the rebuild that asserted triples need after it falls away. Rejected: a
+      snapshot of the closure per version in a lineage of its own (it writes the entailments twice and
+      needs the same difference to be made), and class membership through the reasoner's class-level
+      relations (they answer for classes, not for paths).
 94. **Tables and rdflib graphs are read as they are (#444).** A data frame had to become a list of
     tuples, and an rdflib graph a document, before there was a snapshot. Both detours cost more than the
     import, and nothing led from a snapshot to a table.
@@ -1802,40 +1881,134 @@ order.
       up the ends and the edge again for each of them. A batch is now ordered by edge with the radix sort
       that finds repeated edges, instead of a hash set and a map of lists, and every importer is
       faster. Rejected: a second path for tables only (two sets of rules for one result).
-93. **Every index says what changed (issues #449, #452, #460).** `Paths.diff` and
-    `StandingQuery.changes` compared two versions of an index in time that follows the change. The other
-    indexes made their callers read two whole results.
-    - **The same two shapes everywhere.** An index with an answer per node (or edge) has `diff`: `{node:
-      (old, new)}` for the nodes of both versions. One that holds sets has `changes`: what was added and
-      removed. Both take any two versions of a lineage in any order, because the persistent structures
-      of siblings share blocks as well as those of a version and its child, and both refuse indexes
-      that answer different questions (`IndexMismatchError`).
-    - **A component is named by its smallest ID.** Component indexes have no answer per node of their
-      own, so `diff` needed a name for a component that depends on the version alone. The root of the
-      union-find keeps it in the field that held the root itself, without more memory. Rejected: the
-      changed components as lists of nodes (one node that joins would list the largest component
-      twice), and lists of children in the union-find, which would find the renamed nodes without
-      reading a component but double the index.
-    - **No `diff` for PageRank.** Its scores are approximations, and every update moves nearly all of
-      them by less than the error bound; the difference would say nothing.
-    - **Feeds come from the trees, not from a log.** Datalog, SHACL and the reasoner compare the
-      persistent trees of their two versions and skip the nodes that both have. A standing query
-      records the rows of its last update instead, which costs memory in every version and knows only
-      the step from a version to its child. Datalog numbers values per version, and a number whose value
-      is gone goes to the next new value, so facts compare by value and not by number.
-    - **The questions are compared, not the objects.** Two validators have the same shapes when their
-      compiled shapes are equal, not only when they share one `Shapes`: a process that loads the shapes
-      again can compare with a validator that it made before.
-    - **A validator reads a reasoner's relation, not a materialized snapshot.** `materialize` makes a
-      child on a side branch, so a validator of the closures could not follow the versions (decision
-      72). The entailed triples have the column orders that validation needs, because the rules for
-      subclasses join in them, so a second way to read triples was all that validation needed; the
-      difference of the relation is the change that starts an update. Class membership is one lookup
-      there: the closure has the types of the superclasses. So a change of the class hierarchy is a set
-      of changed types, and the rebuild that asserted triples need after it falls away. Rejected: a
-      snapshot of the closure per version in a lineage of its own (it writes the entailments twice and
-      needs the same difference to be made), and class membership through the reasoner's class-level
-      relations (they answer for classes, not for paths).
+95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269, #544, #554).** The
+    RDF 1.2 terms were there, in the data and in results. What was missing is the part of SPARQL 1.2 that
+    asks for them. And the engine computed all solutions of a pattern for `LIMIT 10`, `ASK` and `EXISTS`.
+    - **A hidden variable for every triple term.** `?r rdf:reifies <<( ?s ?p ?o )>>` is the triple pattern
+      `?r rdf:reifies ?t` and a step that relates `?t` to its parts. The step takes a term apart or puts
+      one together, whichever side is known, so the planner runs it as soon as one side is, and never
+      before. The node ID of a triple term contains those of its parts, so neither direction needs an
+      index. The parser writes reified triples and annotations out as triple patterns, and the rest of the
+      engine knows one form only. Rejected: matching the parts while the triples are read (every kind of
+      scan would need it, and paths and unions as well).
+    - **A term is looked up before it is made.** Joining `?x :p ?y` with `?r rdf:reifies <<( ?x :p ?y )>>`
+      makes a term for every `:p` triple, and most have no reifier. For the object of a triple pattern the
+      nodes and the annotations tell whether the data has it, and the others are not kept. A term inside
+      another one is always made: no triple needs to have it.
+    - **The working draft, but not where it changes SPARQL 1.1.** The drafts of 22 December 2026 are the
+      specification of everything new. Where they give an old query another answer (conditions that are
+      strings with a language or ill-typed literals, and the definition of `EXISTS`), the Recommendation
+      decides: working queries would fail otherwise, and a draft can change again. The harness of the W3C
+      suite pins the one test that this concerns.
+    - **Texts of SPARQL 1.1 keep their meaning.** `<<` is a new token, but `?x <<http://ex/f>(1)` is a
+      comparison. Where an operator can stand, the tokenizer reads `<` and the start of an IRI.
+    - **No term that nothing can hold.** RDF documents nest triple terms 64 levels deep. A template or an
+      expression that makes a deeper one ends the query with a `LimitExceededError`. An error of the
+      expression alone would leave a variable unbound and hide it.
+    - **Deleting needs a name.** `DELETE { ?s ?p ?o {| :source ?x |} }` stands for a reifier that is a new
+      blank node, which matches nothing. The grammar forbids it, and the message says what to write
+      instead.
+    - **Oracles.** The W3C suite of the draft, a search that tries every triple for every pattern, and
+      rdflib on a copy of the data in which each triple term is an IRI described with RDF 1.1. The search
+      found a mistake that the suite does not: a triple term inside another one had to be the object of a
+      triple as well.
+    - **Operators are cursors (#269).** Each one gives its next solutions when the one above asks, and no
+      more than it asks for, so whoever stops asking stops everything below. A step that goes through its
+      input in order, and gives what one solution leads to before what the next one leads to, gives the
+      same list as the step that reads and writes whole tables, so the order of solutions, which decision 70
+      promises, is what it was. Digests of 2,000 ordered results that the former evaluator computed are part
+      of the tests. A basic graph pattern is matched depth first in one row that its atoms fill and clear,
+      where every atom wrote a table of rows before. Most complete evaluations became faster by that
+      ([measurements](performance.md#sparql-05)).
+    - **As many at a time as are asked for.** One call per solution through every operator made complete
+      evaluations slower. A filter, a projection and `DISTINCT` ask below for as many solutions as they
+      still have to give, because one solution there makes one here at most, and a step of a group asks for
+      one. The number of quads that a query reads is therefore the same as with one call per solution, and
+      tests pin it for 28 queries.
+    - **Paths and parallel edges as well (#544, #554).** The operators of a path gave their ends as whole
+      lists, so `LIMIT 1` of `:a (:p+)? ?x` followed the closure, and the first of the parallel edges between
+      two nodes came after a look at all of them. A later edge that is no triple made such a query fail.
+      Every operator of a path is a cursor now, and making one reads nothing. A sequence follows a node as
+      soon as its step before has come to it, and each node once, which gives the order of the lists. If both
+      ends are given, the last step looks for the triples between its two nodes only. Parallel edges are read
+      up to 32 at a time, then up to 256. An edge that is no triple ends such a group, and is an error when
+      somebody asks for the next one. The test is a model that hands over edge by edge until it is told to
+      stop, so it knows which edges an answer needs. Rejected: one parallel edge at a time, because finding
+      the place again costs more than reading some edges ahead.
+    - **Joins decide from the first left solution.** Whether a pattern is matched for each left solution
+      or once depends on whether the first one binds a variable of it, as before. The right side of other
+      joins is read as the first left solution goes through it, then kept with an index over the variables
+      that every left solution has bound so far. A left solution that lacks one of them makes the index
+      anew without it, which can happen once per variable. The former index was over the variables that
+      all left solutions bind, but that takes all of them to know. (Decision 103 has another index.)
+    - **Functions with a state see the order of the tables.** `RAND`, `UUID`, `STRUUID` and `BNODE` give
+      values by the order of the calls. An operator that holds one still reads everything before it goes on.
+      Rejected: calling them as solutions come, which would change the results of queries that have nothing
+      to stop for.
+    - **An error is one of what is read.** Data that is no RDF and `max_solutions` count where the
+      evaluation gets. An unsupported `SERVICE` is an error from the start: whether the evaluation gets to it
+      would depend on the data.
+    - Rejected: passing the number of wanted solutions down to operators that still make tables (it helps
+      a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
+      blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
+      solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+96. **Exact programs at the speed of floating point, solved again from a basis (#459, #269).** Decision
+    67 left a plain simplex behind, which took minutes for a concurrent flow on a 30 × 30 grid, and a
+    solver that knew nothing of the program before.
+    - **A basis is a hint without numbers (#459).** It holds one state per variable and constraint, so
+      it fits a program with other costs, bounds and right-hand sides, can be stored and compared, and
+      cannot make an answer wrong: the certificate is checked against the program at hand. One that
+      is smaller than the program is taken for an earlier state of it, one that is larger is refused,
+      and whatever else does not fit is repaired. Rejected: tying a basis to its program by an ID (a
+      program built anew, or read back in another process, would have none that fits); a solver object
+      that keeps its factorization (state between calls that nobody sees, for a part of the time that
+      is small by now); coefficients that change (the basis would say little about the new program, and
+      copies could not share them).
+    - **Programs as handles in WebAssembly.** `lp_create`, `lp_update` and `lp_solve` keep a program in
+      the session like a snapshot, because sending it with every scenario costs more than solving it.
+      `linear_program` takes and returns a basis as well, for callers that do not want to keep state.
+    - **Two simplex methods.** After a change of right-hand sides or bounds the last basis is dual
+      feasible, after a change of costs or with new columns primal feasible, so each case has its
+      method, and any basis is served by the dual method followed by the primal one. Steepest-edge
+      prices, the long-step ratio test and changed costs give the dual method as many pivots as HiGHS
+      takes; the exact dual method takes the largest infeasibility, because it only corrects. Rejected:
+      the composite phase 1 of decision 67 (it treats a slightly infeasible basis like any other);
+      partial pricing (a scan of the prices is cheap next to a pivot, and a worse choice costs pivots);
+      steepest edge in the primal method (its weights cost one more solve per pivot than those of devex,
+      with which it takes as many pivots as that of HiGHS).
+    - **Lifting instead of a rational factorization.** The numbers in a rational LU are determinants. On
+      a 50 × 50 grid it took 100 s where the solution, found by p-adic lifting, takes 0.2 s. The digits
+      are taken for the solution only when a bound on both sides of the system makes that certain, so
+      there is no probability in it. The integers have any length; words are the fast case. Rejected: a
+      check of the lifted solution by multiplication (the bound costs nothing); several primes and the
+      Chinese remainder theorem (a factorization for every word of the result instead of one).
+    - **The certificate is checked as before**, from the definitions and against the program as it was
+      given, but with every vector over one denominator, so that the sums are sums of integers. Sums of
+      fractions take a gcd for every term, which was more than half of the time of a solve from a good
+      basis.
+    - **Refinement before exact pivots.** What the tolerances of floating point hide is found by looking
+      again from the exact solution, with the errors magnified, which takes a few more pivots in
+      floating point. The exact simplex stays for what that cannot settle, for `float_guidance=False`,
+      and as the method that terminates on every input.
+    - **First paths from prices, not from the master problem.** Column generation spent its rounds on
+      finding prices. A few passes of the multiplicative-weights method find nearly the right ones
+      without a linear program, and the paths on the way: 3 rounds instead of 136 for the largest
+      concurrent flow of 100 commodities. It is the approximation scheme that decision 67 rejected as an
+      answer, used as a start. Of equally short paths the one with the fewest edges is taken: a master
+      problem without many prices makes every detour a shortest path, and columns that take one get in
+      each other's way (17 s instead of 0.9 s on a 20 × 20 grid before the passes existed). Rejected:
+      smoothing the prices between rounds (no gain after the passes); passes from the duals in every
+      round (fewer rounds, but larger master problems and nearly as many pivots); stopping the master
+      problem early to price more often (more columns than it saves pivots).
+    - **Phase 1 only where it is needed.** Minimum costs start with a price on what is not routed, which
+      looks for room and for cheap paths at the same time, where phase 1 looked for room alone and
+      phase 2 then left most of its paths again. Floating point can take a demand for routed that is
+      not, and the price can be too low for a path that is the only one, so phase 1 remains for what
+      this start does not settle, and for the proof that demands cannot be routed.
+    - **Costs.** No presolve, and two methods, a prime field and a refinement to maintain. What is left
+      of the time of a solve from a good basis is the exact part and the certificate, a few microseconds
+      per variable. Several solutions can be optimal, and the engine returns other ones of them than
+      before.
 97. **A repository keeps both sides of a merge (issues #461, #269).** What a merge had merged was
     known in memory only (decision 73). After a reload, and on every other machine, `revert` refused
     the commits that had come in with it, and those commits were not even stored.
@@ -1920,584 +2093,6 @@ order.
       over (it is wrong for the statements that matter, and the length of a run is already exact); a
       dataflow of operators that each keep all of their rows, as DBSP does (joins of single
       relationships keep far more than a query returns, and lose the order and the errors of `query`).
-95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269, #544, #554).** The
-    RDF 1.2 terms were there, in the data and in results. What was missing is the part of SPARQL 1.2 that
-    asks for them. And the engine computed all solutions of a pattern for `LIMIT 10`, `ASK` and `EXISTS`.
-    - **A hidden variable for every triple term.** `?r rdf:reifies <<( ?s ?p ?o )>>` is the triple pattern
-      `?r rdf:reifies ?t` and a step that relates `?t` to its parts. The step takes a term apart or puts
-      one together, whichever side is known, so the planner runs it as soon as one side is, and never
-      before. The node ID of a triple term contains those of its parts, so neither direction needs an
-      index. The parser writes reified triples and annotations out as triple patterns, and the rest of the
-      engine knows one form only. Rejected: matching the parts while the triples are read (every kind of
-      scan would need it, and paths and unions as well).
-    - **A term is looked up before it is made.** Joining `?x :p ?y` with `?r rdf:reifies <<( ?x :p ?y )>>`
-      makes a term for every `:p` triple, and most have no reifier. For the object of a triple pattern the
-      nodes and the annotations tell whether the data has it, and the others are not kept. A term inside
-      another one is always made: no triple needs to have it.
-    - **The working draft, but not where it changes SPARQL 1.1.** The drafts of 22 December 2026 are the
-      specification of everything new. Where they give an old query another answer (conditions that are
-      strings with a language or ill-typed literals, and the definition of `EXISTS`), the Recommendation
-      decides: working queries would fail otherwise, and a draft can change again. The harness of the W3C
-      suite pins the one test that this concerns.
-    - **Texts of SPARQL 1.1 keep their meaning.** `<<` is a new token, but `?x <<http://ex/f>(1)` is a
-      comparison. Where an operator can stand, the tokenizer reads `<` and the start of an IRI.
-    - **No term that nothing can hold.** RDF documents nest triple terms 64 levels deep. A template or an
-      expression that makes a deeper one ends the query with a `LimitExceededError`. An error of the
-      expression alone would leave a variable unbound and hide it.
-    - **Deleting needs a name.** `DELETE { ?s ?p ?o {| :source ?x |} }` stands for a reifier that is a new
-      blank node, which matches nothing. The grammar forbids it, and the message says what to write
-      instead.
-    - **Oracles.** The W3C suite of the draft, a search that tries every triple for every pattern, and
-      rdflib on a copy of the data in which each triple term is an IRI described with RDF 1.1. The search
-      found a mistake that the suite does not: a triple term inside another one had to be the object of a
-      triple as well.
-    - **Operators are cursors (#269).** Each one gives its next solutions when the one above asks, and no
-      more than it asks for, so whoever stops asking stops everything below. A step that goes through its
-      input in order, and gives what one solution leads to before what the next one leads to, gives the
-      same list as the step that reads and writes whole tables, so the order of solutions, which decision 70
-      promises, is what it was. Digests of 2,000 ordered results that the former evaluator computed are part
-      of the tests. A basic graph pattern is matched depth first in one row that its atoms fill and clear,
-      where every atom wrote a table of rows before. Most complete evaluations became faster by that
-      ([measurements](performance.md#sparql-05)).
-    - **As many at a time as are asked for.** One call per solution through every operator made complete
-      evaluations slower. A filter, a projection and `DISTINCT` ask below for as many solutions as they
-      still have to give, because one solution there makes one here at most, and a step of a group asks for
-      one. The number of quads that a query reads is therefore the same as with one call per solution, and
-      tests pin it for 28 queries.
-    - **Paths and parallel edges as well (#544, #554).** The operators of a path gave their ends as whole
-      lists, so `LIMIT 1` of `:a (:p+)? ?x` followed the closure, and the first of the parallel edges between
-      two nodes came after a look at all of them. A later edge that is no triple made such a query fail.
-      Every operator of a path is a cursor now, and making one reads nothing. A sequence follows a node as
-      soon as its step before has come to it, and each node once, which gives the order of the lists. If both
-      ends are given, the last step looks for the triples between its two nodes only. Parallel edges are read
-      up to 32 at a time, then up to 256. An edge that is no triple ends such a group, and is an error when
-      somebody asks for the next one. The test is a model that hands over edge by edge until it is told to
-      stop, so it knows which edges an answer needs. Rejected: one parallel edge at a time, because finding
-      the place again costs more than reading some edges ahead.
-    - **Joins decide from the first left solution.** Whether a pattern is matched for each left solution
-      or once depends on whether the first one binds a variable of it, as before. The right side of other
-      joins is read as the first left solution goes through it, then kept with an index over the variables
-      that every left solution has bound so far. A left solution that lacks one of them makes the index
-      anew without it, which can happen once per variable. The former index was over the variables that
-      all left solutions bind, but that takes all of them to know. (Decision 103 has another index.)
-    - **Functions with a state see the order of the tables.** `RAND`, `UUID`, `STRUUID` and `BNODE` give
-      values by the order of the calls. An operator that holds one still reads everything before it goes on.
-      Rejected: calling them as solutions come, which would change the results of queries that have nothing
-      to stop for.
-    - **An error is one of what is read.** Data that is no RDF and `max_solutions` count where the
-      evaluation gets. An unsupported `SERVICE` is an error from the start: whether the evaluation gets to it
-      would depend on the data.
-    - Rejected: passing the number of wanted solutions down to operators that still make tables (it helps
-      a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
-      blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
-      solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
-92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
-    the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
-    cannot fail, would have needed a parameter and an error path for it.
-    - **The stack is unwound.** The loops of the library call `cancel::poll`. When the call has to stop, that
-      unwinds with a private payload up to `cancel::run`, like the queries of rust-analyzer. So no
-      signature changes, a function that cannot fail still cannot, and a partial result has no way out.
-      There is no panic message, and a `catch_unwind` in between only delays the end until the next poll.
-    - **A poll has to cost next to nothing.** A thread-local variable is slow to reach on some platforms
-      (25 ns on Windows with GNU tools), so a counter of the whole process says whether any call runs under
-      a token, and a loop counts its polls in a variable of its own. A look at the token comes after up to
-      1,024 of them, and sooner when the last ones were more than 4 ms apart: steps can become a thousand
-      times longer within one computation. The counting makes the library 2 to 3 % slower; two innermost
-      loops that polled through the thread-local variable were 8 and 10 % slower.
-    - **What was collected is released elsewhere.** A query that has made a hundred million rows needs
-      a second and more to release them, which counts for whoever waits for its end. The unwinding hands
-      the large collections to a thread of their own. (In the usual case the call releases them itself, so
-      that its memory is free when it returns.)
-    - **Whatever is half-written is thrown away or finished.** `Graph::transaction` restores the
-      workspace and takes back its new IDs in a destructor, not only for errors. Batches are made
-      on a draft or run without looking at the token. What a version computes once and keeps is a cell
-      that the next one fills if the first one was stopped. Nobody polls with a lock in hand: the
-      question to the program around may need the interpreter, which another thread can hold while it
-      waits for that lock. Tests stop a statement, an index update, a pull and other operations at every
-      single poll, one after the other, and compare what is left with an operation that was not
-      stopped.
-    - **Edits and commits finish, and statements are undone.** An edit has nothing to compute that is
-      worth giving up, so it only looks before it begins, which ends a loop of edits. (Importers are
-      stopped in the middle of a batch: nobody else has the workspace that they fill.) A statement can
-      compute for hours, and has the transaction that errors need anyway. Operations of a repository can
-      wait for a slow server or a lock, so they stop as well, but only between files: whatever a broken
-      connection can leave behind is allowed, and nothing else.
-    - **Python looks for signals itself.** The main thread attaches to the interpreter every 50 ms of a
-      computation and lets it run the handlers. What they raise stops the call and is raised by it. No
-      thread watches from outside, and calls in other threads never attach.
-    - **A block belongs to a context, and ends for everybody.** The innermost `cancellation` is in a
-      context variable, so asyncio tasks do not get in each other's way and `asyncio.to_thread` just
-      works. A task can outlive the block that it was started in and keeps its context, but a block that
-      has been left does not count any more. Neither does its time: nobody waits for that result.
-    - **The workspace of a Python `Graph` moves to the call that uses it.** The lock is held for moments
-      only, so a second thread can be interrupted while it waits, and a signal handler that needs the same
-      graph gets an error instead of waiting for itself.
-    - Rejected: a `cancel` parameter for every function; a result with what was computed so far (an
-      approximation has functions of its own, with stated errors); a helper process for each call (it would
-      copy the graph); a deadline in the options of single functions (Datalog, SPARQL and others have limits
-      of work instead, which do not depend on the speed of the machine); `extern "C-unwind"` handlers that
-      leave a call from inside of a signal.
-100. **A version is written in one pass, and an update gives up when its losses will cost more than an
-    evaluation (0.5, #269).** Both were a way of working that is right for one edit and wrong for very many.
-    - **Content is sorted, then written once.** A document, a snapshot file and an import of a multigraph
-      became a version through the calls that edit one: a lookup for each end of an edge, a sorted insert
-      into its bucket, an attribute map of its own. `bulk.rs` takes the content in the order of the IDs and
-      writes tries, buckets and attributes from the leaves up. The handles and the structure are those that
-      the edits would have made, so digests, files, diffs and sharing are what they were; a randomized
-      test compares the two in handles, commit IDs, files, change sets and in what later versions share.
-      Rejected: faster edits (the lookups and sorts for every edge are what costs), a second storage for
-      loaded versions (every reader would have to know both), and a file that is mapped into memory (a new
-      version of the format, to save half a second for a million triples).
-    - **Equal attribute maps are one allocation where that shows without a search.** The edges of an RDF
-      graph differ in the predicate only, those of a multigraph in key and weight, and the equal maps of a
-      file mostly follow each other. That was four fifths of the memory. Rejected: a table of all maps of
-      the lineage (a hash of every map at every edit, and entries to free).
-    - **A document for a workspace that has content is compared in one walk along both**, in the order of
-      the IDs, where hash maps of strings were built from both.
-    - **What an update derives anew is no reason to stop.** An update of a Datalog index had half the work
-      of the last full evaluation as its budget, whatever it spent it on (decision 65). A full evaluation
-      derives what is new as well, so the budget rebuilt after insertions that an update would have
-      followed faster: 43 of the 86 updates of twenty programs that it stopped although they were the
-      better way did nothing but insert. The estimate stops 8 updates that would have been the better
-      way, and none of them only inserts.
-    - **What an update reads in vain has a bound.** Its search starts with the changed facts, in plans that
-      a full evaluation does not have. Over twenty programs it took up to 1.8 times the work of a full
-      evaluation for a derivation. But the datatype rules of decision 99 had a clause with a part that
-      is not connected to the rest, and there every new literal was joined with every `owl:sameAs`:
-      787,671 units instead of 18,057 for a batch of case reports. That clause got a relation for the
-      connected part (`denotes`), and the search of any program ends when it has read as much as a full
-      evaluation without a result. No update of the comparison comes to that. Rejected: a budget for all
-      work again, and an estimate from the first changes, which may be the unusual ones.
-    - **The bounds hold within one change (#555).** An update looked at them after each changed fact. One
-      new arc at a hub with 1,024 arcs of each of two kinds was joined with every pair of them first: a
-      million units, where a full evaluation takes 8,205. Now the counters hold what an update may still
-      do, and the innermost loop compares the work with the point up to which there is nothing to decide,
-      where it compared it with `max_work` before. That costs nothing that can be measured. It also covers
-      what nobody had looked at: the search for another derivation of a fact in doubt, deriving deleted
-      facts again, the rounds of a recursive relation, and the groups of an aggregate that are counted
-      again, each of which a single fact could make just as long. The losses keep their estimates between two
-      changes and may take a sixteenth of a full evaluation more within one, so that all 1,290 updates of
-      the comparison take the same way with the same work for the same reason. A few derivations do not
-      tell what one takes, so none is granted more than eight times what the evaluation took for a fact.
-      Rejected: a look at every 64th fact in doubt (47 updates that rebuild would do so with at most 0.4%
-      less work, and the published figures would not hold to the unit any more), and a look at every n-th
-      unit of work (it saves nothing, as the comparison was there).
-    - **What it loses is estimated while it goes on**, from counters that the update keeps anyway: how many
-      facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
-      evaluation has been spent, how many others each checked one has put in doubt. The rest is compared
-      with a full evaluation of the facts that stay, scaled from the last one to the size of the version.
-      Over 602 updates, `at` took 1.12 times as long as the better of update and evaluation in the mean,
-      and 1.47 times with the budget. It is not better everywhere: 257 of them became faster by more than
-      a tenth, and 28 slower.
-    - **An index learns from its growth what its facts cost.** A stream starts with a version without
-      data, and a full evaluation of that says nothing about the facts that come. An update that only
-      adds facts, to a program without negation and aggregates, makes the derivations that a full
-      evaluation makes for them: over sixteen programs it did 0.6 to 1.8 times that work. So it counts as
-      a continuation of the last evaluation, and what a validator needs for new focus nodes as one of the
-      last validation. Rejected: to learn from every update (with aggregates and negation they did up to
-      78 times that work, since every change computes a group again), and from every insertion (an arc
-      that comes and goes would make evaluations look dearer each time; so only an index that has grown
-      beyond what was evaluated learns).
-    - **The rule was chosen on some graphs and is measured on others.** More than two hundred variants of
-      it were simulated on the traces of a grid of ten programs, and there the choice looks better than it
-      is. The first comparison on new graphs and on five new programs showed that: in a closure by pairs of
-      paths, whose facts have a hundred derivations each, the deletion of ten arcs rebuilt although the
-      update was up to five times as fast. The rule took the cost of a fact in a full evaluation for a
-      measure of the cost of a check, and the first facts of a wave for a sample of all. Both were changed,
-      and the figures in [performance](performance.md#when-an-update-gives-up-05) are of a second comparison,
-      on new graphs again and on five more programs.
-    - Rejected: clocks (the same versions would take different ways); the share of the snapshot facts that
-      change (15% of the arcs of a DAG put 83% of its closure in doubt, while an index can lose most of its
-      snapshot facts and hardly notice, if they are notes that no rule joins); a histogram of the ranks,
-      which tells how long the chains above the current rank are (it saw long waves earlier, but stopped
-      more updates that would have been faster, and ranks stop being lengths when an index follows many
-      versions); another fixed share (deletions stop paying off below 5% of the facts for one program, and
-      still do at a quarter of them for another).
-    - **A validator has a budget for its search only.** It used to stop when validating the affected focus
-      nodes had taken half the work of a full validation (decision 69), and validated all of them then.
-      Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
-109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
-    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
-    #602).** The checks that decision 89 had
-    added looked at less than they claimed, and one of them could wait forever.
-    - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
-      Windows a job object has all of these processes, because a command starts suspended until it is in
-      there; elsewhere a process group has them. The job also ends them when somebody ends the script itself;
-      the group does not, so there the script answers to the signal. A process can leave its group, so the wait
-      for the output after the limit has an end as well, and the result says that something may still run.
-      Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
-      file (a command would count as done while its children still write).
-    - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
-      two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
-      have several times that, and a test compares the two. A mutant that is ended is not caught, because
-      nobody knows what its run would have shown. Logs and summaries are written on the way, for a run
-      that is ended from outside.
-    - **A check inside the script only computes and asks** (#581). It is a thread, and nobody can end a thread:
-      at the limit the run went on, and so did the command that the thread waited for. All commands of the script now
-      go through one function, which gives them what is left of the time of the check, and ends them. What
-      changes files is a command of its own, such as the installation for the coverage run. Rejected: a
-      process for every check (they use what the script has read), and a list of the running processes for the main
-      thread to end (the other thread could start the next one in between).
-    - **No two runs share a directory** (#582), of evidence, of kept artifacts or of a benchmark that names itself.
-      The time in a name is not enough: two runs of the same second wrote one summary and the same logs, and the
-      result of one stood in the evidence of the other. A run takes its name by making the directory, and a name
-      that is taken gets a number. Rejected: a random part or the process ID in every name, which people type and
-      sort. An explicit `--run-id` of a benchmark is written anew, as before.
-    - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
-      required files had been forgotten when a module was added. Rejected: whatever lies in the source
-      directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
-      earlier build has the same). The fingerprint of the evidence stays a list of inputs, as it covers
-      changes that are not committed. **What an installer refuses, the check refuses** (#595), and says why
-      instead of failing with an exception. `RECORD` was read as pairs of name and digest, so a row that uv cannot
-      read passed. The rules come from a comparison with uv and pip on 43 altered wheels; they are written down
-      in the script, because the check runs without either.
-    - **What is measured is read from what was checked.** The evaluation of the ontology matcher takes the
-      documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
-      and the version of the converter; reading everything again takes four seconds.
-    - **A report is compared with its headline**: threads, environment, build of the library, graphs, profile
-      and seed of the library benchmark. What older runs did not record is not held against them. And there is no
-      report of nothing (#577): settings that measure nothing are refused before the run, misspelled parts among
-      them, and an earlier report stays until everything that was asked for has been measured. The benchmark of
-      the cancellation accepted timeouts that the library refuses, and reported that every call was in time.
-      What a benchmark calls equal is equal as its own library sees it, Arrow tables with their schema (#583): the
-      two ways to export edges were compared after a conversion to lists, which hid other types and another
-      order. A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
-      was called relative, although it is divided by max(1, |optimum|), and was above the published bound.
-    - **The API reference is read from the sources and compared with the installed package**, names, kinds and
-      defaults of all parameters. So the site needs no build of the extension, and a construct that the
-      generator does not know cannot show a wrong call for long.
-    - **A name of another library has its module in front**, in signatures and in the text (`rdflib.Graph`). A
-      bare name leads to the entry of this package.
-    - **The decision log stays a list with written numbers.** The site shows them and links the references;
-      GitHub needs the entries in order. Rejected: a heading for each decision and links with anchors in
-      the sources, which change the lines that every open branch appends to or refers from.
-    - **Checks of what the last merge puts right are expected failures until then.** They fail the suite once
-      they succeed, so the mark cannot be forgotten after the work, only with it. Rejected: tests that fail
-      in every branch until the last one is merged, among which other failures would go unnoticed.
-101. **A merge starts from what both sides contain, and commits decide where that is not one version
-    (issue #462).** `merge` started from the lowest common ancestor in the tree of parents (decision
-    23), also when the two versions had been merged before. What `ours` had undone since came back
-    without a word, and what one side alone had changed again was a conflict. The records that know
-    better had been there since decision 73, and decision 97 made them last.
-    - **The base** is the version that both sides contain, parents and merged versions included, and
-      that contains every other such version. If nothing has been merged in between, that is the
-      lowest common ancestor, at the same cost. The tree keeps its place: ancestry, paths, diffs,
-      time travel and indexes follow the parents, and `common_ancestor` and
-      `diff_since_common_ancestor` mean what they did. What a merge starts from and what it changes
-      have names of their own: `merge_bases`, and `merge_changes`, which is the difference between
-      `ours` and the merge.
-    - **Several bases.** Branches that have merged each other, neither with the other one's merge,
-      have several best common ancestors. Every element then has the base that a merge of these
-      versions would give it. That is the idea of Git's recursive merge, element by element and
-      without a virtual version. A conflict among the ancestors concerns the element that has it and
-      nothing else, and it is gone when both sides have settled on one value.
-    - **The commits tell who has changed an element, not the values.** Of two versions with
-      different values, the one without a commit of its own that has changed the element is out of
-      date if the other one has such a commit. Only where both have one, the values decide, by the
-      three-way rule. With one base, that is the usual rule. The issue had proposed to call a side
-      unchanged if it has the value of any of the bases. That loses an undoing: both sides contain a
-      commit that changed a weight from 1 to 2, one side sets it back to 1, the other one sets it to
-      3. The base without that commit has the weight 1, too, so the result would be 3 without a
-      conflict. In 6,000 random histories, 33,292 elements differed in a merge with several bases.
-      The proposal decided 980 of the 2,228 conflicts silently, and reported 8,428 others, in 7,434
-      of which one side alone had changed the element. A recursion on the values alone differs in 12
-      cases only. But it goes back through every round in which an element has changed, for two
-      branches that merge each other every night through their whole history.
-    - **`Conflict.base`** is the base of the element. If it has none, it is a value that neither
-      side has, from as near as possible in the common history. A change set can state a conflict
-      only like this, so `apply_diff(merge_changes(ours, theirs))` gives what the merge gives,
-      conflicts included.
-    - **Commits that are made again.** `rebase` leaves out what the new base has got through a
-      merge, and `rebase`, `amend` and `publish` make a merge again as a merge. They replayed the
-      changes of the merge commit, which brought back what the new base had undone, and was a
-      conflict where the new base was a later version of the branch merged. What the original had of
-      the merged version counts as known, because the commits before it are made again, too.
-      `compact_ref` keeps every content, so a merge whose base it drops keeps its changes.
-    - **Work.** A merge visits the versions later than the base, and reads the commits that one side
-      alone contains, latest first and only as far as it has to
-      ([algorithms](algorithms.md#change-sets-and-merges)). It takes the same steps after 400 rounds
-      as after 40: 8 where one branch merges the other, 11 where they do so in turn, 26 where they
-      merge each other at the same time, and 90 where both merge a third one as well. A first
-      version that compared values took 24,078 and 27,056 steps in the last two cases after 1,000
-      rounds. 10,000 branches of one version, merged one after another, take 0.6 to 0.8 s instead of
-      0.25 to 0.4 s, because their merges are followed now. A load, which makes the merges again,
-      takes as long as before. The search for the base of one element ends after 100 pairs of
-      versions, with an error that names the element: a pair that is left out could contradict the
-      others, so there is no guess.
-    - **Later is not what was made last.** The walk goes by a number that is greater than those of
-      all versions contained. The number of a version would do in memory. But a program that loads
-      `dev` and then `main` has all of `main` after every commit of `dev`, and each merge would walk
-      through the whole of `main`, both a new one and each stored one that the load makes again. So
-      a version has another number for this, which stays near those of its two links whatever is
-      loaded first. It takes the room that the time of a version had wasted.
-    - **What it rests on.** A merge has no change of its own if it is what `merge` makes of its two
-      versions. A version knows whether it is, and a repository finds it out by making the merge
-      again. A merge that something else has written to a repository counts as a commit that can
-      have changed everything: its content stays, and later merges compare the values.
-    - Rejected: one of several bases, or the lowest common ancestor instead of them (the result
-      would depend on the order of the commits, or bring back what was undone); a virtual base
-      version (a graph with conflicts in it, at the cost of its size); two parents in memory
-      (decision 73); a merge that leaves out what a side has undone only on request (nobody expects
-      it to come back).
-107. **What a user has not changed is not sent, and one thing is taken for one thing only (0.5, second
-    review of the Playground and the WebAssembly build).** Four of its findings had one cause: a form, a
-    staged edit and a list kept copies of an edge from the time when it was picked. The others were
-    about values that the wrapper or the protocol took for something else.
-    - **Staged edits are operations that are applied anew.** Each holds the names that it is about and
-      what the user changed, down to single attributes, and the list is applied to the head whenever the
-      list or the head changes. Complete edits exist only at that moment, for the commit. So unstaging an
-      edit, a merge and a revert need no code that corrects others: there is nothing to correct. Rejected:
-      refreshing the copies in each of the four places (the next feature that moves the head would be the
-      fifth), and complete edits that are adjusted when another one goes (which part of them the user
-      meant is lost by then).
-    - **An edit that has lost what it is about is marked, not dropped.** It stays with the reason, and
-      nothing is committed until the user unstages it. Edits are found out that way where the page needs
-      the state anyway, for parallel edges. For all others the engine stays the judge, when it gets them
-      together: rules that are written twice drift apart.
-    - **A generated key is settled when the edge is staged**, by the engine's rule. If it were settled
-      by the commit, unstaging one new edge would give its number to the next one, and an edit of the
-      first would change the second.
-    - **The form shows the edge that it names**, on the head with the staged edits, until the user writes
-      into a field. "Set" makes the edge what the form shows, so nobody has to know what was written and
-      what was filled in, and the edit keeps the difference. Rejected: comparing with what the form showed
-      at first (a value could then be visible in the form, be "set", and not arrive).
-    - **The page reads the notation that it writes**: JSON, and `NaN`, `Infinity` and `-Infinity`, which
-      JSON lacks. Rejected: strings or tags for these numbers in the forms (a second notation, and a
-      string that looks like one could not be told apart).
-    - **A tagged number is a number everywhere.** `{"$int": "3"}` where an object belongs is refused like
-      `3`. Rejected: refusing it for attributes only (parameters, arguments and maps by node ID are read
-      by the same function, and had the same defect).
-    - **Changes of a part keep the rest, in the protocol as well.** `set_parallel_edge` takes the weight,
-      the attributes or both, as in Python. That a missing part means "none" can be seen in no request.
-    - **Plain objects are recognized by what they inherit**, which is nothing or an `Object.prototype`, of
-      any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
-      frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
-      read through its own iteration, because proxies and drafts keep their entries elsewhere.
-    - **What the page shows belongs to what the user did last** (third review, #564–#569). An answer,
-      its time, its marks on the canvas and a graph that it built are one thing: the next run of the
-      same tool takes them back before it begins, so nothing of them can stand beside an error. While
-      the fields are only being edited the answer stays, for it is still right, and says which question
-      it answers. An error goes when the page fills in the fields or another version is viewed. What the
-      page has filled in by itself goes with the graph or the selection that it was for, and what the
-      user has written stays. Rejected: emptying the answer at the first keystroke (whoever changes a
-      number wants to compare).
-    - **Whoever changes a graph goes on with it**, and whoever tries to: staging, unstaging, commits,
-      branches, merges and reverts count, also when the engine refuses them, and a file that is still
-      being read does not replace the graph then. Looking around does not count, be it at versions or
-      with queries and algorithms. Rejected: counting that too (a file that takes a minute would hardly
-      ever open), and counting only what succeeded (a refused commit is work as well).
-    - **Marks have an owner.** The last run and the live index each have their own, for one version, and
-      what is cleared comes back only with something new: a run, a new index, or a commit that the index
-      has followed. Rejected: marks of the index that are made whenever its version is viewed, which
-      nothing could clear.
-    - **Two nodes in a result are not an edge.** A node and its dominator, or two nodes that are likely
-      to be linked, are marked along the edge between them if the graph has it and with a dotted line
-      otherwise. A search against the arcs marks the arcs that it followed. Of the scores for all pairs
-      without an edge the ten best are drawn. Rejected: the arc in the opposite direction (it says that
-      the node dominates its dominator), a line for every pair, and no marks at all.
-    - **A selection is the question.** "Use selection" takes the selected nodes as they are, one node as
-      both ends if it is selected as both, and fills in arguments that can be left out as well. The page
-      proposes nodes only where one is needed and none is selected. Whether an algorithm takes the same
-      node twice is for the engine to say, and a test asks it about every one. Only flows and cuts
-      refuse; for them the page proposes a second node, and says so. An algorithm that is merely chosen
-      gets the selection only if the viewed version has all of it.
-    - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
-      of the view, at a distance at which neither it nor its name covers another. The view stays unless
-      the node would be outside of it. A graph that an algorithm has built has places and a view of its
-      own, so the way back leads to the former ones. A layout that is still moving the nodes gives way
-      to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
-      on top of each other), and showing the whole graph after every node (the user's own view would be
-      gone).
-96. **Exact programs at the speed of floating point, solved again from a basis (#459, #269).** Decision
-    67 left a plain simplex behind, which took minutes for a concurrent flow on a 30 × 30 grid, and a
-    solver that knew nothing of the program before.
-    - **A basis is a hint without numbers (#459).** It holds one state per variable and constraint, so
-      it fits a program with other costs, bounds and right-hand sides, can be stored and compared, and
-      cannot make an answer wrong: the certificate is checked against the program at hand. One that
-      is smaller than the program is taken for an earlier state of it, one that is larger is refused,
-      and whatever else does not fit is repaired. Rejected: tying a basis to its program by an ID (a
-      program built anew, or read back in another process, would have none that fits); a solver object
-      that keeps its factorization (state between calls that nobody sees, for a part of the time that
-      is small by now); coefficients that change (the basis would say little about the new program, and
-      copies could not share them).
-    - **Programs as handles in WebAssembly.** `lp_create`, `lp_update` and `lp_solve` keep a program in
-      the session like a snapshot, because sending it with every scenario costs more than solving it.
-      `linear_program` takes and returns a basis as well, for callers that do not want to keep state.
-    - **Two simplex methods.** After a change of right-hand sides or bounds the last basis is dual
-      feasible, after a change of costs or with new columns primal feasible, so each case has its
-      method, and any basis is served by the dual method followed by the primal one. Steepest-edge
-      prices, the long-step ratio test and changed costs give the dual method as many pivots as HiGHS
-      takes; the exact dual method takes the largest infeasibility, because it only corrects. Rejected:
-      the composite phase 1 of decision 67 (it treats a slightly infeasible basis like any other);
-      partial pricing (a scan of the prices is cheap next to a pivot, and a worse choice costs pivots);
-      steepest edge in the primal method (its weights cost one more solve per pivot than those of devex,
-      with which it takes as many pivots as that of HiGHS).
-    - **Lifting instead of a rational factorization.** The numbers in a rational LU are determinants. On
-      a 50 × 50 grid it took 100 s where the solution, found by p-adic lifting, takes 0.2 s. The digits
-      are taken for the solution only when a bound on both sides of the system makes that certain, so
-      there is no probability in it. The integers have any length; words are the fast case. Rejected: a
-      check of the lifted solution by multiplication (the bound costs nothing); several primes and the
-      Chinese remainder theorem (a factorization for every word of the result instead of one).
-    - **The certificate is checked as before**, from the definitions and against the program as it was
-      given, but with every vector over one denominator, so that the sums are sums of integers. Sums of
-      fractions take a gcd for every term, which was more than half of the time of a solve from a good
-      basis.
-    - **Refinement before exact pivots.** What the tolerances of floating point hide is found by looking
-      again from the exact solution, with the errors magnified, which takes a few more pivots in
-      floating point. The exact simplex stays for what that cannot settle, for `float_guidance=False`,
-      and as the method that terminates on every input.
-    - **First paths from prices, not from the master problem.** Column generation spent its rounds on
-      finding prices. A few passes of the multiplicative-weights method find nearly the right ones
-      without a linear program, and the paths on the way: 3 rounds instead of 136 for the largest
-      concurrent flow of 100 commodities. It is the approximation scheme that decision 67 rejected as an
-      answer, used as a start. Of equally short paths the one with the fewest edges is taken: a master
-      problem without many prices makes every detour a shortest path, and columns that take one get in
-      each other's way (17 s instead of 0.9 s on a 20 × 20 grid before the passes existed). Rejected:
-      smoothing the prices between rounds (no gain after the passes); passes from the duals in every
-      round (fewer rounds, but larger master problems and nearly as many pivots); stopping the master
-      problem early to price more often (more columns than it saves pivots).
-    - **Phase 1 only where it is needed.** Minimum costs start with a price on what is not routed, which
-      looks for room and for cheap paths at the same time, where phase 1 looked for room alone and
-      phase 2 then left most of its paths again. Floating point can take a demand for routed that is
-      not, and the price can be too low for a path that is the only one, so phase 1 remains for what
-      this start does not settle, and for the proof that demands cannot be routed.
-    - **Costs.** No presolve, and two methods, a prime field and a refinement to maintain. What is left
-      of the time of a solve from a good basis is the exact part and the certificate, a few microseconds
-      per variable. Several solutions can be optimal, and the engine returns other ones of them than
-      before.
-102. **`MERGE` creates only what it finds again, and the engine has no names of its own (0.5, #465,
-     #473, #474, #477, #548).** A second review of the query language found a lookup that took a list with a
-     node in it for a value without an order, a standing query that hid a column behind a name that it had
-     made up, a `MERGE` that created the same node for every row, and a `DELETE` that refused a target
-     for what the target leaves out.
-     - **`MERGE` refuses a value that does not equal itself.** A pattern matches where a property equals its
-       value, and null, NaN and every list or map that holds one of them equal nothing. The openCypher TCK
-       wants an error for null (`MergeReadOwnWrites`); Neo4j has one for null and NaN, and cannot store a
-       list with a null. Attributes can hold such lists and maps here, so the rule is the equality of the
-       matcher and no list of values. A property that a pattern gives two different values falls under it,
-       too. Rejected: an equality for `MERGE` alone in which null is null (it would find what a `MATCH` with
-       the same map does not), and creating such an element once per statement (the next one would create
-       it again).
-     - **`MERGE` does not ask how nodes are connected.** All else that a property of the pattern can read,
-       the properties, labels, types and weights of other elements, stays as it is when something is
-       created, so the same row asks for the same again. A degree and the answer of a subquery do not:
-       `{d: out_degree(a)}` asks for 0, creates the relationship, and asks for 1 from then on. A statement
-       with such a property is refused when it is planned. Rejected: comparing the pattern with what each
-       row created. Whether a statement is valid would depend on the data, and the comparison would miss
-       what a later row or clause changes (of two nodes that each record the degree of the other, the
-       second changes what the first asked for). Rejected, too: refusing every reference to an element
-       that the pattern creates, as Neo4j does since Cypher 25. Its properties are harmless, and the degree
-       of a node that was there before changes as well. The rule also refuses a degree that the creation at
-       hand leaves alone, as in a pattern of one node: a `WITH` before the clause computes it. What
-       `ON CREATE SET` changes is not checked: there the statement asks for the change.
-     - **A range over lists looks at every list.** A comparison of two lists is decided by their first items
-       that differ, and is null where these have no order, while the index, like `ORDER BY`, puts all values
-       in one. So the lists below another one are no run of the index. That they are lists is all that is
-       sure, and enough to leave out the other nodes.
-     - **What the engine computes ahead belongs to an expression, not to a name.** Between backquotes a name
-       can have any characters, so every name that the engine makes up can be one of the user's. Rejected:
-       reserved names (a valid query would fail, or run slower, for what it calls a column).
-     - **A check of the form refuses only what no row could do.** The TCK wants `DELETE 1 + 1` refused before
-       the statement runs. What an expression takes of a list is another matter: only the row shows it. Each
-       random target of the test is compared with the same expression behind a `WITH`, where the check
-       cannot see it.
-105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-    #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
-    an error: the values of a dictionary, the end of a name, an index, the name of a graph.
-    - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
-      stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
-      pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
-      their columns, and Polars and DuckDB also those of the fields in them. One that would be cut is an
-      error. Rejected: refusing a NUL in every name (keys of attributes can have it, and the tables of
-      `to_arrow` would no longer lead back to every snapshot), and leaving this to the documentation where
-      a look at the names is enough.
-    - **pandas itself says which levels of an index have a name.** PyArrow makes up names for the levels
-      without one, notes a range in the metadata alone, and asks for the levels by numbers, which pandas
-      takes for names where a level has a number as its name. So the levels with a name are taken from the
-      index by position, and the others are not read. A level with the name of a column is an error, as
-      for pandas, also where the two are equal (`set_index("id", drop=False)`). Rejected: telling a level
-      without a name by the look of its field (a real name can look so), and every level as an attribute
-      (row numbers on every edge).
-    - **A level goes over as pandas keeps it, in labels and codes (#562).** Written out by pandas, integer
-      labels become floats as soon as one row has no label, and two numbers above `2**53` became one. A
-      dictionary-encoded column says the same as the level and changes no label. Labels that no row uses
-      are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
-      that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
-      every type of a level).
-    - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
-      set for a list in the order of the hashes, so that the same frame had another digest in the next run,
-      and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
-      a `TypeError` with the name of the column. An integer next to floats becomes the equal float, for a
-      column needs a type. Rejected: attributes of the objects' own types (no table could give them back).
-    - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
-      share their dictionaries, and copying a large one for each small batch would cost more than the
-      rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
-      these are read for each batch. Rejected: comparing the values (as much work as copying them).
-    - **What a column holds does not depend on what it is for (#589).** The readers followed a dictionary of
-      dictionaries to its values in every column. Of the checks before them, only the one for attributes
-      did, so the IDs of a table were refused in a form in which attributes were read. One function now
-      tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
-      writes out for every row what a dictionary holds once.
-    - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
-      that something cannot be converted if PyArrow raises them. The same handler covered the caller's
-      `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
-      others now runs before and outside: the stream is made, and extension arrays of pandas convert
-      themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
-      frames alone, as the issue proposed (PyArrow's classes have the same problem, and extension arrays
-      run within that conversion).
-    - **Arguments are converted once and first.** A stream can be read once, and an object that stands
-      for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
-      leaves the conversion that counts for later.
-    - **Only a `bool` is a switch.** Functions written in Python took the truth of any value, by which
-      `"false"` is true, while the native ones refuse it. A test now calls every public function with other
-      values where its signature has a `bool` or a `str`. Rejected: reading words such as `"false"`.
-    - **rdflib's name of the default graph names no other.** A graph with this IRI is an error in
-      `to_rdflib`. Rejected: another name for it in rdflib, which nobody has given.
-    - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
-      chosen ways need, so that wheels without the others can be measured.
-106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
-     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
-     caller's methods for its own. Native objects that no pickle can bring back were written with two of
-     the six protocols.
-     - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
-       other function follows. It also makes a plain int of an instance of a subclass, without a call of
-       the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
-       read through `<`, `>>`, `abs()` or `int()`, which a subclass can redefine, PyO3's conversion to 128
-       bits included. Rejected: PyO3's own lookup of special methods (private) and the C function
-       (`unsafe`).
-     - **An error belongs to whoever runs.** The class of an exception does not tell whether the number was
-       too large or the caller's method failed. So the reader finds out first whose method will convert
-       the object, and only the conversion of a plain int can mean "out of range". The price is a plain
-       `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
-       traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
-       (it may have effects).
-     - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
-       own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
-       `pandas.Timestamp` has its nanoseconds.
-     - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
-       there, with every protocol. Each native class has the method, so that the source shows it.
-       Rejected: adding it to all classes when the module is imported, where nobody would look for it.
-     - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
-       copy is the object itself. Pickles would need a second way to make them, from parts that nothing
-       has checked, and the lists and dicts that they return pickle already.
-     - **A pickle has the bits of every float (#587).** Protocol 0 writes floats as text and every NaN as
-       `nan`. A `Diff` kept their bits there and the exception that lists its conflicts did not, so the
-       starting value in it no longer fitted the version. All exceptions and all classes that hold
-       attribute values keep them now, by a stand-in that is pickled in place of a NaN. It is there for
-       protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
-       a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
-       (an unpickler that admits known names only would have to admit `pickle.loads`).
-     - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
-       time and the estimate of a heuristic took `int` objects only, while the position of the same variable
-       in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an
-       attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
-       plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
-       `from_networkx` already converts all three where they come from data).
-     - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
-       objects whose methods raise, and every class of the package is copied, and pickled with each
-       protocol. A class that no test knows is a failure. Three of the five defects had been within reach
-       of tests that stopped early: at one method of a subclass, at `__index__`, at one protocol.
 99. **The reasoner compares literals by value, constraints may be queries, and shapes may be recursive
     where no negation is on the cycle (0.5, #269).** Two items of the list of missing features: the
     datatype rules of OWL 2 RL (table 8), and what SHACL has beyond its core.
@@ -2593,210 +2188,745 @@ order.
       pyshacl reports equal solutions of a query once and stops a recursion after a few rounds, so
       results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
       tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.
+100. **A version is written in one pass, and an update gives up when its losses will cost more than an
+     evaluation (0.5, #269).** Both were a way of working that is right for one edit and wrong for very many.
+     - **Content is sorted, then written once.** A document, a snapshot file and an import of a multigraph
+       became a version through the calls that edit one: a lookup for each end of an edge, a sorted insert
+       into its bucket, an attribute map of its own. `bulk.rs` takes the content in the order of the IDs and
+       writes tries, buckets and attributes from the leaves up. The handles and the structure are those that
+       the edits would have made, so digests, files, diffs and sharing are what they were; a randomized
+       test compares the two in handles, commit IDs, files, change sets and in what later versions share.
+       Rejected: faster edits (the lookups and sorts for every edge are what costs), a second storage for
+       loaded versions (every reader would have to know both), and a file that is mapped into memory (a new
+       version of the format, to save half a second for a million triples).
+     - **Equal attribute maps are one allocation where that shows without a search.** The edges of an RDF
+       graph differ in the predicate only, those of a multigraph in key and weight, and the equal maps of a
+       file mostly follow each other. That was four fifths of the memory. Rejected: a table of all maps of
+       the lineage (a hash of every map at every edit, and entries to free).
+     - **A document for a workspace that has content is compared in one walk along both**, in the order of
+       the IDs, where hash maps of strings were built from both.
+     - **What an update derives anew is no reason to stop.** An update of a Datalog index had half the work
+       of the last full evaluation as its budget, whatever it spent it on (decision 65). A full evaluation
+       derives what is new as well, so the budget rebuilt after insertions that an update would have
+       followed faster: 43 of the 86 updates of twenty programs that it stopped although they were the
+       better way did nothing but insert. The estimate stops 8 updates that would have been the better
+       way, and none of them only inserts.
+     - **What an update reads in vain has a bound.** Its search starts with the changed facts, in plans that
+       a full evaluation does not have. Over twenty programs it took up to 1.8 times the work of a full
+       evaluation for a derivation. But the datatype rules of decision 99 had a clause with a part that
+       is not connected to the rest, and there every new literal was joined with every `owl:sameAs`:
+       787,671 units instead of 18,057 for a batch of case reports. That clause got a relation for the
+       connected part (`denotes`), and the search of any program ends when it has read as much as a full
+       evaluation without a result. No update of the comparison comes to that. Rejected: a budget for all
+       work again, and an estimate from the first changes, which may be the unusual ones.
+     - **The bounds hold within one change (#555).** An update looked at them after each changed fact. One
+       new arc at a hub with 1,024 arcs of each of two kinds was joined with every pair of them first: a
+       million units, where a full evaluation takes 8,205. Now the counters hold what an update may still
+       do, and the innermost loop compares the work with the point up to which there is nothing to decide,
+       where it compared it with `max_work` before. That costs nothing that can be measured. It also covers
+       what nobody had looked at: the search for another derivation of a fact in doubt, deriving deleted
+       facts again, the rounds of a recursive relation, and the groups of an aggregate that are counted
+       again, each of which a single fact could make just as long. The losses keep their estimates between two
+       changes and may take a sixteenth of a full evaluation more within one, so that all 1,290 updates of
+       the comparison take the same way with the same work for the same reason. A few derivations do not
+       tell what one takes, so none is granted more than eight times what the evaluation took for a fact.
+       Rejected: a look at every 64th fact in doubt (47 updates that rebuild would do so with at most 0.4%
+       less work, and the published figures would not hold to the unit any more), and a look at every n-th
+       unit of work (it saves nothing, as the comparison was there).
+     - **What it loses is estimated while it goes on**, from counters that the update keeps anyway: how many
+       facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
+       evaluation has been spent, how many others each checked one has put in doubt. The rest is compared
+       with a full evaluation of the facts that stay, scaled from the last one to the size of the version.
+       Over 602 updates, `at` took 1.12 times as long as the better of update and evaluation in the mean,
+       and 1.47 times with the budget. It is not better everywhere: 257 of them became faster by more than
+       a tenth, and 28 slower.
+     - **An index learns from its growth what its facts cost.** A stream starts with a version without
+       data, and a full evaluation of that says nothing about the facts that come. An update that only
+       adds facts, to a program without negation and aggregates, makes the derivations that a full
+       evaluation makes for them: over sixteen programs it did 0.6 to 1.8 times that work. So it counts as
+       a continuation of the last evaluation, and what a validator needs for new focus nodes as one of the
+       last validation. Rejected: to learn from every update (with aggregates and negation they did up to
+       78 times that work, since every change computes a group again), and from every insertion (an arc
+       that comes and goes would make evaluations look dearer each time; so only an index that has grown
+       beyond what was evaluated learns).
+     - **The rule was chosen on some graphs and is measured on others.** More than two hundred variants of
+       it were simulated on the traces of a grid of ten programs, and there the choice looks better than it
+       is. The first comparison on new graphs and on five new programs showed that: in a closure by pairs of
+       paths, whose facts have a hundred derivations each, the deletion of ten arcs rebuilt although the
+       update was up to five times as fast. The rule took the cost of a fact in a full evaluation for a
+       measure of the cost of a check, and the first facts of a wave for a sample of all. Both were changed,
+       and the figures in [performance](performance.md#when-an-update-gives-up-05) are of a second comparison,
+       on new graphs again and on five more programs.
+     - Rejected: clocks (the same versions would take different ways); the share of the snapshot facts that
+       change (15% of the arcs of a DAG put 83% of its closure in doubt, while an index can lose most of its
+       snapshot facts and hardly notice, if they are notes that no rule joins); a histogram of the ranks,
+       which tells how long the chains above the current rank are (it saw long waves earlier, but stopped
+       more updates that would have been faster, and ranks stop being lengths when an index follows many
+       versions); another fixed share (deletions stop paying off below 5% of the facts for one program, and
+       still do at a quarter of them for another).
+     - **A validator has a budget for its search only.** It used to stop when validating the affected focus
+       nodes had taken half the work of a full validation (decision 69), and validated all of them then.
+       Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
+101. **A merge starts from what both sides contain, and commits decide where that is not one version
+     (issue #462).** `merge` started from the lowest common ancestor in the tree of parents (decision
+     23), also when the two versions had been merged before. What `ours` had undone since came back
+     without a word, and what one side alone had changed again was a conflict. The records that know
+     better had been there since decision 73, and decision 97 made them last.
+     - **The base** is the version that both sides contain, parents and merged versions included, and
+       that contains every other such version. If nothing has been merged in between, that is the
+       lowest common ancestor, at the same cost. The tree keeps its place: ancestry, paths, diffs,
+       time travel and indexes follow the parents, and `common_ancestor` and
+       `diff_since_common_ancestor` mean what they did. What a merge starts from and what it changes
+       have names of their own: `merge_bases`, and `merge_changes`, which is the difference between
+       `ours` and the merge.
+     - **Several bases.** Branches that have merged each other, neither with the other one's merge,
+       have several best common ancestors. Every element then has the base that a merge of these
+       versions would give it. That is the idea of Git's recursive merge, element by element and
+       without a virtual version. A conflict among the ancestors concerns the element that has it and
+       nothing else, and it is gone when both sides have settled on one value.
+     - **The commits tell who has changed an element, not the values.** Of two versions with
+       different values, the one without a commit of its own that has changed the element is out of
+       date if the other one has such a commit. Only where both have one, the values decide, by the
+       three-way rule. With one base, that is the usual rule. The issue had proposed to call a side
+       unchanged if it has the value of any of the bases. That loses an undoing: both sides contain a
+       commit that changed a weight from 1 to 2, one side sets it back to 1, the other one sets it to
+       3. The base without that commit has the weight 1, too, so the result would be 3 without a
+       conflict. In 6,000 random histories, 33,292 elements differed in a merge with several bases.
+       The proposal decided 980 of the 2,228 conflicts silently, and reported 8,428 others, in 7,434
+       of which one side alone had changed the element. A recursion on the values alone differs in 12
+       cases only. But it goes back through every round in which an element has changed, for two
+       branches that merge each other every night through their whole history.
+     - **`Conflict.base`** is the base of the element. If it has none, it is a value that neither
+       side has, from as near as possible in the common history. A change set can state a conflict
+       only like this, so `apply_diff(merge_changes(ours, theirs))` gives what the merge gives,
+       conflicts included.
+     - **Commits that are made again.** `rebase` leaves out what the new base has got through a
+       merge, and `rebase`, `amend` and `publish` make a merge again as a merge. They replayed the
+       changes of the merge commit, which brought back what the new base had undone, and was a
+       conflict where the new base was a later version of the branch merged. What the original had of
+       the merged version counts as known, because the commits before it are made again, too.
+       `compact_ref` keeps every content, so a merge whose base it drops keeps its changes.
+     - **Work.** A merge visits the versions later than the base, and reads the commits that one side
+       alone contains, latest first and only as far as it has to
+       ([algorithms](algorithms.md#change-sets-and-merges)). It takes the same steps after 400 rounds
+       as after 40: 8 where one branch merges the other, 11 where they do so in turn, 26 where they
+       merge each other at the same time, and 90 where both merge a third one as well. A first
+       version that compared values took 24,078 and 27,056 steps in the last two cases after 1,000
+       rounds. 10,000 branches of one version, merged one after another, take 0.6 to 0.8 s instead of
+       0.25 to 0.4 s, because their merges are followed now. A load, which makes the merges again,
+       takes as long as before. The search for the base of one element ends after 100 pairs of
+       versions, with an error that names the element: a pair that is left out could contradict the
+       others, so there is no guess.
+     - **Later is not what was made last.** The walk goes by a number that is greater than those of
+       all versions contained. The number of a version would do in memory. But a program that loads
+       `dev` and then `main` has all of `main` after every commit of `dev`, and each merge would walk
+       through the whole of `main`, both a new one and each stored one that the load makes again. So
+       a version has another number for this, which stays near those of its two links whatever is
+       loaded first. It takes the room that the time of a version had wasted.
+     - **What it rests on.** A merge has no change of its own if it is what `merge` makes of its two
+       versions. A version knows whether it is, and a repository finds it out by making the merge
+       again. A merge that something else has written to a repository counts as a commit that can
+       have changed everything: its content stays, and later merges compare the values.
+     - Rejected: one of several bases, or the lowest common ancestor instead of them (the result
+       would depend on the order of the commits, or bring back what was undone); a virtual base
+       version (a graph with conflicts in it, at the cost of its size); two parents in memory
+       (decision 73); a merge that leaves out what a side has undone only on request (nobody expects
+       it to come back).
+102. **`MERGE` creates only what it finds again, and the engine has no names of its own (0.5, #465,
+     #473, #474, #477, #548).** A second review of the query language found a lookup that took a list with a
+     node in it for a value without an order, a standing query that hid a column behind a name that it had
+     made up, a `MERGE` that created the same node for every row, and a `DELETE` that refused a target
+     for what the target leaves out.
+     - **`MERGE` refuses a value that does not equal itself.** A pattern matches where a property equals its
+       value, and null, NaN and every list or map that holds one of them equal nothing. The openCypher TCK
+       wants an error for null (`MergeReadOwnWrites`); Neo4j has one for null and NaN, and cannot store a
+       list with a null. Attributes can hold such lists and maps here, so the rule is the equality of the
+       matcher and no list of values. A property that a pattern gives two different values falls under it,
+       too. Rejected: an equality for `MERGE` alone in which null is null (it would find what a `MATCH` with
+       the same map does not), and creating such an element once per statement (the next one would create
+       it again).
+     - **`MERGE` does not ask how nodes are connected.** All else that a property of the pattern can read,
+       the properties, labels, types and weights of other elements, stays as it is when something is
+       created, so the same row asks for the same again. A degree and the answer of a subquery do not:
+       `{d: out_degree(a)}` asks for 0, creates the relationship, and asks for 1 from then on. A statement
+       with such a property is refused when it is planned. Rejected: comparing the pattern with what each
+       row created. Whether a statement is valid would depend on the data, and the comparison would miss
+       what a later row or clause changes (of two nodes that each record the degree of the other, the
+       second changes what the first asked for). Rejected, too: refusing every reference to an element
+       that the pattern creates, as Neo4j does since Cypher 25. Its properties are harmless, and the degree
+       of a node that was there before changes as well. The rule also refuses a degree that the creation at
+       hand leaves alone, as in a pattern of one node: a `WITH` before the clause computes it. What
+       `ON CREATE SET` changes is not checked: there the statement asks for the change.
+     - **A range over lists looks at every list.** A comparison of two lists is decided by their first items
+       that differ, and is null where these have no order, while the index, like `ORDER BY`, puts all values
+       in one. So the lists below another one are no run of the index. That they are lists is all that is
+       sure, and enough to leave out the other nodes.
+     - **What the engine computes ahead belongs to an expression, not to a name.** Between backquotes a name
+       can have any characters, so every name that the engine makes up can be one of the user's. Rejected:
+       reserved names (a valid query would fail, or run slower, for what it calls a column).
+     - **A check of the form refuses only what no row could do.** The TCK wants `DELETE 1 + 1` refused before
+       the statement runs. What an expression takes of a list is another matter: only the row shows it. Each
+       random target of the test is compared with the same expression behind a `WITH`, where the check
+       cannot see it.
+103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
+     #484, #485, #533, #536, #547, #549, #552, #553).** Two reviews found places where the engine did not
+     keep its own rules.
+     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
+       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
+       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
+       in other graphs. Now everybody asks for edges by graph, subject, predicate and object. An edge that
+       fits and is no triple is an error for every form of query and update, whatever it returns, and for
+       SHACL, the reasoner and `rdf.triples`. An edge that does not fit is not looked at. Attributes are the
+       triples of a reifier here, whether they can be one or not, so a pattern that asks for their
+       properties is told that they are none. The one exception is an answer that is there before: an `ASK`
+       does not go on to look for errors.
+     - **Rejected:** leaving such edges out without a word (a predicate with a typing error would make
+       answers incomplete, and nobody would know), and checking the whole snapshot first (nobody could ask
+       a workspace that holds other data beside its triples, and a `LIMIT 1` would cost a pass over all
+       edges of every version).
+     - **One function says which key a triple has (#547, #549).** `VALUES ?p { "cost" } ?s ?p ?o` found an edge
+       whose key is the text `"cost"`: the index was asked for the node ID of the literal. The same pattern
+       from a given subject found nothing. A union of graphs had the empty string as the name of the default
+       graph, so the key `urn:q ` (with a space) was a triple of it there and nowhere else. A predicate and a
+       graph have a key now, or none if the one is no IRI or the other no name, and every plan asks for it.
+       Rejected: an error for such a predicate, because no edge fits, and the literal can come from the data.
+     - **A path starts where its first step fits.** `?a :p+ ?b` went through all nodes of the graph, and so
+       through all of its edges. It reads those of `:p` first. Only `:p*` and `:p?` need every node, for the
+       paths of length zero.
+     - **`EXISTS` makes a constant of a triple term (#552).** A path of length zero leads from a constant to
+       itself, and from a variable only if the graph has the node. The hidden variable of a triple term
+       (decision 95) stayed one although the solution at hand gave all of its parts a value, so
+       `EXISTS { <<( :a :p ?o )>> :next? ?x }` was false where the pattern with the value written into it is
+       true. `EXISTS` now puts the triple terms at the ends of paths together before it looks at its pattern,
+       those inside others first. In other places it makes no difference, so they are left to the pattern.
+       The pre-bound variables of a SHACL query are no such case: they get their values as if `VALUES` gave
+       them, and a join makes no constants.
+     - **Following a version fails where a new index does.** A validator or a reasoner that moves to a
+       version with such an edge reads the same edges as a new one, or it is made anew.
+     - **`RdfView` shows edges as they are.** It is the tool of the others, and of whoever wants to see such
+       an edge; `RdfQuad::check` says what is wrong with it.
+     - **Copies are counted by the blank nodes that are there (#468).** The copies of a structure have
+       numbers, and an update must know which are taken. It asked for the first blank node of each copy. That
+       one can be a reifier, which is folded into attributes and no node, so the update left a gap, and the
+       labels were not those of loading the result. Any blank node of a copy tells now.
+     - **A parameter has the name of a variable (#479).** The results show the names of parameters, and a
+       line break in one made a header of two lines. The parser's rule for names decides now what a name is.
+       Rejected: an escape in the header, because the format has none.
+     - **Parameters keep their blank nodes (#553).** A new blank node gets a label that nothing uses. The
+       engine asked the terms that it knew for that, and a triple term is one term: nobody saw the blank node
+       in `<<( _:sparql1 :p :o )>>`, and `CONSTRUCT { [] :says ?t }` made another `_:sparql1`, unless
+       something had taken the term apart before. The labels in parameters are taken from the start now, at
+       any depth. The text of a query cannot name blank nodes, and queries of SHACL shapes cannot make any.
+     - **Results have one writer (#533).** Python had writers of its own for every format. The one for XML
+       searched the finished document for an attribute to see whether a literal has a base direction, and
+       found it in the text of a literal. Python hands its table to the Rust writers now, which takes a
+       quarter of the time. Anybody can make such a table, so `Solutions::new` checks it first.
+     - **Joins look up the variables that both solutions bind (#481).** The right side had one index, over
+       the variables that all of its solutions and all left ones bind. Where there is no such variable,
+       `MINUS` compared every pair, even if the sides have nothing in common and nothing can be removed. The
+       right solutions are in groups by the variables that they bind now. A left solution shares the same
+       variables with all of a group. If there are none, `MINUS` skips the group. Otherwise an index over
+       these finds the partners. What several groups give is merged by position, so the order of solutions
+       stays. A group has eight indexes at most, because each takes about as much memory as its solutions;
+       after that, one over a part of the variables finds candidates, which are compared as before.
+       Rejected: an index over each variable alone. Two common values can be a rare pair.
+     - **A match that waits keeps its groups only as long as there is room (#482).** `a.*z|a` finds every
+       `a`, but a `z` at the end would void them all, so they wait with the positions of their groups. The
+       limit of 16 MiB counted the threads of the matcher only. Now it counts these positions too. If they do
+       not fit, the matcher goes on after the last certain match with the start and the end of each, and
+       reads a match again for its groups when it is certain. It knows the end then: the first thread by
+       priority that finds a match there is the right one, so nothing behind it is read, and all of this is
+       at most three times the text. Rejected: an error (the pattern is harmless, and whether it fails would
+       depend on the text), and always reading twice (few texts need it).
+     - **An answer may nest deeper than a request (#484).** The WebAssembly session read the results
+       document of the library again with its own parser, whose limit of 128 levels is meant for requests.
+       One level of a triple term is two of JSON, so legal data with 62 to 64 levels made the answer an
+       error. The document goes into the response as the library writes it. Rejected: a higher limit there,
+       because the text would still be taken apart and put together again for nothing.
+     - **A graph has no results format (#485).** `sparql_query` checked how `format` is spelt, but gave
+       triples or a snapshot for `CONSTRUCT` and `DESCRIBE` before it looked at it. It asks the library for
+       the document first, which refuses a graph, as it refuses the answer of an `ASK` for CSV.
+     - **Hyphens in character classes as XML Schema 1.1 has them (#536).** `[^]` was a class with a `^`. The
+       grammar allows that, but the text of appendix G.4.1 excludes it, so it is an error now. `[--]` stays
+       valid, against the report: a hyphen before the `]` is a character, and only a range that starts or
+       ends with a bare hyphen is excluded (`[--z]`). The same rules give a meaning to classes that we
+       refused, such as `[a-k-z]` (their own example), `[\d-a]` and `[a--[b]]`. The test derives every class
+       of up to five tokens from the grammar.
+104. **A blank node belongs to one dataset, and a triple to a graph, not to an edge (0.5, second review
+     of ontologies and SHACL: #464, #466, #469, #471, #480, #483).** Three of the six findings took a
+     record for what it stands for: a label for a blank node, a parallel edge for a triple.
+     - **Versions share the blank nodes of the last version that both contain (#466, #471).** Labels say
+       how a node is described, so equal ones prove nothing. `integrate` looked for edges that both
+       versions still have, and a graph with a blank name became another one when it had lost its last old
+       triple. SHACL compared labels, and accepted the node of an unrelated document that is described
+       alike. One module (`rdf/blank.rs`) answers both now, from the histories: a label is shared if one of
+       the best common versions, which a merge would start from, has it anywhere. Rejected: following each
+       node through the commits (a node that is removed and added again under its label would be new, as
+       in no other part of the library); a mark in the snapshot that says where a node comes from (the
+       format would have to change, and edits by hand would not have it).
+     - **What cannot be known is not shared.** Documents, other lineages and what lies before a cut
+       (`without_history`) have no known common version with the data. A constant with such a node equals
+       nothing, so a gate says no where it said yes. The version that was cut is known on both sides.
+     - **The shapes keep their version, not their labels in the data.** Results name shapes and constants
+       as the shapes graph does. Rejected: new labels for the blank nodes of the shapes when they meet the
+       data (results would have names that nobody has written, and other ones after an update), and
+       refusing blank nodes in `sh:hasValue` (the Recommendation allows them, and they mean something
+       where shapes and data are graphs of one dataset). The price is that shapes from a snapshot keep its
+       history.
+     - **Queries see a stand-in.** SPARQL compares node IDs, so a parameter that the data does not share
+       enters a query under a label that no data has. It begins with U+10FFFF, which no label of RDF
+       contains, and it is the last one in every order. So nobody has to ask whether a label is free.
+       Before that it began with U+EFFFF, the last character that a label can have, and only the nodes
+       were asked: a label inside a triple term of the data could be the same (#546), and the report of a
+       result with both nodes made them one. Rejected: asking for the labels inside triple terms as well.
+       They are in an index that costs a pass over the data, which an update must not pay for.
+     - **Unions lose a triple with the last graph that has it (#480).** The conservative policy rebuilt when
+       an edge went whose triple another selected graph still had. It follows the commits of a path and
+       asks after each what the graphs have. Rejected: the net change alone (a triple that goes and comes
+       back would count as kept, which this policy does not promise), and a count for every triple in the
+       index (memory for all of them, for a question about a few).
+     - **One place writes the weight of a pair (#464).** `materialize` and `integrate` put edges into the
+       graph themselves and wrote the weight of the new edge over a smaller one. They ask the multigraph
+       code now (`Graph::add_records`), and in debug builds every commit checks that the weight of
+       each pair that it touched is the smallest of its edges.
+     - **Ontologies are read by the rule of decision 103.** `align`, `repair` and `integrate` refuse edges
+       that are no triples in what they read, and in what they write. The ends of a correspondence must
+       be absolute IRIs, whether an ontology knows them or not (#483), so `Correspondence::triple` can
+       fail. A report that cannot be written is an error and no panic (#469).
+     - **A reasoner knows its numbers.** The WebAssembly answer of an index listed a million triples to
+       count them. All but one of the numbers are sizes of relations. The last one, how many facts are no
+       RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
+       Studio shows them after every commit).
+105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
+     #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
+     an error: the values of a dictionary, the end of a name, an index, the name of a graph.
+     - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
+       stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
+       pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
+       their columns, and Polars and DuckDB also those of the fields in them. One that would be cut is an
+       error. Rejected: refusing a NUL in every name (keys of attributes can have it, and the tables of
+       `to_arrow` would no longer lead back to every snapshot), and leaving this to the documentation where
+       a look at the names is enough.
+     - **pandas itself says which levels of an index have a name.** PyArrow makes up names for the levels
+       without one, notes a range in the metadata alone, and asks for the levels by numbers, which pandas
+       takes for names where a level has a number as its name. So the levels with a name are taken from the
+       index by position, and the others are not read. A level with the name of a column is an error, as
+       for pandas, also where the two are equal (`set_index("id", drop=False)`). Rejected: telling a level
+       without a name by the look of its field (a real name can look so), and every level as an attribute
+       (row numbers on every edge).
+     - **A level goes over as pandas keeps it, in labels and codes (#562).** Written out by pandas, integer
+       labels become floats as soon as one row has no label, and two numbers above `2**53` became one. A
+       dictionary-encoded column says the same as the level and changes no label. Labels that no row uses
+       are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
+       that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
+       every type of a level).
+     - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
+       set for a list in the order of the hashes, so that the same frame had another digest in the next run,
+       and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
+       a `TypeError` with the name of the column. An integer next to floats becomes the equal float, for a
+       column needs a type. Rejected: attributes of the objects' own types (no table could give them back).
+     - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
+       share their dictionaries, and copying a large one for each small batch would cost more than the
+       rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
+       these are read for each batch. Rejected: comparing the values (as much work as copying them).
+     - **What a column holds does not depend on what it is for (#589).** The readers followed a dictionary of
+       dictionaries to its values in every column. Of the checks before them, only the one for attributes
+       did, so the IDs of a table were refused in a form in which attributes were read. One function now
+       tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
+       writes out for every row what a dictionary holds once.
+     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
+       that something cannot be converted if PyArrow raises them. The same handler covered the caller's
+       `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
+       others now runs before and outside: the stream is made, and extension arrays of pandas convert
+       themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
+       frames alone, as the issue proposed (PyArrow's classes have the same problem, and extension arrays
+       run within that conversion).
+     - **Arguments are converted once and first.** A stream can be read once, and an object that stands
+       for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
+       leaves the conversion that counts for later.
+     - **Only a `bool` is a switch.** Functions written in Python took the truth of any value, by which
+       `"false"` is true, while the native ones refuse it. A test now calls every public function with other
+       values where its signature has a `bool` or a `str`. Rejected: reading words such as `"false"`.
+     - **rdflib's name of the default graph names no other.** A graph with this IRI is an error in
+       `to_rdflib`. Rejected: another name for it in rdflib, which nobody has given.
+     - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
+       chosen ways need, so that wheels without the others can be measured.
+106. **An argument means what Python says it means, and an object says at once what it cannot do
+     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
+     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
+     caller's methods for its own. Native objects that no pickle can bring back were written with two of
+     the six protocols.
+     - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
+       other function follows. It also makes a plain int of an instance of a subclass, without a call of
+       the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
+       read through `<`, `>>`, `abs()` or `int()`, which a subclass can redefine, PyO3's conversion to 128
+       bits included. Rejected: PyO3's own lookup of special methods (private) and the C function
+       (`unsafe`).
+     - **An error belongs to whoever runs.** The class of an exception does not tell whether the number was
+       too large or the caller's method failed. So the reader finds out first whose method will convert
+       the object, and only the conversion of a plain int can mean "out of range". The price is a plain
+       `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
+       traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
+       (it may have effects).
+     - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
+       own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
+       `pandas.Timestamp` has its nanoseconds.
+     - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
+       there, with every protocol. Each native class has the method, so that the source shows it.
+       Rejected: adding it to all classes when the module is imported, where nobody would look for it.
+     - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
+       copy is the object itself. Pickles would need a second way to make them, from parts that nothing
+       has checked, and the lists and dicts that they return pickle already.
+     - **A pickle has the bits of every float (#587).** Protocol 0 writes floats as text and every NaN as
+       `nan`. A `Diff` kept their bits there and the exception that lists its conflicts did not, so the
+       starting value in it no longer fitted the version. All exceptions and all classes that hold
+       attribute values keep them now, by a stand-in that is pickled in place of a NaN. It is there for
+       protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
+       a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
+       (an unpickler that admits known names only would have to admit `pickle.loads`).
+     - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
+       time and the estimate of a heuristic took `int` objects only, while the position of the same variable
+       in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an
+       attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
+       plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
+       `from_networkx` already converts all three where they come from data).
+     - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
+       objects whose methods raise, and every class of the package is copied, and pickled with each
+       protocol. A class that no test knows is a failure. Three of the five defects had been within reach
+       of tests that stopped early: at one method of a subclass, at `__index__`, at one protocol.
+107. **What a user has not changed is not sent, and one thing is taken for one thing only (0.5, second
+     review of the Playground and the WebAssembly build).** Four of its findings had one cause: a form, a
+     staged edit and a list kept copies of an edge from the time when it was picked. The others were
+     about values that the wrapper or the protocol took for something else.
+     - **Staged edits are operations that are applied anew.** Each holds the names that it is about and
+       what the user changed, down to single attributes, and the list is applied to the head whenever the
+       list or the head changes. Complete edits exist only at that moment, for the commit. So unstaging an
+       edit, a merge and a revert need no code that corrects others: there is nothing to correct. Rejected:
+       refreshing the copies in each of the four places (the next feature that moves the head would be the
+       fifth), and complete edits that are adjusted when another one goes (which part of them the user
+       meant is lost by then).
+     - **An edit that has lost what it is about is marked, not dropped.** It stays with the reason, and
+       nothing is committed until the user unstages it. Edits are found out that way where the page needs
+       the state anyway, for parallel edges. For all others the engine stays the judge, when it gets them
+       together: rules that are written twice drift apart.
+     - **A generated key is settled when the edge is staged**, by the engine's rule. If it were settled
+       by the commit, unstaging one new edge would give its number to the next one, and an edit of the
+       first would change the second.
+     - **The form shows the edge that it names**, on the head with the staged edits, until the user writes
+       into a field. "Set" makes the edge what the form shows, so nobody has to know what was written and
+       what was filled in, and the edit keeps the difference. Rejected: comparing with what the form showed
+       at first (a value could then be visible in the form, be "set", and not arrive).
+     - **The page reads the notation that it writes**: JSON, and `NaN`, `Infinity` and `-Infinity`, which
+       JSON lacks. Rejected: strings or tags for these numbers in the forms (a second notation, and a
+       string that looks like one could not be told apart).
+     - **A tagged number is a number everywhere.** `{"$int": "3"}` where an object belongs is refused like
+       `3`. Rejected: refusing it for attributes only (parameters, arguments and maps by node ID are read
+       by the same function, and had the same defect).
+     - **Changes of a part keep the rest, in the protocol as well.** `set_parallel_edge` takes the weight,
+       the attributes or both, as in Python. That a missing part means "none" can be seen in no request.
+     - **Plain objects are recognized by what they inherit**, which is nothing or an `Object.prototype`, of
+       any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
+       frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
+       read through its own iteration, because proxies and drafts keep their entries elsewhere.
+     - **What the page shows belongs to what the user did last** (third review, #564–#569). An answer,
+       its time, its marks on the canvas and a graph that it built are one thing: the next run of the
+       same tool takes them back before it begins, so nothing of them can stand beside an error. While
+       the fields are only being edited the answer stays, for it is still right, and says which question
+       it answers. An error goes when the page fills in the fields or another version is viewed. What the
+       page has filled in by itself goes with the graph or the selection that it was for, and what the
+       user has written stays. Rejected: emptying the answer at the first keystroke (whoever changes a
+       number wants to compare).
+     - **Whoever changes a graph goes on with it**, and whoever tries to: staging, unstaging, commits,
+       branches, merges and reverts count, also when the engine refuses them, and a file that is still
+       being read does not replace the graph then. Looking around does not count, be it at versions or
+       with queries and algorithms. Rejected: counting that too (a file that takes a minute would hardly
+       ever open), and counting only what succeeded (a refused commit is work as well).
+     - **Marks have an owner.** The last run and the live index each have their own, for one version, and
+       what is cleared comes back only with something new: a run, a new index, or a commit that the index
+       has followed. Rejected: marks of the index that are made whenever its version is viewed, which
+       nothing could clear.
+     - **Two nodes in a result are not an edge.** A node and its dominator, or two nodes that are likely
+       to be linked, are marked along the edge between them if the graph has it and with a dotted line
+       otherwise. A search against the arcs marks the arcs that it followed. Of the scores for all pairs
+       without an edge the ten best are drawn. Rejected: the arc in the opposite direction (it says that
+       the node dominates its dominator), a line for every pair, and no marks at all.
+     - **A selection is the question.** "Use selection" takes the selected nodes as they are, one node as
+       both ends if it is selected as both, and fills in arguments that can be left out as well. The page
+       proposes nodes only where one is needed and none is selected. Whether an algorithm takes the same
+       node twice is for the engine to say, and a test asks it about every one. Only flows and cuts
+       refuse; for them the page proposes a second node, and says so. An algorithm that is merely chosen
+       gets the selection only if the viewed version has all of it.
+     - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
+       of the view, at a distance at which neither it nor its name covers another. The view stays unless
+       the node would be outside of it. A graph that an algorithm has built has places and a view of its
+       own, so the way back leads to the former ones. A layout that is still moving the nodes gives way
+       to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
+       on top of each other), and showing the whole graph after every node (the user's own view would be
+       gone).
 108. **A page has one place for each fact, and says what that place says (0.5, second and third review
-    of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
-    second review found the same defect one step further out: between the page and its worker, between
-    the ways that lead to one version, and between a sentence and the report that it describes.
-    - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
-      what a click meant depended on which of the two had changed last. Commands are numbered now, carried
-      out in their order and judged by the state that they find; a frame tells the whole state and the
-      last command in it. A command says what is wanted (a city, a step), not where it stood on the
-      screen. Rejected: waiting for the answer to each command (a key held down would be as slow as the
-      slowest frame); correcting the page's copy where a finding showed it wrong (three places, and
-      the next control would be the fourth).
-    - **A version has one state, however one gets to it.** A table that is due at a multiple of 15
-      seconds comes into use with the next change, so it belongs to versions like everything else that the
-      page says about them. A branch begins when its version was made. Rejected: the clock as part of the
-      state (one version would then have two tables, and its number would not say which); a refresh as a
-      version of its own (the numbers would depend on the mode). The costs: a table comes 0.6 ms late on
-      average, and in a network where nothing changes any more it would never come.
-    - **What stands still is computed from scratch.** The index that follows the changes gives a shortest
-      route, and of two equally fast ones it can keep another than a new index takes. While the network
-      moves nobody can tell; but a version that was the newest one when the clock stopped had one route
-      then and the other when somebody came back to it. So it gets a new index at rest, like the versions
-      of the past.
-    - **The Studio counts statements, not properties.** An annotation is what a reifier of a triple says.
-      The model keeps most of them as attributes of an edge and some as triples, so a query over either
-      part miscounts, and one over names takes ordinary data for annotations. SPARQL has one view of both,
-      which is the view of the exported text. Rejected: counting in the text (once per format), and
-      knowing in the page how the engine divides them. The price is an export with entailments that takes
-      about 50 ms longer, for the first SPARQL query on that version.
-    - **Two numbers of triples have two names.** The export said how many triples the version keeps, 5,204,
-      beside a text of 6,392. Its number is that of the text now, *triples written*, and the other one
-      stands beside it as *triples kept*, which is also the name of the column in the history. Rejected: the
-      number of the text everywhere (the reasoner counts what is kept, 5,204 asserted and 12,268 inferred
-      triples, and a difference between versions shows an annotated triple as one change); counting the
-      annotations apart (a version keeps some of them as triples, which would then be missing from its
-      own count).
-    - **A decision is about the version that was on display.** The third review lost a curator's note: the
-      Studio resolved a conflict that was found between two versions on the branches, one of which had
-      moved on, and wrote the old values over the new ones. A conflict goes with its two versions now, a
-      repair with the version that it was computed for, and accepting or rejecting a correspondence with
-      what the row said. The method that writes compares, not the page, and writes nothing if the head says
-      something else. Rejected: merging again without a word when a branch has moved (whoever has read the
-      choices once would not read them again); refusing every action while an older version is on display
-      (what has not changed since can be decided there).
-    - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
-      matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
-      matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
-      that a repair took a doubtful axiom for certain. A row is an axiom now, with all values of what the
-      studio reads, and the engine gets only what it compares or weighs. The standing query gives what the
-      edges hold, and another query what is in triples; it costs 0.4 ms on a version without any.
-      Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
-      nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
-      confidence); refusing such annotations (they are RDF like any other).
-    - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
-      RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
-      correspondence could leave its ends behind. Two branches that each took other triples of a term, such
-      as the year in which two patients were born, merged without a conflict into a version that no format
-      could write, nor any version after it. The studio's edits take such terms along now, and its merges
-      and undos say that nodes are implied by their edges (decision 112). At first the studio did that
-      itself: it made such a merge again with a version of its own, from which the terms were gone, so the
-      merge recorded a version that nobody had made. Rejected: a commit that tidies up after the merge
-      (undoing the merge would be refused then, because its triple comes back and the term does not);
-      leaving such terms out of the text (it would not have the content of the version).
-    - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
-      with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
-      name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;
-      the next ones take the map of the last version before them that has one, corrected where the
-      difference between the two touches a label, which takes 0.01 ms to find out. Rejected: a fourth
-      index that follows every version (each commit would pay for names that no view may ask for); a
-      query for each name (some views show a thousand).
-    - **A field stands where somebody has put it.** A view is drawn anew after every action, and its lists
-      went back to their first entry: a merge of Alice's branch where Bob's was chosen, another commit undone
-      than the one that was read about a moment before. Choices that only an action reads are kept by the
-      ID of their field; the text of a query is its own even when it is empty, and an example is put there
-      only when one is chosen.
-    - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
-      it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
-      the engine cannot follow, and for no other reason. Names that come from a query are looked up
-      among the own properties of a row, because every object inherits `constructor`.
-    - **A sentence about a report says what the report proves.** The Lab's page was written for the report
-      on the site, and other parameters made its sentences false: a search that was skipped or stopped, a
-      sample without a floor, a single year. The sentences that depend on parameters are functions of the
-      report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
-      What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
-      data for other programs too); refusing the parameters (a run without the search is the quick one).
-      The Studio had such a sentence about its merges, that two coherent branches met in unsatisfiable
-      classes, written for the order in which its scenario is told. It asks the reasoners of the two
-      versions now, and lays to the merge only what neither had.
-    - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
-      is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
-      median from one function. The published figures stay as they were measured, with a note on what the
-      old median was.
+     of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
+     second review found the same defect one step further out: between the page and its worker, between
+     the ways that lead to one version, and between a sentence and the report that it describes.
+     - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
+       what a click meant depended on which of the two had changed last. Commands are numbered now, carried
+       out in their order and judged by the state that they find; a frame tells the whole state and the
+       last command in it. A command says what is wanted (a city, a step), not where it stood on the
+       screen. Rejected: waiting for the answer to each command (a key held down would be as slow as the
+       slowest frame); correcting the page's copy where a finding showed it wrong (three places, and
+       the next control would be the fourth).
+     - **A version has one state, however one gets to it.** A table that is due at a multiple of 15
+       seconds comes into use with the next change, so it belongs to versions like everything else that the
+       page says about them. A branch begins when its version was made. Rejected: the clock as part of the
+       state (one version would then have two tables, and its number would not say which); a refresh as a
+       version of its own (the numbers would depend on the mode). The costs: a table comes 0.6 ms late on
+       average, and in a network where nothing changes any more it would never come.
+     - **What stands still is computed from scratch.** The index that follows the changes gives a shortest
+       route, and of two equally fast ones it can keep another than a new index takes. While the network
+       moves nobody can tell; but a version that was the newest one when the clock stopped had one route
+       then and the other when somebody came back to it. So it gets a new index at rest, like the versions
+       of the past.
+     - **The Studio counts statements, not properties.** An annotation is what a reifier of a triple says.
+       The model keeps most of them as attributes of an edge and some as triples, so a query over either
+       part miscounts, and one over names takes ordinary data for annotations. SPARQL has one view of both,
+       which is the view of the exported text. Rejected: counting in the text (once per format), and
+       knowing in the page how the engine divides them. The price is an export with entailments that takes
+       about 50 ms longer, for the first SPARQL query on that version.
+     - **Two numbers of triples have two names.** The export said how many triples the version keeps, 5,204,
+       beside a text of 6,392. Its number is that of the text now, *triples written*, and the other one
+       stands beside it as *triples kept*, which is also the name of the column in the history. Rejected: the
+       number of the text everywhere (the reasoner counts what is kept, 5,204 asserted and 12,268 inferred
+       triples, and a difference between versions shows an annotated triple as one change); counting the
+       annotations apart (a version keeps some of them as triples, which would then be missing from its
+       own count).
+     - **A decision is about the version that was on display.** The third review lost a curator's note: the
+       Studio resolved a conflict that was found between two versions on the branches, one of which had
+       moved on, and wrote the old values over the new ones. A conflict goes with its two versions now, a
+       repair with the version that it was computed for, and accepting or rejecting a correspondence with
+       what the row said. The method that writes compares, not the page, and writes nothing if the head says
+       something else. Rejected: merging again without a word when a branch has moved (whoever has read the
+       choices once would not read them again); refusing every action while an older version is on display
+       (what has not changed since can be decided there).
+     - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
+       matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
+       matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
+       that a repair took a doubtful axiom for certain. A row is an axiom now, with all values of what the
+       studio reads, and the engine gets only what it compares or weighs. The standing query gives what the
+       edges hold, and another query what is in triples; it costs 0.4 ms on a version without any.
+       Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
+       nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
+       confidence); refusing such annotations (they are RDF like any other).
+     - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
+       RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
+       correspondence could leave its ends behind. Two branches that each took other triples of a term, such
+       as the year in which two patients were born, merged without a conflict into a version that no format
+       could write, nor any version after it. The studio's edits take such terms along now, and its merges
+       and undos say that nodes are implied by their edges (decision 112). At first the studio did that
+       itself: it made such a merge again with a version of its own, from which the terms were gone, so the
+       merge recorded a version that nobody had made. Rejected: a commit that tidies up after the merge
+       (undoing the merge would be refused then, because its triple comes back and the term does not);
+       leaving such terms out of the text (it would not have the content of the version).
+     - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
+       with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
+       name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;
+       the next ones take the map of the last version before them that has one, corrected where the
+       difference between the two touches a label, which takes 0.01 ms to find out. Rejected: a fourth
+       index that follows every version (each commit would pay for names that no view may ask for); a
+       query for each name (some views show a thousand).
+     - **A field stands where somebody has put it.** A view is drawn anew after every action, and its lists
+       went back to their first entry: a merge of Alice's branch where Bob's was chosen, another commit undone
+       than the one that was read about a moment before. Choices that only an action reads are kept by the
+       ID of their field; the text of a query is its own even when it is empty, and an example is put there
+       only when one is chosen.
+     - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
+       it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
+       the engine cannot follow, and for no other reason. Names that come from a query are looked up
+       among the own properties of a row, because every object inherits `constructor`.
+     - **A sentence about a report says what the report proves.** The Lab's page was written for the report
+       on the site, and other parameters made its sentences false: a search that was skipped or stopped, a
+       sample without a floor, a single year. The sentences that depend on parameters are functions of the
+       report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
+       What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
+       data for other programs too); refusing the parameters (a run without the search is the quick one).
+       The Studio had such a sentence about its merges, that two coherent branches met in unsatisfiable
+       classes, written for the order in which its scenario is told. It asks the reasoners of the two
+       versions now, and lays to the merge only what neither had.
+     - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
+       is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
+       median from one function. The published figures stay as they were measured, with a note on what the
+       old median was.
 
-    The third review found figures that were right for another moment, another year or another network than
-    the one on display, or that counted something else than their labels said.
+     The third review found figures that were right for another moment, another year or another network than
+     the one on display, or that counted something else than their labels said.
 
-    - **An animation has no time of its own (#570).** While an event strikes, the Lab's map still shows the
-      state before it, and the counter of lost pallet-days took that state without the days that it had
-      lasted: 4,643 became 1,526 for the length of a strike. The day of the strike counts for every figure
-      now, whatever the picture is doing; the counter stands still and never runs back.
-    - **Where nothing is lost, the page says so (#593).** The charts were made for a report with losses. In
-      one without, the exceedance curve was drawn from divisions by zero, two tables were empty, and a
-      minimum cut was unique "in all 0 events". A chart or a table of losses that has none is a sentence
-      now, and a scale has a length however small the largest loss is. The browser test goes through every
-      view of such reports, and of one with a single lost pallet, and looks for values that are no numbers.
-    - **A percentage says of what (#607).** The exceedance curve gives a share of the events and was
-      labelled with the total demand. It names the events now, and the cards that give a share of the
-      demand say that.
-    - **The report rounds nothing away that the page would show (#572).** The median of an even number of
-      flows can lie halfway between two counts, and it lost that half on its way into the report: 31,191
-      paths instead of 31,191.5 on the site. The page decides how much of a number it writes, and writes a
-      half where there is one.
-    - **A rank stands beside the figure that was ranked (#573).** The simulated years are ranked by the sum
-      of what their events lose one by one, and a year shown on the map loses what its events do together:
-      in one report 99,655 pallet-days, which 8 of 500 years exceed, where the sentence promised one in 100
-      at most. The rank is given with the sum, the place in the chart follows it, and the replay's amount
-      stands on its own. Rejected: ranking by the replayed loss (every one of 10,000 years would have to be
-      followed day by day).
-    - **An intact network serves its customers (#571).** The Lab calls every pallet that does not arrive the
-      loss of an event: in the risk, the annual loss, the replays and the captions. The generator kept that
-      promise for its first version only. In small networks the depot that closes or the ferry that retires
-      left customers short before anything had happened, 341 pallets a day in one of them, which the page
-      began without and then counted to the last day of the year, and the report to the last repair. A
-      quarter widens the lanes in the way now and says so, and a run that still finds an undamaged network
-      short ends with an error. Rejected: carrying the shortfall through report and page (each figure would
-      need a second one, of what the event adds); a scale of the trunk lanes that suits every version (it
-      does not help a depot's feeders, and the first version would change for the sake of a later one);
-      refusing such seeds (small networks are the quick ones). The page's tests take small reports, too.
-    - **Two counts that are compared count the same thing (#603).** The lazy greedy evaluated 10 merged plans
-      "after the standalone ones instead of 79" of the greedy planner, whose number had the 17 standalone ones
-      in it. The report gives both from the same start now, 10 and 62, beside the total.
-    - **Counters of the run and of a planner do not mix (#604).** The diagram of the portfolio called the 154
-      successful merges of the whole run the ones that the greedy planner had tried, and gave that planner's
-      conflicts beside them. All its numbers are the planner's now (89 tried, 6 kept, 2 conflicts, the rest
-      evaluated and passed over, or over the budget); the run's counters say that they are of the run.
-    - **A parameter is shown as it was given (#605).** Beside "run it yourself", a seed beyond 2^53 stood
-      rounded, and the rounded one makes another network. The page reads such integers as BigInt, as the
-      WebAssembly wrapper does. Rejected: a second field with the seed as text (the next large parameter
-      would need one, too, and reports that exist would stay wrong); the source text that `JSON.parse` hands
-      to its callback in newer browsers (older ones would go on rounding without a word). The view gives the
-      whole command now: with the density missing among the parameters, no digit would have helped.
-    - **An error that cannot be estimated is unknown, not zero (#606).** The spread within the strata gives
-      the standard error, and a stratum with one event has none to show. Such strata were left out of the
-      sum, so a sample with one event in each had an annual loss of 29,541 ± 0; another gave 25,315 for the
-      same network. The estimator returns nothing then, the report `null`, and the page says why and what
-      would help. A spread of zero that two or more events show is still ± 0. Rejected: pooling strata with
-      single events (an upper bound at best, and the reader would have to know which); an error of the other
-      strata alone (too small, and it would not say so).
-    - **The version that somebody has chosen stays until he chooses another (#574).** Showing a line went
-      by the clock, and the clock stands for the last version of its microsecond. So a click on the line
-      that was on display already, or dropping the branch beside it, moved on from version 18,239 to
-      18,240. Showing a line again does nothing now. Another line keeps the version, too, if both have
-      it, for it is the same one there; only if not, the clock decides. A new branch still begins with
-      its own version.
-    - **A comparison belongs to the tables that it compares (#575).** What the failures mean for the
-      cities was computed five times per second and kept. After a pause it was of a moment before; after
-      another city or mode was chosen, it was of routes that nobody saw any more. At rest it is computed
-      for the frame that it goes into. While the network runs it may be 200 ms old (in a storm it takes
-      two of them), and any command makes it void, whatever the command does: a list of those that matter
-      would be one more thing to keep complete. The card of a city, whose latency stayed that of the
-      click, follows as well.
-    - **The example follows the rule of the page (#590).** "A version has one state" had changed the page and
-      not the Python example, which went on replacing a table at the very moment it was due, so at 15, 30, 45
-      and 60 seconds the two told of different routes in the same version. The percentages of the guide are
-      by the page's rule now, 13.6% instead of 13.3% for a table of 15 seconds. Both languages check the same
-      list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
-      them two policies (the guide offers the example as the page's measurement).
+     - **An animation has no time of its own (#570).** While an event strikes, the Lab's map still shows the
+       state before it, and the counter of lost pallet-days took that state without the days that it had
+       lasted: 4,643 became 1,526 for the length of a strike. The day of the strike counts for every figure
+       now, whatever the picture is doing; the counter stands still and never runs back.
+     - **Where nothing is lost, the page says so (#593).** The charts were made for a report with losses. In
+       one without, the exceedance curve was drawn from divisions by zero, two tables were empty, and a
+       minimum cut was unique "in all 0 events". A chart or a table of losses that has none is a sentence
+       now, and a scale has a length however small the largest loss is. The browser test goes through every
+       view of such reports, and of one with a single lost pallet, and looks for values that are no numbers.
+     - **A percentage says of what (#607).** The exceedance curve gives a share of the events and was
+       labelled with the total demand. It names the events now, and the cards that give a share of the
+       demand say that.
+     - **The report rounds nothing away that the page would show (#572).** The median of an even number of
+       flows can lie halfway between two counts, and it lost that half on its way into the report: 31,191
+       paths instead of 31,191.5 on the site. The page decides how much of a number it writes, and writes a
+       half where there is one.
+     - **A rank stands beside the figure that was ranked (#573).** The simulated years are ranked by the sum
+       of what their events lose one by one, and a year shown on the map loses what its events do together:
+       in one report 99,655 pallet-days, which 8 of 500 years exceed, where the sentence promised one in 100
+       at most. The rank is given with the sum, the place in the chart follows it, and the replay's amount
+       stands on its own. Rejected: ranking by the replayed loss (every one of 10,000 years would have to be
+       followed day by day).
+     - **An intact network serves its customers (#571).** The Lab calls every pallet that does not arrive the
+       loss of an event: in the risk, the annual loss, the replays and the captions. The generator kept that
+       promise for its first version only. In small networks the depot that closes or the ferry that retires
+       left customers short before anything had happened, 341 pallets a day in one of them, which the page
+       began without and then counted to the last day of the year, and the report to the last repair. A
+       quarter widens the lanes in the way now and says so, and a run that still finds an undamaged network
+       short ends with an error. Rejected: carrying the shortfall through report and page (each figure would
+       need a second one, of what the event adds); a scale of the trunk lanes that suits every version (it
+       does not help a depot's feeders, and the first version would change for the sake of a later one);
+       refusing such seeds (small networks are the quick ones). The page's tests take small reports, too.
+     - **Two counts that are compared count the same thing (#603).** The lazy greedy evaluated 10 merged plans
+       "after the standalone ones instead of 79" of the greedy planner, whose number had the 17 standalone ones
+       in it. The report gives both from the same start now, 10 and 62, beside the total.
+     - **Counters of the run and of a planner do not mix (#604).** The diagram of the portfolio called the 154
+       successful merges of the whole run the ones that the greedy planner had tried, and gave that planner's
+       conflicts beside them. All its numbers are the planner's now (89 tried, 6 kept, 2 conflicts, the rest
+       evaluated and passed over, or over the budget); the run's counters say that they are of the run.
+     - **A parameter is shown as it was given (#605).** Beside "run it yourself", a seed beyond 2^53 stood
+       rounded, and the rounded one makes another network. The page reads such integers as BigInt, as the
+       WebAssembly wrapper does. Rejected: a second field with the seed as text (the next large parameter
+       would need one, too, and reports that exist would stay wrong); the source text that `JSON.parse` hands
+       to its callback in newer browsers (older ones would go on rounding without a word). The view gives the
+       whole command now: with the density missing among the parameters, no digit would have helped.
+     - **An error that cannot be estimated is unknown, not zero (#606).** The spread within the strata gives
+       the standard error, and a stratum with one event has none to show. Such strata were left out of the
+       sum, so a sample with one event in each had an annual loss of 29,541 ± 0; another gave 25,315 for the
+       same network. The estimator returns nothing then, the report `null`, and the page says why and what
+       would help. A spread of zero that two or more events show is still ± 0. Rejected: pooling strata with
+       single events (an upper bound at best, and the reader would have to know which); an error of the other
+       strata alone (too small, and it would not say so).
+     - **The version that somebody has chosen stays until he chooses another (#574).** Showing a line went
+       by the clock, and the clock stands for the last version of its microsecond. So a click on the line
+       that was on display already, or dropping the branch beside it, moved on from version 18,239 to
+       18,240. Showing a line again does nothing now. Another line keeps the version, too, if both have
+       it, for it is the same one there; only if not, the clock decides. A new branch still begins with
+       its own version.
+     - **A comparison belongs to the tables that it compares (#575).** What the failures mean for the
+       cities was computed five times per second and kept. After a pause it was of a moment before; after
+       another city or mode was chosen, it was of routes that nobody saw any more. At rest it is computed
+       for the frame that it goes into. While the network runs it may be 200 ms old (in a storm it takes
+       two of them), and any command makes it void, whatever the command does: a list of those that matter
+       would be one more thing to keep complete. The card of a city, whose latency stayed that of the
+       click, follows as well.
+     - **The example follows the rule of the page (#590).** "A version has one state" had changed the page and
+       not the Python example, which went on replacing a table at the very moment it was due, so at 15, 30, 45
+       and 60 seconds the two told of different routes in the same version. The percentages of the guide are
+       by the page's rule now, 13.6% instead of 13.3% for a table of 15 seconds. Both languages check the same
+       list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
+       them two policies (the guide offers the example as the page's measurement).
+109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
+     #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
+     #602).** The checks that decision 89 had
+     added looked at less than they claimed, and one of them could wait forever.
+     - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
+       Windows a job object has all of these processes, because a command starts suspended until it is in
+       there; elsewhere a process group has them. The job also ends them when somebody ends the script itself;
+       the group does not, so there the script answers to the signal. A process can leave its group, so the wait
+       for the output after the limit has an end as well, and the result says that something may still run.
+       Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
+       file (a command would count as done while its children still write).
+     - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
+       two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
+       have several times that, and a test compares the two. A mutant that is ended is not caught, because
+       nobody knows what its run would have shown. Logs and summaries are written on the way, for a run
+       that is ended from outside.
+     - **A check inside the script only computes and asks** (#581). It is a thread, and nobody can end a thread:
+       at the limit the run went on, and so did the command that the thread waited for. All commands of the script now
+       go through one function, which gives them what is left of the time of the check, and ends them. What
+       changes files is a command of its own, such as the installation for the coverage run. Rejected: a
+       process for every check (they use what the script has read), and a list of the running processes for the main
+       thread to end (the other thread could start the next one in between).
+     - **No two runs share a directory** (#582), of evidence, of kept artifacts or of a benchmark that names itself.
+       The time in a name is not enough: two runs of the same second wrote one summary and the same logs, and the
+       result of one stood in the evidence of the other. A run takes its name by making the directory, and a name
+       that is taken gets a number. Rejected: a random part or the process ID in every name, which people type and
+       sort. An explicit `--run-id` of a benchmark is written anew, as before.
+     - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
+       required files had been forgotten when a module was added. Rejected: whatever lies in the source
+       directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
+       earlier build has the same). The fingerprint of the evidence stays a list of inputs, as it covers
+       changes that are not committed. **What an installer refuses, the check refuses** (#595), and says why
+       instead of failing with an exception. `RECORD` was read as pairs of name and digest, so a row that uv cannot
+       read passed. The rules come from a comparison with uv and pip on 43 altered wheels; they are written down
+       in the script, because the check runs without either.
+     - **What is measured is read from what was checked.** The evaluation of the ontology matcher takes the
+       documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
+       and the version of the converter; reading everything again takes four seconds.
+     - **A report is compared with its headline**: threads, environment, build of the library, graphs, profile
+       and seed of the library benchmark. What older runs did not record is not held against them. And there is no
+       report of nothing (#577): settings that measure nothing are refused before the run, misspelled parts among
+       them, and an earlier report stays until everything that was asked for has been measured. The benchmark of
+       the cancellation accepted timeouts that the library refuses, and reported that every call was in time.
+       What a benchmark calls equal is equal as its own library sees it, Arrow tables with their schema (#583): the
+       two ways to export edges were compared after a conversion to lists, which hid other types and another
+       order. A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
+       was called relative, although it is divided by max(1, |optimum|), and was above the published bound.
+     - **The API reference is read from the sources and compared with the installed package**, names, kinds and
+       defaults of all parameters. So the site needs no build of the extension, and a construct that the
+       generator does not know cannot show a wrong call for long.
+     - **A name of another library has its module in front**, in signatures and in the text (`rdflib.Graph`). A
+       bare name leads to the entry of this package.
+     - **The decision log stays a list with written numbers.** The site shows them and links the references;
+       GitHub needs the entries in order. Rejected: a heading for each decision and links with anchors in
+       the sources, which change the lines that every open branch appends to or refers from.
+     - **Checks of what the last merge puts right are expected failures until then.** Branches that add
+       decisions and mutation controls side by side leave the log in the order of the merges and the totals
+       behind. `unittest.expectedFailure` fails the suite once such a check succeeds, so the mark cannot be
+       forgotten after the work, only with it. Rejected: tests that fail in every branch until the last one
+       is merged, among which other failures would go unnoticed.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
-    #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
-    in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
-    out what loops add.
-    - **No handle decides what an index does (#532).** A handle is the place at which the lineage first
-      saw an ID, so it depends on branches that are long dropped. Builds now start from the nodes,
-      updates take their changes, and searches break ties, in the order of the IDs, and a budget grows
-      with the nodes and edges of the version instead of its largest handle. A test follows every kind of
-      index along random histories on two lineages that differ in dropped branches only, with budgets
-      small enough to run out, and compares modes, reasons, counters and results. The price is a sort of
-      the changes, and a table of ID ranks for the first build of a lineage that has none (strong
-      components of 200,000 nodes and a million arcs: 264 ms instead of 185 ms, once). Rejected: new
-      handles for small branches (see decision 84); calling the counters approximate (they also decide
-      between an update and a rebuild, which differ in seconds).
-    - **The storage still follows handles.** They are the indexes of the persistent vectors, so which nodes
-      share a block (`copied_blocks`), and how many writes pay for a dense array as long as the largest
-      handle (`densified`), depends on them. Neither changes a result or a decision to rebuild.
-    - **A repair may cost what the search can cost (#532).** Repairing the certificate of a strong
-      component reads the list of one end of the removed arc, a search from the other end perhaps two
-      entries. A repair therefore reads at most 64 entries more than the shorter of the two lists has.
-      Before, it could take half of what was left of the budget, so an update that removed arcs at
-      several hubs ran out of it and rebuilt. Rejected: no repair at hubs (the component would lose its
-      certificate, and every later removal would need a search).
-    - **Small residuals are scaled, not watched (#538).** Near the smallest float a push rounds as much
-      into the residuals as it takes out, so the push method went round in circles. Residuals, thresholds
-      and scores are kept times 2¹⁰⁰⁰, and the smallest `epsilon` takes the pushes that the method needs
-      in exact arithmetic. Rejected: an error when the residuals stop shrinking (there is a right result);
-      a smallest `epsilon` (it would depend on the weights).
-    - **The graph decides how Dijkstra adds real costs, not the search (#540).** It adds exactly if the
-      largest whole cost times the number of nodes exceeds 2⁵³, whatever other costs there are; below
-      that, float sums of whole numbers are exact. All functions therefore compare the same paths in the
-      same way. Rejected: exact sums along the paths that a float search found (it can find a wrong path
-      or cross a cutoff); exact sums for every graph (slower where they change nothing).
-    - **A size check counts exactly, or the memory is asked (#534, #539).** The edges of a product follow
-      from the degrees and loops of its factors, so the check has no margin that a loop could slip
-      through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
-      in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
-      version holds.
+     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
+     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
+     out what loops add.
+     - **No handle decides what an index does (#532).** A handle is the place at which the lineage first
+       saw an ID, so it depends on branches that are long dropped. Builds now start from the nodes,
+       updates take their changes, and searches break ties, in the order of the IDs, and a budget grows
+       with the nodes and edges of the version instead of its largest handle. A test follows every kind of
+       index along random histories on two lineages that differ in dropped branches only, with budgets
+       small enough to run out, and compares modes, reasons, counters and results. The price is a sort of
+       the changes, and a table of ID ranks for the first build of a lineage that has none (strong
+       components of 200,000 nodes and a million arcs: 264 ms instead of 185 ms, once). Rejected: new
+       handles for small branches (see decision 84); calling the counters approximate (they also decide
+       between an update and a rebuild, which differ in seconds).
+     - **The storage still follows handles.** They are the indexes of the persistent vectors, so which nodes
+       share a block (`copied_blocks`), and how many writes pay for a dense array as long as the largest
+       handle (`densified`), depends on them. Neither changes a result or a decision to rebuild.
+     - **A repair may cost what the search can cost (#532).** Repairing the certificate of a strong
+       component reads the list of one end of the removed arc, a search from the other end perhaps two
+       entries. A repair therefore reads at most 64 entries more than the shorter of the two lists has.
+       Before, it could take half of what was left of the budget, so an update that removed arcs at
+       several hubs ran out of it and rebuilt. Rejected: no repair at hubs (the component would lose its
+       certificate, and every later removal would need a search).
+     - **Small residuals are scaled, not watched (#538).** Near the smallest float a push rounds as much
+       into the residuals as it takes out, so the push method went round in circles. Residuals, thresholds
+       and scores are kept times 2¹⁰⁰⁰, and the smallest `epsilon` takes the pushes that the method needs
+       in exact arithmetic. Rejected: an error when the residuals stop shrinking (there is a right result);
+       a smallest `epsilon` (it would depend on the weights).
+     - **The graph decides how Dijkstra adds real costs, not the search (#540).** It adds exactly if the
+       largest whole cost times the number of nodes exceeds 2⁵³, whatever other costs there are; below
+       that, float sums of whole numbers are exact. All functions therefore compare the same paths in the
+       same way. Rejected: exact sums along the paths that a float search found (it can find a wrong path
+       or cross a cutoff); exact sums for every graph (slower where they change nothing).
+     - **A size check counts exactly, or the memory is asked (#534, #539).** The edges of a product follow
+       from the degrees and loops of its factors, so the check has no margin that a loop could slip
+       through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
+       in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
+       version holds.
 111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
      spelling found" for proof that the file system tells case apart. When somebody deleted the file
@@ -2850,135 +2980,6 @@ order.
        one file system can differ, and links lead to others); opening ref files on Windows so that
        nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
        the ref; and writing the name into the file (a format that earlier versions cannot read).
-103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #484, #485, #533, #536, #547, #549, #552, #553).** Two reviews found places where the engine did not
-    keep its own rules.
-    - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
-      that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
-      triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
-      in other graphs. Now everybody asks for edges by graph, subject, predicate and object. An edge that
-      fits and is no triple is an error for every form of query and update, whatever it returns, and for
-      SHACL, the reasoner and `rdf.triples`. An edge that does not fit is not looked at. Attributes are the
-      triples of a reifier here, whether they can be one or not, so a pattern that asks for their
-      properties is told that they are none. The one exception is an answer that is there before: an `ASK`
-      does not go on to look for errors.
-    - **Rejected:** leaving such edges out without a word (a predicate with a typing error would make
-      answers incomplete, and nobody would know), and checking the whole snapshot first (nobody could ask
-      a workspace that holds other data beside its triples, and a `LIMIT 1` would cost a pass over all
-      edges of every version).
-    - **One function says which key a triple has (#547, #549).** `VALUES ?p { "cost" } ?s ?p ?o` found an edge
-      whose key is the text `"cost"`: the index was asked for the node ID of the literal. The same pattern
-      from a given subject found nothing. A union of graphs had the empty string as the name of the default
-      graph, so the key `urn:q ` (with a space) was a triple of it there and nowhere else. A predicate and a
-      graph have a key now, or none if the one is no IRI or the other no name, and every plan asks for it.
-      Rejected: an error for such a predicate, because no edge fits, and the literal can come from the data.
-    - **A path starts where its first step fits.** `?a :p+ ?b` went through all nodes of the graph, and so
-      through all of its edges. It reads those of `:p` first. Only `:p*` and `:p?` need every node, for the
-      paths of length zero.
-    - **`EXISTS` makes a constant of a triple term (#552).** A path of length zero leads from a constant to
-      itself, and from a variable only if the graph has the node. The hidden variable of a triple term
-      (decision 95) stayed one although the solution at hand gave all of its parts a value, so
-      `EXISTS { <<( :a :p ?o )>> :next? ?x }` was false where the pattern with the value written into it is
-      true. `EXISTS` now puts the triple terms at the ends of paths together before it looks at its pattern,
-      those inside others first. In other places it makes no difference, so they are left to the pattern.
-      The pre-bound variables of a SHACL query are no such case: they get their values as if `VALUES` gave
-      them, and a join makes no constants.
-    - **Following a version fails where a new index does.** A validator or a reasoner that moves to a
-      version with such an edge reads the same edges as a new one, or it is made anew.
-    - **`RdfView` shows edges as they are.** It is the tool of the others, and of whoever wants to see such
-      an edge; `RdfQuad::check` says what is wrong with it.
-    - **Copies are counted by the blank nodes that are there (#468).** The copies of a structure have
-      numbers, and an update must know which are taken. It asked for the first blank node of each copy. That
-      one can be a reifier, which is folded into attributes and no node, so the update left a gap, and the
-      labels were not those of loading the result. Any blank node of a copy tells now.
-    - **A parameter has the name of a variable (#479).** The results show the names of parameters, and a
-      line break in one made a header of two lines. The parser's rule for names decides now what a name is.
-      Rejected: an escape in the header, because the format has none.
-    - **Parameters keep their blank nodes (#553).** A new blank node gets a label that nothing uses. The
-      engine asked the terms that it knew for that, and a triple term is one term: nobody saw the blank node
-      in `<<( _:sparql1 :p :o )>>`, and `CONSTRUCT { [] :says ?t }` made another `_:sparql1`, unless
-      something had taken the term apart before. The labels in parameters are taken from the start now, at
-      any depth. The text of a query cannot name blank nodes, and queries of SHACL shapes cannot make any.
-    - **Results have one writer (#533).** Python had writers of its own for every format. The one for XML
-      searched the finished document for an attribute to see whether a literal has a base direction, and
-      found it in the text of a literal. Python hands its table to the Rust writers now, which takes a
-      quarter of the time. Anybody can make such a table, so `Solutions::new` checks it first.
-    - **Joins look up the variables that both solutions bind (#481).** The right side had one index, over
-      the variables that all of its solutions and all left ones bind. Where there is no such variable,
-      `MINUS` compared every pair, even if the sides have nothing in common and nothing can be removed. The
-      right solutions are in groups by the variables that they bind now. A left solution shares the same
-      variables with all of a group. If there are none, `MINUS` skips the group. Otherwise an index over
-      these finds the partners. What several groups give is merged by position, so the order of solutions
-      stays. A group has eight indexes at most, because each takes about as much memory as its solutions;
-      after that, one over a part of the variables finds candidates, which are compared as before.
-      Rejected: an index over each variable alone. Two common values can be a rare pair.
-    - **A match that waits keeps its groups only as long as there is room (#482).** `a.*z|a` finds every
-      `a`, but a `z` at the end would void them all, so they wait with the positions of their groups. The
-      limit of 16 MiB counted the threads of the matcher only. Now it counts these positions too. If they do
-      not fit, the matcher goes on after the last certain match with the start and the end of each, and
-      reads a match again for its groups when it is certain. It knows the end then: the first thread by
-      priority that finds a match there is the right one, so nothing behind it is read, and all of this is
-      at most three times the text. Rejected: an error (the pattern is harmless, and whether it fails would
-      depend on the text), and always reading twice (few texts need it).
-    - **An answer may nest deeper than a request (#484).** The WebAssembly session read the results
-      document of the library again with its own parser, whose limit of 128 levels is meant for requests.
-      One level of a triple term is two of JSON, so legal data with 62 to 64 levels made the answer an
-      error. The document goes into the response as the library writes it. Rejected: a higher limit there,
-      because the text would still be taken apart and put together again for nothing.
-    - **A graph has no results format (#485).** `sparql_query` checked how `format` is spelt, but gave
-      triples or a snapshot for `CONSTRUCT` and `DESCRIBE` before it looked at it. It asks the library for
-      the document first, which refuses a graph, as it refuses the answer of an `ASK` for CSV.
-    - **Hyphens in character classes as XML Schema 1.1 has them (#536).** `[^]` was a class with a `^`. The
-      grammar allows that, but the text of appendix G.4.1 excludes it, so it is an error now. `[--]` stays
-      valid, against the report: a hyphen before the `]` is a character, and only a range that starts or
-      ends with a bare hyphen is excluded (`[--z]`). The same rules give a meaning to classes that we
-      refused, such as `[a-k-z]` (their own example), `[\d-a]` and `[a--[b]]`. The test derives every class
-      of up to five tokens from the grammar.
-104. **A blank node belongs to one dataset, and a triple to a graph, not to an edge (0.5, second review
-    of ontologies and SHACL: #464, #466, #469, #471, #480, #483).** Three of the six findings took a
-    record for what it stands for: a label for a blank node, a parallel edge for a triple.
-    - **Versions share the blank nodes of the last version that both contain (#466, #471).** Labels say
-      how a node is described, so equal ones prove nothing. `integrate` looked for edges that both
-      versions still have, and a graph with a blank name became another one when it had lost its last old
-      triple. SHACL compared labels, and accepted the node of an unrelated document that is described
-      alike. One module (`rdf/blank.rs`) answers both now, from the histories: a label is shared if one of
-      the best common versions, which a merge would start from, has it anywhere. Rejected: following each
-      node through the commits (a node that is removed and added again under its label would be new, as
-      in no other part of the library); a mark in the snapshot that says where a node comes from (the
-      format would have to change, and edits by hand would not have it).
-    - **What cannot be known is not shared.** Documents, other lineages and what lies before a cut
-      (`without_history`) have no known common version with the data. A constant with such a node equals
-      nothing, so a gate says no where it said yes. The version that was cut is known on both sides.
-    - **The shapes keep their version, not their labels in the data.** Results name shapes and constants
-      as the shapes graph does. Rejected: new labels for the blank nodes of the shapes when they meet the
-      data (results would have names that nobody has written, and other ones after an update), and
-      refusing blank nodes in `sh:hasValue` (the Recommendation allows them, and they mean something
-      where shapes and data are graphs of one dataset). The price is that shapes from a snapshot keep its
-      history.
-    - **Queries see a stand-in.** SPARQL compares node IDs, so a parameter that the data does not share
-      enters a query under a label that no data has. It begins with U+10FFFF, which no label of RDF
-      contains, and it is the last one in every order. So nobody has to ask whether a label is free.
-      Before that it began with U+EFFFF, the last character that a label can have, and only the nodes
-      were asked: a label inside a triple term of the data could be the same (#546), and the report of a
-      result with both nodes made them one. Rejected: asking for the labels inside triple terms as well.
-      They are in an index that costs a pass over the data, which an update must not pay for.
-    - **Unions lose a triple with the last graph that has it (#480).** The conservative policy rebuilt when
-      an edge went whose triple another selected graph still had. It follows the commits of a path and
-      asks after each what the graphs have. Rejected: the net change alone (a triple that goes and comes
-      back would count as kept, which this policy does not promise), and a count for every triple in the
-      index (memory for all of them, for a question about a few).
-    - **One place writes the weight of a pair (#464).** `materialize` and `integrate` put edges into the
-      graph themselves and wrote the weight of the new edge over a smaller one. They ask the multigraph
-      code now (`Graph::add_records`), and in debug builds every commit checks that the weight of
-      each pair that it touched is the smallest of its edges.
-    - **Ontologies are read by the rule of decision 103.** `align`, `repair` and `integrate` refuse edges
-      that are no triples in what they read, and in what they write. The ends of a correspondence must
-      be absolute IRIs, whether an ontology knows them or not (#483), so `Correspondence::triple` can
-      fail. A report that cannot be written is an error and no panic (#469).
-    - **A reasoner knows its numbers.** The WebAssembly answer of an index listed a million triples to
-      count them. All but one of the numbers are sizes of relations. The last one, how many facts are no
-      RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
-      Studio shows them after every commit).
 112. **Nodes can be implied by their edges where changes are combined (0.5, #611).** RDF was said to merge
      like any other graph, and it did not. The three-way rule decides about nodes as about edges, but a
      term of RDF is there as long as a triple has it. When one branch deleted the last triple of a term

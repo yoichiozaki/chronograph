@@ -132,6 +132,34 @@ Versioned knowledge graphs, live queries and exact optimization
   pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
   Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt.
+- **Exact linear programming with certificates** ([linear programs](docs/linear-programming.md);
+  [decision 67](docs/decisions.md)): `chronograph.algorithms.linear_program(objective,
+  constraints, *, bounds, maximize, float_guidance)` returns a `LinearProgramResult` of
+  `Fraction`s, which is optimal (values, duals, reduced costs), infeasible (Farkas multipliers)
+  or unbounded (a point and a ray). The certificate is checked in rational arithmetic before
+  the result is returned. A floating-point simplex finds a basis, whose exact solution proves the
+  answer or leads to another basis, so that an exact answer takes about as long as a floating-point
+  one from HiGHS ([decision 96](docs/decisions.md), #269). Where that gets stuck, the exact simplex
+  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp`
+  (`LinearProgram`, `Goal`, `Relation`, `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with
+  `verify`) on the new std-only `BigInt` and `Rational`.
+- **Multicommodity flows**: `chronograph.algorithms.multicommodity_flow(snapshot, commodities,
+  *, objective, cost)` finds the maximum total, maximum concurrent or minimum-cost flow of
+  several commodities through the shared edge capacities, exactly, by column generation with
+  exact pricing. It returns a `MulticommodityFlowResult` with flows per commodity and a
+  certificate (edge lengths and potentials). One commodity gives exactly
+  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes
+  0.2 s. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
+  MulticommodityFlow, MulticommodityStats, RationalEdge}`.
+- WebAssembly: the `linear_program` operation and the `multicommodity_flow` library function,
+  with rationals as `"p/q"` strings ([WebAssembly](docs/wasm.md#protocol)).
+- Resilience Lab: **product families** as commodities
+  ([#257](https://github.com/yoichiozaki/chronograph/issues/257);
+  [Resilience Lab](docs/resilience-lab.md#product-families)). Three families made by different
+  plants share the lanes. For the intact network and every reference event, before and after the
+  portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
+  page's new Families tab compares the two, shows which family falls short, and lists the lanes
+  that the certificates price.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
@@ -335,7 +363,7 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
+- **Verification in 0.5**: 230 new mutation controls (282 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -403,17 +431,6 @@ Versioned knowledge graphs, live queries and exact optimization
   that names the condition ("version 1:2 is neither an ancestor of version 1:3 nor merged into
   its history"; Rust `Error::NotInHistory`, formerly `Error::NotDescendant` with the versions
   the other way round).
-- **Exact linear programming with certificates** ([linear programs](docs/linear-programming.md);
-  [decision 67](docs/decisions.md)): `chronograph.algorithms.linear_program(objective,
-  constraints, *, bounds, maximize, float_guidance)` returns a `LinearProgramResult` of
-  `Fraction`s, which is optimal (values, duals, reduced costs), infeasible (Farkas multipliers)
-  or unbounded (a point and a ray). The certificate is checked in rational arithmetic before
-  the result is returned. A floating-point simplex finds a basis, whose exact solution proves the
-  answer or leads to another basis, so that an exact answer takes about as long as a floating-point
-  one from HiGHS ([decision 96](docs/decisions.md), #269). Where that gets stuck, the exact simplex
-  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp`
-  (`LinearProgram`, `Goal`, `Relation`, `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with
-  `verify`) on the new std-only `BigInt` and `Rational`.
 - **Scenarios of a linear program** ([scenarios](docs/linear-programming.md#scenarios)): an
   `algorithms.LinearProgram` can be changed (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`,
   `add_constraint`) and solved again from the `basis` of an earlier result, which takes a few pivots
@@ -422,26 +439,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `LinearProgramBasis` holds one letter per variable and constraint and can be pickled. Rust:
   `LinearProgram::{set_cost, set_bounds, set_rhs, solve_from}`, `LpSolution::basis`, `LpBasis` and
   `BasisState`. WebAssembly: `lp_create`, `lp_update` and `lp_solve` (#459).
-- **Multicommodity flows**: `chronograph.algorithms.multicommodity_flow(snapshot, commodities,
-  *, objective, cost)` finds the maximum total, maximum concurrent or minimum-cost flow of
-  several commodities through the shared edge capacities, exactly, by column generation with
-  exact pricing. It returns a `MulticommodityFlowResult` with flows per commodity and a
-  certificate (edge lengths and potentials). One commodity gives exactly
-  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes
-  0.2 s. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
-  MulticommodityFlow, MulticommodityStats, RationalEdge}`.
-- WebAssembly: the `linear_program` operation and the `multicommodity_flow` library function,
-  with rationals as `"p/q"` strings ([WebAssembly](docs/wasm.md#protocol)).
-- Resilience Lab: **product families** as commodities
-  ([#257](https://github.com/yoichiozaki/chronograph/issues/257);
-  [Resilience Lab](docs/resilience-lab.md#product-families)). Three families made by different
-  plants share the lanes. For the intact network and every reference event, before and after the
-  portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
-  page's new Families tab compares the two, shows which family falls short, and lists the lanes
-  that the certificates price.
-
-### Changed
-
 - The Python test suite compares the exact solvers with SciPy's HiGHS, pinned in
   `requirements-test.txt` for CPython 3.13 only. `scripts/verify.py` requires SciPy where it
   requires NumPy (`CHRONOGRAPH_REQUIRE_SCIPY=1`); elsewhere those comparisons are skipped.
@@ -462,9 +459,6 @@ Versioned knowledge graphs, live queries and exact optimization
 - **WebAssembly**: the protocol lacked three of the histories: `node_attr_history`,
   `edge_attr_history` and `parallel_edge_history`.
 - The site shows a bar in the code of a table (`a|b`) without the backslash of the Markdown source.
-
-### Fixed
-
 - **Datalog** ([docs/datalog.md](docs/datalog.md)): a `sum` is exact in whatever order the values
   are added. An intermediate total outside 128 bits used to lose the sum, on an updated index or on
   a fresh one, depending on the order in which each had met the values (#328). A negated string
@@ -485,9 +479,6 @@ Versioned knowledge graphs, live queries and exact optimization
   the type of integral floats (`Float64` in the wrapper, as in change sets). A fact such as `r(1.0)`
   came back as `1`, which `index_read` and `explain` then denied, and a change from `1` to `1.0`
   looked like the same row removed and added (#342).
-
-### Fixed
-
 - **Packages that stand on their own**: the crate `chronograph-core` contains everything that its tests
   read (`cargo test` failed in the packed crate for want of the openCypher scenarios), a readme and both
   license files, and its tests run from the packed archive before a release. The Python package has a
@@ -515,9 +506,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `NotInHistory` and `StandingQuery.changes`, and the README names the Unicode data in the wheels. The
   quick profile compares the version that the documentation names as the current one with the project's.
   The verification guide lists which interpreter needs which oracle, and what may skip there.
-
-### Fixed
-
 - **Exact linear programs**: the floating-point guidance panicked where a number leaves the range of a
   float (`x * 10**310 <= 10**310`, or products of smaller numbers). It now gives up and the exact
   simplex starts on its own. On programs with many degenerate pivots it cycled up to its limit: a
@@ -546,9 +534,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
-
-### Fixed
-
 - **Regular expressions** (`REGEX` and `REPLACE`, `sh:pattern`, `chronograph_core::regex`) are safe
   with patterns from untrusted sources. Groups or class subtractions nested thousands of levels deep
   overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
@@ -571,9 +556,6 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies (`ontology.integrate` and `ontology.repair`) compared every item with all those
   before it. Their time now grows in proportion: 32,000 inserted triples take 0.27 s instead of 5.8 s,
   and a path with `?` from a node with 32,000 neighbors 23 ms instead of 185 ms.
-
-### Fixed
-
 - **SHACL refuses a shapes graph that breaks a syntax rule of the Recommendation**
   ([SHACL](docs/shacl.md)), with the shape and the reason, instead of validating something else:
   shapes of the wrong kind (`sh:minCount` without a path, a `sh:NodeShape` with one), second values
@@ -601,9 +583,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `merged_groups` and `cross_subsumptions` missed them.
 - The [description of `ontology.align`](docs/ontology.md#alignment) states how names are scored; it
   averaged two measures that the matcher never averages.
-
-### Fixed
-
 - **Python: results belong to the caller**
   ([semantics](docs/semantics.md#graphs-workspaces-and-snapshots);
   [decision 88](docs/decisions.md)). Changing a list or dict in `StandingQuery.result`, in an exact
@@ -663,9 +642,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `StopIteration`, because it no longer had the version it goes back to at the end (#385).
 - The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they
   give their child processes the encoding they read (#423).
-
-### Fixed
-
 - **Algorithm library: rounding no longer decides** ([decision 86](docs/decisions.md)). Weights
   and costs of very different sizes gave wrong answers where an algorithm compared or
   subtracted rounded numbers:
@@ -706,9 +682,6 @@ Versioned knowledge graphs, live queries and exact optimization
   exponential time (#283).
 - Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
   table of errors (#458).
-
-### Fixed
-
 - **Ontology Studio.** The parameters of a query reach the engine with every digit, as the literals
   in its text do; integers beyond 2^53 were rounded (#400). A commit is recorded whole or not at
   all, and what is recorded is shown: when a watched query failed on new data, the page reported an
@@ -752,9 +725,6 @@ Versioned knowledge graphs, live queries and exact optimization
   seconds, the past shows the table that was in use then, on every part of the page; the routes were
   exact there while the counter still told of the present: 31 cities cut off at a moment without any.
   The tables are due at multiples of 15 seconds, so choosing the mode later tells the same story (#413).
-
-### Fixed
-
 - **WebAssembly: a rejected request leaves no trace** (#395). One that failed, even at an unknown
   field, kept the node IDs that it was the first to use and its version numbers, so later requests
   could take another path (an incremental update instead of a rebuild) and got other version IDs.
@@ -802,9 +772,6 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
-
-### Fixed
-
 - Operations of several steps that fail leave no IDs in the lineage. A SPARQL Update request whose
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
@@ -846,9 +813,6 @@ Versioned knowledge graphs, live queries and exact optimization
   histogram costs only the change. It says now that a commit which changes a degree copies one
   entry per distinct degree, with an example, and how to split a state that grows with the graph
   (#291).
-
-### Fixed
-
 - **Query language** ([decision 83](docs/decisions.md)):
   - Text nested more than 128 levels deep is a `QuerySyntaxError` at the level that is too many;
     a few thousand parentheses, lists or `NOT`s used to end the process with a stack overflow, in
@@ -890,9 +854,6 @@ Versioned knowledge graphs, live queries and exact optimization
   - A bare pattern outside `WHERE` is a `QuerySyntaxError` at the pattern, found before anything
     else in the statement is checked, and `CREATE` of a relationship whose variable is bound says
     so even if the type is missing too.
-
-### Fixed
-
 - **Repositories and replication.** Deleting a ref that does not exist is a no-op also when its
   name is a prefix of nested refs, instead of a file-system error (#290). A `publish` that loses a
   race replays only the commits that the writer added to its base, compared by commit ID: it no
@@ -924,9 +885,6 @@ Versioned knowledge graphs, live queries and exact optimization
   a server names the lock file, too (#542).
   On Windows, a program that reads a lock file at the wrong moment (a virus scanner, say) no longer
   makes it stay behind, which kept out every writer until somebody deleted it.
-
-### Fixed
-
 - **SPARQL texts cannot overflow the stack** ([docs](docs/sparql.md#queries)): queries and updates
   that nest more than 128 levels are a `QuerySyntaxError` with the position instead of the end of
   the process, and long chains (`1 + 1 + ...`, thousands of `OPTIONAL` blocks) cost no stack.
