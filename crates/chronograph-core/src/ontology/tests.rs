@@ -3198,6 +3198,52 @@ fn correspondences_relate_absolute_iris() {
 }
 
 #[test]
+fn an_edge_of_an_ontology_that_is_no_triple_is_an_error_where_it_is_read() {
+    use crate::Error;
+    let given = [eq(":A", ":B", 1.0)];
+    let good = [classes(&[":A"], &[], &[]), classes(&[":B"], &[], &[])];
+    for (s, p, o) in [
+        ("urn:a", "knows", "urn:b"),
+        ("\"x\"", "urn:p", "urn:b"),
+        ("urn:a", "urn:p", "b"),
+    ] {
+        for side in 0..2 {
+            for graph in [None, Some("urn:g")] {
+                let mut both = good.clone();
+                let mut g = both[side].branch();
+                put(&mut g, s, &edge_key(p, graph), o);
+                both[side] = g.commit("");
+                let [a, b] = &both;
+                let versions = a.inner.lineage.sequence();
+                let mut refused = vec![
+                    align(a, b, &AlignOptions::new()).err(),
+                    super::repair(a, b, &given, &RepairOptions::new()).err(),
+                ];
+                for repair in [true, false] {
+                    let options = IntegrateOptions::new().with_repair(repair);
+                    refused.push(integrate(a, b, &given, &options).err());
+                }
+                // They read the default graphs; an integration also writes the others of `b`.
+                let read = [graph.is_none(), graph.is_none(), side == 1, side == 1];
+                let read = read.map(|also| also || graph.is_none());
+                for (e, read) in refused.iter().zip(read) {
+                    let what = format!("{s} {p} {o} of ontology {side} in {graph:?}: {e:?}");
+                    assert_eq!(matches!(e, Some(Error::InvalidArgument(_))), read, "{what}");
+                    assert!(read || e.is_none(), "{what}");
+                }
+                if graph.is_none() {
+                    assert_eq!(
+                        a.inner.lineage.sequence(),
+                        versions,
+                        "nothing was committed"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn integration_reasons_within_the_limits_of_its_options() {
     let a = classes(&[":A", ":B"], &[], &[(":A", ":B")]);
     let b = classes(&[":Z"], &[], &[]);
@@ -3458,7 +3504,8 @@ fn unions_are_rdf_merges() {
             g.commit("")
         };
         let (a, b) = (version(&x), version(&y));
-        let merged = super::integrate::union(&a, &b).unwrap();
+        let plain = IntegrateOptions::new().with_repair(false);
+        let merged = integrate(&a, &b, &[], &plain).unwrap().snapshot;
         // The documents have no label in common, so together they are their RDF merge.
         let expected = parse_dataset(&format!("{core}{x}{y}"), Format::TriG, None).unwrap();
         let actual = to_dataset(&merged).unwrap();
@@ -3474,6 +3521,10 @@ fn unions_are_rdf_merges() {
             assert_eq!(kept.as_ref(), Some(q.annotations()), "{q:?}");
         }
         relabelled += crate::rdf::blank::standardize_apart(&a, &b).len();
+        // A repair reasons over the same default graph.
+        let read = super::integrate::union(&a, &b).unwrap();
+        let read = crate::rdf::RdfView::new(&read).unwrap().quads();
+        assert_eq!(read, view.graph(None));
     }
     assert!(relabelled > 100, "{relabelled}");
 }

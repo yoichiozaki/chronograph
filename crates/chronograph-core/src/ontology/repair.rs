@@ -456,9 +456,10 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
 ///   correspondences and the search stays within `max_nodes`; otherwise [`RepairMethod::Auto`]
 ///   returns the greedy repair with the reason.
 ///
-/// `InvalidArgument` for confidences outside `[0, 1]`, ends that are not absolute IRIs or two
-/// correspondences with the same axiom; `LimitExceeded` when `method` is `Exact` and the exact
-/// search is out of reach, or when reasoning exceeds its limits.
+/// `InvalidArgument` for confidences outside `[0, 1]`, ends that are not absolute IRIs, two
+/// correspondences with the same axiom, or a parallel edge of a default graph that is no triple
+/// ([`crate::rdf::RdfQuad::check`]); `LimitExceeded` when `method` is `Exact` and the exact search is
+/// out of reach, or when reasoning exceeds its limits.
 pub fn repair(
     a: &Snapshot,
     b: &Snapshot,

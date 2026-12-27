@@ -9,9 +9,10 @@ use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
 use crate::rdf::blank::standardize_apart;
+use crate::rdf::check::check_graphs;
 use crate::rdf::dataset::relabel_id;
 use crate::rdf::mapping::{edge_key, plain_record};
-use crate::rdf::{RdfQuad, RdfView};
+use crate::rdf::{Graphs, RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities};
 use super::reasoner::Reasoner;
@@ -26,21 +27,30 @@ pub const PROVENANCE_ATTRIBUTES: [&str; 3] = ["confidence", "matcher", "provenan
 /// Triples as parallel edges: `(subject, object, key, record)`.
 type Records = Vec<(Arc<str>, Arc<str>, Arc<str>, Value)>;
 
+/// Which quads of a snapshot are read.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Default,
+    All,
+}
+
 /// The quads of `b` for the RDF merge with `a`, with new labels for the blank nodes of `b` that
 /// have the label of another blank node of `a` (see [`standardize_apart`]).
-fn quads_to_add(a: &Snapshot, b: &Snapshot) -> Result<Records> {
+fn quads_to_add(a: &Snapshot, b: &Snapshot, part: Part) -> Result<Records> {
     RdfView::new(a)?;
     let labels = standardize_apart(a, b);
-    records(b, |id| {
+    records(b, part, |id| {
         let relabelled = (!labels.is_empty()).then(|| relabel_id(id, &labels));
         relabelled.flatten().map_or_else(|| id.into(), Arc::from)
     })
 }
 
-/// The quads of `s` with their nodes renamed.
-fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
-    let quads = RdfView::new(s)?.quads().into_iter();
-    let quads = quads.map(|q| {
+/// The quads of `s` with their nodes renamed; `InvalidArgument` if one of them is no RDF.
+fn records(s: &Snapshot, part: Part, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
+    let mut quads = RdfView::new(s)?.quads();
+    quads.retain(|q| part == Part::All || q.graph().is_none());
+    quads.iter().try_for_each(RdfQuad::check)?;
+    let quads = quads.into_iter().map(|q| {
         let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
         let rec = match q.annotations().is_empty() {
             true => plain_record(),
@@ -51,12 +61,13 @@ fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
     Ok(quads.collect())
 }
 
-/// The RDF merge of two snapshots that hold RDF: the quads of `a` and those of `b` (a quad in both
-/// keeps the annotations of `a`). Blank nodes stay apart as [`integrate`] keeps them. The merge has
-/// a lineage of its own, so that of `a` does not keep the IDs of `b` for work that only reads it.
+/// The RDF merge of the default graphs of two snapshots, which are what a reasoner reads of two
+/// ontologies (a triple in both keeps the annotations of `a`). Blank nodes have the labels that
+/// [`integrate`] gives them. The merge has a lineage of its own, so that of `a` does not keep the IDs
+/// of `b` for work that only reads it.
 pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
-    let mut items = records(a, |id| id.into())?;
-    items.extend(quads_to_add(a, b)?);
+    let mut items = records(a, Part::Default, |id| id.into())?;
+    items.extend(quads_to_add(a, b, Part::Default)?);
     let mut g = Graph::new_multi(true);
     g.add_records(&items)?;
     Ok(g.commit("ontologies"))
@@ -198,7 +209,8 @@ pub struct Integration {
 /// A triple holds the evidence of one correspondence. SKOS does not tell classes from
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
 /// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ. Also
-/// `InvalidArgument` for the alignments that [`repair`] rejects, and `LimitExceeded` when
+/// `InvalidArgument` for the alignments that [`repair`] rejects, for a parallel edge of `b` or of
+/// the default graph of `a` that is no triple ([`RdfQuad::check`]), and `LimitExceeded` when
 /// reasoning exceeds the limits of the repair options.
 pub fn integrate(
     a: &Snapshot,
@@ -209,6 +221,9 @@ pub fn integrate(
     let alignment = check_alignment(alignment)?;
     let view_a = RdfView::new(a)?;
     let view_b = RdfView::new(b)?;
+    // An edge of `a` that is no triple would stop the reasoner too, but only after the commit.
+    check_graphs(a, &Graphs::default(), None)?;
+    let mut items = quads_to_add(a, b, Part::All)?;
     let asserted =
         |(s, p, o): &TripleIds| view_a.contains(s, p, o, None) || view_b.contains(s, p, o, None);
     // A triple records the evidence of one correspondence, so two may share it only if they
@@ -238,7 +253,6 @@ pub fn integrate(
         Some(r) => r.kept_correspondences(),
         None => alignment.clone(),
     };
-    let mut items = quads_to_add(a, b)?;
     let mut already = 0usize;
     let mut written: BTreeSet<TripleIds> = BTreeSet::new();
     for c in &kept {

@@ -147,7 +147,8 @@ Nothing is ever dropped silently.
 above mind all of it. Whatever only reads triples looks at the parallel edges that it asks for, by graph,
 subject, predicate and object: the patterns and paths of [SPARQL](sparql.md) queries and updates, the paths
 and targets of [SHACL](shacl.md) shapes, and, for whole graphs, a shapes graph, a
-[reasoner](ontology.md#reasoning) and `rdf.triples(s, graph)`. `rdf.quads(s)` asks for every graph and
+[reasoner](ontology.md#reasoning), `ontology.align`, `repair` and `integrate`, and
+`rdf.triples(s, graph)`. `rdf.quads(s)` asks for every graph and
 `rdf.graphs(s)` for the named ones. The same rule holds for all of them:
 
 - An edge that fits and is no triple is an `InvalidValueError`: its key is not a predicate IRI, its subject

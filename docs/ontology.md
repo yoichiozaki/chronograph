@@ -908,7 +908,8 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   the values of literals of others. The class-level rules do not follow the types of literals: a
   class whose instances need a value of two disjoint datatypes is not reported as unsatisfiable.
 - `align`, `repair` and `integrate` read the classes, names and axioms of the default graphs.
-  `integrate` copies the named graphs of `b` as well, but does not reason over them.
+  `integrate` copies the named graphs of `b` as well, but does not reason over them. A parallel edge
+  that they read or copy and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`.
 - Alignment compares names and the subclass structure; it does not use instances,
   definitions written as restrictions, or external background knowledge.
 - The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get

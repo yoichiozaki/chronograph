@@ -1200,6 +1200,22 @@ class Alignment(unittest.TestCase):
         self.assertEqual(merged.report["written"], 1)
         self.assertIn("urn:unknown", rdf.serialize(merged.snapshot, "turtle"))
 
+    def test_ontologies_with_an_edge_that_is_no_triple_are_refused(self) -> None:
+        good = rdf.parse(f"<urn:A> a <{OWL}Class> .", "turtle")
+        g = good.branch()
+        g.add_node("Penguin")
+        g.add_parallel_edge("urn:A", "Penguin", key=RDFS + "subClassOf")
+        bad = g.commit()
+        for a, b in ((good, bad), (bad, good)):
+            for use in (
+                lambda a, b: ontology.align(a, b),
+                lambda a, b: ontology.repair(a, b, []),
+                lambda a, b: ontology.integrate(a, b, []),
+                lambda a, b: ontology.integrate(a, b, [], repair=False),
+            ):
+                with self.assertRaisesRegex(cg.InvalidValueError, '"Penguin" is not an RDF term'):
+                    use(a, b)
+
     def test_a_confidence_of_a_subclass_is_the_number_it_stores(self) -> None:
         called: list[str] = []
         own_int, own_float = overriding(int, called), overriding(float, called)

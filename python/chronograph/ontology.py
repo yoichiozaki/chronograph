@@ -513,7 +513,9 @@ def align(
     broken by the source and then the target IRI, keeping confidences of at least ``threshold``.
     ``subsumptions`` adds ``"<"`` / ``">"`` correspondences for classes left without an equivalent
     whose labels contain each other with the same head word. The result depends only on the two
-    snapshots' triples and the options, sorted by kind, source and target."""
+    snapshots' triples and the options, sorted by kind, source and target.
+
+    :class:`~chronograph.InvalidValueError` if a parallel edge of a default graph is no triple."""
     return [_correspondence(c) for c in _ontology_align(a, b, threshold, structural, properties, subsumptions)]
 
 
@@ -638,7 +640,8 @@ def repair(
     * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``.
 
     :class:`~chronograph.InvalidValueError` for a confidence outside ``[0, 1]``, a source or a
-    target that is not an absolute IRI, or two correspondences with the same axiom."""
+    target that is not an absolute IRI, two correspondences with the same axiom, or a parallel edge of
+    a default graph that is no triple."""
     raw = _ontology_repair(a, b, _raw(alignment), method, profile, exact_limit, max_nodes)
     return _repair(raw)
 
@@ -689,9 +692,10 @@ def integrate(
     correspondences as OWL axioms or as SKOS mapping properties. The taxonomy and the report come
     from a reasoner (``profile``) over the result.
 
-    :class:`~chronograph.InvalidValueError` for the alignments that :func:`repair` rejects, and
-    for a class and a property correspondence of the same two IRIs that would be one SKOS triple
-    with different evidence."""
+    :class:`~chronograph.InvalidValueError` for the alignments that :func:`repair` rejects, for a
+    class and a property correspondence of the same two IRIs that would be one SKOS triple with
+    different evidence, and for a parallel edge of ``b`` or of the default graph of ``a`` that is no
+    triple."""
     snapshot, taxonomy, kept, repaired, report = _ontology_integrate(
         a,
         b,
