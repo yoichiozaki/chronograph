@@ -621,4 +621,18 @@ await browserChecks(page, async (t) => {
   await compared(await evaluate(`studio.order.indexOf(studio.head("main").parentVersion)`), await evaluate(`studio.order.length - 1`));
   const short = await listed();
   check("a short one is there as a whole, with the graph of a triple", short.rows === 1 && short.more === "" && /^1 change from \S+ to \S+$/.test(short.caption) && short.last === "added <urn:a> <urn:p> in <urn:graph> <urn:b> no annotations", JSON.stringify(short));
+
+  // The box offers what the engine can undo on the branch, an undo as well, and suggests the last commit.
+  await write("alice", "INSERT DATA { <urn:test> <urn:p> <urn:hers> }");
+  await write("main", 'INSERT DATA { <urn:test> <urn:p> "keep me" }');
+  const undoing = () => evaluate(`(() => {
+    const offered = [...document.getElementById("undo-version").options].map((o) => o.value);
+    return { offered: offered.join(), contained: studio.order.filter((v) => studio.undoable("main").has(v)).join(), hers: offered.includes(studio.head("alice").version), chosen: document.getElementById("undo-version").value, head: studio.head("main").version, digest: studio.head("main").digest };
+  })()`);
+  const undone = [await undoing()];
+  for (let i = 0; i < 2; i++) {
+    await click("undo");
+    undone.push(await undoing());
+  }
+  check("a commit can be undone, and the undo, too", undone.every((x) => x.offered === x.contained && !x.hers && x.chosen === x.head) && undone[1].digest !== undone[0].digest && undone[2].digest === undone[0].digest && /^Undo: Undo: SPARQL update/.test(await status()) && (await alert()) === "", `${JSON.stringify(undone)} ${await status()} ${await alert()}`);
 });

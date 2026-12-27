@@ -1149,7 +1149,7 @@ order.
       is a cherry-pick of its inverse, which `apply_diff` already offers explicitly.
     - The Ontology Studio's undo is plain `revert`, and its Undo box offers exactly the commits
       that the branch's head contains, found by following the recorded parents and merged
-      versions as the engine does.
+      versions as the engine does (apart from the root, which has no parent to go back to).
 74. **Resilience Lab replays: every state computed at build time, played back by the page (issue
     #270).** The lab's page showed only results: a map of the day of an event, a small chart of its
     recovery, tables. Nobody could see goods flow, lanes break and repairs bring the goods back,

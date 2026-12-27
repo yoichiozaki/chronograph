@@ -1398,6 +1398,28 @@ check("no merge and no undo leaves a term without triples", () => {
   }
   assert.ok(Math.min(...Object.values(met).flat()) >= 3, `it has met ${JSON.stringify(met)}`);
 });
+
+check("everything that a branch contains can be undone, an undo as well, but not its first version", () => {
+  const own = new Studio(cg, bundle).run();
+  const { digest } = own.head();
+  const [root, reports, integration] = own.order;
+  assert.deepEqual(sorted(own.undoable()), sorted([reports, integration]));
+  refused(own, () => own.undo(root), /the root of its lineage/);
+  const edit = own.update("sparql", "main", 'INSERT DATA { <urn:test> <urn:p> "keep me" }');
+  own.branch("alice");
+  const hers = own.update("sparql", "alice", "INSERT DATA { <urn:test> <urn:p> <urn:hers> }");
+  const undone = own.undo(edit.version);
+  assert.equal(undone.digest, digest);
+  assert.ok(own.undoable().has(undone.version));
+  assert.equal(own.undo(undone.version).digest, edit.digest, "the edit is back");
+  // The pipeline is a part of the history like any other.
+  const without = own.undo(integration);
+  assert.deepEqual([without.alignment.rows, own.undo(without.version).digest], [0, edit.digest]);
+  // What another branch has done is not there to be undone.
+  assert.deepEqual([own.undoable().has(hers.version), own.undoable("alice").has(hers.version), own.undoable("alice").has(undone.version)], [false, true, false]);
+  refused(own, () => own.undo(hers.version), /neither an ancestor/);
+});
+
 check("a watched query that fails on new data ends, and the commit stands", () => {
   const before = standing();
   studio.startWatch("main", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");

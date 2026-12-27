@@ -215,7 +215,9 @@ merged.
 Undo is `revert`, which undoes a commit of the branch's history or one that came in through a merge (a
 merge commit records the version it merged): a new commit that applies the inverse of the commit's own
 change with the three-way rule. The Undo box offers exactly those commits, found by following the
-recorded parents and merged versions from the branch's head.
+recorded parents and merged versions from the branch's head, and suggests the last one. An undo is a commit
+like the others, and undoing it brings the change back. So are the case reports and the integration of the
+registry. Only the clinic's ontology cannot be undone, because nothing was there before it.
 
 Merges and undos pass `implied_nodes`, so a term comes and goes with its triples. Two patients were born
 in the same year, for example, and two curators each remove one of the statements. Neither has removed the

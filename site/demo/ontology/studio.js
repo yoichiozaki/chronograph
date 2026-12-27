@@ -1192,13 +1192,14 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
 
   /** The commits `revert` undoes on the head of `branch`: those of its history and those that
    * merges brought into it, found by following the recorded parents and merged versions as the
-   * engine follows its parent links and merge records. */
+   * engine follows its parent links and merge records. The first version of all is none of them, for
+   * nothing was there before it. */
   undoable(branch = MAIN) {
     const found = new Set();
     const pending = [this.branches.get(branch)];
     while (pending.length) {
       const rec = this.versions.get(pending.pop());
-      if (!rec || found.has(rec.version)) continue;
+      if (rec.parentVersion === null || found.has(rec.version)) continue;
       found.add(rec.version);
       pending.push(rec.parentVersion);
       if (rec.mergeOf) pending.push(rec.mergeOf[1]);
