@@ -14,8 +14,9 @@ against the built-ins keeps working:
 * :class:`RepositoryError` (an :class:`OSError`): a repository operation failed in the file
   system or on the network; :class:`RepositoryLockedError` (also a :class:`TimeoutError`) when
   another writer's lock was held too long.
-* :class:`ComputationCancelledError`: a :class:`~chronograph.cancellation` stopped the call;
-  :class:`ComputationTimeoutError` (also a :class:`TimeoutError`) when its time was up.
+* :class:`ComputationCancelledError` (a :class:`RuntimeError`): a :class:`~chronograph.cancellation`
+  stopped the call; :class:`ComputationTimeoutError` (also a :class:`TimeoutError`) when its time was
+  up.
 
 Arguments of the wrong type raise the built-in :class:`TypeError`. A failed operation never
 changes any graph, snapshot or index.
@@ -488,7 +489,7 @@ class LimitExceededError(ChronographError, OverflowError):
     beyond a limit such as ``max_facts``."""
 
 
-class ComputationCancelledError(ChronographError):
+class ComputationCancelledError(ChronographError, RuntimeError):
     """A native call was stopped by a :class:`~chronograph.cancellation` around it, or not started
     because that was cancelled already. There is no partial result, and nothing has changed."""
 

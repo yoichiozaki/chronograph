@@ -1244,7 +1244,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 | Ref that does not exist | `RefNotFound(name)` | `RefNotFoundError` (`KeyError`; `.name`) |
 | Ref compare-and-swap failed | `RefConflict { name, expected, actual }` | `RefConflictError` (`ValueError`; `.name`, `.expected`, `.actual`) |
 | `push`, `pull` or `clone_to` that is not a fast-forward | `NotFastForward { name, current, new }` | `NotFastForwardError` (`ValueError`; `.name`, `.current`, `.new`) |
-| Call stopped by a [cancellation](#cancellation), by hand or because its time was up | `Cancelled { timed_out }` | `ComputationCancelledError`, `ComputationTimeoutError` (`TimeoutError`; `.timed_out`) |
+| Call stopped by a [cancellation](#cancellation), by hand or because its time was up | `Cancelled { timed_out }` | `ComputationCancelledError` (`RuntimeError`), `ComputationTimeoutError` (`TimeoutError`), both with `.timed_out` |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
@@ -1322,8 +1322,8 @@ an [extension](extension.md), call `cancel::poll`.
   in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
   on top: allocating or releasing much memory, and one call of a function that you passed.
 - **Threads.** A token holds for the thread that runs under it and for the threads that help this
-  one, which have all ended when the call returns. Other threads need a `run` (in Python, a block) of
-  their own with the same token.
+  one, which have all ended when the call returns. (One that is connecting to a server ends with that
+  attempt.) Other threads need a `run` (in Python, a block) of their own with the same token.
 - **Cost.** A loop that polls reads one variable as long as nothing runs under a token in the whole
   process, and counts to the next look otherwise. Neither can be measured in the
   [benchmarks](performance.md).

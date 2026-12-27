@@ -39,8 +39,9 @@
 //! memory, comes on top.
 //!
 //! **Threads.** A token holds for the thread that calls `run` and for the threads that the library
-//! starts to help it, all of which have ended when `run` returns. A thread that the closure itself
-//! starts needs a `run` of its own, with a clone of the token.
+//! starts to help it, all of which have ended when `run` returns. (One that is connecting to a server
+//! ends with that attempt.) A thread that the closure itself starts needs a `run` of its own, with a
+//! clone of the token.
 //!
 //! **How it works.** Loops call [`poll`], which costs next to nothing. When the computation has to
 //! stop, `poll` unwinds the stack up to `run` like a panic, but without a message and without the

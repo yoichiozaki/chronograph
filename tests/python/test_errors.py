@@ -57,6 +57,8 @@ class Hierarchy(unittest.TestCase):
             cg.LimitExceededError: OverflowError,
             cg.NotConnectedError: ValueError,
             cg.ConvergenceError: RuntimeError,
+            cg.ComputationCancelledError: RuntimeError,
+            cg.ComputationTimeoutError: TimeoutError,
             cg.RepositoryError: OSError,
             cg.RepositoryLockedError: TimeoutError,
             cg.CommitNotFoundError: KeyError,

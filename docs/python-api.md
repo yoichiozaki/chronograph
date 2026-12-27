@@ -1033,7 +1033,7 @@ built-in exception that matches, if there is one:
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
 | `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |
 | `NotFastForwardError` | `ValueError` | `push`, `pull` or `clone_to` onto a diverged ref | `.name`, `.current`, `.new` |
-| `ComputationCancelledError` | | a call that a [`cancellation`](#stopping-long-calls) stopped | `.timed_out` |
+| `ComputationCancelledError` | `RuntimeError` | a call that a [`cancellation`](#stopping-long-calls) stopped | `.timed_out` |
 | `ComputationTimeoutError` | `TimeoutError` | the same when its time was up (a `ComputationCancelledError`) | `.timed_out` |
 
 Wrong argument types (including unsupported attribute values and non-`str` attribute keys) raise

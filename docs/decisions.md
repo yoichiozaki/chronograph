@@ -1995,9 +1995,10 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       single poll, one after the other, and compare what is left with an operation that was not
       stopped.
     - **Edits and commits finish, and statements are undone.** An edit has nothing to compute that is
-      worth giving up. A statement can compute for hours, and has the transaction that errors need
-      anyway. Operations of a repository can wait for a slow server or a lock, so they stop as well, but only
-      between files: whatever a broken connection can leave behind is allowed, and nothing else.
+      worth giving up, so it only looks before it begins, which ends a loop of edits. A statement can
+      compute for hours, and has the transaction that errors need anyway. Operations of a repository can
+      wait for a slow server or a lock, so they stop as well, but only between files: whatever a broken
+      connection can leave behind is allowed, and nothing else.
     - **Python looks for signals itself.** The main thread attaches to the interpreter every 50 ms of a
       computation and lets it run the handlers. What they raise stops the call and is raised by it. No
       thread watches from outside, and calls in other threads never attach.
