@@ -280,13 +280,24 @@ fn an_edit_finishes_once_it_has_begun() {
             .map(|i| (ids[i - 1].as_str(), ids[i].as_str(), 1))
             .collect()
     };
-    for micros in [50, 500, 5_000] {
-        let mut g = Graph::undirected();
-        let token = CancelToken::with_timeout(Duration::from_micros(micros));
-        cancel::run(&token, || g.add_nodes(&ids).unwrap()).unwrap();
+    let (mut g, token) = (Graph::undirected(), CancelToken::new());
+    let version = cancel::run(&token, || {
+        token.cancel();
+        g.add_nodes(&ids).unwrap();
         let list = edges(&g);
-        let token = CancelToken::with_timeout(Duration::from_micros(micros));
-        cancel::run(&token, || g.add_edges(list).unwrap()).unwrap();
-        assert_eq!((g.node_count(), g.edge_count()), (100_000, 99_999));
-    }
+        g.add_edges(list).unwrap();
+        g.commit("whole")
+    });
+    let version = version.expect("nothing in it can be stopped");
+    assert_eq!(
+        (version.node_count(), version.edge_count()),
+        (100_000, 99_999)
+    );
+    // What only reads can.
+    let token = CancelToken::new();
+    let groups = cancel::run(&token, || {
+        token.cancel();
+        alg::connected_components(&version).unwrap().len()
+    });
+    assert_eq!(groups, Err(CANCELLED));
 }

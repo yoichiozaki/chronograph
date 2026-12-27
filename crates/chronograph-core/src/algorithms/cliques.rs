@@ -293,7 +293,9 @@ impl Bits {
         let n = adj.len();
         let words = n.div_ceil(64).max(1);
         let mut rows = vec![0u64; n * words];
+        let ticker = Ticker::new();
         for (v, list) in adj.iter().enumerate() {
+            ticker.tick_by(1 + list.len());
             for &u in list {
                 rows[v * words + u / 64] |= 1 << (u % 64);
             }

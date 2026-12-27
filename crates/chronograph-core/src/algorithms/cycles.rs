@@ -557,6 +557,7 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
     let mut orth: Vec<Vec<u64>> = (0..m)
         .filter(|&e| !in_tree[e])
         .map(|e| {
+            g.tick_by(1 + words / 32);
             let mut v = vec![0u64; words];
             v[e / 64] |= 1 << (e % 64);
             v

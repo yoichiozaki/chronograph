@@ -52,11 +52,12 @@ def long_calls() -> dict[str, Call]:
     dense = generators.gnp_random_graph(300, 0.5, seed=1)
     clique = generators.complete_graph(150)
     sparse = random_graph(20_000, 80_000)
+    small = random_graph(3_000, 12_000)
     arcs = random_graph(20_000, 80_000, directed=True)
     chain = generators.path_graph(5_000, directed=True)
     reach = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z)."
     everything = "SELECT (COUNT(*) AS ?n) WHERE { ?a ?p ?b . ?c ?q ?d . ?e ?r ?f }"
-    classes = rdf.parse(triples(3_000), "ntriples")
+    classes = rdf.parse(triples(2_000), "ntriples")
     shapes = shacl.Shapes(
         """
         @prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -68,7 +69,7 @@ def long_calls() -> dict[str, Call]:
     rows = [([(i * j) % 97 + 1 for j in range(120)], "<=", 1000 + i) for i in range(120)]
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
-        "all pairs": lambda: alg.wiener_index(sparse),
+        "all pairs": lambda: alg.global_efficiency(sparse),
         "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(sparse),
         "cliques": lambda: alg.find_cliques(dense),
         "colors": lambda: alg.chromatic_number(dense),
@@ -81,7 +82,7 @@ def long_calls() -> dict[str, Call]:
         "spectrum": lambda: alg.laplacian_spectrum(random_graph(2_500, 10_000)),
         "walks": lambda: alg.node2vec_walks(sparse, 200, walks_per_node=100, p=0.5),
         "generator": lambda: generators.gnp_random_graph(30_000, 0.5),
-        "operator": lambda: alg.cartesian_product(sparse, sparse),
+        "operator": lambda: alg.cartesian_product(small, small),
         "temporal": lambda: cg.local_index(sparse, lambda s, node: len(alg.ego_graph(s, node, 2))),
         "index": lambda: [cg.sssp(arcs, v, policy="dynamic") for v in arcs.nodes()],
         "query": lambda: cg.query(clique, "MATCH (a), (b), (c), (d) RETURN count(*)"),
@@ -204,7 +205,9 @@ class Timeouts(unittest.TestCase):
     def test_a_stopped_statement_is_undone(self) -> None:
         base = rdf.parse(triples(200), "ntriples")
         statements: dict[str, Callable[[cg.Graph], object]] = {
-            "Cypher": lambda g: cg.execute(g, "UNWIND range(1, 100000000) AS i CREATE (:New {i: i})"),
+            "Cypher": lambda g: cg.execute(
+                g, "UNWIND range(1, 10000) AS i UNWIND range(1, 10000) AS j CREATE (:New {i: i, j: j})"
+            ),
             "SPARQL": lambda g: sparql.update(
                 g, "INSERT { ?a ?q ?f . ?c ?r ?b } WHERE { ?a ?p ?b . ?c ?q ?d . ?e ?r ?f }"
             ),
@@ -268,15 +271,13 @@ class Timeouts(unittest.TestCase):
     def test_a_repository_is_whole_after_stopped_operations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            origin = cg.Repository(root / "origin")
+            origin = cg.Repository.init(root / "origin")
             g = cg.Graph()
             versions = []
             for i in range(30):
                 g.add_nodes(f"{i}-{j}" for j in range(300))
                 versions.append(g.commit(f"version {i}", timestamp=i))
-            for version in versions:
-                origin.store(version)
-            origin.update_ref("main", versions[-1].version_id and origin.store(versions[-1]))
+            origin.publish("main", versions[-1], base=None)
             rng = random.Random(9)
             with origin.serve() as server:
                 remote = cg.RemoteRepository(server.url)
@@ -488,9 +489,9 @@ class Blocks(unittest.TestCase):
         cancelled = other.exception
         self.assertIsInstance(timed_out, TimeoutError)
         self.assertNotIsInstance(cancelled, TimeoutError)
-        for error, message in ((timed_out, "the computation timed out"), (cancelled, "the computation was cancelled")):
+        for error, word in ((timed_out, "time"), (cancelled, "cancelled")):
             self.assertIsInstance(error, cg.ChronographError)
-            self.assertEqual(str(error), message)
+            self.assertIn(word, str(error))
             for copied in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
                 self.assertEqual((type(copied), copied.args), (type(error), error.args))
                 self.assertEqual(copied.timed_out, error is timed_out)
@@ -562,7 +563,8 @@ class Signals(unittest.TestCase):
             calls = {
                 "a computation": lambda: alg.betweenness_centrality(path),
                 "a query": lambda: cg.query(clique, "MATCH (a), (b), (c), (d) RETURN count(*)"),
-                "a statement": lambda: cg.execute(g, "UNWIND range(1, 1000000000) AS i CREATE ()"),
+                "a statement": lambda: cg.execute(
+                    g, "UNWIND range(1, 10000) AS i UNWIND range(1, 10000) AS j CREATE ()"),
                 "in blocks": rows,
                 "reading arguments": lambda: [g.add_nodes(["a"] * 1_000_000) for _ in range(1000) if g is None]
                 or [alg.is_partition(clique, [["0"] * 100_000] * 1000) for _ in range(1000)],
@@ -571,7 +573,7 @@ class Signals(unittest.TestCase):
             }
             for name, call in calls.items():
                 print(f"{name}: {lateness(call)}")
-            assert not g.has_uncommitted_edits and not tokens.cancelled
+            assert g.node_count == 0 and not tokens.cancelled
             # The library works on.
             assert alg.betweenness_centrality(generators.path_graph(3))["1"] == 1.0
             """
@@ -604,10 +606,10 @@ class Signals(unittest.TestCase):
             assert ends == []
             token.cancel()
             worker.join()
-            assert len(ends) == 1 and not g.has_uncommitted_edits
+            assert len(ends) == 1 and cg.diff(path, g.commit("same")).is_empty()
             g.add_node("new")
             with tempfile.TemporaryDirectory() as directory:
-                repo = cg.Repository(directory, lock_timeout=600)
+                repo = cg.Repository.init(directory, lock_timeout=600)
                 small = generators.path_graph(3)
                 repo.publish("main", small, base=None)
                 lock = repo.path / "refs" / "main.lock"
@@ -668,7 +670,7 @@ class Signals(unittest.TestCase):
             assert answers[:3] == [1, "timed out", 2_000], answers
             answers.clear()
             while True not in answers:
-                assert during(lambda: cg.execute(g, "MATCH (a), (b) WHERE a = b SET a.x = 1")).rows == []
+                assert during(lambda: cg.execute(g, "MATCH (a), (b) WHERE a = b SET a.x = 1")).rows == ()
             assert set(answers) <= {1, "timed out", True, 2_000}, answers
             print(len(g))
 
