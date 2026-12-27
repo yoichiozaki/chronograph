@@ -1192,6 +1192,8 @@ impl Repository {
     /// A relative `path` is resolved against the current directory now (see
     /// [`Repository::path`]).
     pub fn init(path: impl AsRef<Path>) -> Result<Repository> {
+        // What a stopped copy leaves behind is a repository.
+        let _finish = Aside::new();
         let root = absolute(path.as_ref())?;
         for dir in [root.join("objects"), root.join("refs")] {
             create_dirs(&dir)?;

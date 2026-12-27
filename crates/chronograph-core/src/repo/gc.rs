@@ -1254,6 +1254,32 @@ mod tests {
             assert!(stopped > 9, "{name}: {stopped}");
         }
     }
+
+    /// The same for a repository that the operation itself creates: it can be opened, and another
+    /// attempt goes on from there.
+    #[test]
+    fn a_cancelled_copy_into_a_new_directory_leaves_a_repository() {
+        let scene = Scene::new("gc-clone");
+        let tmp = TempDir::new("clone");
+        let (mut at, mut stopped) = (0, 0);
+        loop {
+            let path = tmp.0.join(at.to_string());
+            let copied = run_until(at, || {
+                Repository::clone_from(&scene.other, &path).unwrap();
+            });
+            let copy = Repository::open(&path).unwrap_or_else(|e| panic!("poll {at}: {e}"));
+            copy.copy_refs_from(&scene.other).unwrap();
+            assert_eq!(copy.refs().unwrap(), scene.other.refs().unwrap());
+            check(&copy, &format!("stopped at poll {at}"));
+            if copied.is_some() {
+                break;
+            }
+            stopped += 1;
+            at += 1 + at / 8;
+        }
+        assert!(stopped > 9, "{stopped}");
+    }
+
     #[test]
     fn what_an_interrupted_writer_leaves_behind_is_deleted() {
         let mut scene = Scene::new("gc-leftovers");
