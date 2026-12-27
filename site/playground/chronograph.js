@@ -116,14 +116,15 @@ const isA = (value, builtin, name) => value instanceof builtin || Object.prototy
 /** The protocol's form of a plain object (its own enumerable properties, as in JSON.stringify) or a
  * Map with string keys; entries that are undefined are left out. Anything else is a TypeError: a Set
  * or a Date would arrive empty, and an instance of a class, or an object that inherits from another
- * one, without what its prototype holds. */
-function encodeRecord(value, what) {
+ * one, without what its prototype holds. `checkKey` may throw for a key that must not be there. */
+function encodeRecord(value, what, checkKey) {
   const plain = isPlain(value);
   if (!plain && !isA(value, Map, "Map")) throw new TypeError(`${what} ${kindOf(value)}`);
   const out = {};
   // A Map says itself what it holds: a proxy or a subclass may keep its entries elsewhere.
   for (const [key, item] of plain ? Object.entries(value) : value) {
     if (typeof key !== "string") throw new TypeError("object keys must be strings");
+    checkKey?.(key);
     if (item === undefined) continue;
     // Assigning to `__proto__` would set the prototype instead of a key.
     if (key !== "__proto__") out[key] = encode(item);
@@ -205,11 +206,20 @@ export class Chronograph {
   /** Sends one request and returns its decoded result, or throws ChronographError. `fields` is a
    * plain object or a Map; a TypeError reports anything else before the engine sees it. */
   call(op, fields = {}) {
-    const request = encodeRecord(fields, `the fields of the request ${JSON.stringify(op)} must be an object or a Map, not`);
-    if (isPlain(fields) ? Object.hasOwn(fields, "op") : fields.has("op")) {
-      throw new TypeError(`the fields of a request must not contain "op" (the operation is ${JSON.stringify(op)})`);
-    }
-    request.op = encode(op);
+    return this.#request({ op }, fields);
+  }
+
+  /** Sends the request with the fields `given`, which are arguments of the method called, and with those
+   * in `more`, the container that the user has passed. A field in both is a TypeError, because one of its
+   * two values would be lost. */
+  #request(given, more) {
+    const what = `the fields of the request ${JSON.stringify(given.op)}`;
+    const request = {
+      ...encodeRecord(more, `${what} must be an object or a Map, not`, (key) => {
+        if (Object.hasOwn(given, key)) throw new TypeError(`${what} must not contain "${key}", which is an argument`);
+      }),
+      ...encodeRecord(given),
+    };
     const bytes = this.#encoder.encode(JSON.stringify(request));
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
@@ -239,14 +249,15 @@ export class Chronograph {
   commit(parent, edits = [], message = "", timestamp) {
     return this.call("commit", { parent, edits, message, timestamp });
   }
-  /** `options` are more fields of the request: `{ implied_nodes: true }` for versions that hold RDF. */
+  /** `options` are more fields of the request, in a plain object or a Map as for `call`:
+   * `{ implied_nodes: true }` for versions that hold RDF. */
   merge(ours, theirs, message = "merge", timestamp, options = {}) {
-    return this.call("merge", { ...options, ours, theirs, message, timestamp });
+    return this.#request({ op: "merge", ours, theirs, message, timestamp }, options);
   }
   /** What `merge(ours, theirs)`, with the same `options`, changes in `ours`, or cannot decide, as a
    * change set like that of `diff`. */
   mergeChanges(ours, theirs, options = {}) {
-    return this.call("merge_changes", { ...options, ours, theirs });
+    return this.#request({ op: "merge_changes", ours, theirs }, options);
   }
   diff(old, current) {
     return this.call("diff", { old, new: current });

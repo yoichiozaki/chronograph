@@ -2642,6 +2642,12 @@ order.
        any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
        frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
        read through its own iteration, because proxies and drafts keep their entries elsewhere.
+     - **More fields are read in one place** (fourth review, #633). `merge` and `mergeChanges` had spread
+       their options into the request before `call` could look at them. A `Map` has no properties, so
+       `implied_nodes` in one was lost, and with it the merge that RDF needs. `call` and the shorthands
+       share the code that reads such a container now, once, and refuse a field that is an argument as
+       well, as `call` always did for `op`. Rejected: letting the option win, or the argument (the other
+       one would be lost without a word).
      - **What the page shows belongs to what the user did last** (third review, #564–#569). An answer,
        its time, its marks on the canvas and a graph that it built are one thing: the next run of the
        same tool takes them back before it begins, so nothing of them can stand beside an error. While

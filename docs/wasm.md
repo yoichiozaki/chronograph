@@ -49,7 +49,8 @@ frame or a Node.js context made), without `op`; anything else (`null`, an array,
 Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` and `mergeChanges(ours,
-theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`),
+theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`, in a plain object or a
+`Map` like those of `call`; one that is an argument already, such as `message`, is a `TypeError`),
 `diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
 `execute(parent, text, params, message, timestamp)`, `run(snapshot, algorithm, args)` and
 `release(snapshots, indexes)`.
