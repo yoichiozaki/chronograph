@@ -2459,7 +2459,7 @@ values fit it, a 7-clique and a collection of 1,000 do not.
 snapshot (`chronograph-bench sparql`, `crates/chronograph-bench/src/sparql.rs`): 200,000
 entities, 1,090,000 triples, 442,077 nodes and 1,060,000 parallel edges (100 classes; an entity
 links to one entity and is related to another; one in ten has an address, one link in twenty an
-annotation). Building the snapshot took 3.43 s. The first query that reads a predicate alone,
+annotation). Building the snapshot took 3.43 s (it was not [one pass](#rdf-interchange-05) yet). The first query that reads a predicate alone,
 `SELECT (COUNT(*) AS ?n) { ?e ex:value ?v }`, took 0.182 s, of which building the snapshot's index
 of edge keys is most: the same query took 0.012 s afterwards. Then every query ran five times on
 the warm snapshot, and every update five times on a fresh branch of it. Intel Core i7-12700K,
@@ -2827,6 +2827,16 @@ and all updates that a rule gave up although they were faster than a fresh evalu
   run at 0.5 to 1.0 times the speed.
 - **Larger relations** behave alike. For 32 batches of deletions on a closure of 1.6 million facts, on 123,460
   same-generation facts and on the RDFS closure of 2,000 classes, the loss fell from 1.68 to 1.19.
+- **Indexes that began empty** decide alike. All of the above starts from an index that was built on its
+  version. Seven others followed a graph from nothing in batches of 20 arcs. Of 47 batches of 1 to 1,000
+  deletions on the grown versions, 44 went the way that they went from an index built there, and three
+  another one (the ranks of the facts differ, since they follow the order in which the facts came). This
+  takes what indexes [learn from their growth](datalog.md#when-an-update-gives-up). Without it, 9 of the
+  updates that are followed rebuilt, for example after the deletion of one arc in *pairs* (642 ms instead
+  of 9.5) and of 100 triples in *rdfs* (275 ms instead of 63). A validator that had grown from nothing to
+  8,000 people followed 1,000 new names in 8.7 ms, where it had rebuilt in 27 (best of three runs with
+  three to five repetitions each). In the comparisons of this section indexes did not learn yet. All 1,290
+  updates of the last one were run again since they do, and took the same way with the same work.
 - **Small batches cost what they did.** Batches of 1 and 3 on seven programs (105 updates, 8 rounds of both
   engines in turn) took 0.98 times as long as before by their best times and 1.01 times by the medians of the
   rounds. For 1 to 10 deletions on eleven recursive programs (99 updates, 4 rounds) it was 0.99 and 1.00.
@@ -3318,7 +3328,7 @@ machine, so the times are indicative. The raw output is under the ignored
 | reason: build on the clinic's ontology | 53.9 ms | 52.8–57.3 ms | 70.4 ms |
 | align | 27.9 ms | 27.3–29.0 ms | 41.6 ms |
 | integrate (without repair) | 161.6 ms | 158.2–165.5 ms | 180.2 ms |
-| reason: follow the integration (`index_at`, rebuilds) | 175.0 ms | 173.5–178.7 ms | 180.2 ms |
+| reason: follow the integration (`index_at`, rebuilt then; see below) | 175.0 ms | 173.5–178.7 ms | 180.2 ms |
 | validate: follow the integration (`index_at`, rebuilds) | 6.87 ms | 6.65–7.53 ms | 7.8 ms |
 | reason: fresh build on the integrated version | 143.8 ms | 142.8–148.8 ms | |
 | validate: fresh validation of the integrated version | 4.91 ms | 4.65–5.22 ms | |
@@ -3342,9 +3352,15 @@ machine, so the times are indicative. The raw output is under the ignored
 - After the integration, every commit moves the three indexes incrementally: a curation commit
   updates the reasoner in 18 ms against 144 ms for a fresh build (7.9 times faster), the validator
   in 0.06 ms against 4.9 ms, and the alignment's standing query in 0.09 ms.
-- The adverse case: moving the reasoner onto the integration itself (1,881 changed facts) exceeds
-  the update's work budget, so it rebuilds, and the attempt costs 22% more than a fresh build
-  (175 against 144 ms). The validator's move rebuilds for the same reason (6.9 against 4.9 ms).
+- The adverse case is the integration itself (1,881 changed facts). On the day of the table, the update
+  of the reasoner exceeded its work budget and rebuilt, which took 22% longer than a fresh build (175
+  against 144 ms). Since an update [estimates its losses](#when-an-update-gives-up-05), it goes through. On
+  2026-12-27 the module of commit c56cb556 and that of this change ran in turn under Node.js, four times
+  with 7 repetitions each and beside other work on the machine. The medians were 189–219 ms before and
+  149–172 ms after, 1.15–1.23 and 0.80–0.95 times a fresh build in the same run. The validator still
+  rebuilds, because the search for the focus nodes that the integration reaches takes more than half a
+  validation (6.9–8.6 ms before and 7.3–11.6 ms after, against 4.7–7.1 ms for a fresh one), and so does
+  the alignment's standing query.
 - The exact repair costs about one and a half fresh reasoners: it builds one on the version's
   ontologies and then makes 20 incremental updates while it minimizes the conflicts.
 - WebAssembly in Chrome took 1.0–1.8 times as long as in Node.js for the same steps (one thread

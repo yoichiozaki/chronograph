@@ -2004,10 +2004,18 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
       evaluation has been spent, how many others each checked one has put in doubt. The rest is compared
       with a full evaluation of the facts that stay, scaled from the last one to the size of the version.
-      An index that has grown since it was built is no longer compared with the small version that it
-      began with. Over 602 updates, `at` took 1.12 times as long as the better of update and evaluation
-      in the mean, and 1.47 times with the budget. It is not better everywhere: 257 of them became faster
-      by more than a tenth, and 28 slower.
+      Over 602 updates, `at` took 1.12 times as long as the better of update and evaluation in the mean,
+      and 1.47 times with the budget. It is not better everywhere: 257 of them became faster by more than
+      a tenth, and 28 slower.
+    - **An index learns from its growth what its facts cost.** A stream starts with a version without
+      data, and a full evaluation of that says nothing about the facts that come. An update that only
+      adds facts, to a program without negation and aggregates, makes the derivations that a full
+      evaluation makes for them: over sixteen programs it did 0.6 to 1.8 times that work. So it counts as
+      a continuation of the last evaluation, and what a validator needs for new focus nodes as one of the
+      last validation. Rejected: to learn from every update (with aggregates and negation they did up to
+      78 times that work, since every change computes a group again), and from every insertion (an arc
+      that comes and goes would make evaluations look dearer each time; so only an index that has grown
+      beyond what was evaluated learns).
     - **The rule was chosen on some graphs and is measured on others.** More than two hundred variants of
       it were simulated on the traces of a grid of ten programs, and there the choice looks better than it
       is. The first comparison on new graphs and on five new programs showed that: in a closure by pairs of

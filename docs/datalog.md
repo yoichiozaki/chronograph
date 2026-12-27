@@ -281,11 +281,14 @@ estimates what its losses will still cost, and rebuilds when that is more than a
   says what undoing all lost derivations will take, and a full evaluation saves about that much.
 
 The other side of the comparison is the last full evaluation in the index's history, scaled to the
-number of facts that the version before the update has, less those that are expected to go. It counts
-as at least 4,096 units, however small the version is. All of this is counted, not timed: the same
-versions always take the same way. A wrong estimate costs time, never a result.
-[Performance](performance.md#when-an-update-gives-up-05) shows what the estimates are worth for batches
-of up to 10,000 changes.
+number of facts that the version before the update has, less those that are expected to go. Updates
+that only added facts, to a program without negation and aggregates, count as a continuation of it:
+they made the derivations that a full evaluation makes for these facts. So an index that began empty
+knows what its facts cost once it has some. In any case a full evaluation counts as at least a unit
+for each fact, another four for one of a recursive relation, and 4,096 in all, however small the
+version is. All of this is counted, not timed: the same versions always take the same way. A wrong
+estimate costs time, never a result. [Performance](performance.md#when-an-update-gives-up-05) shows
+what the estimates are worth for batches of up to 10,000 changes.
 
 ## What changed between two versions
 
