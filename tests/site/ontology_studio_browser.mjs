@@ -170,6 +170,10 @@ await browserChecks(page, async (t) => {
   check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
   check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
 
+  const texts = ['"\\Uffffffff"', '"\\uZZZZ"@en'];
+  const almost = await answer("cypher", `RETURN ${texts.map((text) => JSON.stringify(text)).join(" AS a, ")} AS b`);
+  check("a text that only begins like a literal is shown as it is", JSON.stringify(almost) === JSON.stringify([JSON.stringify([texts]), JSON.stringify([texts.map((text) => JSON.stringify(text))])]) && (await alert()) === "", `${almost} ${await alert()}`);
+
   // The workflow through the page's own controls.
   await show("repair");
   await click("compute-repair");
@@ -207,8 +211,19 @@ await browserChecks(page, async (t) => {
   await click("run-query");
   check("a SPARQL query runs on the viewed version", /rows? in/.test(await status()), await status());
 
-  // A watched query that fails on new data: the commit is shown, and the failure beside it.
+  // A watched query goes on whatever text it finds.
+  await language("cypher");
+  await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN $text AS text");
+  await fill("query-params", JSON.stringify({ text: texts[0] }));
+  await click("watch");
+  await update("INSERT DATA { <urn:new> <urn:p> <urn:y> . }");
+  await update("DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
+  const feed = (await cells("#query .wide")).map((row) => row.slice(2, 5));
+  check("a text that only begins like a literal ends no watch", JSON.stringify(feed) === JSON.stringify([["incremental", texts[0], "–"], ["incremental", "–", texts[0]]]) && (await alert()) === "", `${JSON.stringify(feed)} ${await alert()}`);
+  await language("cypher");
+  await click("watch");
 
+  // A watched query that fails on new data: the commit is shown, and the failure beside it.
   const place = () => evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("main").version, watch: studio.watch?.version ?? null, commits: studio.order.length })`);
   await language("cypher");
   await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");

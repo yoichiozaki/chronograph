@@ -58,6 +58,13 @@ const acyclic = (steps) => {
 const SH = "http://www.w3.org/ns/shacl#";
 const DIAGNOSIS = "http://cases.example/ns#diagnosis";
 
+/** Texts that begin like literals of N-Triples and are none: escapes without a character, a line break,
+ * and ends that are no language, direction or datatype. */
+const ALMOST = [
+  ...["\\Uffffffff", "\\U00110000", "\\uD83D", "\\U0000DE00", "\\uZZZZ", "\\u12", "\\u+123", "\\u0x41", "\\U0001F60", "\\q", "a\nb", "a\rb"].map((text) => `"${text}"`),
+  '"\\', '"\\"', '"\\u', '"\\u004', '"x"@', '"x"@en us', '"x"@en--up', '"x"@1', '"x"^^', '"x"^^<>', '"x"^^<urn:a', '"x"^^<urn:a b>', '"x"^^urn:a',
+];
+
 check("literals, compact IRIs and numbers decode exactly", () => {
   assert.deepEqual(parseLiteral('"Viral infection"@en-gb'), {
     value: "Viral infection",
@@ -78,7 +85,8 @@ check("literals, compact IRIs and numbers decode exactly", () => {
     datatype: "http://www.w3.org/2001/XMLSchema#string",
   });
   assert.equal(parseLiteral('"2026-02-30"^^<http://www.w3.org/2001/XMLSchema#date>').datatype, "http://www.w3.org/2001/XMLSchema#date");
-  for (const notLiteral of ["http://ex/a", "_:b1", "<<( <http://ex/s> <http://ex/p> <http://ex/o> )>>", '"open', '"x"junk']) {
+  assert.equal(parseLiteral('"\\u0041\\U0010FFFF\\\'\\f"').value, "A\u{10ffff}'\f");
+  for (const notLiteral of ["http://ex/a", "_:b1", "<<( <http://ex/s> <http://ex/p> <http://ex/o> )>>", '"', '"open', '"x"junk', ...ALMOST]) {
     assert.equal(parseLiteral(notLiteral), null, notLiteral);
   }
   const prefixes = { ex: "http://ex/", exa: "http://ex/a/" };
@@ -392,7 +400,21 @@ check("literals with one text stay apart, and only literals are read as such", (
   // In full, with every digit, and a text in quotes unlike the literal.
   const [numbers] = studio.ask("cypher", v, `RETURN 0.0001 AS rate, 0.1 + 0.2 AS sum, 9007199254740993 AS big, [1, 'x'] AS list, '"test"@en' AS text, null AS none`).rows;
   assert.deepEqual(numbers.map((x) => exactText(x)), ["0.0001", "0.30000000000000004", "9007199254740993", '[1, "x"]', '"\\"test\\"@en"', "null"]);
+  // A text that only begins like a literal is an answer like any other.
+  const texts = studio.ask("cypher", v, "UNWIND $texts AS text RETURN text", { texts: ALMOST });
+  assert.deepEqual([texts.rows.flat(), texts.literals.size], [ALMOST, 0]);
   studio.forget();
+});
+
+check("a SPARQL answer writes a literal as the engine does, with every escape", () => {
+  const codes = [...Array(0x81).keys(), 0xe9, 0xfffd, 0xfffe, 0xffff, 0x1f600];
+  const data = `<urn:s> <urn:p> "${codes.map((code) => `\\U${code.toString(16).padStart(8, "0")}`).join("")}"@en .`;
+  const { snapshot } = cg.call("rdf_parse", { data, format: "turtle" });
+  const [[id]] = cg.query(snapshot, "MATCH (s)-[r]->(o) RETURN id(o)").rows;
+  const [[term]] = QUERY_BACKENDS.find((b) => b.id === "sparql").run(cg, snapshot, "SELECT ?o { ?s ?p ?o }").rows;
+  assert.equal(term, id);
+  assert.equal(parseLiteral(term).value, String.fromCodePoint(...codes));
+  cg.release([snapshot]);
 });
 
 check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {
@@ -472,6 +494,19 @@ check("a watched query reports the rows each later commit adds and removes", () 
   studio.stopWatch();
 });
 
+check("a text that only begins like a literal ends no watch", () => {
+  const [text, other] = ['"\\Uffffffff"', '"\\uZZZZ"@en'];
+  const query = "MATCH (n) WHERE id(n) = 'urn:new' RETURN $text AS text, [$other] AS list, $other AS other";
+  studio.startWatch("main", query, { text, other });
+  const came = studio.update("sparql", "main", 'INSERT DATA { <urn:new> <urn:p> "here"@en }');
+  const went = studio.update("sparql", "main", 'DELETE DATA { <urn:new> <urn:p> "here"@en }');
+  const { watch, stopped } = studio;
+  assert.deepEqual([watch?.version, watch?.index.rows, stopped], [went.version, 0, null]);
+  const row = [text, [other], other];
+  assert.deepEqual(watch.feed.map((f) => [f.version, f.added, f.removed, f.literals.size]), [[came.version, [row], [], 0], [went.version, [], [row], 0]]);
+  studio.stopWatch();
+});
+
 /** Everything that says where the studio is: its history, branches, watched query and live handles. */
 const standing = () => ({
   order: [...studio.order],
@@ -524,6 +559,12 @@ check("a commit that an index cannot follow leaves nothing behind", () => {
     assert.deepEqual([main().version, studio.watch, studio.stopped.at], [rec.version, null, rec.version]);
     assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 1, indexes: handles.indexes + 2 });
   }
+  // Which strings of its rows are literals is a question for the display, which ends nothing.
+  studio.startWatch("main", "MATCH (s)-[r]->(o) WHERE id(s) = 'urn:s' AND id(o) STARTS WITH '\"' RETURN id(o) AS value");
+  const rec = broken(8, () => studio.update("sparql", "main", 'INSERT DATA { <urn:s> <urn:p> "here"@en }'));
+  const [{ added, literals }] = studio.watch.feed;
+  assert.deepEqual([studio.watch.version, added, literals.size], [rec.version, [['"here"@en']], 0]);
+  studio.stopWatch();
 });
 
 check("a watched query that fails on new data ends, and the commit stands", () => {
