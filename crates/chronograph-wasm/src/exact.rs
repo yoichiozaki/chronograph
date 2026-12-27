@@ -153,6 +153,14 @@ fn bound_pair(j: &Json, what: &str) -> Result<(Option<Rational>, Option<Rational
     }
 }
 
+/// The position of a variable or constraint that an object has as a key. There is one way to write it, or
+/// two keys of an object could name the same position.
+fn position(key: &str) -> Option<usize> {
+    key.parse()
+        .ok()
+        .filter(|position: &usize| position.to_string() == key)
+}
+
 /// The entries of an object whose keys are the positions of variables or constraints.
 fn by_position<T>(
     a: &Args,
@@ -171,9 +179,8 @@ fn by_position<T>(
     };
     map.iter()
         .map(|(at, value)| {
-            let i = at
-                .parse()
-                .map_err(|_| ApiError::request(format!("{field}: {at:?} is not a position")))?;
+            let i = position(at)
+                .ok_or_else(|| ApiError::request(format!("{field}: {at:?} is not a position")))?;
             Ok((i, read(value, &format!("{field}.{at}"))?))
         })
         .collect()
@@ -193,7 +200,7 @@ fn read_constraint(row: &Json, what: &str, n: usize) -> Result<Constraint, ApiEr
     match dict(coefs) {
         Some(map) => {
             for (key, value) in map {
-                let j: usize = key.parse().map_err(|_| {
+                let j = position(key).ok_or_else(|| {
                     ApiError::request(format!("{what}: {key:?} is not a variable index"))
                 })?;
                 entries.push((j, read_rational(value, &format!("{what}[0].{key}"))?));

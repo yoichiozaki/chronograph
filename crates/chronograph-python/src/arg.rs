@@ -58,6 +58,11 @@ fn definer<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<
     Ok(None)
 }
 
+/// Whether Python takes `obj` for an int (see [`index`]).
+pub(crate) fn is_index(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(obj.is_instance_of::<PyInt>() || definer(obj, "__index__")?.is_some())
+}
+
 /// [`index`] of an argument that must be `kind` (an int or a number), which ``True`` is not.
 fn to_int<'py>(
     obj: &Bound<'py, PyAny>,

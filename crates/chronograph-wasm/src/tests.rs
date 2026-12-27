@@ -2194,6 +2194,9 @@ fn linear_programs_are_changed_and_solved_again() {
         (r#""costs":{"0":9},"bounds":{"1":3}"#, "RequestError"),
         (r#""costs":{"0":9},"rhs":[1]"#, "RequestError"),
         (r#""costs":{"0":9,"y":1}"#, "RequestError"),
+        // Another way to write a position could name one that the object has already.
+        (r#""costs":{"0":9,"01":1}"#, "RequestError"),
+        (r#""costs":{"0":9,"+1":1}"#, "RequestError"),
         (r#""costs":{"0":9},"right":{}"#, "RequestError"),
         (r#""costs":{"0":9},"add_variables":[[1,0]]"#, "RequestError"),
         (
@@ -2207,6 +2210,10 @@ fn linear_programs_are_changed_and_solved_again() {
         (
             r#""costs":{"0":9},"add_constraints":[[{"2":1},"<=",1]]"#,
             "InvalidValueError",
+        ),
+        (
+            r#""costs":{"0":9},"add_constraints":[[{"01":1},"<=",1]]"#,
+            "RequestError",
         ),
     ] {
         let e = err(

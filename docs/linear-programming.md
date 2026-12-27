@@ -42,7 +42,8 @@ float_guidance=True, basis=None)` minimizes `objective · x` (or maximizes it wi
 - **`bounds`**: one `(lower, upper)` pair for every variable, or a list with one pair per
   variable. `None` means no bound. The default is `(0, None)`, as in SciPy's `linprog`.
 
-Numbers are `int`s of any size, finite `float`s (their exact binary value) or `Fraction`s.
+Numbers are `int`s of any size (or what Python [takes for one](semantics.md#errors), such as NumPy's
+integers), finite `float`s (their exact binary value) or `Fraction`s.
 Generators serve as well as lists: each row, pair and coefficient is converted before the next one
 is asked for, so a generator may fill one list or dict again and again.
 
@@ -328,8 +329,9 @@ because its costs are edge attributes.
   - a concurrent problem without a positive demand;
   - an invalid `cost` attribute, or `"min_cost"` on a multigraph.
 - `NodeNotFoundError` for an unknown commodity endpoint.
-- `LimitExceededError` for the number of a variable or constraint that is negative or beyond 64
-  bits.
+- `LimitExceededError` for the number of a variable or constraint, as an argument of its own, that is
+  negative or beyond 64 bits. In a mapping of coefficients, such a number is an unknown variable
+  (`InvalidValueError`).
 
 Both functions and `LinearProgram.solve` release the GIL while they work, and a program that takes too
 long can be [stopped](python-api.md#stopping-long-calls). Threads may share a `LinearProgram`: its calls

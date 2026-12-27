@@ -474,6 +474,22 @@ class LinearPrograms(HighsTestCase):
             statuses.add(expected.status)
         self.assertEqual(statuses, {"optimal", "infeasible", "unbounded"})
 
+    def test_whole_numbers_of_other_types(self) -> None:
+        # NumPy has integers of its own, and a Fraction that is made from them keeps them.
+        class Whole:
+            def __init__(self, value: int) -> None:
+                self.value = value
+
+            def __index__(self) -> int:
+                return self.value
+
+        class Ratio:
+            numerator, denominator = Whole(3), Whole(2)
+
+        costs = [Whole(2), cast(Fraction, Ratio())]
+        res = alg.linear_program(costs, [((Whole(1), 1), ">=", Whole(5))], bounds=(0, Whole(4)))
+        self.assertEqual((res.x, res.objective), ([1, 4], 8))
+
     def test_a_repr_is_short_whatever_the_result(self) -> None:
         """The value while that is short, otherwise its size: Python writes no int of more than
         4,300 digits."""
@@ -694,6 +710,21 @@ class Scenarios(HighsTestCase):
                 )
                 self.assertEqual((got.status, got.objective), (expected.status, expected.objective))
                 check_certificate(got, c, rows, bounds, maximize)
+
+    def test_a_row_is_as_long_as_the_program_when_it_is_added(self) -> None:
+        # Its numbers come from Python code, during which the program can grow, by another thread as well.
+        lp = alg.LinearProgram([1])
+
+        class Row(list[int]):
+            def __iter__(self) -> Iterator[int]:
+                lp.add_variable(1)
+                return super().__iter__()
+
+        with self.assertRaisesRegex(cg.InvalidValueError, "constraint 0: 1 coefficients for 2 variables"):
+            lp.add_constraint(Row([3]), "<=", 6)
+        self.assertEqual((lp.variable_count, lp.constraint_count), (2, 0))
+        self.assertEqual(lp.add_constraint(Row([1, 2, 3]), "<=", 5), 0)
+        self.assertEqual(lp.constraint(0), ({0: 1, 1: 2, 2: 3}, "<=", 5))
 
     def test_a_rejected_change_changes_nothing(self) -> None:
         lp = alg.LinearProgram([1, 2], [([1, 1], ">=", 3)])

@@ -10,7 +10,7 @@ import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
-from typing import Any, Literal, Never, Self, TypedDict, TypeVar, final, overload
+from typing import Any, Literal, Never, Self, SupportsIndex, TypedDict, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -2131,7 +2131,7 @@ def min_cost_flow(
 ) -> tuple[int, list[tuple[str, str, int]]]: ...
 
 # Exact linear programming and multicommodity flows
-ExactNumber = int | float | Fraction
+ExactNumber = SupportsIndex | float | Fraction
 
 @final
 class LinearProgramBasis:
@@ -2179,11 +2179,11 @@ class LinearProgram:
     def __new__(
         cls,
         objective: Iterable[ExactNumber],
-        constraints: Iterable[tuple[Sequence[ExactNumber] | Mapping[int, ExactNumber], RelationKind, ExactNumber]]
+        constraints: Iterable[tuple[Iterable[ExactNumber] | Mapping[int, ExactNumber], RelationKind, ExactNumber]]
         | None = None,
         *,
         bounds: tuple[ExactNumber | None, ExactNumber | None]
-        | Sequence[tuple[ExactNumber | None, ExactNumber | None]]
+        | Iterable[tuple[ExactNumber | None, ExactNumber | None]]
         | None = None,
         maximize: bool = False,
     ) -> Self: ...
@@ -2201,7 +2201,7 @@ class LinearProgram:
     ) -> int: ...
     def add_constraint(
         self,
-        coefficients: Sequence[ExactNumber] | Mapping[int, ExactNumber],
+        coefficients: Iterable[ExactNumber] | Mapping[int, ExactNumber],
         relation: RelationKind,
         rhs: ExactNumber,
     ) -> int: ...
@@ -2241,11 +2241,11 @@ class MulticommodityFlowResult:
 
 def linear_program(
     objective: Iterable[ExactNumber],
-    constraints: Iterable[tuple[Sequence[ExactNumber] | Mapping[int, ExactNumber], RelationKind, ExactNumber]]
+    constraints: Iterable[tuple[Iterable[ExactNumber] | Mapping[int, ExactNumber], RelationKind, ExactNumber]]
     | None = None,
     *,
     bounds: tuple[ExactNumber | None, ExactNumber | None]
-    | Sequence[tuple[ExactNumber | None, ExactNumber | None]]
+    | Iterable[tuple[ExactNumber | None, ExactNumber | None]]
     | None = None,
     maximize: bool = False,
     float_guidance: bool = True,

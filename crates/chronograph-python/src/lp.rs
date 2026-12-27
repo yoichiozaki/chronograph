@@ -24,7 +24,7 @@ use crate::{
     IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, py_bool, quoted, type_name,
 };
 
-/// The number that `obj`, an ``int`` or an instance of a subclass, stores.
+/// The number that `obj`, which Python takes for an int, stores.
 fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
     let int = arg::index(obj)?;
     if let Ok(v) = int.extract::<i64>() {
@@ -51,8 +51,8 @@ fn big_to_int<'py>(py: Python<'py>, value: &BigInt) -> PyResult<Bound<'py, PyAny
     if negative { int.neg() } else { Ok(int) }
 }
 
-/// A number given as an ``int`` (not ``bool``), a finite ``float`` (its exact value) or a
-/// ``fractions.Fraction`` (any object with integer ``numerator`` and ``denominator``).
+/// A number given as an ``int`` (not ``bool``) or what Python takes for one, a finite ``float`` (its exact
+/// value) or a ``fractions.Fraction`` (any object with such a ``numerator`` and ``denominator``).
 fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
     if obj.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
@@ -73,10 +73,13 @@ fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
         obj.getattr_opt("denominator")?,
     );
     if let (Some(num), Some(den)) = ratio
-        && num.is_instance_of::<PyInt>()
-        && den.is_instance_of::<PyInt>()
+        && arg::is_index(&num)?
+        && arg::is_index(&den)?
     {
         return Rational::new(int_to_big(&num)?, int_to_big(&den)?).py();
+    }
+    if arg::is_index(obj)? {
+        return Ok(Rational::from_integer(int_to_big(obj)?));
     }
     Err(PyTypeError::new_err(format!(
         "{what} must be an int, a float or a fractions.Fraction, not {}",
@@ -446,13 +449,13 @@ fn lp_result(py: Python<'_>, solution: LpSolution) -> PyResult<PyLinearProgramRe
     })
 }
 
-/// The coefficients of constraint `i` of a program with `n` variables: a sequence with one entry per
-/// variable, or a mapping `{index: value}`.
+/// The coefficients of constraint `i`: a sequence with one entry per variable, whose length comes with
+/// them for [`check_length`], or a mapping `{index: value}`.
+#[allow(clippy::type_complexity)]
 fn read_coefficients(
     coefs: &Bound<'_, PyAny>,
     i: usize,
-    n: usize,
-) -> PyResult<Vec<(usize, Rational)>> {
+) -> PyResult<(Vec<(usize, Rational)>, Option<usize>)> {
     let mut entries: Vec<(usize, Rational)> = Vec::new();
     if let Ok(map) = coefs.cast::<PyMapping>() {
         for item in items(map.items()?.as_any())? {
@@ -475,7 +478,7 @@ fn read_coefficients(
             })?;
             entries.push((j, rational(&value, &format!("constraint {i} coefficient"))?));
         }
-        return Ok(entries);
+        return Ok((entries, None));
     }
     let mut len = 0;
     for v in iterate(coefs, &format!("constraint {i} coefficients"))? {
@@ -485,12 +488,18 @@ fn read_coefficients(
         }
         len += 1;
     }
-    if len != n {
-        return Err(exc::InvalidValueError::new_err((format!(
+    Ok((entries, Some(len)))
+}
+
+/// Refuses a sequence of `len` coefficients for constraint `i` of a program with `n` variables unless
+/// each of them has one.
+fn check_length(len: Option<usize>, i: usize, n: usize) -> PyResult<()> {
+    match len {
+        Some(len) if len != n => Err(exc::InvalidValueError::new_err((format!(
             "constraint {i}: {len} coefficients for {n} variables"
-        ),)));
+        ),))),
+        _ => Ok(()),
     }
-    Ok(entries)
 }
 
 /// The program that the arguments of ``linear_program`` and ``LinearProgram`` describe.
@@ -544,7 +553,8 @@ fn read_program(
                 type_name(&row)
             )));
         }
-        let entries = read_coefficients(&row.get_item(0)?, i, n)?;
+        let (entries, len) = read_coefficients(&row.get_item(0)?, i)?;
+        check_length(len, i, n)?;
         let relation = read_relation(&row.get_item(1)?, i)?;
         let rhs = rational(
             &row.get_item(2)?,
@@ -630,9 +640,9 @@ impl PyLinearProgram {
     fn change<T>(
         &self,
         py: Python<'_>,
-        f: impl FnOnce(&mut LinearProgram) -> chronograph_core::Result<T>,
+        f: impl FnOnce(&mut LinearProgram) -> PyResult<T>,
     ) -> PyResult<T> {
-        f(Arc::make_mut(&mut *self.lock(py)?)).py()
+        f(Arc::make_mut(&mut *self.lock(py)?))
     }
 }
 
@@ -742,7 +752,7 @@ impl PyLinearProgram {
         #[pyo3(from_py_with = lower_bound)] lower: Option<Rational>,
         #[pyo3(from_py_with = upper_bound)] upper: Option<Rational>,
     ) -> PyResult<usize> {
-        self.change(py, |lp| lp.add_variable(cost, lower, upper))
+        self.change(py, |lp| lp.add_variable(cost, lower, upper).py())
     }
 
     /// Adds the constraint ``coefficients · x  relation  rhs``, given as in the list of constraints of
@@ -754,13 +764,15 @@ impl PyLinearProgram {
         relation: &Bound<'_, PyAny>,
         rhs: &Bound<'_, PyAny>,
     ) -> PyResult<usize> {
-        let now = self.current(py)?;
-        let (i, n) = (now.constraint_count(), now.variable_count());
-        drop(now);
-        let entries = read_coefficients(coefficients, i, n)?;
+        let i = self.constraint_count(py)?;
+        let (entries, len) = read_coefficients(coefficients, i)?;
         let relation = read_relation(relation, i)?;
         let rhs = right_hand_side(rhs)?;
-        self.change(py, |lp| lp.add_constraint(entries, relation, rhs))
+        self.change(py, |lp| {
+            // The numbers came from Python code, and the program can have grown meanwhile.
+            check_length(len, lp.constraint_count(), lp.variable_count())?;
+            lp.add_constraint(entries, relation, rhs).py()
+        })
     }
 
     /// Changes the objective coefficient of a variable.
@@ -770,7 +782,7 @@ impl PyLinearProgram {
         #[pyo3(from_py_with = arg::variable)] variable: usize,
         #[pyo3(from_py_with = cost)] cost: Rational,
     ) -> PyResult<()> {
-        self.change(py, |lp| lp.set_cost(variable, cost))
+        self.change(py, |lp| lp.set_cost(variable, cost).py())
     }
 
     /// Changes both bounds of a variable (None for no bound).
@@ -781,7 +793,7 @@ impl PyLinearProgram {
         #[pyo3(from_py_with = lower_bound)] lower: Option<Rational>,
         #[pyo3(from_py_with = upper_bound)] upper: Option<Rational>,
     ) -> PyResult<()> {
-        self.change(py, |lp| lp.set_bounds(variable, lower, upper))
+        self.change(py, |lp| lp.set_bounds(variable, lower, upper).py())
     }
 
     /// Changes the right-hand side of a constraint.
@@ -791,7 +803,7 @@ impl PyLinearProgram {
         #[pyo3(from_py_with = arg::constraint)] constraint: usize,
         #[pyo3(from_py_with = right_hand_side)] rhs: Rational,
     ) -> PyResult<()> {
-        self.change(py, |lp| lp.set_rhs(constraint, rhs))
+        self.change(py, |lp| lp.set_rhs(constraint, rhs).py())
     }
 
     /// Solves the program as it is now, exactly; the result is that of ``linear_program``. ``basis``,
