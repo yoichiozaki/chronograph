@@ -1,7 +1,7 @@
 //! The SPARQL operations of the protocol (see `docs/wasm.md`): `sparql_query` and
 //! `sparql_update`.
 
-use chronograph_core::rdf::Term;
+use chronograph_core::rdf::{Term, Triple};
 use chronograph_core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use chronograph_core::{Error, Snapshot};
 
@@ -68,39 +68,39 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
     }
     let message = a.str_or("message", "")?;
     let result = sparql::query(s, text, &options).map_err(|e| error(text, e))?;
-    Ok(match &result {
-        QueryResult::Graph(_) if as_snapshot => Output::Snapshot(result.to_snapshot(message)?),
-        QueryResult::Graph(triples) => Output::Value(json::obj([(
-            "triples",
-            Json::Arr(
-                triples
-                    .iter()
-                    .map(|t| {
-                        Json::Arr(vec![
-                            Json::Str(t.subject().to_node_id()),
-                            Json::Str(t.predicate().as_str().to_owned()),
-                            Json::Str(t.object().to_node_id()),
-                        ])
-                    })
-                    .collect(),
-            ),
-        )])),
-        _ if as_snapshot => {
-            return Err(ApiError::request(format!(
-                "{}: only CONSTRUCT and DESCRIBE results are graphs",
-                a.field("graph")
-            )));
+    if as_snapshot && !matches!(result, QueryResult::Graph(_)) {
+        return Err(ApiError::request(format!(
+            "{}: only CONSTRUCT and DESCRIBE results are graphs",
+            a.field("graph")
+        )));
+    }
+    // (A graph has no results format, and neither CSV nor TSV has the answer of an `ASK`.)
+    let document = match format {
+        "csv" => result.to_csv()?,
+        "tsv" => result.to_tsv()?,
+        "xml" => result.to_xml()?,
+        _ => {
+            return Ok(match &result {
+                QueryResult::Graph(_) if as_snapshot => {
+                    Output::Snapshot(result.to_snapshot(message)?)
+                }
+                QueryResult::Graph(triples) => Output::Value(json::obj([(
+                    "triples",
+                    Json::Arr(triples.iter().map(node_ids).collect()),
+                )])),
+                _ => Output::Value(Json::Written(result.to_json()?)),
+            });
         }
-        _ if format != "json" => Output::Value(json::obj([(
-            "text",
-            Json::Str(match format {
-                "csv" => result.to_csv()?,
-                "tsv" => result.to_tsv()?,
-                _ => result.to_xml()?,
-            }),
-        )])),
-        _ => Output::Value(Json::Written(result.to_json()?)),
-    })
+    };
+    Ok(Output::Value(json::obj([("text", Json::Str(document))])))
+}
+
+fn node_ids(t: &Triple) -> Json {
+    Json::Arr(vec![
+        Json::Str(t.subject().to_node_id()),
+        Json::Str(t.predicate().as_str().to_owned()),
+        Json::Str(t.object().to_node_id()),
+    ])
 }
 
 /// What `sparql_update` committed: the child snapshot, whether it has its parent's content, and
@@ -241,6 +241,18 @@ mod tests {
         );
         assert_eq!(text(snapshot.at("message")), "inverse");
         assert_eq!(int(snapshot.at("edges")), 2);
+        // A graph has none of the formats, whatever it is to become.
+        for query in [construct, r#""query":"DESCRIBE <http://ex/a>""#] {
+            for format in ["csv", "tsv", "xml"] {
+                for graph in ["triples", "snapshot"] {
+                    let request = format!(
+                        r#"{{"op":"sparql_query","snapshot":{h},{query},"format":"{format}","graph":"{graph}"}}"#
+                    );
+                    let e = err(&mut s, &request);
+                    assert_eq!(text(e.at("name")), "InvalidValueError", "{request}");
+                }
+            }
+        }
         let now = ok(
             &mut s,
             &format!(

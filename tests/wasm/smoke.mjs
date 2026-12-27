@@ -632,6 +632,30 @@ check("SPARQL matches inside triple terms and annotations", () => {
   for (const depth of [61, 62, 64]) {
     const deep = `<urn:a> <urn:p> ${"<<( <urn:x> <urn:y> ".repeat(depth)}"z"${" )>>".repeat(depth)} .`;
     const { snapshot: s } = cg.call("rdf_parse", { format: "nt", data: deep });
+    let [{ o }] = cg.call("sparql_query", { snapshot: s, query: "SELECT ?o { ?s ?p ?o }" }).results.bindings;
+    for (let level = 0; level < depth; level++) o = o.value.object;
+    assert.deepEqual(o, { type: "literal", value: "z" });
+    cg.release([s]);
+  }
+});
+
+check("SPARQL results have their formats, and graphs have none of them", () => {
+  const { snapshot } = cg.call("rdf_parse", { format: "nt", data: "<urn:a> <urn:p> <urn:b> ." });
+  const ask = (query, options) => cg.call("sparql_query", { snapshot, query, ...options });
+  assert.equal(ask("SELECT ?s { ?s ?p ?o }", { format: "csv" }).text, "s\r\nurn:a\r\n");
+  assert.match(ask("ASK { ?s ?p ?o }", { format: "xml" }).text, /<boolean>true<\/boolean>/);
+  const live = cg.call("handles");
+  const refused = (query, options) => assert.throws(() => ask(query, options), (e) => e.name === "InvalidValueError", query);
+  for (const format of ["csv", "tsv"]) refused("ASK { ?s ?p ?o }", { format });
+  for (const query of ["CONSTRUCT WHERE { ?s ?p ?o }", "DESCRIBE <urn:a>"]) {
+    for (const format of ["csv", "tsv", "xml"]) {
+      for (const graph of ["triples", "snapshot"]) refused(query, { format, graph });
+    }
+  }
+  refused("SELECT * {}", { format: "tsv", params: { "x\ty": "urn:a" } });
+  assert.deepEqual(cg.call("handles"), live);
+  cg.release([snapshot]);
+});
 
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
