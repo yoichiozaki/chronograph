@@ -711,7 +711,8 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
   whose type follows from the values: `bool`, `int64`, `double`, `string`, lists and structs. Weights are
   `uint64`. An attribute that is a number here and a string there has no such type and raises
   `InvalidValueError`, which names it; so does an attribute with the name of another column, until you
-  pass a different name for that one, such as `weight="cost"`.
+  pass a different name for that one, such as `weight="cost"`. For pandas, use
+  `nodes.to_pandas(types_mapper=pd.ArrowDtype)`: its older types make floats of integers next to a null.
 
 A table that is delivered again every day becomes the next version of the same history in three lines;
 see [Version a data frame](recipes.md#version-a-data-frame).

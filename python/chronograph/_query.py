@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
-from chronograph._errors import InvalidValueError, NotFoundError
+from chronograph._errors import InvalidValueError, NotFoundError, _ExactPickle
 from chronograph._native import Snapshot, _query
 from chronograph._types import AttrInput, AttrValue
 
@@ -25,7 +25,7 @@ def _index(names: tuple[str, ...], name: str, kind: str) -> int:
 
 
 @dataclass(frozen=True)
-class QueryResult:
+class QueryResult(_ExactPickle):
     """The result of :func:`query`: column names (distinct) and rows of values. Nodes are
     returned as their IDs, edges as ``[u, v]`` lists, variable-length relationships as lists of
     edges and null as ``None``. Iterating yields one ``{column: value}`` dict per row. The lists and

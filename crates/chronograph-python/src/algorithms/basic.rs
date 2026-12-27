@@ -7,7 +7,7 @@ use core::algorithms as alg;
 use core::cancel::shield;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyInt, PyString};
+use pyo3::types::{PyBool, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, opt_id, refs};
 use crate::cancel::Compute;
@@ -278,7 +278,7 @@ fn voronoi_cells<'py>(
 
 /// Validated value returned by an A* heuristic: an int in ``0..2**128``.
 fn heuristic_value(x: &Bound<'_, PyAny>) -> PyResult<u128> {
-    if x.is_instance_of::<PyBool>() || !x.is_instance_of::<PyInt>() {
+    if x.is_instance_of::<PyBool>() || !arg::is_index(x)? {
         return Err(PyTypeError::new_err(format!(
             "heuristic must return an int, not {}",
             type_name(x)

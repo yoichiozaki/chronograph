@@ -519,6 +519,15 @@ class Arguments(unittest.TestCase):
             "64 signed bits": lambda timestamp: self.snapshot.branch().commit(timestamp=timestamp).timestamp,
             "128 bits": lambda radius: algorithms.ego_graph(path, "0", radius=radius).node_count - 1,
             "Python": lambda n: cg.pagerank(path, max_iterations=n, tolerance=0.0).iterations,
+            "a variable": lambda j: int(algorithms.LinearProgram(range(20)).cost(j)),
+            "a sparse row": lambda j: next(
+                iter(algorithms.LinearProgram([0] * 20, [({j: 1}, ">=", 0)]).constraint(0)[0])
+            ),
+            "a time": lambda start: cast(int, algorithms.earliest_arrival_times(path, "0", start)["0"]),
+        }
+        too_far = {
+            "Python": (cg.InvalidValueError, " must lie in "),
+            "a sparse row": (cg.InvalidValueError, "^constraint 0: unknown variable index beyond 64 bits$"),
         }
         ints: list[Any] = [Index(2), shadowed, Class, Class(), own_int(6), Index(own_int(8)), Index(True)]
         if np is not None:
@@ -531,17 +540,16 @@ class Arguments(unittest.TestCase):
                     warnings.simplefilter("ignore", DeprecationWarning)
                     self.assertEqual(call(x), operator.index(x))
             for x in others:
+                if name == "a time" and type(x) is float:
+                    continue
                 with self.subTest(name, x=type(x).__name__):
                     self.assertRaises(TypeError, operator.index, x)
-                    with self.assertRaisesRegex(TypeError, f" must be an int, not {type(x).__name__}$"):
+                    message = f" must be an int( or a float)?, not {type(x).__name__}$"
+                    with self.assertRaisesRegex(TypeError, message):
                         call(x)
+            error, message = too_far.get(name, (cg.LimitExceededError, " must be in "))
             for value in (2**128, -(2**200), 10**5000):
-                with (
-                    self.subTest(name, bits=value.bit_length()),
-                    self.assertRaisesRegex(
-                        cg.InvalidValueError if name == "Python" else cg.LimitExceededError, " must (be|lie) in "
-                    ),
-                ):
+                with self.subTest(name, bits=value.bit_length()), self.assertRaisesRegex(error, message):
                     call(Index(value))
             for wrong in ("2", 2.0, None):
                 with self.subTest(name, returned=wrong):

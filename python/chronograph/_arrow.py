@@ -6,10 +6,12 @@ native module copies the memory of whole columns, so no cell becomes a Python ob
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import types
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from chronograph import _interop
@@ -105,6 +107,59 @@ def _once(title: str, names: Iterable[Any], hint: str = "") -> None:
         raise InvalidValueError(f"the {title} have two columns {repeated[0]!r}{hint}")
 
 
+@contextlib.contextmanager
+def _conversion(pyarrow: Any, title: str) -> Iterator[None]:
+    """TypeError for what PyArrow cannot convert. Nothing of the caller or of another library may run in
+    it: what that raises comes through as it is, also if its class is one of these."""
+    try:
+        yield
+    except (
+        pyarrow.ArrowInvalid,
+        pyarrow.ArrowTypeError,
+        pyarrow.ArrowNotImplementedError,
+        OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
+    ) as exc:
+        raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
+
+
+def _misread(types: Any, type_: Any, objects: Iterable[Any]) -> str | None:
+    """What PyArrow took for something else when it gave Python objects the type ``type_``: it makes 1.0 of
+    a ``True`` after a float, and a list of a set, in an order that differs from run to run."""
+    if types.is_floating(type_):
+        return "bools next to floats, which have no common type" if bool in set(map(type, objects)) else None
+    if types.is_list(type_):
+        lists = [x for x in objects if isinstance(x, (list, tuple, set))]  # an array has items of one type
+        if any(isinstance(x, set) for x in lists):
+            return "sets, which have no order; make sorted lists of them"
+        return _misread(types, type_.value_type, chain.from_iterable(lists))
+    if types.is_struct(type_):
+        dicts = [x for x in objects if isinstance(x, dict)]
+        found = (_misread(types, field.type, (x.get(field.name) for x in dicts)) for field in type_)
+        return next(filter(None, found), None)
+    return None
+
+
+def _columns_from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
+    """The PyArrow table of the columns of a pandas data frame. The arrays that convert themselves, whose
+    types can be those of any library, do so before PyArrow converts the rest."""
+    arrays = [column.array for _, column in frame.items()]
+    own = {i: pyarrow.array(array) for i, array in enumerate(arrays) if hasattr(array, "__arrow_array__")}
+    if own:
+        frame = frame.copy(deep=False)
+        for i in own:
+            frame.isetitem(i, False)  # a column to be replaced, whose name PyArrow makes a string
+    with _conversion(pyarrow, title):
+        table = pyarrow.Table.from_pandas(frame, preserve_index=False)
+    for (_, cells), name, type_ in zip(frame.items(), table.column_names, table.schema.types, strict=True):
+        if pyarrow.types.is_dictionary(type_):
+            cells, type_ = cells.cat.categories, type_.value_type
+        if cells.dtype == object and (found := _misread(pyarrow.types, type_, cells)):
+            raise TypeError(f"column {name!r} of the {title} holds {found}")
+    for i, column in own.items():
+        table = table.set_column(i, table.column_names[i], column)
+    return table
+
+
 def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
     """The PyArrow table of a pandas data frame, in which every level of the index is a column if it has a
     name. (PyArrow itself makes up names for the other levels, and keeps a range in the metadata alone.)"""
@@ -116,12 +171,22 @@ def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
         [*frame.columns, *named.values()],
         ", one of which is the index (rename it, or leave it out with reset_index(drop=True))",
     )
-    frames = [frame]
-    if named:
-        # By their positions: a level can have a number as its name.
-        levels = index.to_frame(index=False, name=range(index.nlevels) if hasattr(index, "levels") else 0)
-        frames.append(levels.iloc[:, list(named)].set_axis(list(named.values()), axis=1))
-    tables = [pyarrow.Table.from_pandas(part, preserve_index=False) for part in frames]
+    tables = [_columns_from_pandas(pyarrow, title, frame)]
+    several = hasattr(index, "levels")
+    if named and several:
+        # A label that no row has any more may be one that no Arrow type can hold.
+        index = index.remove_unused_levels()
+    for i, name in named.items():
+        labels = index.levels[i] if several else index
+        table = _columns_from_pandas(pyarrow, title, labels.to_frame(index=False, name=0).set_axis([name], axis=1))
+        if several:
+            # The labels and their codes stay apart, as pandas keeps them. Written out by pandas, integers
+            # would become floats if a row has no label.
+            with _conversion(pyarrow, title):
+                labels = table.column(0).combine_chunks()
+                column = pyarrow.DictionaryArray.from_arrays(index.codes[i], labels, from_pandas=True)
+            table = pyarrow.table([column], names=table.column_names)
+        tables.append(table)
     return pyarrow.Table.from_arrays(
         [column for table in tables for column in table.columns],
         names=[name for table in tables for name in table.column_names],
@@ -138,6 +203,15 @@ def _unnamed_levels(schema: Any) -> set[str]:
         return {field for field in fields if names.get(field, field) is None}
     except (AttributeError, LookupError, TypeError, ValueError):
         return set()
+
+
+class _Stream(NamedTuple):
+    """What a method ``__arrow_c_stream__`` returned, for PyArrow to read."""
+
+    capsule: object
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        return self.capsule
 
 
 def _reader(pyarrow: Any, title: str, data: Any) -> Any:
@@ -163,7 +237,9 @@ def _reader(pyarrow: Any, title: str, data: Any) -> Any:
                 f"the {title} have a column or field {name!r}, whose name would end at the NUL in an Arrow stream; "
                 "rename it"
             )
-    return pyarrow.RecordBatchReader.from_stream(data)
+    stream = _Stream(data.__arrow_c_stream__(None))
+    with _conversion(pyarrow, title):
+        return pyarrow.RecordBatchReader.from_stream(stream)
 
 
 def _bytes(buffer: Any, start: int, stop: int) -> memoryview | None:
@@ -195,22 +271,28 @@ class _Arrays:
                 return name
         return None
 
-    def value_kind(self, type_: Any) -> str | None:
-        """:meth:`kind`, or for a dictionary-encoded column that of its values."""
-        kind = self.kind(type_)
-        return self.kind(type_.value_type) if kind == "dictionary" else kind
+    def held(self, type_: Any, levels: int) -> tuple[Any, int]:
+        """What a column of this type holds, whatever it is there for: the type of the values behind its
+        dictionaries, and how deep these may still nest. A dictionary is read with the rows, and each one
+        within it a level deeper, like the items of a list. ``None`` stands for more than ``levels``."""
+        if self.kind(type_) == "dictionary":
+            type_ = type_.value_type
+        while self.kind(type_) == "dictionary":
+            if levels == 0:
+                return None, 0
+            type_, levels = type_.value_type, levels - 1
+        return type_, levels
 
     def unsupported(self, type_: Any, levels: int) -> str | None:
         """What keeps attributes from holding values of a type, nested at most ``levels`` deep."""
-        kind = self.kind(type_)
-        if kind is None:
-            return f"{type_} values"
-        if kind == "dictionary" and self.kind(type_.value_type) != "dictionary":
-            return self.unsupported(type_.value_type, levels)
+        type_, levels = self.held(type_, levels)
+        kind = None if type_ is None else self.kind(type_)
         if kind in _FLAT:
             return None
-        if levels == 0:
+        if type_ is None or (kind is not None and levels == 0):
             return "values that are nested too deeply"
+        if kind is None:
+            return f"{type_} values"
         if kind == "struct":
             fields = [type_.field(i) for i in range(type_.num_fields)]
             repeated = [name for name, n in Counter(field.name for field in fields).items() if n > 1]
@@ -218,10 +300,11 @@ class _Arrays:
                 return f"structs with two fields {repeated[0]!r}"
             parts = [field.type for field in fields]
         elif kind == "map":
-            if self.value_kind(type_.key_type) not in _STRINGS:
-                return f"maps with keys of type {type_.key_type}"
-            parts = [type_.item_type]
-        else:  # also of a dictionary of dictionaries, which is read level by level
+            key, _ = self.held(type_.key_type, levels - 1)
+            if key is not None and self.kind(key) not in _STRINGS:
+                return f"maps with keys of type {key}"
+            parts = [type_.key_type, type_.item_type]
+        else:
             parts = [type_.value_type]
         return next((why for part in parts if (why := self.unsupported(part, levels - 1))), None)
 
@@ -300,15 +383,7 @@ class _Table:
     def __init__(self, pyarrow: Any, title: str, data: ArrowStream, roles: Sequence[tuple[str, str | None, bool]]):
         self.title = title
         self.arrays = _Arrays(pyarrow)
-        try:
-            self.reader = _reader(pyarrow, title, data)
-        except (
-            pyarrow.ArrowInvalid,
-            pyarrow.ArrowTypeError,
-            pyarrow.ArrowNotImplementedError,
-            OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
-        ) as exc:
-            raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
+        self.reader = _reader(pyarrow, title, data)
         schema = self.reader.schema
         names: list[str] = schema.names
         _once(title, names)
@@ -335,7 +410,8 @@ class _Table:
 
     def check_role(self, argument: str, name: str, type_: Any) -> None:
         """TypeError unless a column of this type can hold node IDs, keys or weights."""
-        kind = self.arrays.value_kind(type_)
+        held, _ = self.arrays.held(type_, _interop._MAX_DEPTH)
+        kind = None if held is None else self.arrays.kind(held)
         wanted, kinds = ("integers", _INTEGERS) if argument == "weight" else ("strings", _STRINGS)
         if kind in kinds or kind == "null":
             return
@@ -345,7 +421,8 @@ class _Table:
                 "; weight=None makes it an attribute, which can hold them (pandas turns integers into floats "
                 "where values are missing, except those of its type Int64)"
             )
-        raise TypeError(f"column {name!r} of the {self.title} must hold {wanted}, not {type_}{hint}")
+        found = "dictionaries that are nested too deeply" if held is None else held
+        raise TypeError(f"column {name!r} of the {self.title} must hold {wanted}, not {found}{hint}")
 
     def check_attributes(self, first: int, levels: int) -> None:
         """TypeError if a column from position ``first`` on holds what attributes cannot."""
@@ -409,10 +486,11 @@ def from_arrow(
     has a name, and ignored without one.
 
     Attributes can hold columns of booleans, integers, floats and strings, of lists, structs and
-    maps with string keys of these, and dictionary-encoded ones. A null means that there is no value: the
-    attribute is not set and a field of a struct is left out, while an item of a list is
-    ``None``. Structs and maps become dicts. A column of another type (times, decimals, binary data, ...) raises
-    ``TypeError``, which names it. An error in a cell names the row, counted from 0, and the column.
+    maps with string keys of these, and dictionary-encoded ones. A null, or an entry that pandas calls
+    missing, means that there is no value: the attribute is not set and a field of a struct is left out,
+    while an item of a list is ``None``. Structs and maps become dicts. A column of another type (times,
+    decimals, binary data, ...) raises ``TypeError``, which names it. An error in a cell names the row,
+    counted from 0, and the column.
 
     The table is read once, in batches of at most 1,000,000 rows, so that a reader can stream a
     large one. ``message`` and ``timestamp`` are those of the commit (see :meth:`Graph.commit`).
@@ -481,7 +559,8 @@ def to_arrow(
 ) -> ArrowTables:
     """Returns the edges and the nodes of a snapshot as two PyArrow tables, which data frames and
     databases read without a copy or nearly so (``polars.from_arrow(tables.edges)``,
-    ``tables.nodes.to_pandas()``). Requires ``pyarrow``.
+    ``tables.nodes.to_pandas(types_mapper=pandas.ArrowDtype)``; without the argument, pandas makes
+    floats of integers next to a null). Requires ``pyarrow``.
 
     ``edges`` has a row per edge, or per parallel edge of a multigraph: the columns ``source`` and
     ``target`` with the node IDs, ``key`` in a multigraph, ``weight`` with unsigned 64-bit integers

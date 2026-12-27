@@ -10,6 +10,7 @@ import inspect
 import os
 import pickle
 import pkgutil
+import struct
 import tempfile
 import typing
 import unittest
@@ -27,6 +28,10 @@ try:
     import pyarrow as pa
 except ImportError:  # pragma: no cover - depends on the environment
     pa = None
+
+
+#: A NaN whose sign and payload are lost when it is written as ``nan``.
+NAN = struct.unpack(">d", bytes.fromhex("fff8000000000abc"))[0]
 
 
 def sample(directed: bool = True) -> cg.Snapshot:
@@ -50,7 +55,9 @@ def classes() -> set[type]:
 
 def content(value: Any) -> Any:
     """What a copy or a round trip has to keep, for comparisons: a snapshot that was loaded starts a new
-    lineage and equals no other, and a repository is a handle."""
+    lineage and equals no other, a repository is a handle, and of a float every bit counts."""
+    if isinstance(value, float):
+        return struct.pack(">d", value)
     if isinstance(value, cg.Snapshot):
         return value.to_bytes()
     if isinstance(value, cg.Repository):
@@ -199,15 +206,15 @@ class Pickling(unittest.TestCase):
         s, indexes, feeds = sample(), self.indexes(), self.feeds()
         reasoner, validator = indexes[-2:]
         left, right, edited = s.branch(), s.branch(), s.branch()
-        left.set_weight("a", "a", 1)
-        right.set_weight("a", "a", 2)
+        left.set_node_attr("a", "x", [1, NAN])
+        right.set_node_attr("a", "x", 2)
         with self.assertRaises(cg.MergeConflictError) as conflict:
             cg.merge(left.commit(), right.commit())
         repository = cg.Repository.init(self.directory / "repository.cgr")
         repository.publish("main", s, base=None)
         server = repository.serve()
         self.addCleanup(server.stop)
-        executed = cg.execute(edited, "CREATE (n {id: 'new'}) RETURN n.id AS id")
+        executed = cg.execute(edited, "CREATE (n {id: 'new', x: $x}) RETURN n.x AS x", {"x": {"y": NAN}})
         owl = "@prefix : <http://ex/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . "
         a = rdf.parse(owl + ":X a owl:Class ; owl:disjointWith :Y . :Y a owl:Class .", "turtle")
         b = rdf.parse(owl + ":Z a owl:Class .", "turtle")
@@ -224,7 +231,8 @@ class Pickling(unittest.TestCase):
             *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),
             *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
             *(cg.CancellationToken(), cg.cancellation(timeout=1.5)),
-            *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "MATCH (n) RETURN n"), executed, executed.counters),
+            *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "RETURN $x AS x", {"x": NAN})),
+            *(executed, executed.counters),
             *(conflict.exception.conflicts[0], *([cg.to_arrow(s)] if pa is not None else [])),
             *(ontology.integrate(a, b, [x]), ontology.evaluate([x], [y]), ontology.generate_pair(classes=3), x),
             *(repair, removal, removal.conflicts[0], removal.conflicts[0].explanation[0]),
@@ -234,7 +242,7 @@ class Pickling(unittest.TestCase):
             *(sparql.query(reasoner.snapshot, q) for q in ("SELECT * { ?s ?p ?o }", "CONSTRUCT WHERE { ?s ?p ?o }")),
             sparql.update(reasoner.snapshot.branch(), "DELETE WHERE { ?s ?p ?o }"),
             *(*natives, native_module._ArrowColumn("null", 0, 0, [None])),
-            *(c("detail", 1) for c in classes() if issubclass(c, BaseException)),
+            *(c("detail", [NAN, {"x": NAN}]) for c in classes() if issubclass(c, BaseException)),
         ]
 
     def unpicklable(self) -> set[type]:

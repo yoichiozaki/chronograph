@@ -610,6 +610,8 @@ Versioned knowledge graphs, live queries and exact optimization
   transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
   `TypeError` with every protocol now (#504). `copy.copy` and `copy.deepcopy` take a `CommitInfo`,
   which is immutable and its own copy (#524).
+- **Python: the values of a pickled conflict** keep the sign and the payload of a NaN with protocol 0,
+  too, as those of a `Diff` do. So do all exceptions, `Conflict` and the results of queries (#587).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
@@ -617,6 +619,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
   A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
   and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
+- **Python: NumPy's integers** are bounds of the temporal functions and estimates of an A* heuristic,
+  too (#588).
 - **Python: exceptions of your own mappings.** What `items()` of a mapping of node labels or weights
   raises comes through, where the functions of the algorithm library said that the argument is no
   mapping. A `center` with another number of items than two is a `TypeError`, as documented (#523).

@@ -461,15 +461,16 @@ fn read_coefficients(
         for item in items(map.items()?.as_any())? {
             let item = item?;
             let (key, value) = (item.get_item(0)?, item.get_item(1)?);
-            if key.is_instance_of::<PyBool>() || !key.is_instance_of::<PyInt>() {
+            if key.is_instance_of::<PyBool>() || !arg::is_index(&key)? {
                 return Err(PyTypeError::new_err(format!(
-                    "constraint {i}: variable indexes must be ints, not {}",
+                    "constraint {i}: the index of a variable must be an int, not {}",
                     type_name(&key)
                 )));
             }
-            let j: usize = key.extract().map_err(|_| {
+            let index = arg::index(&key)?;
+            let j: usize = index.extract().map_err(|_| {
                 // Not every int has a decimal form: Python limits the digits.
-                let shown = key
+                let shown = index
                     .extract::<i64>()
                     .map_or_else(|_| "index beyond 64 bits".to_owned(), |k| k.to_string());
                 exc::InvalidValueError::new_err((format!(

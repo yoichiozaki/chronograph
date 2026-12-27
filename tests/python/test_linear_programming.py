@@ -7,6 +7,7 @@ from its definition; programs that change, solved from an earlier basis, against
 from __future__ import annotations
 
 import copy
+import importlib
 import importlib.util
 import itertools
 import math
@@ -24,6 +25,7 @@ from chronograph import _native
 from chronograph import algorithms as alg
 
 HAVE_SCIPY = importlib.util.find_spec("scipy") is not None
+np: Any = importlib.import_module("numpy") if importlib.util.find_spec("numpy") is not None else None
 REQUIRE_SCIPY = os.environ.get("CHRONOGRAPH_REQUIRE_SCIPY") == "1"
 
 Relation = Literal["<=", "==", ">="]
@@ -710,6 +712,57 @@ class Scenarios(HighsTestCase):
                 )
                 self.assertEqual((got.status, got.objective), (expected.status, expected.objective))
                 check_certificate(got, c, rows, bounds, maximize)
+
+    def test_a_position_is_read_alike_wherever_it_is_given(self) -> None:
+        class Position:
+            """What stands for an int, as the positions do that NumPy finds."""
+
+            def __init__(self, at: int | Exception) -> None:
+                self.at = at
+
+            def __index__(self) -> int:
+                if isinstance(self.at, Exception):
+                    raise self.at
+                return self.at
+
+        def uses(lp: alg.LinearProgram, at: Any) -> list[Callable[[], object]]:
+            """What a program does with a position, in an order in which one call shows what the last one did."""
+            return [
+                lambda: lp.set_cost(at, 7),
+                lambda: lp.cost(at),
+                lambda: lp.set_bounds(at, 1, 5),
+                lambda: lp.bounds(at),
+                lambda: lp.add_constraint({at: 2}, ">=", 4),
+                lambda: lp.set_rhs(at, 3),
+                lambda: lp.constraint(at),
+                lambda: lp.constraint(2),
+                lambda: alg.linear_program([1, 2, 3], [({at: 1}, ">=", 1)]).x,
+            ]
+
+        def program() -> alg.LinearProgram:
+            return alg.LinearProgram([1, 2, 3], [([1, 1, 1], ">=", 3), ([1, 0, 1], "<=", 9)])
+
+        for at in (0, 1):
+            expected = [use() for use in uses(program(), at)]
+            for kind in (Position, *([np.int64, np.uint8] if np is not None else [])):
+                with self.subTest(at=at, kind=kind.__name__):
+                    self.assertEqual([use() for use in uses(program(), kind(at))], expected)
+        for own in (LookupError("own"), OverflowError("own"), TypeError("own")):
+            for i, use in enumerate(uses(program(), Position(own))):
+                if i == 7:  # which has its own position
+                    continue
+                with self.subTest(use=i, own=own), self.assertRaises(type(own)) as caught:
+                    use()
+                self.assertIs(caught.exception, own)
+        # Two keys of a mapping can stand for one variable.
+        lp = program()
+        with self.assertRaisesRegex(cg.InvalidValueError, "constraint 2: variable 1 appears more than once$"):
+            lp.add_constraint(cast(Any, {1: 2, Position(1): 3}), "<=", 4)
+        for wrong in (True, 1.0, "1", None):
+            message = f"^constraint 2: the index of a variable must be an int, not {type(wrong).__name__}$"
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(TypeError, message):
+                lp.add_constraint(cast(Any, {wrong: 1}), "<=", 4)
+        self.assertEqual(lp.constraint_count, 2)
 
     def test_a_row_is_as_long_as_the_program_when_it_is_added(self) -> None:
         # Its numbers come from Python code, during which the program can grow, by another thread as well.

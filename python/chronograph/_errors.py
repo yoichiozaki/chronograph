@@ -21,14 +21,17 @@ against the built-ins keeps working:
 Arguments of the wrong type raise the built-in :class:`TypeError`. A failed operation never
 changes any graph, snapshot or index.
 
-All details live in ``args``, so every exception pickles and compares like a built-in one.
+All details live in ``args``, so every exception pickles and compares like a built-in one. The floats
+in a pickle keep every bit, whatever the protocol.
 """
 
 from __future__ import annotations
 
 import copy
+import operator
+import struct
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal, SupportsIndex
 
 # Imported at run time (not only for type checking) so that typing.get_type_hints resolves the
 # annotations of Conflict; _types imports nothing from chronograph.
@@ -77,7 +80,48 @@ __all__ = [
 ]
 
 
-class ChronographError(Exception):
+class _Bits:
+    """Stands for a NaN in a pickle, which is loaded as the float with the same bits."""
+
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        from chronograph._native import _float_from_bits  # which needs the exceptions of this module
+
+        return _float_from_bits, struct.unpack("<Q", struct.pack("<d", self.value))
+
+
+def _with_bits(value: Any, copies: dict[int, Any]) -> Any:
+    """``value`` with a :class:`_Bits` for each NaN in it. ``copies`` has those of the containers so far, by
+    their ``id``: one can occur twice, and a list or a dict can contain itself."""
+    if type(value) is float and value != value:
+        return _Bits(value)
+    if type(value) not in (tuple, list, dict):
+        return value
+    copied = copies.get(id(value))
+    if copied is None and type(value) is tuple:
+        copied = copies[id(value)] = tuple(_with_bits(item, copies) for item in value)
+    elif copied is None:
+        copied = copies[id(value)] = type(value)()
+        if type(value) is list:
+            copied.extend(_with_bits(item, copies) for item in value)
+        else:
+            copied.update((key, _with_bits(item, copies)) for key, item in value.items())
+    return copied
+
+
+class _ExactPickle:
+    """Base of the classes whose objects hold attribute values. Protocol 0 writes floats as text and every
+    NaN as ``nan``, while change sets compare floats bit by bit. So there a NaN is pickled as its bits, like
+    in a :class:`~chronograph.Diff`; the other protocols keep them anyway."""
+
+    def __reduce_ex__(self, protocol: SupportsIndex, /) -> str | tuple[Any, ...]:
+        reduced = super().__reduce_ex__(protocol)
+        return _with_bits(reduced, {}) if operator.index(protocol) == 0 else reduced
+
+
+class ChronographError(_ExactPickle, Exception):
     """Base class of every error chronograph raises for an invalid operation."""
 
 
@@ -406,7 +450,7 @@ class NotFastForwardError(InvalidValueError):
 
 
 @dataclass(frozen=True)
-class Conflict:
+class Conflict(_ExactPickle):
     """One reason a change set or merge cannot be applied (see :class:`MergeConflictError`).
 
     ``kind`` is one of:

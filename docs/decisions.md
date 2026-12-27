@@ -2392,8 +2392,8 @@ order.
        random target of the test is compared with the same expression behind a `WITH`, where the check
        cannot see it.
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-    #493, #508, #510, #522).** Those of decision 94 lost some of what they were given without an error: the
-    values of a dictionary, the end of a name, an index, the name of a graph.
+    #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
+    an error: the values of a dictionary, the end of a name, an index, the name of a graph.
     - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
       stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
       pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
@@ -2408,10 +2408,33 @@ order.
       for pandas, also where the two are equal (`set_index("id", drop=False)`). Rejected: telling a level
       without a name by the look of its field (a real name can look so), and every level as an attribute
       (row numbers on every edge).
+    - **A level goes over as pandas keeps it, in labels and codes (#562).** Written out by pandas, integer
+      labels become floats as soon as one row has no label, and two numbers above `2**53` became one. A
+      dictionary-encoded column says the same as the level and changes no label. Labels that no row uses
+      are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
+      that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
+      every type of a level).
+    - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
+      set for a list in the order of the hashes, so that the same frame had another digest in the next run,
+      and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
+      a `TypeError` with the name of the column. An integer next to floats becomes the equal float, for a
+      column needs a type. Rejected: attributes of the objects' own types (no table could give them back).
     - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
       share their dictionaries, and copying a large one for each small batch would cost more than the
       rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
       these are read for each batch. Rejected: comparing the values (as much work as copying them).
+    - **What a column holds does not depend on what it is for (#589).** The readers followed a dictionary of
+      dictionaries to its values in every column. Of the checks before them, only the one for attributes
+      did, so the IDs of a table were refused in a form in which attributes were read. One function now
+      tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
+      writes out for every row what a dictionary holds once.
+    - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
+      that something cannot be converted if PyArrow raises them. The same handler covered the caller's
+      `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
+      others now runs before and outside: the stream is made, and extension arrays of pandas convert
+      themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
+      frames alone, as the issue proposed (PyArrow's classes have the same problem, and extension arrays
+      run within that conversion).
     - **Arguments are converted once and first.** A stream can be read once, and an object that stands
       for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
       leaves the conversion that counts for later.
@@ -2423,9 +2446,10 @@ order.
     - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
       chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524).** The one reader for numbers (decision 88) had rules of its own: it looked for
-     `__index__` in the object, where Python asks the type, and it took exceptions of the caller's methods
-     for its own. Native objects that no pickle can bring back were written with two of the six protocols.
+     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
+     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
+     caller's methods for its own. Native objects that no pickle can bring back were written with two of
+     the six protocols.
      - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
        other function follows. It also makes a plain int of an instance of a subclass, without a call of
        the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
@@ -2447,6 +2471,19 @@ order.
      - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
        copy is the object itself. Pickles would need a second way to make them, from parts that nothing
        has checked, and the lists and dicts that they return pickle already.
+     - **A pickle has the bits of every float (#587).** Protocol 0 writes floats as text and every NaN as
+       `nan`. A `Diff` kept their bits there and the exception that lists its conflicts did not, so the
+       starting value in it no longer fitted the version. All exceptions and all classes that hold
+       attribute values keep them now, by a stand-in that is pickled in place of a NaN. It is there for
+       protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
+       a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
+       (an unpickler that admits known names only would have to admit `pickle.loads`).
+     - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
+       time and the estimate of a heuristic took `int` objects only, while the position of the same variable
+       in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an
+       attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
+       plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
+       `from_networkx` already converts all three where they come from data).
      - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
        objects whose methods raise, and every class of the package is copied, and pickled with each
        protocol. A class that no test knows is a failure. Three of the five defects had been within reach

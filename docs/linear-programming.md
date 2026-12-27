@@ -37,8 +37,8 @@ float_guidance=True, basis=None)` minimizes `objective · x` (or maximizes it wi
 `maximize=True`) subject to:
 
 - **`constraints`**: `(coefficients, relation, rhs)` triples. The coefficients are a sequence
-  with one entry per variable, or a mapping `{index: value}` for sparse rows. The relation is
-  `"<="`, `"=="` or `">="`.
+  with one entry per variable, or a mapping `{index: value}` for sparse rows, whose keys may be
+  NumPy's integers (`np.flatnonzero` finds such positions). The relation is `"<="`, `"=="` or `">="`.
 - **`bounds`**: one `(lower, upper)` pair for every variable, or a list with one pair per
   variable. `None` means no bound. The default is `(0, None)`, as in SciPy's `linprog`.
 

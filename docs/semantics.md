@@ -925,7 +925,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
   such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
-  raises a `TypeError`, whatever the protocol.
+  raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
+  [exception](#errors) keep every bit, too. (In a plain `dict` or `list`, Python's protocol 0 writes
+  every NaN as `nan`.)
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
   results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
   are immutable), also inside a container.
@@ -1245,10 +1247,10 @@ that order. What a cell means depends on its column:
 | `null` | not set |
 | dates, times, durations, decimals, binary data, unions, run-end encoded and extension types, maps with other keys, structs with two fields of one name, and what is nested deeper than attribute values (32 levels, 30 for parallel edges) | `TypeError`, also inside lists and structs |
 
-- The types of both tables are checked before the first row is read. Columns of strings or integers can
-  be dictionary-encoded or, without any value, of type `null`. Floats are no weights even if they are
-  whole: pandas makes floats of integers where a value is missing, unless the column has its type
-  `Int64`.
+- The types of both tables are checked before the first row is read. Every column can be
+  dictionary-encoded, and so can the entries of its dictionary, which counts as a level of nesting. One
+  of type `null` has no value in any row. Floats are no weights even if they are whole: pandas makes
+  floats of integers where a value is missing, unless the column has its type `Int64`.
 - A field of a struct that has no value is left out of the `dict` rather than kept as `None`: tables fill
   up all fields that any row has, so the values of one row would otherwise change when another row
   brings a new field.
@@ -1257,6 +1259,12 @@ that order. What a cell means depends on its column:
   `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
   frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
   makes a column of a range only with `preserve_index=True`).
+- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value, also within the lists and
+  dicts of a column of Python objects. Such a column gets one type: integers next to a float become the
+  equal floats, and other mixtures are a `TypeError`, as are sets, which have no order.
+- The labels of a `MultiIndex` keep their type if some rows have none, whereas a column or an index of
+  NumPy's integers consists of floats in pandas already once an entry is missing. A name that is no
+  string is read as text (`1` as `"1"`).
 - The names of columns and fields are taken as they are, also with a NUL in them: tables, batches and
   readers of PyArrow and data frames of pandas are read directly. In an Arrow stream between two
   libraries, a name ends at its first NUL. So in a data frame of Polars or a relation of DuckDB, such a
@@ -1264,13 +1272,19 @@ that order. What a cell means depends on its column:
   other object that lists them in `columns` or `column_names`; without that, the cut cannot be noticed.
   Other libraries that read a table of `to_arrow` may cut the name as well.
 - An error in a cell or row is that of the first bad row of the table; nodes are read before edges.
+- A table that PyArrow cannot convert is a `TypeError`. What the table itself raises comes through
+  unchanged: when it makes its stream, when an array of a pandas extension type converts itself, or in the
+  batches of a PyArrow reader. Between two libraries an Arrow stream passes on nothing but the text of an
+  error, so an exception in the batches behind one arrives as an error of PyArrow with that text.
 
 `to_arrow` writes `string` and `uint64` columns for the names and the weights and infers one type per
 attribute: `bool`, `int64`, `double`, `string`, `list` of one such type, or `struct` with a field for
 every key that occurs. It converts nothing: values of different types in one attribute (`1` and `2.5`),
 and `None` in a `dict`, which a struct cannot tell from a missing field, are an `InvalidValueError`
 that names the attribute, the place in it and the edge or node. Therefore `from_arrow(*to_arrow(s),
-directed=s.directed, multigraph=s.multigraph)` has the content of `s`, to the last bit. A column whose
+directed=s.directed, multigraph=s.multigraph)` has the content of `s`, to the last bit. So have the
+data frames that `to_pandas(types_mapper=pandas.ArrowDtype)` makes of the tables; without the argument
+pandas turns the integers of a column with a null into floats. A column whose
 texts or lists exceed the 2 GiB that one Arrow array can address consists of several arrays, and a
 table of a billion cells or more of which fewer than one in a thousand would have a value is a
 `LimitExceededError`.
@@ -1282,13 +1296,15 @@ below, is a `ChronographError` and also an instance of the built-in exception in
 code written against the built-ins keeps working. Two kinds of exceptions are not
 `ChronographError`s: arguments of the wrong type raise the built-in `TypeError` (the first rows),
 and exceptions raised by your own code that Chronograph runs (an iterable being consumed, `items()`
-of a mapping, `__index__` or `__float__` of a number, the function of `local_index`, the `edit`
-function of `Repository.update`) propagate unchanged.
+of a mapping, `__index__` or `__float__` of a number, `__arrow_c_stream__` of a table, the function of
+`local_index`, the `edit` function of `Repository.update`) propagate unchanged.
 
 An `int` parameter such as a size, a limit, a seed or a timestamp also takes an object that Python
-takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. A
-`float` parameter takes one whose type has `__float__` or else `__index__`. An attribute of the object
-with such a name does not count. The numbers in a graph, a query or a Datalog program (weights, attribute
+takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. The same
+holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
+of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
+type has `__float__` or else `__index__`. An attribute of the object with such a name does not count.
+The numbers in a graph, a query or a Datalog program (weights, attribute
 values, parameters, facts) must be `int` or `float` objects themselves; those of a [linear
 program](linear-programming.md) may also be what Python takes for an int, alone or as the parts of a
 `Fraction`. An instance of a subclass of
@@ -1345,7 +1361,8 @@ overrides are not asked.
 | Error from a user algorithm | `Algorithm` | (Rust only) |
 
 `NotFoundError` (`KeyError`) and `InvalidValueError` (`ValueError`) are the common bases of the
-not-found and invalid-value classes. Exceptions pickle and keep their details in `args`.
+not-found and invalid-value classes. Exceptions pickle and keep their details in `args`. The values
+in a conflict are exact, also in a pickle: with them a change can be made again elsewhere.
 
 ## Threads
 
