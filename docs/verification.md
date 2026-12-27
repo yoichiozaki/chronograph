@@ -29,9 +29,9 @@ Python suite on the instrumented extension), eight hours for a benchmark. A comm
 ended and no process that it left behind can write its output or its errors any more. At its limit it is ended
 with every process that it started, those that it left behind included. The step is an ERROR, its log has
 what was printed until then, and the other steps run. If a process cannot be ended, the log says so, and the
-run does not wait for it. The log grows with the output and the summary with every step (`UNFINISHED` until the
-last one), so a run that is ended from outside leaves both. It leaves none of its processes: on Windows
-however it is ended, elsewhere by SIGINT, SIGTERM or SIGHUP.
+run does not wait for it; what the process still prints comes behind that. The log grows with the output and
+the summary with every step (`UNFINISHED` until the last one), so a run that is ended from outside leaves
+both. It leaves none of its processes: on Windows however it is ended, elsewhere by SIGINT, SIGTERM or SIGHUP.
 
 Some checks run inside the script. The commands that they need (`git ls-files`, `cargo metadata`, an interpreter
 that is asked for its version) share the limit of the check: at the limit the one that runs is ended with all

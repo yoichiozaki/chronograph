@@ -383,7 +383,8 @@ def execute(
         note = ""
 
         def read(pipe: IO[bytes], pieces: list[bytes], log: Path | None) -> None:
-            with pipe, open(log or os.devnull, "wb", buffering=0) as file:
+            # At its end: a process that stays may go on when the log already has the result (Runner.run()).
+            with pipe, open(log or os.devnull, "ab", buffering=0) as file:
                 while piece := pipe.read(1 << 16):
                     pieces.append(piece)
                     file.write(piece)
