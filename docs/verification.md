@@ -514,6 +514,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a replacement keeps the matches that a better one voids | `regex::tests::replacing_in_one_pass_equals_a_search_after_every_match` (core unit) |
 | a replacement keeps the groups of every match that a better one may void | `regex::tests::matches_that_wait_take_little_memory_and_time` (core unit) |
 | the reasoner reads the triples of graphs that were not selected | `ontology::tests::named_graphs_are_not_reasoned_over` (core unit) |
+| a triple is deleted from a union of graphs that still has it in another graph | `ontology::tests::a_triple_leaves_a_union_with_the_last_graph_that_has_it` (core unit) |
 | list rules read lists that do not end in `rdf:nil` | `ontology::tests::rules_without_their_premises_derive_nothing` (core unit) |
 | a class under one of two disjoint classes is reported unsatisfiable | `ontology::tests::class_level_rules_decide_subsumption_and_satisfiability` (core unit) |
 | generalized triples with literal subjects are reported as RDF triples | `ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference` (core unit) |

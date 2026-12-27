@@ -229,7 +229,9 @@ Policies:
   label); otherwise the index rebuilds with the reason, for example
   `edge ("b", "c") removed in version … (snapshot facts deleted)`. Only the facts count: a `label`
   attribute that goes while `labels` still lists the same label deletes no `label` fact, and
-  removing an edge without attributes no `eattr` fact.
+  removing an edge without attributes no `eattr` fact. (A [reasoner](ontology.md#named-graphs) over
+  several graphs reads each triple of them once, so it is deleted when the last graph loses it. In a
+  program of your own every parallel edge has facts of its own.)
 - `"dynamic"` maintains every change incrementally.
 
 Under both policies, an update whose work would exceed its budget — half the work of the last

@@ -481,7 +481,8 @@ change can reach an unbounded number of focus nodes:
 - the update's work exceeds half the work of the last full validation in the validator's
   history, and at least 4,096 units ([work budgets](semantics.md#work-budgets));
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
-  predicate the shapes read from a graph of the data graph. That is any triple if a shape is closed, or
+  predicate the shapes read from the data graph (in a union of graphs, from the last one that has it).
+  That is any triple if a shape is closed, or
   if a query has a variable in the place of a predicate, a negated property set, or a path that may
   have length zero.
   `"dynamic"` maintains insertions and removals alike;

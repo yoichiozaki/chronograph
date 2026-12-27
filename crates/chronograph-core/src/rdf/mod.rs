@@ -72,7 +72,7 @@ pub(crate) mod blank;
 mod canon;
 pub(crate) mod check;
 pub(crate) mod dataset;
-mod graphs;
+pub(crate) mod graphs;
 pub mod iri;
 mod lex;
 pub(crate) mod mapping;

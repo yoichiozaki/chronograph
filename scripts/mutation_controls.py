@@ -1860,6 +1860,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a triple is deleted from a union of graphs that still has it in another graph",
+        RDF_GRAPHS,
+        "        if !self.is_union() {\n            return false;\n",
+        "        if true {\n            return false;\n",
+        "ontology::tests::a_triple_leaves_a_union_with_the_last_graph_that_has_it",
+        target="lib",
+    ),
+    Mutation(
         "list rules read lists that do not end in rdf:nil",
         ONTOLOGY_RULES,
         '"lmember(L, X) :- lcell(L, C), lend(C), t(C, rdf:first, X).",',

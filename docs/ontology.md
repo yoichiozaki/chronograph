@@ -416,7 +416,10 @@ assert set(rdf.triples(closure, "urn:inferred")) == set(both.inferred())
 ```
 
 Updates read only the changes to these graphs; a graph that the snapshot does not hold is empty
-until a version adds triples to it. A reasoner over several graphs cannot tell where inferred
+until a version adds triples to it. A triple leaves a union with the last graph that has it: when a
+source withdraws what another one asserts as well, or a commit moves a triple from graph to graph,
+nothing changes, and the `"conservative"` policy has nothing to rebuild. A reasoner over several graphs
+cannot tell where inferred
 triples belong, so `materialize` needs `graph=` there (`InvalidValueError` otherwise). A string
 that cannot name a graph and a selection without any graph raise `InvalidValueError` too.
 

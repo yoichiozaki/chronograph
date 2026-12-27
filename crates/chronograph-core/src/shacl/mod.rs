@@ -178,6 +178,7 @@ use crate::graph::Snapshot;
 use crate::ontology::Reasoner;
 use crate::rdf::blank::{Labels, Origin, Shared};
 use crate::rdf::check::is_triple;
+use crate::rdf::graphs::Held;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
@@ -835,22 +836,26 @@ fn removal(s: &str, p: &str, o: &str, how: &str, version: VersionId) -> String {
     )
 }
 
-/// The first commit on the way that removes a triple the shapes read (the conservative policy
-/// rebuilds after such removals) and the smallest such triple, described for the rebuild reason.
+/// The first commit on the way from `old` to `target` that removes a triple the shapes read (the
+/// conservative policy rebuilds after such removals) and the smallest such triple, described for the
+/// rebuild reason.
 fn first_removal(
     c: &Compiled,
+    old: &Snapshot,
     target: &Snapshot,
     path: &[&VersionMeta],
     graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
+    let mut held = Held::new(old, graphs);
     path.iter().find_map(|meta| {
+        held.follow(meta);
         let removed = meta.delta.edge_attrs().iter().filter_map(|ch| {
             if ch.before.is_none() || ch.after.is_some() {
                 return None;
             }
             let p = graphs.predicate_of(&ch.key)?;
-            c.reads_predicate(p)
+            (c.reads_predicate(p) && !held.has((ch.u, ch.v), p))
                 .then(|| (names.get(ch.u), p, names.get(ch.v)))
         });
         let (s, p, o) = removed.min()?;
@@ -1002,8 +1007,9 @@ impl Validator {
     /// if a new validation of `target` does.
     ///
     /// * `Conservative` (default): incremental unless a commit on the way removes a triple
-    ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from a
-    ///   graph of the data graph; then a rebuild with the reason.
+    ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from the
+    ///   data graph; then a rebuild with the reason. In a union of graphs a triple is removed when the
+    ///   last one of them loses it.
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
@@ -1066,7 +1072,7 @@ impl Validator {
         stats.changed_triples = changes.len() as u64;
         if inner.policy == UpdatePolicy::Conservative {
             let reason = match &target {
-                Source::Asserted(_, graphs) => first_removal(c, to, &path, graphs),
+                Source::Asserted(_, graphs) => first_removal(c, me, to, &path, graphs),
                 Source::Entailed(_) => {
                     let gone = changes
                         .iter()

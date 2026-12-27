@@ -2046,6 +2046,81 @@ fn selected_graphs_are_reasoned_over_as_one_graph() {
     );
 }
 
+/// The conservative policy asks what a commit takes from the union of the graphs, not from one of them.
+#[test]
+fn a_triple_leaves_a_union_with_the_last_graph_that_has_it() {
+    use crate::shacl::{Shapes, Validator};
+    let names = [None, Some("urn:g"), Some("urn:h"), Some("urn:other")];
+    let graphs = Graphs::union(names[..3].iter().copied()).unwrap();
+    let everything =
+        "PREFIX sh: <http://www.w3.org/ns/shacl#> <urn:S> sh:targetNode <urn:a> ; sh:closed true .";
+    let shapes = Shapes::parse(everything, crate::rdf::Format::Turtle, None).unwrap();
+    // Updates after which nothing is gone although a graph has lost a triple, and rebuilds for a triple
+    // that a later commit has brought back.
+    let (mut withdrawn, mut restored) = (0, 0);
+    for seed in 0..40 {
+        let mut rng = Rng::new(480 + seed);
+        let mut g = Graph::new_multi(true);
+        let mut quads: BTreeSet<[&str; 3]> = BTreeSet::new();
+        let mut versions: Vec<(Snapshot, BTreeSet<[&str; 3]>)> = Vec::new();
+        for _ in 0..8 {
+            for _ in 0..1 + rng.below(3) {
+                let mut pick = |from: [&'static str; 2]| from[rng.below(2) as usize];
+                let (p, o) = (pick(["urn:p", "urn:q"]), pick(["urn:b", "urn:c"]));
+                let graph = names[rng.below(4) as usize];
+                let quad = [p, o, graph.unwrap_or_default()];
+                if quads.insert(quad) {
+                    put(&mut g, "urn:a", &edge_key(p, graph), o);
+                } else {
+                    quads.remove(&quad);
+                    g.remove_parallel_edge("urn:a", o, &edge_key(p, graph))
+                        .unwrap();
+                }
+            }
+            let selected = quads.iter().filter(|q| q[2] != "urn:other").copied();
+            versions.push((g.commit("step"), selected.collect()));
+        }
+        let union =
+            |v: usize| -> BTreeSet<_> { versions[v].1.iter().map(|q| (q[0], q[1])).collect() };
+        for (i, (old, of_old)) in versions.iter().enumerate() {
+            let options = DatalogOptions::new();
+            let reasoner = Reasoner::build_on(old, &graphs, Profile::Rdfs, options).unwrap();
+            let validator =
+                Validator::build_on(old, &graphs, &shapes, UpdatePolicy::Conservative).unwrap();
+            for (j, (new, of_new)) in versions.iter().enumerate().skip(i + 1) {
+                let first = (i + 1..=j).find(|&v| !union(v - 1).is_subset(&union(v)));
+                let (r, v) = (reasoner.at(new).unwrap(), validator.at(new).unwrap());
+                let found = [
+                    (r.mode(), r.stats().reason.clone(), r.stats().changed_facts),
+                    (
+                        v.mode(),
+                        v.stats().reason.clone(),
+                        v.stats().changed_triples,
+                    ),
+                ];
+                let what = format!("seed {seed}, from {i} to {j}");
+                for (mode, reason, changed) in found {
+                    let changes = union(i).symmetric_difference(&union(j)).count() as u64;
+                    assert_eq!(changed, changes, "{what}");
+                    match first {
+                        None => {
+                            assert_eq!((mode, reason), (UpdateMode::Incremental, None), "{what}")
+                        }
+                        Some(at) => {
+                            let version = format!("in version {} ", versions[at].0.version_id());
+                            assert_eq!(mode, UpdateMode::Rebuild, "{what}");
+                            assert!(reason.unwrap().contains(&version), "{what}");
+                        }
+                    }
+                }
+                withdrawn += u32::from(first.is_none() && !of_old.is_subset(of_new));
+                restored += u32::from(first.is_some() && union(i).is_subset(&union(j)));
+            }
+        }
+    }
+    assert!(withdrawn > 50 && restored > 50, "{withdrawn} {restored}");
+}
+
 #[test]
 fn commits_to_other_graphs_change_nothing() {
     let mut g = Graph::new_multi(true);

@@ -568,6 +568,41 @@ class ShaclApiTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 call([1])  # type: ignore[list-item]
 
+    def test_a_triple_leaves_a_union_with_the_last_graph_that_has_it(self) -> None:
+        def change(s: cg.Snapshot, removed: str, added: str = "") -> cg.Snapshot:
+            g = s.branch()
+            for name in removed:
+                g.remove_parallel_edge(EX + "a", EX + "b", rdf.edge_key(EX + "p", f"urn:{name}"))
+            for name in added:
+                g.add_parallel_edge(EX + "a", EX + "b", key=rdf.edge_key(EX + "p", f"urn:{name}"))
+            return g.commit()
+
+        start = rdf.parse(f"PREFIX : <{EX}> <urn:g> {{ :a :p :b }} <urn:h> {{ :a :p :b }}", "trig")
+        withdrawn = change(start, "g")
+        moved = change(withdrawn, "h", "g")
+        gone = change(moved, "g")
+        back = change(gone, "", "h")
+        graphs = ["urn:g", "urn:h"]
+        closed = shacl.Shapes(f"<{EX}S> <{shacl.SH}targetNode> <{EX}a> ; <{shacl.SH}closed> true .")
+        first = [ontology.reasoner(start, profile, graph=graphs) for profile in PROFILES]
+        checked = shacl.validator(start, closed, graph=graphs)
+        for target, there, lost in (
+            (withdrawn, True, False),
+            (moved, True, False),
+            (gone, False, True),
+            (back, True, True),  # in between it was gone
+        ):
+            for r in first:
+                now = r.at(target)
+                self.assertEqual((EX + "a", EX + "p", EX + "b") in now, there)
+                self.assertEqual(now.mode, "rebuild" if lost else "incremental")
+                self.assertEqual((now.stats["changed_facts"] > 0), not there)
+                self.assertEqual(f"in version {gone.version_id} " in (now.stats["reason"] or ""), lost)
+            v = checked.at(target)
+            self.assertEqual((v.result_count, v.stats["changed_triples"]), (1, 0) if there else (0, 1))
+            self.assertEqual(v.mode, "rebuild" if lost else "incremental")
+            self.assertEqual(f"in version {gone.version_id} " in (v.stats["reason"] or ""), lost)
+
     def test_validators_are_shared_by_threads(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
         doc = "".join(f"ex:n{i} a ex:Person .\n" for i in range(200))
