@@ -433,7 +433,11 @@ fn check_equal_to_materialized(v: &Validator, what: &str) {
 /// policies from its parent and from the root, by the snapshot and by a reasoner that moved first.
 #[test]
 fn validations_of_entailments_equal_those_of_materialized_snapshots() {
-    let shapes = shapes(RICH);
+    // With a query, which reads what is entailed as well.
+    let query = "ex:Q sh:targetClass ex:Person ; sh:sparql [ sh:select \"\"\"
+        PREFIX ex: <http://example.org/> SELECT $this ?value { $this ex:knows ?value
+        FILTER NOT EXISTS { ?value a ex:Person ; ex:knows ?other } }\"\"\" ] .";
+    let shapes = shapes(&format!("{RICH} {query}"));
     let (pool, axioms) = (pool(), axioms());
     let mut rng = Rng(0x0452_1DEA_5EED_7777);
     let (mut incremental, mut rebuilds, mut entailed, mut changes) = (0, 0, 0, 0);
@@ -1485,14 +1489,17 @@ fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
                 }
                 Ok(_) => wrong.push(format!("{name} ({k}) is accepted")),
                 Err(Error::InvalidArgument(why))
-                    if !name.starts_with("ok/") && why.contains("not well-formed: shape ") => {}
+                    if !name.starts_with("ok/") && why.contains("not well-formed: ") => {}
                 Err(e) => wrong.push(format!("{name} ({k}): {e}")),
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
-    assert_eq!((count("ok/"), count("ill/"), count("beyond/")), (9, 93, 12));
+    assert_eq!(
+        (count("ok/"), count("ill/"), count("beyond/")),
+        (13, 93, 76)
+    );
 }
 
 #[test]
@@ -1542,10 +1549,13 @@ fn unused_definitions_are_checked_but_change_no_validation() {
         vec![(ex("x"), "NodeKindConstraintComponent".into(), Some(ex("x")))]
     );
     for (ttl, needle) in [
-        ("ex:A sh:node ex:A .", "recursive (http://example.org/A -> "),
+        (
+            "ex:A sh:not ex:A .",
+            "#not> (http://example.org/A -> http://example.org/A)",
+        ),
         (
             "ex:A sh:property [ sh:path ex:p ; sh:or ( ex:B ) ] . ex:B sh:not ex:A .",
-            " -> http://example.org/B -> http://example.org/A",
+            "#not> (http://example.org/B -> http://example.org/A -> _:",
         ),
         (
             "ex:A sh:deactivated true ; sh:minCount 1 .",
@@ -1598,13 +1608,27 @@ fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
 fn ill_formed_shapes_graphs_are_rejected() {
     for (ttl, needle) in [
         (
-            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:node ex:B . ex:B sh:node ex:A .",
-            "recursive",
+            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:not ex:A .",
+            "recursive through <http://www.w3.org/ns/shacl#not> \
+             (http://example.org/A -> http://example.org/A)",
         ),
         (
-            "ex:A a sh:NodeShape ; sh:targetNode ex:x ;
-               sh:property [ sh:path ex:p ; sh:node ex:A ] .",
-            "recursive",
+            "ex:A a sh:NodeShape ; sh:targetNode ex:x ; sh:node ex:B , ex:C . ex:C sh:node ex:B .
+             ex:B sh:or ( ex:D ex:C ) . ex:D sh:xone ( ex:E ex:A ) . ex:E sh:class ex:K .",
+            "recursive through <http://www.w3.org/ns/shacl#xone> (http://example.org/D -> \
+             http://example.org/A -> http://example.org/B -> http://example.org/D)",
+        ),
+        (
+            "ex:A a sh:NodeShape ; sh:property ex:P .
+             ex:P sh:path ex:p ; sh:qualifiedMaxCount 1 ; sh:qualifiedValueShape ex:A .",
+            "recursive through <http://www.w3.org/ns/shacl#qualifiedMaxCount>",
+        ),
+        (
+            "ex:A a sh:NodeShape ; sh:property ex:P , [ sh:path ex:q ; sh:qualifiedMinCount 1 ;
+               sh:qualifiedValueShape ex:A ] .
+             ex:P sh:path ex:p ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true ;
+               sh:qualifiedValueShape [ sh:class ex:C ] .",
+            "recursive through <http://www.w3.org/ns/shacl#qualifiedValueShapesDisjoint>",
         ),
         (
             "ex:A sh:targetNode ex:x ; sh:path ex:p ; sh:minCount \"x\" .",
@@ -1692,5 +1716,1171 @@ fn shapes_compile_from_snapshots_and_datasets_alike() {
         ]
         .map(|s| std::sync::Arc::from(ex(s)))
         .to_vec()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// SHACL-SPARQL.
+
+/// Declares the prefix `ex:` for the queries of `ex:voc`.
+const VOC: &str = "ex:voc <http://www.w3.org/ns/shacl#declare> [ sh:prefix \"ex\" ;
+    sh:namespace \"http://example.org/\"^^<http://www.w3.org/2001/XMLSchema#anyURI> ] . ";
+
+fn snapshot(ttl: &str) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    load(&mut g, ttl);
+    g.commit("data")
+}
+
+/// The results as focus node, path, value, component, source constraint and messages, shortened.
+fn rows(results: &[ValidationResult]) -> Vec<String> {
+    let short = |s: &str| {
+        s.replace(EX, "")
+            .replace(SH, "")
+            .replace("ConstraintComponent", "")
+    };
+    let row = |r: &ValidationResult| {
+        let path = r.path().map(|p| p.to_string());
+        let parts = [
+            Some(r.focus_node().to_string()),
+            path,
+            r.value().map(String::from),
+            Some(r.constraint_component().to_string()),
+            r.source_constraint().map(String::from),
+            Some(r.messages().join(", ")).filter(|m| !m.is_empty()),
+        ];
+        let parts = parts.into_iter().map(|p| short(&p.unwrap_or("-".into())));
+        parts.collect::<Vec<_>>().join(" ")
+    };
+    results.iter().map(row).collect()
+}
+
+#[test]
+fn sparql_constraints_report_what_their_queries_return() {
+    let data = snapshot(
+        "ex:a ex:label \"Spanien\"@de , \"Spain\"@en ; ex:next ex:b .
+         ex:b ex:label \"x\" ; ex:next ex:c . ex:c ex:next ex:d .",
+    );
+    let check = |ttl: &str, expected: &[&str]| {
+        let shapes = shapes(&format!("{VOC}{ttl}"));
+        let v = Validator::build(&data, &shapes).unwrap();
+        assert_eq!(rows(&v.results()), expected, "{ttl}");
+        v
+    };
+    // A node shape: ?value and an IRI as ?path are those of the result.
+    let v = check(
+        "ex:S sh:targetSubjectsOf ex:label ; sh:severity sh:Warning ; sh:sparql ex:German .
+         ex:German sh:prefixes ex:voc ; sh:message \"{?value} of {$this} is not {?none}\"@en ;
+           sh:select \"\"\"SELECT $this (ex:label AS ?path) ?value ?none WHERE {
+             $this ex:label ?value . FILTER(!langMatches(lang(?value), 'de')) }\"\"\" .",
+        &[
+            "a <label> \"Spain\"@en SPARQL German \"Spain of a is not {?none}\"@en",
+            "b <label> \"x\" SPARQL German \"x of b is not {?none}\"@en",
+        ],
+    );
+    assert_eq!(v.results()[0].severity(), sh("Warning"));
+    let report = rdf::serialize(
+        &v.report().to_snapshot("").unwrap(),
+        Format::NQuads,
+        &Default::default(),
+    );
+    let source = format!("<{SH}sourceConstraint> <{EX}German>");
+    assert_eq!(report.unwrap().matches(&source).count(), 2);
+    // Without a ?value the value node of a node shape is the focus node; a ?path that is no IRI does
+    // not count.
+    check(
+        "ex:S sh:targetNode ex:a ; sh:message \"shape\" ; sh:sparql ex:Q . ex:Q sh:prefixes ex:voc ;
+           sh:select \"SELECT $this ('p' AS ?path) { FILTER EXISTS { $this ex:next ?x } }\" .",
+        &["a - a SPARQL Q \"shape\""],
+    );
+    // One result for each solution, with the path of the property shape. ?message goes first.
+    check(
+        "ex:S sh:targetNode ex:a ; sh:path ( ex:next ex:next ) ; sh:message \"shape\" ;
+           sh:sparql ex:Q , ex:R .
+         ex:Q sh:prefixes ex:voc ; sh:message \"of {$this}\" ;
+           sh:select \"SELECT $this { { $this $PATH ?x } UNION { $this $PATH ?x } }\" .
+         ex:R sh:prefixes ex:voc ; sh:message \"constraint\" ;
+           sh:select \"\"\"SELECT $this ?value (CONCAT('{?value} at ', STR($this)) AS ?message)
+                      (ex:next AS ?path) { $this $PATH ?value }\"\"\" .",
+        &[
+            "a <next> c SPARQL R \"c at a\"",
+            "a <next>/<next> - SPARQL Q \"of a\"",
+            "a <next>/<next> - SPARQL Q \"of a\"",
+        ],
+    );
+    // A shape conforms if its queries find nothing, also inside others.
+    check(
+        "ex:S sh:targetSubjectsOf ex:next ; sh:not ex:Leaf ; sh:property [ sh:path ex:next ; sh:node ex:Leaf ] .
+         ex:Leaf sh:sparql [ sh:prefixes ex:voc ; sh:select \"SELECT $this { $this ex:next ?x }\" ] .",
+        &["a <next> b Node - -", "b <next> c Node - -"],
+    );
+}
+
+#[test]
+fn constraint_components_check_their_parameters() {
+    let data = snapshot("ex:a ex:size 1 , 5 , 9 ; ex:p ex:b . ex:b ex:size 7 .");
+    let components = format!(
+        "{VOC}
+         ex:Range a sh:ConstraintComponent ; sh:message \"component {{$min}}\" ;
+           sh:parameter [ sh:path ex:min ] , [ sh:path ex:max ; sh:optional true ] ;
+           sh:validator [ a sh:SPARQLAskValidator ; sh:ask \"\"\"ASK {{
+             FILTER($value >= $min && (!bound($max) || $value <= $max)) }}\"\"\" ] .
+         ex:Has a sh:ConstraintComponent ; sh:message \"component\" ; sh:parameter [ sh:path ex:has ] ;
+           sh:nodeValidator [ a sh:SPARQLSelectValidator ; sh:message \"{{?this}} has no {{$has}}\" ;
+             sh:prefixes ex:voc ; sh:select \"SELECT $this {{ FILTER NOT EXISTS {{ $this ?p $has }} }}\" ] ;
+           sh:propertyValidator [ a sh:SPARQLSelectValidator ;
+             sh:select \"SELECT $this ?value {{ $this $PATH ?value FILTER(?value = $has) }}\" ] .
+         ex:Other a sh:ConstraintComponent ; sh:parameter [ sh:path ex:other ] ;
+           sh:nodeValidator [ a sh:SPARQLSelectValidator ; sh:select \"SELECT $this {{}}\" ] .
+         sh:MinCountConstraintComponent a sh:ConstraintComponent ; sh:parameter [ sh:path sh:minCount ] ;
+           sh:validator [ a sh:SPARQLAskValidator ; sh:ask \"ASK {{ FILTER(false) }}\" ] . "
+    );
+    let check = |ttl: &str, expected: &[&str]| {
+        let v = Validator::build(&data, &shapes(&format!("{components}{ttl}"))).unwrap();
+        assert_eq!(rows(&v.results()), expected, "{ttl}");
+    };
+    // ASK tells for each value node whether it conforms; an optional parameter may be missing.
+    check(
+        "ex:S sh:targetNode ex:a ; sh:path ex:size ; sh:message \"shape\" ; ex:min 2 ; ex:max 8 .
+         ex:T sh:targetNode 3 , 1 ; ex:min 2 . ex:U sh:targetNode ex:a ; ex:max 0 .",
+        &[
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer> - \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> Range - \"component 2\"",
+            "a <size> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> Range - \"component 2\"",
+            "a <size> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> Range - \"component 2\"",
+        ],
+    );
+    // SELECT has a validator for each kind of shape, and a constraint for each value.
+    check(
+        "ex:S sh:targetNode ex:a ; ex:has ex:b , ex:c , 5 .
+         ex:T sh:targetNode ex:a ; sh:path ex:size ; ex:has 5 , 6 .",
+        &[
+            "a - a Has - \"a has no c\"",
+            "a <size> \"5\"^^<http://www.w3.org/2001/XMLSchema#integer> Has - \"component\"",
+        ],
+    );
+    // No validator for property shapes: the constraint is ignored. The components of SHACL Core are
+    // built in.
+    check(
+        "ex:S sh:targetNode ex:a ; sh:path ex:size ; ex:other 1 ; sh:minCount 3 .
+         ex:T sh:targetNode ex:a ; ex:other 1 .",
+        &["a - a Other - -"],
+    );
+}
+
+#[test]
+fn a_failure_of_a_query_is_an_error_and_not_a_result() {
+    let shapes = shapes(&format!(
+        "{VOC} ex:S sh:targetSubjectsOf ex:p ; sh:sparql ex:Q . ex:Q sh:prefixes ex:voc ;
+           sh:select \"SELECT $this ?value (?value = ex:bad AS ?failure) {{ $this ex:p ?value }}\" ."
+    ));
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p 1 .");
+    let v = Validator::build_with(&g.commit(""), &shapes, UpdatePolicy::Dynamic, None).unwrap();
+    assert_eq!(v.result_count(), 1);
+    load(&mut g, "ex:a ex:p 1 . ex:b ex:p ex:bad .");
+    let bad = g.commit("");
+    for failed in [v.at(&bad), Validator::build(&bad, &shapes)] {
+        let e = failed.unwrap_err();
+        let why = "the validation failed: for the focus node http://example.org/b a solution";
+        assert!(
+            matches!(&e, Error::InvalidArgument(m) if m.contains(why)),
+            "{e}"
+        );
+    }
+    // The validator is what it was, and goes on where the data are right again.
+    load(&mut g, "ex:a ex:p 1 . ex:b ex:p ex:good .");
+    let good = v.at(&g.commit("")).unwrap();
+    assert_eq!(
+        (good.mode(), good.result_count()),
+        (UpdateMode::Incremental, 2)
+    );
+}
+
+#[test]
+fn updates_validate_what_a_query_connects_to_a_change() {
+    let mut g = Graph::new_multi(true);
+    let people: String = (0..40)
+        .map(|i| {
+            format!(
+                "ex:n{i} a ex:Person ; ex:boss ex:n{} ; ex:mail \"{i}\" . ",
+                i / 2
+            )
+        })
+        .collect();
+    load(&mut g, &people);
+    let first = g.commit("first");
+    load(&mut g, &format!("{people} ex:n7 ex:mail \"30\" ."));
+    let mail = g.commit("a mail address of two people");
+    load(
+        &mut g,
+        &format!("{people} ex:n7 ex:mail \"30\" . ex:limit ex:max 3 ."),
+    );
+    let limit = g.commit("a limit");
+    let shape = |query: &str| {
+        shapes(&format!(
+            "{VOC} ex:S sh:targetClass ex:Person ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"{query}\" ] ."
+        ))
+    };
+    let follow = |query: &str, expected: [(u64, usize); 2]| {
+        let mut v =
+            Validator::build_with(&first, &shape(query), UpdatePolicy::Dynamic, None).unwrap();
+        for (next, (validated, results)) in [&mail, &limit].into_iter().zip(expected) {
+            v = v.at(next).unwrap();
+            assert_eq!(v.mode(), UpdateMode::Incremental, "{query}");
+            let found = (v.stats().validated_focus_nodes, v.result_count());
+            assert_eq!(found, (validated, results), "{query}");
+            check_equal_to_fresh(&v, query);
+        }
+    };
+    // Those who have the address, by the pattern that shares it.
+    follow(
+        "SELECT $this ?value { $this ex:mail ?value . ?other ex:mail ?value FILTER(?other != $this) }",
+        [(2, 2), (0, 2)],
+    );
+    // Everyone below n7, along the path: 14, 15, 28 to 31.
+    follow(
+        "SELECT $this ?value { $this ex:boss+ ?b . ?b ex:mail ?value FILTER(?b != $this && ?value = '30') }",
+        [(6, 6), (0, 6)],
+    );
+    // Aggregates of a group are followed like the pattern.
+    follow(
+        "SELECT $this (COUNT(?m) AS ?value) { $this ex:mail ?m } GROUP BY $this HAVING(COUNT(?m) > 1)",
+        [(1, 1), (0, 1)],
+    );
+    // ?l has no connection to $this, so a change of the limit concerns everyone. A path that may be
+    // empty needs to know that a node is in the graph, which any triple of it can tell.
+    follow(
+        "SELECT $this { ex:limit ex:max ?l . $this ex:boss* ?b } GROUP BY $this ?l HAVING(COUNT(?b) > ?l)",
+        [(1, 0), (40, 36)],
+    );
+    // The conservative policy rebuilds after a removal of something that a query reads.
+    let v = Validator::build(
+        &limit,
+        &shape("SELECT $this { $this ex:boss/ex:mail '30' }"),
+    )
+    .unwrap();
+    load(&mut g, &people);
+    let back = v.at(&g.commit("without both")).unwrap();
+    assert_eq!(back.mode(), UpdateMode::Rebuild);
+    assert!(
+        back.stats().reason.as_ref().unwrap().contains("mail"),
+        "{:?}",
+        back.stats()
+    );
+}
+
+/// Where a triple without a path from the focus node matters all the same: `ex:a` is the only focus
+/// node, and the second triples are added to the first.
+#[test]
+fn updates_find_the_dependencies_that_do_not_follow_a_path() {
+    let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    for (query, data, added, before, after) in [
+        // A path of length zero leads from a node of the graph to itself. ex:a becomes one.
+        (
+            "SELECT $this { $this ex:p* ?x }",
+            "ex:b ex:p ex:c .",
+            "ex:a ex:other 1 .",
+            vec![],
+            vec!["ex:a"],
+        ),
+        (
+            "SELECT $this { ?x (ex:p|ex:q)? $this }",
+            "ex:b ex:p ex:c .",
+            "ex:c ex:r ex:a .",
+            vec![],
+            vec!["ex:a"],
+        ),
+        // OPTIONAL finds a ?y that the pattern after it does not accept.
+        (
+            "SELECT $this ?value { $this ex:p ?value OPTIONAL { ?z ex:q ?y } $this ex:r ?y }",
+            "ex:a ex:p 2 ; ex:r 5 .",
+            "ex:z ex:q 6 .",
+            vec![two],
+            vec![],
+        ),
+        // The same in a group of its own, for the pattern before it.
+        (
+            "SELECT $this ?value { $this ex:p ?value { $this ex:r ?w OPTIONAL { ?z ex:q ?value } } }",
+            "ex:a ex:p 2 ; ex:r 5 .",
+            "ex:z ex:q 6 .",
+            vec![two],
+            vec![],
+        ),
+        // And where only one of two branches before it binds the variable.
+        (
+            "SELECT $this ?value { $this ex:p ?value { { $this ex:s ?value } UNION { $this ex:r ?w }
+               OPTIONAL { ?z ex:q ?value } } }",
+            "ex:a ex:p 2 ; ex:r 5 .",
+            "ex:z ex:q 6 .",
+            vec![two],
+            vec![],
+        ),
+        // One branch does not bind ?x.
+        (
+            "SELECT $this { { $this ex:p ?x } UNION { $this ex:r ?w } ?x ex:q ?y }",
+            "ex:a ex:r 5 .",
+            "ex:z ex:q 6 .",
+            vec![],
+            vec!["ex:a"],
+        ),
+        // The engine starts at the end with fewer edges, so the order of solutions follows edges
+        // that the query does not match. No result does.
+        (
+            "SELECT $this ?value { ex:k ex:has ?i . ?i ex:v ?value . $this ex:w ?value } LIMIT 1",
+            "ex:k ex:has ex:i1 , ex:i2 . ex:i1 ex:v 2 . ex:i2 ex:v 1 . ex:a ex:w 1 , 2 , 3 .",
+            "ex:k ex:other 1 , 2 , 3 .",
+            vec![one],
+            vec![one],
+        ),
+        (
+            "SELECT $this (SAMPLE(?v) AS ?value) { ex:k ex:has ?i . ?i ex:v ?v . $this ex:w ?v } GROUP BY $this",
+            "ex:k ex:has ex:i1 , ex:i2 . ex:i1 ex:v 2 . ex:i2 ex:v 1 . ex:a ex:w 1 , 2 , 3 .",
+            "ex:k ex:other 1 , 2 , 3 .",
+            vec![two],
+            vec![two],
+        ),
+        (
+            "SELECT $this ?value { $this ex:w ?w { SELECT $this ?value { ex:k ex:has ?i .
+               ?i ex:v ?value . $this ex:w ?value } LIMIT 1 } } GROUP BY $this ?value",
+            "ex:k ex:has ex:i1 , ex:i2 . ex:i1 ex:v 2 . ex:i2 ex:v 1 . ex:a ex:w 1 , 2 , 3 .",
+            "ex:k ex:other 1 , 2 , 3 .",
+            vec![one],
+            vec![one],
+        ),
+    ] {
+        let s = shapes(&format!(
+            "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"\"\"{query}\"\"\" ] ."
+        ));
+        let mut g = Graph::new_multi(true);
+        load(&mut g, data);
+        let v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+        let values = |v: &Validator| -> Vec<String> {
+            let of = |r: &ValidationResult| r.value().unwrap().replace(EX, "ex:");
+            v.results().iter().map(of).collect()
+        };
+        assert_eq!(values(&v), before, "{query}");
+        load(&mut g, &format!("{data} {added}"));
+        let v = v.at(&g.commit("")).unwrap();
+        assert_eq!(
+            (v.mode(), values(&v)),
+            (
+                UpdateMode::Incremental,
+                after.iter().map(|s| s.to_string()).collect()
+            ),
+            "{query}"
+        );
+        check_equal_to_fresh(&v, query);
+    }
+}
+
+/// What the rules for queries say about the syntax of SPARQL 1.2, and what it reads.
+#[test]
+fn queries_may_have_the_syntax_of_sparql_1_2() {
+    let shape = |query: &str| {
+        let query = format!("PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {query}");
+        let ttl = format!(
+            "{PREFIXES}{VOC} ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:sparql [ sh:prefixes ex:voc ;
+               sh:select \"\"\"{query}\"\"\" ] ."
+        );
+        Shapes::parse(&ttl, Format::Turtle, None)
+    };
+    let elsewhere = "uses $PATH elsewhere than as the predicate of a triple pattern";
+    for (query, why) in [
+        ("SELECT $this { $this $PATH ?o {| ex:by ?x |} }", elsewhere),
+        ("SELECT $this { << $this $PATH ?o >> ex:by ?x }", elsewhere),
+        (
+            "SELECT $this { ?r rdf:reifies <<( $this $PATH ?o )>> }",
+            elsewhere,
+        ),
+        (
+            "SELECT $this { BIND(TRIPLE($this, ex:p, 1) AS $this) }",
+            "assigns the pre-bound",
+        ),
+        (
+            "SELECT $this { $this ex:p ?o SERVICE SILENT ex:s { ?s ?p ?o } }",
+            "SERVICE",
+        ),
+        (
+            "SELECT $this { { SELECT ?o { << $this ex:p ?o >> ex:by ?x } } }",
+            "return the pre-bound",
+        ),
+        (
+            "SELECT ?t { BIND(<<( $this ex:p 1 )>> AS ?t) }",
+            "does not select $this",
+        ),
+    ] {
+        let e = shape(query).unwrap_err().to_string();
+        assert!(e.contains(why), "{query}: {e}");
+    }
+    // One annotation has a reifier with a name, which is a node of the data graph. The other one is
+    // stored as attributes of the edge.
+    let mut g = Graph::new_multi(true);
+    let doc = "ex:a ex:p 1 ~ ex:r {| ex:by ex:b |} . ex:a ex:p 2 {| ex:by ex:b |} .
+        ex:a ex:p 3 {| ex:since 2019 |} .";
+    load(&mut g, doc);
+    let data = g.commit("");
+    for (query, values) in [
+        (
+            "VERSION \"1.2\" SELECT $this ?value { $this ex:p ?value {| ex:by ex:b |} }",
+            vec!["1", "2"],
+        ),
+        (
+            "SELECT $this ?value { << $this ex:p ?value ~ ex:r >> ex:by ?x }",
+            vec!["1"],
+        ),
+        (
+            "SELECT $this ?value { $this ex:p ?value {| ex:since ?year |} }",
+            vec![],
+        ),
+        (
+            "SELECT $this ?value { ?r rdf:reifies ?t FILTER(SUBJECT(?t) = $this) BIND(OBJECT(?t) AS ?value) }",
+            vec!["1", "2"],
+        ),
+    ] {
+        let v = Validator::build(&data, &shape(query).unwrap()).unwrap();
+        let found = v
+            .results()
+            .iter()
+            .map(|r| r.value().unwrap().to_string())
+            .collect::<Vec<_>>();
+        let integer = |n: &&str| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        assert_eq!(
+            found,
+            values.iter().map(integer).collect::<Vec<_>>(),
+            "{query}"
+        );
+    }
+}
+
+/// `stats().work` has an evaluation of a query and the triples that it matched, no more than were
+/// needed, and it follows from the content.
+#[test]
+fn the_work_of_queries_is_counted() {
+    const N: usize = 3000;
+    let mut people: Vec<String> = (0..N)
+        .map(|i| {
+            format!(
+                "ex:n{i} a ex:Person ; ex:age {} . ex:hub ex:knows ex:n{i} . ",
+                i % 90
+            )
+        })
+        .collect();
+    let mut g = Graph::new_multi(true);
+    load(&mut g, &(people.concat() + "ex:limit ex:max 100 ."));
+    let data = g.commit("");
+    // The same triples in another order and with a history.
+    people.reverse();
+    let mut other = Graph::new_multi(true);
+    load(&mut other, &people[..N / 2].concat());
+    other.commit("half");
+    load(&mut other, &(people.concat() + "ex:limit ex:max 100 ."));
+    let other = other.commit("all");
+    let shape = |target: &str, query: &str| {
+        shapes(&format!(
+            "{VOC} ex:S {target} ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"{query}\" ] ."
+        ))
+    };
+    let work = |shapes: &Shapes| {
+        let [a, b] = [&data, &other].map(|data| Validator::build(data, shapes).unwrap());
+        assert_eq!((a.results(), a.stats().work), (b.results(), b.stats().work));
+        a.stats().work
+    };
+    let hub = "sh:targetNode ex:hub";
+    // Everybody is looked at once, and the first acquaintance says that there is one.
+    let all = work(&shape(
+        hub,
+        "SELECT $this (COUNT(?x) AS ?value) { $this ex:knows ?x } GROUP BY $this",
+    ));
+    assert!((N as u64..N as u64 + 10).contains(&all), "{all}");
+    let some = work(&shape(
+        hub,
+        "SELECT $this { FILTER EXISTS { $this ex:knows ?x } }",
+    ));
+    assert!(some < 200, "{some}");
+    let ask = shapes(
+        "ex:S sh:targetNode ex:hub ; ex:who true . ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:who ] ;
+           sh:validator [ a sh:SPARQLAskValidator ;
+             sh:ask \"PREFIX ex: <http://example.org/> ASK { $value ex:knows ?x }\" ] .",
+    );
+    assert!(work(&ask) < 200, "{}", work(&ask));
+    // The limit concerns everybody. An update that finds out is stopped at its budget.
+    let person = "sh:targetClass ex:Person";
+    let limited = shape(
+        person,
+        "SELECT $this { $this ex:age ?a . ex:limit ex:max ?max FILTER(?a > ?max) }",
+    );
+    let v = Validator::build_with(&data, &limited, UpdatePolicy::Dynamic, None).unwrap();
+    let fresh = v.stats().work;
+    // For each person an evaluation and two matches, and the edges to the class are read for its
+    // instances and for its subclasses.
+    assert!(
+        (5 * N as u64..5 * N as u64 + 10).contains(&fresh),
+        "{fresh}"
+    );
+    people.reverse();
+    load(&mut g, &(people.concat() + "ex:limit ex:max 80 ."));
+    let moved = v.at(&g.commit("a lower limit")).unwrap();
+    assert_eq!(
+        (moved.mode(), moved.result_count()),
+        (UpdateMode::Rebuild, N / 90 * 9)
+    );
+    let reason = moved.stats().reason.clone().unwrap();
+    let budget = format!("exceeded its budget of {} units", fresh / 2);
+    assert!(reason.contains(&budget), "{reason}");
+    let spent = moved.stats().work - fresh;
+    assert!(
+        (fresh / 2..fresh / 2 + 10).contains(&spent),
+        "{spent} of {}",
+        fresh / 2
+    );
+    check_equal_to_fresh(&moved, "a lower limit");
+    // One age concerns one person.
+    load(
+        &mut g,
+        &(people.concat().replacen("ex:age 0 ", "ex:age 99 ", 1) + "ex:limit ex:max 80 ."),
+    );
+    let moved = moved.at(&g.commit("one age")).unwrap();
+    assert_eq!(
+        (moved.mode(), moved.result_count()),
+        (UpdateMode::Incremental, N / 90 * 9 + 1)
+    );
+    assert!(moved.stats().work < 20, "{:?}", moved.stats());
+    check_equal_to_fresh(&moved, "one age");
+}
+
+/// Triple terms (SPARQL 1.2) in the queries of shapes: a pattern with one has no path to the focus
+/// node, so a change of any triple that it can match concerns every focus node.
+#[test]
+fn updates_follow_triple_terms_in_queries() {
+    let query = "SELECT $this ?value { ?r rdf:reifies <<( $this ex:p ?value )>> . ?r ex:source ?s
+        FILTER NOT EXISTS { ?t rdf:reifies <<( ?s ex:trusted true )>> . ?t ex:by $this } }";
+    let s = shapes(&format!(
+        "{VOC} ex:S sh:targetSubjectsOf ex:p ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"\"\"PREFIX rdf:
+           <http://www.w3.org/1999/02/22-rdf-syntax-ns#> {query}\"\"\" ] ."
+    ));
+    let pool = [
+        "ex:a ex:p 1 .",
+        "ex:a ex:p 2 .",
+        "ex:b ex:p 1 .",
+        "ex:r rdf:reifies <<( ex:a ex:p 1 )>> .",
+        "ex:r rdf:reifies <<( ex:b ex:p 1 )>> .",
+        "ex:q rdf:reifies <<( ex:a ex:p 2 )>> .",
+        "ex:r ex:source ex:s .",
+        "ex:q ex:source ex:s .",
+        "ex:q ex:source ex:other .",
+        "ex:t rdf:reifies <<( ex:s ex:trusted true )>> .",
+        "ex:t ex:by ex:a .",
+        "ex:t ex:by ex:b .",
+    ];
+    let mut rng = Rng(0x12);
+    let mut chosen: BTreeSet<usize> = BTreeSet::new();
+    let mut g = Graph::new_multi(true);
+    let build = |s: &Snapshot, shapes: &Shapes| {
+        Validator::build_with(s, shapes, UpdatePolicy::Dynamic, None).unwrap()
+    };
+    let mut v = build(&g.commit(""), &s);
+    let (mut results, mut changed) = (0, 0);
+    for step in 0..300 {
+        let i = rng.below(pool.len());
+        if !chosen.remove(&i) {
+            chosen.insert(i);
+        }
+        let ttl: String = chosen
+            .iter()
+            .map(|&i| pool[i])
+            .collect::<Vec<_>>()
+            .join(" ");
+        let prefix = "PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
+        load(&mut g, &format!("{prefix}{ttl}"));
+        let before = v.results();
+        v = v.at(&g.commit("")).unwrap();
+        assert_eq!(v.mode(), UpdateMode::Incremental);
+        check_equal_to_fresh(&v, &format!("step {step}: {ttl}"));
+        // By hand: who says something with a source that they do not trust.
+        let has = |t: &str| {
+            pool.iter()
+                .position(|x| *x == t)
+                .is_some_and(|i| chosen.contains(&i))
+        };
+        let mut expected = 0;
+        for (x, n, r) in [("a", 1, "r"), ("b", 1, "r"), ("a", 2, "q")] {
+            if !(has("ex:a ex:p 1 .") || has("ex:a ex:p 2 .")) && x == "a"
+                || !has("ex:b ex:p 1 .") && x == "b"
+            {
+                continue;
+            }
+            if has(&format!("ex:{r} rdf:reifies <<( ex:{x} ex:p {n} )>> .")) {
+                let trusted = has("ex:t rdf:reifies <<( ex:s ex:trusted true )>> .")
+                    && has(&format!("ex:t ex:by ex:{x} ."));
+                expected += usize::from(has(&format!("ex:{r} ex:source ex:s .")) && !trusted);
+                expected += usize::from(has(&format!("ex:{r} ex:source ex:other .")));
+            }
+        }
+        assert_eq!(v.result_count(), expected, "step {step}: {ttl}");
+        results += v.result_count();
+        changed += usize::from(before != v.results());
+    }
+    assert!(results > 100 && changed > 40, "{results}, {changed}");
+}
+
+#[test]
+fn queries_read_the_data_graph_and_nothing_else() {
+    let shapes = shapes(&format!(
+        "{VOC} ex:S sh:targetNode ex:a ; sh:sparql ex:Triples , ex:Graphs .
+         ex:Triples sh:select \"SELECT $this ?value {{ ?value ?p ?o }}\" .
+         ex:Graphs sh:select \"SELECT $this ?value {{ GRAPH ?value {{ ?s ?p ?o }} }}\" ."
+    ));
+    let mut g = Graph::new_multi(true);
+    let trig = "@prefix ex: <http://example.org/> . @prefix a: <http://example.org/attr#> .
+        ex:a ex:p ex:b {| ex:since 2019 |} . ex:g { ex:a ex:p ex:b . ex:c ex:p ex:d } ex:h { ex:e ex:p 1 }";
+    rdf::load_into(&mut g, trig, Format::TriG, &ParseOptions::default()).unwrap();
+    let data = g.commit("");
+    let subjects = |graphs: &[Option<&str>]| -> Vec<String> {
+        let graphs = Graphs::union(graphs.iter().copied()).unwrap();
+        let v = Validator::build_on(&data, &graphs, &shapes, UpdatePolicy::Dynamic).unwrap();
+        let of = |r: &ValidationResult| r.value().unwrap().replace(EX, "");
+        v.results().iter().map(of).collect()
+    };
+    let (g, h) = (ex("g"), ex("h"));
+    // A triple of two graphs is one, an annotation is no triple, and no graph has a name.
+    assert_eq!(subjects(&[None]), ["a"]);
+    assert_eq!(subjects(&[Some(&g)]), ["a", "c"]);
+    assert_eq!(subjects(&[None, Some(&g)]), ["a", "c"]);
+    assert_eq!(subjects(&[Some(&g), Some(&h)]), ["a", "c", "e"]);
+    assert_eq!(subjects(&[None, Some(&g), Some(&h)]), ["a", "c", "e"]);
+}
+
+/// The queries of a validation of entailments see what follows from all graphs of the reasoner, and
+/// neither the other graphs nor the marks that writing entailments down leaves.
+#[test]
+fn queries_read_what_a_reasoner_entails_from_its_graphs() {
+    let shapes = shapes(&format!(
+        "{VOC} ex:S sh:targetClass ex:Person ; sh:sparql ex:Untitled , ex:Marked , ex:Named .
+         ex:Untitled sh:prefixes ex:voc ; sh:select \"\"\"SELECT $this ?value {{ $this ex:teaches ?value .
+           ?value a ex:Course FILTER NOT EXISTS {{ ?value ex:title ?title }} }}\"\"\" .
+         ex:Marked sh:select \"SELECT $this ?value {{ ?value ?says <<( $this ?p ?o )>> }}\" .
+         ex:Named sh:select \"SELECT $this ?value {{ GRAPH ?value {{ $this ?p ?o }} }}\" ."
+    ));
+    let doc = |data: &str| {
+        let onto = "ex:teaches rdfs:domain ex:Person ; rdfs:range ex:Course .";
+        let eve = "ex:eve a ex:Person ; ex:teaches ex:law . ex:law a ex:Course .";
+        format!("{PREFIXES} <urn:onto> {{ {onto} }} <urn:data> {{ {data} }} {eve}")
+    };
+    let mut g = Graph::new_multi(true);
+    let mut commit = |data: &str| {
+        rdf::load_into(&mut g, &doc(data), Format::TriG, &ParseOptions::default()).unwrap();
+        g.commit("")
+    };
+    let first = commit("ex:ann ex:teaches ex:logic , ex:sets . ex:sets ex:title 'Sets' .");
+    let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")]).unwrap();
+    let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    let reasoner = Reasoner::build_on(&first, &graphs, Profile::Rdfs, options).unwrap();
+    let mut v = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic).unwrap();
+    let untitled = |v: &Validator| -> Vec<String> {
+        let of = |r: &ValidationResult| format!("{} {}", r.focus_node(), r.value().unwrap());
+        v.results().iter().map(|r| of(r).replace(EX, "")).collect()
+    };
+    assert_eq!(untitled(&v), ["ann logic"]);
+    check_equal_to_materialized(&v, "first");
+    for (data, expected) in [
+        (
+            "ex:ann ex:teaches ex:logic , ex:sets .",
+            vec!["ann logic", "ann sets"],
+        ),
+        (
+            "ex:ann ex:teaches ex:sets . ex:bob ex:teaches ex:logic . ex:logic ex:title 'Logic' .",
+            vec!["ann sets"],
+        ),
+        ("ex:bob ex:teaches ex:logic .", vec!["bob logic"]),
+    ] {
+        v = v.at(&commit(data)).unwrap();
+        assert_eq!(
+            (v.mode(), untitled(&v)),
+            (
+                UpdateMode::Incremental,
+                expected.iter().map(|s| s.to_string()).collect()
+            )
+        );
+        check_equal_to_materialized(&v, data);
+    }
+}
+
+#[test]
+fn queries_nest_as_deep_as_sparql_allows() {
+    // What comes before, what opens a level, the innermost part, what closes a level and what comes
+    // after; the levels before the repeated part, and those that one repetition adds.
+    let nested = [
+        ("SELECT $this { ", "{ ", "$this ex:p ?o", " }", " }", 1, 1),
+        (
+            "SELECT $this { ",
+            "OPTIONAL { ",
+            "$this ex:p ?o",
+            " }",
+            " }",
+            1,
+            1,
+        ),
+        (
+            "SELECT $this { ",
+            "{ $this ex:q ?x } UNION { ",
+            "$this ex:p ?o",
+            " }",
+            " }",
+            1,
+            1,
+        ),
+        (
+            "SELECT $this { ",
+            "FILTER(true && EXISTS { ",
+            "$this ex:p ?o",
+            " })",
+            " }",
+            1,
+            2,
+        ),
+        (
+            "SELECT $this { ",
+            "{ SELECT $this { ",
+            "$this ex:p ?o",
+            " } GROUP BY $this HAVING (COUNT(*) > 0) ORDER BY SUM(?o) LIMIT 1 }",
+            " }",
+            1,
+            2,
+        ),
+        (
+            "SELECT $this (",
+            "true && 1 = 1 + (false || ",
+            "1",
+            ")",
+            " AS ?x) { }",
+            0,
+            1,
+        ),
+        (
+            "SELECT $this { $this ",
+            "^(ex:q?/",
+            "^ex:p",
+            ")*",
+            " ex:a }",
+            1,
+            1,
+        ),
+        (
+            "SELECT $this { $this ex:p ",
+            "[ ex:p ",
+            "?y",
+            " ]",
+            " }",
+            1,
+            1,
+        ),
+    ];
+    // The stack of WebAssembly, 1 MiB. A build without optimizations needs up to three times as much.
+    let mib = if cfg!(debug_assertions) { 3 } else { 1 };
+    let thread = std::thread::Builder::new().stack_size(mib << 20);
+    let test = move || {
+        let mut g = Graph::new_multi(true);
+        load(&mut g, "ex:a ex:p 1 .");
+        let first = g.commit("");
+        load(&mut g, "ex:a ex:p 2 .");
+        let next = g.commit("");
+        for (before, open, inner, close, after, outside, levels) in nested {
+            let text =
+                |n: usize| [before, &open.repeat(n), inner, &close.repeat(n), after].concat();
+            let shape = |n: usize| {
+                let ttl = format!(
+                    "{PREFIXES}{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ;
+                       sh:select \"{}\" ] .",
+                    text(n)
+                );
+                Shapes::parse(&ttl, Format::Turtle, None)
+            };
+            let deepest = (128 - outside) / levels;
+            let s = shape(deepest).unwrap_or_else(|e| panic!("{open}: {e}"));
+            let v = Validator::build_with(&first, &s, UpdatePolicy::Dynamic, None).unwrap();
+            let found = usize::from(!open.starts_with('['));
+            assert_eq!(v.result_count(), found, "{open}");
+            let v = v.at(&next).unwrap();
+            assert_eq!(
+                (v.mode(), v.result_count()),
+                (UpdateMode::Incremental, found)
+            );
+            let e = shape(deepest + 1).unwrap_err().to_string();
+            assert!(
+                e.contains("nested more than 128 levels deep"),
+                "{open}: {e}"
+            );
+        }
+    };
+    thread.spawn(test).unwrap().join().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recursive shapes.
+
+#[test]
+fn recursive_shapes_reject_nodes_for_a_reason_that_can_be_shown() {
+    let s = shapes(
+        "ex:Person a sh:NodeShape ; sh:targetNode ex:a , ex:c , ex:f , ex:h ; sh:property ex:Name , ex:Knows .
+         ex:Name sh:path ex:name ; sh:minCount 1 .
+         ex:Knows sh:path ex:knows ; sh:minCount 1 ; sh:node ex:Person .",
+    );
+    // a and b know each other. c leads to e, who has no name, and f to h, who knows nobody.
+    let people = "ex:a ex:name 1 ; ex:knows ex:b . ex:b ex:name 1 ; ex:knows ex:a .
+        ex:c ex:name 1 ; ex:knows ex:d , ex:a . ex:d ex:name 1 ; ex:knows ex:e , ex:c . ex:e ex:knows ex:a .
+        ex:f ex:name 1 ; ex:knows ex:g . ex:g ex:name 1 ; ex:knows ex:h . ex:h ex:name 1 .";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, people);
+    let v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+    assert_eq!(
+        rows(&v.results()),
+        [
+            "c <knows> d Node - -",
+            "f <knows> g Node - -",
+            "h <knows> - MinCount - -"
+        ]
+    );
+    // A name for e is found from c, along the shapes that lead there.
+    load(&mut g, &format!("{people} ex:e ex:name 1 ."));
+    let v = v.at(&g.commit("")).unwrap();
+    assert_eq!(
+        rows(&v.results()),
+        ["f <knows> g Node - -", "h <knows> - MinCount - -"]
+    );
+    assert_eq!(
+        (v.mode(), v.stats().validated_focus_nodes),
+        (UpdateMode::Incremental, 1)
+    );
+    // A property shape of itself reports every node on the way, once.
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:f , ex:c ; sh:property ex:P .
+         ex:P sh:path ex:knows ; sh:minCount 1 ; sh:maxCount 1 ; sh:property ex:P , ex:Name .
+         ex:Name sh:path ex:name ; sh:minCount 1 .",
+    );
+    let v = Validator::build(&g.commit(""), &s).unwrap();
+    assert_eq!(
+        rows(&v.results()),
+        [
+            "c <knows> - MaxCount - -",
+            "d <knows> - MaxCount - -",
+            "h <knows> - MinCount - -"
+        ]
+    );
+}
+
+#[test]
+fn long_ways_through_recursive_shapes_need_no_stack() {
+    let mut g = Graph::new_multi(true);
+    let n = 50_000;
+    let chain: String = (0..n)
+        .map(|i| format!("ex:n{i} ex:next ex:n{} . ", i + 1))
+        .collect();
+    load(&mut g, &chain);
+    let data = g.commit("");
+    for (ttl, results) in [
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:property [ sh:path ex:next ; sh:node ex:S ] .",
+            0,
+        ),
+        // The last node has no next one: n0 fails because of all that follow.
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:property [ sh:path ex:next ; sh:minCount 1 ; sh:node ex:S ] .",
+            1,
+        ),
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:path ex:next ; sh:minCount 1 ; sh:property ex:S .",
+            1,
+        ),
+        (
+            "ex:S sh:targetNode ex:n0 ; sh:not ex:T . ex:T sh:path ex:next ; sh:property ex:T .",
+            1,
+        ),
+    ] {
+        let v = Validator::build(&data, &shapes(ttl)).unwrap();
+        assert_eq!(v.result_count(), results, "{ttl}");
+    }
+}
+
+#[test]
+fn a_node_with_many_values_is_not_evaluated_for_each_one_that_fails() {
+    // Nobody has an endless way, but the hub finds out only when all of its values have. They fail one
+    // after the other, from the end of the way: the first or the last ones that the hub reads.
+    let s = shapes(
+        "ex:S sh:targetNode ex:start ; sh:property [ sh:path ex:next ;
+           sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S ] .",
+    );
+    let work = |n: usize, ascending: bool| {
+        let mut g = Graph::new_multi(true);
+        let node = |i: usize| format!("ex:n{:05}", if ascending { i } else { n - i });
+        let ways: String = (0..n)
+            .map(|i| {
+                format!(
+                    "ex:hub ex:next {0} . {0} ex:next {1} . ",
+                    node(i),
+                    node(i + 1)
+                )
+            })
+            .collect();
+        load(
+            &mut g,
+            &format!(
+                "ex:start ex:next ex:hub . {ways} ex:hub ex:next {} .",
+                node(n)
+            ),
+        );
+        let v = Validator::build(&g.commit(""), &s).unwrap();
+        assert_eq!(v.result_count(), 1);
+        v.stats().work
+    };
+    for ascending in [true, false] {
+        let (small, large) = (work(1000, ascending), work(4000, ascending));
+        assert!(
+            large < 5 * small,
+            "{small} for 1000 values, {large} for 4000"
+        );
+    }
+}
+
+#[test]
+fn recursive_property_shapes_report_a_node_once() {
+    const NODES: usize = 8;
+    let mut rng = Rng(0x0DD5_EED6);
+    let (mut found, mut most) = (0, 0);
+    for case in 0..60 {
+        // Property shapes in a ring with further references, so that all are on one cycle.
+        let n = 1 + rng.below(4);
+        let made: Vec<(char, usize, usize, BTreeSet<usize>)> = (0..n)
+            .map(|i| {
+                let mut next = BTreeSet::from([(i + 1) % n]);
+                next.extend((0..rng.below(3)).map(|_| rng.below(n)));
+                (
+                    ['p', 'q'][rng.below(2)],
+                    rng.below(2),
+                    1 + rng.below(2),
+                    next,
+                )
+            })
+            .collect();
+        let mut ttl = String::new();
+        for (i, (p, min, max, next)) in made.iter().enumerate() {
+            ttl.push_str(&format!(
+                "ex:P{i} sh:path ex:{p} ; sh:minCount {min} ; sh:maxCount {max} . "
+            ));
+            for j in next {
+                ttl.push_str(&format!("ex:P{i} sh:property ex:P{j} . "));
+            }
+        }
+        // Two shapes lead to the ring: a node shape, and the first of the ring itself.
+        let last = n - 1;
+        ttl.push_str(&format!(
+            "ex:S a sh:NodeShape ; sh:targetClass ex:C ; sh:property ex:P{last} . "
+        ));
+        ttl.push_str("ex:P0 sh:targetClass ex:C .");
+        let s = shapes(&ttl);
+        let mut edges: BTreeSet<(usize, char, usize)> = BTreeSet::new();
+        let mut g = Graph::new_multi(true);
+        let mut v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+        for step in 0..5 {
+            for _ in 0..if step == 0 { 14 } else { 2 } {
+                let edge = (rng.below(NODES), ['p', 'q'][rng.below(2)], rng.below(NODES));
+                if !edges.remove(&edge) {
+                    edges.insert(edge);
+                }
+            }
+            let mut data = String::from("ex:n0 a ex:C . ex:n1 a ex:C . ");
+            for (x, p, y) in &edges {
+                data.push_str(&format!("ex:n{x} ex:{p} ex:n{y} . "));
+            }
+            load(&mut g, &data);
+            v = v.at(&g.commit("")).unwrap();
+            let mut expected = Vec::new();
+            for (start, focus) in [(last, 0), (last, 1), (0, 0), (0, 1)] {
+                let mut seen = BTreeSet::from([(start, focus)]);
+                let mut queue = vec![(start, focus)];
+                while let Some((i, x)) = queue.pop() {
+                    let (p, min, max, next) = &made[i];
+                    let of = edges.iter().filter(|(s, q, _)| (*s, q) == (x, p));
+                    let values: Vec<usize> = of.map(|(_, _, o)| *o).collect();
+                    if values.len() < *min {
+                        expected.push(format!("P{i} n{x} MinCount"));
+                    }
+                    if values.len() > *max {
+                        expected.push(format!("P{i} n{x} MaxCount"));
+                    }
+                    for (&j, &y) in next.iter().flat_map(|j| values.iter().map(move |y| (j, y))) {
+                        if seen.insert((j, y)) {
+                            queue.push((j, y));
+                        }
+                    }
+                }
+            }
+            let mut results: Vec<String> = (v.results().iter())
+                .map(|r| {
+                    let of = [r.source_shape(), r.focus_node(), r.constraint_component()].join(" ");
+                    let of = of.replace(EX, "").replace(SH, "");
+                    of.replace("ConstraintComponent", "")
+                })
+                .collect();
+            expected.sort();
+            results.sort();
+            assert_eq!(results, expected, "case {case}, step {step}: {ttl}\n{data}");
+            check_equal_to_fresh(&v, &format!("case {case}, step {step}"));
+            found += results.len();
+            most = most.max(results.len());
+        }
+    }
+    assert!(found > 1000 && most > 15, "{found}, {most}");
+}
+
+/// A constraint of the shapes that [`recursive_shapes_have_their_greatest_solution`] makes; numbers
+/// are shapes, letters predicates.
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    /// A property shape with a count.
+    Min(char, usize),
+    /// A property shape with `sh:node`: every value conforms.
+    All(char, usize),
+    /// A property shape with `sh:qualifiedMinCount 1`: some value conforms.
+    Some(char, usize),
+    Node(usize),
+    Or(usize, usize),
+    And(usize, usize),
+    Not(usize),
+}
+
+/// Shapes by their definition: `conforms[shape][node]` is the largest solution, found by assuming all
+/// of it and striking out what is wrong until nothing is. Shapes below `lower` do not refer to others
+/// above, so theirs come first.
+fn greatest_solution(
+    shapes: &[Vec<Part>],
+    lower: usize,
+    edges: &BTreeSet<(usize, char, usize)>,
+    nodes: usize,
+) -> Vec<Vec<bool>> {
+    let mut conforms = vec![vec![true; nodes]; shapes.len()];
+    let values = |x: usize, p: char| -> Vec<usize> {
+        let of = edges.iter().filter(|(s, q, _)| (*s, *q) == (x, p));
+        of.map(|(_, _, o)| *o).collect()
+    };
+    for stratum in [0..lower, lower..shapes.len()] {
+        loop {
+            let before = conforms.clone();
+            for s in stratum.clone() {
+                for x in 0..nodes {
+                    let holds = |part: &Part| match *part {
+                        Part::Min(p, n) => values(x, p).len() >= n,
+                        Part::All(p, t) => values(x, p).iter().all(|&y| before[t][y]),
+                        Part::Some(p, t) => values(x, p).iter().any(|&y| before[t][y]),
+                        Part::Node(t) => before[t][x],
+                        Part::Or(t, u) => before[t][x] || before[u][x],
+                        Part::And(t, u) => before[t][x] && before[u][x],
+                        Part::Not(t) => !before[t][x],
+                    };
+                    conforms[s][x] = shapes[s].iter().all(holds);
+                }
+            }
+            if conforms == before {
+                break;
+            }
+        }
+    }
+    conforms
+}
+
+#[test]
+fn recursive_shapes_have_their_greatest_solution() {
+    const NODES: usize = 7;
+    let mut rng = Rng(0x0DD5_EED5);
+    let (mut failed, mut incremental, mut recursive) = (0, 0, 0);
+    for case in 0..150 {
+        // Two shapes that refer to each other, and three that refer to all of them.
+        let (lower, all) = (2, 5);
+        let mut made: Vec<Vec<Part>> = Vec::new();
+        for s in 0..all {
+            let below = if s < lower { lower } else { all };
+            let mut parts = Vec::new();
+            for _ in 0..1 + rng.below(3) {
+                let p = ['p', 'q'][rng.below(2)];
+                let (t, u) = (rng.below(below), rng.below(below));
+                parts.push(match rng.below(8) {
+                    0 | 1 => Part::Min(p, 1 + rng.below(2)),
+                    2 | 3 => Part::All(p, t),
+                    4 => Part::Some(p, t),
+                    5 => Part::Node(t),
+                    6 if s >= lower => Part::Not(rng.below(lower)),
+                    6 => Part::And(t, u),
+                    _ => Part::Or(t, u),
+                });
+            }
+            made.push(parts);
+        }
+        let mut ttl = String::new();
+        for (s, parts) in made.iter().enumerate() {
+            ttl.push_str(&format!(
+                "ex:S{s} a sh:NodeShape . ex:Check{s} sh:node ex:S{s} . "
+            ));
+            for x in 0..NODES {
+                ttl.push_str(&format!("ex:Check{s} sh:targetNode ex:n{x} . "));
+            }
+            for part in parts {
+                let constraint = match part {
+                    Part::Min(p, n) => format!("sh:property [ sh:path ex:{p} ; sh:minCount {n} ]"),
+                    Part::All(p, t) => format!("sh:property [ sh:path ex:{p} ; sh:node ex:S{t} ]"),
+                    Part::Some(p, t) => format!(
+                        "sh:property [ sh:path ex:{p} ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S{t} ]"
+                    ),
+                    Part::Node(t) => format!("sh:node ex:S{t}"),
+                    Part::Or(t, u) => format!("sh:or ( ex:S{t} ex:S{u} )"),
+                    Part::And(t, u) => format!("sh:and ( ex:S{t} ex:S{u} )"),
+                    Part::Not(t) => format!("sh:not ex:S{t}"),
+                };
+                ttl.push_str(&format!("ex:S{s} {constraint} . "));
+            }
+        }
+        let s = shapes(&ttl);
+        recursive += usize::from(ttl.contains("sh:node ex:S"));
+        let mut edges: BTreeSet<(usize, char, usize)> = BTreeSet::new();
+        let mut g = Graph::new_multi(true);
+        let mut v = Validator::build_with(&g.commit(""), &s, UpdatePolicy::Dynamic, None).unwrap();
+        for step in 0..6 {
+            for _ in 0..if step == 0 { 12 } else { 1 + rng.below(3) } {
+                let edge = (rng.below(NODES), ['p', 'q'][rng.below(2)], rng.below(NODES));
+                if !edges.remove(&edge) {
+                    edges.insert(edge);
+                }
+            }
+            let data: String = edges
+                .iter()
+                .map(|(x, p, y)| format!("ex:n{x} ex:{p} ex:n{y} . "))
+                .collect();
+            load(&mut g, &data);
+            v = v.at(&g.commit("")).unwrap();
+            incremental += usize::from(v.mode() == UpdateMode::Incremental);
+            let conforms = greatest_solution(&made, lower, &edges, NODES);
+            let found: BTreeSet<(String, String)> = (v.results().iter())
+                .map(|r| {
+                    (
+                        r.source_shape().replace(EX, ""),
+                        r.focus_node().replace(EX, ""),
+                    )
+                })
+                .collect();
+            let expected: BTreeSet<(String, String)> = (0..all)
+                .flat_map(|s| (0..NODES).map(move |x| (s, x)))
+                .filter(|&(s, x)| !conforms[s][x])
+                .map(|(s, x)| (format!("Check{s}"), format!("n{x}")))
+                .collect();
+            failed += expected.len();
+            assert_eq!(
+                found, expected,
+                "case {case}, step {step}: {made:?}\n{data}"
+            );
+            check_equal_to_fresh(&v, &format!("case {case}, step {step}"));
+        }
+    }
+    assert!(
+        failed > 5000 && incremental > 500 && recursive > 100,
+        "{failed}, {incremental}, {recursive}"
     );
 }

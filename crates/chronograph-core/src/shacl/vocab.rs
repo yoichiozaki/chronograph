@@ -1,4 +1,4 @@
-//! The SHACL vocabulary and the RDF terms SHACL Core uses.
+//! The SHACL vocabulary and the RDF terms that shapes graphs use.
 
 macro_rules! sh {
     ($($name:ident = $local:literal;)*) => {
@@ -62,6 +62,23 @@ sh! {
     BLANK_NODE_OR_IRI = "BlankNodeOrIRI";
     BLANK_NODE_OR_LITERAL = "BlankNodeOrLiteral";
     IRI_OR_LITERAL = "IRIOrLiteral";
+    SPARQL = "sparql";
+    SELECT = "select";
+    ASK = "ask";
+    PREFIXES = "prefixes";
+    DECLARE = "declare";
+    PREFIX = "prefix";
+    NAMESPACE = "namespace";
+    CONSTRAINT_COMPONENT = "ConstraintComponent";
+    PARAMETER = "parameter";
+    OPTIONAL = "optional";
+    LABEL_TEMPLATE = "labelTemplate";
+    VALIDATOR = "validator";
+    NODE_VALIDATOR = "nodeValidator";
+    PROPERTY_VALIDATOR = "propertyValidator";
+    SELECT_VALIDATOR = "SPARQLSelectValidator";
+    ASK_VALIDATOR = "SPARQLAskValidator";
+    JS_VALIDATOR = "JSValidator";
     VALIDATION_REPORT = "ValidationReport";
     VALIDATION_RESULT = "ValidationResult";
     CONFORMS = "conforms";
@@ -70,6 +87,7 @@ sh! {
     RESULT_PATH = "resultPath";
     VALUE = "value";
     SOURCE_SHAPE = "sourceShape";
+    SOURCE_CONSTRAINT = "sourceConstraint";
     SOURCE_CONSTRAINT_COMPONENT = "sourceConstraintComponent";
     RESULT_SEVERITY = "resultSeverity";
     RESULT_MESSAGE = "resultMessage";
@@ -101,6 +119,7 @@ sh! {
     CLOSED_COMPONENT = "ClosedConstraintComponent";
     HAS_VALUE_COMPONENT = "HasValueConstraintComponent";
     IN_COMPONENT = "InConstraintComponent";
+    SPARQL_COMPONENT = "SPARQLConstraintComponent";
 }
 
 /// The RDF terms `true` and `false`.
@@ -109,9 +128,10 @@ pub(crate) const FALSE: &str = "\"false\"^^<http://www.w3.org/2001/XMLSchema#boo
 
 pub(crate) const RDFS_CLASS: &str = "http://www.w3.org/2000/01/rdf-schema#Class";
 pub(crate) const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+pub(crate) const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
 
-/// The parameters of the constraint components of SHACL Core: a node that has a value for one
-/// of them is a shape.
+/// The parameters of the constraint components of SHACL Core and `sh:sparql`: a node that has a
+/// value for one of them is a shape.
 pub(crate) const PARAMETERS: &[&str] = &[
     CLASS,
     DATATYPE,
@@ -146,6 +166,7 @@ pub(crate) const PARAMETERS: &[&str] = &[
     IGNORED_PROPERTIES,
     HAS_VALUE,
     IN,
+    SPARQL,
 ];
 
 /// The properties of which a shape has at most one value (the `-maxCount` rules of Appendix B of

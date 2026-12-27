@@ -237,9 +237,7 @@ triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 of the profile. Inside the closure, triples may be generalized (a literal as subject, as OWL 2
 RL/RDF allows); `triples()` reports only RDF triples (IRI predicates, subjects that are IRIs or
 blank nodes). Rules over lists read well-formed lists only (`rdf:first`/`rdf:rest` chains that
-end at `rdf:nil`). The datatype rules of OWL 2 RL are excluded, so literals are compared by their
-node IDs: a cardinality restriction is recognized when its value is the literal `"0"` or `"1"`
-typed `xsd:nonNegativeInteger`, as OWL tools write it (not `"00"`, nor an `xsd:integer`).
+end at `rdf:nil`).
 
 **Classes.** `is_subclass(a, b)` decides `a ⊑ b` for a named class `a` with a fresh instance:
 the reasoner applies the instance rules that type an individual to one fresh instance of every
@@ -272,11 +270,62 @@ assert i == ontology.Inconsistency("cax-dw", ("http://ex/rex", "http://ex/Cat", 
 assert [s.kind for s in r.explain_inconsistency(i)] == ["inferred", "asserted", "asserted", "asserted"]
 ```
 
+**Literals.** With the OWL 2 RL profile a literal stands for its data value: literals with the same
+value are the same individual, and those with different values are different ones. The same value
+is identity as [OWL 2 defines it][OWL 2 datatypes], not the equality of SPARQL and SHACL:
+
+- `"1"^^xsd:integer`, `"+01"^^xsd:byte` and `"1.0"^^xsd:decimal` are one number. So a cardinality
+  of 0 or 1 may have any lexical form and any datatype below `xsd:decimal`.
+- The values of `xsd:decimal`, `xsd:float` and `xsd:double` are disjoint: `"1"^^xsd:double` is
+  another value than `"1"^^xsd:integer`. The zeros `0.0` and `-0.0` of a floating-point type are
+  two values, and so are times that name one instant in two time zones, or with and without one.
+- A string with a language tag is the pair of both, never a string alone.
+
+A literal belongs to every datatype whose value space has its value (`300` to `xsd:short` and not
+to `xsd:unsignedByte`), whatever datatype it is written with. `inconsistencies()` reports as
+`dt-not-type` each literal that must have a datatype to which its value does not belong, such as
+that of an `rdfs:range`, and each literal whose lexical form its own datatype does not have:
+
+```python
+sizes = rdf.parse("""
+PREFIX : <http://ex/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+:size a owl:FunctionalProperty ; rdfs:range xsd:unsignedByte .
+:a :size 7, "07"^^xsd:int, 7.0 .    # one value
+:b :size 8, 9 .                     # two
+:c :size 300 .
+:d :size "big"^^xsd:integer .
+""", "turtle")
+r = ontology.reasoner(sizes)
+XSD = "http://www.w3.org/2001/XMLSchema#"
+eight, nine, large, big = (f'"{x}"^^<{XSD}integer>' for x in ("8", "9", "300", "big"))
+assert r.inconsistencies() == [
+    ("dt-not-type", (large, XSD + "unsignedByte")),
+    ("dt-not-type", (big, XSD + "integer")),
+    ("eq-diff1", (eight, nine)),
+    ("eq-diff1", (nine, eight)),
+]
+```
+
+The reasoner knows the value spaces of the datatypes that [`chronograph.rdf`](rdf.md) supports: the
+numeric types, `xsd:string`, `xsd:boolean`, `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`,
+strings with a language tag, `rdf:PlainLiteral` and `rdfs:Literal`. It concludes nothing about a
+literal of another datatype (`xsd:anyURI`, `xsd:token`, `rdf:XMLLiteral`, one of your own), which
+stays an individual of its own. What the rules say about a literal as a subject is no RDF, so
+`triples()` leaves it out, and the closure holds the types of literals only where a rule can read
+them. When a contradiction makes two different literals the same, everything follows about both;
+the reasoner lists the pairs and not each datatype that one of them has only through the other.
+The RDFS profile compares literals by their node IDs.
+
+[OWL 2 datatypes]: https://www.w3.org/TR/owl2-syntax/#Datatype_Maps
+
 **Explanations.** `explain` returns one derivation as a list of `ExplanationStep`s, the
 conclusion first. Every step has a `relation`, a `fact`, the `rule` that derives it (`None` for
 asserted triples), a `kind` (`"asserted"`, `"inferred"`, or `"axiom"` for the facts a rule set
-states without premises, such as `owl:Thing a owl:Class`) and the indexes of its `premises` in
-the list. A step that supports several others is listed once, after all of them, so a premise
+states without premises, such as `owl:Thing a owl:Class`, and for the values of literals) and the
+indexes of its `premises` in the list. A step that supports several others is listed once, after all of them, so a premise
 always comes later than the steps that use it. Rules are named as in the specifications; the steps
 of other relations show how list and class-level rules got there:
 
@@ -285,6 +334,8 @@ of other relations show how list and class-level rules got there:
 | `triple` | `(s, p, o)` | an asserted or entailed triple |
 | `lhead`, `lcell`, `lend`, `lmember`, `lpair` | lists | a list a construct uses, its cells, the cells that reach `rdf:nil`, its members, two members in order |
 | `pairhead`, `lafter`, `chainhead`, `chain`, `inthead`, `inall`, `keymatch` | lists | how pairwise rules, property chains, intersections and keys walk their lists |
+| `literal`, `illtyped` | `(x, v)`, `(x, d)` | the literal `x` has the data value of the literal `v` (its canonical form in the primitive datatype); the lexical form of `x` is none of its datatype `d` |
+| `datatype`, `typed` | `(d,)` | a datatype whose value space is known; one for which the closure holds the types of literals |
 | `class` | `(c,)` | a named class |
 | `ptype`, `pval`, `pall` | `(c, d)`, `(c, p, y)`, `(c, l)` | the fresh instance of `c` is a member of `d`, has the value `y` for `p`, is a member of every class from list cell `l` on |
 | `unsat` | `(c,)` | `c` is unsatisfiable |
@@ -473,16 +524,15 @@ terms of their inconsistencies.
 
 ### OWL 2 RL, table 8: datatypes
 
-The datatype rules are excluded, as the issue allowed: they need the value spaces and lexical
-mappings of every OWL 2 datatype inside the rules, and they would add a triple per literal.
+The rules use the value spaces of [`chronograph.rdf`](rdf.md) (see "Literals" above).
 
 | Rule | Coverage | What it does, or why it is excluded |
 |---|---|---|
-| `dt-type1` | excluded | datatype rules are excluded: datatype IRIs are not typed rdfs:Datatype |
-| `dt-type2` | excluded | datatype rules are excluded: literals are not typed with their datatypes |
-| `dt-eq` | excluded | datatype rules are excluded: literals with equal values but different lexical forms stay different (cardinalities must be written "0" or "1" with xsd:nonNegativeInteger) |
-| `dt-diff` | excluded | datatype rules are excluded: no owl:differentFrom between literals |
-| `dt-not-type` | excluded | datatype rules are excluded: ill-typed literals are not reported |
+| `dt-type1` | covered | the datatypes of OWL 2 RL, xsd:date, rdf:langString and rdf:dirLangString are datatypes |
+| `dt-type2` | covered | a literal is a value of every datatype whose value space contains its data value (derived where a rule can read it) |
+| `dt-eq` | covered | literals with the same data value are the same |
+| `dt-diff` | covered | literals with different data values are different (between two literals, eq-diff1 compares the values) |
+| `dt-not-type` | covered | a literal typed with a datatype whose value space does not contain its data value, or whose lexical form its own datatype does not have: (lt, dt) |
 
 ### OWL 2 RL, table 9: schema vocabulary
 
@@ -813,8 +863,14 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   fresh individual of each class against `is_subclass` (60 ontologies, equal; 15 more with
   `owl:hasValue`, where the reasoner must be sound). The comparisons leave out what owlrl does
   differently and check it separately: it adds `rdf:type rdfs:Resource` only for the triples of
-  its first round, implements the datatype rules, and skips the last list member in `prp-key`,
-  `eq-diff2`, `eq-diff3` and `prp-adp`. The tests skip when owlrl is not installed.
+  its first round, and skips the last list member in `prp-key`, `eq-diff2`, `eq-diff3` and
+  `prp-adp`. The tests skip when owlrl is not installed.
+- **Literals.** owlrl knows the datatype that a literal is written with and its supertypes, and
+  finds ill-typed literals, which a test compares; it does not compare values. For 80 random
+  ontologies with literals the tests give it the triples of table 8 from a model of the value
+  spaces in Python's own numbers and times, and compare everything that the other rules derive
+  from them. A Rust test runs the rules of table 8 to the letter, with a triple for every pair of
+  literals, next to the reasoner.
 - **Rules.** Every covered rule derives its conclusion on a minimal example and nothing without
   its premises; explanations are well-formed derivations whose steps name the rules.
 - **Incremental equals fresh.** Random histories of insertions and deletions, under both
@@ -841,8 +897,9 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
 - OWL 2 RL is a rule profile: it is sound for OWL 2 but leaves out inferences that need
   reasoning by cases or existential individuals, and the class-level rules add a fresh instance
   per class without following its interactions with other individuals (above).
-- The datatype rules are excluded, so literals with equal values and different lexical forms are
-  different individuals, and cardinalities must be written in canonical form.
+- The datatype rules cover the datatypes that `chronograph.rdf` supports; nothing is concluded about
+  the values of literals of others. The class-level rules do not follow the types of literals: a
+  class whose instances need a value of two disjoint datatypes is not reported as unsatisfiable.
 - `align`, `repair` and `integrate` read the classes, names and axioms of the default graphs.
   `integrate` copies the named graphs of `b` as well, but does not reason over them.
 - Alignment compares names and the subclass structure; it does not use instances,

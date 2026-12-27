@@ -12,7 +12,9 @@ use super::shapes::{
     Bound, Compiled, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, Shape, ShapeId,
 };
 use super::vocab::*;
+use crate::error::Error;
 use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef, xsd};
+use crate::sparql::prebound::Runner;
 
 /// The parts of a literal node ID.
 pub(crate) struct Lit<'a> {
@@ -68,7 +70,7 @@ pub(crate) fn literal(id: &str) -> Option<Lit<'_>> {
 }
 
 /// The node kind bit of a node ID (0 for triple terms, which SHACL 1.0 does not know).
-fn kind(id: &str) -> u8 {
+pub(crate) fn kind(id: &str) -> u8 {
     if id.starts_with("_:") {
         KIND_BLANK
     } else if id.starts_with('"') {
@@ -119,13 +121,87 @@ fn well_formed(lexical: &str, datatype: &str) -> bool {
     xsd::is_well_formed(lexical, datatype).unwrap_or(true)
 }
 
+/// A shape and a node.
+type Pair = (ShapeId, Arc<str>);
+
+/// The greatest solution of a cycle of shapes for the nodes that one node leads to (see
+/// `shapes::check_cycle`). Every pair is assumed to conform until its evaluation says otherwise, and
+/// then those that relied on it are evaluated again. References are not negative, so what a pair fails
+/// under an assumption it fails without it.
+struct Solver {
+    cycle: u32,
+    /// The pairs in the order in which they were first read, and whether they conform.
+    pairs: Vec<(Pair, bool)>,
+    numbers: HashMap<Pair, usize>,
+    /// The pairs whose evaluation relied on a pair.
+    readers: Vec<HashSet<usize>>,
+    /// The pairs to evaluate, the last one first: a pair waits for those it leads to. Otherwise a node
+    /// with many values would be evaluated again for each one of them that fails.
+    queue: BTreeSet<usize>,
+    current: usize,
+}
+
+impl Solver {
+    fn new(cycle: u32, start: &Pair) -> Solver {
+        let mut solver = Solver {
+            cycle,
+            pairs: Vec::new(),
+            numbers: HashMap::new(),
+            readers: Vec::new(),
+            queue: BTreeSet::new(),
+            current: 0,
+        };
+        solver.read(start);
+        solver
+    }
+
+    /// Whether `pair` conforms as far as it is known, for the current pair.
+    fn read(&mut self, pair: &Pair) -> bool {
+        let n = *self.numbers.entry(pair.clone()).or_insert_with(|| {
+            self.pairs.push((pair.clone(), true));
+            self.readers.push(HashSet::new());
+            self.queue.insert(self.pairs.len() - 1);
+            self.pairs.len() - 1
+        });
+        let conforms = self.pairs[n].1;
+        if conforms {
+            self.readers[n].insert(self.current);
+        }
+        conforms
+    }
+
+    /// The next pair to evaluate.
+    fn next(&mut self) -> Option<Pair> {
+        self.current = self.queue.pop_last()?;
+        Some(self.pairs[self.current].0.clone())
+    }
+
+    /// The current pair does not conform.
+    fn reject(&mut self) {
+        self.pairs[self.current].1 = false;
+        for reader in std::mem::take(&mut self.readers[self.current]) {
+            if self.pairs[reader].1 {
+                self.queue.insert(reader);
+            }
+        }
+    }
+}
+
 /// One validation run on one version: caches of class hierarchies and conformance checks.
 pub(crate) struct Eval<'c, 'd> {
     pub(crate) c: &'c Compiled,
     pub(crate) data: Data<'d>,
     pub(crate) work: u64,
     supers: HashMap<Arc<str>, Arc<HashSet<Arc<str>>>>,
-    conformance: HashMap<(ShapeId, Arc<str>), bool>,
+    conformance: HashMap<Pair, bool>,
+    /// The cycles of shapes that are being solved, each for a shape of the one before.
+    solvers: Vec<Solver>,
+    /// Recursive property shapes and the focus nodes that they still have to be reported for.
+    pending: Vec<Pair>,
+    /// Runs the SPARQL queries of constraints, from the first one on.
+    pub(crate) runner: Option<Runner>,
+    /// The first error of a query. The results are not complete then.
+    pub(crate) error: Option<Error>,
 }
 
 impl<'c, 'd> Eval<'c, 'd> {
@@ -136,6 +212,10 @@ impl<'c, 'd> Eval<'c, 'd> {
             work: 0,
             supers: HashMap::new(),
             conformance: HashMap::new(),
+            solvers: Vec::new(),
+            pending: Vec::new(),
+            runner: None,
+            error: None,
         }
     }
 
@@ -246,6 +326,13 @@ impl<'c, 'd> Eval<'c, 'd> {
     pub(crate) fn validate(&mut self, s: ShapeId, focus: &Arc<str>) -> Vec<ValidationResult> {
         let mut out = Vec::new();
         self.run(s, focus, &mut out, false);
+        // Recursive property shapes can lead back to a node, so each is reported once for it.
+        let mut seen: HashSet<Pair> = HashSet::from([(s, focus.clone())]);
+        while let Some(pair) = self.pending.pop() {
+            if seen.insert(pair.clone()) {
+                self.run(pair.0, &pair.1, &mut out, false);
+            }
+        }
         out
     }
 
@@ -254,10 +341,30 @@ impl<'c, 'd> Eval<'c, 'd> {
         if let Some(&c) = self.conformance.get(&(s, v.clone())) {
             return c;
         }
+        if let Some(cycle) = self.c.shapes[s as usize].cycle {
+            return self.conforms_in_cycle(cycle, (s, v.clone()));
+        }
         let mut scratch = Vec::new();
         let ok = !self.run(s, v, &mut scratch, true);
         self.conformance.insert((s, v.clone()), ok);
         ok
+    }
+
+    fn conforms_in_cycle(&mut self, cycle: u32, pair: Pair) -> bool {
+        if let Some(solver) = self.solvers.last_mut()
+            && solver.cycle == cycle
+        {
+            return solver.read(&pair);
+        }
+        self.solvers.push(Solver::new(cycle, &pair));
+        while let Some((s, v)) = self.solvers.last_mut().and_then(Solver::next) {
+            if self.run(s, &v, &mut Vec::new(), true) {
+                self.solvers.last_mut().expect("this solver").reject();
+            }
+        }
+        let solver = self.solvers.pop().expect("this solver");
+        self.conformance.extend(solver.pairs);
+        self.conformance[&pair]
     }
 
     fn value_nodes(&mut self, shape: &Shape, focus: &Arc<str>) -> Vec<Arc<str>> {
@@ -265,7 +372,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             Some(_) => {
                 self.c
                     .access
-                    .values(shape.entry, shape.value, focus, &self.data, &mut self.work)
+                    .values(shape.start, shape.value, focus, &self.data, &mut self.work)
             }
             None => vec![focus.clone()],
         }
@@ -292,7 +399,8 @@ impl<'c, 'd> Eval<'c, 'd> {
             path: shape.path.clone(),
             value: value.cloned(),
             source_shape: shape.node.clone(),
-            component,
+            component: Cow::Borrowed(component),
+            source_constraint: None,
             severity: shape.severity.clone(),
             messages: shape.messages.clone(),
         };
@@ -482,8 +590,18 @@ impl<'c, 'd> Eval<'c, 'd> {
                     }
                 }
                 Constraint::Property(t) => {
+                    let recursive = c.shapes[*t as usize].cycle.is_some();
                     for v in &values {
-                        if self.run(*t, v, out, first) && first {
+                        if recursive && !first {
+                            self.pending.push((*t, v.clone()));
+                            continue;
+                        }
+                        let failed = if recursive {
+                            !self.conforms(*t, v)
+                        } else {
+                            self.run(*t, v, out, first)
+                        };
+                        if failed && first {
                             return true;
                         }
                     }
@@ -535,6 +653,12 @@ impl<'c, 'd> Eval<'c, 'd> {
                         if !list.contains(v) {
                             emit!(result(Some(v), IN_COMPONENT));
                         }
+                    }
+                }
+                Constraint::Sparql(c) => {
+                    out.extend(self.query(c, shape, focus, &values, first));
+                    if first && out.len() > start {
+                        return true;
                     }
                 }
             }

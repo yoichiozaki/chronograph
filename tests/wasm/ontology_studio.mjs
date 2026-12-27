@@ -159,7 +159,12 @@ check("the integrated version holds every candidate, and the standing query list
 check("the reasoner finds exactly the classes the deliberate errors make unsatisfiable, with derivations", () => {
   const r = studio.reasoning(integrated);
   assert.deepEqual(sorted(r.unsatisfiable), errataClasses);
-  assert.deepEqual(r.inconsistencies, []);
+  // The invalid dates of the case reports are no values of xsd:date; nothing else contradicts.
+  const invalid = new Set(m.data_errors.filter((e) => e.kind === "invalid_date").map((e) => e.focus));
+  const onsets = cg.content(main().snapshot).parallel.filter((e) => e.key === "http://cases.example/ns#onset");
+  const dates = onsets.filter((e) => invalid.has(e.u)).map((e) => `dt-not-type ${e.v} http://www.w3.org/2001/XMLSchema#date`);
+  assert.ok(dates.length > 0);
+  assert.deepEqual(sorted(r.inconsistencies.map((i) => [i.rule, ...i.terms].join(" "))), sorted(new Set(dates)));
   for (const e of m.errata) {
     for (const iri of e.classes) {
       const steps = studio.explainClass(integrated, iri);

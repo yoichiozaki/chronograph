@@ -210,7 +210,7 @@ await check("the Ontology Studio's benchmark compares whole results, with the fr
     }
   }
   // Everything that a validation result says counts, and how often it occurs.
-  const fields = ["focus_node", "path", "value", "source_shape", "constraint_component", "severity", "messages"];
+  const fields = ["focus_node", "path", "value", "source_shape", "constraint_component", "severity", "messages", "source_constraint"];
   const results = cg.call("index_read", { index: freshShacl }).results;
   assert.deepEqual(Object.keys(results[0]).sort(), [...fields].sort());
   for (const [what, spoiled] of [

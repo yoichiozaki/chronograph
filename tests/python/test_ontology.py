@@ -7,8 +7,10 @@ leave out what owlrl does differently by design or by mistake, each checked sepa
 
 * owlrl applies rdfs4a/rdfs4b (``rdf:type rdfs:Resource``) only to the triples of its first
   round, so those triples are compared with a direct closure check instead;
-* the OWL 2 RL datatype rules (table 8), which chronograph excludes: owlrl types datatype IRIs
-  and literals and adds disjointness between the datatypes in use;
+* of the datatype rules (table 8) owlrl types the datatypes, gives literals the datatype they are
+  written with and reports ill-typed literals, which one test compares; it does not know when two
+  literals have the same value. The other tests give owlrl the triples of table 8 from a model of
+  the value spaces in Python's own numbers and times and leave the rest of the rules to it;
 * owlrl skips the last list member in prp-key, eq-diff2, eq-diff3 and prp-adp (``range(i + 1,
   len(zis) - 1)``), so the generator avoids those constructs and the tests check that
   chronograph's results are closed under the rules as the specification states them.
@@ -22,13 +24,19 @@ an enumeration of every subset of small alignments, and RDF round trips.
 
 from __future__ import annotations
 
+import datetime
+import decimal
+import itertools
+import logging
 import math
 import pathlib
 import random
 import re
+import struct
 import threading
 import unittest
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Iterable, Iterator
 from collections.abc import Set as AbstractSet
 from typing import Any
 
@@ -219,6 +227,174 @@ def generate(seed: int, profile: str, *, values: bool = True, keys: bool = False
     return t
 
 
+DATE_TIME = XSD + "dateTime"
+LITERALS = [
+    *(literal(x, XSD + "integer") for x in ("0", "1", "01", "300", "-0", "x")),
+    *(literal(x, XSD + "decimal") for x in ("1.0", "0.00", "2.5", "300.")),
+    *(literal(x, XSD + "unsignedByte") for x in ("1", "300")),
+    *(literal(x, XSD + "double") for x in ("1", "1.0E0", "-0")),
+    *(literal(x, XSD + "boolean") for x in ("1", "true")),
+    *(literal(x, DATE_TIME) for x in ("2024-01-01T00:00:00Z", "2023-12-31T24:00:00Z", "2024-01-01T01:00:00+01:00")),
+    literal("2024-01-01T00:00:00.0+00:00", XSD + "dateTimeStamp"),
+    literal("2024-01-01T00:00:00", DATE_TIME),
+    literal("1"),
+    '"1"@en',
+    literal("1", XSD + "token"),
+]
+ILL_TYPED = {literal("x", XSD + "integer"): XSD + "integer", literal("300", XSD + "unsignedByte"): XSD + "unsignedByte"}
+CARDINALITIES = [literal(x, XSD + d) for x, d in (("+1", "int"), ("1.0", "decimal"), ("00", "integer"), ("2", "byte"))]
+
+
+def generate_literals(seed: int) -> set[Triple3]:
+    """An ontology of ``generate`` with data properties, their values and restrictions on datatypes."""
+    rnd = random.Random(seed)
+    t = generate(seed, "owl-rl")
+    data = [f"{EX}d{i}" for i in range(3)]
+    ranges = [XSD + d for d in ("integer", "unsignedByte", "decimal", "double", "string", "dateTimeStamp", "token")]
+    ranges += [RDFS + "Literal", RDF + "PlainLiteral", RDF + "langString"]
+
+    def individual() -> str:
+        return f"{EX}i{rnd.randint(0, 3)}"
+
+    for p in data:
+        if rnd.random() < 0.4:
+            t.add((p, RDFS + "range", rnd.choice(ranges)))
+        if rnd.random() < 0.3:
+            t.add((p, TYPE, OWL + rnd.choice(["FunctionalProperty", "InverseFunctionalProperty"])))
+    if rnd.random() < 0.2:
+        t.add((data[0], OWL + "propertyDisjointWith", data[1]))
+    for _ in range(rnd.randint(2, 7)):
+        t.add((individual(), rnd.choice(data), rnd.choice(LITERALS)))
+    for k in range(rnd.randint(0, 3)):
+        r = f"{EX}dr{k}"
+        t.add((r, OWL + "onProperty", rnd.choice(data)))
+        how, values = rnd.choice(
+            [
+                ("someValuesFrom", ranges),
+                ("allValuesFrom", ranges),
+                ("hasValue", LITERALS),
+                ("maxCardinality", CARDINALITIES),
+            ]
+        )
+        t.add((r, OWL + how, rnd.choice(values)))
+        t.add((individual(), TYPE, r) if rnd.random() < 0.6 else (r, RDFS + "subClassOf", EX + "C0"))
+    if rnd.random() < 0.3:
+        t.add((rnd.choice(ranges), RDFS + "subClassOf", EX + "C0"))
+    if rnd.random() < 0.15:
+        t.add((individual(), OWL + rnd.choice(["sameAs", "differentFrom"]), rnd.choice(LITERALS)))
+    return t
+
+
+# The datatypes of OWL 2 RL (OWL 2 Profiles §4.2.1) and the three more that chronograph.rdf supports.
+WIDTHS = (("long", 64), ("int", 32), ("short", 16), ("byte", 8))
+INTEGERS: dict[str, tuple[int | None, int | None]] = {
+    "integer": (None, None),
+    "nonNegativeInteger": (0, None),
+    "nonPositiveInteger": (None, 0),
+    "positiveInteger": (1, None),
+    "negativeInteger": (None, -1),
+    **{name: (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1) for name, bits in WIDTHS},
+    **{f"unsigned{name.capitalize()}": (0, 2**bits - 1) for name, bits in WIDTHS},
+}
+RL_DATATYPES = [
+    RDF + "PlainLiteral",
+    RDF + "XMLLiteral",
+    RDFS + "Literal",
+    *(XSD + name for name in ("decimal", *INTEGERS, "float", "double", "string", "normalizedString", "token")),
+    *(XSD + name for name in ("language", "Name", "NCName", "NMTOKEN", "boolean", "hexBinary", "base64Binary")),
+    *(XSD + name for name in ("anyURI", "dateTime", "dateTimeStamp")),
+]
+MORE_DATATYPES = [XSD + "date", RDF + "langString", RDF + "dirLangString"]
+
+# A data value as its value space and what identifies it there (OWL 2 Syntax §4).
+Value = tuple[str, object]
+
+
+def data_value(lexical: str, datatype: str, language: str | None = None) -> Value | None:
+    """The data value of a literal; None for an ill-typed literal and for datatypes that
+    chronograph.rdf does not support."""
+    if language:
+        return "langString", (lexical, language)
+    name = datatype.removeprefix(XSD)
+    if name == "string":
+        return name, lexical
+    if name == "boolean":
+        truth = {"true": True, "1": True, "false": False, "0": False}
+        return (name, truth[lexical]) if lexical in truth else None
+    if name in ("float", "double"):
+        if not re.fullmatch(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?|[+-]?INF|NaN", lexical):
+            return None
+        return name, struct.pack("<f" if name == "float" else "<d", float(lexical))
+    if name == "decimal" or name in INTEGERS:
+        if not re.fullmatch(r"[+-]?\d+" if name in INTEGERS else r"[+-]?(\d+(\.\d*)?|\.\d+)", lexical):
+            return None
+        number: Value = "decimal", decimal.Decimal(lexical)
+        return number if in_datatype(number, datatype) else None
+    if name in ("dateTime", "dateTimeStamp"):
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)(\.\d+)?(?:(Z)|([+-])(\d\d):(\d\d))?", lexical)
+        if not m or (name == "dateTimeStamp" and not (m[4] or m[5])):
+            return None
+        midnight = m[2] == "24:00:00"
+        try:
+            local = datetime.datetime.fromisoformat(f"{m[1]} {'00:00:00' if midnight else m[2]}")
+        except ValueError:
+            return None
+        local += datetime.timedelta(days=midnight)
+        zone = 0 if m[4] else int(f"{m[5]}{int(m[6]) * 60 + int(m[7])}") if m[5] else None
+        return "dateTime", (local, decimal.Decimal(m[3] or 0), zone)
+    return None
+
+
+def in_datatype(value: Value, datatype: str) -> bool | None:
+    """Whether a value space has a value; None for a datatype that chronograph.rdf does not support."""
+    space, x = value
+    if datatype == RDFS + "Literal":
+        return True
+    if datatype == RDF + "PlainLiteral":
+        return space in ("string", "langString")
+    if datatype.startswith(RDF):
+        return None if datatype == RDF + "XMLLiteral" else RDF + space == datatype
+    name = datatype.removeprefix(XSD)
+    if name in INTEGERS:
+        low, high = INTEGERS[name]
+        if not isinstance(x, decimal.Decimal) or x != int(x):
+            return False
+        return (low is None or low <= x) and (high is None or x <= high)
+    if name == "dateTimeStamp":
+        return isinstance(x, tuple) and space == "dateTime" and x[2] is not None
+    if name in ("decimal", "float", "double", "string", "boolean", "dateTime", "date"):
+        return space == name
+    return None
+
+
+def term(t: Any) -> str:
+    """The node ID of an rdflib term (whose strings need no escapes here)."""
+    if not isinstance(t, rdflib.Literal):
+        return str(t)
+    if t.language:
+        return f'"{t}"@{t.language}'
+    return literal(str(t), str(t.datatype) if t.datatype else None)
+
+
+def value_of(t: Any) -> Value | None:
+    return data_value(str(t), str(t.datatype or XSD + "string"), t.language)
+
+
+def table_8(literals: Iterable[Any]) -> Iterator[tuple[Any, str, Any]]:
+    """The triples that table 8 gives the literals of a graph. The recommendation speaks of all
+    literals there are: two that the graph does not have show that some literals differ."""
+    for d in RL_DATATYPES + MORE_DATATYPES:
+        yield rdflib.URIRef(d), TYPE, rdflib.URIRef(RDFS + "Datatype")
+    yield rdflib.Literal("this"), OWL + "differentFrom", rdflib.Literal("that")
+    values = {t: v for t in literals if (v := value_of(t)) is not None}
+    for t, v in values.items():
+        for d in RL_DATATYPES + MORE_DATATYPES:
+            if in_datatype(v, d):
+                yield t, TYPE, rdflib.URIRef(d)
+    for (a, v), (b, w) in itertools.product(values.items(), repeat=2):
+        yield a, OWL + ("sameAs" if v == w else "differentFrom"), b
+
+
 def ntriples(t: set[Triple3]) -> str:
     lines = []
     for s, p, o in sorted(t):
@@ -230,28 +406,45 @@ def ntriples(t: set[Triple3]) -> str:
 ERRORS = "http://www.daml.org/2002/03/agents/agent-ont#"
 
 
-def owlrl_closure(text: str, profile: str) -> tuple[set[Triple3], list[str]]:
-    """owlrl's closure as node IDs: RDF triples only (no literal subjects, IRI predicates),
-    without its error-message triples and, for OWL 2 RL, without the triples of the datatype
-    rules (those that mention a datatype IRI or rdfs:Datatype)."""
+def owlrl_graph(text: str, profile: str) -> tuple[Any, list[str]]:
+    """owlrl's closure without its error-message triples, and the messages. For OWL 2 RL, the
+    triples of table 8 are those of ``table_8`` instead of owlrl's own."""
     g = rdflib.Graph()
     g.parse(data=text, format="nt")
-    semantics = owlrl.RDFS_Semantics if profile == "rdfs" else owlrl.OWLRL_Semantics
+
+    def datatype_rules(semantics: Any) -> None:
+        for s, p, o in table_8({o for o in semantics.graph.objects() if isinstance(o, rdflib.Literal)}):
+            semantics.store_triple((s, rdflib.URIRef(p), o))
+
+    def class_rules(semantics: Any, t: Any, cycle: int) -> None:
+        # owlrl reads the number in every cardinality, also where an individual that is the same as
+        # the literal took its place.
+        if isinstance(t[2], rdflib.Literal) or not str(t[1]).startswith(OWL + "max"):
+            owlrl.OWLRL_Semantics._classes(semantics, t, cycle)
+
+    semantics = owlrl.RDFS_Semantics
+    if profile != "rdfs":
+        rules = {"_one_time_rules_datatypes": datatype_rules, "_classes": class_rules}
+        semantics = type("Table8", (owlrl.OWLRL_Semantics,), rules)
     owlrl.DeductiveClosure(semantics).expand(g)
-    datatypes = {str(d) for d in owlrl.OWLRL.OWL_RL_Datatypes} | {RDFS + "Datatype"}
-    out: set[Triple3] = set()
-    errors: list[str] = []
-    for s, p, o in g:
-        if str(p) == ERRORS + "error":
-            errors.append(str(o))
-            continue
-        if isinstance(s, rdflib.Literal) or not isinstance(p, rdflib.URIRef) or str(o) == ERRORS + "ErrorMessage":
-            continue
-        if profile != "rdfs" and (str(s) in datatypes or str(o) in datatypes):
-            continue
-        obj = o.n3() if isinstance(o, rdflib.Literal) else str(o)
-        out.add((str(s), str(p), obj))
-    return out, errors
+    errors = [str(o) for o in g.objects(None, rdflib.URIRef(ERRORS + "error"))]
+    for node in list(g.subjects(None, rdflib.URIRef(ERRORS + "ErrorMessage"))):
+        g.remove((node, None, None))
+    return g, errors
+
+
+def rdf_triples(g: Any) -> set[Triple3]:
+    """The triples of a closure that are RDF (no literal subjects, IRI predicates) as node IDs."""
+    return {
+        (term(s), term(p), term(o))
+        for s, p, o in g
+        if not isinstance(s, rdflib.Literal) and isinstance(p, rdflib.URIRef)
+    }
+
+
+def owlrl_closure(text: str, profile: str) -> tuple[set[Triple3], list[str]]:
+    g, errors = owlrl_graph(text, profile)
+    return rdf_triples(g), errors
 
 
 def ours(text: str, profile: ontology.Profile) -> ontology.Reasoner:
@@ -316,9 +509,15 @@ def owlrl_inconsistencies(errors: list[str]) -> set[tuple[str, object]]:
     return out
 
 
+def lexical_form(node: str) -> str:
+    """A term as owlrl's messages write it."""
+    return node[1 : node.rindex('"')] if node.startswith('"') else node
+
+
 def our_inconsistencies(found: list[ontology.Inconsistency]) -> set[tuple[str, object]]:
     out: set[tuple[str, object]] = set()
-    for rule, t in found:
+    for rule, terms in found:
+        t = terms if rule in ("eq-diff1", "dt-not-type") else tuple(map(lexical_form, terms))
         if rule == "eq-diff1":
             out.add((rule, frozenset(t)))
         elif rule in ("prp-npa1", "cls-com"):
@@ -349,15 +548,22 @@ def resource_closed(r: ontology.Reasoner) -> bool:
 @unittest.skipIf(owlrl is None, "owlrl is not installed")
 class AgainstOwlrl(unittest.TestCase):
     normalize: bool
+    log_level: int
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.normalize = rdflib.NORMALIZE_LITERALS
         rdflib.NORMALIZE_LITERALS = False
+        # rdflib logs or warns about each ill-typed literal, which are here on purpose.
+        cls.log_level = logging.getLogger("rdflib").level
+        logging.getLogger("rdflib").setLevel(logging.ERROR)
+        cls.enterClassContext(warnings.catch_warnings())
+        warnings.filterwarnings("ignore", message="Parsing weird boolean", category=UserWarning)
 
     @classmethod
     def tearDownClass(cls) -> None:
         rdflib.NORMALIZE_LITERALS = cls.normalize
+        logging.getLogger("rdflib").setLevel(cls.log_level)
 
     def test_rdfs_entailments_equal_owlrl(self) -> None:
         resource = RDFS + "Resource"
@@ -433,6 +639,88 @@ class AgainstOwlrl(unittest.TestCase):
                         violations += len(found)
         self.assertGreater(listed, 500)
         self.assertGreater(violations, 10)
+
+    def test_literals_belong_to_the_datatypes_that_have_their_value(self) -> None:
+        # Every lexical form with every datatype, and for each datatype a class of what has one of
+        # its values, so that RDF triples show the types of the literals.
+        lexicals = ["0", "-0", "1", "+01", "-1", "127", "128", "-129", "65536", "-9223372036854775809", "1.", ".5"]
+        lexicals += ["1e3", "INF", "NaN", "true", "TRUE", "", " 1", "abc", "2024-02-29", "2023-02-29T00:00:00Z"]
+        lexicals += [f"2024-02-29T{x}" for x in ("23:59:59.5", "24:00:00Z", "00:00:00-05:00", "24:00:01Z")]
+        spaces = [d for d in RL_DATATYPES + MORE_DATATYPES if in_datatype(("string", ""), d) is not None]
+        known = [d for d in spaces if d.startswith(XSD) and d != XSD + "date"]
+        nodes = [literal(x, d) for x in lexicals for d in [*known, XSD + "anyURI"]] + ['"1"', '"1"@fr']
+        t = {(f"{EX}s{i}", EX + "p", node) for i, node in enumerate(nodes)}
+        for i, d in enumerate(spaces):
+            t |= {(f"{EX}has{i}", OWL + "onProperty", EX + "p"), (f"{EX}has{i}", OWL + "someValuesFrom", d)}
+
+        def types(triples: Iterable[Triple3]) -> dict[str, set[str]]:
+            out: dict[str, set[str]] = {node: set() for node in nodes}
+            for s, p, o in triples:
+                if p == TYPE and s.startswith(EX + "s") and o.startswith(EX + "has"):
+                    out[nodes[int(s.removeprefix(EX + "s"))]].add(spaces[int(o.removeprefix(EX + "has"))])
+            return out
+
+        g = rdflib.Graph()
+        g.parse(data=ntriples(t), format="nt")
+        values = {term(o): value_of(o) for o in g.objects() if isinstance(o, rdflib.Literal)}
+        r = ours(ntriples(t), "owl-rl")
+        mine = types(r.triples())
+        for node, v in values.items():
+            self.assertEqual(mine[node], {d for d in spaces if v and in_datatype(v, d)}, node)
+        ill = {(node, d) for node, v in values.items() if not v for d in known if node.endswith(f"<{d}>")}
+        self.assertEqual(set(r.inconsistencies()), {ontology.Inconsistency("dt-not-type", x) for x in ill})
+        self.assertGreater(len(ill), 200)
+        datatypes = {s for s, p, o in r.triples() if (p, o) == (TYPE, RDFS + "Datatype")}
+        self.assertEqual(datatypes, {*RL_DATATYPES, *MORE_DATATYPES})
+        # What owlrl does itself: the datatypes, the datatype a literal is written with and its
+        # supertypes, and ill-typed literals. An ill-typed xsd:decimal and an empty time stop it.
+        stop = {x for x in ill if x[1] == XSD + "decimal" or x[0].startswith('""')}
+        for o in list(g.objects()):
+            if term(o) in dict(stop):
+                g.remove((None, None, o))
+        semantics = owlrl.OWLRL_Semantics(g, False, False)
+        semantics.closure()
+        self.assertLessEqual(set(RL_DATATYPES), {str(s) for s in g.subjects(rdflib.URIRef(TYPE), rdflib.RDFS.Datatype)})
+        for node, theirs in types(rdf_triples(g)).items():
+            if values[node]:
+                self.assertLessEqual(theirs, mine[node], node)
+                self.assertTrue(theirs or node.endswith(("#anyURI>", '"', "@fr")), node)
+        message = re.compile(r"Lexical value of the literal '(.*)' does not match its datatype \((.*)\)")
+        found = {m.groups() for e in semantics.error_messages if (m := message.fullmatch(e))}
+        wrong = {(lexical_form(node), d) for node, d in ill - stop}
+        # It accepts white space and capitals, and neither the zeros and special values of
+        # floating-point types nor the end of a day.
+        self.assertEqual({x for x, _ in wrong - found}, {" 1", "TRUE"})
+        self.assertEqual({x for x, _ in found - wrong}, {"0", "-0", "INF", "NaN", "2024-02-29T24:00:00Z"})
+
+    def test_literals_of_one_value_are_the_same_for_every_rule(self) -> None:
+        inconsistent = literals_clash = 0
+        for seed in range(80):
+            t = generate_literals(seed)
+            closure, errors = owlrl_graph(ntriples(t), "owl-rl")
+            r = ours(ntriples(t), "owl-rl")
+            self.assertEqual(set(r.triples()), rdf_triples(closure), seed)
+            same, differ = (set(closure.subject_objects(rdflib.URIRef(OWL + p))) for p in ("sameAs", "differentFrom"))
+            theirs = {m for m in owlrl_inconsistencies(errors) if m[0] != "eq-diff1"}
+            theirs |= {("eq-diff1", frozenset(map(term, pair))) for pair in same & differ}
+            for x, d in closure.subject_objects(rdflib.URIRef(TYPE)):
+                v = value_of(x) if isinstance(x, rdflib.Literal) else None
+                if v and in_datatype(v, str(d)) is False:
+                    theirs.add(("dt-not-type", (term(x), str(d))))
+            for x, d in ILL_TYPED.items():
+                if any(o == x for _, _, o in t):
+                    theirs.add(("dt-not-type", (x, d)))
+            mine = our_inconsistencies(r.inconsistencies())
+            if any(isinstance(a, rdflib.Literal) and isinstance(b, rdflib.Literal) for a, b in same & differ):
+                # Two different literals are the same: what follows for each datatype is not listed.
+                self.assertLessEqual({rule for rule, _ in mine ^ theirs}, {"eq-diff1", "dt-not-type"}, seed)
+                self.assertTrue(mine <= theirs, seed)
+                literals_clash += 1
+            else:
+                self.assertEqual(mine, theirs, seed)
+            inconsistent += bool(mine)
+        self.assertTrue(20 < inconsistent < 75, inconsistent)
+        self.assertGreater(literals_clash, 3)
 
     def fresh_individuals(self, t: set[Triple3], classes: list[str]) -> dict[str, tuple[set[str], bool]]:
         """owlrl's types of a fresh instance of each class, and whether it clashes, from one
@@ -731,7 +1019,7 @@ PREFIX rdfs: <{RDFS}>
 
     def test_incremental_reasoning_equals_fresh_reasoning(self) -> None:
         rnd = random.Random(5)
-        pool = sorted(generate(3, "owl-rl") | generate(4, "owl-rl"))
+        pool = sorted(generate_literals(3) | generate_literals(4))
         for profile in ("rdfs", "owl-rl"):
             current: set[Triple3] = set(rnd.sample(pool, min(30, len(pool))))
             base = rdf.parse(ntriples(current), "ntriples")
@@ -783,9 +1071,7 @@ PREFIX rdfs: <{RDFS}>
         }.items():
             self.assertEqual([r.name for r in owl if r.table == table], rules)
         self.assertEqual(len([n for n in names if not n.startswith("class:")]), 78)
-        self.assertEqual(
-            [r.name for r in owl if not r.covered], ["dt-type1", "dt-type2", "dt-eq", "dt-diff", "dt-not-type"]
-        )
+        self.assertEqual([r.name for r in owl if not r.covered], [])
         rdfs = ontology.rules("rdfs")
         self.assertEqual([r.name for r in rdfs if not r.covered], ["rdfD1", "rdfs1", "axiomatic triples"])
         # The documentation lists every rule with the same coverage.

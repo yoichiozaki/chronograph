@@ -6,7 +6,7 @@
 # ok:      well-formed.
 # ill:     ill-formed, and the W3C's shapes graph for shapes graphs ("SHACL for SHACL", vendored
 #          as tests/data/shacl/core/complex/shacl-shacl-data-shapes.ttl) finds it too.
-# beyond:  rejected for a rule that the W3C's shapes graph does not check.
+# beyond:  rejected for a rule that the W3C's shapes graph does not check, like those of SHACL-SPARQL.
 
 @prefix ok: <http://example.org/well-formed/> .
 @prefix ill: <http://example.org/ill-formed/> .
@@ -16,6 +16,7 @@
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
 
 # Property paths (section 2.3.1).
 
@@ -228,3 +229,272 @@ ill:ignoredProperties-multiple-parameters {
 }
 ill:in-node { ex:S sh:targetNode ex:x ; sh:in "a" . }
 ill:in-maxCount { ex:S sh:targetNode ex:x ; sh:in ( "a" ) , ( "b" ) . }
+
+# SPARQL-based constraints (section 5).
+
+ok:sparql-constraints {
+    ex:S a sh:NodeShape ; sh:targetNode ex:x ; sh:sparql _:one , ex:Two , _:off .
+    _:one sh:select "SELECT * { $this ?p ?value }" ; sh:message "{?value} is one too many"@en , "p" .
+    ex:Two a sh:SPARQLConstraint ; sh:deactivated false ; sh:prefixes ex:voc , _:more ;
+        sh:select "SELECT DISTINCT $this (ex:q AS ?path) { $this v:p/:q ?x FILTER NOT EXISTS { ?x ex:r $this } }" .
+    _:off sh:deactivated true ; sh:select "PREFIX e: <http://e/> SELECT $this { ?x e:p $this }" .
+    ex:voc owl:imports ex:other , ex:voc ;
+        sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+    ex:other owl:imports ex:voc ; sh:declare _:v .
+    _:more sh:declare _:v , [ sh:prefix "" ; sh:namespace "http://example.org/" ] .
+    _:v a sh:PrefixDeclaration ; sh:prefix "v" ; sh:namespace "http://example.org/v#"^^xsd:anyURI .
+    ex:unused sh:declare [ sh:prefix 1 ] .
+}
+ok:PATH-position {
+    ex:S sh:targetNode ex:x ; sh:path ( ex:p [ sh:zeroOrMorePath ex:q ] ) ; sh:sparql [
+        sh:select "SELECT $this ?value { $this $PATH ?value OPTIONAL { ?value $PATH ?PATHS } }" ] .
+}
+beyond:sparql-nodeKind { ex:S sh:targetNode ex:x ; sh:sparql "SELECT $this { $this ?p ?o }" . }
+beyond:SPARQLConstraint-select-count { ex:S sh:targetNode ex:x ; sh:sparql [ sh:message "m" ] . }
+beyond:SPARQLConstraint-select-count-two {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this {}" , "SELECT $this { }" ] .
+}
+beyond:SPARQLConstraint-select-datatype { ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this {}"@en ] . }
+beyond:select-query-valid { ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p }" ] . }
+beyond:select-query-valid-prefix {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ex:p ?o }" ] .
+}
+beyond:select-query-valid-ask { ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "ASK { $this ?p ?o }" ] . }
+beyond:select-query-valid-from {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this FROM <urn:g> { $this ?p ?o }" ] .
+}
+beyond:select-query-this { ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT ?o { $this ?p ?o }" ] . }
+beyond:select-query-this-star { ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT * { ?s ?p ?o }" ] . }
+beyond:SPARQLConstraint-message-datatype {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:message 1 ] .
+}
+beyond:SPARQLConstraint-deactivated-maxCount {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:deactivated true , false ] .
+}
+beyond:SPARQLConstraint-deactivated-datatype {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:deactivated "true" ] .
+}
+beyond:SPARQLConstraint-deactivated-and-ill-formed {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT" ; sh:deactivated true ] .
+}
+beyond:PATH-position-object {
+    ex:S sh:targetNode ex:x ; sh:path ex:p ; sh:sparql [ sh:select "SELECT $this { $this ?p $PATH }" ] .
+}
+beyond:PATH-position-filter {
+    ex:S sh:targetNode ex:x ; sh:path ex:p ;
+        sh:sparql [ sh:select "SELECT $this { $this $PATH ?o FILTER(?o != $PATH) }" ] .
+}
+beyond:PATH-position-step {
+    ex:S sh:targetNode ex:x ; sh:path ex:p ;
+        sh:sparql [ sh:select "SELECT $this { $this $PATH ?o { SELECT $this $PATH { $this ?q ?r } } }" ] .
+}
+beyond:declare-nodeKind {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare "ex" .
+}
+beyond:prefix-count {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare [ sh:namespace "http://example.org/"^^xsd:anyURI ] .
+}
+beyond:prefix-datatype {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare [ sh:prefix "ex"@en ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+}
+beyond:prefix-name {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare [ sh:prefix "e x" ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+}
+beyond:namespace-count {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare [ sh:prefix "ex" ;
+        sh:namespace "http://example.org/"^^xsd:anyURI , "http://example.org/v#"^^xsd:anyURI ] .
+}
+beyond:namespace-datatype {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare [ sh:prefix "ex" ; sh:namespace ex:voc ] .
+}
+beyond:namespace-relative {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc sh:declare [ sh:prefix "ex" ; sh:namespace "v> . #"^^xsd:anyURI ] .
+}
+beyond:prefixes-nodeKind {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes "ex" ] .
+}
+beyond:prefixes-duplicates {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o }" ; sh:prefixes ex:voc ] .
+    ex:voc owl:imports ex:other ; sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+    ex:other sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.org/v#"^^xsd:anyURI ] .
+}
+
+# Pre-binding (appendix A). ex:S breaks no rule but the one of its query.
+
+ok:pre-binding-limitations {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select """SELECT $this ?value ?minus {
+        { SELECT $this ?value { $this ?p ?value } GROUP BY $this ?value HAVING(COUNT(*) > 0) LIMIT 5 }
+        BIND("MINUS VALUES SERVICE" AS ?minus) }""" ] .
+}
+beyond:pre-binding-limitations-minus {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o MINUS { $this ?p 1 } }" ] .
+}
+beyond:pre-binding-limitations-minus-in-exists {
+    ex:S sh:targetNode ex:x ;
+        sh:sparql [ sh:select "SELECT $this { $this ?p ?o FILTER EXISTS { ?o ?q ?r MINUS { ?o ?q 1 } } }" ] .
+}
+beyond:pre-binding-limitations-values {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o VALUES ?o { 1 2 } }" ] .
+}
+beyond:pre-binding-limitations-values-after {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o } VALUES ?o { 1 2 }" ] .
+}
+beyond:pre-binding-limitations-service {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { SERVICE SILENT <urn:s> { $this ?p ?o } }" ] .
+}
+beyond:pre-binding-limitations-bind {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { ?s ?p ?o BIND(?s AS $this) }" ] .
+}
+beyond:pre-binding-limitations-as {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT (?s AS $this) { ?s ?p ?o }" ] .
+}
+beyond:pre-binding-limitations-group-as {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { ?s ?p ?o } GROUP BY (?s AS $this)" ] .
+}
+beyond:pre-binding-limitations-subquery {
+    ex:S sh:targetNode ex:x ;
+        sh:sparql [ sh:select "SELECT $this { $this ?p ?o { SELECT ?o { ?o ?q ?r } } }" ] .
+}
+beyond:pre-binding-limitations-subquery-star {
+    ex:S sh:targetNode ex:x ;
+        sh:sparql [ sh:select "SELECT $this { $this ?p ?o { SELECT * { ?o ?q ?r } } }" ] .
+}
+beyond:pre-binding-limitations-shapesGraph {
+    ex:S sh:targetNode ex:x ;
+        sh:sparql [ sh:select "SELECT $this { GRAPH $shapesGraph { $this ?p ?o } }" ] .
+}
+beyond:pre-binding-limitations-currentShape {
+    ex:S sh:targetNode ex:x ;
+        sh:sparql [ sh:select "SELECT $this { $this ?p ?o FILTER EXISTS { ?o ?p $currentShape } }" ] .
+}
+beyond:pre-binding-deterministic {
+    ex:S sh:targetNode ex:x ; sh:sparql [ sh:select "SELECT $this { $this ?p ?o FILTER(?o < NOW()) }" ] .
+}
+
+# SPARQL-based constraint components (section 6).
+
+ok:components {
+    ex:S a sh:NodeShape ; sh:targetNode ex:x ; ex:min 1 ; ex:text "a" , "b" ; ex:unused 1 .
+    ex:Kind rdfs:subClassOf sh:ConstraintComponent .
+    ex:Ask rdfs:subClassOf sh:SPARQLAskValidator .
+    ex:Range a ex:Kind ; sh:labelTemplate "from {$min}"@en , "to {$max}" ; sh:message "not in range" ;
+        sh:parameter [ sh:path ex:min ; sh:datatype xsd:integer ] ,
+            [ a sh:Parameter ; sh:path ex:max ; sh:optional true ; sh:nodeKind sh:Literal ] ;
+        sh:validator [ a ex:Ask ; sh:ask "ASK { FILTER($value >= $min && ($value <= $max || !bound($max))) }" ] .
+    ex:Text a sh:ConstraintComponent ; sh:parameter [ sh:path ex:text ; sh:optional false ] ;
+        sh:nodeValidator [ a sh:SPARQLSelectValidator ; sh:select "SELECT $this { $this ?p $text }" ] ;
+        sh:propertyValidator [ a sh:SPARQLSelectValidator ; sh:select "SELECT $this { $this $PATH $text }" ] .
+    ex:None a sh:ConstraintComponent ; sh:parameter [ sh:path ex:unused ] ; sh:validator [ a sh:JSValidator ] .
+    sh:ClassConstraintComponent a sh:ConstraintComponent ; sh:validator ex:nothing .
+}
+beyond:ConstraintComponent {
+    ex:S sh:targetNode ex:x ; sh:class ex:C . _:c a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] .
+}
+beyond:Parameter-node {
+    ex:S sh:targetNode ex:x ; sh:class ex:C . ex:K a sh:ConstraintComponent ; sh:parameter "k" .
+}
+beyond:Parameter-predicate-count {
+    ex:S sh:targetNode ex:x ; sh:class ex:C . ex:K a sh:ConstraintComponent ; sh:parameter [ sh:datatype xsd:string ] .
+}
+beyond:Parameter-predicate-count-two {
+    ex:S sh:targetNode ex:x ; sh:class ex:C . ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k , ex:l ] .
+}
+beyond:Parameter {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path [ sh:inversePath ex:k ] ] .
+}
+beyond:parameter-name-VARNAME {
+    ex:S sh:targetNode ex:x ; sh:class ex:C . ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:max-length ] .
+}
+beyond:parameter-name-not-in {
+    ex:S sh:targetNode ex:x ; sh:class ex:C . ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:value ] .
+}
+beyond:parameter-name-unique {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] , [ sh:path <http://example.org/v#k> ] .
+}
+beyond:optional-datatype {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] , [ sh:path ex:l ; sh:optional "true" ] .
+}
+beyond:optional-maxCount {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] , [ sh:path ex:l ; sh:optional true , false ] .
+}
+beyond:ConstraintComponent-parameter {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ; sh:optional true ] .
+}
+beyond:Parameter-conformance {
+    ex:S a sh:NodeShape ; sh:targetNode ex:x ; ex:k "a" .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ; sh:datatype xsd:string ; sh:minLength 2 ] .
+}
+beyond:Parameter-conformance-optional {
+    ex:S a sh:NodeShape ; sh:targetNode ex:x ; ex:k 1 ; ex:l ex:a .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ,
+        [ sh:path ex:l ; sh:optional true ; sh:class ex:Language ] .
+}
+beyond:Parameter-multiple-values {
+    ex:S a sh:NodeShape ; sh:targetNode ex:x ; ex:k 1 , 2 .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] , [ sh:path ex:l ; sh:optional true ] .
+}
+beyond:labelTemplate-datatype {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ; sh:labelTemplate 1 .
+}
+beyond:nodeValidator-class {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:nodeValidator [ a sh:SPARQLAskValidator ; sh:ask "ASK { $this ?p $k }" ] .
+}
+beyond:propertyValidator-class {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:propertyValidator [ sh:select "SELECT $this { $this $PATH $k }" ] .
+}
+beyond:SPARQLSelectValidator-select-count {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ; sh:nodeValidator [ a sh:SPARQLSelectValidator ] .
+}
+beyond:SPARQLSelectValidator-PATH-position {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:propertyValidator [ a sh:SPARQLSelectValidator ; sh:select "SELECT $this { $this ?p $PATH }" ] .
+}
+beyond:validator-class {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:validator [ a sh:SPARQLSelectValidator ; sh:select "SELECT $this { $this ?p $k }" ] .
+}
+beyond:ask-count {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK {}" , "ASK { }" ] .
+}
+beyond:ask-datatype {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:validator [ a sh:SPARQLAskValidator ; sh:ask ex:query ] .
+}
+beyond:ask-sparql {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:validator [ a sh:SPARQLAskValidator ; sh:ask "SELECT $this { $this ?p $k }" ] .
+}
+beyond:pre-binding-limitations-value {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK { $this ?p ?o BIND(?o AS ?value) }" ] .
+}
+beyond:pre-binding-limitations-parameter {
+    ex:S sh:targetNode ex:x ; sh:class ex:C .
+    ex:K a sh:ConstraintComponent ; sh:parameter [ sh:path ex:k ] ;
+        sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK { { SELECT $this ?value { $this ?p ?value } } }" ] .
+}

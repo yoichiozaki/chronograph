@@ -738,7 +738,7 @@ fresh build's and are not exposed.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
-  SHACL Core validation of the data graph (the default graph, a named graph or a union of
+  SHACL validation of the data graph (the default graph, a named graph or a union of
   graphs), or of everything that an `ontology.Reasoner` given as `data` entails, with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
   `focus_node_count`, `report()` and `changes(other)`
@@ -746,9 +746,10 @@ fresh build's and are not exposed.
   above. The results
   always equal a fresh validation of the version. An update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
-  the shapes' paths over the target version. Conservative rebuilds with a reason when a commit
-  removes a triple whose predicate the shapes read (any triple if a shape is closed); dynamic
-  maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
+  the shapes' paths and the patterns of their [SPARQL queries](shacl.md#incremental-validation) over
+  the target version. Conservative rebuilds with a reason when a commit removes a triple whose
+  predicate the shapes read (any triple if a shape is closed or a query reads every predicate);
+  dynamic maintains every change. Either way an update rebuilds with a reason when `rdfs:subClassOf`
   changes alter the subclasses of a class the shapes use, or when its work exceeds its
   [work budget](#work-budgets). For a [reasoner's
   entailments](shacl.md#validating-what-an-ontology-entails) the results equal a validation of the
@@ -1309,7 +1310,7 @@ overrides are not asked.
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |
 | [RDFC-1.0](rdf.md#canonicalization) canonicalization past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
-| Ill-formed or recursive [SHACL](shacl.md) shapes graph, invalid `sh:pattern` or regular expression | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
+| Ill-formed [SHACL](shacl.md) shapes graph (a [recursion through a negation](shacl.md#recursive-shapes) and queries that cannot be used included), a validation that one of its queries ends with `?failure`, invalid `sh:pattern` or regular expression | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Malformed or invalid [SPARQL](sparql.md) query or update request | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | SPARQL evaluation above `max_solutions` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Approximate PageRank that needs more than 2³² pushes | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |

@@ -98,7 +98,8 @@ fn _shacl_shapes(
     Ok(PyShapes { inner })
 }
 
-/// `(focus_node, path, value, source_shape, constraint_component, severity, messages)`.
+/// `(focus_node, path, value, source_shape, constraint_component, severity, messages,
+/// source_constraint)`.
 type ResultTuple = (
     String,
     Option<String>,
@@ -107,6 +108,7 @@ type ResultTuple = (
     String,
     String,
     Vec<String>,
+    Option<String>,
 );
 
 /// `(version_id, added, removed)`.
@@ -129,6 +131,7 @@ fn result_tuple(r: &ValidationResult) -> ResultTuple {
         r.constraint_component().to_string(),
         r.severity().to_string(),
         r.messages().iter().map(|m| m.to_string()).collect(),
+        r.source_constraint().map(str::to_string),
     )
 }
 
