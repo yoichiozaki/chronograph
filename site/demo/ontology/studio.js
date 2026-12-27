@@ -717,7 +717,7 @@ export class Studio {
 
   // ------------------------------------------------------------ the alignment
 
-  /** The correspondences a version holds, a row for every axiom, with all values that the graph gives for
+  /** The correspondences a `version` holds, a row for every axiom, with all values that the graph gives for
    * its `confidence`, `matcher` and `provenance`. The rows of the standing query say what the edge of an
    * axiom holds: one annotation, of literals. An IRI, a second value, a second annotation or a reifier
    * with a name are triples, which are read beside it. */
@@ -727,7 +727,7 @@ export class Studio {
     const held = new Map();
     for (const values of rows) {
       const { source, target, kind, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
-      const row = { source, target, kind };
+      const row = { source, target, kind, version };
       for (const name of SAID) row[name] = said[name] === null ? [] : [said[name]];
       held.set(tripleTerm(source, axiom(row), target), row);
     }
@@ -754,6 +754,14 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return about.map(([, , property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
   }
 
+  /** All that a version says about the triple of a parallel edge: whether it holds, and the statements of its
+   * reifiers, `[reifier, property, value]`. SPARQL reads the annotation that the edge holds like the others. */
+  said(version, [u, v], key) {
+    const ask = (text) => this.query("sparql", version, text).rows;
+    const [[holds]] = ask(`ASK { ${[u, key, v].map((id) => exactText(id, true)).join(" ")} }`);
+    return [holds, ask(`SELECT ?r ?p ?o { ?r <${REIFIES}> ${tripleTerm(u, key, v)} ; ?p ?o } ORDER BY ?r ?p ?o`)];
+  }
+
   /** Precision, recall and F1 of a version's alignment against the reference. */
   evaluate(version) {
     const found = this.alignmentOf(version).map(correspondence);
@@ -764,7 +772,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return this.referenceKeys.has(keyOf(c));
   }
 
-  /** The correspondences that the aligner proposes, those that the version holds (`held` is their row of
+  /** The correspondences that the aligner proposes, those that the `version` holds (`held` is their row of
    * `alignmentOf`, else null) and those that only the reference has (`missed`). A row says what the version
    * says about the correspondence, or if it does not hold it, what the aligner says. */
   candidateTable(version) {
@@ -774,7 +782,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     const rows = new Map();
     for (const c of [...proposed, ...held.values(), ...missed]) {
       const key = keyOf(c);
-      if (!rows.has(key)) rows.set(key, { missed: false, ...c, ...held.get(key), held: held.get(key) ?? null, reference: this.inReference(c) });
+      if (!rows.has(key)) rows.set(key, { missed: false, ...c, ...held.get(key), version, held: held.get(key) ?? null, reference: this.inReference(c) });
     }
     return [...rows.values()];
   }
@@ -822,15 +830,15 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return `${this.name(c.source, version)} = ${this.name(c.target, version)}${c.kind === "property" ? " (as properties)" : ""}`;
   }
 
-  /** Whoever decides on a row of `candidateTable` has seen what a version says about the correspondence, and
-   * the decision is a commit on the head of `branch`. If the head says something else, somebody has
-   * decided in the meantime: an error, so that nobody undoes that unseen. */
+  /** Whoever decides on a row has seen a version, and the decision is a commit on the head of `branch`. It takes
+   * away what is said about the correspondence, also what has no column in a table. So if the head says
+   * anything else about it than that version, somebody has been there in the meantime: an error, so that
+   * nobody undoes that unseen. */
   decidable(c, branch) {
-    if (c.held === undefined) return;
-    const rec = this.head(branch);
-    const now = this.alignmentOf(rec.version).find((r) => keyOf(r) === keyOf(c)) ?? null;
-    if (formatValue(now) === formatValue(c.held)) return;
-    throw new Error(`${branch} has changed ${this.title(c, rec.version)} since the version on display: look at its head ${rec.version} and decide there`);
+    if (c.version === undefined) return;
+    const { version } = this.head(branch);
+    const [seen, now] = [c.version, version].map((v) => formatValue(this.said(v, [c.source, c.target], axiom(c))));
+    if (seen !== now) throw new Error(`${branch} has changed ${this.title(c, version)} since the version on display: look at its head ${version} and decide there`);
   }
 
   /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */

@@ -2677,7 +2677,7 @@ order.
        to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
        on top of each other), and showing the whole graph after every node (the user's own view would be
        gone).
-108. **A page has one place for each fact, and says what that place says (0.5, second and third review
+108. **A page has one place for each fact, and says what that place says (0.5, second to fourth review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between
      the ways that lead to one version, and between a sentence and the report that it describes.
@@ -2719,7 +2719,10 @@ order.
        what the row said. The method that writes compares, not the page, and writes nothing if the head says
        something else. Rejected: merging again without a word when a branch has moved (whoever has read the
        choices once would not read them again); refusing every action while an older version is on display
-       (what has not changed since can be decided there).
+       (what has not changed since can be decided there). A row says three things about a correspondence, and
+       a rejection takes away all that is said. So a decision compares everything that the two versions say
+       about the axiom, as SPARQL reads it, whether the page shows it or not (#624). Rejected: comparing only
+       what would go (whoever decides would not learn that somebody has made a claim about the axiom since).
      - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
        matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
        matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so

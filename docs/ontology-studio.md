@@ -30,10 +30,11 @@ engine when you open it.
 | History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
-selected branch and then show the new version. What somebody decides on is what they saw. So if the
-head says something else by then, about a correspondence that is accepted or rejected in an older
-version or about a conflict, or if a repair was computed for another version, nothing is written, and the
-page says where to look. Version IDs (`1:25`) count every snapshot of the lineage, including
+selected branch and then show the new version. What somebody decides on is what they saw. So nothing is
+written, and the page says where to look, if a branch has moved on since its conflict was found, if a
+repair was computed for another version, or if a correspondence is accepted or rejected in an older version
+and the head says anything else about it. Annotations that have no column in the table count as well,
+because a rejection takes them along. Version IDs (`1:25`) count every snapshot of the lineage, including
 the scratch versions a repair creates, so they are not consecutive.
 
 ## The data

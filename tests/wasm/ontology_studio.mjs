@@ -844,11 +844,48 @@ check("a repair and a decision about a correspondence are ones about a version, 
   assert.deepEqual([first, second].map((c) => row(own.head().version, c).held), [null, null]);
   // Accepting one that the version on display lacks and the head has would overwrite what the head says.
   const lacking = own.head().version;
-  own.accept(second, "main", "dora", 0.6);
-  refused(own, () => own.accept(row(lacking, second), "main", "erin"), /has changed/);
+  own.accept(row(lacking, second), "main", "dora", 0.6);
+  for (const old of [row(lacking, second), second]) refused(own, () => own.accept(old, "main", "erin"), /has changed/);
   assert.equal(own.computeRepair(own.head().version).removed.length, 2);
   own.applyRepair(own.computeRepair(own.head().version));
   assert.equal(own.head().reasoner.unsatisfiable, 0);
+});
+
+check("a decision is one about all that is said about a correspondence, also what no column shows", () => {
+  const own = new Studio(cg, bundle).run();
+  const shown = own.head().version;
+  const row = (version) => own.candidateTable(version).find((r) => r.source === TB && r.kind === "class");
+  const [axiom, about] = [`<${TB}> owl:equivalentClass <${REGISTRY_TB}>`, `?r rdf:reifies <<( <${TB}> owl:equivalentClass <${REGISTRY_TB}> )>>`];
+  const said = (branch) => statements(own, own.head(branch).version, TB, EQUIVALENT_CLASS, REGISTRY_TB);
+  const columns = ({ confidence, matcher, provenance }) => [confidence, matcher, provenance];
+  // None of these changes the three columns, and a decision would take most of them away.
+  const changes = [
+    ["an annotation", `INSERT DATA { ${axiom} {| attr:reviewReason "retained" |} }`],
+    ["a statement of the annotation", `INSERT { ?r attr:note "checked"@en } WHERE { ${about} }`],
+    ["another value", `INSERT { ?r attr:source <urn:report> } WHERE { ${about} }`],
+    ["a reifier with a name", `INSERT DATA { ${axiom} ~ <urn:claim> {| attr:note "mine" |} }`],
+    ["a statement about the annotation", `INSERT { << ?r attr:provenance ?who >> attr:note "by hand" } WHERE { ${about} ; attr:provenance ?who }`],
+  ];
+  for (const [branch, text] of changes) {
+    own.branch(branch, shown);
+    const { version } = own.update("sparql", branch, PREFIXES + text);
+    assert.deepEqual(columns(row(version)), columns(row(shown)), branch);
+    const before = said(branch);
+    for (const decide of [() => own.reject(row(shown), branch), () => own.accept(row(shown), branch, "erin")]) refused(own, decide, /has changed .* since the version on display/);
+    assert.deepEqual(said(branch), before, branch);
+    assert.equal(row(own.reject(row(version), branch).version).held, null, `${branch}: whoever has seen it can decide`);
+  }
+  // The annotation of an axiom that is not there counts, too: whoever accepts the axiom takes the place of its author.
+  own.branch("bare", shown);
+  const bare = own.update("sparql", "bare", `${PREFIXES}DELETE { ${axiom} . ?r ?p ?o } WHERE { ${about} ; ?p ?o }`).version;
+  const signed = own.update("sparql", "bare", `${PREFIXES}INSERT DATA { [] rdf:reifies <<( ${axiom} )>> ; attr:provenance "dora" }`).version;
+  assert.deepEqual([bare, signed].map((version) => row(version).held), [null, null]);
+  refused(own, () => own.accept(row(bare), "bare", "erin"), /has changed/);
+  assert.deepEqual(row(own.accept(row(signed), "bare", "erin").version).held.provenance, ["erin"]);
+  // What has come and gone again since, and what is about something else, is in nobody's way.
+  own.undo(own.update("sparql", "main", PREFIXES + changes[0][1]).version);
+  own.update("sparql", "main", `${PREFIXES}INSERT DATA { <${TB}> attr:note "elsewhere" }`);
+  assert.equal(row(own.reject(row(shown)).version).held, null);
 });
 
 check("whoever accepts what is there already keeps what else is said about it", () => {
