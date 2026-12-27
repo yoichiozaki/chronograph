@@ -3067,6 +3067,10 @@ order.
        on one processor, and longer than a second on a CI machine. Now they go on for up to 10 seconds, the
        time they wait for a lock, as long as there is something of that name. Where nothing is there, the
        caller may not create it, and says so after a second as before.
+     - **What is in the way has the name that it is said to have (#691).** The names around a new ref are
+       looked at one directory after the other. Another writer could replace the directory `a` by `A` in
+       between, and the refused writer was told of a ref that had never existed. What is found is
+       looked for once more under its name, and if it is not there, the look starts again.
      - **A lock left behind stops the names around it.** `a.lock` keeps `a/b` from being created
        until somebody deletes it, which the error asks for. Rejected: ignoring it once there are
        other refs below `a` (one more rule, for a lock that can hardly come into being then), and
