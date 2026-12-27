@@ -2,12 +2,13 @@
 """Benchmark of the conversions: Arrow tables against Python tuples, and rdflib graphs against text.
 
 Every case is one task with several ways to do it. The data is made before anything is timed. First
-each way runs once, untimed, and all must give the same: snapshots with one content digest, tables
-with equal columns or graphs of rdflib with equal triples, as many as there were; another result
-aborts the run. Then ``--reps`` repetitions of each are timed with ``time.perf_counter_ns``, in an order
-that changes from one repetition to the next, with the garbage collector off inside the timed calls.
-``results.json``, with the rows or triples of every case, and ``summary.md`` are written under
-``build/bench/<run-id>/``.
+each way runs once, untimed, and all must give the same, as many rows or triples as there were:
+snapshots with one content digest, Arrow tables that are equal, the names, types and order of their
+columns included, or graphs of rdflib with one content digest, which leaves out only the labels of
+blank nodes. Another result aborts the run. Then ``--reps`` repetitions of each are timed with
+``time.perf_counter_ns``, in an order that changes from one repetition to the next, with the garbage
+collector off inside the timed calls. ``results.json``, with the rows or triples of every case, and
+``summary.md`` are written under ``build/bench/<run-id>/``.
 
 Install ``pyarrow`` (for the tables) and ``rdflib`` next to the wheel to be measured. ``--only`` makes no
 data and calls no function that the chosen ways do not need, so an older wheel can lack the others:
@@ -103,6 +104,7 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
     if not edges or not chosen & (TABLES_IN | TABLES_OUT):
         return
     import chronograph as cg
+    import pyarrow as pa
 
     whole = edge_table(edges)
     plain = whole.select(["source", "target", "weight"])
@@ -133,25 +135,23 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
         yield Case(name, table.num_rows, picked(ways, chosen), imported)
         del tuples, ways
 
-    def table_of(edges: Sequence[tuple[Any, ...]], names: Sequence[str]) -> Any:
-        import pyarrow as pa
+    def table_of(edges: Sequence[tuple[Any, ...]], schema: Any) -> Any:
+        columns = [[e[i] for e in edges] for i in range(3)]
+        columns += [[e[3][name] for e in edges] for name in schema.names[3:]]
+        return pa.table(columns, schema=schema)
 
-        columns = {name: [e[i] for e in edges] for i, name in enumerate(["source", "target", "weight"])}
-        columns.update((name, [e[3][name] for e in edges]) for name in names)
-        return pa.table(columns)
-
-    def exported(table: Any) -> tuple[int, object]:
-        names = [name for name in ["source", "target", "weight", *attributes] if name in table.column_names]
-        return table.num_rows, [table[name].to_pylist() for name in names]
-
-    outputs = (("edges out", plain, []), ("edges out, 3 attributes", whole, attributes))
+    outputs = (("edges out", plain, []), ("edges out, 3 attributes", whole, sorted(attributes)))
     for name, table, names in outputs if chosen & TABLES_OUT else ():
         snapshot = cg.from_edges(rows(table))
+        # What `to_arrow` promises: unsigned weights, and the attributes sorted by name.
+        fields = [("source", pa.string()), ("target", pa.string()), ("weight", pa.uint64())]
+        schema = pa.schema([*fields, *((name, table.schema.field(name).type) for name in names)])
         ways = {
             TO_ARROW: lambda s=snapshot: cg.to_arrow(s).edges,
-            TO_ROWS: lambda s=snapshot, n=names: table_of(s.edges(data=bool(n)), n),
+            TO_ROWS: lambda s=snapshot, d=bool(names), schema=schema: table_of(s.edges(data=d), schema),
         }
-        yield Case(name, table.num_rows, picked(ways, chosen), exported)
+        # Tables are equal if their schemas and all values are.
+        yield Case(name, table.num_rows, picked(ways, chosen), lambda table: (table.num_rows, table))
         del snapshot, ways
 
 

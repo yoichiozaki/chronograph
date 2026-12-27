@@ -3515,7 +3515,8 @@ once with three more columns (one of three strings, an integer and a float), whi
 attributes. *The rows of the table* are tuples of what `to_pylist()` gives for each column, made
 within the measured time; *a list of tuples* exists before. The triples are an rdflib `Graph` of
 200,000 random ones, a tenth of them with blank nodes. Before anything is timed, all ways of a task
-must give the same content digest or the same columns. Medians and ranges of 5 repetitions in
+must give the same content digest or equal Arrow tables, with the same names, types and order of the
+columns. Medians and ranges of 5 repetitions in
 changing order, in one process on the performance cores, with the garbage collector off inside the
 timed calls. Windows 11, Intel Core i7-12700K, CPython 3.13.2, PyArrow 26.0.1, rdflib 7.6.0,
 2026-12-27; other builds took about three quarters of the processor time, so the times are
@@ -3541,6 +3542,10 @@ indicative. The raw output is under the ignored `build/bench/`.
 | triples out | `rdf.to_rdflib(snapshot)` | 1,822 (1,692–1,920) |  |
 |  | rdflib parsing `rdf.serialize(snapshot)` | 3,714 (3,512–3,913) | 2.0× |
 
+- The tables of the rows of `edges()` were measured without a schema, so PyArrow inferred `int64` for the
+  weights, and the attributes came in another order than from `to_arrow`. The script now gives them the
+  schema of `to_arrow`. That takes no longer: 666 ms against 650 ms, and with three attributes 2,202 ms
+  against 2,200 ms (medians of 9 repetitions in turns, on a busier machine than for the table).
 - A table saves the objects of its rows and their conversion. What is left is the graph itself, which
   all ways build alike: the more of it there is per row, the smaller the difference.
 - The attributes of a batch are now set with one lookup per edge ([decision 94](decisions.md)), for

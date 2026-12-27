@@ -2134,7 +2134,9 @@ order.
       report of nothing (#577): settings that measure nothing are refused before the run, misspelled parts among
       them, and an earlier report stays until everything that was asked for has been measured. The benchmark of
       the cancellation accepted timeouts that the library refuses, and reported that every call was in time.
-      A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
+      What a benchmark calls equal is equal as its own library sees it, Arrow tables with their schema (#583): the
+      two ways to export edges were compared after a conversion to lists, which hid other types and another
+      order. A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
       was called relative, although it is divided by max(1, |optimum|), and was above the published bound.
     - **The API reference is read from the sources and compared with the installed package**, names, kinds and
       defaults of all parameters. So the site needs no build of the extension, and a construct that the

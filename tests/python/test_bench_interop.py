@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -90,6 +91,46 @@ class InteropBenchmark(unittest.TestCase):
                 expected = {name: {rows} for name in ("from_arrow", "from_edges", "to_arrow")}
                 self.assertEqual(sizes, {**expected, "from_rdflib": {triples}, "to_rdflib": {triples}})
                 self.assertEqual(set(report["versions"]), {"chronograph-vg", "pyarrow", "rdflib"})
+
+    def test_tables_that_are_called_equal_are_equal(self) -> None:
+        import pyarrow as pa
+
+        script = benchmark()
+        for case in script.edge_cases(8, script.TABLES_OUT):
+            made = [way() for way in case.ways.values()]
+            table = made[0]
+            self.assertEqual((len(made), table.num_rows), (2, 8))
+            self.assertTrue(table.equals(made[1], check_metadata=True), made[1].schema)
+            weights = table.schema.get_field_index("weight")
+            for change, other in {
+                "another type": table.set_column(weights, "weight", table["weight"].cast(pa.int64())),
+                "another order of the columns": table.select(table.column_names[::-1]),
+                "a column more": table.append_column("more", pa.array(range(8))),
+                "a column less": table.drop_columns(table.column_names[-1]),
+                "another name": table.rename_columns([*table.column_names[:-1], "other"]),
+                "another order of the rows": table.take(pa.array([1, 0, *range(2, 8)])),
+                "another value": table.set_column(weights, "weight", pa.array([0] * 8, pa.uint64())),
+            }.items():
+                with self.subTest(case.name, change=change):
+                    changed = script.Case(
+                        case.name, 8, {"one": lambda t=table: t, "two": lambda t=other: t}, case.result
+                    )
+                    with self.assertRaisesRegex(SystemExit, f"^{case.name}: two and one give different results$"):
+                        script.measure(changed, 1)
+
+    def test_runs_of_the_same_second_have_directories_of_their_own(self) -> None:
+        script = benchmark()
+        now = mock.Mock(now=mock.Mock(return_value=datetime.datetime(2026, 12, 27, 0, 0, 58)))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(script, "ROOT", Path(directory)),
+            mock.patch.object(script._dt, "datetime", now),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            for _ in range(2):
+                self.assertEqual(script.main(["--edges", "1", "--triples", "0", "--reps", "1"]), 0)
+            runs = [path.parent.name for path in Path(directory).glob("build/bench/*/results.json")]
+        self.assertEqual(sorted(runs), ["interop-20261227-000058", "interop-20261227-000058-2"])
 
     def test_a_run_needs_only_what_the_chosen_ways_use(self) -> None:
         # Like the wheels of older commits, which had none of these functions.
