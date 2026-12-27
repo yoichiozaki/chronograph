@@ -344,6 +344,18 @@ test("a sample stands for the strata that it has events of", () => {
   assert.match(words(claims.sampleText({ ...partial, by_kind: whole.by_kind })), /which are the rarest ones\.$/);
 });
 
+test("a year stands where it is among the simulated ones, however many there are", () => {
+  const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile }, { years: 10_000 }));
+  assert.deepEqual(places, [["half", "lose"], ["one in 10", "loses"], ["one in 100", "loses"]].map(([part, lose]) => `At most ${part} of the 10,000 simulated years ${lose} more.`));
+  assert.equal(claims.yearText({ percentile: 0.99 }, { years: 1 }), "It is the only year that was simulated.");
+  // `replay.simulated` of --replay-years 20: 9 years lose more than the typical one, none more than the worst.
+  const simulated = { years: 20, events_per_year: 4.45, mean: [1677.3, 905.9], percentiles: [[0.1, 0, 0], [0.5, 480, 0], [0.99, 3994, 2013]] };
+  const average = "events arrive at the annual rates (4.5 a year). The average year loses 1,677 pallet-days, 906 with the plan, an estimate of the expected annual loss (1,877 and 1,007).";
+  assert.equal(claims.yearsText(simulated, [1877, 1007]), `20 simulated years: ${average} Half of the years lose at most 480; the worst ones raise the average.`);
+  assert.equal(claims.yearsText({ ...simulated, mean: [480, 480] }, [500, 500]).split(". ").at(-1), "Half of the years lose at most 480.");
+  assert.equal(claims.yearsText({ ...simulated, years: 1 }, [1877, 1007]), `1 simulated year: ${average}`);
+});
+
 test("the goods are those of events that are among the worst of all or of their hazard", () => {
   const text = (count, worst, each) => claims.goodsText(count, { top_events: worst, replay_per_kind: each });
   assert.equal(text(63, 40, 15), "the goods were computed for 63 events only: those with a loss among the 40 worst of all and the 15 worst of each hazard, by the demand that is unserved on the day");
@@ -418,6 +430,12 @@ if (process.argv[2]) {
     const place = (row, among) => among.indexOf(row);
     const chosen = ranked.filter((row) => place(row, ranked) < worst || place(row, ranked.filter((r) => r[column.kind] === row[column.kind])) < each);
     assert.deepEqual(sorted(chosen.map((row) => String(row[column.id]))), sorted(Object.keys(real.replay.events)));
+  });
+
+  test("the shown years are where the page says among the simulated ones", () => {
+    const { years, percentiles } = real.replay.simulated;
+    for (const y of real.replay.years) assert.equal(y.added_up[0], percentiles.find(([q]) => q === y.percentile)[1], y.id);
+    assert.match(claims.yearText(real.replay.years.at(-1), { years }), /^At most one in 100 of the [\d,]+ simulated years loses more\.$|only year/);
   });
 
   test("what the page says about the plan is what the report proves", () => {

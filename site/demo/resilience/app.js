@@ -30,6 +30,8 @@ import * as T from "./timeline.js";
       : Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
   const pct = (x, d = 1) => (x == null ? "–" : `${(x * 100).toFixed(d)}%`);
   const signed = (x, d = 0) => `${x > 0 ? "+" : x < 0 ? "−" : "±"}${fmt(Math.abs(x), d)}`;
+  /** The relative change of a value: ±0% if there was nothing that could change. */
+  const change = (before, after) => `${signed(before ? ((after - before) / before) * 100 : 0)}%`;
   const rad = (deg) => (deg * Math.PI) / 180;
   const laneKey = (u, v) => (u <= v ? `${u}|${v}` : `${v}|${u}`);
 
@@ -803,10 +805,9 @@ import * as T from "./timeline.js";
     const timeline = year ? timelineOf(`year ${year.id}`, () => T.yearTimeline(D, year.id)) : eventTimeline(e.id);
     const chip = (s) => `<button type="button" data-scenario="${s.id}" aria-pressed="${s === chosen}">${esc(s.name)}</button>`;
     const [lost, lostAfter] = year ? year.lost : [e.lost, e.lostAfter];
-    const rare = year ? 1 / (1 - year.percentile) : 0;
     const costly = timeline.strikes.flatMap((s) => s.events).filter((x) => x.lost > 0).length;
     const intro = year
-      ? `${fmt(year.events.length)} events on the days they strike, ${fmt(costly)} of which cost deliveries. ${rare <= 2 ? "Half of the simulated years lose more, half less." : `One simulated year in ${fmt(rare)} loses more.`}`
+      ? `${T.plural(year.events.length, "event")} on the days they strike, ${fmt(costly)} of which cost deliveries. ${claims.yearText(year, D.replay.simulated)}`
       : `The worst ${KIND_LABEL[e.kind].toLowerCase()} of ${fmt(D.risk.kinds[e.kind])} simulated ones.`;
     panel.innerHTML = `
       <div class="box">
@@ -856,7 +857,7 @@ import * as T from "./timeline.js";
     }
     out += `<text x="${W / 2}" y="${H + B - 2}" text-anchor="middle">pallet-days lost in a year (bin edges) — number of simulated years</text></svg>`;
     return `<div class="box"><h3>How bad is a year?</h3>
-      <p class="muted small">${fmt(Y.years)} simulated years: events arrive at the annual rates (${fmt(Y.events_per_year, 1)} a year). The average year loses ${fmt(Y.mean[0])} pallet-days, ${fmt(Y.mean[1])} with the plan, close to the expected annual loss (${fmt(D.annual.before.eal)} and ${fmt(D.annual.after.eal)}); most years lose far less, because a few catastrophes make up most of the average.</p>
+      <p class="muted small">${claims.yearsText(Y, [D.annual.before.eal, D.annual.after.eal])}</p>
       ${out}<p class="legend-inline small"><span style="color:var(--accent)">■</span> today's network · <span style="color:var(--add)">■</span> with the plan</p></div>`;
   }
 
@@ -941,6 +942,7 @@ import * as T from "./timeline.js";
     const W = 440, H = 190, L = 50, B = 34, T = 8, R = 10;
     const pts = series.map((s) => s.curve.map(([x, rate]) => [1 / rate, x]).reverse());
     const all = pts.flat();
+    if (!all.length) return `<p class="small">No event of the sample costs a delivery.</p>`;
     const tmin = Math.min(...all.map((p) => p[0])), tmax = Math.max(...all.map((p) => p[0]));
     const ymax = Math.max(...all.map((p) => p[1])), ymin = Math.max(1, Math.min(...all.map((p) => p[1])));
     const lt0 = Math.floor(Math.log10(tmin)), lt1 = Math.ceil(Math.log10(tmax));
@@ -953,6 +955,7 @@ import * as T from "./timeline.js";
     for (let e = ly0; e <= ly1; e++) out += `<text x="${L - 4}" y="${sy(10 ** e) + 3}" text-anchor="end">${fmt(10 ** e)}</text>`;
     out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">return period in years (log scale) — lost pallet-days of one event (log scale)</text>`;
     pts.forEach((p, j) => {
+      if (!p.length) return;
       let d = `M${sx(p[0][0])},${sy(p[0][1])}`;
       for (let i = 1; i < p.length; i++) d += ` H${sx(p[i][0])} V${sy(p[i][1])}`;
       out += `<path class="line ${series[j].cls || ""}" d="${d}"><title>${esc(series[j].name)}</title></path>`;
@@ -987,9 +990,8 @@ import * as T from "./timeline.js";
     });
     const spanRows = B.by_step.map((v, k) => ({ label: `days ${days[k]}–${days[k + 1]}`, before: v, after: F.by_step[k] })).filter((r) => r.before > 0 || r.after > 0);
     const periods = Object.keys(B.return_levels).map(Number);
-    const maxSampled = Math.max(...B.curve.map((p) => p[0]));
+    const maxSampled = Math.max(0, ...B.curve.map((p) => p[0]));
     const rateRows = [...A.rates].sort((a, b) => KINDS.indexOf(a.kind) - KINDS.indexOf(b.kind) || REGIONS.indexOf(a.region) - REGIONS.indexOf(b.region) || a.area.localeCompare(b.area));
-    const reduction = (F.eal - B.eal) / B.eal;
     panel.innerHTML = `
       <div class="box">
         <h2>What does a year of hazards cost?</h2>
@@ -998,7 +1000,7 @@ import * as T from "./timeline.js";
           Estimated on a stratified sample, independent of the one that the planner used, of ${claims.sampleText(smp)}</p>
         <div class="stats">
           ${stat(`${fmt(B.eal)} ± ${fmt(B.eal_se)}`, "EAL now", "pallet-days per year ± standard error")}
-          ${stat(`${fmt(F.eal)} ± ${fmt(F.eal_se)}`, "EAL with the plan", `${signed(reduction * 100, 0)}%`)}
+          ${stat(`${fmt(F.eal)} ± ${fmt(F.eal_se)}`, "EAL with the plan", change(B.eal, F.eal))}
           ${stat(fmt(B.loss_events_per_year, 1), "events per year with a loss", `of ${fmt(smp.events_per_year, 1)} modelled`)}
           ${stat(`${fmt(B.return_levels["100"])} → ${fmt(F.return_levels["100"])}`, "100-year loss", "pallet-days, one event")}
         </div>
@@ -1376,7 +1378,7 @@ import * as T from "./timeline.js";
         <p class="small">¥${fmt(P.spent)}B of ¥${fmt(P.budget)}B: ${names(P.portfolio)}</p>
         <div class="stats">
           ${stat(`${fmt(P.baseline.eal)} → ${fmt(P.eal_after)}`, "EAL, planning sample", "pallet-days/year")}
-          ${stat(`${fmt(A.before.eal)} → ${fmt(A.after.eal)}`, "EAL, independent sample", signed(((A.after.eal - A.before.eal) / A.before.eal) * 100, 0) + "%")}
+          ${stat(`${fmt(A.before.eal)} → ${fmt(A.after.eal)}`, "EAL, independent sample", change(A.before.eal, A.after.eal))}
           ${stat(`${fmt(before.expected_unserved)} → ${fmt(after.expected_unserved)}`, "expected unserved", "per event, on the day")}
           ${stat(`${fmt(P.lost_before)} → ${fmt(P.lost_after)}`, "lost pallet-days", "per event, until repaired")}
           ${stat(`${fmt(before.p99_unserved)} → ${fmt(after.p99_unserved)}`, "99th percentile")}

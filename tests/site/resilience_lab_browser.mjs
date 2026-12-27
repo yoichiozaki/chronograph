@@ -306,6 +306,18 @@ await browserChecks(page, async (t) => {
   const whole = /in every stratum, so rare places and strong earthquakes are represented/;
   const part = /Only 28 of the strata have any: they stand for 63\.4% of the events that the generator draws\. .* the sample has no flood\./;
   check("a sample that leaves strata out is not said to stand for all of them", samples.map((x) => [whole.test(x), part.test(x)].join()).join(" ") === "true,false false,true false,true true,false", JSON.stringify(samples));
+  // A sample in which no event costs anything, or none with the plan, and a single simulated year.
+  const quiet = [];
+  for (const sides of [["after"], ["before", "after"]]) {
+    await given(`({ annual, replay }) => { for (const side of ${JSON.stringify(sides)}) Object.assign(annual[side], { eal: 0, eal_se: 0, curve: [] }); replay.simulated.years = 1; }`);
+    await press("#tab-annual");
+    quiet.push(await evaluate(`({ curves: document.querySelectorAll("#panel path.line").length, text: document.getElementById("panel").textContent })`));
+  }
+  check("a sample without losses has no curve", quiet.map((x) => x.curves).join() === "1,0" && quiet[0].text.includes("−100%") && quiet[1].text.includes("±0%") && quiet[1].text.includes("No event of the sample costs a delivery."), JSON.stringify(quiet).slice(0, 900));
+  await press("#tab-replay");
+  await press(`[data-scenario="disaster"]`);
+  const alone = (await text("#panel")).replace(/\s+/g, " ");
+  check("a single year is not compared with others", alone.includes("It is the only year that was simulated.") && alone.includes("1 simulated year: ") && !/simulated years lose|Half of the years/.test(alone), alone.slice(0, 900));
 
   // One of something is not called several.
   const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);
