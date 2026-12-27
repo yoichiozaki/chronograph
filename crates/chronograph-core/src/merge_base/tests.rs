@@ -662,21 +662,22 @@ enum Habit {
     InTurn,
     /// Both at the same time: neither merge contains the other one.
     Crossed,
-    /// `main` merges `dev`, and both merge a third branch.
-    Shared,
 }
 
-/// Two branches after `n` rounds, with a commit each since then.
-fn rounds(habit: Habit, n: i64) -> [Snapshot; 2] {
+/// Two branches after `n` rounds, with a commit each since then. At the end of every round both merge
+/// `shared` other branches, which have a commit each, too.
+fn rounds(habit: Habit, shared: usize, n: i64) -> [Snapshot; 2] {
     let commit = |on: &Snapshot, node: &str, i: i64| {
         let mut w = on.branch();
         w.set_node_attr(node, "k", i).unwrap();
         w.commit("commit")
     };
     let mut g = Graph::directed();
-    g.add_nodes(["main", "dev", "fixes"]).unwrap();
+    g.add_nodes(["main", "dev", "x", "y"]).unwrap();
     let root = g.commit("root");
-    let (mut main, mut dev, mut fixes) = (root.clone(), root.clone(), root);
+    let (mut main, mut dev) = (root.clone(), root.clone());
+    let mut others: Vec<_> = ["x", "y"].map(|node| (node, root.clone())).into();
+    others.truncate(shared);
     for i in 1..=n {
         main = commit(&main, "main", i);
         dev = commit(&dev, "dev", i);
@@ -685,15 +686,12 @@ fn rounds(habit: Habit, n: i64) -> [Snapshot; 2] {
             Habit::OneWay => {}
             Habit::InTurn => dev = merge(&dev, &merged, "main into dev").unwrap(),
             Habit::Crossed => dev = merge(&dev, &main, "main into dev").unwrap(),
-            Habit::Shared => {
-                fixes = commit(&fixes, "fixes", i);
-                dev = merge(&dev, &fixes, "fixes into dev").unwrap();
-            }
         }
-        main = match habit {
-            Habit::Shared => merge(&merged, &fixes, "fixes into main").unwrap(),
-            _ => merged,
-        };
+        main = merged;
+        for (node, other) in &mut others {
+            *other = commit(other, node, i);
+            [main, dev] = [main, dev].map(|v| merge(&v, other, "another branch").unwrap());
+        }
     }
     [commit(&main, "main", -1), commit(&dev, "dev", -1)]
 }
@@ -718,28 +716,31 @@ fn a_merge_takes_the_same_work_after_any_number_of_merges() {
         assert_eq!(values, [Some(Value::Int(-1)), Some(Value::Int(-1))]);
         work
     };
-    for habit in [Habit::OneWay, Habit::InTurn, Habit::Crossed, Habit::Shared] {
-        let [few, many] = [40, 400].map(|n| work(rounds(habit, n)));
-        assert!(few == many && few < 100, "{habit:?}: {few}, {many}");
+    let habits = [Habit::OneWay, Habit::InTurn, Habit::Crossed];
+    for (habit, shared) in habits.into_iter().flat_map(|h| [0, 1, 2].map(|n| (h, n))) {
+        let case = format!("{habit:?}, {shared} other branches");
+        let [few, many] = [40, 400].map(|n| work(rounds(habit, shared, n)));
+        assert!(few == many && few < 200, "{case}: {few}, {many}");
         // The same from a repository, whichever branch is loaded first. The merges are made again
         // there, which takes the same work for each.
         let loads = [15, 30].map(|n| {
             let dir = TempDir::new();
             let repo = Repository::init(dir.0.join("repo")).unwrap();
-            let ids = rounds(habit, n).map(|v| repo.store(&v).unwrap());
+            let ids = rounds(habit, shared, n).map(|v| repo.store(&v).unwrap());
             [0, 1].map(|first| {
                 let repo = Repository::open(repo.path()).unwrap();
                 taken();
                 repo.load(ids[first]).unwrap();
                 let loaded = ids.map(|id| repo.load(id).unwrap());
                 let load = taken();
-                assert!(work(loaded) < few + 5, "{habit:?}: {few}");
+                let after = work(loaded);
+                assert!(after < few + 5, "{case}: {few}, {after}");
                 load
             })
         });
         let [short, long] = loads;
         let linear = short.iter().zip(&long).all(|(a, b)| 2 * b < 5 * a);
-        assert!(linear, "{habit:?}: {short:?}, {long:?}");
+        assert!(linear, "{case}: {short:?}, {long:?}");
     }
 }
 
