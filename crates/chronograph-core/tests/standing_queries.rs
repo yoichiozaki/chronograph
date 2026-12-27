@@ -58,9 +58,17 @@ struct QueryGen {
     names: usize,
 }
 
+/// A name that only quotes allow, of a form that a planner might make up for itself.
+fn odd_name(i: usize) -> String {
+    format!("`\0{i}`")
+}
+
 impl QueryGen {
     fn fresh(&mut self, prefix: &str) -> String {
         self.names += 1;
+        if self.rng.chance(8) {
+            return odd_name(self.names);
+        }
         format!("{prefix}{}", self.names)
     }
 
@@ -188,7 +196,7 @@ impl QueryGen {
             };
         }
         let rng = &mut self.rng;
-        let choice = rng.below(12);
+        let choice = rng.below(14);
         match (choice, n, m, r) {
             (0, Some(n), ..) => format!("{n}.k > {}", rng.below(3)),
             (1, Some(n), ..) => format!("{n}.k = {}", rng.below(3)),
@@ -203,6 +211,13 @@ impl QueryGen {
             // Raises for a zero (or a string) k: errors must match a fresh evaluation.
             (10, Some(n), ..) if rng.chance(30) => format!("10 / {n}.k > 2"),
             (11, Some(n), ..) => format!("size(labels({n})) > 0"),
+            // The first items may decide before the comparison gets to the node.
+            (12, Some(n), Some(m), _) => {
+                let op = rng.pick(&["<", "<=", ">", ">="]);
+                let list = rng.pick(&["[1, ?]", "[?]", "[0, ?]", "[1, null, ?]"]);
+                format!("{n}.k {op} {}", list.replace('?', &m))
+            }
+            (13, Some(n), ..) => format!("{} < {n}.k", rng.pick(&["[]", "[0]", "[1, 2]"])),
             _ => "true".to_string(),
         }
     }
@@ -343,7 +358,9 @@ impl QueryGen {
             } else {
                 self.rel_var()
             };
-            let name = hidden.filter(|v| !columns.contains(v));
+            let odd = width.is_none() && self.rng.chance(15);
+            let name = if odd { Some(odd_name(i)) } else { hidden };
+            let name = name.filter(|v| !columns.contains(v));
             columns.push(name.unwrap_or_else(|| format!("c{i}")));
         }
         let body: Vec<String> = items
@@ -661,7 +678,7 @@ fn edit() -> impl Strategy<Value = Edit> {
         5 => (0u8..7, 0u8..7, 1u8..5).prop_map(|(a, b, w)| Edit::AddEdge(a, b, w)),
         3 => (0u8..7, 0u8..7).prop_map(|(a, b)| Edit::RemoveEdge(a, b)),
         1 => (0u8..7, 0u8..7, 1u8..5).prop_map(|(a, b, w)| Edit::SetWeight(a, b, w)),
-        2 => (0u8..7, -1i8..5).prop_map(|(a, k)| Edit::SetAttr(a, k)),
+        2 => (0u8..7, -1i8..8).prop_map(|(a, k)| Edit::SetAttr(a, k)),
         1 => (0u8..7).prop_map(Edit::RemoveAttr),
         1 => (0u8..7, 0u8..4).prop_map(|(a, l)| Edit::SetLabel(a, l)),
         1 => (0u8..7, 0u8..7, 0u8..3).prop_map(|(a, b, t)| Edit::SetType(a, b, t)),
@@ -685,7 +702,10 @@ fn apply(g: &mut Graph, e: &Edit) {
             // A float, a string (type errors in arithmetic) and integers (0: division by zero).
             -1 => g.set_node_attr(&node(*a), "k", 2.5),
             4 => g.set_node_attr(&node(*a), "k", "s"),
-            k => g.set_node_attr(&node(*a), "k", i64::from(*k)),
+            // Lists, one with something that nothing is ordered with.
+            6 => g.set_node_attr(&node(*a), "k", vec![Value::Int(0)]),
+            7 => g.set_node_attr(&node(*a), "k", vec![Value::Int(2), Value::Null]),
+            k => g.set_node_attr(&node(*a), "k", i64::from(*k % 5)),
         },
         Edit::RemoveAttr(a) => g.remove_node_attr(&node(*a), "k"),
         Edit::SetLabel(a, l) => match l {
@@ -1502,6 +1522,70 @@ fn a_column_does_not_hide_a_variable_from_an_aggregate() {
     let fresh = query(&base, text, &no_params()).unwrap_err();
     let built = StandingQuery::build(&base, text, &no_params()).unwrap_err();
     assert!(same_error(&fresh, &built), "{built}");
+}
+
+/// In quotes, a name can have any characters, so there is none that the engine could take for
+/// something of its own: whatever a variable or a column is called, it means the same.
+#[test]
+fn a_name_in_quotes_can_be_anything() {
+    let mut g = Graph::directed();
+    for (id, v) in [("a", 1), ("b", 1), ("c", 2), ("e", 5)] {
+        g.add_node_with_attrs(id, [("v", Value::from(v))]).unwrap();
+    }
+    g.add_edges([("a", "b", 1), ("b", "c", 1), ("a", "c", 1)])
+        .unwrap();
+    let base = g.commit("");
+    g.add_node_with_attrs("d", [("v", Value::from(2))]).unwrap();
+    g.add_edge("d", "a", 1).unwrap();
+    g.remove_node("e").unwrap();
+    let next = g.commit("");
+    for text in [
+        "MATCH (n) RETURN n.v AS ?, count(*) AS c ORDER BY ? LIMIT 1",
+        "MATCH (n) RETURN n.v AS ?, count(*) AS c ORDER BY ? DESC LIMIT 1",
+        "MATCH (n) WITH n RETURN n.v AS ?, count(*) AS c, sum(n.v) AS s ORDER BY -count(*), ? LIMIT 2",
+        "MATCH (n) RETURN count(n) + sum(n.v) AS c, n.v AS ? ORDER BY sum(n.v) - ? DESC, c SKIP 1",
+        "MATCH (n) WITH n.v AS ? RETURN ?, count(*) AS c, sum(?) AS s ORDER BY s DESC, ?",
+        "MATCH (?)-[r]->(m) RETURN ?.v AS v, count(*) + sum(?.v) AS c, count(m) AS k ORDER BY c, v",
+        "MATCH (n)-[?]->() RETURN n, count(*) AS c, count(?) AS k, collect(?) AS all ORDER BY k, n",
+        "MATCH (n) UNWIND [n.v, 3, null] AS ? RETURN count(*) AS c, count(?) AS k, max(?) AS m",
+        "MATCH (n) WITH n.v AS v, count(*) AS ? ORDER BY ? DESC, v LIMIT 2 RETURN v, ? AS k",
+        "MATCH (n) WITH n.v AS v, count(*) AS ? WHERE ? > 1 RETURN v, count(*) AS c, sum(?) AS s",
+        "MATCH (n) RETURN n.v AS v, count(*) AS c, [? IN [1, 2] | ? + 1] AS l ORDER BY count(*), v",
+        "MATCH (n) RETURN DISTINCT n.v AS ? ORDER BY ? DESC",
+        "MATCH (n) RETURN n.v AS ? UNION MATCH ()-->(m) RETURN m.v AS ?",
+    ] {
+        let ask = |name: &str, policy| {
+            let sq = standing(&base, &text.replace('?', name), policy);
+            assert!(sq.is_maintained(), "{name:?}: {text}");
+            assert_fresh(&sq);
+            let moved = sq.at(&next).unwrap();
+            assert_fresh(&moved);
+            let changes = sq.changes(&moved).unwrap();
+            (
+                rows(&sq),
+                moved.mode(),
+                rows(&moved),
+                changes.added,
+                changes.removed,
+            )
+        };
+        for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+            let plain = ask("plain", policy);
+            assert!(!plain.0.is_empty(), "{text}");
+            for name in [
+                "`\0`",
+                "`\x000`",
+                "`\x001`",
+                "`\x002`",
+                "`#0`",
+                "`count(*)`",
+                "`sum(n.v)`",
+                "``",
+            ] {
+                assert_eq!(ask(name, policy), plain, "{name:?}: {text}");
+            }
+        }
+    }
 }
 
 /// The standing matcher recurses once per step of the patterns, so longer ones are evaluated like

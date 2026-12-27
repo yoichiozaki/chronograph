@@ -426,6 +426,10 @@ class Conflict:
     * ``"attributes_in_use"``: the change removes :attr:`node` (or :attr:`edge`), but the
       workspace has attributes on it, listed in :attr:`keys`, that the change does not remove:
       one side changed the element while the other deleted it.
+
+    Where a merge has no starting value, because the versions that it starts from
+    (``merge_bases``) have changed the element in different ways, :attr:`base` is a value that
+    neither side has: the last one that they had in common, if there is one.
     """
 
     kind: Literal[

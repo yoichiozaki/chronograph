@@ -141,9 +141,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
-  others with reasons; a reference interpreter on map models checks random statements.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
   `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
   others with reasons; a scenario that expects an error passes only with that error, in the phase
   the TCK names. A reference interpreter on map models checks random statements.
@@ -195,8 +192,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `snapshot` contains: itself, an ancestor, or a commit in the history of a version merged into it
   or into one of its ancestors, recursively. It applies the inverse of the commit's own changes,
   `diff(commit, parent)`, with the three-way rule, as for an ancestor; finding the commit visits
-  each contained version newer than it once. `rebase` and `amend` replay merge commits with their
-  records. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
+  each contained version newer than it once. `rebase` and `amend` keep the records of merge
+  commits. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
   accepts. A property test on random histories with merges checks `revert` against
   `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
   cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
@@ -350,6 +347,17 @@ Versioned knowledge graphs, live queries and exact optimization
   is another one than in 0.4**, and 0.4 cannot read such merges: update every program that shares a
   repository. All other commits keep their IDs, and merges that 0.4 stored load as the ordinary
   commits they were. Rust: `CommitInfo` is `#[non_exhaustive]`.
+- **A merge starts from what was merged before** ([semantics](docs/semantics.md#changes-and-merges);
+  [decision 101](docs/decisions.md); [#462](https://github.com/yoichiozaki/chronograph/issues/462)).
+  Merging a branch again started from the common ancestor in the tree of parents: what `ours` had
+  undone since came back, and a change that one side alone had made since was a conflict. Now the
+  base is the version that both sides contain, merged versions included. Where branches have merged
+  each other there are several, and every node, weight and attribute has a base of its own. Versions
+  without a merge in between merge as before. New are `merge_changes(ours, theirs)`, which shows what
+  a merge changes before it is made, and `merge_bases(a, b)` (Python, Rust and WebAssembly).
+  `common_ancestor` and `diff_since_common_ancestor` follow the parents, as they did. `rebase` leaves
+  out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
+  make merges again instead of replaying their changes.
 - **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
   `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
   early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
@@ -584,10 +592,20 @@ Versioned knowledge graphs, live queries and exact optimization
   object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
   of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
   name the public class, and `ontology.SKOS` is exported (#350).
+- **Python: pickles that nobody can read.** `pickle.dumps` of an index, a `CommitInfo`, a server or a
+  transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
+  `TypeError` with every protocol now (#504). `copy.copy` and `copy.deepcopy` take a `CommitInfo`,
+  which is immutable and its own copy (#524).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
   `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
+- **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
+  A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
+  and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
+- **Python: exceptions of your own mappings.** What `items()` of a mapping of node labels or weights
+  raises comes through, where the functions of the algorithm library said that the argument is no
+  mapping. A `center` with another number of items than two is a `TypeError`, as documented (#523).
 - **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
   `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
   vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of
@@ -599,6 +617,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
   because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
   a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
+- **Python: options of another type.** `from_networkx(g, weight=123)` gave every edge the weight 1,
+  `attributes="false"` copied the attributes, and `to_networkx(s, weight=123)` made edge attributes that
+  no graph takes back. A `weight` that is no `str` or `None`, `attributes` that are no `bool` and a
+  `node_id` that cannot be called are a `TypeError` now, also for an empty graph (#510).
+- **Python: a wrong `message`** of `from_edges` and `from_networkx` is a `TypeError` before anything is
+  read. It was one after the last edge, when the generator was used up (#508).
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
   `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
   by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).

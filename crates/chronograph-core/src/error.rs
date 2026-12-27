@@ -200,9 +200,9 @@ pub enum Error {
     },
     /// A resource limit of a computation was exceeded: the facts or work a
     /// [`crate::datalog::Datalog`] evaluation may spend, the work limit of RDFC-1.0
-    /// canonicalization ([`crate::rdf`]) on a dataset built to make it exponential, or the
-    /// commits that one transfer between repositories copies. The message
-    /// names the limit and the reason.
+    /// canonicalization ([`crate::rdf`]) on a dataset built to make it exponential, the commits
+    /// that one transfer between repositories copies, or the versions that a merge compares for one
+    /// element ([`crate::merge()`]). The message names the limit and the reason.
     LimitExceeded(String),
     /// An RDF document (see [`crate::rdf`]) is malformed.
     RdfSyntax {

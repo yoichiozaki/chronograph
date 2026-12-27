@@ -212,7 +212,7 @@ assert cg.diff_by_content(relabeled, base).is_empty                       # the 
 the same graph kind, even across lineages: it sorts their node IDs and merges the sorted node,
 edge and attribute lists, in `O(n log n + m)` plus the size of the attributes it compares.
 
-## Merging: `merge`, `apply_diff`, `diff_since_common_ancestor`
+## Merging: `merge`, `merge_changes`, `merge_bases`, `apply_diff`
 
 ```python
 left = base.branch()
@@ -234,7 +234,20 @@ except cg.MergeConflictError as exc:
 picked = base.branch()
 picked.apply_diff(cg.diff(base, fast))          # cherry-pick the new link
 assert picked.commit("picked").weight("Tokyo", "Fukuoka") == 6
+
+right.add_edge("Kyoto", "Fukuoka", 3)           # the branch goes on, and is merged again
+further = right.commit("extension to Fukuoka")
+changes = cg.merge_changes(merged, further)     # what the merge would change
+assert changes.added_edges == [("Kyoto", "Fukuoka", 3)] and len(changes) == 1
+assert cg.diff(merged, cg.merge(merged, further)) == changes
+assert cg.merge_bases(merged, further) == [further.parent_id]     # merged before
+assert cg.common_ancestor(merged, further) == base.version_id     # knows parents only
 ```
+
+A merge starts from the version that both sides contain, merges included: `merge_bases` names it, or
+several where branches have merged each other. `merge_changes` returns the change set of a merge
+without making it, conflicts included ([semantics](semantics.md#changes-and-merges)).
+`diff_since_common_ancestor(ours, theirs)` is the diff from the `common_ancestor` to `theirs`.
 
 `Conflict.kind` is `"edge"` (both sides changed the edge differently: `base`, `ours`, `theirs`
 weights, `None` = absent), `"node_in_use"` (the change removes `node` but other `edges` still use
@@ -326,10 +339,10 @@ with_kobe = cg.merge(closure, kobe, "merge the hotfix")
 assert not cg.revert(with_kobe, kobe.version_id).has_node("Kobe")                 # came in by merge
 ```
 
-`rebase(snapshot, onto)` replays commits on another base; a commit that does not apply raises
-`ReplayConflictError` with its `version_id` and `conflicts`. `revert(snapshot, version_id,
-message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it (the
-merge commit records the version it merged, also in a
+`rebase(snapshot, onto)` replays the commits that `onto` does not contain on top of it; one that
+does not apply raises `ReplayConflictError` with its `version_id` and `conflicts`.
+`revert(snapshot, version_id, message="revert")` undoes a commit of `snapshot`'s history or one that
+a merge brought into it (the merge commit records the version it merged, also in a
 [repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
 ([corrections](semantics.md#corrections-rebase-amend-and-revert)).
 
@@ -679,8 +692,9 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
 - **Columns.** The arguments name the columns that hold the ends of an edge, its weight and its key,
   and the ID of a node; every other column is an attribute. IDs and keys are strings, weights
   integers. The columns `weight` and `key` may be missing, and `weight=None` or `key=None` makes them
-  attributes. With `multigraph=True` every row is a parallel edge, with an automatic key where
-  `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
+  attributes. The index of a pandas data frame is a column if it has a name, as after
+  `df.groupby(["source", "target"]).sum()`. With `multigraph=True` every row is a parallel edge, with
+  an automatic key where `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
 - **Types.** Booleans, integers, floats, strings, lists, structs, maps with string keys and
   dictionary-encoded columns become attributes, and a null means that the attribute is not set
   ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
@@ -688,6 +702,7 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
   with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
 - **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
   'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
+  What is wrong with an argument is noticed first, when a record batch reader still has all of its rows.
 - **Memory.** No cell becomes a Python object: the columns are copied as they are, and the import runs
   with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so the rows of
   a `RecordBatchReader` or of a DuckDB query are never in memory all at once. The

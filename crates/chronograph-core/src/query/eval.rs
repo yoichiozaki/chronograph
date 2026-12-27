@@ -18,8 +18,22 @@ use crate::cancel::{Ticker, poll_by};
 use crate::error::Result;
 use std::cmp::Ordering;
 
-/// The rows of a group, where aggregates are allowed.
-pub(crate) type Group<'r> = Option<&'r [&'r Row]>;
+/// The rows that aggregates go through.
+pub(crate) struct Members<'r> {
+    pub(crate) rows: &'r [&'r Row],
+    /// The values of some of the aggregate calls, which do not need the rows then. A call is known
+    /// by its place in the statement: a name for it could be that of a column or a variable.
+    pub(crate) known: &'r [(&'r Expr, V)],
+}
+
+impl<'r> Members<'r> {
+    pub(crate) fn of(rows: &'r [&'r Row]) -> Self {
+        Members { rows, known: &[] }
+    }
+}
+
+/// The group of rows, where aggregates are allowed.
+pub(crate) type Group<'r> = Option<&'r Members<'r>>;
 
 /// Evaluation context of one statement on one graph view.
 pub(crate) struct Cx<'a, G> {
@@ -262,12 +276,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::Chain(..) | Expr::Compare(..) => self.operators(e, scope, group),
             Expr::IsNull(x, negated) => self.is_null(x, *negated, scope, group),
             Expr::HasLabels(x, wanted) => self.has_labels(x, wanted, scope, group),
-            Expr::Call {
-                name,
-                distinct,
-                star,
-                args,
-            } => self.call(name, *distinct, *star, args, scope, group),
+            Expr::Call { .. } => self.call(e, scope, group),
             Expr::Case { .. } => self.case(e, scope, group),
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
@@ -474,20 +483,22 @@ impl<'a, G: GraphView> Cx<'a, G> {
         }
     }
 
+    /// A call (`e` is one).
     #[inline(never)]
-    fn call(
-        &self,
-        name: &str,
-        distinct: bool,
-        star: bool,
-        args: &[Expr],
-        scope: &Scope<'_>,
-        group: Group<'_>,
-    ) -> Result<V> {
+    fn call(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } = e
+        else {
+            unreachable!("called for calls")
+        };
         if is_aggregate(name) {
-            return self.aggregate(name, distinct, star, args, scope, group);
+            return self.aggregate(e, scope, group);
         }
-        if star || distinct {
+        if *star || *distinct {
             return Err(err(format!("{name}() does not take * or DISTINCT")));
         }
         let mut values = Vec::with_capacity(args.len());
@@ -907,22 +918,26 @@ impl<'a, G: GraphView> Cx<'a, G> {
         })
     }
 
-    /// An aggregate over the rows of `group`.
+    /// An aggregate (`e` is a call of one) over the rows of `group`.
     #[inline(never)]
-    fn aggregate(
-        &self,
-        name: &str,
-        distinct: bool,
-        star: bool,
-        args: &[Expr],
-        scope: &Scope<'_>,
-        group: Group<'_>,
-    ) -> Result<V> {
+    fn aggregate(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let Expr::Call {
+            name,
+            distinct,
+            star,
+            args,
+        } = e
+        else {
+            unreachable!("called for calls")
+        };
         let ticker = Ticker::new();
-        let Some(rows) = group else {
+        let Some(Members { rows, known }) = group else {
             return Err(misplaced_aggregate(name));
         };
-        if star {
+        if let Some((_, value)) = known.iter().find(|(call, _)| std::ptr::eq(*call, e)) {
+            return Ok(value.clone());
+        }
+        if *star {
             if name != "count" || !args.is_empty() {
                 return Err(err("only count(*) takes *"));
             }
@@ -935,7 +950,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             )));
         }
         let mut values = Vec::with_capacity(rows.len());
-        for row in rows {
+        for row in *rows {
             ticker.tick();
             // The rows before the projection, without its columns: one of the same name does not
             // hide a variable here, as it does in the rest of an ORDER BY.
@@ -949,7 +964,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 values.push(v);
             }
         }
-        self.aggregated(name, distinct, values)
+        self.aggregated(name, *distinct, values)
     }
 
     /// The aggregate `name` of `values`, none of which is null.

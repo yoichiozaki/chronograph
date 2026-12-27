@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import operator
 import os
 import pathlib
 import re
@@ -359,9 +360,11 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
     :class:`~chronograph.InvalidValueError` for a snapshot that is not RDF (see
     :func:`serialize`), for named graphs without ``dataset=True``, and for what rdflib cannot
     hold: strings with a base direction, triple terms, which the annotations of triples (the
-    attributes of their edges) need, and an ``xsd:token`` or ``xsd:normalizedString`` with white
-    space that it would replace."""
+    attributes of their edges) need, an ``xsd:token`` or ``xsd:normalizedString`` with white space
+    that it would replace, and a graph with the name that it gives to the default graph,
+    ``urn:x-rdflib:default``."""
     _interop._require_snapshot(snapshot)
+    dataset = _interop._switch("dataset", dataset)
     try:
         import rdflib
     except ImportError as exc:
@@ -384,7 +387,12 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
     graph = rdflib.Dataset() if dataset else rdflib.Graph()
     graphs: dict[int | None, rdflib.Graph] = {None: graph}
     if isinstance(graph, rdflib.Dataset):
-        graphs = {None: _default_graph(graph), **{name: graph.graph(terms[name]) for name in names}}
+        default = _default_graph(graph)
+        if any(terms[name] == default.identifier for name in names):
+            raise InvalidValueError(
+                f"rdflib cannot hold the named graph {default.identifier!r}: that is what it calls the default graph"
+            )
+        graphs = {None: default, **{name: graph.graph(terms[name]) for name in names}}
     graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in quads)
     return graph
 
@@ -460,18 +468,20 @@ def blank(label: str) -> str:
 
 
 def _integer_text(value: int) -> str:
-    """The decimal digits of an ``int`` of any size (also of a subclass with its own ``str``)."""
-    if value.bit_length() <= 2048:
-        return int.__repr__(value)
+    """The decimal digits of an ``int`` of any size, or of the number that an instance of a subclass
+    stores, whatever methods the subclass has."""
+    number = operator.index(value)
+    if number.bit_length() <= 2048:
+        return str(number)
     # Halves of the digits, then halves of those, down to groups of 600 of them.
-    parts = [abs(int(value))]
+    parts = [abs(number)]
     bases = [10**600]
     while bases[-1] <= parts[0]:
         bases.append(bases[-1] ** 2)
     for base in reversed(bases):
         parts = [half for part in parts for half in divmod(part, base)]
-    digits = "".join(int.__repr__(part).rjust(600, "0") for part in parts).lstrip("0")
-    return "-" + digits if value < 0 else digits
+    digits = "".join(str(part).rjust(600, "0") for part in parts).lstrip("0")
+    return "-" + digits if number < 0 else digits
 
 
 def _integer(text: str) -> int:
@@ -513,6 +523,7 @@ def literal(
     elif isinstance(value, float):
         lexical, datatype = _rdf_double(value), XSD + "double"
     elif isinstance(value, decimal.Decimal):
+        value = decimal.Decimal(value)  # what an instance of a subclass stores
         if not value.is_finite():
             raise InvalidValueError(f"xsd:decimal has no value {value}")
         lexical, datatype = format(value, "f"), XSD + "decimal"

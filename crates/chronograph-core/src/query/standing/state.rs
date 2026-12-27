@@ -14,9 +14,9 @@
 //!   aggregates; `DISTINCT` groups by every item), each with its members (key ↦ row of
 //!   bindings) and the state of its counted aggregates. `count(*)`, `count(x)` and `sum(x)` of
 //!   integers are maintained through counts; a changed group's row is evaluated like the query
-//!   evaluates it, on its first member's row, with those aggregates substituted and every other
-//!   aggregate (`min`, `max`, `avg`, `collect`, `DISTINCT`, `sum` of floats) computed from the
-//!   members, in key order.
+//!   evaluates it, on its first member's row, with the values of those aggregates given and every
+//!   other aggregate (`min`, `max`, `avg`, `collect`, `DISTINCT`, `sum` of floats) computed from
+//!   the members, in key order.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,9 +24,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::analysis::has_aggregate;
-use super::super::eval::{Cx, Scope};
+use super::super::eval::{Cx, Members, Scope};
 use super::super::exec::{ProjectOp, Row};
-use super::super::syntax::{BinOp, Expr};
+use super::super::syntax::Expr;
 use super::super::value::{Key, Slots, V, cmp_total, err, truth};
 
 use super::keys::{MatchKey, Order, OutKey, Values};
@@ -121,89 +121,6 @@ pub(crate) struct Ctx<'p> {
     /// Whether every item aggregates: one group, which exists even without matches.
     pub(crate) global: bool,
     pub(crate) order: Arc<Order>,
-}
-
-/// The names of the values substituted for counted aggregates (they cannot collide with a
-/// variable: names starting with NUL are not maintained).
-fn alias(k: usize) -> String {
-    format!("\0{k}")
-}
-
-/// `e` with the aggregate calls listed in `subs` (by address) replaced by their aliases.
-fn substitute(e: &Expr, subs: &[(*const Expr, String)]) -> Expr {
-    if let Some((_, name)) = subs.iter().find(|(p, _)| std::ptr::eq(*p, e)) {
-        return Expr::Var(name.clone());
-    }
-    let s = |x: &Expr| Box::new(substitute(x, subs));
-    let opt = |x: &Option<Box<Expr>>| x.as_ref().map(|x| s(x));
-    let operands = |xs: &[(BinOp, Expr)]| -> Vec<(BinOp, Expr)> {
-        xs.iter()
-            .map(|(op, x)| (*op, substitute(x, subs)))
-            .collect()
-    };
-    match e {
-        Expr::Lit(_) | Expr::Null | Expr::Param(_) | Expr::Var(_) | Expr::Exists(_) => e.clone(),
-        Expr::Prop(x, key) => Expr::Prop(s(x), key.clone()),
-        Expr::Index(a, b) => Expr::Index(s(a), s(b)),
-        Expr::Slice(x, a, b) => Expr::Slice(s(x), opt(a), opt(b)),
-        Expr::List(xs) => Expr::List(xs.iter().map(|x| substitute(x, subs)).collect()),
-        Expr::Map(xs) => Expr::Map(
-            xs.iter()
-                .map(|(k, x)| (k.clone(), substitute(x, subs)))
-                .collect(),
-        ),
-        Expr::Neg(x) => Expr::Neg(s(x)),
-        Expr::Not(x) => Expr::Not(s(x)),
-        Expr::Chain(first, rest) => Expr::Chain(s(first), operands(rest)),
-        Expr::Compare(first, rest) => Expr::Compare(s(first), operands(rest)),
-        Expr::IsNull(x, negated) => Expr::IsNull(s(x), *negated),
-        Expr::HasLabels(x, labels) => Expr::HasLabels(s(x), labels.clone()),
-        Expr::Call {
-            name,
-            distinct,
-            star,
-            args,
-        } => Expr::Call {
-            name: name.clone(),
-            distinct: *distinct,
-            star: *star,
-            args: args.iter().map(|a| substitute(a, subs)).collect(),
-        },
-        Expr::Case {
-            operand,
-            whens,
-            default,
-        } => Expr::Case {
-            operand: opt(operand),
-            whens: whens
-                .iter()
-                .map(|(w, t)| (substitute(w, subs), substitute(t, subs)))
-                .collect(),
-            default: opt(default),
-        },
-        Expr::ListComp {
-            var,
-            list,
-            filter,
-            map,
-        } => Expr::ListComp {
-            var: var.clone(),
-            list: s(list),
-            filter: opt(filter),
-            map: opt(map),
-        },
-        Expr::Quantified {
-            kind,
-            var,
-            list,
-            pred,
-        } => Expr::Quantified {
-            kind: *kind,
-            var: var.clone(),
-            list: s(list),
-            pred: s(pred),
-        },
-    }
 }
 
 impl Ctx<'_> {
@@ -329,48 +246,37 @@ impl Ctx<'_> {
         };
         let at = first.map_or_else(nothing, |(k, _)| k.clone());
         let members = group.members.len();
-        let mut aliases: HashMap<String, V> = HashMap::new();
-        let mut subs: Vec<(*const Expr, String)> = Vec::new();
-        for (k, (e, kind)) in self.aggs.iter().enumerate() {
-            if let Some(v) = group.counts[k].value(*kind, members) {
-                aliases.insert(alias(k), v);
-                subs.push((*e as *const Expr, alias(k)));
-            }
-        }
+        let counted = self.aggs.iter().zip(&group.counts);
+        let known: Vec<(&Expr, V)> = counted
+            .filter_map(|(&(e, kind), count)| Some((e, count.value(kind, members)?)))
+            .collect();
         // The members' rows, in key order, for the aggregates computed from them.
-        let rows: Vec<&Row> = if subs.len() < self.aggs.len() {
+        let rows: Vec<&Row> = if known.len() < self.aggs.len() {
             group.members.iter().map(|(_, r)| &**r).collect()
         } else {
             Vec::new()
         };
-        let group_rows = self.ret.aggregating.then_some(&rows[..]);
-        let eval = |e: &Expr, scope: &Scope<'_>| {
-            if subs.is_empty() {
-                cx.eval(e, scope, group_rows)
-            } else {
-                cx.eval(&substitute(e, &subs), scope, group_rows)
-            }
+        let group = Members {
+            rows: &rows,
+            known: &known,
         };
-        let scope = Scope {
-            aliases: Some(&aliases),
-            ..Scope::new(row, self.slots)
-        };
+        let group = self.ret.aggregating.then_some(&group);
+        let scope = Scope::new(row, self.slots);
         let mut values = self
             .ret
             .items
             .iter()
-            .map(|(e, _)| eval(e, &scope))
+            .map(|(e, _)| cx.eval(e, &scope, group))
             .collect::<crate::error::Result<Vec<V>>>()?;
         let mut sort = Vec::new();
         if !self.ret.order.is_empty() || self.ret.filter.is_some() {
-            let mut columns = self.columns(&values);
-            columns.extend(aliases.iter().map(|(k, v)| (k.clone(), v.clone())));
+            let columns = self.columns(&values);
             let scope = Scope {
                 aliases: Some(&columns),
                 ..Scope::new(&empty, self.slots)
             };
             for (e, _) in &self.ret.order {
-                sort.push(eval(e, &scope)?);
+                sort.push(cx.eval(e, &scope, group)?);
             }
             values.extend(self.verdict(cx, &scope));
         }

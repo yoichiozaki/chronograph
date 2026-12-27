@@ -15,7 +15,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::cancel::{Compute, list};
 use crate::datalog::datalog_stats;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
-use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, to_py_err};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, to_py_err};
 
 fn profile_arg(name: &str) -> PyResult<Profile> {
     Profile::from_name(name).ok_or_else(|| {
@@ -237,6 +237,10 @@ impl PyReasoner {
         Ok(PyReasoner {
             inner: self.inner.with_policy(parse_policy(policy)?),
         })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 }
 

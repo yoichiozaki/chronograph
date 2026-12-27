@@ -10,6 +10,7 @@ import decimal
 import hashlib
 import itertools
 import logging
+import math
 import pathlib
 import pickle
 import random
@@ -24,6 +25,7 @@ from unittest import mock
 
 import chronograph as cg
 from chronograph import rdf, sparql
+from test_arguments import overriding
 
 try:
     import rdflib
@@ -467,14 +469,13 @@ class Terms(unittest.TestCase):
             rdf.literal(object())  # type: ignore[arg-type]
 
     def test_integers_of_any_size_cross_whatever_the_digit_limit(self) -> None:
-        """Python refuses to convert ints of more digits than a setting of the process allows."""
-
-        class Fancy(int):
-            def __str__(self) -> str:
-                return "a number"
-
+        """Python refuses to convert ints of more digits than a setting of the process allows. An instance
+        of a subclass is the number it stores, whatever its methods say."""
+        called: list[str] = []
+        own = overriding(int, called)
         texts = ["0", "7", "600", "1" + "0" * 639]
-        for digits in (599, 600, 601, 640, 641, 1199, 1200, 1201, 1800, 4300, 4301, 5001, 30000):
+        # Numbers of 2,048 bits have 617 digits.
+        for digits in (50, 599, 600, 601, 616, 617, 618, 640, 641, 1199, 1200, 1201, 1800, 4300, 4301, 5001, 30000):
             texts += ["9" * digits, "1" + "0" * (digits - 1), ("1234567890" * 3001)[:digits]]
         limit = sys.get_int_max_str_digits()
         self.addCleanup(sys.set_int_max_str_digits, limit)
@@ -484,14 +485,31 @@ class Terms(unittest.TestCase):
                 n = 0
                 for i in range(0, len(text), 500):
                     n = n * 10 ** len(text[i : i + 500]) + int(text[i : i + 500])
-                for value, lexical in ((n, text), (-n, "-" + text if n else text), (Fancy(n), text)):
-                    with self.subTest(setting=setting, digits=len(text), start=lexical[:8]):
+                negative = "-" + text if n else text
+                for value, lexical in ((n, text), (-n, negative), (own(n), text), (own(-n), negative)):
+                    with self.subTest(setting=setting, digits=len(text), start=lexical[:8], type=type(value)):
                         node_id = rdf.literal(value)
                         self.assertTrue(node_id == f'"{lexical}"^^<{XSD}integer>')
                         back = rdf.value(node_id)
                         self.assertTrue(type(back) is int and back == value)
             self.assertEqual(sys.get_int_max_str_digits(), setting)
         self.assertTrue(rdf.value(f'"+{"0" * 5000}{"8" * 5000}"^^<{XSD}integer>') == 8 * (10**5000 - 1) // 9)
+        self.assertEqual(called, [])
+
+    def test_literals_of_subclasses_of_float_and_decimal_have_the_stored_number(self) -> None:
+        called: list[str] = []
+        own_float, own_decimal = overriding(float, called), overriding(decimal.Decimal, called)
+        for x in (0.0, -0.5, 1e300, math.inf, math.nan):
+            with self.subTest(x=x):
+                self.assertEqual(rdf.literal(own_float(x)), rdf.literal(x))
+        for text in ("0", "-1.50", "1E+30", "0.1234567890123456789012345678901234567890"):
+            with self.subTest(text):
+                self.assertEqual(rdf.literal(own_decimal(text)), rdf.literal(decimal.Decimal(text)))
+        for text in ("NaN", "sNaN", "Infinity"):
+            message = f"^xsd:decimal has no value {text}$"
+            with self.subTest(text), self.assertRaisesRegex(cg.InvalidValueError, message):
+                rdf.literal(own_decimal(text))
+        self.assertEqual(called, [])
 
     def test_well_formedness_and_value_order(self) -> None:
         self.assertIs(rdf.is_well_formed(f'"300"^^<{XSD}byte>'), False)
@@ -588,6 +606,8 @@ class WithoutRdflib(unittest.TestCase):
                 rdf.to_rdflib(s)
             with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):
                 rdf.to_rdflib(workspace)
+            with self.assertRaisesRegex(TypeError, "^dataset must be a bool, not str$"):
+                rdf.to_rdflib(s, dataset="false")  # type: ignore[call-overload]
             with self.assertRaisesRegex(TypeError, "^graph must be an rdflib Graph or Dataset, not Snapshot$"):
                 rdf.from_rdflib(s)  # type: ignore[arg-type]
 
@@ -700,6 +720,35 @@ class AgainstRdflib(unittest.TestCase):
                 self.assertIs(type(named), rdflib.Dataset)
                 self.assert_isomorphic(_as_graph(named), _as_graph(dataset), "to_rdflib")
                 self.assertEqual(rdf.from_rdflib(named).content_digest(), snapshot.content_digest())
+
+    def test_only_a_bool_asks_for_a_dataset(self) -> None:
+        plain, named = (rdf.parse(f'<{EX}a> <{EX}p> "v" {name}.', "nq") for name in ("", f"<{EX}g> "))
+        others: list[Any] = ["false", "", 1, 0, [], {}, None]
+        for wrong in others:
+            for s in (plain, named):
+                with (
+                    self.subTest(wrong=wrong, named=s is named),
+                    self.assertRaisesRegex(TypeError, f"^dataset must be a bool, not {type(wrong).__name__}$"),
+                ):
+                    rdf.to_rdflib(s, dataset=wrong)
+        self.assertIs(type(rdf.to_rdflib(plain, dataset=False)), rdflib.Graph)
+        self.assertEqual(rdf.quads(rdf.from_rdflib(rdf.to_rdflib(named, dataset=True))), rdf.quads(named))
+        with self.assertRaisesRegex(cg.InvalidValueError, "pass dataset=True$"):
+            rdf.to_rdflib(named, dataset=False)
+
+    def test_no_named_graph_becomes_the_default_graph(self) -> None:
+        triple = f"<{EX}a> <{EX}p> <{EX}b>"
+        taken = str(rdflib.Dataset().default_graph.identifier)
+        for document in (f"{triple} <{taken}> .", f"{triple} .\n{triple} <{taken}> .\n{triple} <{EX}g> ."):
+            s = rdf.parse(document, "nq")
+            message = f"^rdflib cannot hold the named graph .*{re.escape(taken)}'\\): that is what it calls the "
+            with self.subTest(document=document), self.assertRaisesRegex(cg.InvalidValueError, message):
+                rdf.to_rdflib(s, dataset=True)
+        # Other names cross, those that look alike too.
+        names = ["", f"<{taken}s>", f"<{taken.upper()}>", "<urn:x-rdflib>", f"<{EX}g>", "_:default", "_:g"]
+        s = rdf.parse("".join(f"{triple} {name} .\n" for name in names), "nq")
+        back = rdf.from_rdflib(rdf.to_rdflib(s, dataset=True))
+        self.assertEqual((len(rdf.quads(s)), rdf.quads(back)), (len(names), rdf.quads(s)))
 
     def test_terms_cross_as_they_are(self) -> None:
         a, p = f"{EX}a", f"{EX}p"

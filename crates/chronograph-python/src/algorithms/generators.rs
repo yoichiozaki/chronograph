@@ -3,7 +3,6 @@
 
 use chronograph_core as core;
 use core::algorithms::generators as make;
-use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
@@ -369,19 +368,15 @@ fn random_labeled_tree(
 
 /// Degrees from a Python iterable; `None` if some int among them is no degree of any graph
 /// (negative, or beyond the largest graph).
-fn degrees(py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
-    let degrees = collect(sequence, |x| match arg::read::<usize>(x, &"a degree") {
-        Ok(d) => Ok(Some(d)),
-        Err(e) if e.is_instance_of::<PyOverflowError>(py) => Ok(None),
-        Err(e) => Err(e),
-    })?;
+fn degrees(sequence: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
+    let degrees = collect(sequence, |x| arg::int::<usize>(x, &"a degree"))?;
     Ok(degrees.into_iter().collect())
 }
 
 /// A graph with the given degree sequence (Havel-Hakimi).
 #[pyfunction]
 fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyResult<PySnapshot> {
-    let degrees = degrees(py, degree_sequence)?
+    let degrees = degrees(degree_sequence)?
         .ok_or_else(|| core::Error::InvalidArgument("the degree sequence is not graphical".into()));
     let degrees = degrees.py()?;
     Ok(snapshot_result(
@@ -393,7 +388,7 @@ fn havel_hakimi_graph(py: Python<'_>, degree_sequence: &Bound<'_, PyAny>) -> PyR
 /// Whether a degree sequence is realizable by a simple graph (Erdos-Gallai).
 #[pyfunction]
 fn is_graphical(py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(match degrees(py, sequence)? {
+    Ok(match degrees(sequence)? {
         Some(d) => py.compute(move || make::is_graphical(&d))?,
         None => false,
     })

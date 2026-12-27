@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::cancel::Compute;
-use crate::{PyGraph, PySnapshot, Weight, exc, quoted, to_py_err};
+use crate::{PyGraph, PySnapshot, Weight, cannot_pickle, exc, quoted, to_py_err};
 
 fn malformed(what: &str) -> PyErr {
     exc::InvalidValueError::new_err((format!("malformed Arrow data: {what}"),))
@@ -445,6 +445,10 @@ impl PyColumn {
             }),
         })
     }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
 }
 
 /// Consecutive rows of a table: their number and the columns, None for one that the table lacks.
@@ -704,6 +708,16 @@ fn add_edges(
         .into_iter()
         .flat_map(|(u, v, _, _, attrs)| attrs.into_iter().map(move |(k, x)| (u, v, k, x)));
     g.set_edge_attrs(attrs).map_err(whole)
+}
+
+/// The default weight and the timestamp of `from_arrow`, which converts them once, before it reads a
+/// table: a stream, and an object that stands for an int, may not be there a second time.
+#[pyfunction]
+fn _arrow_arguments(
+    default_weight: Weight,
+    #[pyo3(from_py_with = crate::arg::timestamp)] timestamp: Option<i64>,
+) -> (u64, Option<i64>) {
+    (default_weight.0, timestamp)
 }
 
 /// Adds a batch of rows of the node table to the workspace that `from_arrow` fills (see
@@ -1207,6 +1221,7 @@ fn _arrow_tables(
 /// Adds the Arrow functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyColumn>()?;
+    m.add_function(wrap_pyfunction!(_arrow_arguments, m)?)?;
     m.add_function(wrap_pyfunction!(_arrow_add_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(_arrow_add_edges, m)?)?;
     m.add_function(wrap_pyfunction!(_arrow_tables, m)?)?;

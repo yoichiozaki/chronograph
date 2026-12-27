@@ -6,16 +6,23 @@ native module copies the memory of whole columns, so no cell becomes a Python ob
 
 from __future__ import annotations
 
-import re
 import sys
 import types
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
-from chronograph._native import Graph, Snapshot, _arrow_add_edges, _arrow_add_nodes, _arrow_tables, _ArrowColumn
+from chronograph._native import (
+    Graph,
+    Snapshot,
+    _arrow_add_edges,
+    _arrow_add_nodes,
+    _arrow_arguments,
+    _arrow_tables,
+    _ArrowColumn,
+)
 from chronograph._types import ArrowStream
 
 __all__ = ["ArrowTables", "from_arrow", "to_arrow"]
@@ -36,6 +43,8 @@ _WIDTHS = {
 }
 _INTEGERS = frozenset(name for name in _WIDTHS if "int" in name)
 _STRINGS = frozenset({"string", "large_string", "string_view"})
+#: The types of single values, all of whose memory ``buffers()`` tells.
+_FLAT = frozenset({"null", "bool", *_WIDTHS, *_STRINGS})
 #: The types with items, entries or fields, by the names of the functions of ``pyarrow.types`` that tell them.
 _NESTED = ("list", "large_list", "fixed_size_list", "list_view", "large_list_view", "map", "struct")
 
@@ -60,20 +69,101 @@ def _pyarrow(function: str) -> Any:
     return pyarrow
 
 
-def _names(**names: str | None) -> None:
-    """TypeError unless the names of columns, given by argument, are ``str`` or, for ``weight`` and
-    ``key``, ``None``."""
-    for argument, name in names.items():
-        if not isinstance(name, str) and not (name is None and argument in ("weight", "key")):
-            raise TypeError(f"{argument} must be a str, not {type(name).__name__}")
-
-
 def _distinct(columns: Sequence[tuple[str, str | None]]) -> None:
     """InvalidValueError if two of the ``(argument, name)`` pairs name the same column."""
     arguments: dict[str, str] = {}
     for argument, name in columns:
         if name is not None and arguments.setdefault(name, argument) != argument:
             raise InvalidValueError(f"{arguments[name]} and {argument} name the same column, {name!r}")
+
+
+def _told_names(data: Any) -> Iterator[str]:
+    """The names of the columns as the maker of a stream itself tells them, and for data frames of Polars
+    and relations of DuckDB also those of the fields within the columns."""
+    for names in (getattr(data, "columns", None), getattr(data, "column_names", None)):
+        if isinstance(names, Iterable) and not isinstance(names, Iterator):
+            yield from (name for name in names if isinstance(name, str))
+    dtypes = getattr(data, "dtypes", None)
+    types = list(dtypes) if isinstance(dtypes, (list, tuple)) else []
+    for type_ in types:  # which grows by the types of the parts
+        parts: Iterable[tuple[str, Any]] = ()
+        if isinstance(fields := getattr(type_, "fields", None), list):  # Polars: a struct
+            parts = [(field.name, field.dtype) for field in fields]
+        elif hasattr(type_, "inner"):  # Polars: a list or an array
+            parts = [("", type_.inner)]
+        elif getattr(type_, "id", None) in ("struct", "list", "array", "map", "union"):  # DuckDB
+            parts = type_.children
+        for name, part in parts:
+            yield name
+            types.append(part)
+
+
+def _once(title: str, names: Iterable[Any], hint: str = "") -> None:
+    """InvalidValueError if two columns have the same name."""
+    repeated = [name for name, n in Counter(names).items() if n > 1]
+    if repeated:
+        raise InvalidValueError(f"the {title} have two columns {repeated[0]!r}{hint}")
+
+
+def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
+    """The PyArrow table of a pandas data frame, in which every level of the index is a column if it has a
+    name. (PyArrow itself makes up names for the other levels, and keeps a range in the metadata alone.)"""
+    index = frame.index
+    named = {i: name for i, name in enumerate(index.names) if name is not None}
+    _once(title, frame.columns)
+    _once(
+        title,
+        [*frame.columns, *named.values()],
+        ", one of which is the index (rename it, or leave it out with reset_index(drop=True))",
+    )
+    frames = [frame]
+    if named:
+        # By their positions: a level can have a number as its name.
+        levels = index.to_frame(index=False, name=range(index.nlevels) if hasattr(index, "levels") else 0)
+        frames.append(levels.iloc[:, list(named)].set_axis(list(named.values()), axis=1))
+    tables = [pyarrow.Table.from_pandas(part, preserve_index=False) for part in frames]
+    return pyarrow.Table.from_arrays(
+        [column for table in tables for column in table.columns],
+        names=[name for table in tables for name in table.column_names],
+    )
+
+
+def _unnamed_levels(schema: Any) -> set[str]:
+    """The columns of a table that were levels without a name in the index of the pandas data frame it was
+    made from, as its metadata tell. Those of another form say nothing, and then every column counts."""
+    try:
+        metadata = schema.pandas_metadata or {}
+        names = {column["field_name"]: column["name"] for column in metadata.get("columns", ())}
+        fields = [field for field in metadata.get("index_columns", ()) if isinstance(field, str)]  # others are ranges
+        return {field for field in fields if names.get(field, field) is None}
+    except (AttributeError, LookupError, TypeError, ValueError):
+        return set()
+
+
+def _reader(pyarrow: Any, title: str, data: Any) -> Any:
+    """The record batch reader of a table. The names in a stream between libraries are C strings, which
+    end at the first NUL. So what PyArrow and pandas made is not read through one, and
+    InvalidValueError is raised where another library tells a name that would be cut."""
+    if isinstance(data, pyarrow.RecordBatchReader):
+        return data
+    frame = getattr(sys.modules.get("pandas"), "DataFrame", None)
+    if isinstance(data, pyarrow.RecordBatch):
+        data = pyarrow.Table.from_batches([data])
+    elif isinstance(data, pyarrow.ChunkedArray) and pyarrow.types.is_struct(data.type):
+        # Chunk by chunk, which Table.from_struct_array would join.
+        rows = [pyarrow.RecordBatch.from_struct_array(chunk) for chunk in data.chunks]
+        data = pyarrow.Table.from_batches(rows, pyarrow.schema(list(data.type)))
+    elif frame and isinstance(data, frame) and type(data).__arrow_c_stream__ is frame.__arrow_c_stream__:
+        data = _from_pandas(pyarrow, title, data)
+    if isinstance(data, pyarrow.Table):
+        return data.to_reader()
+    for name in _told_names(data):
+        if "\0" in name:
+            raise InvalidValueError(
+                f"the {title} have a column or field {name!r}, whose name would end at the NUL in an Arrow stream; "
+                "rename it"
+            )
+    return pyarrow.RecordBatchReader.from_stream(data)
 
 
 def _bytes(buffer: Any, start: int, stop: int) -> memoryview | None:
@@ -95,6 +185,8 @@ class _Arrays:
 
     def kind(self, type_: Any) -> str | None:
         """The name of a type that attributes can hold, or None (its parts may be others)."""
+        if isinstance(type_, self.pa.BaseExtensionType):  # one of these need not have a hash
+            return None
         if name := self.scalars.get(type_):
             return name
         for name in ("dictionary", *_NESTED):
@@ -113,9 +205,9 @@ class _Arrays:
         kind = self.kind(type_)
         if kind is None:
             return f"{type_} values"
-        if kind == "dictionary":
+        if kind == "dictionary" and self.kind(type_.value_type) != "dictionary":
             return self.unsupported(type_.value_type, levels)
-        if kind not in _NESTED:
+        if kind in _FLAT:
             return None
         if levels == 0:
             return "values that are nested too deeply"
@@ -129,7 +221,7 @@ class _Arrays:
             if self.value_kind(type_.key_type) not in _STRINGS:
                 return f"maps with keys of type {type_.key_type}"
             parts = [type_.item_type]
-        else:
+        else:  # also of a dictionary of dictionaries, which is read level by level
             parts = [type_.value_type]
         return next((why for part in parts if (why := self.unsupported(part, levels - 1))), None)
 
@@ -187,7 +279,9 @@ class _Arrays:
     def dictionary(self, values: Any, path: tuple[int, ...]) -> _ArrowColumn:
         """The native copy of the dictionary of the column at ``path``. The batches of a table mostly
         share one, which is copied once."""
-        if self.kind(values.type) in _NESTED:
+        if self.kind(values.type) not in _FLAT:
+            # The buffers of lists, structs and dictionaries leave out the values of the dictionaries in
+            # them and where their parts begin, so two of them can look the same that are not.
             return self.read(values, path)
         buffers = [None if b is None else (b.address, b.size) for b in values.buffers()]
         identity = (values.type, len(values), values.offset, buffers)
@@ -207,14 +301,17 @@ class _Table:
         self.title = title
         self.arrays = _Arrays(pyarrow)
         try:
-            self.reader = pyarrow.RecordBatchReader.from_stream(data)
-        except (pyarrow.ArrowInvalid, pyarrow.ArrowTypeError) as exc:
+            self.reader = _reader(pyarrow, title, data)
+        except (
+            pyarrow.ArrowInvalid,
+            pyarrow.ArrowTypeError,
+            pyarrow.ArrowNotImplementedError,
+            OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
+        ) as exc:
             raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
         schema = self.reader.schema
         names: list[str] = schema.names
-        repeated = [name for name, n in Counter(names).items() if n > 1]
-        if repeated:
-            raise InvalidValueError(f"the {title} have two columns {repeated[0]!r}")
+        _once(title, names)
         at = {name: i for i, name in enumerate(names)}
         #: The names and positions of the columns for the native module: the roles, None for a column
         #: that the table lacks, and then the attributes.
@@ -230,9 +327,7 @@ class _Table:
             self.positions.append(None if name is None else at[name])
             if name is not None:
                 self.check_role(argument, name, schema.field(at[name]).type)
-        # The index of a pandas data frame is a column like the others if it has a name.
-        index = (schema.pandas_metadata or {}).get("index_columns", ())
-        unnamed = {name for name in index if isinstance(name, str) and re.fullmatch(r"__index_level_\d+__", name)}
+        unnamed = _unnamed_levels(schema)
         for name, i in at.items():
             if i not in self.positions and name not in unnamed:
                 self.names.append(name)
@@ -310,7 +405,8 @@ def from_arrow(
     either orientation), unless ``multigraph=True``: then every row becomes a parallel edge, with
     its key in the column ``key``, or an automatic key without a value. A table may lack a column
     ``weight`` or ``key``, but not one that another name was given for; ``weight=None`` or
-    ``key=None`` make such a column an attribute.
+    ``key=None`` make such a column an attribute. The index of a pandas data frame is a column if it
+    has a name, and ignored without one.
 
     Attributes can hold columns of booleans, integers, floats and strings, of lists, structs and
     maps with string keys of these, and dictionary-encoded ones. A null means that there is no value: the
@@ -327,19 +423,21 @@ def from_arrow(
         snap = cg.from_arrow(roads, directed=False)
         assert snap.edges(data=True) == [("a", "b", 2, {"lanes": 1}), ("b", "c", 3, {})]
     """
-    _names(source=source, target=target, weight=weight, key=key, id=id)
     for title, data in (("edges", edges), ("nodes", nodes)):
         if not hasattr(data, "__arrow_c_stream__") and (data is not None or title == "edges"):
             raise TypeError(
                 f"{title} must be an Arrow table or a data frame (with the method __arrow_c_stream__), "
                 f"not {type(data).__name__}"
             )
+    # What is wrong with an argument is noticed before a stream is read, which can be done once.
+    text, text_or_none = _interop._text, _interop._text_or_none
+    source, target, id = text("source", source), text("target", target), text("id", id)
+    weight, key = text_or_none("weight", weight), text_or_none("key", key)
+    graph = Graph(directed=directed, multigraph=multigraph)
+    message = _interop._message(message)
+    default_weight, timestamp = _arrow_arguments(default_weight, timestamp)
     if not multigraph and key not in (None, "key"):
         raise InvalidValueError("key names the column of the keys of parallel edges, which need multigraph=True")
-    graph = Graph(directed=directed, multigraph=multigraph)
-    # What is wrong with these arguments is noticed before a stream is read, which can be done once.
-    _arrow_add_edges(graph, 0, [], [], default_weight)
-    Graph().commit(message, timestamp=timestamp)
     used = [("source", source), ("target", target), ("weight", weight), ("key", key if multigraph else None)]
     _distinct(used)
     pyarrow = _pyarrow("from_arrow")
@@ -401,9 +499,9 @@ def to_arrow(
     ``from_arrow(*to_arrow(s), directed=s.directed, multigraph=s.multigraph)`` has the content of ``s``.
     """
     _interop._require_snapshot(snapshot)
-    _names(source=source, target=target, weight=weight, key=key, id=id)
-    if not isinstance(key, str):
-        raise TypeError(f"key must be a str, not {type(key).__name__}")
+    text = _interop._text
+    source, target, id = text("source", source), text("target", target), text("id", id)
+    weight, key = _interop._text_or_none("weight", weight), text("key", key)
     used = [("source", source), ("target", target), ("weight", weight), ("key", key if snapshot.multigraph else None)]
     _distinct(used)
     pyarrow = _pyarrow("to_arrow")

@@ -17,7 +17,7 @@ use crate::graph::Snapshot;
 use crate::pvec::{PVec, Slot};
 use crate::symbols::Handle;
 use crate::version::{
-    VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_between,
+    CommitDelta, VersionId, VersionMeta, lowest_common_ancestor, path_from_lca, paths_between,
 };
 
 /// A node attribute change in a [`GraphDiff`]: `(node, key, old, new)`, `None` = not set.
@@ -390,6 +390,30 @@ pub(crate) struct Composed {
     pub(crate) edge_attrs: EdgeAttrSide,
 }
 
+impl Composed {
+    /// Puts a commit in front of the path.
+    pub(crate) fn start_with(&mut self, delta: &CommitDelta) {
+        for c in delta.nodes.iter() {
+            let change = self.nodes.entry(c.node);
+            change.or_insert((c.before, c.after)).0 = c.before;
+        }
+        for c in delta.edges.iter() {
+            let change = self.edges.entry((c.u, c.v));
+            change.or_insert((c.before, c.after)).0 = c.before;
+        }
+        for c in delta.node_attrs() {
+            let change = self.node_attrs.entry((c.node, c.key.clone()));
+            let change = change.or_insert_with(|| (None, c.after.clone()));
+            change.0 = c.before.clone();
+        }
+        for c in delta.edge_attrs() {
+            let change = self.edge_attrs.entry(((c.u, c.v), c.key.clone()));
+            let change = change.or_insert_with(|| (None, c.after.clone()));
+            change.0 = c.before.clone();
+        }
+    }
+}
+
 /// Composes commit deltas along a path into first-before / last-after pairs per node and edge
 /// (the structural part, which the incremental indexes need).
 pub(crate) fn compose(path: &[&VersionMeta]) -> (NodeSide, EdgeSide) {
@@ -450,7 +474,10 @@ fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
 
 /// Keys whose values differ between two sides composed from a common ancestor, as
 /// `(key, value on the old side, value on the new side)`.
-fn resolve_sides<K, V>(old: &HashMap<K, (V, V)>, new: &HashMap<K, (V, V)>) -> Vec<(K, V, V)>
+pub(crate) fn resolve_sides<K, V>(
+    old: &HashMap<K, (V, V)>,
+    new: &HashMap<K, (V, V)>,
+) -> Vec<(K, V, V)>
 where
     K: Clone + Eq + Hash,
     V: Clone + PartialEq,
@@ -696,10 +723,12 @@ fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Val
     }
 }
 
-/// Net changes made on the `theirs` side since its lowest common ancestor with `ours`, that is
-/// `diff(ancestor, theirs)` without the ancestor's state being retained: exactly what a merge of
-/// `theirs` into `ours` has to apply (see [`crate::merge`] and [`Graph::apply_diff`]).
-/// `UnrelatedLineage` for snapshots of different lineages.
+/// Net changes made on the `theirs` side since its lowest common ancestor with `ours`
+/// ([`common_ancestor`]), that is `diff(ancestor, theirs)` without the ancestor's state being
+/// retained. `UnrelatedLineage` for snapshots of different lineages.
+///
+/// This follows the parents alone. A merge starts from a later version if the two have been merged
+/// before: [`crate::merge_changes`] tells what it applies.
 ///
 /// ```
 /// use chronograph_core::{Graph, diff_since_common_ancestor};
@@ -716,8 +745,6 @@ fn map_changes(a: &Attrs, b: &Attrs) -> Vec<(Arc<str>, Option<Value>, Option<Val
 /// assert_eq!(d.added_edges, vec![("a".into(), "b".into(), 4)]);
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
-///
-/// [`Graph::apply_diff`]: crate::Graph::apply_diff
 pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
     if !ours.same_lineage(theirs) {
         return Err(Error::UnrelatedLineage);
@@ -736,7 +763,7 @@ pub fn diff_since_common_ancestor(ours: &Snapshot, theirs: &Snapshot) -> Result<
 }
 
 /// The entries of a composed side whose value differs at the end, as `(key, before, after)`.
-fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
+pub(crate) fn net_changes<K, V: PartialEq>(side: HashMap<K, (V, V)>) -> Vec<(K, V, V)> {
     side.into_iter()
         .filter(|(_, (before, after))| before != after)
         .map(|(k, (before, after))| (k, before, after))
@@ -759,15 +786,15 @@ pub(crate) fn commit_diff(snapshot: &Snapshot, meta: &VersionMeta) -> GraphDiff 
 }
 
 /// Net per-key changes `(key, before, after)` of every kind.
-struct Nets {
-    nodes: Vec<(Handle, bool, bool)>,
-    edges: Vec<EdgeNet>,
-    node_attrs: Vec<NodeAttrNet>,
-    edge_attrs: Vec<EdgeAttrNet>,
+pub(crate) struct Nets {
+    pub(crate) nodes: Vec<(Handle, bool, bool)>,
+    pub(crate) edges: Vec<EdgeNet>,
+    pub(crate) node_attrs: Vec<NodeAttrNet>,
+    pub(crate) edge_attrs: Vec<EdgeAttrNet>,
 }
 
 /// Builds a sorted [`GraphDiff`] from net per-key changes.
-fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
+pub(crate) fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
     let ticker = Ticker::new();
     let names = snapshot.names();
     let directed = snapshot.is_directed();

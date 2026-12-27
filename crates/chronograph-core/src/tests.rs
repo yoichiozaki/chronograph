@@ -970,13 +970,11 @@ fn finding_a_merged_commit_visits_each_newer_version_once() {
     let (mut left, mut right) = (base.clone(), base.clone());
     let mut all = vec![base];
     for i in 0..12i64 {
-        // Distinct keys: the next merge of the two branches starts again from `base`, their
-        // common ancestor, and re-applies the changes merged before.
         let mut l = left.branch();
-        l.set_node_attr("a", &format!("l{i}"), i).unwrap();
+        l.set_node_attr("a", "k", i).unwrap();
         let l = l.commit("left");
         let mut r = right.branch();
-        r.set_node_attr("b", &format!("r{i}"), i).unwrap();
+        r.set_node_attr("b", "k", i).unwrap();
         let r = r.commit("right");
         left = merge(&l, &r, "right into left").unwrap();
         right = merge(&r, &l, "left into right").unwrap();

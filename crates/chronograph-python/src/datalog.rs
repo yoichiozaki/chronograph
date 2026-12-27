@@ -8,7 +8,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
 use crate::cancel::{Compute, Objects};
-use crate::{IntoPyResult, PySnapshot, arg, exc, parse_policy, type_name};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
     py: Python<'py>,
@@ -65,7 +65,8 @@ fn to_term(obj: &Bound<'_, PyAny>) -> PyResult<Term> {
         return Ok(Term::Bool(b.is_true()));
     }
     if obj.is_instance_of::<PyInt>() {
-        return obj.extract::<i128>().map(Term::Int).map_err(|_| {
+        let int = arg::index(obj)?.extract::<i128>();
+        return int.map(Term::Int).map_err(|_| {
             exc::LimitExceededError::new_err(("Datalog integers must fit in 128 bits",))
         });
     }
@@ -267,6 +268,10 @@ impl PyDatalog {
         Ok(PyDatalog { inner })
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -322,6 +327,18 @@ impl PyDatalogChanges {
             d.set_item(&**name, facts_to_py(py, facts)?)?;
         }
         Ok(d)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
     }
 
     fn __repr__(&self) -> String {

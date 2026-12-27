@@ -23,7 +23,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList};
 
 use crate::repo::seconds;
-use crate::{arg, to_py_err};
+use crate::{arg, cannot_pickle, to_py_err};
 
 /// How long a computation in the main thread goes on before it looks for signals (again).
 pub(crate) const PAUSE: Duration = Duration::from_millis(50);
@@ -343,6 +343,10 @@ impl PyCancellationToken {
             .is_some_and(|token| token.is_timed_out())
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __repr__(&self) -> &'static str {
         match self.link.stopped().map(|token| token.is_timed_out()) {
             None => "<CancellationToken: open>",
@@ -396,6 +400,10 @@ impl PyCancellation {
             timeout,
             link: Mutex::new(None),
         })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __enter__(&self, py: Python<'_>) -> PyResult<Py<PyCancellationToken>> {

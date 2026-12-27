@@ -9,13 +9,16 @@ failure.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import itertools
 import math
 import os
 import random
 import re
 import struct
 import sys
+import types
 import unittest
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, NamedTuple
@@ -61,6 +64,8 @@ class Stream:
 INTEGERS = [f"{sign}int{bits}" for sign in ("", "u") for bits in (8, 16, 32, 64)]
 STRINGS = ["string", "large_string", "string_view"]
 TEXTS = ["", "x", "y", "日本", "with a longer text that no view holds inline", "\0", "é" * 7]
+#: Names of fields; two of them are the same up to a NUL.
+FIELDS = ["a", "b", "é", "", "a\0c"]
 #: A quiet NaN with a payload, as a double and as the narrower types hold it.
 NAN = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_0000 | 1 << 48))[0]
 
@@ -82,22 +87,24 @@ def number(rng: random.Random, name: str) -> Any:
 def random_type(rng: random.Random, depth: int = 0) -> Any:
     """An Arrow type that attributes can hold."""
     scalar = rng.choice(["bool_", "null", *INTEGERS, "float16", "float32", "float64", *STRINGS, *STRINGS])
-    if depth == 3 or rng.random() < 0.55:
+    if depth >= 3 or rng.random() < 0.55:
         return getattr(pa, scalar)()
-    kind = rng.choice(["list", "large", "fixed", "view", "large view", "struct", "map", "dictionary"])
-    if kind == "dictionary":
-        # PyArrow makes no dictionaries of views from Python values, except at the top (see `array`).
-        values = rng.choice([*INTEGERS, "float64", *(STRINGS if depth == 0 else STRINGS[:2])])
-        return pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), getattr(pa, values)())
+    kind = rng.choice(["list", "large", "fixed", "view", "large view", "struct", "map", "dictionary", "dictionary"])
+    if kind == "dictionary":  # of values of any type, often of another dictionary
+        values = random_type(rng, depth + 1)
+        if rng.random() < 0.3:
+            values = pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), values)
+        return pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), values)
     if kind == "struct":
-        return pa.struct(
-            [(name, random_type(rng, depth + 1)) for name in rng.sample(["a", "b", "é", ""], rng.randrange(4))]
-        )
+        return pa.struct([(name, random_type(rng, depth + 1)) for name in rng.sample(FIELDS, rng.randrange(4))])
+    size = rng.randrange(4)
+    if kind == "fixed" and size == 0:  # PyArrow makes these only of items that it converts itself
+        return pa.list_(getattr(pa, scalar)(), size)
     item = random_type(rng, depth + 1)
     if kind == "map":
         return pa.map_(getattr(pa, rng.choice(STRINGS))(), item)
     if kind == "fixed":
-        return pa.list_(item, rng.randrange(4))
+        return pa.list_(item, size)
     makers = {"list": pa.list_, "large": pa.large_list, "view": pa.list_view, "large view": pa.large_list_view}
     return makers[kind](item)
 
@@ -108,7 +115,7 @@ def cell(rng: random.Random, type_: Any) -> tuple[Any, Any]:
     if types.is_null(type_) or rng.random() < 0.2:
         return None, None
     if types.is_dictionary(type_):
-        type_ = type_.value_type
+        return cell(rng, type_.value_type)
     if types.is_boolean(type_):
         value: Any = rng.random() < 0.5
     elif types.is_string(type_) or types.is_large_string(type_) or types.is_string_view(type_):
@@ -131,25 +138,90 @@ def cell(rng: random.Random, type_: Any) -> tuple[Any, Any]:
     return value, value
 
 
-def array(values: Sequence[Any], type_: Any) -> Any:
-    if pa.types.is_dictionary(type_) and pa.types.is_string_view(type_.value_type):
-        # A dictionary may hold a null and what no row uses.
-        entries = [*dict.fromkeys(values), None, "unused"]
-        indices = pa.array([None if v is None else entries.index(v) for v in values], type_.index_type)
-        return pa.DictionaryArray.from_arrays(indices, pa.array(entries, type_.value_type))
-    return pa.array(values, type_)
+class Maker:
+    """Makes the Arrow arrays of a column from Python values, of all types that attributes can hold.
+    PyArrow itself makes only dictionaries of plain values, so this puts arrays together from parts."""
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+        #: Equal lists of indices are one array. So dictionaries can differ in their values alone, which
+        #: ``buffers()`` of an array that contains them does not show.
+        self.indices: dict[tuple[str, tuple[int | None, ...]], Any] = {}
+        #: Whether a row without a value has the index of the null in its dictionary, or none.
+        self.null = rng.choice([True, None])
+
+    def array(self, values: Sequence[Any], type_: Any) -> Any:
+        """An array of ``values``, which are as :func:`cell` gives them to PyArrow."""
+        types = pa.types
+        if types.is_dictionary(type_):
+            return self.dictionary(values, type_)
+        if not types.is_nested(type_) or self.rng.random() < 0.3:
+            with contextlib.suppress(pa.ArrowNotImplementedError):
+                return pa.array(values, type_)
+        items: list[Any]
+        mask = pa.array([v is None for v in values], pa.bool_())
+        if types.is_struct(type_) and type_.num_fields > 0:
+            columns = [([None if v is None else v[field.name] for v in values], field.type) for field in type_]
+            return pa.StructArray.from_arrays([self.array(*c) for c in columns], fields=list(type_), mask=mask)
+        if types.is_struct(type_) or getattr(type_, "list_size", None) == 0:
+            return pa.array(values, type_)
+        if types.is_fixed_size_list(type_):
+            items = [x for v in values for x in (v if v is not None else [None] * type_.list_size)]
+            return pa.FixedSizeListArray.from_arrays(self.array(items, type_.value_type), type=type_, mask=mask)
+        items = [x for v in values if v is not None for x in v]
+        sizes = [0 if v is None else len(v) for v in values]
+        large = types.is_large_list(type_) or types.is_large_list_view(type_)
+        offsets = pa.array([0, *itertools.accumulate(sizes)], pa.int64() if large else pa.int32())
+        if types.is_map(type_):
+            keys, items = pa.array([k for k, _ in items], type_.key_type), [x for _, x in items]
+            return pa.MapArray.from_arrays(offsets, keys, self.array(items, type_.item_type), type=type_, mask=mask)
+        parts = [offsets]
+        if types.is_list_view(type_) or types.is_large_list_view(type_):
+            parts = [offsets[:-1], pa.array(sizes, offsets.type)]
+        makers = [pa.ListArray, pa.LargeListArray, pa.ListViewArray, pa.LargeListViewArray]
+        maker = makers[2 * (len(parts) - 1) + large]
+        return maker.from_arrays(*parts, self.array(items, type_.value_type), type=type_, mask=mask)
+
+    def dictionary(self, values: Sequence[Any], type_: Any) -> Any:
+        """An array with a dictionary that has every value once, in the order of the rows, then a null and
+        the first value again, and that perhaps begins behind other entries."""
+        entries = {repr(v): v for v in values if v is not None}
+        position = {text: i for i, text in enumerate(entries)}
+        null = self.null and len(entries)
+        at = tuple(null if v is None else position[repr(v)] for v in values)
+        key = (str(type_.index_type), at)
+        if key not in self.indices:
+            self.indices[key] = pa.array(at, type_.index_type)
+        first, skipped = next(iter(entries.values()), None), self.rng.choice([0, 0, 2])
+        listed = self.array([*[first] * skipped, *entries.values(), None, first], type_.value_type)
+        return pa.DictionaryArray.from_arrays(self.indices[key], listed.slice(skipped))
 
 
 def chunked(rng: random.Random, type_: Any, values: Sequence[Any]) -> Any:
-    """A column in chunks of random sizes, each a slice of an array with other rows around it."""
+    """A column in chunks of random sizes, each a slice of an array with other rows around it: one
+    array for all chunks, which then share their dictionaries, or another one for each."""
+    maker = Maker(rng)
     chunks: list[Any] = []
+
+    def array(values: Sequence[Any]) -> Any:
+        before, after = ([cell(rng, type_)[0] for _ in range(rng.randrange(12))] for _ in range(2))
+        return maker.array([*before, *values, *after], type_).slice(len(before), len(values))
+
+    whole = array(values) if rng.random() < 0.3 else None
     at = 0
     while at < len(values) or not chunks:
         n = rng.randint(0, len(values) - at)
-        before, after = ([cell(rng, type_)[0] for _ in range(rng.randrange(12))] for _ in range(2))
-        chunks.append(array([*before, *values[at : at + n], *after], type_).slice(len(before), n))
+        chunks.append(array(values[at : at + n]) if whole is None else whole.slice(at, n))
         at += n
     return pa.chunked_array(chunks, type_)
+
+
+def handed_over(rng: random.Random, table: Any) -> Any:
+    """``table``, a reader or the structs of it, or an object of which only the stream is known."""
+    ways = [table, table.to_reader(), table.to_struct_array()]
+    if "\0" not in str(table.schema):  # where a stream between libraries ends the names
+        ways.append(Stream(table))
+    return rng.choice(ways)
 
 
 class Row(NamedTuple):
@@ -215,9 +287,35 @@ class RandomTables(ArrowCase):
                     with self.assertRaisesRegex(kind, rf"^row {row} of the {title}\b"):
                         cg.from_arrow(edges, nodes, directed=directed, multigraph=multigraph, default_weight=7)
                     continue
-                found = cg.from_arrow(Stream(edges), nodes, directed=directed, multigraph=multigraph, default_weight=7)
+                found = cg.from_arrow(
+                    handed_over(rng, edges), nodes, directed=directed, multigraph=multigraph, default_weight=7
+                )
                 self.assertEqual(found.content_digest(), expected.content_digest())
                 self.assertEqual((found.directed, found.multigraph), (directed, multigraph))
+
+    def test_batches_that_differ_only_in_the_values_of_a_dictionary(self) -> None:
+        # The rows of every batch repeat its values in the same order. So where these differ from each
+        # other, the indices are the same buffer in every batch, also those of a dictionary in a dictionary.
+        for seed in range(200):
+            rng = random.Random(seed)
+            type_ = pa.dictionary(pa.int8(), random_type(rng, 1))
+            if rng.random() < 0.5:
+                type_ = pa.dictionary(pa.uint8(), type_)
+            if rng.random() < 0.3:
+                type_ = rng.choice([pa.list_(type_), pa.struct([("a", type_)])])
+            maker, pattern = Maker(rng), [rng.randrange(3) for _ in range(4)]
+            chunks, raw, expected = [], [], []
+            for _ in range(4):
+                cells = [cell(rng, type_) for _ in range(3)]
+                chunks.append(maker.array([cells[i][0] for i in pattern], type_))
+                raw += [cells[i][0] for i in pattern]
+                expected += [cells[i][1] for i in pattern]
+            column = pa.chunked_array(chunks, type_)
+            with self.subTest(seed=seed, type=str(type_)):
+                self.assertEqual(typed(column.to_pylist()), typed(raw))
+                nodes = pa.table({"id": [f"{i:02}" for i in range(len(raw))], "x": column})
+                s = cg.from_arrow(pa.table({"source": pa.nulls(0), "target": pa.nulls(0)}), nodes)
+                self.assertEqual(typed([attrs.get("x") for _, attrs in s.nodes(data=True)]), typed(expected))
 
     def tables(
         self, rng: random.Random, directed: bool, multigraph: bool, faulty: bool
@@ -231,7 +329,7 @@ class RandomTables(ArrowCase):
         if not directed:
             ends = [(v, u) if rng.random() < 0.5 else (u, v) for u, v in ends]
         weight_type = getattr(pa, rng.choice([*INTEGERS, "null"]))()
-        names = rng.sample(["k", "l", "source_", "ü"], rng.randrange(4))
+        names = rng.sample(["k", "l", "source_", "ü", "weight\0", "k\0l"], rng.randrange(4))
         types = {name: random_type(rng) for name in names}
         if not multigraph and rng.random() < 0.3:
             types["key"] = random_type(rng)
@@ -346,6 +444,19 @@ class Import(ArrowCase):
         self.assertEqual(bits(found), bits([NAN, 2.0**-24, -math.inf]))
 
     def test_types_that_attributes_cannot_hold(self) -> None:
+        class Own(pa.ExtensionType):  # type: ignore[misc]
+            """An extension type that PyArrow does not know: a stream would have the integers alone."""
+
+            def __init__(self) -> None:
+                super().__init__(pa.int64(), "test.own")
+
+            def __arrow_ext_serialize__(self) -> bytes:
+                return b""
+
+            @classmethod
+            def __arrow_ext_deserialize__(cls, storage_type: Any, serialized: bytes) -> Any:
+                return cls()
+
         cases = [
             (pa.date32(), "date32[day] values"),
             (pa.timestamp("us", "UTC"), "timestamp[us, tz=UTC] values"),
@@ -360,6 +471,8 @@ class Import(ArrowCase):
             (pa.struct([("a", pa.int8()), ("a", pa.int8())]), "structs with two fields 'a'"),
             (pa.run_end_encoded(pa.int32(), pa.int64()), "run_end_encoded<"),
             (pa.uuid(), "extension<arrow.uuid> values"),
+            (Own(), "extension<test.own<Own>> values"),
+            (pa.list_(Own()), "extension<test.own<Own>> values"),
         ]
         for type_, what in cases:
             for table in ("edges", "nodes"):
@@ -386,6 +499,18 @@ class Import(ArrowCase):
                         s = cg.from_arrow(table, multigraph=multigraph)
                         attrs = s.parallel_edges(data=True)[0][4] if multigraph else s.edges(data=True)[0][3]
                         self.assertEqual(attrs, {"x": value})
+        # Dictionaries of dictionaries are read one within the other, too.
+        texts = pa.array(["y"])
+        for level in range(1, 101):
+            texts = pa.DictionaryArray.from_arrays(pa.array([0], pa.int8()), texts)
+            if level in (20, 100):
+                table = pa.table({"source": ["a"], "target": ["b"], "x": texts})
+                with self.subTest(dictionaries=level):
+                    if level == 20:
+                        self.assertEqual(cg.from_arrow(table).edges(data=True), [("a", "b", 1, {"x": "y"})])
+                    else:
+                        with self.assertRaisesRegex(TypeError, message):
+                            cg.from_arrow(table)
 
     def test_columns(self) -> None:
         columns = {"from": ["a", "b"], "to": ["b", "c"], "km": [3, None], "weight": [0.5, 1.5], "key": [None, "k"]}
@@ -451,11 +576,17 @@ class Import(ArrowCase):
         cases: list[tuple[dict[str, Any], type[Exception], str]] = [
             ({"source": None}, TypeError, "^source must be a str, not NoneType$"),
             ({"id": 3}, TypeError, "^id must be a str, not int$"),
-            ({"weight": b"w"}, TypeError, "^weight must be a str, not bytes$"),
+            ({"weight": b"w"}, TypeError, "^weight must be a str or None, not bytes$"),
             ({"default_weight": 1.5}, TypeError, "weight must be an int, not float"),
             ({"default_weight": -1}, cg.InvalidWeightError, "nonnegative"),
-            ({"message": 3}, TypeError, "'int' object is not an instance of 'str'"),
-            ({"timestamp": "now"}, TypeError, "timestamp"),
+            ({"message": 3}, TypeError, "^message must be a str, not int$"),
+            ({"message": "\ud800"}, UnicodeEncodeError, "surrogates not allowed"),
+            ({"timestamp": "now"}, TypeError, "timestamp must be an int, not str"),
+            ({"timestamp": 2**63}, cg.LimitExceededError, "^timestamp must be in "),
+            ({"source": "from"}, cg.InvalidValueError, "^the edges have no column 'from' "),
+            ({"nodes": pa.table({"x": ["a"]})}, cg.InvalidValueError, "^the nodes have no column 'id' "),
+            ({"multigraph": "false"}, TypeError, "'str' object is not an instance of 'bool'"),
+            ({"multigraph": 0, "key": "line"}, TypeError, "'int' object is not an instance of 'bool'"),
         ]
         for arguments, kind, message in cases:
             with self.subTest(arguments=arguments), self.assertRaisesRegex(kind, message):
@@ -463,6 +594,28 @@ class Import(ArrowCase):
         s = cg.from_arrow(reader, message="day 1", timestamp=86_400)
         self.assertEqual((s.edge_count, s.message, s.timestamp, s.parent_id), (3, "day 1", 86_400, None))
         self.assertIsNone(cg.from_arrow(table).timestamp)
+
+    def test_a_timestamp_is_converted_once_and_before_the_rows_are_read(self) -> None:
+        class Epoch:
+            """Stands for the next of some numbers, or raises one that is an exception."""
+
+            def __init__(self, *values: Any) -> None:
+                self.values = iter(values)
+
+            def __index__(self) -> int:
+                value = next(self.values)
+                if isinstance(value, Exception):
+                    raise value
+                return int(value)
+
+        epoch: Any = Epoch(5)
+        reader = pa.table(ENDS).to_reader()
+        failure: Any = Epoch(LookupError("no clock"), 6)
+        with self.assertRaisesRegex(LookupError, "no clock"):
+            cg.from_arrow(reader, timestamp=failure)
+        s = cg.from_arrow(reader, timestamp=epoch)
+        self.assertEqual((s.timestamp, s.edge_count), (5, 3))
+        self.assertEqual((list(epoch.values), list(failure.values)), ([], [6]))
 
     def test_errors_name_the_row_and_the_column(self) -> None:
         good = {"source": ["a", "b", "c", "d"], "target": ["b", "c", "d", "e"]}
@@ -565,9 +718,8 @@ class Import(ArrowCase):
         with mock.patch.object(_interop, "_CHUNK", 4), mock.patch.object(_arrow, "_arrow_add_edges", add):
             s = cg.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
         self.assertEqual((s.node_count, s.edge_count), (7, 10))
-        # The first call adds nothing: it checks the default weight.
-        self.assertEqual(log[:4], [(0, []), "read 0", "read 1", (0, [2, 2])])
-        self.assertEqual(log[4:], ["read 2", "read 3", (4, [2, 2]), "read 4", (8, [2])])
+        self.assertEqual(log[:3], ["read 0", "read 1", (0, [2, 2])])
+        self.assertEqual(log[3:], ["read 2", "read 3", (4, [2, 2]), "read 4", (8, [2])])
 
         def failing() -> Iterator[Any]:
             yield pa.record_batch({"source": ["a"], "target": ["b"]}, schema)
@@ -575,6 +727,121 @@ class Import(ArrowCase):
 
         with self.assertRaisesRegex(Exception, "the connection is lost"):
             cg.from_arrow(pa.RecordBatchReader.from_batches(schema, failing()))
+
+    def test_names_with_a_nul(self) -> None:
+        value = {"k\0l": 1, "k": [{"\0": True}]}
+        columns = {"source": ["a"], "target": ["b"], "weight\0note": [7], "x": [value]}
+        table = pa.table(columns)
+        ways = {
+            "table": table,
+            "reader": table.to_reader(),
+            "batch": table.to_batches()[0],
+            "structs": table.to_struct_array(),
+        }
+        if has("pandas"):
+            import pandas as pd
+
+            ways["data frame"] = pd.DataFrame(columns)
+        for way, edges in ways.items():
+            with self.subTest(way):
+                s = cg.from_arrow(edges, pa.table({"id\0": ["b"], "id": ["a"]}))
+                self.assertEqual(s.edges(data=True), [("a", "b", 1, {"weight\0note": 7, "x": value})])
+                self.assertEqual(s.node_attrs("a"), {"id\0": "b"})
+        self.assertEqual(cg.from_arrow(table, weight="weight\0note").edges(), [("a", "b", 7)])
+        with self.assertRaisesRegex(cg.InvalidValueError, r"^the edges have no column 'x\\x00' \(for source\)"):
+            cg.from_arrow(table, source="x\0")
+
+    def test_names_that_a_stream_would_cut(self) -> None:
+        class Plain:
+            """A type of DuckDB without parts."""
+
+            id = "varchar"
+
+            @property
+            def children(self) -> Any:
+                raise ValueError("This type is not nested so it doesn't have children")
+
+        class Told(Stream):
+            """A stream whose maker tells something about the columns."""
+
+            def __init__(self, table: Any, **told: Any) -> None:
+                super().__init__(table)
+                self.__dict__.update(told)
+
+        def of(kind: str, *children: tuple[str, Any]) -> Any:
+            return types.SimpleNamespace(id=kind, children=list(children))
+
+        def nested(name: str) -> list[Any]:
+            """The types of a relation of DuckDB with a field ``name`` far inside."""
+            fields = of("struct", ("a", Plain()), (name, Plain()))
+            array = of(
+                "array", ("child", of("map", ("key", Plain()), ("value", of("list", ("child", fields))))), ("size", 2)
+            )
+            entries = types.SimpleNamespace(id="enum", children=[("values", ["not a name\0"])])
+            return [Plain(), entries, of("union", ("", Plain()), ("a", array))]
+
+        cut, table = "b\0c", pa.table(ENDS)
+        names = ["source", "target"]
+        refused: list[dict[str, Any]] = [
+            {"columns": [*names, cut]},
+            {"columns": (*names, cut)},
+            {"column_names": [*names, cut]},
+            {"columns": names, "dtypes": nested(cut)},
+        ]
+        for told in refused:
+            for title in ("edges", "nodes"):
+                edges, nodes = Told(table, **told), None
+                if title == "nodes":
+                    edges, nodes = Told(table), Told(pa.table({"id": ["a"]}), **told)
+                message = f"^the {title} have a column or field 'b\\\\x00c', whose name would end at the NUL"
+                with self.subTest(told=told, title=title), self.assertRaisesRegex(cg.InvalidValueError, message):
+                    cg.from_arrow(edges, nodes)
+        read: list[dict[str, Any]] = [
+            {},
+            {"columns": names, "dtypes": nested("b")},
+            {"columns": lambda: [cut]},
+            {"columns": None, "dtypes": {"x": "int"}},
+            {"columns": iter([cut])},  # not to be used up
+        ]
+        for told in read:
+            with self.subTest(told=told):
+                self.assertEqual(cg.from_arrow(Told(table, **told)).edge_count, 3)
+        self.assertEqual(list(read[-1]["columns"]), [cut])
+
+    def test_a_dictionary_is_copied_again_unless_it_is_the_same(self) -> None:
+        def encoded(values: Any, *levels: Any) -> Any:
+            """``values`` as the dictionary of the first indices, that as the dictionary of the next, ..."""
+            for indices in levels:
+                values = pa.DictionaryArray.from_arrays(indices, values)
+            return values
+
+        i, j = pa.array([0, 1], pa.int8()), pa.array([1, None, 0], pa.int8())
+        first, second = pa.array(["A", "B"]), pa.array(["C", "D"])
+        structs = [pa.StructArray.from_arrays([encoded(texts, i)], ["s"]) for texts in (first, second)]
+        # The chunks of a column, and how often its texts are copied.
+        cases: dict[str, tuple[list[Any], int]] = {
+            "other texts behind the same indices": ([encoded(first, i, j), encoded(second, i, j)], 2),
+            "in three levels": ([encoded(first, i, i, j), encoded(second, i, i, j)], 2),
+            "in structs": ([encoded(array, i, j) for array in structs], 2),
+            "in one level": ([encoded(first, j), encoded(second, j)], 2),
+            "parts of one array": ([encoded(first[:1], [0, 0]), encoded(first[1:], [0, 0])], 2),
+            "the same array": ([encoded(first, j), encoded(first, i), encoded(first, j)], 1),
+        }
+        copies: list[str] = []
+
+        def column(kind: str, *rest: Any) -> Any:
+            copies.append(kind)
+            return native(kind, *rest)
+
+        native = _native._ArrowColumn
+        for name, (chunks, times) in cases.items():
+            values = pa.chunked_array(chunks)
+            ids = pa.array([f"n{i}" for i in range(len(values))], pa.large_string())
+            copies.clear()
+            with self.subTest(name), mock.patch.object(_arrow, "_ArrowColumn", column):
+                s = cg.from_arrow(pa.table({"source": ids[:0], "target": ids[:0]}), pa.table({"id": ids, "x": values}))
+                self.assertEqual([attrs.get("x") for _, attrs in s.nodes(data=True)], values.to_pylist())
+                self.assertEqual(copies.count("string"), times)
 
     def test_the_order_of_rows_and_columns_does_not_matter(self) -> None:
         table = pa.table({**ENDS, "x": [1, 2, 3], "weight": [4, 5, 6]})
@@ -649,7 +916,7 @@ class Shape(NamedTuple):
 
 def random_shape(rng: random.Random, depth: int = 0) -> Shape:
     kind = rng.choice(["bool", "int", "float", "str", "list", "dict"][: 6 if depth < 3 else 4])
-    names = {"list": ["item"], "dict": rng.sample(["a", "b", "é", ""], rng.randrange(4))}.get(kind, [])
+    names = {"list": ["item"], "dict": rng.sample(FIELDS, rng.randrange(4))}.get(kind, [])
     return Shape(kind, {name: random_shape(rng, depth + 1) for name in names})
 
 
@@ -701,7 +968,7 @@ class Export(ArrowCase):
         directed, multigraph = rng.random() < 0.5, rng.random() < 0.5
         graph = cg.Graph(directed=directed, multigraph=multigraph)
         ids = rng.sample(["a", "b", "c", "日本", "\0", "n" * 40], rng.randrange(7))
-        names = ["x", "y", "", "ü"]
+        names = ["x", "y", "", "ü", "x\0"]
         shapes = [{name: random_shape(rng) for name in rng.sample(names, 3)} for _ in range(2)]
 
         def attrs(shapes: dict[str, Shape]) -> dict[str, Any]:
@@ -837,6 +1104,15 @@ class Polars(unittest.TestCase):
             cg.from_arrow(lazy)
         with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: "):
             cg.from_arrow(pl.DataFrame({**ends, "x": pl.Series([1], dtype=pl.Int128)}))
+        inside = pl.Series(
+            [[[{"a": 1, "k\0l": 2}]]], dtype=pl.Array(pl.List(pl.Struct({"a": pl.Int8, "k\0l": pl.Int8})), 1)
+        )
+        for name, column in (("weight\0", pl.Series([1])), ("x", inside)):
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(cg.InvalidValueError, r"^the edges .* '(weight|k)\\x00l?',"),
+            ):
+                cg.from_arrow(pl.DataFrame({**ends, name: column}))
         with self.assertRaisesRegex(TypeError, r"^column 'x' of the edges holds date32\[day\] values"):
             cg.from_arrow(pl.DataFrame(ends).with_columns(x=pl.date(2026, 1, 1)))
 
@@ -883,6 +1159,113 @@ class Pandas(unittest.TestCase):
         nodes = pd.DataFrame({"size": [1, 2]}, index=pd.Index(["a", "z"], name="id"))
         s = cg.from_arrow(frame[:1], nodes)
         self.assertEqual(s.nodes(data=True), [("a", {"size": 1}), ("b", {}), ("z", {"size": 2})])
+
+    def test_an_index_is_told_by_its_name_whatever_that_looks_like(self) -> None:
+        import pandas as pd
+
+        ends, node = {"source": ["s"], "target": ["t"]}, {"id": ["n"]}
+        # PyArrow gives the second name to an index without one.
+        for name in ("row", "__index_level_0__", "__index_level_5__", "", None):
+            for index in (pd.Index([71], name=name), pd.RangeIndex(71, 72, name=name)):
+                attrs = {} if name is None else {name: 71}
+                with self.subTest(index=index):
+                    s = cg.from_arrow(pd.DataFrame(ends, index=index), pd.DataFrame(node, index=index))
+                    self.assertEqual(s.edges(data=True), [("s", "t", 1, attrs)])
+                    self.assertEqual(s.node_attrs("n"), attrs)
+
+    def test_random_indexes(self) -> None:
+        import pandas as pd
+
+        names = [None, None, "row", "x", "__index_level_0__", "__index_level_1__", 0, 1, 2, ("a", "b")]
+        read = refused = 0
+        for seed in range(300):
+            rng = random.Random(seed)
+            rows, labels = rng.randrange(4), rng.sample(names, rng.choice([1, 1, 2, 3]))
+            columns: dict[Any, list[Any]] = {"id": [f"n{i}" for i in range(rows)]}
+            columns.update((name, [7] * rows) for name in rng.sample(["x", "y", "row"], rng.randrange(3)))
+            levels: list[list[Any]] = [
+                rng.choice(
+                    [[rng.randrange(9) for _ in range(rows)], [rng.choice(["x", "y", None]) for _ in range(rows)]]
+                )
+                # What a level without a name holds does not matter.
+                if name is not None
+                else [rng.choice([1, "x", None, 0.5]) for _ in range(rows)]
+                for name in labels
+            ]
+            index: Any
+            if len(labels) == 1 and rng.random() < 0.3:
+                index, levels = pd.RangeIndex(5, 5 + rows, name=labels[0]), [list(range(5, 5 + rows))]
+            elif len(labels) == 1 and rng.random() < 0.5:
+                index = pd.Index(levels[0], name=labels[0])
+            else:
+                index = pd.MultiIndex.from_arrays(levels, names=labels)
+            frame = pd.DataFrame(columns, index=index, dtype=None if rows else object)
+            named = [(str(name), level) for name, level in zip(labels, levels, strict=True) if name is not None]
+            edges = pd.DataFrame({"source": [], "target": []}, dtype=object)
+            with self.subTest(seed=seed, labels=labels, columns=list(columns)):
+                if {name for name, _ in named} & set(columns):
+                    refused += 1
+                    message = r"^the nodes have two columns '(x|row)', one of which is the index \(rename it, or "
+                    with self.assertRaisesRegex(cg.InvalidValueError, message):
+                        cg.from_arrow(edges, frame)
+                    continue
+                read += 1
+                cells = [*columns.items(), *named]
+                expected = [
+                    (f"n{i}", {name: column[i] for name, column in cells[1:] if column[i] is not None})
+                    for i in range(rows)
+                ]
+                self.assertEqual(typed(cg.from_arrow(edges, frame).nodes(data=True)), typed(expected))
+        self.assertGreater(min(read, refused), 20)
+
+    def test_tables_that_were_made_from_data_frames(self) -> None:
+        import pandas as pd
+
+        ends = {"source": ["s"], "target": ["t"]}
+        index = pd.MultiIndex.from_tuples([(71, 72)], names=["__index_level_0__", None])
+        table = pa.Table.from_pandas(pd.DataFrame(ends, index=index))
+        self.assertEqual(table.column_names, ["source", "target", "__index_level_0__", "__index_level_1__"])
+        for data in (table, Stream(table)):
+            s = cg.from_arrow(data)
+            self.assertEqual(s.edges(data=True), [("s", "t", 1, {"__index_level_0__": 71})])
+        # The columns of a table are those that it has: an argument can name the other one, too, ...
+        s = cg.from_arrow(table, weight="__index_level_1__")
+        self.assertEqual(s.edges(data=True), [("s", "t", 72, {"__index_level_0__": 71})])
+        # ... and a range is none that PyArrow only notes in the metadata.
+        ranges = pd.DataFrame(ends, index=pd.RangeIndex(71, 72, name="row"))
+        self.assertEqual(cg.from_arrow(pa.Table.from_pandas(ranges)).edges(data=True), [("s", "t", 1, {})])
+        table = pa.Table.from_pandas(ranges, preserve_index=True)
+        self.assertEqual(cg.from_arrow(table).edges(data=True), [("s", "t", 1, {"row": 71})])
+        # Nothing is left out for metadata that pandas did not write.
+        for other in (
+            '{"index_columns": ["row"]}',
+            '{"index_columns": ["row"], "columns": []}',
+            "3",
+            "3.1.2",
+            "[]",
+            "",
+        ):
+            with self.subTest(metadata=other):
+                s = cg.from_arrow(table.replace_schema_metadata({"pandas": other}))
+                self.assertEqual(s.edges(data=True), [("s", "t", 1, {"row": 71})])
+
+    def test_data_frames_that_are_refused(self) -> None:
+        import pandas as pd
+
+        frame = pd.DataFrame({"source": ["a"], "target": ["b"]})
+        for column, message in (
+            ([1j], "Unsupported numpy type"),
+            ([2**70], "too big"),
+            ([object()], "Could not convert"),
+        ):
+            with (
+                self.subTest(column=column),
+                self.assertRaisesRegex(TypeError, f"^the edges cannot be read .*{message}"),
+            ):
+                cg.from_arrow(frame.assign(x=column))
+        twice = pd.DataFrame([["a", "b", 1, 2]], columns=["source", "target", "x", "x"])
+        with self.assertRaisesRegex(cg.InvalidValueError, "^the edges have two columns 'x'$"):
+            cg.from_arrow(twice)
 
 
 class WithoutPyArrow(unittest.TestCase):

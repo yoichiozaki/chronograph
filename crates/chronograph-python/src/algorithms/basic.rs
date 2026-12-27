@@ -284,18 +284,23 @@ fn heuristic_value(x: &Bound<'_, PyAny>) -> PyResult<u128> {
             type_name(x)
         )));
     }
-    if x.lt(0)? {
-        // The value itself only while it is small: formatting a huge int can fail (Python limits
-        // int-to-str conversions) and would not help.
-        let got = x
-            .extract::<i128>()
-            .map_or_else(|_| "an int below -2**127".to_owned(), |v| v.to_string());
-        return Err(exc::InvalidValueError::new_err((format!(
-            "heuristic must return a nonnegative int, got {got}"
-        ),)));
+    let int = arg::index(x)?;
+    if let Ok(value) = int.extract::<u128>() {
+        return Ok(value);
     }
-    x.extract::<u128>()
-        .map_err(|_| exc::LimitExceededError::new_err(("heuristic value exceeds 2**128 - 1",)))
+    if !int.lt(0)? {
+        return Err(exc::LimitExceededError::new_err((
+            "heuristic value exceeds 2**128 - 1",
+        )));
+    }
+    // The value itself only while it is small: formatting a huge int can fail (Python limits
+    // int-to-str conversions) and would not help.
+    let got = int
+        .extract::<i128>()
+        .map_or_else(|_| "an int below -2**127".to_owned(), |v| v.to_string());
+    Err(exc::InvalidValueError::new_err((format!(
+        "heuristic must return a nonnegative int, got {got}"
+    ),)))
 }
 
 fn astar(

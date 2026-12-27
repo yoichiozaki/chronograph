@@ -99,7 +99,7 @@ impl Snapshot {
         let mut cur: &Arc<VersionMeta> = &self.inner.meta;
         loop {
             poll();
-            if cur.time.is_none_or(|t| t <= time) {
+            if cur.time().is_none_or(|t| t <= time) {
                 return Some(self.rewind(cur));
             }
             cur = cur.parent.as_ref()?;

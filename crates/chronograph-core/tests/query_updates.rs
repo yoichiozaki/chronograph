@@ -2,12 +2,16 @@
 //! comprehensions, quantifiers, pattern predicates and `EXISTS`; `CREATE`, `MERGE`, `SET`,
 //! `REMOVE`, `DELETE` and `FOREACH` with their atomicity, counters, IDs and determinism.
 
+mod common;
+
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chronograph_core::{
     Attrs, Error, ExecuteResult, Graph, QueryResult, Snapshot, UpdateCounters, Value, algorithms,
     diff, execute, query,
 };
+use common::Rng;
 
 fn q(s: &Snapshot, text: &str) -> QueryResult {
     query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -698,6 +702,131 @@ fn merge_matches_the_weighted_relationships_it_creates() {
     }
 }
 
+/// A value with nulls and NaNs in it, or without.
+fn any_value(rng: &mut Rng, depth: u64) -> Value {
+    let map = |v: Value| Value::Map(Arc::new(Attrs::from([("k".into(), v)])));
+    match rng.below(if depth == 0 { 7 } else { 13 }) {
+        0 => Value::Null,
+        1 => Value::Float(f64::NAN),
+        2 => i(1),
+        3 => Value::Float(1.0),
+        4 => Value::Float(-0.0),
+        5 => s("NaN"),
+        6 => Value::Bool(true),
+        7 | 8 => map(any_value(rng, depth - 1)),
+        _ => {
+            let n = rng.below(4);
+            list((0..n).map(|_| any_value(rng, depth - 1)).collect())
+        }
+    }
+}
+
+/// Null and NaN equal nothing, not even themselves, and so does what holds one of them. A pattern
+/// with such a value never matches, and MERGE would create it again for every row and every time:
+/// it refuses, like Neo4j does for null and NaN. (The openCypher TCK has the case of null and calls
+/// it MergeReadOwnWrites.) Everything else it creates once.
+#[test]
+fn merge_creates_only_what_it_finds_again() {
+    fn equals_itself(v: &Value) -> bool {
+        match v {
+            Value::Null => false,
+            Value::Float(x) => !x.is_nan(),
+            Value::List(items) => items.iter().all(equals_itself),
+            Value::Map(map) => map.values().all(equals_itself),
+            _ => true,
+        }
+    }
+    let nan = Value::Float(f64::NAN);
+    let mut values = vec![
+        list(vec![i(1), i(2)]),
+        list(vec![i(1), Value::Null]),
+        Value::Map(Arc::new(Attrs::from([("key".into(), Value::Null)]))),
+        nan.clone(),
+        list(vec![list(vec![]), nan.clone()]),
+        Value::Null,
+    ];
+    let mut rng = Rng::new(474);
+    values.extend((0..200).map(|_| any_value(&mut rng, 3)));
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    let base = g.commit("base");
+    let mut refused = 0;
+    for (v, form) in values.iter().flat_map(|v| {
+        [
+            ("MERGE (n {v: $v})", (1, 0)),
+            ("MERGE (n:L {u: 1, v: $v, u: 1.0})", (1, 0)),
+            ("MERGE (a)-[r:T {v: $v}]->(b)", (0, 1)),
+            ("MERGE (:A)-[:T {v: $v, weight: 2}]->(:B {v: $v})", (2, 1)),
+            ("FOREACH (x IN [1, 2] | MERGE (:N {v: $v}))", (1, 0)),
+        ]
+        .map(|form| (v, form))
+    }) {
+        let (merge, created) = form;
+        // Two equal rows, after a clause that changed something.
+        let text = format!(
+            "MATCH (a), (b) WHERE id(a) = 'a' AND id(b) = 'b' SET a.seen = 1 WITH a, b \
+             UNWIND [1, 2] AS row {merge}"
+        );
+        let params = BTreeMap::from([("v".to_string(), v.clone())]);
+        let mut g = base.branch();
+        g.add_node("pending").unwrap();
+        let first = execute(&mut g, &text, &params);
+        if equals_itself(v) {
+            let c = first
+                .unwrap_or_else(|e| panic!("{merge}, {v}: {e}"))
+                .counters;
+            assert_eq!((c.nodes_created, c.edges_created), created, "{merge}, {v}");
+            let again = execute(&mut g, &text, &params).unwrap().counters;
+            assert_eq!(again, UpdateCounters::default(), "{merge}, {v}");
+        } else {
+            refused += 1;
+            let what = format!("MERGE cannot create an element whose property `v` is {v}");
+            assert!(
+                matches!(&first, Err(Error::InvalidArgument(m)) if m.contains(&what)),
+                "{merge}, {v}: {first:?}"
+            );
+            let changes = diff(&base, &g.commit("")).unwrap();
+            assert_eq!(changes.added_nodes, ["pending".into()], "{merge}, {v}");
+            assert_eq!(changes.len(), 1, "{merge}, {v}: {changes:?}");
+        }
+        // CREATE takes any value.
+        if merge == "MERGE (n {v: $v})" {
+            let text = text.replace("MERGE", "CREATE");
+            let r = execute(&mut base.branch(), &text, &params).unwrap();
+            assert_eq!(r.counters.nodes_created, 2, "{v}");
+        }
+    }
+    assert!((200..800).contains(&refused), "{refused}");
+    // A property that the pattern names twice has one value in the end.
+    for (map, matches) in [
+        ("{x: 1, x: 2}", false),
+        ("{x: [1], y: 0, x: [1, 1]}", false),
+        ("{weight: 1, weight: 2}", false),
+        ("{x: 1, x: 1.0}", true),
+        ("{weight: 2, weight: 2}", true),
+    ] {
+        for pattern in ["(:A)-[:T MAP]->(:B)", "(n MAP)"] {
+            let text = format!("UNWIND [1, 2] AS i MERGE {}", pattern.replace("MAP", map));
+            let mut g = base.branch();
+            match execute(&mut g, &text, &BTreeMap::new()) {
+                Ok(r) => {
+                    assert!(matches, "{text}");
+                    assert!(r.counters.nodes_created <= 2, "{text}");
+                    assert_eq!(
+                        x(&mut g, &text).counters,
+                        UpdateCounters::default(),
+                        "{text}"
+                    );
+                }
+                Err(e) => {
+                    assert!(!matches, "{text}: {e}");
+                    assert!(e.to_string().contains("has two values"), "{text}: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// `x = map` also sets the properties that the map leaves out, to null: whether that conflicts
 /// with another item, or another row, does not depend on what the element has.
 #[test]
@@ -1113,6 +1242,14 @@ fn delete_takes_lists_of_elements() {
         "MATCH (n) DELETE n:L",
         "MATCH (n) DELETE EXISTS { (n) }",
         "MATCH (n) FOREACH (x IN [1] | DELETE x - 1)",
+        // Which part of a list written there they take is known.
+        "MATCH (n) DELETE head([1, n])",
+        "MATCH (n) DELETE last([n, 1])",
+        "MATCH (n) DELETE tail([n, 1])",
+        "MATCH (n) DELETE head([[n, 1], n])",
+        "MATCH (n) DELETE reverse([n, 1])",
+        "MATCH (n) DELETE [x IN [n, 1]]",
+        "MATCH (n) DELETE [1, 2][..0]",
     ] {
         for g in [&mut Graph::directed(), &mut base.branch()] {
             match execute(g, text, &BTreeMap::new()) {
@@ -1125,6 +1262,120 @@ fn delete_takes_lists_of_elements() {
                 other => panic!("{text}: {other:?}"),
             }
         }
+    }
+}
+
+/// Expressions whose value may hold the node `n`, the relationship `r`, both or neither, with parts
+/// of lists that hold something else as well.
+fn target(rng: &mut Rng, depth: u64) -> String {
+    let leaves = [
+        "n",
+        "n",
+        "r",
+        "m",
+        "null",
+        "1",
+        "'x'",
+        "[]",
+        "startNode(r)",
+        "n.list",
+    ];
+    if depth == 0 {
+        return rng.pick(&leaves).to_string();
+    }
+    let mut sub = || target(rng, depth - 1);
+    let (a, b, c) = (sub(), sub(), sub());
+    match rng.below(24) {
+        0..5 => format!("[{a}, {b}]"),
+        5 => format!("[{a}, {b}, {c}]"),
+        6 => format!("[{a}]"),
+        7 => format!("head({a})"),
+        8 => format!("last({a})"),
+        9 => format!("tail({a})"),
+        10 => format!("reverse({a})"),
+        11 => format!("{a}[..1]"),
+        12 => format!("{a}[1..]"),
+        13 => format!("{a}[0]"),
+        14 => format!("[x IN {a} WHERE x = n]"),
+        15 => format!("[x IN {a} WHERE x IS NOT NULL | {b}]"),
+        16 => format!("[x IN {a} | [x, {b}]]"),
+        17 => format!("[x IN {a}]"),
+        18 => format!("coalesce({a}, {b})"),
+        19 => format!("CASE WHEN true THEN {a} ELSE {b} END"),
+        20 => format!("CASE WHEN false THEN {a} END"),
+        21 => format!("({a} + {b})"),
+        22 => format!("{{k: {a}}}.k"),
+        _ => format!("{{k: {a}}}"),
+    }
+}
+
+/// Behind a `WITH`, the form of a target does not show, so a row decides. The check of the form that
+/// comes before may refuse only what the row would refuse, too, or what gives no element.
+#[test]
+fn delete_refuses_by_form_only_what_a_row_refuses() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    g.set_node_attr("a", "list", list(vec![i(1), i(2)]))
+        .unwrap();
+    let base = g.commit("base");
+    let mut rng = Rng::new(477);
+    // Statements that delete, and those refused by their form or by the row.
+    let (mut deleting, mut form, mut row) = (0, 0, 0);
+    for round in 0..4000 {
+        let text = target(&mut rng, 1 + round % 3);
+        let run = |clauses: &str| {
+            let mut w = base.branch();
+            let pattern = "MATCH (n)-[r]->(m) WHERE id(n) = 'a'";
+            let r = execute(&mut w, &format!("{pattern} {clauses}"), &BTreeMap::new());
+            r.map(|r| (r.counters, w.commit("").content_digest()))
+        };
+        let expected = run(&format!("WITH n, r, m, {text} AS d DETACH DELETE d"));
+        match (run(&format!("DETACH DELETE {text}")), expected) {
+            (Ok(got), Ok(expected)) => {
+                assert_eq!(got, expected, "{text}");
+                deleting += u32::from(got.0 != UpdateCounters::default());
+            }
+            (Err(e), expected) => {
+                let by_form = e
+                    .to_string()
+                    .contains("DELETE needs nodes or relationships, or");
+                match expected {
+                    Ok((counters, _)) => {
+                        assert!(by_form, "{text}: {e}");
+                        assert_eq!(counters, UpdateCounters::default(), "{text}: {e}");
+                    }
+                    Err(expected) if !by_form => {
+                        assert_eq!(e.to_string(), expected.to_string(), "{text}");
+                    }
+                    Err(_) => {}
+                }
+                *(if by_form { &mut form } else { &mut row }) += 1;
+            }
+            (Ok(_), Err(e)) => panic!("{text}: a row refuses it: {e}"),
+        }
+    }
+    assert!(
+        deleting > 400 && form > 700 && row > 1200,
+        "{deleting} delete, {form} are refused by their form, {row} by a row"
+    );
+    // Parts of lists that hold something else as well: the node, or only its relationship.
+    for (text, nodes) in [
+        ("head([n, 42])", 1),
+        ("last([42, n])", 1),
+        ("tail([42, n, r])", 1),
+        ("[n, 42][0]", 1),
+        ("[n, 42][..1]", 1),
+        ("[x IN [n, 42] WHERE x = n]", 1),
+        ("head(reverse([42, n]))", 1),
+        ("head([[n], 42])", 1),
+        ("last(head([[42, n], 42]))", 1),
+        ("coalesce(null, head(['x', n][1..]))", 1),
+        ("[1, 2, [r]][2..]", 0),
+    ] {
+        let text = format!("MATCH (n {{list: [1, 2]}})-[r]->() DETACH DELETE {text}");
+        let c = x(&mut base.branch(), &text).counters;
+        assert_eq!((c.nodes_deleted, c.edges_deleted), (nodes, 1), "{text}");
     }
 }
 

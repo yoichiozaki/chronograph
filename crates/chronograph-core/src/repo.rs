@@ -67,11 +67,12 @@ use crate::cancel::{self, Aside, poll};
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
-use crate::graph::Snapshot;
+use crate::graph::{Graph, Merging, Snapshot};
+use crate::merge::merge_with;
 use crate::rewrite::{replay, replay_commit};
 use crate::sha256::{Sha256, hex};
 use crate::version::{
-    VersionMeta, contained, contained_until, have_one_root, lowest_common_ancestor,
+    VersionMeta, contained, contained_until, have_one_root, is_descendant, lowest_common_ancestor,
 };
 
 mod gc;
@@ -472,13 +473,24 @@ fn decode_object(data: &[u8]) -> Result<Object> {
     })
 }
 
-/// Makes the commit of object `id` again: on `parent`, with `merged` as the version it merged.
+/// Makes the commit of object `id` again: on `parent`, with `merged` as the version it merged. For
+/// `after` see [`Graph::commit_again`](crate::Graph::commit_again).
 fn remake(
     id: CommitId,
     object: Object,
     parent: Option<Snapshot>,
-    merged: Option<Arc<VersionMeta>>,
+    merged: Option<Snapshot>,
+    after: Option<u64>,
 ) -> Result<Snapshot> {
+    let commit = |w: &mut Graph| w.commit_again(&object.message, object.timestamp, after);
+    // Only for a merge that comes out the same is it known how its content came about, which makes
+    // later merges cheaper (`VersionMeta::explained`). The object need not have been made like that.
+    if let (Some(parent), Some(merged)) = (&parent, &merged)
+        && let Ok(version) = merge_with(parent, None, merged, commit)
+        && version.commit_id() == id
+    {
+        return Ok(version);
+    }
     let version = match (object.payload, parent) {
         (Payload::Root(content), _) => {
             let root = Snapshot::from_bytes(&content)?;
@@ -493,18 +505,18 @@ fn remake(
             let mut w = parent.branch();
             w.apply_diff(&changes)
                 .map_err(|e| invalid(format!("commit {id} does not apply to its parent: {e}")))?;
-            w.merging = merged;
-            match object.timestamp {
-                Some(t) => w.commit_at(&object.message, t).map_err(|e| {
-                    // A stored history that cannot be replayed is corrupted, not a bad argument.
-                    let why = match e {
-                        Error::InvalidArgument(m) => m,
-                        other => other.to_string(),
-                    };
-                    invalid(format!("commit {id} cannot follow its parent: {why}"))
-                })?,
-                None => w.commit(&object.message),
-            }
+            w.merging = merged.map(|merged| Merging {
+                version: merged.inner.meta.clone(),
+                explained: false,
+            });
+            commit(&mut w).map_err(|e| {
+                // A stored history that cannot be replayed is corrupted, not a bad argument.
+                let why = match e {
+                    Error::InvalidArgument(m) => m,
+                    other => other.to_string(),
+                };
+                invalid(format!("commit {id} cannot follow its parent: {why}"))
+            })?
         }
         (Payload::Changes(_), None) => unreachable!("an object without a parent is a root"),
     };
@@ -512,6 +524,38 @@ fn remake(
         return Err(invalid(format!("commit {id} does not reproduce its ID")));
     }
     Ok(version)
+}
+
+/// Versions that were rebuilt from others, the last one of each line of parents. The merges of a branch
+/// follow its commits, so the next one to be rebuilt is often near one of them.
+#[derive(Default)]
+struct Rewound(Vec<Snapshot>);
+
+impl Rewound {
+    /// The lines that are kept.
+    const LINES: usize = 8;
+
+    /// Rebuilds `version`, which `snapshot` contains.
+    fn version(&mut self, snapshot: &Snapshot, version: &Arc<VersionMeta>) -> Snapshot {
+        let far = |from: &Snapshot| from.depth().abs_diff(version.depth);
+        let on_line = |from: &Snapshot| {
+            is_descendant(from.meta(), version) || is_descendant(version, from.meta())
+        };
+        // Whether two versions are on one line takes as many steps as they are apart.
+        let mut near: Vec<usize> = (0..self.0.len()).collect();
+        near.sort_by_key(|&i| far(&self.0[i]));
+        let near = near.into_iter().find(|&i| on_line(&self.0[i]));
+        let near = near.filter(|&i| far(&self.0[i]) <= far(snapshot) || !on_line(snapshot));
+        let made = near.map_or(snapshot, |i| &self.0[i]).rewind(version);
+        match near {
+            Some(i) => self.0[i] = made.clone(),
+            None => {
+                self.0.truncate(Self::LINES - 1);
+                self.0.insert(0, made.clone());
+            }
+        }
+        made
+    }
 }
 
 /// The versions that commits are still to be made on, by a key. Each is let go of when the last
@@ -533,6 +577,10 @@ impl<K: Copy + Eq + Hash> Bases<K> {
             links: count,
             versions: HashMap::new(),
         }
+    }
+
+    fn has(&self, key: K) -> bool {
+        self.versions.contains_key(&key)
     }
 
     /// Keeps `version` if a link leads to it.
@@ -1365,26 +1413,28 @@ impl Repository {
             )));
         }
 
-        // The remembered versions that commits are made on, and those that are made here.
-        let mut rewound: HashMap<CommitId, Snapshot> = HashMap::new();
+        // The versions that commits are made on: remembered ones, and those that are made here.
         let mut bases = Bases::new(read().flat_map(|o| o.links.iter()));
+        let mut rewound = Rewound::default();
+        let mut take = |bases: &mut Bases<CommitId>, id| {
+            if let Some((snapshot, version)) = known.get(&id)
+                && !bases.has(id)
+            {
+                bases.add(id, &rewound.version(snapshot, version));
+            }
+            bases.take(id)
+        };
+        // Next to versions that were loaded before, the others get places between them.
+        let mut after = (!known.is_empty()).then_some(0);
         let mut tip = None;
         for c in order {
             let object = objects
                 .remove(&c)
                 .expect("every commit in the order was read");
-            let merged = object.links.merged.map(|m| match known.get(&m) {
-                Some((_, version)) => version.clone(),
-                None => bases.take(m).inner.meta.clone(),
-            });
-            let parent = object.links.parent.map(|p| match known.get(&p) {
-                Some((snapshot, version)) => rewound
-                    .entry(p)
-                    .or_insert_with(|| snapshot.rewind(version))
-                    .clone(),
-                None => bases.take(p),
-            });
-            let version = remake(c, object, parent, merged)?;
+            let parent = object.links.parent.map(|p| take(&mut bases, p));
+            let merged = object.links.merged.map(|m| take(&mut bases, m));
+            let version = remake(c, object, parent, merged, after)?;
+            after = after.map(|_| version.meta().order);
             bases.add(c, &version);
             tip = Some(version);
         }
@@ -1795,8 +1845,8 @@ impl Repository {
     /// Its own commits are those after `base` on the line of parents that leads to `snapshot`, as
     /// far as the tip's history does not hold them; if `snapshot` does not descend from `base` (a
     /// merge into another branch, say), those after the newest one that the tip's history holds.
-    /// A merge among them still records what it merged. If `snapshot` holds the tip already,
-    /// because its writer has merged it, there is nothing to replay. Commits are compared by their
+    /// A merge among them is made again and still records what it merged. If `snapshot` holds the tip
+    /// already, because its writer has merged it, there is nothing to replay. Commits are compared by their
     /// IDs, so it does not matter which in-memory version of a commit `snapshot` was built from.
     /// Returns the published version (`snapshot` itself, or its replay on the version of the tip
     /// that this handle loads).
@@ -1876,12 +1926,12 @@ impl Repository {
             return Ok(snapshot.clone());
         }
         own.reverse();
-        // `snapshot` may belong to another lineage: merges record the versions of `theirs`.
-        replay(snapshot, &own, theirs, |merged| {
-            let id = known_id(merged);
-            let (_, version) = self.version(id)?;
+        // `snapshot` may belong to another lineage: merges are made with the versions of `theirs`.
+        replay(snapshot, &own, theirs, |version| {
+            let id = known_id(version);
+            let (snapshot, version) = self.version(id)?;
             match lowest_common_ancestor(tip, &version) {
-                Some(_) => Ok(version),
+                Some(_) => Ok((snapshot, version)),
                 // This handle has forgotten its versions meanwhile. The caller starts again.
                 None => Err(Error::CommitNotFound(id.to_string())),
             }
@@ -2201,8 +2251,9 @@ fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
     for version in later {
         let [parent, merged] = links(version).map(|link| link.map(|seq| bases.take(seq)));
         let on = parent.expect("a version that descends from `cut` has a parent that does");
-        let merged = merged.map(|v| v.inner.meta.clone());
-        last = replay_commit(tip, version, &on, merged)?;
+        // The content stays, although a merge can have another base in the new history. Then it is a
+        // commit with these changes that records the merge (see `VersionMeta::explained`).
+        last = replay_commit(tip, version, &on, merged.as_ref())?;
         bases.add(version.seq, &last);
     }
     Ok(last)
@@ -3265,34 +3316,38 @@ mod tests {
         }
     }
 
-    /// Every version of one line merges a version of another one that is as long, and older.
+    /// Every version of one line merges a version of another one that is as long, and older: it was
+    /// loaded before.
     #[test]
     fn the_work_for_merges_follows_their_number() {
         use crate::graph::work::{LINKS_FOLLOWED, take};
         use crate::version::VERSIONS_SEARCHED;
 
-        let n = 100;
-        let mut line = vec![Graph::directed().commit("root")];
-        for i in 0..n {
-            line.push(line[i].branch().commit("next"));
+        for n in [50, 200] {
+            let mut line = vec![Graph::directed().commit("root")];
+            for i in 0..n {
+                line.push(line[i].branch().commit("next"));
+            }
+            let merge =
+                |ours: Snapshot, theirs: &Snapshot| crate::merge(&ours, theirs, "").unwrap();
+            let tip = line[1..].iter().fold(line[0].clone(), merge);
+
+            let tmp = TempDir::new("merge-work");
+            let repo = Repository::init(tmp.0.join("r")).unwrap();
+            take(&VERSIONS_SEARCHED);
+            let id = repo.store(&tip).unwrap();
+            let searched = take(&VERSIONS_SEARCHED);
+            assert!(searched <= 5 * n, "{searched} versions searched");
+
+            let handle = Repository::open(repo.path()).unwrap();
+            handle.load(line[n].commit_id()).unwrap();
+            let work = || take(&LINKS_FOLLOWED) + take(&VERSIONS_SEARCHED);
+            work();
+            let loaded = handle.load(id).unwrap();
+            let work = work();
+            assert!(work <= 12 * n, "{work} steps for {n} merges");
+            assert_eq!(loaded.commit_id(), id);
         }
-        let merge = |ours: Snapshot, theirs: &Snapshot| crate::merge(&ours, theirs, "").unwrap();
-        let tip = line[1..].iter().fold(line[0].clone(), merge);
-
-        let tmp = TempDir::new("merge-work");
-        let repo = Repository::init(tmp.0.join("r")).unwrap();
-        take(&VERSIONS_SEARCHED);
-        let id = repo.store(&tip).unwrap();
-        let searched = take(&VERSIONS_SEARCHED);
-        assert!(searched <= 5 * n, "{searched} versions searched");
-
-        let handle = Repository::open(repo.path()).unwrap();
-        handle.load(line[n].commit_id()).unwrap();
-        take(&LINKS_FOLLOWED);
-        let loaded = handle.load(id).unwrap();
-        let followed = take(&LINKS_FOLLOWED);
-        assert!(followed <= 5 * n, "{followed} links followed");
-        assert_eq!(loaded.commit_id(), id);
     }
 
     #[test]

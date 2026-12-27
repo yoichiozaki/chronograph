@@ -9,7 +9,7 @@ use super::super::analysis::{children, is_aggregate};
 use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
-use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, Pattern, RelPat, Statement};
+use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, Statement};
 use super::super::value::Slots;
 use super::keys::Part;
 use crate::attrs::Value;
@@ -25,36 +25,14 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
     if !stmt.subqueries.is_empty() {
         return Some("a pattern predicate or an EXISTS subquery");
     }
-    let reserved = |v: &Option<String>| v.as_deref().is_some_and(|v| v.starts_with('\0'));
-    let named = |p: &Pattern| {
-        let steps = p.steps.iter();
-        reserved(&p.start.var)
-            || steps
-                .into_iter()
-                .any(|(r, n)| reserved(&r.var) || reserved(&n.var))
-    };
     for part in &stmt.parts {
         let mut steps = 0;
         for clause in &part.clauses {
             match &clause.kind {
                 ClauseKind::Match { patterns, .. } => {
-                    if patterns.iter().any(named) {
-                        return Some("a variable name that starts with NUL");
-                    }
                     steps += patterns.iter().map(|p| 1 + p.steps.len()).sum::<usize>();
                 }
-                ClauseKind::Unwind { var, .. } => {
-                    if var.starts_with('\0') {
-                        return Some("a variable name that starts with NUL");
-                    }
-                    steps += 1;
-                }
-                ClauseKind::With(p) => {
-                    if p.items.iter().any(|(_, name)| name.starts_with('\0')) {
-                        return Some("a variable name that starts with NUL");
-                    }
-                    steps += 1;
-                }
+                ClauseKind::Unwind { .. } | ClauseKind::With(_) => steps += 1,
                 ClauseKind::Return(_) => {}
                 _ => return Some("a clause that changes the graph"),
             }
