@@ -229,18 +229,21 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 
 ## Tests
 
-- [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the network
-  on the WebAssembly engine without a browser. It compares the visible satellites with the definition
-  of 25 degrees; the events with the closed form of the network; every link of many versions (new,
-  old, on branches and on branches of branches) with a replay of the events; every version of the
-  first second, and those that share a microsecond, with the event of their number; the routes with a
-  separate Dijkstra; the recorded latencies with that Dijkstra, version by version; a table that is
-  refreshed now and then, watched and looked up later, with one from scratch for the links of its
-  refresh whose ways are followed through the links of the moment; the versions around every refresh, and
-  the branches from them, by each way that leads there, which must all show the same; the memory after
-  400,000 versions with its bound; and the measured time of a table from scratch with that of a simulated
-  machine. It runs the worker, too, and sends it hundreds of random commands without waiting for its
-  frames: they must agree with a model of what the commands mean.
+- [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the
+  network on the WebAssembly engine without a browser. It compares the visible satellites with the
+  definition of 25 degrees; the events with the closed form of the network; every link of many
+  versions (new, old, on branches and on branches of branches) with a replay of the events; every
+  version of the first second, and those that share a microsecond, with the event of their number;
+  the routes with a separate Dijkstra; the recorded latencies with that Dijkstra, version by
+  version; a table that is refreshed now and then, watched and looked up later, with one from
+  scratch for the links of its refresh whose ways are followed through the links of the moment; the
+  versions around every refresh, and the branches from them, by each way that leads there, which
+  must all show the same; a version that was chosen with itself, after the lines beside it have
+  changed; the memory after 400,000 versions with its bound; and the measured time of a table from
+  scratch with that of a simulated machine. It runs the worker, too, and sends it hundreds of random
+  commands without waiting for its frames: they must agree with a model of what the commands mean.
+  What a frame says about the cities that a failure moves away must be what a Dijkstra on the links
+  with and without the satellite gives, from every city that the routes start from.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
@@ -250,10 +253,11 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the
-  field, the buttons, the keys and the cells, how many there are on each line and what a number without
-  a version leads to, the storm, the keyboard, small screens, reduced motion, what is chosen while the
-  engine loads, quick clicks and keys with a slow worker, a machine without a graphics card, a browser
-  without WebGL, and that it asks no other server for anything.
+  field, the buttons, the keys and the cells, how many there are on each line and what a number
+  without a version leads to, that a chosen version stays, what the failures mean from another city,
+  the card of a city in another version, the storm, the keyboard, small screens, reduced motion,
+  what is chosen while the engine loads, quick clicks and keys with a slow worker, a machine without
+  a graphics card, a browser without WebGL, and that it asks no other server for anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

@@ -2470,8 +2470,8 @@ order.
       median from one function. The published figures stay as they were measured, with a note on what the
       old median was.
 
-    The third review found figures that were right at another moment, for another year, or for a network
-    that the lab did not have.
+    The third review found figures that were right for another moment, another year or another network than
+    the one on display, or that counted something else than their labels said.
 
     - **An animation has no time of its own (#570).** While an event strikes, the Lab's map still shows the
       state before it, and the counter of lost pallet-days took that state without the days that it had
@@ -2525,17 +2525,19 @@ order.
       would help. A spread of zero that two or more events show is still ± 0. Rejected: pooling strata with
       single events (an upper bound at best, and the reader would have to know which); an error of the other
       strata alone (too small, and it would not say so).
-    - **The version that somebody has chosen stays until he chooses another (#574).** To show a line went by
-      the clock, and the clock stands for the last version of its microsecond. So a click on the line that
-      was on display already, or dropping the branch beside it, moved on from version 18,239 to 18,240.
-      Showing a line again does nothing now. Another line keeps the version, too, if both have it, for it is
-      the same one there; only if not, the clock decides. A new branch still begins with its own version.
-    - **A comparison is as old as the versions that it compares, at most (#575).** What the failures mean for
-      the cities was computed five times per second and kept. After a pause it was of a moment before; after
-      another city or mode was chosen, it was of routes that nobody saw any more. At rest it is computed for
-      the frame that it goes into. While the network runs it may be 200 ms old (a storm makes it cost two),
-      and any command makes it void, whatever the command does: a list of those that matter would be one more
-      thing to keep complete. The card of a city, whose latency stayed that of the click, follows as well.
+    - **The version that somebody has chosen stays until he chooses another (#574).** Showing a line went
+      by the clock, and the clock stands for the last version of its microsecond. So a click on the line
+      that was on display already, or dropping the branch beside it, moved on from version 18,239 to
+      18,240. Showing a line again does nothing now. Another line keeps the version, too, if both have
+      it, for it is the same one there; only if not, the clock decides. A new branch still begins with
+      its own version.
+    - **A comparison belongs to the tables that it compares (#575).** What the failures mean for the
+      cities was computed five times per second and kept. After a pause it was of a moment before; after
+      another city or mode was chosen, it was of routes that nobody saw any more. At rest it is computed
+      for the frame that it goes into. While the network runs it may be 200 ms old (in a storm it takes
+      two of them), and any command makes it void, whatever the command does: a list of those that matter
+      would be one more thing to keep complete. The card of a city, whose latency stayed that of the
+      click, follows as well.
     - **The example follows the rule of the page (#590).** "A version has one state" had changed the page and
       not the Python example, which went on replacing a table at the very moment it was due, so at 15, 30, 45
       and 60 seconds the two told of different routes in the same version. The percentages of the guide are
