@@ -1012,14 +1012,14 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
   would delete. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
-- **What stays.** The histories of all refs and of `keep_commits` stay, with all that was merged
-  into them, and so does every commit younger than `min_age_seconds`, with its history. The age of a
-  commit counts from when it was last stored or fetched (also when it was there already), or from
-  when a ref let go of it. It protects commits that are held by their IDs alone: between `store` and
-  `update_ref`, between `fetch` and the merge of what it brought, during an upload, or while
-  somebody reads on in the history of a ref that has moved. Choose a minimum age longer than such
-  pauses. With `0`, a commit that no ref reaches can be gone at any moment; it can be stored again
-  and has the same ID.
+- **What stays.** The histories of all refs and of `keep_commits` (an iterable of commit IDs; one ID
+  alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
+  younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last
+  stored or fetched (also when it was there already), or from when a ref let go of it. It protects
+  commits that are held by their IDs alone: between `store` and `update_ref`, between `fetch` and
+  the merge of what it brought, during an upload, or while somebody reads on in the history of a ref
+  that has moved. Choose a minimum age longer than such pauses. With `0`, a commit that no ref
+  reaches can be gone at any moment; it can be stored again and has the same ID.
 - **Others can read and write during a collection**, in all threads and processes and with any
   minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
   `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred
