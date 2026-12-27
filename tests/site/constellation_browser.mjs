@@ -6,8 +6,8 @@
 // The browser is found through CHROME_PATH or the usual install locations; without one the check
 // is skipped (exit 0), unless CHRONOGRAPH_REQUIRE_BROWSER=1. The checks cover the network running
 // live in the worker, the globe being drawn, the three ways to keep a route table, the storm on its
-// branch, rewinding, keyboard and small screens, reduced motion, a machine without a graphics card
-// and a browser without WebGL.
+// branch, rewinding, keyboard and small screens, reduced motion, commands that cross the frames of
+// a slow worker, a machine without a graphics card and a browser without WebGL.
 // tests/site/constellation.mjs checks the results themselves, against independent computations.
 
 import { browserChecks } from "./browser.mjs";
@@ -236,9 +236,32 @@ await browserChecks(
     await evaluate(`(() => { const f = document.getElementById("version"); f.value = "18241"; f.dispatchEvent(new Event("change")); })()`);
     const lost = await shows(18241, "at 0:10.720695", "the lost satellite");
     check("a branch starts from a single version", /^S\d-\d+-\d+ fails with \d+ links at 0:10\.720695$/.test(lost.change), JSON.stringify(lost));
+    // The count and the numbers are those of the line on display.
+    const numbers = async (line) => {
+      await evaluate(click(`[data-line="${line}"]`));
+      await until(`document.getElementById("app").dataset.shown === "${line}" && document.querySelector('[data-line="${line}"]').getAttribute("aria-pressed") === "true"`, `line ${line}`);
+      return evaluate(`(() => { const f = document.getElementById("version"); return { count: ${text("rate")}, unit: ${text("rate-unit")}, kept: ${text("kept")}, newest: ${text("newest")}, min: f.min, max: f.max }; })()`);
+    };
+    const [asItIs, onBranch] = [await numbers(0), await numbers(1)];
+    const fits = ({ count, kept, newest, min, max }) => min === "0" && count === Number(max).toLocaleString("en-US") && kept === count && newest === count;
+    check("the count is that of the line on display", fits(asItIs) && fits(onBranch) && Number(onBranch.max) < Number(asItIs.max) && asItIs.unit === "versions can be opened, by time or by number" && onBranch.unit === "versions can be opened on the branch, by time or by number", JSON.stringify([asItIs, onBranch]));
+    const before = await display();
+    await evaluate(`(() => { const f = document.getElementById("version"); f.focus(); f.select(); })()`);
+    await t.text(asItIs.max);
+    await t.key("Enter");
+    const none = `There is no version ${asItIs.count} on the branch: 0 to ${onBranch.count} can be opened.`;
+    await until(`${text("change")} === ${JSON.stringify(none)}`, "the answer").catch(() => {});
+    const refused = await display();
+    check("a number that the line does not have opens nothing, and the page says so", refused.change === none && refused.said === none && refused.version === before.version && refused.clock === before.clock, JSON.stringify([before, refused]));
+    await evaluate(`document.getElementById("back").click()`);
+    await until(`document.getElementById("version").value === "${Number(before.version) - 1}"`, "one version back");
+    check("until the next command", !(await evaluate(text("change"))).startsWith("There is no version"));
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = ""; f.dispatchEvent(new Event("change")); })()`);
+    await t.sleep(200);
+    check("a field that is left empty shows the version again", (await display()).version === String(Number(before.version) - 1), (await display()).version);
     // At the ends the buttons do nothing, and keep the focus.
     await evaluate(click("#discard"));
-    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "-7"; f.dispatchEvent(new Event("change")); document.getElementById("back").focus(); })()`);
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "0"; f.dispatchEvent(new Event("change")); document.getElementById("back").focus(); })()`);
     await shows(0, "The launch", "the launch");
     await t.key(" ");
     await t.sleep(200);
@@ -290,10 +313,105 @@ await browserChecks(
     await until(`/^Until the next refresh/.test(${text("mode-note")})`, "the old table again");
     await t.sleep(300);
     check("switched off and on again, too, and the exact routes are there in between", !exact.routes.includes("cut off") && JSON.stringify(await outage()) === JSON.stringify(paused), JSON.stringify([exact, await outage()]));
+    // Version 25,587 is on display after 15 seconds, when a table is due. It keeps the one that it had,
+    // whether one goes to that moment or to that number; the next version has the new one.
+    await evaluate(click("#play"));
+    await until(`Number(document.getElementById("strip").getAttribute("aria-valuenow")) >= 16`, "sixteen seconds", 120000);
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused"`, "the pause");
+    await evaluate(`document.getElementById("strip").focus()`);
+    await t.key("Home");
+    await until(`${text("clock")} === "0:00.0"`, "the launch");
+    await t.key("PageUp");
+    const worth = async (version) => {
+      await until(`document.getElementById("version").value === "${version}" && ${text("strip-title")}.includes("Version ${version.toLocaleString("en-US")} ")`, `version ${version}`).catch(() => {});
+      const { note, routes, clock } = await outage();
+      return { clock, state: `${note} ${routes}` };
+    };
+    const byTime = await worth(25587);
+    await t.text(".");
+    const renewed = await worth(25588);
+    await t.text(",");
+    const byNumber = await worth(25587);
+    check("a version has one table, by its time and by its number", byTime.clock === "0:15.0" && byTime.state === byNumber.state && byTime.state.includes("32 of 119 cities were cut off") && renewed.state.includes(" 0 of 119 cities were cut off"), JSON.stringify([byTime, renewed, byNumber]));
+
+    // The engine takes two seconds to load. What can be chosen before counts, the rest has to wait.
+    let undo = await t.before(`window.Worker = class extends Worker {
+      constructor(url, options) {
+        const late = "const load = self.fetch; self.fetch = (...of) => new Promise((ok) => setTimeout(() => ok(load(...of)), 2000));";
+        super(URL.createObjectURL(new Blob(["import '" + url + "';" + late], { type: "text/javascript" })), options);
+      }
+    };`);
+    await t.open(PAGE);
+    await until(`document.getElementById("source").options.length > 100`, "the cities");
+    await evaluate(`document.getElementById("source").focus()`);
+    await t.key("ArrowDown");
+    const waiting = `["play", "storm", "first-hop", "back", "forth", "version"].filter((id) => document.getElementById(id).disabled).length`;
+    const loading = await evaluate(`[document.getElementById("app").dataset.state, document.getElementById("source").selectedOptions[0].text, ${waiting}].join()`);
+    const names = () => evaluate(`({ state: document.getElementById("app").dataset.state, picker: document.getElementById("source").selectedOptions[0].text, label: document.querySelector("[data-source]").textContent, title: ${text("strip-title")}, selected: document.querySelector("#routes tr.selected button")?.textContent })`);
+    const agree = ({ state, picker, label, title, selected }, city) => state === "running" && picker === city && label === city && selected !== city && title.startsWith(`${city} to ${selected}, `);
+    await until(`document.querySelectorAll("#routes tr").length > 6`, "the first version");
+    await t.sleep(300);
+    const chosen = await names();
+    check("a city that is chosen while the engine loads is where the routes start", loading.startsWith("loading,London,") && agree(chosen, "London"), JSON.stringify([loading, chosen]));
+    check("what needs the network waits for it", loading.endsWith(",6") && (await evaluate(waiting)) === 0, loading);
+    await undo();
+
+    // Commands take 300 ms to the worker here, so that every click crosses the frames that come
+    // before the answer to it.
+    undo = await t.before(`window.Worker = class extends Worker { postMessage(...message) { setTimeout(() => super.postMessage(...message), 300); } };`);
+    await t.open(PAGE);
+    await until(`document.querySelectorAll("#routes tr").length === 8`, "the first version");
+    const crossed = [];
+    for (const mode of ["follow", "recompute", "refresh"]) {
+      await evaluate(click(`input[value="${mode}"]`));
+      // The first row still leads to the city that has just become the source.
+      const city = await evaluate(`(() => {
+        const [picker, row] = ["#source", "#routes button"].map((s) => document.querySelector(s));
+        picker.value = [...picker.options].find((o) => o.text === row.textContent).value;
+        picker.dispatchEvent(new Event("change"));
+        row.click();
+        return row.textContent;
+      })()`);
+      await until(`document.querySelector("[data-source]").textContent === "${city}" || document.getElementById("app").dataset.state === "broken"`, `routes from ${city}`);
+      const now = await names();
+      await evaluate(click("#play"));
+      await until(`${text("clock")} !== "0:00.0"`, `the clock in the mode ${mode}`).catch(() => {});
+      const on = await evaluate(text("clock"));
+      await evaluate(`document.getElementById("strip").focus()`);
+      await t.key("Home");
+      await until(`${text("clock")} === "0:00.0" && ${text("pace")} === "paused"`, `the launch in the mode ${mode}`).catch(() => {});
+      const back = await evaluate(text("clock"));
+      crossed.push({ mode, ok: agree(now, city) && on !== "0:00.0" && back === "0:00.0" && agree(await names(), city), city, ...now, on, back });
+    }
+    check("a click on the row of the new source changes nothing, in every mode", crossed.every((c) => c.ok), JSON.stringify(crossed));
+    // A target that is still there stays: a city, not a place in the list.
+    await evaluate(`[...document.querySelectorAll("#routes button")].find((b) => b.textContent === "Sydney").click()`);
+    await evaluate(`(() => { const s = document.getElementById("source"); s.value = [...s.options].find((o) => o.text === "Cairo").value; s.dispatchEvent(new Event("change")); })()`);
+    await until(`document.querySelector("[data-source]").textContent === "Cairo"`, "routes from Cairo");
+    const kept = await names();
+    check("the target stays when the source changes", agree(kept, "Cairo") && kept.selected === "Sydney", JSON.stringify(kept));
+    // Quick keys count one by one.
+    await evaluate(click('input[value="follow"]'));
+    await evaluate(click("#play"));
+    await until(`Number(document.getElementById("strip").getAttribute("aria-valuenow")) >= 9`, "nine seconds", 120000);
+    await evaluate(click("#play"));
+    await t.sleep(1200);
+    const where = () => evaluate(`({ time: Number(${text("clock")}.slice(2)), version: Number(document.getElementById("version").value) })`);
+    const from = await where();
+    await evaluate(`document.getElementById("strip").focus()`);
+    for (let i = 0; i < 4; i++) await t.key("ArrowLeft");
+    await t.sleep(1200);
+    const seconds = await where();
+    await t.text(",,,,,");
+    await t.sleep(1200);
+    const versions = await where();
+    check("quick keys count one by one", Math.abs(from.time - seconds.time - 4) < 0.11 && versions.version === seconds.version - 5, JSON.stringify([from, seconds, versions]));
+    await undo();
 
     // Without a graphics card the processor draws; here every picture takes 25 ms more.
     const pixels = `(() => { const c = document.getElementById("globe"); return c.width * c.height; })()`;
-    let undo = await t.before(`
+    undo = await t.before(`
       const get = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (kind, options) {
         return options?.failIfMajorPerformanceCaveat ? null : get.call(this, kind, options);

@@ -3156,13 +3156,14 @@ module instance, and times every step around its engine calls with `performance.
 the curation commits stayed incremental and that the merge finds the semantic conflict. After the last
 timed step it compares the reasoner, the validator and the standing query of each of the 7 versions that
 the timed steps made with fresh ones (those of the table, where it has one): every entailed and every
-inferred triple, the unsatisfiable classes, the inconsistencies, every field of every validation result
-and every row. On the day of the figures below it compared less: the numbers of triples and of results of
-the integrated version, and the reasoner after the curation commits. A run with all 21 comparisons on
-2026-12-26 found no difference. The browser column is the page's own timing table (`window.studio.timings`) from three runs of
-`tests/site/ontology_studio_browser.mjs` in headless Chrome 159 on the built site. Windows 11,
-Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other builds were running on the
-machine, so the times are indicative. The raw output is under the ignored
+inferred triple, the unsatisfiable classes, the inconsistencies and every field of every validation result
+as sets, and the standing query as a table, its columns and its rows in their order. On the day of the
+figures below it compared less: the numbers of triples and of results of the integrated version, and the
+reasoner after the curation commits. A run with all 21 comparisons on 2026-12-26 found no difference, nor
+did one on 2026-12-27 that compares the order too. The browser column is the page's own timing table
+(`window.studio.timings`) from three runs of `tests/site/ontology_studio_browser.mjs` in headless Chrome
+159 on the built site. Windows 11, Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other
+builds were running on the machine, so the times are indicative. The raw output is under the ignored
 `build/bench-ontology-studio/`.
 
 | Step | Node.js median | Range | Chrome median (3 runs) |
@@ -3246,6 +3247,9 @@ below it compared fewer: those of the `advance` rows and the network's newest on
   was busy with other builds, which allows comparisons only. In three runs, each with both programs
   in turn in one process (30 times 10 s of network time and 240 moments of the past for each), the
   medians per version were 1 to 4% higher and those of opening a version 22 to 28% lower.
+- The two medians of 60 are the upper one of the two values in the middle: that is what the script took
+  then. Now it takes the mean of the two, like the benchmark of the Ontology Studio. In five runs on a
+  busy machine, on 2026-12-27, that made them 0.001 to 0.23 ms lower.
 - One request for a list of commits takes a quarter of the time that three requests per commit take.
 - In Python, `examples/constellation.py --seconds 60` took 5.3 µs per version, and the same loop in
   Rust 3.1 µs, of which the edit takes 1.2, the commit 0.3 and the index 1.6 (346 µs from scratch).

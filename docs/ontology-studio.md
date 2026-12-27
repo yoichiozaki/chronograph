@@ -26,7 +26,7 @@ engine when you open it.
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
-| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query` |
+| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
 | History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
@@ -163,26 +163,35 @@ inverse of the commit's own change with the three-way rule. The Undo box offers 
 commits, found by following the recorded parents and merged versions from the branch's head.
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
-and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query`;
-Datalog builds a `datalog` index and keeps it for `explain` while its answer is on display; SPARQL
-is enabled when the engine has the `sparql_query` operation, reads its JSON results back into node
-IDs, and commits `sparql_update` requests on the selected branch (the update examples repair the
-malformed case IDs and the uncoded sexes, and the validator re-checks only the cases they touch). A
-new language is one more entry. The parameters of a query are a JSON object that is read as exactly
-as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53, `1.0` is a
-float, and a repeated name is an error.
+and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query` with
+`typed`, which tells floats from integers; Datalog builds a `datalog` index and keeps it for `explain`
+while its answer is on display; SPARQL is enabled when the engine has the `sparql_query` operation, reads
+its JSON results back into node IDs, and commits `sparql_update` requests on the selected branch (the
+update examples repair the malformed case IDs and the uncoded sexes, and the validator re-checks only the
+cases they touch). A new language is one more entry. The parameters of a query are a JSON object that is
+read as exactly as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53,
+`1.0` is a float, and a repeated name is an error.
 
 The table of an answer shows resources by their labels and literals as RDF tells them apart: the text
 in quotes with its language and direction (`"Leber"@de`) or its datatype (`"2.50"^^xsd:decimal`), as in
-the reports, derivations and differences of the other views. Numbers keep all their digits. Every
-string of a SPARQL answer is an RDF term; a string of Cypher or Datalog is read as a literal only if the
-version has that node, because `'"quoted" text'` is a text like any other. *Exact values* shows the
-same rows in full: N-Triples terms for SPARQL, JSON for the others.
+the reports, derivations and differences of the other views. Numbers keep all their digits, and a float
+its decimal point: `1.0` is not the integer `1`, also in a list or a map. Every string of a SPARQL answer
+is an RDF term, and a variable that a solution leaves unbound is empty, whatever its name; a string of
+Cypher or Datalog is read as a literal only if the version has that node, because `'"quoted" text'` is a
+text like any other, also with an escape that N-Triples does not have. *Exact values* shows the same rows
+in full: canonical N-Triples terms (`UNDEF` for an unbound variable) for SPARQL, JSON for the others.
 
 A watched Cypher query is one more standing query, which every later commit on the branch moves. It
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
 the commit stands and is shown, the watch ends at the last version it could follow, and the page
-says where and why.
+says where and why. Nothing else ends it: how its rows are shown is not a matter of the watch.
+
+**The figures of an export.** An annotation is a statement about a triple: RDF 1.2 makes it through a
+reifier, a resource that `rdf:reifies` the triple in the same graph. A version keeps most annotations as
+attributes of the triple's edge, and as triples those that an edge cannot hold (a second value, a reifier
+with a name). SPARQL sees both as reifiers, as the written text has them, so the studio counts with
+SPARQL: the statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each
+once. The same properties of a resource that reifies nothing are ordinary triples and change neither.
 
 **Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
 live as long as the page. Everything else is released when it is done with, after an error too: the
@@ -239,7 +248,7 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL updates, query parameters as exact as literals, literals with one text that stay apart, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
 | `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls, what the page shows when an action fails, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 

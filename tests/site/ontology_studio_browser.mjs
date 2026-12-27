@@ -164,9 +164,17 @@ await browserChecks(page, async (t) => {
   const literals = await answer("sparql", `SELECT ?value WHERE { VALUES ?value { "test"@en "test"@ja "test" "test"^^<urn:code> "0.50"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://clinic.example/onto#Lung> UNDEF } }`);
   check("literals keep their language and datatype", literals[0] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^xsd:decimal'], ["Lung (Clinic)"], ["–"]]), literals[0]);
   check("exact values are RDF terms in full", literals[1] === JSON.stringify([['"test"@en'], ['"test"@ja'], ['"test"'], ['"test"^^<urn:code>'], ['"0.50"^^<http://www.w3.org/2001/XMLSchema#decimal>'], ["<http://clinic.example/onto#Lung>"], ["UNDEF"]]), literals[1]);
+  const names = await answer("sparql", `SELECT ?constructor ?toString ?__proto__ WHERE { VALUES (?constructor ?toString ?__proto__) { (UNDEF "a" UNDEF) ("b" UNDEF <urn:c>) } }`);
+  check("a variable that is not bound is empty, whatever its name", JSON.stringify(names) === JSON.stringify(['[["–","\\"a\\"","–"],["\\"b\\"","–","<urn:c>"]]', '[["UNDEF","\\"a\\"","UNDEF"],["\\"b\\"","UNDEF","<urn:c>"]]']), `${names} ${await alert()}`);
   const values = await answer("cypher", `RETURN 0.0001 AS rate, 0.0 AS zero, 9007199254740993 AS big, '"quoted" text' AS quoted, '"no node"@en' AS like, '' AS none, [9007199254740993, 0.25] AS list, null AS missing`);
-  check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
-  check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
+  check("numbers keep their digits, and text is not taken for a literal", values[0] === JSON.stringify([["0.0001", "0.0", "9,007,199,254,740,993", '"quoted" text', '"no node"@en', "(no text)", "[9007199254740993, 0.25]", "–"]]), values[0]);
+  check("exact values are JSON in full", values[1] === JSON.stringify([["0.0001", "0.0", "9007199254740993", '"\\"quoted\\" text"', '"\\"no node\\"@en"', '""', "[9007199254740993, 0.25]", "null"]]), values[1]);
+  const numbers = await answer("cypher", "RETURN 1 AS a, 1.0 AS b, -0.0 AS c, [1, 1.0, {x: 2.0}] AS d");
+  check("a float is not taken for an integer", numbers.every((rows) => rows === JSON.stringify([["1", "1.0", "-0.0", '[1, 1.0, {"x": 2.0}]']])), numbers.join(" "));
+
+  const texts = ['"\\Uffffffff"', '"\\uZZZZ"@en'];
+  const almost = await answer("cypher", `RETURN ${texts.map((text) => JSON.stringify(text)).join(" AS a, ")} AS b`);
+  check("a text that only begins like a literal is shown as it is", JSON.stringify(almost) === JSON.stringify([JSON.stringify([texts]), JSON.stringify([texts.map((text) => JSON.stringify(text))])]) && (await alert()) === "", `${almost} ${await alert()}`);
 
   // The workflow through the page's own controls.
   await show("repair");
@@ -205,8 +213,19 @@ await browserChecks(page, async (t) => {
   await click("run-query");
   check("a SPARQL query runs on the viewed version", /rows? in/.test(await status()), await status());
 
-  // A watched query that fails on new data: the commit is shown, and the failure beside it.
+  // A watched query goes on whatever text it finds.
+  await language("cypher");
+  await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN $text AS text");
+  await fill("query-params", JSON.stringify({ text: texts[0] }));
+  await click("watch");
+  await update("INSERT DATA { <urn:new> <urn:p> <urn:y> . }");
+  await update("DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
+  const feed = (await cells("#query .wide")).map((row) => row.slice(2, 5));
+  check("a text that only begins like a literal ends no watch", JSON.stringify(feed) === JSON.stringify([["incremental", texts[0], "–"], ["incremental", "–", texts[0]]]) && (await alert()) === "", `${JSON.stringify(feed)} ${await alert()}`);
+  await language("cypher");
+  await click("watch");
 
+  // A watched query that fails on new data: the commit is shown, and the failure beside it.
   const place = () => evaluate(`({ viewed: document.getElementById("version").value, head: studio.head("main").version, watch: studio.watch?.version ?? null, commits: studio.order.length })`);
   await language("cypher");
   await fill("query-text", "MATCH (n) WHERE id(n) = 'urn:new' RETURN 1/0 AS value");
@@ -297,8 +316,8 @@ await browserChecks(page, async (t) => {
   await t.sleep(100);
   const roomy = await frame();
   await t.emulate({ size: [360, 740] });
-  await t.sleep(100);
-  await evaluate(`document.querySelector("#sources [role=region]")?.focus()`);
+  await until(`document.querySelector("#sources [role=region]")`, "a table that scrolls");
+  await evaluate(`document.querySelector("#sources [role=region]").focus()`);
   const cramped = await frame();
   await key("ArrowRight");
   await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);

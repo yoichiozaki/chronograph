@@ -22,6 +22,7 @@ import {
   parseLiteral,
   parseParams,
   QUERY_BACKENDS,
+  RDF,
   Studio,
   SUBCLASS,
   termOfBinding,
@@ -58,6 +59,13 @@ const acyclic = (steps) => {
 const SH = "http://www.w3.org/ns/shacl#";
 const DIAGNOSIS = "http://cases.example/ns#diagnosis";
 
+/** Texts that begin like literals of N-Triples and are none: escapes without a character, a line break,
+ * and ends that are no language, direction or datatype. */
+const ALMOST = [
+  ...["\\Uffffffff", "\\U00110000", "\\uD83D", "\\U0000DE00", "\\uZZZZ", "\\u12", "\\u+123", "\\u0x41", "\\U0001F60", "\\q", "a\nb", "a\rb"].map((text) => `"${text}"`),
+  '"\\', '"\\"', '"\\u', '"\\u004', '"x"@', '"x"@en us', '"x"@en--up', '"x"@1', '"x"^^', '"x"^^<>', '"x"^^<urn:a', '"x"^^<urn:a b>', '"x"^^urn:a',
+];
+
 check("literals, compact IRIs and numbers decode exactly", () => {
   assert.deepEqual(parseLiteral('"Viral infection"@en-gb'), {
     value: "Viral infection",
@@ -78,7 +86,8 @@ check("literals, compact IRIs and numbers decode exactly", () => {
     datatype: "http://www.w3.org/2001/XMLSchema#string",
   });
   assert.equal(parseLiteral('"2026-02-30"^^<http://www.w3.org/2001/XMLSchema#date>').datatype, "http://www.w3.org/2001/XMLSchema#date");
-  for (const notLiteral of ["http://ex/a", "_:b1", "<<( <http://ex/s> <http://ex/p> <http://ex/o> )>>", '"open', '"x"junk']) {
+  assert.equal(parseLiteral('"\\u0041\\U0010FFFF\\\'\\f"').value, "A\u{10ffff}'\f");
+  for (const notLiteral of ["http://ex/a", "_:b1", "<<( <http://ex/s> <http://ex/p> <http://ex/o> )>>", '"', '"open', '"x"junk', ...ALMOST]) {
     assert.equal(parseLiteral(notLiteral), null, notLiteral);
   }
   const prefixes = { ex: "http://ex/", exa: "http://ex/a/" };
@@ -379,6 +388,22 @@ check("parameters typed as JSON are as exact as the literals of a query, watched
   for (const bad of ["{", "{} x", '{"x": 1, "x": 2}', "{x: 1}"]) assert.throws(() => parseParams(bad), /not valid JSON/, bad);
 });
 
+check("an answer keeps the type of its numbers, and its exact text is a parameter that is the same", () => {
+  const v = main().version;
+  // Literals of the query and parameters from the form, alone and inside of collections.
+  const values = ["1", "1.0", "-0.0", "0", "9007199254740992", "9007199254740992.0", "[1, 1.0, [2.0, 2]]", '{"list": [-0.0, 0], "n": 3, "x": 3.0}'];
+  const literals = values.map((text) => text.replaceAll('"', ""));
+  const { rows, columns } = studio.ask("cypher", v, `RETURN ${literals.join(", ")}`);
+  assert.deepEqual([rows[0].map((x) => exactText(x)), columns.length], [values, values.length]);
+  for (const [i, text] of values.entries()) {
+    const params = parseParams(`{"value": ${text}}`);
+    assert.equal(exactText(studio.ask("cypher", v, "RETURN $value", params).rows[0][0]), text);
+    if (i < 4) assert.deepEqual(studio.ask("cypher", v, "RETURN toString($value)", params).rows, [[text]], "the engine's own word for it");
+  }
+  assert.deepEqual(studio.ask("cypher", v, "UNWIND [1, 1.0] AS x RETURN x").rows.map(([x]) => typeof x), ["number", "object"]);
+  studio.forget();
+});
+
 check("literals with one text stay apart, and only literals are read as such", () => {
   const v = main().version;
   const tag = (id) => literalTag(parseLiteral(id), studio.prefixes);
@@ -397,7 +422,21 @@ check("literals with one text stay apart, and only literals are read as such", (
   // In full, with every digit, and a text in quotes unlike the literal.
   const [numbers] = studio.ask("cypher", v, `RETURN 0.0001 AS rate, 0.1 + 0.2 AS sum, 9007199254740993 AS big, [1, 'x'] AS list, '"test"@en' AS text, null AS none`).rows;
   assert.deepEqual(numbers.map((x) => exactText(x)), ["0.0001", "0.30000000000000004", "9007199254740993", '[1, "x"]', '"\\"test\\"@en"', "null"]);
+  // A text that only begins like a literal is an answer like any other.
+  const texts = studio.ask("cypher", v, "UNWIND $texts AS text RETURN text", { texts: ALMOST });
+  assert.deepEqual([texts.rows.flat(), texts.literals.size], [ALMOST, 0]);
   studio.forget();
+});
+
+check("a SPARQL answer writes a literal as the engine does, with every escape", () => {
+  const codes = [...Array(0x81).keys(), 0xe9, 0xfffd, 0xfffe, 0xffff, 0x1f600];
+  const data = `<urn:s> <urn:p> "${codes.map((code) => `\\U${code.toString(16).padStart(8, "0")}`).join("")}"@en .`;
+  const { snapshot } = cg.call("rdf_parse", { data, format: "turtle" });
+  const [[id]] = cg.query(snapshot, "MATCH (s)-[r]->(o) RETURN id(o)").rows;
+  const [[term]] = QUERY_BACKENDS.find((b) => b.id === "sparql").run(cg, snapshot, "SELECT ?o { ?s ?p ?o }").rows;
+  assert.equal(term, id);
+  assert.equal(parseLiteral(term).value, String.fromCodePoint(...codes));
+  cg.release([snapshot]);
 });
 
 check("SPARQL: JSON bindings become node IDs, and three engines agree on the uncoded diagnoses", () => {
@@ -424,6 +463,20 @@ check("SPARQL: JSON bindings become node IDs, and three engines agree on the unc
     assert.equal(counts.get(who), held.filter((r) => r.provenance === who).length, who);
   }
   assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
+});
+
+check("a SPARQL variable can have any name, bound or not", () => {
+  // Every object of JavaScript has members with these names, the first one aside.
+  for (const name of ["x", "constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+    const { columns, rows, rdf } = studio.ask("sparql", main().version, `SELECT ?${name} ?other WHERE { VALUES ?other { 1 } VALUES ?${name} { UNDEF "text"@en <urn:a> } }`);
+    const one = '"1"^^<http://www.w3.org/2001/XMLSchema#integer>';
+    assert.deepEqual([columns, rows], [[name, "other"], [[null, one], ['"text"@en', one], ["urn:a", one]]], name);
+    assert.deepEqual(rows.map(([x]) => exactText(x, rdf)), ["UNDEF", '"text"@en', "<urn:a>"], name);
+    const optional = `SELECT * WHERE { VALUES ?subject { <urn:s> } OPTIONAL { ?subject <urn:no-such> ?${name} } }`;
+    const answer = studio.ask("sparql", main().version, optional);
+    assert.deepEqual(answer.rows, [answer.columns.map((column) => (column === "subject" ? "urn:s" : null))], name);
+  }
+  studio.forget();
 });
 
 check("a SPARQL update is one commit, and the validator re-checks only the cases it touched", () => {
@@ -460,6 +513,19 @@ check("a watched query reports the rows each later commit adds and removes", () 
   assert.equal(entry.mode, "incremental");
   assert.deepEqual(entry.added.map((r) => r.slice(0, 3)), [[c.source, c.target, "dora"]]);
   assert.deepEqual(entry.removed, []);
+  studio.stopWatch();
+});
+
+check("a text that only begins like a literal ends no watch", () => {
+  const [text, other] = ['"\\Uffffffff"', '"\\uZZZZ"@en'];
+  const query = "MATCH (n) WHERE id(n) = 'urn:new' RETURN $text AS text, [$other] AS list, $other AS other";
+  studio.startWatch("main", query, { text, other });
+  const came = studio.update("sparql", "main", 'INSERT DATA { <urn:new> <urn:p> "here"@en }');
+  const went = studio.update("sparql", "main", 'DELETE DATA { <urn:new> <urn:p> "here"@en }');
+  const { watch, stopped } = studio;
+  assert.deepEqual([watch?.version, watch?.index.rows, stopped], [went.version, 0, null]);
+  const row = [text, [other], other];
+  assert.deepEqual(watch.feed.map((f) => [f.version, f.added, f.removed, f.literals.size]), [[came.version, [row], [], 0], [went.version, [], [row], 0]]);
   studio.stopWatch();
 });
 
@@ -515,6 +581,12 @@ check("a commit that an index cannot follow leaves nothing behind", () => {
     assert.deepEqual([main().version, studio.watch, studio.stopped.at], [rec.version, null, rec.version]);
     assert.deepEqual(cg.call("handles"), { snapshots: handles.snapshots + 1, indexes: handles.indexes + 2 });
   }
+  // Which strings of its rows are literals is a question for the display, which ends nothing.
+  studio.startWatch("main", "MATCH (s)-[r]->(o) WHERE id(s) = 'urn:s' AND id(o) STARTS WITH '\"' RETURN id(o) AS value");
+  const rec = broken(8, () => studio.update("sparql", "main", 'INSERT DATA { <urn:s> <urn:p> "here"@en }'));
+  const [{ added, literals }] = studio.watch.feed;
+  assert.deepEqual([studio.watch.version, added, literals.size], [rec.version, [['"here"@en']], 0]);
+  studio.stopWatch();
 });
 
 check("a watched query that fails on new data ends, and the commit stands", () => {
@@ -609,30 +681,60 @@ check("exports keep the provenance and read back to the same content", () => {
 });
 
 check("an export counts its annotations alike in every format, as reading it back does", () => {
-  // Annotations that no edge can hold as attributes: two values, a reifier with a name, another graph.
-  const version = studio.update("sparql", "main", `PREFIX attr: <${ATTR}>
-    INSERT DATA { <urn:r> attr:provenance "x", "y" ; attr:inferred true, false . <urn:s> <urn:p> attr:provenance .
-      GRAPH <urn:g> { <urn:r> attr:provenance "z" ; attr:inferred true } }`).version;
-  // The oracle reads the second column of the canonical N-Quads: subjects have no spaces.
+  // The oracle reads the canonical N-Quads. An annotation is a statement of a reifier in the graph in
+  // which it reifies a triple.
+  const quad = /^(\S+) <([^>]*)> (<<\( .* \)>>|"(?:[^"\\]|\\.)*"(?:@\S+|\^\^<[^>]*>)?|<[^>]*>|_:\S+)(?: (\S+))? \.$/;
   const count = (data, format) => {
     const back = cg.call("rdf_parse", { data, format });
-    const lines = cg.call("rdf_serialize", { snapshot: back.snapshot, format: "nquads" }).data.split("\n").map((l) => l.split(" "));
+    const quads = cg.call("rdf_serialize", { snapshot: back.snapshot, format: "nquads" }).data.trimEnd().split("\n").map((line) => quad.exec(line).slice(1));
     cg.release([back.snapshot]);
-    const having = (name, object = "") => lines.filter((l) => l[1] === `<${ATTR}${name}>` && l[2].startsWith(object)).length;
-    return [having("provenance"), having("inferred", '"true"')];
+    const reified = new Map();
+    for (const [s, p, o, graph] of quads) if (p === `${RDF}reifies`) reified.set(`${s} ${graph}`, [...(reified.get(`${s} ${graph}`) ?? []), o]);
+    const about = (name) => quads.filter(([s, p, , graph]) => p === ATTR + name && reified.has(`${s} ${graph}`));
+    const marked = about("inferred").filter(([, , o]) => o === '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>');
+    return [about("provenance").length, new Set(marked.flatMap(([s, , , graph]) => reified.get(`${s} ${graph}`).map((triple) => `${triple} ${graph}`))).size];
   };
+  const every = ["turtle", "trig", "ntriples", "nquads"];
+  const figures = (v, formats, inferred = false) => {
+    const outs = formats.map((format) => studio.exportText(v, format, inferred));
+    for (const out of outs) assert.deepEqual([out.provenance, out.marked], count(out.data, out.format), `${v} as ${out.format}`);
+    for (const out of outs) assert.deepEqual([out.triples, out.provenance, out.marked], [outs[0].triples, outs[0].provenance, outs[0].marked]);
+    return [outs[0].triples, outs[0].provenance, outs[0].marked];
+  };
+  const { reasoner } = studio.record(integrated);
   const held = studio.alignmentOf(integrated).length;
-  for (const [v, formats] of [[integrated, ["turtle", "trig", "ntriples", "nquads"]], [version, ["trig", "nquads"]]]) {
-    for (const inferred of [false, true]) {
-      const outs = formats.map((format) => studio.exportText(v, format, inferred));
-      for (const out of outs) assert.deepEqual([out.provenance, out.marked], count(out.data, out.format), `${v} as ${out.format}`);
-      const [{ provenance, marked }] = outs;
-      if (v === integrated) assert.deepEqual([provenance, marked], [held, inferred ? studio.record(v).reasoner.inferred : 0]);
-      else assert.ok(provenance === studio.alignmentOf(v).length + 3 && marked === (inferred ? studio.record(v).reasoner.inferred : 0) + 2, `${provenance} and ${marked}`);
-      assert.ok(outs.every((out) => out.triples === outs[0].triples));
-    }
-  }
-  studio.undo(version);
+  assert.deepEqual(figures(integrated, every).slice(1), [held, 0]);
+  assert.deepEqual(figures(integrated, every, true).slice(1), [held, reasoner.inferred]);
+
+  const update = (body) => studio.update("sparql", "main", `PREFIX attr: <${ATTR}> PREFIX rdf: <${RDF}> INSERT DATA { ${body} }`).version;
+  const before = figures(main().version, every);
+  const versions = [];
+  /** What an update adds to the three figures. */
+  const adds = (body, formats = every) => {
+    versions.push(update(body));
+    const now = figures(versions.at(-1), formats);
+    return now.map((x, i) => x - before[i]);
+  };
+  const undo = () => studio.undo(versions.pop());
+  // The properties are ordinary ones of anything that reifies no triple, or none in this graph.
+  assert.deepEqual(adds('<urn:normal> attr:provenance "xx" ; attr:inferred true'), [2, 0, 0]);
+  undo();
+  assert.deepEqual(adds("<urn:s> <urn:p> attr:provenance, attr:inferred"), [2, 0, 0]);
+  undo();
+  // A triple with annotations: the edge holds them, or cannot (two values, a reifier with a name).
+  assert.deepEqual(adds('<urn:s> <urn:p> <urn:o> {| attr:provenance "x" ; attr:inferred true |}'), [1, 1, 1]);
+  assert.deepEqual(adds('<urn:s> <urn:p> <urn:o> ~ <urn:r> {| attr:provenance "y", "z" ; attr:inferred true, false |}').slice(1), [3, 1], "the triple is still one");
+  undo();
+  undo();
+  // One statement about two triples, which nobody has to assert.
+  assert.deepEqual(adds('<urn:r> rdf:reifies <<( <urn:a> <urn:b> <urn:c> )>>, <<( <urn:a> <urn:b> "d e" )>> ; attr:provenance "x" ; attr:inferred true').slice(1), [1, 2]);
+  // Graphs have annotations of their own.
+  const named = ["trig", "nquads"];
+  assert.deepEqual(adds('GRAPH <urn:g> { <urn:r> attr:provenance "x" ; attr:inferred true }', named).slice(1), [1, 2], "it reifies nothing there");
+  assert.deepEqual(adds('GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> {| attr:provenance "x" ; attr:inferred true |} . <urn:r> rdf:reifies <<( <urn:a> <urn:b> <urn:c> )>> }', named).slice(1), [3, 4]);
+  assert.deepEqual(figures(versions.at(-1), named, true).slice(1), [before[1] + 3, studio.record(versions.at(-1)).reasoner.inferred + 4]);
+  while (versions.length) undo();
+  assert.deepEqual(figures(main().version, every), before);
 });
 
 check("the figures of the sources agree with independent counts", () => {

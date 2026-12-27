@@ -37,14 +37,14 @@ async function engine(change = () => undefined) {
   return cg;
 }
 
-/** Runs `fn` with an earlier report in the output directory, and nothing on the console. Returns what is
- * in the directory then, by name. */
-async function withReport(fn) {
+/** Runs `fn` with an earlier report in the output directory, and nothing on the console: `say` gets what
+ * it prints. Returns what is in the directory then, by name. */
+async function withReport(fn, say = () => {}) {
   await rm(out, { recursive: true, force: true });
   await mkdir(out, { recursive: true });
   await writeFile(`${out}/runs.json`, "earlier\n");
   const { log, error } = console;
-  Object.assign(console, { log: () => {}, error: () => {} });
+  Object.assign(console, { log: say, error: () => {} });
   try {
     await fn();
   } finally {
@@ -98,6 +98,28 @@ await check("a repetition that measured nothing, or failed, leaves the earlier r
   assert.deepEqual(Object.values(other).map((text) => JSON.parse(text).runs.length), [2]);
 });
 
+await check("both print the sample median: of an even number, the mean of the two in the middle", async () => {
+  const name = "the network flat out, versions per second";
+  for (const [samples, median] of [[[7], 7], [[10, 90], 50], [[90, 10, 20], 20], [[80, 10, 40, 20], 30]]) {
+    // The Studio's first repetition is a warm-up.
+    for (const [{ main }, before] of [[constellation, []], [studio, [1e6]]]) {
+      const values = [...before, ...samples];
+      let printed = "";
+      const once = () => ({ figures: { [name]: values.shift() }, compared: 1 });
+      const reports = await withReport(
+        () => main(["--repetitions", String(samples.length), "--wasm", wasm, "--out", out], once),
+        (text) => (printed += `${text}\n`),
+      );
+      const cells = printed.split("\n").find((line) => line.startsWith(`| ${name} |`)).split("|").map((cell) => cell.trim());
+      assert.equal(parseFloat(cells[2]), median, printed);
+      assert.deepEqual(cells[3].match(/[\d.]+/g).map(Number), [Math.min(...samples), Math.max(...samples)]);
+      if (main !== studio.main) continue;
+      const { summary } = JSON.parse(Object.entries(reports).find(([file]) => file.startsWith("node-"))[1]);
+      assert.equal(summary.find(({ step }) => step === name).median, median);
+    }
+  }
+});
+
 // ---------------------------------------------------------------- Constellation
 
 const WORK = { warmup: 0.3, seconds: 0.3, events: 400, tables: [0, 2], anew: 0.01, past: 11, moments: 4 };
@@ -133,6 +155,18 @@ await check("Constellation compares the tables that it timed, before they are re
   assert.deepEqual(modes, ["follow", "recompute", "follow"]);
   assert.deepEqual([result.compared, read.size, opened.size], [TABLES, TABLES, WORK.moments]);
   for (const [name, value] of Object.entries(result.figures)) assert.ok(Number.isFinite(value) && value > 0, name);
+});
+
+await check("its median of the versions that it opened is that of their times", async () => {
+  // Only opening one takes any time on this clock, and always another.
+  const times = [80, 10, 40, 20];
+  let time = 0;
+  const cg = await engine((op) => void (op === "as_of" && (time += times.shift())));
+  const network = constellation.measure(cg, WORK, () => (time += 1e-6)).figures;
+  const figures = Object.fromEntries(Object.entries(network).map(([name, value]) => [name, Math.round(1000 * value) / 1000]));
+  assert.equal(times.length, 0);
+  assert.deepEqual([figures["open a version of the past, ms (median of 4)"], figures["the same, slowest of 4"]], [30, 80]);
+  assert.equal(figures["open it and compute its routes, ms (median of 4)"], 30);
 });
 
 await check("a wrong latency or route in any of these tables ends Constellation's run", async () => {
@@ -220,6 +254,37 @@ await check("the Ontology Studio's benchmark compares whole results, with the fr
     change = (op, { index }, answer) => void (op === "index_read" && index === freshShacl && (answer.results = spoiled));
     assert.throws(() => studio.verify(cg, done), /the integrated version: the validator .* in their validation results/, what);
   }
+});
+
+await check("the standing query is compared as a table, with its columns and rows in their order", async () => {
+  let change = () => undefined;
+  const cg = await engine((...request) => change(...request));
+  const done = studio.run(cg);
+  const once = () => ({ figures: done.figures, compared: studio.verify(cg, done) });
+  const main = () => studio.main(["--repetitions", "1", "--wasm", wasm, "--out", out], once);
+  const swap = (rows) => ([rows[7], rows[8]] = [rows[8], rows[7]]);
+  for (const [question, spoil] of [
+    ["columns", ({ columns }) => columns.reverse()],
+    ["rows of the standing query", ({ rows }) => rows.reverse()],
+    ["rows of the standing query", ({ rows }) => swap(rows)],
+  ]) {
+    // The index that followed is read first, then the fresh one.
+    for (const side of [0, 1]) {
+      let reads = 0;
+      change = (op, fields, answer) => void (op === "index_read" && answer.columns && reads++ === side && spoil(answer));
+      const differ = new RegExp(`^Error: the integrated version: the alignment .* and a fresh one differ in their ${question}: `);
+      assert.deepEqual(await withReport(() => assert.rejects(main, differ)), earlier);
+    }
+  }
+  // Triples, classes and validation results have no order.
+  const followed = new Set(done.versions.flatMap(([, { reasoner, validator }]) => [reasoner.index, validator.index]));
+  let reversed = 0;
+  change = (op, { index }, answer) => {
+    if (op !== "index_read" || !followed.has(index)) return;
+    (answer.triples ?? answer.classes ?? answer.inconsistencies ?? answer.results).reverse();
+    reversed++;
+  };
+  assert.deepEqual([studio.verify(cg, done), reversed], [3 * done.versions.length, 5 * done.versions.length]);
 });
 
 // ---------------------------------------------------------------- the clock
