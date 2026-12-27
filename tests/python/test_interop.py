@@ -289,6 +289,16 @@ class NetworkX(unittest.TestCase):
                 self.assertEqual(set(back.nodes), set(g.nodes))
                 self.assertEqual(canonical(back), canonical(g))
 
+    def test_an_import_can_be_stopped(self) -> None:
+        token = cg.CancellationToken()
+
+        def name(node: int) -> str:
+            token.cancel()
+            return str(node)
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            cg.from_networkx(nx.path_graph(3), node_id=name)
+
     def test_options_and_rejections(self) -> None:
         g = nx.Graph()
         g.add_edge(1, 2)

@@ -863,8 +863,10 @@ impl Graph {
     }
 
     /// This workspace, for a computation that builds a new version in it. Only that version may leave
-    /// the computation: a cancellation can stop the edits half way.
-    pub(crate) fn draft(mut self) -> Graph {
+    /// the computation: a cancellation can stop the edits half way. (Hidden: for the importers of the
+    /// Python binding.)
+    #[doc(hidden)]
+    pub fn draft(mut self) -> Graph {
         self.stoppable = true;
         self
     }

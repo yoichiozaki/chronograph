@@ -1148,9 +1148,9 @@ assert answers == ["nobody waits for it"]
   before the call. That goes for statements too: a `Graph` that `execute`, a SPARQL update or a
   document was changing has none of their changes. Whatever was computed is computed again by the
   next call that needs it.
-- **What is not stopped.** Edits and commits finish once they have begun, and a block that is over
-  its time does not refuse them. Python code runs on: a `cancellation` only looks at calls into
-  Chronograph.
+- **What is not stopped.** Edits and commits of a `Graph` finish once they have begun, and a block that
+  is over its time does not refuse them. (`from_edges` and the other importers are stopped.) Python
+  code runs on: a `cancellation` only looks at calls into Chronograph.
 - **Where a block holds.** For the code in it and the functions that this calls, in the asyncio task
   that it is part of, and with `asyncio.to_thread`. A thread that you start needs a block of its own
   with the same token. (On free-threaded CPython, new threads inherit the blocks around them, like

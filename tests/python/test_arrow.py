@@ -728,6 +728,15 @@ class Import(ArrowCase):
         with self.assertRaisesRegex(Exception, "the connection is lost"):
             cg.from_arrow(pa.RecordBatchReader.from_batches(schema, failing()))
 
+        token = cg.CancellationToken()
+
+        def cancelled() -> Iterator[Any]:
+            yield pa.record_batch({"source": ["a"], "target": ["b"]}, schema)
+            token.cancel()
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            cg.from_arrow(pa.RecordBatchReader.from_batches(schema, cancelled()))
+
     def test_names_with_a_nul(self) -> None:
         value = {"k\0l": 1, "k": [{"\0": True}]}
         columns = {"source": ["a"], "target": ["b"], "weight\0note": [7], "x": [value]}

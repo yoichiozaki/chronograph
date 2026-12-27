@@ -508,6 +508,8 @@ struct PyGraph {
     inner: Mutex<Workspace>,
     /// Notified when a workspace is back.
     back: Condvar,
+    /// Whether it belongs to an importer (see [`_draft`]).
+    draft: bool,
 }
 
 enum Workspace {
@@ -546,6 +548,7 @@ impl PyGraph {
         PyGraph {
             inner: Mutex::new(Workspace::Here(Box::new(graph))),
             back: Condvar::new(),
+            draft: false,
         }
     }
 
@@ -612,14 +615,23 @@ impl PyGraph {
             .expect("the workspace, until it is put back"))
     }
 
-    /// Runs the edit `f` on the workspace with the interpreter detached. It finishes once it has
-    /// begun.
+    /// Runs `f`, which edits the workspace, with the interpreter detached. It finishes once it has
+    /// begun, unless the workspace is a draft.
+    fn edit<T: Send>(&self, py: Python<'_>, f: impl FnOnce() -> T + Send) -> PyResult<T> {
+        if self.draft {
+            py.compute(f)
+        } else {
+            Ok(py.detach(f))
+        }
+    }
+
+    /// Runs the edit `f` on the workspace (see [`PyGraph::edit`]).
     fn detached<T: Send>(
         &self,
         py: Python<'_>,
         f: impl FnOnce(&mut core::Graph) -> core::Result<T> + Send,
     ) -> PyResult<T> {
-        self.taken(py, |graph| py.detach(move || f(graph)).py())
+        self.taken(py, |graph| self.edit(py, move || f(graph))?.py())
     }
 
     /// Applies the batch edit `op` to `items`, converted from Python by `convert_items` or a
@@ -653,7 +665,7 @@ impl PyGraph {
                 // succeed.
                 return Err(failure);
             }
-            match py.detach(move || op(graph, items)) {
+            match self.edit(py, move || op(graph, items))? {
                 Err(core::Error::NodeNotFound(id)) if id.is_empty() && !named_empty => Err(failure),
                 Err(core::Error::RequiresSimpleGraph | core::Error::RequiresMultigraph) | Ok(_) => {
                     Err(failure)
@@ -750,16 +762,30 @@ fn edge_attr_sentinel() -> EdgeAttrItem {
     )
 }
 
+fn workspace(directed: bool, multigraph: bool) -> core::Graph {
+    if multigraph {
+        core::Graph::new_multi(directed)
+    } else {
+        core::Graph::new(directed)
+    }
+}
+
+/// A new workspace for an importer. Only the version that this commits may leave it: unlike the edits
+/// of other workspaces, its batches can be stopped half way.
+#[pyfunction]
+fn _draft(directed: bool, multigraph: bool) -> PyGraph {
+    PyGraph {
+        draft: true,
+        ..PyGraph::wrap(workspace(directed, multigraph).draft())
+    }
+}
+
 #[pymethods]
 impl PyGraph {
     #[new]
     #[pyo3(signature = (directed = true, multigraph = false))]
     fn new(directed: bool, multigraph: bool) -> Self {
-        PyGraph::wrap(if multigraph {
-            core::Graph::new_multi(directed)
-        } else {
-            core::Graph::new(directed)
-        })
+        PyGraph::wrap(workspace(directed, multigraph))
     }
 
     /// Whether this lineage is a multigraph (`Graph(multigraph=True)`): any number of keyed
@@ -3571,6 +3597,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cancel::PyCancellation>()?;
     m.add_function(wrap_pyfunction!(repo::_open_repository, m)?)?;
     m.add_function(wrap_pyfunction!(repo::_open_remote_repository, m)?)?;
+    m.add_function(wrap_pyfunction!(_draft, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;
     m.add_class::<incremental::PyPageRankIndex>()?;
     m.add_class::<incremental::PyLocalIndex>()?;

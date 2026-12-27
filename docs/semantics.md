@@ -1392,7 +1392,7 @@ an [extension](extension.md), call `cancel::poll`.
   one after the other stops between two of them; a block in Python does not refuse them. Statements
   compute what they change, so they can be stopped, and are undone then as after an error:
   `execute`, SPARQL updates, `load_into` and `append_into` of RDF, `ontology.integrate` and
-  `apply_diff`.
+  `apply_diff`. Functions that build a new version, such as `from_edges`, can be stopped at any time.
 - **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
   or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. A
   transfer that was stopped leaves commits that no ref reaches, like one whose connection broke, and

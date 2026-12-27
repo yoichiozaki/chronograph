@@ -244,6 +244,22 @@ class Timeouts(unittest.TestCase):
         self.assertEqual((version.node_count, version.edge_count), (3, 1))
         self.assertGreater(alg.density(version), 0)
 
+    def test_the_edits_of_an_import_can_be_stopped(self) -> None:
+        """Nobody else has the workspace that it fills."""
+        for multigraph in (False, True):
+            token = cg.CancellationToken()
+
+            def rows(token: cg.CancellationToken = token) -> Iterator[tuple[str, str]]:
+                yield "a", "b"
+                token.cancel()
+
+            with (
+                self.subTest(multigraph=multigraph),
+                self.assertRaises(cg.ComputationCancelledError),
+                cg.cancellation(token),
+            ):
+                cg.from_edges(rows(), multigraph=multigraph)
+
     def test_functions_written_in_python_are_never_cut_off(self) -> None:
         """The library stops between its calls of them, and in the calls that they make."""
         grid = generators.grid_2d_graph(40, 40)

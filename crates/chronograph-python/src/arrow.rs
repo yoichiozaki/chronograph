@@ -593,6 +593,9 @@ fn read_rows<'a, T>(
     let mut out = Vec::with_capacity(parts.iter().map(|p| p.len).sum());
     for part in parts {
         for i in 0..part.len {
+            if i.is_multiple_of(64) {
+                core::cancel::poll();
+            }
             match read(part, i) {
                 Ok(row) => out.push(row),
                 Err(cause) => {
@@ -732,7 +735,8 @@ fn _arrow_add_nodes(
 ) -> PyResult<()> {
     let parts = Rows::read(parts, names.len())?;
     graph.taken(py, |g| {
-        py.detach(|| add_nodes(g, &parts, &names))
+        graph
+            .edit(py, || add_nodes(g, &parts, &names))?
             .map_err(|r| r.error("nodes", first, &names))
     })
 }
@@ -750,7 +754,8 @@ fn _arrow_add_edges(
 ) -> PyResult<()> {
     let parts = Rows::read(parts, names.len())?;
     graph.taken(py, |g| {
-        py.detach(|| add_edges(g, &parts, &names, default_weight.0))
+        graph
+            .edit(py, || add_edges(g, &parts, &names, default_weight.0))?
             .map_err(|r| r.error("edges", first, &names))
     })
 }

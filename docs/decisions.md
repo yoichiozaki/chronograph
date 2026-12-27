@@ -2000,7 +2000,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       single poll, one after the other, and compare what is left with an operation that was not
       stopped.
     - **Edits and commits finish, and statements are undone.** An edit has nothing to compute that is
-      worth giving up, so it only looks before it begins, which ends a loop of edits. A statement can
+      worth giving up, so it only looks before it begins, which ends a loop of edits. (Importers are
+      stopped in the middle of a batch: nobody else has the workspace that they fill.) A statement can
       compute for hours, and has the transaction that errors need anyway. Operations of a repository can
       wait for a slow server or a lock, so they stop as well, but only between files: whatever a broken
       connection can leave behind is allowed, and nothing else.
