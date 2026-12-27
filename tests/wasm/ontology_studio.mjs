@@ -762,8 +762,8 @@ check("a conflict is resolved between the versions that it was found between, or
   assert.deepEqual([own.head("main"), signed("main"), signed("bob")], [record, ['"bob 2"'], ['"bob 2"']]);
   assert.deepEqual(own.alignmentOf(record.version).filter((r) => r.source === a).map((r) => [r.provenance, r.confidence]), [[["bob"], [0.95]]]);
 
-  // Beside one about a triple, a conflict about a term that one side has given up and the other one uses:
-  // that has no sides, and neither of the two commits is made.
+  // Beside it, one side gives up a term that the other one uses. That is no conflict: the term goes with its
+  // last triple and comes with the next one.
   own.update("sparql", "main", "INSERT DATA { <urn:x> <urn:p> <urn:y> }");
   own.branch("carol");
   sign("main", "main 3");
@@ -771,8 +771,10 @@ check("a conflict is resolved between the versions that it was found between, or
   sign("carol", "carol 3");
   own.update("sparql", "carol", "INSERT DATA { <urn:z> <urn:q> <urn:x> }");
   const merge = own.merge("main", "carol");
-  assert.deepEqual(sorted(merge.conflicts.map((c) => `${c.kind} ${Studio.canChoose(c)}`)), ["attribute true", "missing_endpoint false"]);
-  for (const first of ["ours", "theirs"]) for (const second of ["ours", "theirs"]) refused(own, () => own.resolve(merge, [first, second]), /cannot be resolved by choosing a side/);
+  assert.deepEqual(merge.conflicts.map((c) => [c.kind, c.edge]), [["attribute", [a, b]]]);
+  const { version } = own.resolve(merge, ["theirs"]).record;
+  assert.deepEqual(signed("main"), ['"carol 3"']);
+  assert.deepEqual(own.query("sparql", version, "SELECT ?s ?o { { ?s <urn:p> ?o } UNION { ?s <urn:q> ?o } }").rows, [["urn:z", "urn:x"]]);
 });
 
 check("a merge is said to cause what neither of its two versions had, and no more", () => {
@@ -875,7 +877,7 @@ function broken(nth, action, after = ["commit", "sparql_update"], own = studio) 
   own.cg = {
     call,
     query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }),
-    merge: (ours, theirs, message) => call("merge", { ours, theirs, message }),
+    merge: (ours, theirs, message, timestamp, options) => call("merge", { ...options, ours, theirs, message, timestamp }),
     content: (s) => cg.content(s),
     diff: (a, b) => cg.diff(a, b),
     release: (...handles) => cg.release(...handles),
@@ -931,15 +933,14 @@ check("no merge and no undo leaves a term without triples", () => {
     own.update("sparql", who, `DELETE WHERE { <${born[i]}> ?p ${year} }`);
   }
   const first = own.merge("main", "alice").record;
-  for (const nth of [1, 2, 3]) refused(own, () => broken(nth, () => own.merge("main", "bob"), ["merge"], own), /^Error: no (query|commit|merge)$/);
   const both = own.merge("main", "bob").record;
   assert.ok(readsBack(own, both.version));
   assert.ok(own.checkReasoner(both.version).equal);
   assert.equal(own.undo(both.version).digest, first.digest, "the term is back with its triple");
 
   // Random commits, merges and undos of a studio without data, against sets of triples (`subject object`). The
-  // three-way rule keeps what both sides have, and what one of them has added. The engine goes by it for nodes,
-  // too, and refuses triples whose ends would not be there.
+  // three-way rule keeps what both sides have, and what one of them has added. The nodes are the ends of these
+  // triples, and not what the rule would make of them.
   const small = new Studio(cg, { manifest: { ...m, reference: [] }, texts: Object.fromEntries(Object.keys(bundle.texts).map((name) => [name, ""])) }).run();
   const subjects = ["urn:a", "urn:b", "urn:c"];
   const objects = [...subjects, '"one"', '"two"@en'];
@@ -953,7 +954,8 @@ check("no merge and no undo leaves a term without triples", () => {
     return ((x ^ (x + Math.imul(x ^ (x >>> 7), 61 | x))) >>> 0) % n;
   };
   const model = new Map([[small.head().version, new Set()]]);
-  const met = { merge: 0, undo: 0, refused: 0 };
+  /** How often a merge and an undo have taken a term that the rule would keep, and kept one that it would take. */
+  const met = { merge: [0, 0], undo: [0, 0] };
   const change = (branch) => {
     const had = model.get(small.head(branch).version);
     const other = every.filter(() => random(4) === 0);
@@ -961,39 +963,29 @@ check("no merge and no undo leaves a term without triples", () => {
     const rec = small.update("sparql", branch, `DELETE DATA { ${data(other.filter((t) => had.has(t)))} } ; INSERT DATA { ${data(other.filter((t) => !had.has(t)))} }`);
     model.set(rec.version, new Set(every.filter((t) => had.has(t) !== other.includes(t))));
   };
-  /** What `make` makes of the versions `base`, `ours` and `theirs` (null if it refuses to) is what the model says. */
-  const compare = (what, versions, make) => {
+  /** What was made of the versions `base`, `ours` and `theirs` is what the model says. */
+  const compare = (what, versions, rec) => {
     const triples = threeWay(...versions.map((v) => model.get(v)));
     const nodes = threeWay(...versions.map((v) => ends(model.get(v))));
-    const rec = make();
-    assert.equal(rec === null, [...ends(triples)].some((id) => !nodes.has(id)), `${what} of ${versions}`);
-    if (rec === null) return void (met.refused += 1);
     model.set(rec.version, triples);
     const read = (query) => sorted(cg.query(rec.snapshot, query).rows.flat());
     assert.deepEqual([read("MATCH (a)-->(b) RETURN id(a) + ' ' + id(b)"), read("MATCH (n) RETURN id(n)")], [sorted(triples), sorted(ends(triples))], what);
-    if (nodes.size === ends(triples).size) return;
-    met[what] += 1;
     assert.equal(rec.parentVersion, versions[1]);
-    assert.ok(readsBack(small, rec.version));
+    const other = [[nodes, ends(triples)], [ends(triples), nodes]].map(([some, others]) => [...some].some((id) => !others.has(id)));
+    other.forEach((met_, i) => { met[what][i] += met_; });
+    if (other.includes(true)) assert.ok(readsBack(small, rec.version));
   };
   for (let round = 0; round < 200; round++) {
     const base = small.head().version;
     const names = [`a${round}`, `b${round}`];
     for (const name of names) small.branch(name);
     for (const name of names) change(name);
-    for (const name of names) compare("merge", [base, small.head().version, small.head(name).version], () => small.merge("main", name).record ?? null);
+    for (const name of names) compare("merge", [base, small.head().version, small.head(name).version], small.merge("main", name).record);
     const undoable = [...small.undoable()].filter((v) => model.has(small.record(v).parentVersion));
     const undone = small.record(undoable[random(undoable.length)]);
-    compare("undo", [undone.version, small.head().version, undone.parentVersion], () => {
-      try {
-        return small.undo(undone.version);
-      } catch (e) {
-        assert.equal(e.name, "MergeConflictError");
-        return null;
-      }
-    });
+    compare("undo", [undone.version, small.head().version, undone.parentVersion], small.undo(undone.version));
   }
-  assert.ok(Math.min(...Object.values(met)) >= 3, `it has met ${JSON.stringify(met)}`);
+  assert.ok(Math.min(...Object.values(met).flat()) >= 3, `it has met ${JSON.stringify(met)}`);
 });
 check("a watched query that fails on new data ends, and the commit stands", () => {
   const before = standing();

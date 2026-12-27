@@ -239,12 +239,14 @@ export class Chronograph {
   commit(parent, edits = [], message = "", timestamp) {
     return this.call("commit", { parent, edits, message, timestamp });
   }
-  merge(ours, theirs, message = "merge", timestamp) {
-    return this.call("merge", { ours, theirs, message, timestamp });
+  /** `options` are more fields of the request: `{ implied_nodes: true }` for versions that hold RDF. */
+  merge(ours, theirs, message = "merge", timestamp, options = {}) {
+    return this.call("merge", { ...options, ours, theirs, message, timestamp });
   }
-  /** What `merge(ours, theirs)` changes in `ours`, or cannot decide, as a change set like that of `diff`. */
-  mergeChanges(ours, theirs) {
-    return this.call("merge_changes", { ours, theirs });
+  /** What `merge(ours, theirs)`, with the same `options`, changes in `ours`, or cannot decide, as a
+   * change set like that of `diff`. */
+  mergeChanges(ours, theirs, options = {}) {
+    return this.call("merge_changes", { ...options, ours, theirs });
   }
   diff(old, current) {
     return this.call("diff", { old, new: current });

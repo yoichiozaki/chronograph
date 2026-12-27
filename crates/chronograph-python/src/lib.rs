@@ -1092,9 +1092,25 @@ impl PyGraph {
     /// value equal to its starting point is changed, anything else is a conflict; the result must
     /// also be a valid graph. All or nothing: MergeConflictError (with ``.conflicts``) leaves the
     /// workspace unchanged. Applying the same change set twice is a no-op the second time.
-    fn apply_diff(&self, py: Python<'_>, changes: PyRef<'_, PyDiff>) -> PyResult<()> {
-        let changes = changes.inner.clone();
-        self.taken(py, |g| py.compute(move || g.apply_diff(&changes)).py())
+    ///
+    /// ``implied_nodes=True`` says that nodes are implied by their edges, as the terms of RDF are by
+    /// their triples: always pass it for a graph that holds RDF. Then only edges and attributes are
+    /// compared, and nodes follow from them. An edge that the change adds or keeps brings its ends,
+    /// and an attribute that it sets brings its node. A node goes with the last edge or attribute
+    /// that the change takes, whether the change removes it or not, and one that has any left stays.
+    /// So no conflict is about a node. A node that stood alone before stays unless the change removes
+    /// it, and one that the change adds is there afterwards.
+    #[pyo3(signature = (changes, *, implied_nodes = false))]
+    fn apply_diff(
+        &self,
+        py: Python<'_>,
+        changes: PyRef<'_, PyDiff>,
+        implied_nodes: bool,
+    ) -> PyResult<()> {
+        let (changes, nodes) = (changes.inner.clone(), rule(implied_nodes));
+        self.taken(py, |g| {
+            py.compute(move || g.apply_diff_with(&changes, nodes)).py()
+        })
     }
 
     /// Whether the node exists in the working state.
@@ -2501,6 +2517,15 @@ impl PyDiff {
     }
 }
 
+/// The rule for nodes that ``implied_nodes`` asks for.
+fn rule(implied_nodes: bool) -> core::Nodes {
+    if implied_nodes {
+        core::Nodes::Implied
+    } else {
+        core::Nodes::Explicit
+    }
+}
+
 /// Structural diff old -> new for two snapshots of the same lineage (any relation, including
 /// siblings and reverse direction). LineageError for unrelated lineages.
 #[pyfunction]
@@ -2544,25 +2569,30 @@ fn diff_since_common_ancestor(
 /// after all, revert the commit that undid it). ``merge_changes`` tells beforehand what a merge
 /// changes. LimitExceededError if two branches have merged each other about 100 times and both had
 /// changed one element each time, without a conflict.
+///
+/// Always pass ``implied_nodes=True`` for versions that hold RDF: then nodes follow from their edges
+/// (see ``Graph.apply_diff``), and only what the two sides have done with triples and their
+/// annotations counts. Two versions without isolated nodes give a merge without them, so
+/// ``rdf.serialize`` can write it, and ``merge(theirs, ours)`` gives the same content or conflicts as
+/// well.
 #[pyfunction]
-#[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
+#[pyo3(signature = (ours, theirs, message = "", *, timestamp = None, implied_nodes = false))]
 fn merge(
     py: Python<'_>,
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
     message: &str,
     #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
+    implied_nodes: bool,
 ) -> PyResult<PySnapshot> {
     let (a, b, message) = (
         ours.inner.clone(),
         theirs.inner.clone(),
         message.to_string(),
     );
+    let nodes = rule(implied_nodes);
     let inner = py
-        .compute(move || match timestamp {
-            None => core::merge(&a, &b, &message),
-            Some(t) => core::merge_at(&a, &b, &message, t),
-        })
+        .compute(move || core::merge_with(&a, &b, &message, timestamp, nodes))
         .py()?;
     Ok(PySnapshot { inner })
 }
@@ -2572,14 +2602,23 @@ fn merge(
 /// that the two sides started from and not at the one in ``ours``. So ``Graph.apply_diff`` of it on
 /// a branch of ``ours`` gives the content of the merge or raises its conflicts. LineageError for
 /// versions without a common ancestor.
+///
+/// With ``implied_nodes=True`` (always for RDF), the same holds for ``merge`` and
+/// ``Graph.apply_diff`` with that option. The nodes in the Diff are those that come and go with
+/// everything else in it that is no conflict.
 #[pyfunction]
+#[pyo3(signature = (ours, theirs, *, implied_nodes = false))]
 fn merge_changes(
     py: Python<'_>,
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
+    implied_nodes: bool,
 ) -> PyResult<PyDiff> {
     let (a, b) = (ours.inner.clone(), theirs.inner.clone());
-    let inner = py.compute(move || core::merge_changes(&a, &b)).py()?;
+    let nodes = rule(implied_nodes);
+    let inner = py
+        .compute(move || core::merge_changes_with(&a, &b, nodes))
+        .py()?;
     Ok(PyDiff::from(inner))
 }
 
@@ -2615,30 +2654,37 @@ fn common_ancestor(a: PyRef<'_, PySnapshot>, b: PyRef<'_, PySnapshot>) -> PyResu
 /// ``onto`` has got through a merge. A merge among them is made again and brings what the new base
 /// does not have yet. ReplayConflictError (with ``.version_id`` and ``.conflicts``) names the first
 /// commit that does not apply; InvalidValueError if a replayed timestamp would precede the new
-/// base. The original versions are unchanged.
+/// base. The original versions are unchanged. ``implied_nodes=True`` (always for RDF) lets nodes
+/// follow from their edges, see ``Graph.apply_diff``; a merge that needs it is made again like that
+/// in any case.
 #[pyfunction]
+#[pyo3(signature = (snapshot, onto, *, implied_nodes = false))]
 fn rebase(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     onto: PyRef<'_, PySnapshot>,
+    implied_nodes: bool,
 ) -> PyResult<PySnapshot> {
     let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
-    let inner = py.compute(move || core::rebase(&a, &b)).py()?;
+    let nodes = rule(implied_nodes);
+    let inner = py.compute(move || core::rebase_with(&a, &b, nodes)).py()?;
     Ok(PySnapshot { inner })
 }
 
 /// Corrects version ``version_id`` of ``snapshot``'s history: a new commit on top of it applies
 /// ``changes`` (a Diff, three-way rule) with ``message``, and the later commits up to
 /// ``snapshot`` are replayed on it (see ``rebase``). Returns the corrected tip; the original
-/// history is unchanged.
+/// history is unchanged. ``implied_nodes=True`` (always for RDF) lets nodes follow from their edges
+/// for both, see ``Graph.apply_diff``.
 #[pyfunction]
-#[pyo3(signature = (snapshot, version_id, changes, message = "amend"))]
+#[pyo3(signature = (snapshot, version_id, changes, message = "amend", *, implied_nodes = false))]
 fn amend(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     version_id: &str,
     changes: PyRef<'_, PyDiff>,
     message: &str,
+    implied_nodes: bool,
 ) -> PyResult<PySnapshot> {
     let id = version_id.parse::<core::VersionId>().py()?;
     let (s, d, m) = (
@@ -2646,7 +2692,10 @@ fn amend(
         changes.inner.clone(),
         message.to_owned(),
     );
-    let inner = py.compute(move || core::amend(&s, id, &d, &m)).py()?;
+    let nodes = rule(implied_nodes);
+    let inner = py
+        .compute(move || core::amend_with(&s, id, &d, &m, nodes))
+        .py()?;
     Ok(PySnapshot { inner })
 }
 
@@ -2655,18 +2704,24 @@ fn amend(
 /// to the same elements raise MergeConflictError). The commit is ``snapshot`` itself, an
 /// ancestor, or one that a merge brought in (in the history of a version merged into
 /// ``snapshot`` or an ancestor). LineageError for a commit of another lineage or one
-/// ``snapshot`` does not contain; InvalidValueError for the root.
+/// ``snapshot`` does not contain; InvalidValueError for the root. ``implied_nodes=True`` (always for
+/// RDF) lets nodes follow from their edges, see ``Graph.apply_diff``: a commit that has introduced a
+/// term can be undone although later triples use it, and the term stays with them.
 #[pyfunction]
-#[pyo3(signature = (snapshot, version_id, message = "revert"))]
+#[pyo3(signature = (snapshot, version_id, message = "revert", *, implied_nodes = false))]
 fn revert(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     version_id: &str,
     message: &str,
+    implied_nodes: bool,
 ) -> PyResult<PySnapshot> {
     let id = version_id.parse::<core::VersionId>().py()?;
     let (s, m) = (snapshot.inner.clone(), message.to_owned());
-    let inner = py.compute(move || core::revert(&s, id, &m)).py()?;
+    let nodes = rule(implied_nodes);
+    let inner = py
+        .compute(move || core::revert_with(&s, id, &m, nodes))
+        .py()?;
     Ok(PySnapshot { inner })
 }
 

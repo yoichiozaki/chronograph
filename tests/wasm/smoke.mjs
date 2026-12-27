@@ -560,6 +560,24 @@ check("Datalog refuses deep nesting and evaluates long chains within the module'
   cg.release([snapshot]);
 });
 
+check("versions of RDF are merged by their triples", () => {
+  const nt = (snapshot) => cg.call("rdf_serialize", { snapshot, format: "nt" }).data;
+  const v1 = cg.call("rdf_parse", { format: "turtle", data: '<urn:x> <urn:p> "a", "b" . <urn:y> <urn:p> "c" .' });
+  const update = (text) => cg.call("sparql_update", { parent: v1.snapshot, update: text }).snapshot;
+  const [one, two] = [
+    update('DELETE DATA { <urn:x> <urn:p> "a" . <urn:y> <urn:p> "c" }'),
+    update('DELETE DATA { <urn:x> <urn:p> "b" } ; INSERT DATA { <urn:y> <urn:q> "d" }'),
+  ];
+  // One has nothing about y left, and neither side alone has taken the last triple of x.
+  assert.throws(() => cg.merge(one, two), (e) => e.name === "MergeConflictError" && e.details.conflicts[0].node === "urn:y");
+  const implied = { implied_nodes: true };
+  const merged = cg.merge(one, two, "both", undefined, implied);
+  assert.equal(nt(merged.snapshot), '<urn:y> <urn:q> "d" .\n');
+  assert.equal(cg.merge(two, one, "both", undefined, implied).digest, merged.digest);
+  assert.deepEqual(cg.mergeChanges(one, two, implied), cg.diff(one, merged.snapshot));
+  assert.throws(() => cg.merge(one, two, "both", undefined, { impliedNodes: true }), (e) => e.name === "RequestError");
+});
+
 check("RDF documents are appended with blank nodes of their own", () => {
   const person = (name) => `_:person <http://ex/name> "${name}" . <http://ex/lab> <http://ex/staff> _:person .`;
   const ann = cg.call("rdf_parse", { format: "turtle", data: person("Ann") });

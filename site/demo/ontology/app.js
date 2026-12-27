@@ -797,7 +797,6 @@ function conflictView(merge) {
       button(`Merge ${from} into ${into} again`, () => act(() => tried(studio.merge(into, from))), { class: "act primary", id: "merge-again" }),
     );
   }
-  const stuck = conflicts.filter((c) => !Studio.canChoose(c)).length;
   const named = (id) => term(id, ours.version, theirs.version);
   const side = (value, { version }, c) => h("td", {}, record(value ?? null, studio.beside(version, c.edge, c.key), version));
   const row = (c, i) => h("tr", {},
@@ -815,10 +814,9 @@ function conflictView(merge) {
     wide(h("table", {},
       h("caption", {}, "Conflicts"),
       h("thead", {}, h("tr", {}, ["Element", "Base", into, from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
-      h("tbody", {}, conflicts.map((c, i) => (Studio.canChoose(c) ? row(c, i) : h("tr", {}, h("td", { colspan: "5" }, c.message))))),
+      h("tbody", {}, conflicts.map(row)),
     )),
-    stuck ? h("p", { class: "small" }, `${plural(stuck, "conflict")} of these cannot be resolved by choosing a side: one branch uses a term that the other one has given up. Change one of them, then merge again.`) : null,
-    button("Resolve and merge", () => act(() => tried(studio.resolve(merge, choices))), { class: "act primary", id: "resolve", disabled: stuck > 0 }),
+    button("Resolve and merge", () => act(() => tried(studio.resolve(merge, choices))), { class: "act primary", id: "resolve" }),
   );
 }
 

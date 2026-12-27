@@ -7,10 +7,11 @@ use std::fmt;
 use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::{
-    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
+    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, Nodes, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
-    UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend, common_ancestor, diff,
-    diff_by_content, execute, merge, merge_at, merge_bases, merge_changes, query, rebase, revert,
+    UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with, common_ancestor, diff,
+    diff_by_content, execute, merge_bases, merge_changes_with, merge_with, query, rebase_with,
+    revert_with,
 };
 
 use crate::args::{Args, What};
@@ -208,6 +209,15 @@ fn values(a: &Args) -> Result<WriteValue, ApiError> {
         typed_value_json
     } else {
         value_json
+    })
+}
+
+/// Whether nodes follow from their edges where a request applies changes: `"implied_nodes": true`.
+fn nodes(a: &Args) -> Result<Nodes, ApiError> {
+    Ok(if a.bool_or("implied_nodes", false)? {
+        Nodes::Implied
+    } else {
+        Nodes::Explicit
     })
 }
 
@@ -904,32 +914,29 @@ impl Session {
             }
             "apply_diff" => {
                 let mut g = self.snapshot(a, "snapshot")?.branch();
-                g.apply_diff(&read_diff(a.req("diff")?)?)?;
+                g.apply_diff_with(&read_diff(a.req("diff")?)?, nodes(a)?)?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 Out::Snapshot(commit(&mut g, message, t)?)
             }
             "merge" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
-                let message = a.str_or("message", "merge")?;
-                Out::Snapshot(match a.opt_i64("timestamp")? {
-                    Some(t) => merge_at(&ours, &theirs, message, t)?,
-                    None => merge(&ours, &theirs, message)?,
-                })
+                let (message, t) = (a.str_or("message", "merge")?, a.opt_i64("timestamp")?);
+                Out::Snapshot(merge_with(&ours, &theirs, message, t, nodes(a)?)?)
             }
             "rebase" => {
                 let (s, onto) = (self.snapshot(a, "snapshot")?, self.snapshot(a, "onto")?);
-                Out::Snapshot(rebase(&s, &onto)?)
+                Out::Snapshot(rebase_with(&s, &onto, nodes(a)?)?)
             }
             "amend" => {
                 let s = self.snapshot(a, "snapshot")?;
                 let (v, changes) = (version(a, "version")?, read_diff(a.req("diff")?)?);
                 let message = a.str_or("message", "amend")?;
-                Out::Snapshot(amend(&s, v, &changes, message)?)
+                Out::Snapshot(amend_with(&s, v, &changes, message, nodes(a)?)?)
             }
             "revert" => {
                 let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
                 let message = a.str_or("message", "revert")?;
-                Out::Snapshot(revert(&s, v, message)?)
+                Out::Snapshot(revert_with(&s, v, message, nodes(a)?)?)
             }
             "ancestor" => {
                 let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
@@ -1007,7 +1014,7 @@ impl Session {
             }
             "merge_changes" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
-                Out::Value(diff_json(&merge_changes(&ours, &theirs)?))
+                Out::Value(diff_json(&merge_changes_with(&ours, &theirs, nodes(a)?)?))
             }
             "merge_bases" => {
                 let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
