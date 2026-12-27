@@ -2486,6 +2486,11 @@ order.
       label, which takes 0.01 ms to find out. Rejected: a fourth index that follows every version
       (each commit would pay for names that no view may ask for); a query for each name (some views show
       a thousand).
+    - **A field stands where somebody has put it.** A view is drawn anew after every action, and its lists
+      went back to their first entry: a merge of Alice's branch where Bob's was chosen, another commit undone
+      than the one that was read about a moment before. Choices that only an action reads are kept by the
+      ID of their field; the text of a query is its own even when it is empty, and an example is put there
+      only when one is chosen.
     - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
       it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
       the engine cannot follow, and for no other reason. Names that come from a query are looked up

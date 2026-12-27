@@ -285,14 +285,17 @@ explanations open with buttons that report their state (`aria-expanded`); the cl
 an alert. The page keeps the site's colours in light and dark mode, and focus is visible on every
 control. An action draws its view anew, and the focus stays with the control that was used, or goes to
 what takes its place: the next row of a list, the next step of a curator, or else the heading of
-the view. Every control has an ID for that. The fields above a long list only fill the list, so
-the caret and an unfinished input method stay too. On a phone every view fits the screen: the pickers
-are no wider than their line, explanations wrap, and a wide table scrolls sideways in a frame of its
-own instead of taking the page along. Such a frame is a stop for Tab, named after its table, where
-the arrow keys scroll it, unless the table has controls that Tab reaches anyway. The headless check
-walks the tabs with the keyboard, uses the controls of every view and looks where the focus is, looks
-for anything wider than a screen of 320, 360 and 390 pixels, and audits every view for unnamed
-buttons, unlabelled fields, duplicate IDs and unnamed images.
+the view. Every control has an ID for that. What somebody has entered or chosen stays as well, also when
+they come back from another view: a query and its parameters until another example or language is chosen,
+even if one of them is empty, and the lists that an action reads later, such as the branches of a merge
+or the commit to undo. The fields above a long list only fill the list, so the caret and an unfinished
+input method stay too. On a phone every view fits the screen: the pickers are no wider than their line,
+explanations wrap, and a wide table scrolls sideways in a frame of its own instead of taking the page
+along. Such a frame is a stop for Tab, named after its table, where the arrow keys scroll it, unless the
+table has controls that Tab reaches anyway. The headless check walks the tabs with the keyboard, uses the
+controls of every view and looks where the focus is, looks for anything wider than a screen of 320, 360
+and 390 pixels, and audits every view for unnamed buttons, unlabelled fields, duplicate IDs and unnamed
+images.
 
 ## Tests
 
@@ -302,7 +305,7 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
 | `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, a class and a property axiom on one pair, annotations of any kind and number, whether an edge holds them or triples do, terms that go with their last triple, merges, resolution, what a merge made unsatisfiable and what was so before, against fresh reasoners on its two versions, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, names that belong to a version, against its content, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports, and their figures against the lines of the text and the documents read back, with reifiers of triples, IRIs and literals in every graph (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
-| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on or without the repair, correspondences with annotations of any kind, two of them on one pair, SPARQL, the names of a resource before and after a commit renames it, the export with its figures and the type of its files, and the history through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on or without the repair, correspondences with annotations of any kind, two of them on one pair, SPARQL, the names of a resource before and after a commit renames it, the export with its figures and the type of its files, and the history through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and what was entered or chosen before, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 
 ## Run it
 

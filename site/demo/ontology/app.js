@@ -25,7 +25,7 @@ const S = {
   repair: null,
   method: "auto",
   merge: null,
-  query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null, exact: false },
+  query: { backend: "cypher", example: 0, text: null, params: "{}", explained: null, exact: false }, // no text: that of the example
   exported: null,
   diff: null,
 };
@@ -85,6 +85,18 @@ const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, value), h(
  * of a list also name the list (`data-list`). Not every browser gives a clicked button the focus. */
 const button = (label, onclick, props = {}) =>
   h("button", { type: "button", class: "act", onclick: (e) => (e.currentTarget.focus(), onclick(e)), ...props }, label);
+
+/** What somebody has chosen in the fields that only an action reads, by their IDs. A view is drawn anew after
+ * every action and when somebody comes back to it. The choice must be there then, or the next click would
+ * merge or undo something else. */
+const chosen = new Map();
+const kept = (id) => ({ id, onchange: (e) => chosen.set(id, e.target.type === "checkbox" ? e.target.checked : e.target.value) });
+
+/** A list of `[value, label]` to choose from: it stands where somebody has put it, or else at `usual`. */
+function choice(id, options, usual) {
+  const value = [chosen.get(id), usual].find((x) => options.some(([v]) => v === x));
+  return h("select", kept(id), options.map(([v, label]) => h("option", { value: v, selected: v === value }, label)));
+}
 
 /** A table or a derivation in a frame of its own (frames.js); long tables have a `.scroll` frame. */
 const wide = (content) => h("div", { class: "wide" }, content);
@@ -437,8 +449,8 @@ function renderAlignment(panel) {
       { class: "box" },
       h("div", { class: "row" },
         h("label", { for: thresholdId }, "Threshold "),
-        h("input", { type: "number", id: thresholdId, min: "0", max: "1", step: "0.05", value: String(studio.alignOptions?.threshold ?? 0.6) }),
-        h("label", {}, h("input", { type: "checkbox", id: "align-structural", checked: studio.alignOptions?.structural !== false }), " structural matchers"),
+        h("input", { type: "number", ...kept(thresholdId), min: "0", max: "1", step: "0.05", value: chosen.get(thresholdId) ?? String(studio.alignOptions?.threshold ?? 0.6) }),
+        h("label", {}, h("input", { type: "checkbox", ...kept("align-structural"), checked: chosen.get("align-structural") ?? studio.alignOptions?.structural !== false }), " structural matchers"),
         button("Run the aligner again", () => act(() => {
           const threshold = Number($(thresholdId).value);
           const found = studio.align({ threshold, structural: $("align-structural").checked });
@@ -720,9 +732,9 @@ function renderCurators(panel) {
       others.length
         ? h("div", { class: "row" },
           h("label", { for: "merge-from" }, "Merge "),
-          h("select", { id: "merge-from" }, others.map((b) => h("option", { value: b, selected: merge?.from === b }, b))),
+          choice("merge-from", others.map((b) => [b, b]), merge?.from),
           h("label", { for: "merge-into" }, " into "),
-          h("select", { id: "merge-into" }, [...studio.branches.keys()].map((b) => h("option", { value: b, selected: (merge?.into ?? MAIN) === b }, b))),
+          choice("merge-into", [...studio.branches.keys()].map((b) => [b, b]), merge?.into ?? MAIN),
           button("Merge", () => act(() => {
             const from = $("merge-from").value;
             const into = $("merge-into").value;
@@ -853,7 +865,7 @@ function undoBox() {
     candidates.length
       ? h("div", { class: "row" },
         h("label", { for: "undo-version" }, "Commit "),
-        h("select", { id: "undo-version" }, candidates.map((v) => h("option", { value: v }, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`))),
+        choice("undo-version", candidates.map((v) => [v, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`])),
         button(`Undo it on ${S.branch}`, () => act(() => committed(studio.undo($("undo-version").value, S.branch))), { id: "undo" }))
       : h("p", { class: "muted" }, "No commit to undo yet."),
     h("p", { class: "small muted" }, "The commits of the branch's history and those that a merge brought into it can be undone: revert applies the inverse of the commit's own change with the three-way rule, as a new commit."),
@@ -867,7 +879,7 @@ function renderQuery(panel) {
   const backends = studio.backends();
   const backend = backends.find((b) => b.id === q.backend);
   const examples = backend.examples;
-  if (!q.text) {
+  if (q.text === null) {
     q.text = examples[q.example].text;
     q.params = JSON.stringify(examples[q.example].params ?? {}, null, 1);
   }
@@ -895,7 +907,7 @@ function renderQuery(panel) {
       "div",
       { class: "box" },
       h("fieldset", { class: "row" }, h("legend", {}, "Language"),
-        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", id: `language-${b.id}`, value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: "" }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
+        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", id: `language-${b.id}`, value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: null }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
       h("div", { class: "row" },
         h("label", { for: "query-example" }, "Example "),
         h("select", { id: "query-example", onchange: (e) => {
@@ -1004,8 +1016,8 @@ function renderExport(panel) {
       "div",
       { class: "box row" },
       h("label", { for: "export-format" }, "Format "),
-      h("select", { id: "export-format" }, FORMATS.map((f) => h("option", { value: f.id, selected: (format ?? FORMATS[0]) === f }, f.name))),
-      h("label", {}, h("input", { type: "checkbox", id: "export-inferred", checked: out?.inferred ?? false }), " with the reasoner's entailments"),
+      choice("export-format", FORMATS.map((f) => [f.id, f.name]), out?.format),
+      h("label", {}, h("input", { type: "checkbox", ...kept("export-inferred"), checked: chosen.get("export-inferred") ?? out?.inferred ?? false }), " with the reasoner's entailments"),
       button(`Export version ${rec.version}`, () => act(() => {
         const result = studio.exportText(rec.version, $("export-format").value, $("export-inferred").checked);
         S.exported = { ...result, version: rec.version };
@@ -1056,6 +1068,7 @@ function chart(timeline) {
 function renderHistory(panel) {
   const timeline = studio.timeline();
   const diff = S.diff;
+  const versions = studio.order.map((v) => [v, `${v} · ${studio.record(v).message}`]);
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "History"),
     h("p", {}, "Every commit of the session, on every branch, with the figures of its indexes and how each index got there: a build, an incremental update or a rebuild (with the reason). A triple and the annotation that is kept with it count as one."),
@@ -1076,9 +1089,9 @@ function renderHistory(panel) {
       h("h3", {}, "Triple changes between two versions"),
       h("div", { class: "row" },
         h("label", { for: "diff-old" }, "From "),
-        h("select", { id: "diff-old" }, studio.order.map((v) => h("option", { value: v, selected: v === (diff?.old ?? viewed().parentVersion ?? studio.order[0]) }, `${v} · ${studio.record(v).message}`))),
+        choice("diff-old", versions, diff?.old ?? viewed().parentVersion),
         h("label", { for: "diff-new" }, " to "),
-        h("select", { id: "diff-new" }, studio.order.map((v) => h("option", { value: v, selected: v === (diff?.new ?? S.version) }, `${v} · ${studio.record(v).message}`))),
+        choice("diff-new", versions, diff?.new ?? S.version),
         button("Compare", () => act(() => {
           const old = $("diff-old").value;
           const now = $("diff-new").value;

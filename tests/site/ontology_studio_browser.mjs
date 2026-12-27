@@ -483,8 +483,53 @@ await browserChecks(page, async (t) => {
   check("a table wider than the screen is a stop for Tab that the arrow keys scroll", JSON.stringify([roomy, cramped]) === JSON.stringify([{ stop: -1, role: null, name: null, left: 0 }, { stop: 0, role: "region", name: "SHACL shapes", left: 0 }]), JSON.stringify([roomy, cramped]));
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
 
-  // The curators' steps in another order, on a page of its own: merging without the repair causes nothing.
+  // What somebody has entered or chosen is there again when a view is drawn anew.
   await t.emulate({});
+  const drafts = () => evaluate(`["query-text", "query-params"].map((id) => document.getElementById(id).value).join(" ")`);
+  await show("query");
+  await language("datalog");
+  await language("cypher");
+  const example = await drafts();
+  await fill("query-text", "");
+  await fill("query-params", '{"a": "entered"}');
+  const kept = [];
+  await show("history");
+  await show("query");
+  kept.push(await drafts());
+  await choose("version", earlier);
+  kept.push(await drafts());
+  check("an empty query keeps its place, and the parameters theirs", kept.join() === ' {"a": "entered"}, {"a": "entered"}' && example.startsWith("MATCH"), kept.join());
+  await choose("query-example", "2");
+  const picked = await drafts();
+  await language("sparql");
+  await language("cypher");
+  check("until an example or a language is chosen", !picked.includes("entered") && picked !== example && (await drafts()) === example, [picked, await drafts()].join());
+  const lists = [];
+  for (const [view, id] of [["curators", "merge-from"], ["curators", "merge-into"], ["curators", "undo-version"], ["export", "export-format"], ["history", "diff-old"], ["history", "diff-new"]]) {
+    await show(view);
+    await choose(id, await evaluate(`[...document.getElementById("${id}").options].filter((o) => !o.selected).at(-1).value`));
+    const before = await evaluate(`document.getElementById("${id}").value`);
+    // Another view, and an action in the same one.
+    await show("sources");
+    await show(view);
+    const after = [await evaluate(`document.getElementById("${id}").value`)];
+    if (view === "curators") {
+      await click("view-branch-main");
+      after.push(await evaluate(`document.getElementById("${id}").value`));
+    }
+    if (after.some((value) => value !== before)) lists.push(`${id}: ${before}, ${after}`);
+  }
+  for (const [view, id] of [["export", "export-inferred"], ["alignment", "align-structural"]]) {
+    await show(view);
+    await evaluate(`document.getElementById("${id}").click()`);
+    const before = await evaluate(`document.getElementById("${id}").checked`);
+    await show("sources");
+    await show(view);
+    if ((await evaluate(`document.getElementById("${id}").checked`)) !== before) lists.push(id);
+  }
+  check("a list stays where somebody has put it", lists.length === 0, lists.join("; "));
+
+  // The curators' steps in another order, on a page of its own: merging without the repair causes nothing.
   await t.open("demo/ontology/index.html?again#curators");
   await until(`location.search === "?again" && document.getElementById("status")?.textContent.startsWith("Ready")`, "the pipeline");
   await click("step-alice-0");
