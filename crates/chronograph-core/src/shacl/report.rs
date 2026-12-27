@@ -35,15 +35,15 @@ impl Writer {
         );
     }
 
-    fn path(&mut self, path: &Path) -> Term {
+    fn path(&mut self, path: &Path) -> Result<Term> {
         let unary = |w: &mut Writer, p: &str, inner: &Path| {
             let b = w.blank("p");
-            let t = w.path(inner);
+            let t = w.path(inner)?;
             w.add(&b, p, t);
-            b
+            Ok(b)
         };
         match path {
-            Path::Predicate(p) => Term::iri(p).expect("a predicate IRI"),
+            Path::Predicate(p) => Term::iri(p),
             Path::Inverse(inner) => unary(self, INVERSE_PATH, inner),
             Path::ZeroOrMore(inner) => unary(self, ZERO_OR_MORE_PATH, inner),
             Path::OneOrMore(inner) => unary(self, ONE_OR_MORE_PATH, inner),
@@ -51,23 +51,23 @@ impl Writer {
             Path::Sequence(items) => self.list(items),
             Path::Alternative(items) => {
                 let b = self.blank("p");
-                let list = self.list(items);
+                let list = self.list(items)?;
                 self.add(&b, ALTERNATIVE_PATH, list);
-                b
+                Ok(b)
             }
         }
     }
 
-    fn list(&mut self, items: &[Path]) -> Term {
+    fn list(&mut self, items: &[Path]) -> Result<Term> {
         let nil = Term::iri(RDF_NIL).expect("rdf:nil");
         let nodes: Vec<Term> = items.iter().map(|_| self.blank("l")).collect();
         for (i, item) in items.iter().enumerate() {
-            let t = self.path(item);
+            let t = self.path(item)?;
             self.add(&nodes[i], RDF_FIRST, t);
             let rest = nodes.get(i + 1).cloned().unwrap_or_else(|| nil.clone());
             self.add(&nodes[i], RDF_REST, rest);
         }
-        nodes.into_iter().next().unwrap_or(nil)
+        Ok(nodes.into_iter().next().unwrap_or(nil))
     }
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn quads(
         w.add(&node, RDF_TYPE, Term::iri(VALIDATION_RESULT)?);
         w.add(&node, FOCUS_NODE, term(&r.focus_node)?);
         if let Some(path) = &r.path {
-            let t = w.path(path);
+            let t = w.path(path)?;
             w.add(&node, RESULT_PATH, t);
         }
         let own = r.marked.as_ref().and_then(|v| relabel_id(v, &marked));
@@ -175,4 +175,34 @@ pub(crate) fn dataset(
     apart: &Labels,
 ) -> Result<Dataset> {
     Ok(Dataset::from_quads(quads(conforms, results, apart)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    /// No validation gives such a result, because an edge without a predicate is no triple.
+    #[test]
+    fn a_path_that_no_graph_can_have_is_an_error() {
+        let report = |predicate: &str| {
+            let steps =
+                ["urn:p", predicate].map(|p| Path::Inverse(Path::Predicate(p.into()).into()));
+            let result = ValidationResult {
+                focus_node: "urn:a".into(),
+                path: Some(Arc::new(Path::Sequence(steps.into()))),
+                value: None,
+                marked: None,
+                source_shape: "_:s".into(),
+                component: CLOSED_COMPONENT.into(),
+                source_constraint: None,
+                severity: VIOLATION.into(),
+                messages: Arc::new([]),
+            };
+            quads(false, &[result], &Labels::new())
+        };
+        assert!(report("urn:q").is_ok());
+        let refused = report("knows");
+        assert!(matches!(&refused, Err(Error::InvalidArgument(why)) if why.contains("\"knows\"")));
+    }
 }

@@ -1127,7 +1127,7 @@ fn check_parameters(
                     return Err(invalid(
                         shape,
                         format!(
-                            "the value {value} of <{}> breaks a constraint of the parameter                              ({})",
+                            "the value {value} of <{}> breaks a constraint of the parameter ({})",
                             p.path,
                             r.constraint_component()
                         ),

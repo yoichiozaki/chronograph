@@ -568,6 +568,33 @@ class ShaclApiTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 call([1])  # type: ignore[list-item]
 
+    def test_a_key_that_is_no_predicate_is_an_error_and_not_a_path(self) -> None:
+        closed = shacl.Shapes(f"<{EX}S> <{shacl.SH}targetNode> <{EX}a> ; <{shacl.SH}closed> true .")
+        for graph in (None, "urn:g"):
+            for predicate in (EX + "knows", "knows"):
+                g = cg.Graph(multigraph=True)
+                g.add_nodes([EX + "a", EX + "b"])
+                g.add_parallel_edge(EX + "a", EX + "b", key=predicate if graph is None else f"{predicate} {graph}")
+                s = g.commit()
+                if predicate == "knows":
+                    with self.assertRaisesRegex(cg.InvalidValueError, "its key is not a predicate IRI"):
+                        shacl.validator(s, closed, graph=graph)
+                    self.assertTrue(shacl.validator(s, closed, graph="urn:other").conforms)
+                    continue
+                v = shacl.validator(s, closed, graph=graph)
+                self.assertEqual([(r.path, r.value) for r in v.results], [(EX + "knows", EX + "b")])
+                paths = [t.object for t in rdf.triples(v.report()) if t.predicate == shacl.SH + "resultPath"]
+                self.assertEqual(paths, [EX + "knows"])
+
+        shape = f"<{EX}S> <{shacl.SH}targetNode> <{EX}a> ; <{shacl.SH}path> <{EX}knows> ; <{shacl.SH}minCount> 1 ."
+        g = rdf.parse(shape, "turtle").branch()
+        self.assertEqual(shacl.Shapes(g.commit()).shape_count, 1)
+        g.remove_parallel_edge(EX + "S", EX + "knows", shacl.SH + "path")
+        g.add_node("knows")
+        g.add_parallel_edge(EX + "S", "knows", key=shacl.SH + "path")
+        with self.assertRaisesRegex(cg.InvalidValueError, '"knows" is not an RDF term'):
+            shacl.Shapes(g.commit())
+
     def test_a_triple_leaves_a_union_with_the_last_graph_that_has_it(self) -> None:
         def change(s: cg.Snapshot, removed: str, added: str = "") -> cg.Snapshot:
             g = s.branch()
