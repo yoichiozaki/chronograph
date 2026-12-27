@@ -2577,7 +2577,7 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588, #639, #648, #649).** The one reader for numbers (decision 88) had rules of its own:
+     (#502–#504, #523, #524, #587, #588, #637, #639, #648, #649).** The one reader for numbers (decision 88) had rules of its own:
      it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
      caller's methods for its own. Native objects that no pickle can bring back were written with two of
      the six protocols.
@@ -2617,6 +2617,12 @@ order.
        protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
        a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
        (an unpickler that admits known names only would have to admit `pickle.loads`).
+     - **And one object stays one object (#637).** The stand-ins were put into copies of all lists, dicts and
+       tuples. A pickle knows an object by its identity, so a list that a program kept from a result was
+       another one than that in the result after loading. Now nothing is copied without a NaN. With one, lists
+       and dicts are written as they are and get their NaNs once they have been loaded. Only a tuple
+       cannot get anything then, so one with a NaN is written for each result that has it. Rejected: the
+       function for the state that a reduction can name (it makes protocol 0 write bytes that are no ASCII).
      - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
        time and the estimate of a heuristic took `int` objects only, while the position of the same variable
        in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an

@@ -995,7 +995,8 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
   [exception](#errors) keep every bit, too. (In a plain `dict` or `list`, Python's protocol 0 writes
-  every NaN as `nan`.)
+  every NaN as `nan`.) Lists and dicts that a result or an exception shares with other objects of the
+  pickle are shared after loading as well.
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
   results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
   are immutable), also inside a container.
