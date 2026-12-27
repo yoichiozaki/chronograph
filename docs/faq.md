@@ -111,10 +111,19 @@ for index in (ranks, degree):
     assert index.at(right).mode == "incremental" and index.at(root).mode == "incremental"
 ```
 
-**How do I combine two branches?** `merge(ours, theirs)` creates a new commit on `ours` with the
-changes `theirs` made since their common ancestor. Conflicting changes raise `MergeConflictError`
-with every conflict listed; resolve them on one side and merge again. See
+**How do I combine two branches?** `merge(ours, theirs)` creates a new commit on `ours` with what
+`theirs` has changed since the version that both have in common; `merge_changes(ours, theirs)` shows
+it beforehand. Conflicting changes raise `MergeConflictError` with every conflict listed; resolve
+them on one side and merge again. See
 [recipes](recipes.md#combine-independent-projects-with-a-merge).
+
+**Can I merge the same branch more than once?** Yes. The merge commit records what it merged, so
+the next merge starts from there and brings only what is new
+([semantics](semantics.md#changes-and-merges)).
+
+**I undid a merge, or a commit that came with one. Why does merging the branch again not bring the
+change back?** Because undoing it was a change of yours, and the branch has not changed that place
+since. To have it after all, undo the undoing: `revert(main, undone.version_id)`.
 
 **How do I undo or cherry-pick a commit?** `g.apply_diff(diff(commit, parent))` reverts a commit's
 changes on any workspace `g`; `g.apply_diff(diff(parent, commit))` cherry-picks them. Both detect

@@ -43,13 +43,15 @@ The `wasm` profile is the release profile without debug information, with symbol
 whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
 is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
 or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
-one request. `fields` is a plain object or a `Map` with string keys, without `op`; anything else
-(`null`, an array, a number, …) is a `TypeError`, and the engine never sees the request.
+one request. `fields` is a plain object or a `Map` with string keys (of any realm, so also one that a
+frame or a Node.js context made), without `op`; anything else (`null`, an array, a number, …) is a
+`TypeError`, and the engine never sees the request.
 Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
-edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
-`content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `execute(parent, text,
-params, message, timestamp)`, `run(snapshot, algorithm, args)` and `release(snapshots, indexes)`.
+edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `mergeChanges(ours, theirs)`,
+`diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
+`execute(parent, text, params, message, timestamp)`, `run(snapshot, algorithm, args)` and
+`release(snapshots, indexes)`.
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
@@ -83,11 +85,11 @@ the same work (`mode`, `stats`) and returns the same versions as if the rejected
 sent, whether it failed at an unknown field, at the last of many edits or in the middle of
 `advance`.
 
-**Handles.** Snapshots and incremental indexes live in the module and are addressed by integer
-handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released or
-unknown handle is a `HandleError`. Release handles you no longer need with `release`, which checks
-its whole request first: every entry must be a live handle of the listed kind (`snapshots` or
-`indexes`), listed once, or nothing is released; `handles` reports how many are alive.
+**Handles.** Snapshots, incremental indexes and linear programs live in the module and are addressed
+by integer handles (numbers, or `$int` tags like any integer). Handles are never reused, so a released
+or unknown handle is a `HandleError`. Release handles you no longer need with `release`, which checks
+its whole request first: every entry must be a live handle of the listed kind (`snapshots`,
+`indexes` or `programs`), listed once, or nothing is released; `handles` reports how many are alive.
 
 **Values.** Requests and responses are standard JSON with three tagged forms, each an object with
 exactly one key, that keep values exact where JSON or JavaScript cannot:
@@ -98,13 +100,18 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 | `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets, conflicts, Datalog facts and standing queries; input: any float) |
 | `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
 
+The forms mean the same everywhere. Where an object belongs, `{"$int": "3"}` and `{"$float": "inf"}`
+are numbers, and refused like `3`, not objects with a key `$int` or `$float`.
+
 The wrapper converts `$int` to `BigInt` and `$float` to numbers (integral ones to `Float64`, see
 change sets below), and encodes `BigInt`, non-finite numbers and `-0` the same way. A NaN other
 than the ordinary one has a sign and a payload that a JavaScript number does not keep: it comes as
 a `Float64` whose `bits` property holds its 64 bits (`"0x7ff8000000000042"`) and is sent back with
-them; `Float64.fromBits(bits)` makes one. Objects are plain objects, `Map`s with string keys and
-arrays; the wrapper refuses everything else (a `Set`, a `Date`, a typed array, an instance of a
-class) with a `TypeError` instead of sending it without its content. JavaScript has
+them; `Float64.fromBits(bits)` makes one. Objects are plain objects (`{...}` or
+`Object.create(null)`, of which the own enumerable properties are sent, as by `JSON.stringify`),
+`Map`s with string keys and arrays; the wrapper refuses everything else (a `Set`, a `Date`, a typed
+array, an instance of a class, an object that inherits from another one) with a `TypeError` instead
+of sending it without its content. JavaScript has
 one number type, so integral numbers are sent as integers: wrap a value with `float(x)` to store
 an attribute as the float `x.0`. An integral number outside the safe range is sent as `$int` with
 the exact integer it holds (never its shortest decimal form, which names a different integer);
@@ -129,7 +136,9 @@ as numbers or `$float` tags (their exact binary value, as in Python: `0.1` is
 `linear_program` constraint is `[coefficients, relation, rhs]` with a dense coefficient array or
 a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bounds` is one
 `[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
-`[0, null]`). A `multicommodity_flow` result is `{objective, status, value, routed, flows,
+`[0, null]`). The `basis` of a result, `{variables, constraints}` with
+[one letter](linear-programming.md#scenarios) for each, is where a later request with that `basis`
+starts, for a program that has changed. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
 `lengths` the certificate's `[u, v, length]` entries.
 
@@ -165,7 +174,7 @@ digest, as the content is the same.
 | `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
 | `apply_diff` | `snapshot`, `diff`, `message`, `timestamp` | `diff` applied with the three-way rule |
 | `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp` | three-way merge commit |
-| `rebase` | `snapshot`, `onto` | `snapshot`'s commits replayed onto `onto` |
+| `rebase` | `snapshot`, `onto` | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
 | `amend` | `snapshot`, `version`, `diff`, `message` ("amend") | history corrected at `version` |
 | `revert` | `snapshot`, `version`, `message` ("revert") | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
@@ -180,12 +189,17 @@ digest, as the content is the same.
 | `edge_attr_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | the same for an edge |
 | `parallel_edge_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | `[{version, before, after}]` `{weight, attrs}` of one parallel edge of a multigraph (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
-| `common_ancestor` | `a`, `b` | version ID |
+| `merge_changes` | `ours`, `theirs` | what `merge` changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
+| `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
+| `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, rows}` ([query language](query.md)) |
 | `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
-| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true) | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, stats}` (below) |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
+| `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
+| `lp_update` | `program`; by position `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]`), `add_constraints` | the same, after all of the changes, or none if one is refused |
+| `lp_solve` | `program`, `basis`, `float_guidance` (true) | as `linear_program` |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
@@ -218,8 +232,8 @@ digest, as the content is the same.
 | `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
 | `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
-| `release` | `snapshots` ([]), `indexes` ([]) | `{released}` |
-| `handles` | | `{snapshots, indexes}` |
+| `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
+| `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 
@@ -237,7 +251,7 @@ committed:
 | `set_node_attr`, `remove_node_attr` | `id`, `key`, `value` (set only) |
 | `set_edge_attr`, `remove_edge_attr` | `u`, `v`, `key`, `value` (set only) |
 | `add_parallel_edge` | `u`, `v`, `key` (generated if omitted), `weight`, `attrs` (multigraphs) |
-| `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` |
+| `set_parallel_edge` | `u`, `v`, `key`, `weight`, `attrs` (either one stays as it is if omitted) |
 | `remove_parallel_edge` | `u`, `v`, `key` |
 
 Consecutive `add_parallel_edge` edits are applied as one batch, which writes the parallel edges of

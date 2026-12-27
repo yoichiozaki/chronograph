@@ -88,25 +88,41 @@ export const float = (value) => new Float64(value);
 function kindOf(value) {
   if (value === null || value === undefined) return String(value);
   if (Array.isArray(value)) return "an array";
-  const name = typeof value === "object" ? value.constructor?.name || "object" : typeof value;
+  const name = typeof value === "object" ? value.constructor?.name : typeof value;
+  if (!name || name === "Object") return "an object that inherits from another one";
   return `${/^[aeio]/i.test(name) ? "an" : "a"} ${name}`;
 }
 
-/** Whether `value` is an object like `{...}` or `Object.create(null)`, of any realm (a frame's
- * Object.prototype is another object, but nothing is above it either). */
+const sourceOf = (f) => Function.prototype.toString.call(f);
+const OBJECT_SOURCE = sourceOf(Object);
+
+/** Whether `value` is an object like `{...}` or `Object.create(null)`, of any realm: everything it
+ * holds is its own. The Object.prototype of a frame is another object. Its constructor tells it from
+ * the prototype of a `class ... extends null`, which has nothing above it either, but from which an
+ * instance may inherit what it is asked for. */
 function isPlain(value) {
   if (value === null || typeof value !== "object") return false;
   const prototype = Object.getPrototypeOf(value);
-  return prototype === null || Object.getPrototypeOf(prototype) === null;
+  if (prototype === null || prototype === Object.prototype) return true;
+  if (Object.getPrototypeOf(prototype) !== null || !Object.hasOwn(prototype, "constructor")) return false;
+  const { constructor } = prototype;
+  return typeof constructor === "function" && constructor.prototype === prototype && sourceOf(constructor) === OBJECT_SOURCE;
 }
 
-/** The protocol's form of a plain object or a Map with string keys; entries that are undefined
- * are left out. Anything else is a TypeError: a Set or a Date would arrive empty, and an instance
- * of a class without what makes it one. */
+/** Whether `value` is an instance of this built-in class, of any realm: the classes of a frame or of
+ * a Node.js context are other ones, but their instances have the same tag. */
+const isA = (value, builtin, name) => value instanceof builtin || Object.prototype.toString.call(value) === `[object ${name}]`;
+
+/** The protocol's form of a plain object (its own enumerable properties, as in JSON.stringify) or a
+ * Map with string keys; entries that are undefined are left out. Anything else is a TypeError: a Set
+ * or a Date would arrive empty, and an instance of a class, or an object that inherits from another
+ * one, without what its prototype holds. */
 function encodeRecord(value, what) {
-  if (!(value instanceof Map) && !isPlain(value)) throw new TypeError(`${what} ${kindOf(value)}`);
+  const plain = isPlain(value);
+  if (!plain && !isA(value, Map, "Map")) throw new TypeError(`${what} ${kindOf(value)}`);
   const out = {};
-  for (const [key, item] of value instanceof Map ? value : Object.entries(value)) {
+  // A Map says itself what it holds: a proxy or a subclass may keep its entries elsewhere.
+  for (const [key, item] of plain ? Object.entries(value) : value) {
     if (typeof key !== "string") throw new TypeError("object keys must be strings");
     if (item === undefined) continue;
     // Assigning to `__proto__` would set the prototype instead of a key.
@@ -176,7 +192,7 @@ export function decode(value) {
   return target;
 }
 
-/** One instance of the WebAssembly module and its session (snapshot and index handles). */
+/** One instance of the WebAssembly module and its session (snapshot, index and program handles). */
 export class Chronograph {
   #exports;
   #encoder = new TextEncoder();
@@ -190,7 +206,7 @@ export class Chronograph {
    * plain object or a Map; a TypeError reports anything else before the engine sees it. */
   call(op, fields = {}) {
     const request = encodeRecord(fields, `the fields of the request ${JSON.stringify(op)} must be an object or a Map, not`);
-    if (fields instanceof Map ? fields.has("op") : Object.hasOwn(fields, "op")) {
+    if (isPlain(fields) ? Object.hasOwn(fields, "op") : fields.has("op")) {
       throw new TypeError(`the fields of a request must not contain "op" (the operation is ${JSON.stringify(op)})`);
     }
     request.op = encode(op);
@@ -226,6 +242,10 @@ export class Chronograph {
   merge(ours, theirs, message = "merge", timestamp) {
     return this.call("merge", { ours, theirs, message, timestamp });
   }
+  /** What `merge(ours, theirs)` changes in `ours`, or cannot decide, as a change set like that of `diff`. */
+  mergeChanges(ours, theirs) {
+    return this.call("merge_changes", { ours, theirs });
+  }
   diff(old, current) {
     return this.call("diff", { old, new: current });
   }
@@ -244,20 +264,20 @@ export class Chronograph {
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });
   }
-  release(snapshots = [], indexes = []) {
-    return this.call("release", { snapshots, indexes });
+  release(snapshots = [], indexes = [], programs = []) {
+    return this.call("release", { snapshots, indexes, programs });
   }
 }
 
 /** Compiles and instantiates the module from a URL, a Response, bytes or a compiled module. */
 export async function load(source) {
   let module;
-  if (source instanceof WebAssembly.Module) {
+  if (isA(source, WebAssembly.Module, "WebAssembly.Module")) {
     module = source;
-  } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+  } else if (isA(source, ArrayBuffer, "ArrayBuffer") || ArrayBuffer.isView(source)) {
     module = await WebAssembly.compile(source);
   } else {
-    const response = source instanceof Response ? source : await fetch(source);
+    const response = isA(source, Response, "Response") ? source : await fetch(source);
     if (!response.ok) throw new Error(`cannot load ${response.url}: HTTP ${response.status}`);
     const streaming = response.headers.get("content-type")?.startsWith("application/wasm");
     module = streaming

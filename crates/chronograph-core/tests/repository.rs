@@ -7,7 +7,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
@@ -1639,6 +1639,15 @@ fn garbage_collection_sees_what_is_behind_a_link() {
     assert_eq!(files(&tmp.path("objects")).len(), 0);
 }
 
+/// Stops threads that go on until others are done, also when one of these fails.
+struct Finish<'a>(&'a AtomicBool);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Writers, readers and collections without a minimum age, all at once: no update is lost, and no
 /// ref ever points at a history that is not there.
 #[test]
@@ -1648,13 +1657,6 @@ fn everybody_can_work_during_garbage_collections() {
     let repo = Repository::init(&path).unwrap();
     let rounds = 40;
     let writers = 3;
-    /// Stops the loops below, also when a worker fails.
-    struct Finish<'a>(&'a AtomicBool);
-    impl Drop for Finish<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
     let done = AtomicBool::new(false);
     let open = || {
         Repository::open(&path)
@@ -2048,18 +2050,20 @@ fn merged_history(rng: &mut Rng, steps: usize) -> Vec<Made> {
                 }
             }
             _ => {
-                // The commits since the common ancestor, made again on `other`.
-                let line = |mut v: usize| {
-                    let mut line = vec![v];
-                    while let Some(parent) = made[v].parent {
-                        line.push(parent);
-                        v = parent;
-                    }
-                    line
+                // The commits up to `from` that `other` does not have, made again on `other`.
+                let line = |v: usize| {
+                    let line = std::iter::successors(Some(v), |&v| made[v].parent);
+                    line.collect::<Vec<usize>>()
                 };
                 let onto = line(other);
+                let (mut known, mut next) = (HashSet::new(), vec![other]);
+                while let Some(v) = next.pop() {
+                    if known.insert(v) {
+                        next.extend(made[v].links());
+                    }
+                }
                 let mut path = line(from);
-                path.retain(|v| !onto.contains(v));
+                path.retain(|v| !known.contains(v));
                 match rebase(&made[from].version, &made[other].version) {
                     Ok(tip) => {
                         let mut parent = other;
@@ -2580,7 +2584,8 @@ fn circles_through_merged_versions_are_detected() {
 }
 
 /// A load goes along two lines of descent, and what the handle remembers can change in between: all
-/// the time here, so a load that began again from nothing would never end.
+/// the time here, so a load that began again from nothing would never end. Versions that were loaded
+/// without a [`Repository::forget`] in between belong together.
 #[test]
 fn merges_load_while_their_handle_forgets() {
     let tmp = TempDir::new("forgetful");
@@ -2593,37 +2598,53 @@ fn merges_load_while_their_handle_forgets() {
         sides.push(side.commit_id());
     }
     let tip = repo.publish("main", &main, None).unwrap().commit_id();
+    let fit = |loads: &[Snapshot; 2]| {
+        let merged = loads.iter().find(|s| s.commit_id() == tip).unwrap();
+        let side = loads.iter().find(|s| s.commit_id() != tip).unwrap();
+        undo(merged, side.version_id()).map(|_| ())
+    };
     let done = AtomicBool::new(false);
+    // Odd while the handle forgets.
+    let forgets = AtomicUsize::new(0);
     std::thread::scope(|s| {
+        let finish = Finish(&done);
         let loaders: Vec<_> = (0..3)
             .map(|k| {
-                let (repo, sides) = (&repo, &sides);
+                let (repo, sides, forgets) = (&repo, &sides, &forgets);
                 s.spawn(move || {
                     let mut rng = Rng::new(k);
-                    let mut together = 0;
                     for _ in 0..150 {
                         let mut ids = [tip, *rng.pick(sides)];
                         rng.shuffle(&mut ids);
+                        let before = forgets.load(Ordering::SeqCst);
                         let loads = ids.map(|id| repo.load(id).unwrap());
-                        let [a, b] = &loads;
-                        if a.same_lineage(b) {
-                            let (merged, side) = if ids[0] == tip { (a, b) } else { (b, a) };
-                            undo(merged, side.version_id()).unwrap();
-                            together += 1;
+                        let after = forgets.load(Ordering::SeqCst);
+                        assert_eq!(loads.each_ref().map(Snapshot::commit_id), ids);
+                        if before == after && before % 2 == 0 {
+                            assert_eq!(fit(&loads), Ok(()));
                         }
                     }
-                    together
                 })
             })
             .collect();
         s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
+                forgets.fetch_add(1, Ordering::SeqCst);
                 repo.forget();
-                std::thread::yield_now();
+                let n = forgets.fetch_add(1, Ordering::SeqCst);
+                match n / 2 % 64 {
+                    // Now and then the loads have some time.
+                    0 => std::thread::sleep(Duration::from_millis(2)),
+                    _ => std::thread::yield_now(),
+                }
             }
         });
-        let together: usize = loaders.into_iter().map(|l| l.join().unwrap()).sum();
-        done.store(true, Ordering::Relaxed);
-        assert!(together > 0);
+        for loader in loaders {
+            loader.join().unwrap();
+        }
+        drop(finish);
     });
+    for side in sides {
+        assert_eq!(fit(&[tip, side].map(|id| repo.load(id).unwrap())), Ok(()));
+    }
 }

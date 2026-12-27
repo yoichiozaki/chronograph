@@ -375,8 +375,8 @@ impl PyRepository {
     /// replayed on the new tip (see ``rebase``) and the update is retried, so no update is lost:
     /// concurrent changes combine like ``merge`` (identical changes agree, different changes to
     /// the same element raise ReplayConflictError). Commits the tip already has, also through a
-    /// merge, are recognized by their IDs and not replayed, and a snapshot that has merged the tip
-    /// is published as it is. If the ref was deleted meanwhile, RefConflictError
+    /// merge, are recognized by their IDs and not replayed, a merge is made again, and a snapshot
+    /// that has merged the tip is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
     /// Use ``update`` for read-modify-write. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base))]
@@ -623,7 +623,8 @@ impl PyRepository {
     }
 
     /// Forgets the versions this handle remembers (see the class documentation), releasing
-    /// their memory. Later loads start new lineages.
+    /// their memory. Later loads start new lineages; what a load returns that was running
+    /// meanwhile need not belong together with either.
     fn forget(&self) {
         self.inner.forget();
     }

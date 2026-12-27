@@ -127,6 +127,8 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 - **Literals**: integers, floats, strings in single or double quotes (with `\n`, `\t`, `\\`,
   `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists `[1, 2]` and maps `{k: 1}`.
   `$name` is a parameter from `params` (any attribute value, or `None`).
+- **Names** of variables, columns, properties, labels and types are identifiers, or any characters
+  between backquotes: `` n.`zip code` AS `Zip code` ``.
 - **Access**: `n.key` and `r.key` read attributes (`null` if absent), `m.key` reads a map,
   `list[i]` an element (negative from the end; `null` out of range).
 - **Operators** by precedence: `OR`, `XOR`, `AND`, `NOT`, comparisons (`=`, `<>` or `!=`, `<`,
@@ -369,8 +371,12 @@ order.
   rows left it, and where there is none creates the whole pattern like `CREATE`, so a value
   that occurs on several rows is created once and then matched. `ON MATCH SET` applies to the
   row's matches, `ON CREATE SET` to what the row created, each like one `SET` clause. A pattern
-  that could not match what it creates is an error where `MERGE` would create it: one with a
-  property that is `null`, or a list `labels` that lacks a label of the pattern.
+  that could not match what it creates is an error where `MERGE` would create it, since every row
+  would create it once more: one with a property that is `null` or NaN, or a list or map that holds
+  one of them, because these equal nothing, not even themselves (Neo4j refuses `null` and NaN here,
+  too); one that gives a property two different values (`{x: 1, x: 2}`); and one with a list `labels`
+  that lacks a label of the pattern. For a part of a key that may be missing, write
+  `coalesce(row.unit, '')`.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
   all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to
@@ -384,8 +390,10 @@ order.
 - `DELETE` deletes the nodes and relationships its expressions give, at once; `null` is ignored.
   An expression may also give a list of them, with lists in it too, such as a collected one
   (`WITH collect(n) AS ns DETACH DELETE ns`) or the trail of a variable-length relationship
-  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One that can
-  never give an element, like `1 + 1`, is an error whether or not a row reaches it. A node that
+  (`MATCH ()-[p*2]->() DELETE p`); openCypher takes only single elements and paths. One whose form
+  shows that it never gives an element, like `1 + 1`, is an error whether or not a row reaches it,
+  and so is a list that is written with anything else in it, like `[n, 1]`. Where an expression takes
+  a part of a list (`head(l)`, `l[..2]`, `[x IN l WHERE x <> 1]`), only that part counts. A node that
   still has a relationship that the clause does not delete is an error unless the clause is
   `DETACH DELETE`, which deletes the node's relationships too. Afterwards every reference to a
   deleted element in the rows, in lists and maps too, is `null`, and stays so if a relationship is
@@ -489,8 +497,8 @@ assert cg.query(kansai, "MATCH (c:City) RETURN count(*)").value() == 4
 ```
 
 Errors: `QuerySyntaxError` for malformed text; `InvalidValueError` for errors while running,
-among them conflicting `SET` values, deleting a node that keeps relationships, a `null` property
-in a pattern that `MERGE` creates, a relationship pattern without one type and a direction,
+among them conflicting `SET` values, deleting a node that keeps relationships, a pattern that
+`MERGE` would create and not find again, a relationship pattern without one type and a direction,
 labels on a relationship, and a negative weight; `EdgeExistsError` for creating an edge that a
 simple graph has; `GraphKindError` for relationship updates in a multigraph. Calls on one
 `Graph` from several threads are serialized like its other methods.

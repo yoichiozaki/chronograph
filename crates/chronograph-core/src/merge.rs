@@ -3,13 +3,21 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::attrs::{Value, check_value};
-use crate::diff::{GraphDiff, diff_since_common_ancestor};
+use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
-use crate::graph::{Graph, Snapshot, edge_target, node_target};
+use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
+use crate::merge_base::incoming;
+use crate::rewrite::merge_again;
+use crate::version::{VersionId, VersionMeta, best_common};
 
 /// One reason a change set cannot be applied (see [`Graph::apply_diff`] and [`merge()`]).
+///
+/// `base` is the value that the change starts from. Where a merge has none, because the versions that
+/// it starts from have changed the element in different ways, it is a value that neither side has:
+/// the last one that they had in common, if there is one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Conflict {
@@ -161,10 +169,10 @@ impl fmt::Display for Conflict {
 type EdgeEntry<'a> = (&'a str, &'a str, Option<u64>, Option<u64>);
 
 impl Graph {
-    /// Applies a change set (usually a [`GraphDiff`] from [`crate::diff`] or
-    /// [`crate::diff_since_common_ancestor`]) to the working state with the usual three-way
-    /// rule, key by key, where each changed node or edge has a value *before* and *after* the
-    /// change (absent/present for nodes, absent or a weight for edges):
+    /// Applies a change set (usually a [`GraphDiff`] from [`crate::diff`] or [`merge_changes`]) to
+    /// the working state with the usual three-way rule, key by key, where each changed node or edge
+    /// has a value *before* and *after* the change (absent/present for nodes, absent or a weight for
+    /// edges):
     ///
     /// * the workspace already holds the *after* value: nothing to do;
     /// * the workspace holds the *before* value: the change is applied;
@@ -531,17 +539,29 @@ impl Graph {
     }
 }
 
-/// Three-way merge: a new commit on top of `ours` (its only parent, so lineages stay trees) that
-/// also contains the changes made on `theirs` since the two versions' lowest common ancestor
-/// ([`crate::diff_since_common_ancestor`] applied with [`Graph::apply_diff`]). A node or edge
-/// changed on one side only takes that side's value, one changed identically on both sides is
-/// fine, and one changed differently on both sides is a conflict, as is a combination that is
-/// not a valid graph: the call then fails with [`Error::MergeConflict`] listing every
-/// [`Conflict`]. `UnrelatedLineage` for snapshots of different lineages. Merging an ancestor of
-/// `ours` changes nothing; merging a descendant yields its content. The merge commit records
-/// `theirs` as the version it merged, so that [`crate::revert`] can undo the commits it brought
-/// in; ancestry ignores that record. A [`crate::Repository`] stores it, and the history of
-/// `theirs`, with the commit.
+/// Three-way merge: a new commit on top of `ours` (its only parent, so lineages stay trees) that also
+/// contains what `theirs` has changed since the version that the two have in common. A node, weight
+/// or attribute changed on one side only takes that side's value, one changed identically on both
+/// sides is fine, and one changed differently on both sides is a conflict, as is a combination that
+/// is not a valid graph: the call then fails with [`Error::MergeConflict`] listing every
+/// [`Conflict`]. Merging an ancestor of `ours` changes nothing; merging a descendant yields its
+/// content. `UnrelatedLineage` for versions without a common ancestor.
+///
+/// The merge commit records `theirs` as the version it merged, and contains it from then on, with
+/// its history: [`crate::revert`] can undo the commits that it brought in, and a
+/// [`crate::Repository`] stores them with it. A merge starts from the version that both sides contain
+/// and that contains every other such version ([`merge_bases`]). So a branch can be merged again and
+/// again. Only what is new comes, and what `ours` has undone since stays undone (to have it after
+/// all, revert the commit that undid it). Without earlier merges that version is the
+/// [`crate::common_ancestor`], which knows parents only, like all of ancestry.
+///
+/// Branches that have merged each other, neither with the other one's merge, have several such
+/// versions. Then every node, weight and attribute has a base of its own: what a merge of these
+/// versions would give it, so as a rule its latest value among them. It has none where they have
+/// changed it in different ways, and then it is a conflict unless both sides have the same value.
+/// [`merge_changes`] tells beforehand what a merge changes. `LimitExceeded` if two branches have
+/// merged each other about 100 times and both had changed one element each time, without a conflict:
+/// then it takes too long to find its base.
 ///
 /// ```
 /// use chronograph_core::{Graph, merge};
@@ -559,11 +579,7 @@ impl Graph {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub fn merge(ours: &Snapshot, theirs: &Snapshot, message: &str) -> Result<Snapshot> {
-    let changes = diff_since_common_ancestor(ours, theirs)?;
-    let mut g = ours.branch();
-    g.apply_diff(&changes)?;
-    g.merging = Some(theirs.inner.meta.clone());
-    Ok(g.commit(message))
+    merge_with(ours, None, theirs, |g| Ok(g.commit(message)))
 }
 
 /// [`merge`] with a caller-supplied timestamp for the merge commit ([`Graph::commit_at`]:
@@ -574,9 +590,92 @@ pub fn merge_at(
     message: &str,
     timestamp: i64,
 ) -> Result<Snapshot> {
-    let changes = diff_since_common_ancestor(ours, theirs)?;
+    merge_with(ours, None, theirs, |g| g.commit_at(message, timestamp))
+}
+
+/// Merges `theirs` into `ours` with a commit made by `commit`. For `also` see [`incoming`].
+pub(crate) fn merge_with(
+    ours: &Snapshot,
+    also: Option<&Arc<VersionMeta>>,
+    theirs: &Snapshot,
+    commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
+) -> Result<Snapshot> {
+    let incoming = incoming(ours, also, theirs)?;
+    let plain = incoming.plain;
+    let merging = Merging {
+        version: theirs.inner.meta.clone(),
+        explained: incoming.explained && plain,
+    };
     let mut g = ours.branch();
-    g.apply_diff(&changes)?;
-    g.merging = Some(theirs.inner.meta.clone());
-    g.commit_at(message, timestamp)
+    g.apply_diff(&incoming.changes(theirs))?;
+    g.merging = Some(merging);
+    let merged = commit(&mut g)?;
+    // The commit does not tell what `also` was. So it is the merge without it, if that is the same.
+    let again = (!plain).then(|| merge_again(&merged, merged.meta(), ours, theirs));
+    Ok(again.flatten().unwrap_or(merged))
+}
+
+/// The versions that a [`merge()`] of `a` and `b` starts from: those that both contain and that no
+/// other such version contains. A version contains itself, the history of its parent and, for a merge,
+/// the history of the version it merged. That is one version as a rule, and the
+/// [`crate::common_ancestor`] if neither side has merged anything since. There are several, newest
+/// first, where branches have merged each other and neither merge contains the other one.
+/// `UnrelatedLineage` if there is none.
+///
+/// The cost is that of the walk back from both, which visits the versions newer than the result.
+///
+/// ```
+/// use chronograph_core::{Graph, common_ancestor, merge, merge_bases};
+///
+/// let mut main = Graph::directed();
+/// let root = main.commit("root");
+/// let mut feature = root.branch();
+/// let first = feature.commit("first");
+/// let merged = merge(&main.commit("work"), &first, "merge the first part")?;
+/// let second = feature.commit("second");
+/// assert_eq!(merge_bases(&merged, &second)?, [first.version_id()]);
+/// assert_eq!(common_ancestor(&merged, &second)?, root.version_id());
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn merge_bases(a: &Snapshot, b: &Snapshot) -> Result<Vec<VersionId>> {
+    if !a.same_lineage(b) {
+        return Err(Error::UnrelatedLineage);
+    }
+    let best = best_common(&[&a.inner.meta], &b.inner.meta);
+    if best.is_empty() {
+        return Err(Error::UnrelatedLineage);
+    }
+    let mut best: Vec<VersionId> = best.into_iter().map(|v| v.id()).collect();
+    best.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(best)
+}
+
+/// What a [`merge()`] of `theirs` into `ours` changes in `ours`: the difference between `ours` and the
+/// merged version, or what the merge cannot decide. A change that is a conflict does not begin at
+/// the value in `ours` but at the base that the two sides have ([`merge_bases`]; see [`Conflict`]).
+/// So [`Graph::apply_diff`] of this change set on a branch of `ours` gives the content of the merge,
+/// or its conflicts, and some of the changes can be taken out before. `UnrelatedLineage` for
+/// versions without a common ancestor.
+///
+/// ```
+/// use chronograph_core::{Graph, merge, merge_changes, revert};
+///
+/// let mut g = Graph::undirected();
+/// g.add_nodes(["a", "b"])?;
+/// let root = g.commit("root");
+/// let mut feature = root.branch();
+/// feature.add_edge("a", "b", 2)?;
+/// let first = feature.commit("an edge");
+/// feature.add_node("c")?;
+/// let second = feature.commit("a node");
+///
+/// let merged = merge(&root, &first, "merge the edge")?;
+/// let without = revert(&merged, first.version_id(), "no edge after all")?;
+/// let changes = merge_changes(&without, &second)?;
+/// assert!(changes.added_edges.is_empty()); // merged before, and undone since
+/// assert_eq!(changes.added_nodes, ["c".into()]);
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
+    Ok(incoming(ours, None, theirs)?.beyond(ours).changes(theirs))
 }

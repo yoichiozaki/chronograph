@@ -2340,8 +2340,9 @@ fn diff(
     Ok(PyDiff::from(inner))
 }
 
-/// Net changes made on ``theirs`` since its lowest common ancestor with ``ours``: the change set a
-/// merge of ``theirs`` into ``ours`` applies. LineageError for unrelated lineages.
+/// Net changes made on ``theirs`` since its lowest common ancestor with ``ours``
+/// (``common_ancestor``), which knows parents only. ``merge_changes`` tells what a merge changes,
+/// also where the two have been merged before. LineageError for unrelated lineages.
 #[pyfunction]
 fn diff_since_common_ancestor(
     py: Python<'_>,
@@ -2355,14 +2356,20 @@ fn diff_since_common_ancestor(
     Ok(PyDiff::from(inner))
 }
 
-/// Three-way merge: a new snapshot whose only parent is ``ours`` and which also contains the
-/// changes made on ``theirs`` since their lowest common ancestor. A node, edge or attribute changed
-/// on one side takes that side's value; identical changes agree; different changes on both sides,
-/// or a combination that is not a valid graph, raise MergeConflictError (with ``.conflicts``).
-/// LineageError for unrelated lineages. ``timestamp`` is the merge commit's optional
-/// timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``). The merge commit
-/// records ``theirs``, so that ``revert`` can undo the commits it brought in; a Repository
-/// stores that record, and the history of ``theirs``, with the commit.
+/// Three-way merge: a new snapshot whose only parent is ``ours`` and which also contains what
+/// ``theirs`` has changed since the version that the two have in common. A node, edge or attribute
+/// changed on one side takes that side's value; identical changes agree; different changes on both
+/// sides, or a combination that is not a valid graph, raise MergeConflictError (with
+/// ``.conflicts``). LineageError for versions without a common ancestor. ``timestamp`` is the merge
+/// commit's optional timestamp in ``-2**63..=2**63 - 1`` (not earlier than the time of ``ours``).
+///
+/// The merge commit records ``theirs`` and contains it from then on, with its history: ``revert``
+/// can undo the commits it brought in, and a Repository stores them with it. A merge starts from
+/// the latest version that both sides contain (``merge_bases``). So a branch can be merged again
+/// and again: only what is new comes, and what ``ours`` has undone since stays undone (to have it
+/// after all, revert the commit that undid it). ``merge_changes`` tells beforehand what a merge
+/// changes. LimitExceededError if two branches have merged each other about 100 times and both had
+/// changed one element each time, without a conflict.
 #[pyfunction]
 #[pyo3(signature = (ours, theirs, message = "", *, timestamp = None))]
 fn merge(
@@ -2386,18 +2393,55 @@ fn merge(
     Ok(PySnapshot { inner })
 }
 
+/// What a merge of ``theirs`` into ``ours`` changes in ``ours``, as a Diff: ``diff(ours, merge(ours,
+/// theirs))``, or what the merge cannot decide. A change that is a conflict begins at the value
+/// that the two sides started from and not at the one in ``ours``. So ``Graph.apply_diff`` of it on
+/// a branch of ``ours`` gives the content of the merge or raises its conflicts. LineageError for
+/// versions without a common ancestor.
+#[pyfunction]
+fn merge_changes(
+    py: Python<'_>,
+    ours: PyRef<'_, PySnapshot>,
+    theirs: PyRef<'_, PySnapshot>,
+) -> PyResult<PyDiff> {
+    let (a, b) = (ours.inner.clone(), theirs.inner.clone());
+    let inner = py.detach(move || core::merge_changes(&a, &b)).py()?;
+    Ok(PyDiff::from(inner))
+}
+
+/// Version IDs of the versions that a merge of ``a`` and ``b`` starts from: those that both contain
+/// and that no other such version contains. A version contains itself, the history of its parent
+/// and, for a merge, the history of the version it merged. That is one version as a rule, and the
+/// ``common_ancestor`` if neither side has merged anything since. There are several, newest first,
+/// where branches have merged each other and neither merge contains the other one; then every
+/// element starts from what a merge of these versions would give it. LineageError if there is
+/// none.
+#[pyfunction]
+fn merge_bases(
+    py: Python<'_>,
+    a: PyRef<'_, PySnapshot>,
+    b: PyRef<'_, PySnapshot>,
+) -> PyResult<Vec<String>> {
+    let (a, b) = (a.inner.clone(), b.inner.clone());
+    let bases = py.detach(move || core::merge_bases(&a, &b)).py()?;
+    Ok(bases.iter().map(ToString::to_string).collect())
+}
+
 /// Version ID of the lowest common ancestor of two snapshots of one lineage (one of them if it
-/// is an ancestor of the other). LineageError for unrelated lineages.
+/// is an ancestor of the other). It knows parents only; ``merge_bases`` follows merges, too.
+/// LineageError for unrelated lineages.
 #[pyfunction]
 fn common_ancestor(a: PyRef<'_, PySnapshot>, b: PyRef<'_, PySnapshot>) -> PyResult<String> {
     Ok(core::common_ancestor(&a.inner, &b.inner).py()?.to_string())
 }
 
-/// Replays the commits made on ``snapshot`` since its common ancestor with ``onto`` on top of
-/// ``onto``, oldest first, keeping their messages and timestamps; returns the new tip (``onto``
-/// itself when there is nothing to replay). ReplayConflictError (with ``.version_id`` and
-/// ``.conflicts``) names the first commit that does not apply; InvalidValueError if a replayed
-/// timestamp would precede the new base. The original versions are unchanged.
+/// Replays the commits of ``snapshot`` that ``onto`` does not contain on top of ``onto``, oldest
+/// first, keeping their messages and timestamps; returns the new tip (``onto`` itself when there is
+/// nothing to replay). Those are the commits after the common ancestor, without the ones that
+/// ``onto`` has got through a merge. A merge among them is made again and brings what the new base
+/// does not have yet. ReplayConflictError (with ``.version_id`` and ``.conflicts``) names the first
+/// commit that does not apply; InvalidValueError if a replayed timestamp would precede the new
+/// base. The original versions are unchanged.
 #[pyfunction]
 fn rebase(
     py: Python<'_>,
@@ -3382,6 +3426,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(diff, m)?)?;
     m.add_function(wrap_pyfunction!(common_ancestor, m)?)?;
     m.add_function(wrap_pyfunction!(diff_since_common_ancestor, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_bases, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_changes, m)?)?;
     m.add_function(wrap_pyfunction!(merge, m)?)?;
     m.add_function(wrap_pyfunction!(rebase, m)?)?;
     m.add_function(wrap_pyfunction!(amend, m)?)?;

@@ -82,7 +82,13 @@ export function nodeValues(result, ids) {
   return pairs ? x : null;
 }
 
+/** Results that name the nodes of a cycle once each. Tours and closed walks end with the node that
+ * they begin with. */
+const CYCLES = /^(simple_cycles|cycle_basis|minimum_cycle_basis)$/;
 const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|dominator_tree|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
+
+/** The edges between neighbours on the path, as edgeKey names them. */
+export const pathEdges = (path, directed) => new Set(path.slice(1).map((v, i) => edgeKey(path[i], v, directed)));
 
 function markEdges(marks, list, directed) {
   for (const e of list) {
@@ -159,6 +165,8 @@ export function visualize(name, result, args, { ids, directed, version }) {
     marks.path = r;
   } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {
     marks.path = isNodeList(r[0], ids) ? r[0] : r[0][1];
+    // The edge back to the first node is part of a cycle, and all there is of a loop.
+    if (CYCLES.test(name)) marks.path = [...marks.path, marks.path[0]];
     marks.label = `${name}: first of ${r.length} shown`;
   } else if (isGroups(r, ids)) {
     marks.groups = r;

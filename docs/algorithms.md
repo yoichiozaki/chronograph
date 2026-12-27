@@ -113,18 +113,55 @@ the commits after it are the difference; otherwise the contents are compared in 
 node) and only then applies the batches (`add_nodes`, `remove_edges`, `set_weights`, `add_edges`,
 `remove_nodes`) inside a transaction that restores the working state and pending change set if
 anything fails (nothing can fail after validation; the transaction makes the all-or-nothing
-guarantee independent of that argument). `merge` is `diff_since_common_ancestor` +
+guarantee independent of that argument). `merge` finds the change set (below), and then it is
 `apply_diff` + `commit` on a branch of `ours`.
 
-**Correctness.** For every key the result is the standard three-way merge value: a key outside the
-change keeps `ours`; for a key in the change, `ours == theirs` keeps it, `ours == base` takes
-`theirs`, anything else is reported. Node presence cannot conflict on its own (it is boolean), so
-the only remaining failure is an invalid result: an edge with an absent endpoint. Such an edge
-either comes from the change (detected as `missing_endpoint` when the endpoint's merged presence is
-absent) or from `ours` (its endpoint is then removed by the change, detected as `node_in_use`).
-The randomized test in `tests/merge.rs` checks this characterization against an independent
-three-way model on 800 merges (both directions, moving lowest common ancestors) and
-`tests/python/test_merge.py` repeats it through the bindings.
+**What a merge starts from** ([semantics](semantics.md#changes-and-merges)). As long as neither side
+has merged anything since their lowest common ancestor, that is the base, and the change set is
+`diff_since_common_ancestor(ours, theirs)` at its cost. Otherwise both histories are walked back
+together, along parents and merged versions. Every version has a place after all that it contains,
+so a heap gives the versions latest first, and when one is visited it is known which sides contain
+it. A version that both contain, reached from no other such version, is a best common ancestor. The
+walk ends when one side has nothing left that the other one does not contain: `O(r log w)` for `r`
+versions visited and a frontier of `w` of them. All of them are later than the best common
+ancestors, however long the history before is. For that, a place is never much later than those of
+the versions contained: a merge comes right after its two versions, and a commit that a repository
+loads next to known ones right after its parent, not after a branch that was loaded long before. A
+side that is a plain line of commits from an old version is recognized along the parents alone,
+which takes a fraction of the time (many branches of one version, merged one after another).
+
+If the base is an ancestor of `theirs`, the commits after it are composed as in a diff. Otherwise
+(`theirs` has got the base through a merge, or there are several) each element is decided by itself:
+
+- **A merge has no change of its own.** If none of the commits that `v` has beyond `c`, which it
+  contains, has changed an element, `v` has the value of `c`. Going back from `v` to `c`, a commit
+  that does not change the element has the value of its parent. A merge has the value of its side
+  that contains `c`: if the other side had another value and won, a commit that it alone contains
+  would have changed the element, and `c` does not contain that commit either.
+- So only what the commits that `theirs` alone contains have changed can come in, and the commits
+  that `ours` alone contains tell whether it has changed the same. Both are read latest first and
+  only as far as needed. Merges are not read: their deltas repeat changes of other commits.
+- With several best common ancestors, the same question decides which of them is up to date for an
+  element. As a rule that takes one look at the commits that separate them. The base is searched
+  further back only where each of two has a change that the other one lacks, for at most 100 pairs
+  of versions per element; if they are not enough, the merge is an error.
+- The argument needs merges that are what `merge` makes of their two versions. A version knows
+  whether it is one (one byte of its metadata). A repository finds it out by making each stored
+  merge again as a merge, which takes the time that applying its changes takes. With any other
+  merge among the commits, the values of both sides are compared along their parents.
+
+**Correctness.** For every key the result is the standard three-way merge value with the base of the
+key: a key outside the change keeps `ours`; for a key in the change, `ours == theirs` keeps it,
+`ours == base` takes `theirs`, anything else is reported. Node presence cannot conflict on its own
+(it is boolean), so the only remaining failure is an invalid result: an edge with an absent
+endpoint. Such an edge either comes from the change (detected as `missing_endpoint` when the
+endpoint's merged presence is absent) or from `ours` (its endpoint is then removed by the change,
+detected as `node_in_use`). The randomized test in `tests/merge.rs` checks this characterization
+against an independent three-way model on 800 merges (both directions, moving lowest common
+ancestors) and `tests/python/test_merge.py` repeats it through the bindings.
+`src/merge_base/tests.rs` compares merges, their change sets, bases and conflicts with their
+definition by sets of commits, on random histories with repeated and crossed merges, reverts and
+rebases.
 
 **Change-set algebra.** `inverse` swaps the before and after value of every entry (`O(K)`).
 `then` merges the two sorted entry lists of `a` and `b` (undirected edge keys normalized to

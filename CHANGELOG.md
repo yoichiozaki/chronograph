@@ -143,9 +143,6 @@ Versioned knowledge graphs, live queries and exact optimization
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
 - Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 540 of its 637 scenarios and lists the 97
-  others with reasons; a reference interpreter on map models checks random statements.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, `tests/tck`, run by
   `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
   others with reasons; a scenario that expects an error passes only with that error, in the phase
   the TCK names. A reference interpreter on map models checks random statements.
@@ -197,8 +194,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `snapshot` contains: itself, an ancestor, or a commit in the history of a version merged into it
   or into one of its ancestors, recursively. It applies the inverse of the commit's own changes,
   `diff(commit, parent)`, with the three-way rule, as for an ancestor; finding the commit visits
-  each contained version newer than it once. `rebase` and `amend` replay merge commits with their
-  records. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
+  each contained version newer than it once. `rebase` and `amend` keep the records of merge
+  commits. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
   accepts. A property test on random histories with merges checks `revert` against
   `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
   cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
@@ -343,6 +340,17 @@ Versioned knowledge graphs, live queries and exact optimization
   is another one than in 0.4**, and 0.4 cannot read such merges: update every program that shares a
   repository. All other commits keep their IDs, and merges that 0.4 stored load as the ordinary
   commits they were. Rust: `CommitInfo` is `#[non_exhaustive]`.
+- **A merge starts from what was merged before** ([semantics](docs/semantics.md#changes-and-merges);
+  [decision 101](docs/decisions.md); [#462](https://github.com/yoichiozaki/chronograph/issues/462)).
+  Merging a branch again started from the common ancestor in the tree of parents: what `ours` had
+  undone since came back, and a change that one side alone had made since was a conflict. Now the
+  base is the version that both sides contain, merged versions included. Where branches have merged
+  each other there are several, and every node, weight and attribute has a base of its own. Versions
+  without a merge in between merge as before. New are `merge_changes(ours, theirs)`, which shows what
+  a merge changes before it is made, and `merge_bases(a, b)` (Python, Rust and WebAssembly).
+  `common_ancestor` and `diff_since_common_ancestor` follow the parents, as they did. `rebase` leaves
+  out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
+  make merges again instead of replaying their changes.
 - **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
   `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
   early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
@@ -373,17 +381,27 @@ Versioned knowledge graphs, live queries and exact optimization
   constraints, *, bounds, maximize, float_guidance)` returns a `LinearProgramResult` of
   `Fraction`s, which is optimal (values, duals, reduced costs), infeasible (Farkas multipliers)
   or unbounded (a point and a ray). The certificate is checked in rational arithmetic before
-  the result is returned. A floating-point simplex finds a candidate basis, which is solved
-  again exactly, and the exact simplex continues from it when needed, with Bland's rule after
-  degenerate runs. Rust: `chronograph_core::lp` (`LinearProgram`, `Goal`, `Relation`,
-  `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with `verify`) on the new std-only
-  `BigInt` and `Rational`.
+  the result is returned. A floating-point simplex finds a basis, whose exact solution proves the
+  answer or leads to another basis, so that an exact answer takes about as long as a floating-point
+  one from HiGHS ([decision 96](docs/decisions.md), #269). Where that gets stuck, the exact simplex
+  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp`
+  (`LinearProgram`, `Goal`, `Relation`, `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with
+  `verify`) on the new std-only `BigInt` and `Rational`.
+- **Scenarios of a linear program** ([scenarios](docs/linear-programming.md#scenarios)): an
+  `algorithms.LinearProgram` can be changed (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`,
+  `add_constraint`) and solved again from the `basis` of an earlier result, which takes a few pivots
+  after a small change; `linear_program` takes a `basis` too. The answer is checked against the
+  program at hand like any other, so a basis from another program costs time, not correctness. A
+  `LinearProgramBasis` holds one letter per variable and constraint and can be pickled. Rust:
+  `LinearProgram::{set_cost, set_bounds, set_rhs, solve_from}`, `LpSolution::basis`, `LpBasis` and
+  `BasisState`. WebAssembly: `lp_create`, `lp_update` and `lp_solve` (#459).
 - **Multicommodity flows**: `chronograph.algorithms.multicommodity_flow(snapshot, commodities,
   *, objective, cost)` finds the maximum total, maximum concurrent or minimum-cost flow of
   several commodities through the shared edge capacities, exactly, by column generation with
   exact pricing. It returns a `MulticommodityFlowResult` with flows per commodity and a
   certificate (edge lengths and potentials). One commodity gives exactly
-  `maximum_flow_value`. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
+  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes
+  0.2 s. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
   MulticommodityFlow, MulticommodityStats, RationalEdge}`.
 - WebAssembly: the `linear_program` operation and the `multicommodity_flow` library function,
   with rationals as `"p/q"` strings ([WebAssembly](docs/wasm.md#protocol)).
@@ -394,7 +412,7 @@ Versioned knowledge graphs, live queries and exact optimization
   portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
-- Five mutation controls for the solver and the arithmetic.
+- Six mutation controls for the solver and the arithmetic.
 
 ### Changed
 
@@ -582,6 +600,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: only a snapshot is a snapshot.** `save(3, path)` replaced the file with one byte,
   because an `int` has `to_bytes` too; it is a `TypeError` now, and so is `save` or `to_networkx` of
   a workspace, `from_networkx` of what is no graph and `rdf.parse` of what is no document (#398).
+- **Python: options of another type.** `from_networkx(g, weight=123)` gave every edge the weight 1,
+  `attributes="false"` copied the attributes, and `to_networkx(s, weight=123)` made edge attributes that
+  no graph takes back. A `weight` that is no `str` or `None`, `attributes` that are no `bool` and a
+  `node_id` that cannot be called are a `TypeError` now, also for an empty graph (#510).
+- **Python: a wrong `message`** of `from_edges` and `from_networkx` is a `TypeError` before anything is
+  read. It was one after the last edge, when the generator was used up (#508).
 - **Python: RDF and SPARQL arguments.** `params` of `sparql.query` and `prefixes` of
   `rdf.serialize`, `rdf.expand`, `rdf.compact` and `Triples.serialize` count by their entries, not
   by the truth value of the mapping, and something that is not a mapping is a `TypeError` (#375).
@@ -676,6 +700,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **WebAssembly: a rejected request leaves no trace** (#395). One that failed, even at an unknown
   field, kept the node IDs that it was the first to use and its version numbers, so later requests
   could take another path (an incremental update instead of a rebuild) and got other version IDs.
+- **WebAssembly**: a `set_parallel_edge` edit without `attrs` removed the attributes of the edge. The
+  weight or the attributes that it does not name now stay, as in Python.
 - **WebAssembly: values cross exactly or not at all.**
   Exact linear programs and flows take `$float` tags, the form in which the JavaScript wrapper sends
   `-0` and `float(x)` (#440).
@@ -684,6 +710,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
   (#373).
   A NaN keeps its sign and payload through the wrapper, as a `Float64` with `bits` (#372).
+  A number where attributes, parameters or another object belong is an error in each of its forms:
+  `attrs: 3n` was stored as an attribute named `$int`, while `attrs: 3` was refused (#511).
 - **Playground.**
   Results show every value as it is, where infinities, `-0.0` and `1.0` had become `null`, `0` and
   `1` (#404).
@@ -698,6 +726,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Opposite edges and loops are drawn apart, each with its weight beside it (#422).
   `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
   with its amounts (#389).
+  A cycle is drawn with the edge that closes it, which is all there is of a loop (#517).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

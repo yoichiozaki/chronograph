@@ -138,7 +138,7 @@ class Pickling(unittest.TestCase):
         dynamic = [i.with_policy("dynamic") for i in moved if hasattr(i, "with_policy")]
         objects = [*built, *moved, *dynamic, s, cg.diff(s, s), shacl.validator(built[-2].snapshot, built[-1].shapes)]
         objects += [built[-1].shapes, algorithms.linear_program([1], [([1], ">=", 1)])]
-        objects += [algorithms.multicommodity_flow(s, [("a", "b")])]
+        objects += [algorithms.multicommodity_flow(s, [("a", "b")]), algorithms.LinearProgramBasis("B", "")]
         for obj in objects:
             with self.subTest(kind=type(obj).__name__, mode=getattr(obj, "mode", None)):
                 self.assertIs(copy.copy(obj), obj)
@@ -148,6 +148,7 @@ class Pickling(unittest.TestCase):
     def test_indexes_and_graphs_do_not_pickle(self) -> None:
         objects = [cg.Graph(), *self.indexes(), algorithms.linear_program([1])]
         objects += [objects[-2].shapes, algorithms.multicommodity_flow(sample(), [("a", "b")])]
+        objects += [algorithms.LinearProgram([1])]
         for obj in objects:
             # The error names the class that the user knows, not a native object inside.
             name = type(obj).__name__

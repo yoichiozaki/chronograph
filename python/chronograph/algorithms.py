@@ -41,6 +41,8 @@ complexity.
 
 from chronograph._analytics import label_propagation, pagerank
 from chronograph._native import (
+    LinearProgram,
+    LinearProgramBasis,
     LinearProgramResult,
     MulticommodityFlowResult,
     adamic_adar_index,
@@ -386,6 +388,8 @@ from chronograph._native import _static_triangles as triangles
 lexicographical_topological_sort = topological_sort
 
 __all__ = [
+    "LinearProgram",
+    "LinearProgramBasis",
     "LinearProgramResult",
     "MulticommodityFlowResult",
     "adamic_adar_index",

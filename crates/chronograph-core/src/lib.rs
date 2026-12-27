@@ -11,7 +11,8 @@
 //!   branched in `O(1)`. Lineage queries: [`Snapshot::history`], [`Snapshot::is_ancestor_of`],
 //!   [`common_ancestor`].
 //! * **Changes**: [`diff`] (net structural difference of any two versions),
-//!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`].
+//!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`],
+//!   [`merge_changes`] (what a merge would change).
 //! * **Incremental indexes**: [`ShortestPaths`] (single source, or single target with
 //!   [`Direction::Reverse`]) and [`Components`] (undirected or weak connectivity) move to
 //!   descendant versions with `at()`. [`UpdatePolicy::Conservative`] (default) repairs
@@ -83,6 +84,7 @@ pub mod incremental;
 mod lookup;
 pub mod lp;
 mod merge;
+mod merge_base;
 mod msf;
 pub mod multi;
 pub mod ontology;
@@ -128,7 +130,7 @@ pub use extension::{
 pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageFootprint, StorageStats};
 pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
-pub use merge::{Conflict, merge, merge_at};
+pub use merge::{Conflict, merge, merge_at, merge_bases, merge_changes};
 pub use msf::{ForestChange, SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};

@@ -1,24 +1,25 @@
-//! The session state (snapshot and index handles) and the operations of the protocol.
+//! The session state (snapshot, index and program handles) and the operations of the protocol.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::{
     Attrs, Components, ConnectivityOptions, Direction, Error, Graph, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
     UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend, common_ancestor, diff,
-    diff_by_content, execute, merge, merge_at, query, rebase, revert,
+    diff_by_content, execute, merge, merge_at, merge_bases, merge_changes, query, rebase, revert,
 };
 
 use crate::args::{Args, What};
 use crate::convert::{
     ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
-    read_attrs, read_diff, read_int, read_params, typed_value_json, uint, value_json,
+    read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::{datalog, library, ontology, stream};
+use crate::{datalog, exact, library, ontology, stream};
 
 /// An incremental index held by the session.
 pub(crate) enum Index {
@@ -87,11 +88,14 @@ enum Out {
     /// The last version of a stream of commits, with the indexes moved along.
     Advanced(stream::Advanced),
     Index(Index),
-    Release(Vec<u64>, Vec<u64>),
+    /// A linear program: a new one, or what the one with this handle becomes.
+    Program(Option<u64>, LinearProgram),
+    /// Snapshots, indexes and programs.
+    Release(Vec<u64>, Vec<u64>, Vec<u64>),
 }
 
-/// The state of one module instance: immutable snapshots and incremental indexes addressed by
-/// integer handles, and the request dispatcher.
+/// The state of one module instance: immutable snapshots, incremental indexes and linear programs
+/// addressed by integer handles, and the request dispatcher.
 ///
 /// Every request is a JSON object with an `"op"` field; every response is `{"ok": result}` or
 /// `{"error": {"name", "kind", "message", ...details}}`. The repository's `docs/wasm.md`
@@ -120,6 +124,7 @@ pub struct Session {
     next: u64,
     snapshots: BTreeMap<u64, Snapshot>,
     indexes: BTreeMap<u64, Index>,
+    programs: BTreeMap<u64, LinearProgram>,
     /// While a request is answered: the lineages it reads, as they were before.
     savepoint: RefCell<Option<Savepoint>>,
 }
@@ -129,6 +134,7 @@ impl fmt::Debug for Session {
         f.debug_struct("Session")
             .field("snapshots", &self.snapshots.len())
             .field("indexes", &self.indexes.len())
+            .field("programs", &self.programs.len())
             .finish()
     }
 }
@@ -276,7 +282,7 @@ pub(crate) fn edit(g: &mut Graph, a: &Args, commit: Option<usize>) -> Result<(),
         return Err(ApiError::request(format!(
             "{} must be an array, not {}",
             a.field("edits"),
-            edits.type_name()
+            type_name(edits)
         )));
     };
     let mut done = 0;
@@ -383,9 +389,20 @@ fn apply_edit(g: &mut Graph, item: &Json, what: What) -> Result<(), ApiError> {
         }
         "set_parallel_edge" => {
             let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
-            let (w, attrs) = (a.u64("weight")?, attrs(&a)?);
+            let mut weight = a.opt("weight").map(|_| a.u64("weight")).transpose()?;
+            let mut attrs = a.opt("attrs").map(|_| attrs(&a)).transpose()?;
             a.finish()?;
-            g.set_parallel_edge(u, v, key, w, attrs)?;
+            if weight.is_none() || attrs.is_none() {
+                // What the edit does not name stays as it is, like in Python.
+                let mut edges = g.parallel_edges_between(u, v)?.into_iter();
+                if let Some(edge) = edges.find(|e| *e.key == *key) {
+                    let now = edge.attrs.iter().map(|(k, x)| (k.to_string(), x.clone()));
+                    weight.get_or_insert(edge.weight);
+                    attrs.get_or_insert_with(|| now.collect());
+                }
+            }
+            let (weight, attrs) = (weight.unwrap_or_default(), attrs.unwrap_or_default());
+            g.set_parallel_edge(u, v, key, weight, attrs)?;
         }
         "remove_parallel_edge" => {
             let (u, v, key) = (a.str("u")?, a.str("v")?, a.str("key")?);
@@ -590,6 +607,11 @@ impl Session {
         (self.snapshots.len(), self.indexes.len())
     }
 
+    /// Number of live handles of linear programs.
+    pub fn live_programs(&self) -> usize {
+        self.programs.len()
+    }
+
     /// Answers one request. Operations edit branches of the snapshots they are given, which
     /// share the interned node IDs and the version numbers of the lineage; both are taken back
     /// when the request fails (an unknown field or a late invalid edit, for example).
@@ -661,13 +683,25 @@ impl Session {
                 summary
             }
             Out::Index(index) => self.add_index(index, Vec::new()),
-            Out::Release(snapshots, indexes) => {
+            Out::Program(handle, lp) => {
+                let handle = handle.unwrap_or_else(|| {
+                    self.next += 1;
+                    self.next
+                });
+                let summary = exact::program_json(handle, &lp);
+                self.programs.insert(handle, lp);
+                summary
+            }
+            Out::Release(snapshots, indexes, programs) => {
                 let mut released = 0u64;
                 for h in snapshots {
                     released += u64::from(self.snapshots.remove(&h).is_some());
                 }
                 for h in indexes {
                     released += u64::from(self.indexes.remove(&h).is_some());
+                }
+                for h in programs {
+                    released += u64::from(self.programs.remove(&h).is_some());
                 }
                 obj([("released", uint(u128::from(released)))])
             }
@@ -716,6 +750,13 @@ impl Session {
             .ok_or_else(|| handle_error(a.field(key), Some(h)))?;
         self.cover(index.snapshot());
         Ok(index)
+    }
+
+    fn program(&self, a: &Args) -> Result<(u64, &LinearProgram), ApiError> {
+        let field = || a.field("program");
+        let h = a.u64("program").map_err(|_| handle_error(field(), None))?;
+        let lp = self.programs.get(&h);
+        Ok((h, lp.ok_or_else(|| handle_error(field(), Some(h)))?))
     }
 
     /// The reasoner in the index that the field `key` names.
@@ -814,14 +855,19 @@ impl Session {
             }
             "handles" => {
                 let (snapshots, indexes) = self.live_handles();
-                Out::Value(obj([
-                    ("snapshots", uint(snapshots as u128)),
-                    ("indexes", uint(indexes as u128)),
-                ]))
+                let mut live = vec![
+                    ("snapshots".to_string(), uint(snapshots as u128)),
+                    ("indexes".to_string(), uint(indexes as u128)),
+                ];
+                if !self.programs.is_empty() {
+                    live.push(("programs".into(), uint(self.live_programs() as u128)));
+                }
+                Out::Value(Json::Obj(live))
             }
             "release" => Out::Release(
                 Self::handles(a, "snapshots", |h| self.snapshots.contains_key(&h))?,
                 Self::handles(a, "indexes", |h| self.indexes.contains_key(&h))?,
+                Self::handles(a, "programs", |h| self.programs.contains_key(&h))?,
             ),
             "create" => {
                 let directed = a.bool_or("directed", true)?;
@@ -959,6 +1005,15 @@ impl Session {
                 let (old, new) = (self.snapshot(a, "old")?, self.snapshot(a, "new")?);
                 Out::Value(diff_json(&diff_by_content(&old, &new)?))
             }
+            "merge_changes" => {
+                let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
+                Out::Value(diff_json(&merge_changes(&ours, &theirs)?))
+            }
+            "merge_bases" => {
+                let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
+                let bases = merge_bases(&x, &y)?.into_iter();
+                Out::Value(Json::Arr(bases.map(|v| Json::Str(v.to_string())).collect()))
+            }
             "common_ancestor" => {
                 let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
                 Out::Value(Json::Str(common_ancestor(&x, &y)?.to_string()))
@@ -1021,7 +1076,13 @@ impl Session {
                     library::Output::Snapshot(s) => Out::Snapshot(s),
                 }
             }
-            "linear_program" => Out::Value(crate::exact::linear_program(a)?),
+            "linear_program" => Out::Value(exact::solve_program(a, &exact::read_program(a)?)?),
+            "lp_create" => Out::Program(None, exact::read_program(a)?),
+            "lp_update" => {
+                let (h, lp) = self.program(a)?;
+                Out::Program(Some(h), exact::update_program(a, lp)?)
+            }
+            "lp_solve" => Out::Value(exact::solve_program(a, self.program(a)?.1)?),
             "to_bytes" => {
                 let s = self.snapshot(a, "snapshot")?;
                 Out::Value(obj([("data", Json::Str(base64_encode(&s.to_bytes())))]))

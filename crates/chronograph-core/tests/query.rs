@@ -2179,6 +2179,25 @@ fn statements_nest_at_most_128_levels() {
             assert_eq!(done.is_ok(), ok, "{levels}: {done:?}");
             assert_eq!(g.node_count(), if ok { 3 } else { 2 });
         }
+        // The targets of DELETE, whose form is looked at before the statement runs.
+        for (open, inner, close, levels) in [
+            ("[", "n", "]", 128),
+            ("coalesce(null, ", "n", ")", 128),
+            ("CASE WHEN true THEN ", "n", " ELSE 1 END", 128),
+            ("[x IN ", "[n]", " WHERE true]", 127),
+            ("([1] + ", "[n]", ")[1..]", 63),
+            ("head([", "n", ", 1])", 64),
+        ] {
+            for (levels, ok) in [(levels, true), (levels + 1, false)] {
+                let target = nest(open, inner, close, levels);
+                let text = format!("MATCH (n {{k: 1}}) DETACH DELETE {target}");
+                let mut g = snap.branch();
+                g.set_node_attr("a", "k", 1).unwrap();
+                let done = execute(&mut g, &text, &BTreeMap::new());
+                assert_eq!(done.is_ok(), ok, "{levels} x {open}: {done:?}");
+                assert_eq!(g.node_count(), if ok { 1 } else { 2 }, "{levels} x {open}");
+            }
+        }
     });
 }
 

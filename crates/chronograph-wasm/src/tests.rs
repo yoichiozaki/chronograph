@@ -219,6 +219,43 @@ fn versions_branch_diff_and_merge() {
 }
 
 #[test]
+fn a_branch_merged_again_starts_from_the_version_merged() {
+    let mut s = Session::new();
+    let base = create(&mut s, false, &EDGES);
+    let weigh = |s: &mut Session, on: i128, weight: u64| {
+        let edit = format!(r#"{{"op":"set_weight","u":"a","v":"b","weight":{weight}}}"#);
+        ok(
+            s,
+            &format!(r#"{{"op":"commit","parent":{on},"edits":[{edit}]}}"#),
+        )
+    };
+    let first = weigh(&mut s, base, 5);
+    let second = handle(&weigh(&mut s, handle(&first), 6));
+    let on = format!(r#""ours":{base},"theirs":{}"#, handle(&first));
+    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+
+    let bases = format!(r#"{{"op":"merge_bases","a":{merged},"b":{second}}}"#);
+    assert_eq!(
+        ok(&mut s, &bases),
+        Json::Arr(vec![first.at("version").clone()])
+    );
+    let on = format!(r#""ours":{merged},"theirs":{second}"#);
+    let changes = ok(&mut s, &format!(r#"{{"op":"merge_changes",{on}}}"#));
+    assert_eq!(changes.at("weight_changes").to_text(), r#"[["a","b",5,6]]"#);
+    let again = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let difference = format!(r#"{{"op":"diff","old":{merged},"new":{again}}}"#);
+    assert_eq!(ok(&mut s, &difference), changes);
+
+    let other = create(&mut s, false, &EDGES);
+    for op in [
+        format!(r#"{{"op":"merge_bases","a":{base},"b":{other}}}"#),
+        format!(r#"{{"op":"merge_changes","ours":{base},"theirs":{other}}}"#),
+    ] {
+        assert_eq!(name(&err(&mut s, &op)), "LineageError");
+    }
+}
+
+#[test]
 fn conflicts_are_reported_and_nothing_is_registered() {
     let mut s = Session::new();
     let base = create(&mut s, true, &DAG);
@@ -595,6 +632,147 @@ fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
 }
 
 #[test]
+fn numbers_are_no_dictionaries() {
+    let mut s = Session::new();
+    ok(
+        &mut s,
+        r#"{"op":"create","multigraph":true,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"k","weight":1}]}"#,
+    );
+    ok(
+        &mut s,
+        r#"{"op":"lp_create","objective":[1],"constraints":[[[1],"<=",1]]}"#,
+    );
+    let handles = s.live_handles();
+    // Where a request holds a dictionary: the request with X in its place, and what X is called.
+    let edit = |edit: &str, field: &str| {
+        (
+            format!(
+                r#"{{"op":"commit","parent":1,"edits":[{{"op":"add_node","id":"n"}},{edit}]}}"#
+            ),
+            format!("edits[1]{field}"),
+        )
+    };
+    let run = |algorithm: &str, args: &str, field: &str| {
+        (
+            format!(r#"{{"op":"run","snapshot":1,"algorithm":"{algorithm}","args":{args}}}"#),
+            format!("request.args{field}"),
+        )
+    };
+    let request = |text: &str, what: &str| (text.to_string(), what.to_string());
+    let places = [
+        request("X", "request"),
+        edit("X", ""),
+        edit(r#"{"op":"add_node","id":"x","attrs":X}"#, ".attrs"),
+        edit(
+            r#"{"op":"add_parallel_edge","u":"a","v":"b","weight":2,"attrs":X}"#,
+            ".attrs",
+        ),
+        edit(
+            r#"{"op":"set_parallel_edge","u":"a","v":"b","key":"k","weight":2,"attrs":X}"#,
+            ".attrs",
+        ),
+        request(
+            r#"{"op":"create","edits":[{"op":"add_node","id":"x"},{"op":"add_edge","u":"x","v":"x","weight":1,"attrs":X}]}"#,
+            "edits[1].attrs",
+        ),
+        request(
+            r#"{"op":"advance","parent":1,"commits":[{},X]}"#,
+            "commits[1]",
+        ),
+        request(
+            r#"{"op":"advance","parent":1,"commits":[{"edits":[{"op":"add_node","id":"x","attrs":X}]}]}"#,
+            "commits[0].edits[0].attrs",
+        ),
+        request(r#"{"op":"apply_diff","snapshot":1,"diff":X}"#, "diff"),
+        request(
+            r#"{"op":"query","snapshot":1,"query":"RETURN 1","params":X}"#,
+            "params",
+        ),
+        request(
+            r#"{"op":"execute","parent":1,"query":"CREATE (n)","params":X}"#,
+            "params",
+        ),
+        request(
+            r#"{"op":"index","snapshot":1,"kind":"standing_query","query":"MATCH (n) RETURN n","params":X}"#,
+            "params",
+        ),
+        run("pagerank", "X", ""),
+        run(
+            "personalized_pagerank",
+            r#"{"personalization":X}"#,
+            ".personalization",
+        ),
+        run(
+            "weisfeiler_lehman_graph_hash",
+            r#"{"node_labels":X}"#,
+            ".node_labels",
+        ),
+        request(
+            r#"{"op":"generate","generator":"grid_2d_graph","args":X}"#,
+            "request.args",
+        ),
+        request(
+            r#"{"op":"lp_update","program":2,"costs":X}"#,
+            "request.costs",
+        ),
+        request(
+            r#"{"op":"lp_update","program":2,"bounds":X}"#,
+            "request.bounds",
+        ),
+        request(r#"{"op":"lp_update","program":2,"rhs":X}"#, "request.rhs"),
+        request(
+            r#"{"op":"lp_solve","program":2,"basis":X}"#,
+            "request.basis",
+        ),
+    ];
+    for (place, what) in &places {
+        for (x, kind) in [
+            // As JavaScript sends 3n, 2^53 + 1, -0, Infinity, float(1) and 3.
+            (r#"{"$int":"3"}"#, "an integer"),
+            (r#"{"$int":"9007199254740993"}"#, "an integer"),
+            (r#"{"$float":"0x8000000000000000"}"#, "a number"),
+            (r#"{"$float":"inf"}"#, "a number"),
+            (r#"{"$float":"0x3ff0000000000000"}"#, "a number"),
+            ("3", "an integer"),
+            // Tag names that hold something else need the escape as well.
+            (r#"{"$int":"tag"}"#, "an integer"),
+            (r#"{"$float":{"a":1}}"#, "a number"),
+            (r#"{"$map":5}"#, "a $map without an object"),
+            (r#"{"$map":[["a",1]]}"#, "a $map without an object"),
+            (r#"[["a",1]]"#, "an array"),
+        ] {
+            let e = err(&mut s, &place.replace('X', x));
+            assert_eq!(name(&e), "RequestError");
+            let message = text(e.at("message"));
+            assert!(
+                message.starts_with(&format!("{what} must be an object"))
+                    && message.ends_with(&format!(", not {kind}")),
+                "{place} {x}: {message}"
+            );
+            assert_eq!(s.live_handles(), handles, "{place} {x}");
+        }
+    }
+    // The coefficients of a constraint are a dictionary or an array.
+    let row = |x: &str| {
+        format!(r#"{{"op":"linear_program","objective":[1],"constraints":[[{x},"<=",1]]}}"#)
+    };
+    ok(&mut s, &row(r#"{"0":1}"#));
+    ok(&mut s, &row("{}"));
+    let e = err(&mut s, &row(r#"{"$int":"3"}"#));
+    assert_eq!(
+        text(e.at("message")),
+        "request.constraints[0][0] must be an array, not an integer"
+    );
+    // A tagged number where a string belongs is named as what it is, too.
+    let e = err(&mut s, r#"{"op":"create","message":{"$int":"3"}}"#);
+    assert_eq!(
+        text(e.at("message")),
+        "request.message must be a string, not an integer"
+    );
+}
+
+#[test]
 fn summaries_compute_the_digest_only_when_asked() {
     let mut s = Session::new();
     let base = create(&mut s, true, &DAG);
@@ -903,6 +1081,44 @@ fn multigraphs_keep_parallel_edges() {
         [("null".into(), train.clone()), (train, "null".into())]
     );
     assert_eq!(states(&mut s, "car", ""), []);
+}
+
+#[test]
+fn a_change_of_a_parallel_edge_keeps_what_it_does_not_name() {
+    let mut s = Session::new();
+    ok(
+        &mut s,
+        r#"{"op":"create","multigraph":true,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"bus","weight":7,"attrs":{"line":"9","x":{"$float":"-inf"}}},
+            {"op":"add_parallel_edge","u":"a","v":"b","key":"train","weight":3}]}"#,
+    );
+    let request = |key: &str, change: &str| {
+        format!(
+            r#"{{"op":"commit","parent":1,"edits":[{{"op":"set_parallel_edge","u":"a","v":"b","key":"{key}"{change}}}]}}"#
+        )
+    };
+    let was = r#"{"line":"9","x":{"$float":"-inf"}}"#;
+    for (change, weight, attrs) in [
+        (r#","weight":5"#, 5, was),
+        (r#","weight":5,"attrs":null"#, 5, was),
+        (r#","attrs":{"line":"10"}"#, 7, r#"{"line":"10"}"#),
+        (r#","weight":5,"attrs":{}"#, 5, "{}"),
+        ("", 7, was),
+    ] {
+        let h = handle(&ok(&mut s, &request("bus", change)));
+        let content = ok(&mut s, &format!(r#"{{"op":"content","snapshot":{h}}}"#));
+        assert_eq!(
+            content.at("parallel").to_text(),
+            format!(
+                r#"[{{"u":"a","v":"b","key":"bus","weight":{weight},"attrs":{attrs}}},{{"u":"a","v":"b","key":"train","weight":3,"attrs":{{}}}}]"#
+            ),
+            "{change}"
+        );
+    }
+    for change in ["", r#","weight":5"#, r#","weight":5,"attrs":{}"#] {
+        let e = err(&mut s, &request("car", change));
+        assert_eq!(name(&e), "ParallelEdgeNotFoundError", "{change}");
+    }
 }
 
 #[test]
@@ -1912,6 +2128,149 @@ fn exact_results_are_rational_strings() {
         r#"{"op":"linear_program","objective":[1],"bounds":[[2,1]]}"#,
     );
     assert_eq!(name(&e), "InvalidValueError");
+}
+
+/// The basis of a result, as the field of a request.
+fn basis(result: &Json) -> String {
+    result.at("basis").to_text()
+}
+
+fn pivots(result: &Json) -> i128 {
+    let stats = result.at("stats");
+    int(stats.at("float_pivots")) + int(stats.at("exact_pivots"))
+}
+
+#[test]
+fn linear_programs_are_changed_and_solved_again() {
+    let mut s = Session::new();
+    // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    let program = |rhs: &str| {
+        format!(
+            r#""objective":[3,2],"constraints":[[[1,1],"<=",{rhs}],[{{"0":1,"1":3}},"<=",9]],
+               "bounds":[[0,3],[0,null]],"maximize":true"#
+        )
+    };
+    let solve =
+        |rhs: &str, more: &str| format!(r#"{{"op":"linear_program",{}{more}}}"#, program(rhs));
+    let first = ok(&mut s, &solve("4", ""));
+    assert!(pivots(&first) > 0);
+    assert_eq!(basis(&first), r#"{"variables":"UB","constraints":"UB"}"#);
+    // The program at hand counts, not the one that the basis is from.
+    let from = format!(r#","basis":{}"#, basis(&first));
+    let warm = ok(&mut s, &solve("5", &from));
+    assert_eq!((text(warm.at("objective")), pivots(&warm)), ("13/1", 0));
+    let other = ok(&mut s, &solve("\"1/2\"", &from));
+    let fresh = ok(&mut s, &solve("\"1/2\"", ""));
+    assert_eq!(text(other.at("objective")), "3/2");
+    assert_eq!(other.at("objective"), fresh.at("objective"));
+
+    // The same program under a handle.
+    let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{}}}"#, program("4")));
+    assert_eq!(
+        made.to_text(),
+        r#"{"program":1,"variables":2,"constraints":2}"#
+    );
+    assert_eq!((s.live_handles(), s.live_programs()), ((0, 0), 1));
+    assert_eq!(int(ok(&mut s, r#"{"op":"handles"}"#).at("programs")), 1);
+    assert_eq!(ok(&mut s, r#"{"op":"lp_solve","program":1}"#), first);
+    let changed = ok(
+        &mut s,
+        r#"{"op":"lp_update","program":{"$int":"1"},"rhs":{"0":5},"costs":{"1":"5/2"},"bounds":{"0":[1,2]}}"#,
+    );
+    assert_eq!(changed, made);
+    let again = format!(r#"{{"op":"lp_solve","program":1{from}}}"#);
+    // x + 3y <= 9 is what limits y next to x = 2.
+    let now = ok(&mut s, &again);
+    assert_eq!(now.at("x").to_text(), r#"["2/1","7/3"]"#);
+    assert_eq!(text(now.at("objective")), "71/6");
+    // A request that fails changes nothing, wherever it fails.
+    for (bad, class) in [
+        (r#""costs":{"0":9},"rhs":{"2":1}"#, "InvalidValueError"),
+        (r#""costs":{"0":9,"2":1}"#, "InvalidValueError"),
+        (
+            r#""costs":{"0":9},"bounds":{"1":[2,1]}"#,
+            "InvalidValueError",
+        ),
+        (r#""costs":{"0":9},"bounds":{"1":3}"#, "RequestError"),
+        (r#""costs":{"0":9},"rhs":[1]"#, "RequestError"),
+        (r#""costs":{"0":9,"y":1}"#, "RequestError"),
+        (r#""costs":{"0":9},"right":{}"#, "RequestError"),
+        (r#""costs":{"0":9},"add_variables":[[1,0]]"#, "RequestError"),
+        (
+            r#""costs":{"0":9},"add_variables":[[1,2,1]]"#,
+            "InvalidValueError",
+        ),
+        (
+            r#""costs":{"0":9},"add_constraints":[[[1],"<=",1]]"#,
+            "RequestError",
+        ),
+        (
+            r#""costs":{"0":9},"add_constraints":[[{"2":1},"<=",1]]"#,
+            "InvalidValueError",
+        ),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"lp_update","program":1,{bad}}}"#),
+        );
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+        assert_eq!(ok(&mut s, &again), now, "{bad}");
+    }
+    // It grows, and the last basis still serves.
+    let grown = ok(
+        &mut s,
+        r#"{"op":"lp_update","program":1,"add_variables":[[4,0,1]],
+            "add_constraints":[[[1,1,2],"<=",4],[{"2":1,"0":-1},"<=",0]]}"#,
+    );
+    assert_eq!(
+        grown.to_text(),
+        r#"{"program":1,"variables":3,"constraints":4}"#
+    );
+    let warm = ok(
+        &mut s,
+        &format!(r#"{{"op":"lp_solve","program":1,"basis":{}}}"#, basis(&now)),
+    );
+    let fresh = ok(
+        &mut s,
+        r#"{"op":"lp_solve","program":1,"float_guidance":false}"#,
+    );
+    assert_eq!(warm.at("objective"), fresh.at("objective"));
+    for (bad, class) in [
+        (
+            r#"{"variables":"BBBB","constraints":""}"#,
+            "InvalidValueError",
+        ),
+        (
+            r#"{"variables":"BX","constraints":""}"#,
+            "InvalidValueError",
+        ),
+        (r#"{"variables":"BB"}"#, "RequestError"),
+        (
+            r#"{"variables":"","constraints":"","rows":""}"#,
+            "RequestError",
+        ),
+        (r#""BB""#, "RequestError"),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"lp_solve","program":1,"basis":{bad}}}"#),
+        );
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    // A program is a handle of its own kind.
+    for request in [
+        r#"{"op":"lp_solve","program":2}"#,
+        r#"{"op":"lp_update","program":"1"}"#,
+        r#"{"op":"info","snapshot":1}"#,
+        r#"{"op":"release","indexes":[1]}"#,
+        r#"{"op":"release","programs":[1,2]}"#,
+    ] {
+        assert_eq!(name(&err(&mut s, request)), "HandleError", "{request}");
+    }
+    let released = ok(&mut s, r#"{"op":"release","programs":[1]}"#);
+    assert_eq!((int(released.at("released")), s.live_programs()), (1, 0));
+    let live = ok(&mut s, r#"{"op":"handles"}"#);
+    assert_eq!(live.to_text(), r#"{"snapshots":0,"indexes":0}"#);
 }
 
 #[test]

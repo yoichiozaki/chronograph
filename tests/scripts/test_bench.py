@@ -64,10 +64,14 @@ class Arguments(unittest.TestCase):
             self.assertRejected(bench_interop.main, argv, fragment)
 
     def test_a_conversion_with_another_result_ends_the_run(self) -> None:
-        case = bench_interop.Case("edges in", {"one": lambda: [1], "another": lambda: [2]}, sum)
+        ways = {"one": lambda: [1, 2], "another": lambda: [2, 2]}
+        case = bench_interop.Case("edges in", 2, ways, lambda found: (len(found), sum(found)))
         with self.assertRaisesRegex(SystemExit, "^edges in: another and one give different results$"):
             bench_interop.measure(case, 1)
-        case.ways["another"] = lambda: [0, 1]
+        ways["another"] = lambda: [0, 1, 2]
+        with self.assertRaisesRegex(SystemExit, "^edges in: another gives 3 rows or triples for 2$"):
+            bench_interop.measure(case, 1)
+        ways["another"] = lambda: [2, 1]
         times = bench_interop.measure(case, 3)
         self.assertEqual({name: len(ns) for name, ns in times.items()}, {"one": 3, "another": 3})
 

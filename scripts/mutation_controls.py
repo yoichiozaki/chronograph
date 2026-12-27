@@ -90,6 +90,7 @@ WASM_API = "crates/chronograph-wasm/src/api.rs"
 BIGINT = "crates/chronograph-core/src/bigint.rs"
 LP = "crates/chronograph-core/src/lp/mod.rs"
 SIMPLEX = "crates/chronograph-core/src/lp/simplex.rs"
+LIFT = "crates/chronograph-core/src/lp/lift.rs"
 MULTICOMMODITY = "crates/chronograph-core/src/algorithms/multicommodity.rs"
 GENERATORS = "crates/chronograph-core/src/algorithms/generators.rs"
 ISOMORPHISM = "crates/chronograph-core/src/algorithms/isomorphism.rs"
@@ -485,6 +486,22 @@ MUTATIONS = [
         "execute_merge_matches_the_edge_weight",
     ),
     Mutation(
+        "MERGE creates an element with a NaN or a nested null, which it never finds again",
+        QUERY_UPDATE,
+        "        if merge && equal(&wanted, &wanted) != Some(true) {",
+        "        if merge && value.is_none() {",
+        "merge_creates_only_what_it_finds_again",
+        target="query_updates",
+    ),
+    Mutation(
+        "DELETE refuses a part of a list for what the rest of the list holds",
+        QUERY_UPDATE,
+        "            Part | Whole => Whole,",
+        "            all => all,",
+        "delete_refuses_by_form_only_what_a_row_refuses",
+        target="query_updates",
+    ),
+    Mutation(
         "a failing statement applies the changes made before the error",
         QUERY_API,
         "    let results = results?;\n    let rows = {",
@@ -497,6 +514,14 @@ MUTATIONS = [
         "            if found.is_empty() && !self.sure_condition(c) {",
         "            if false && found.is_empty() && !self.sure_condition(c) {",
         "query::seek::tests::a_lookup_does_not_hide_the_errors_of_other_nodes",
+        target="lib",
+    ),
+    Mutation(
+        "a lookup takes a list with a node in it for a value that nothing is ordered with",
+        QUERY_SEEK,
+        "        V::List(_) if range => Value::from(Vec::new()),",
+        "        V::List(_) if range && false => Value::from(Vec::new()),",
+        "query::seek::tests::ranges_of_lists_leave_none_out",
         target="lib",
     ),
     Mutation(
@@ -573,6 +598,15 @@ MUTATIONS = [
         "    if tag(&entries).is_some() {",
         "    if false && tag(&entries).is_some() {",
         "tests::attribute_values_and_query_parameters_round_trip",
+        package="chronograph-wasm",
+        target="lib",
+    ),
+    Mutation(
+        "the WebAssembly protocol takes a tagged number for an object with that key",
+        WASM_CONVERT,
+        "        Some(_) => None,\n",
+        "        Some(_) => Some(entries),\n",
+        "tests::numbers_are_no_dictionaries",
         package="chronograph-wasm",
         target="lib",
     ),
@@ -868,24 +902,32 @@ MUTATIONS = [
         "lp_beale_example_terminates",
     ),
     Mutation(
-        "the exact simplex trusts the floating-point basis (no exact pivots)",
-        LP,
-        "    match ex.run(Phase::Two, None) {",
-        "    match ex.run(Phase::Two, Some(0)) {",
-        "lp_exact_pivots_correct_a_misleading_float_basis",
+        "a basis found in floating point counts as optimal whatever its exact reduced costs are",
+        LIFT,
+        "            if !right {",
+        "            if false && !right {",
+        "lp_exact_reduced_costs_refute_a_misleading_float_basis",
     ),
     Mutation(
-        "an infeasible program reports the phase-2 duals as Farkas multipliers",
+        "a solution lifted from its residues is taken before it is long enough to be certain",
+        LIFT,
+        "        (sides + 2 < modulus.bits()).then_some(Fractions {",
+        "        (sides + 2 < u64::MAX).then_some(Fractions {",
+        "lp::lift::tests::solutions_match_the_rational_factorization",
+        target="lib",
+    ),
+    Mutation(
+        "an infeasible program reports the duals of its last basis as Farkas multipliers",
         LP,
-        "y: ex.duals(Phase::One),",
-        "y: ex.duals(Phase::Two),",
+        "            let y = exact.rho().iter();",
+        "            let y = exact.duals().iter();",
         "lp_infeasible_programs_return_verified_farkas_multipliers",
     ),
     Mutation(
         "column generation prices paths without the master problem's edge prices",
         MULTICOMMODITY,
-        "            len[e as usize] = len[e as usize].plus(&price);",
-        "            let _ = (&price, e);",
+        "            len[e as usize] = len[e as usize].add(&price(self.commodity_rows + r));",
+        "            let _ = (&price, r, e);",
         "multicommodity_pricing_uses_the_edge_prices",
     ),
     Mutation(
@@ -1707,9 +1749,33 @@ MUTATIONS = [
     Mutation(
         "a merge does not record the version it merged (merged-in commits cannot be reverted)",
         MERGE,
-        "    g.merging = Some(theirs.inner.meta.clone());\n    Ok(g.commit(message))",
-        "    Ok(g.commit(message))",
+        "    g.merging = Some(merging);\n    let merged = commit(&mut g)?;",
+        "    let merged = commit(&mut g)?;",
         "revert_undoes_a_merged_commit_against_its_own_parent",
+    ),
+    Mutation(
+        "a merge starts from the common ancestor in the tree of parents (what was undone comes back)",
+        "crates/chronograph-core/src/version.rs",
+        "        if newer.merged.is_some() {\n            return None;",
+        "        if false && newer.merged.is_some() {\n            return None;",
+        "a_branch_merged_again_brings_only_what_is_new",
+        target="merge",
+    ),
+    Mutation(
+        "a merge of branches that merged each other takes one of its bases for all elements",
+        "crates/chronograph-core/src/merge_base.rs",
+        "        [base] => {\n            if let Some(path) = descendant_path(base, other) {",
+        "        [base, ..] => {\n            if let Some(path) = descendant_path(base, other) {",
+        "branches_that_merged_each_other_start_from_the_latest_change",
+        target="merge",
+    ),
+    Mutation(
+        "a merge that something else has made counts as one without changes of its own",
+        "crates/chronograph-core/src/merge_base.rs",
+        "                self.anything |= !version.explained;",
+        "                self.anything |= false && !version.explained;",
+        "merge_base::tests::a_merge_made_in_another_way_keeps_its_content",
+        target="lib",
     ),
     Mutation(
         "an index of any version moves to a history started from another one",
@@ -1730,8 +1796,9 @@ MUTATIONS = [
     Mutation(
         "a new history keeps the old one alive (memory of an endless stream grows)",
         GRAPH,
-        "            merged: None,\n            continues: old.meta.successor(),\n",
-        "            merged: Some(old.meta.clone()),\n            continues: old.meta.successor(),\n",
+        "            merged: None,\n            explained: false,\n            continues: old.meta.successor(),\n",
+        "            merged: Some(old.meta.clone()),\n            explained: false,\n"
+        "            continues: old.meta.successor(),\n",
         "tests::a_version_without_history_shares_the_graph_and_releases_the_past",
         target="lib",
     ),
