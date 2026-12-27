@@ -18,6 +18,9 @@ pub(crate) fn poll_by(_: usize) {}
 pub(crate) fn check() {}
 
 #[inline(always)]
+pub(super) fn look_next() {}
+
+#[inline(always)]
 pub(crate) fn watched() -> bool {
     false
 }

@@ -30,9 +30,9 @@
 //! **What is certain.** A result is complete, or there is none. What the computation read is as it
 //! was: versions, indexes and change sets never change, and a [`crate::Graph`] that a statement of
 //! a query language was changing has the state from before the statement. What a version computes
-//! once and keeps is computed by the next one who needs it. Edits and commits are not stopped: once
-//! they have begun, they finish. The operations of a [`crate::Repository`] stop between two files or
-//! in a wait, never in the middle of a file or of moving a ref.
+//! once and keeps is computed by the next one who needs it. An edit or a commit finishes once it has
+//! begun, and none begins after the token was cancelled. The operations of a [`crate::Repository`]
+//! stop between two files or in a wait, never in the middle of a file or of moving a ref.
 //!
 //! **How soon.** The loops of the library look at the token now and then, usually several times
 //! per millisecond. A step that cannot be divided, such as the allocation or release of much
@@ -274,8 +274,11 @@ fn before(tokens: &[CancelToken]) -> Result<()> {
 /// For changes that have to be made as a whole, and for calls into code that must not be unwound,
 /// such as that of an interpreter. A call of [`run`] in `f` is as good as any other.
 pub fn shield<T>(f: impl FnOnce() -> T) -> T {
-    let _aside = Aside::new();
-    f()
+    let aside = Aside::new();
+    let out = f();
+    drop(aside);
+    watch::look_next(); // It can have taken any time.
+    out
 }
 
 /// Stops here if the computation that this code belongs to is cancelled (see [`run`]): then the

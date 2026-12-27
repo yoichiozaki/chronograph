@@ -11,7 +11,7 @@ use pyo3::types::PyDict;
 
 use super::advanced::mapping_pairs;
 use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
-use crate::cancel::{Compute, Objects, items};
+use crate::cancel::{Compute, check, items};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 // ---------------------------------------------------------------------------------------------
@@ -728,9 +728,8 @@ fn relabel_nodes(
     let g = snapshot.inner.clone();
     let mut map = HashMap::new();
     if mapping.is_callable() {
-        let objects = Objects::default();
         for id in g.nodes() {
-            objects.next(py)?;
+            check(py)?;
             let new = mapping.call1((&*id,))?;
             map.insert(id.to_string(), check_id(&new, "new label")?);
         }

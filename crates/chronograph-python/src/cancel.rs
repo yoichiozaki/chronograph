@@ -13,7 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::cancel::{self, CancelToken};
@@ -27,8 +27,9 @@ use crate::{arg, to_py_err};
 
 /// How long a computation in the main thread goes on before it looks for signals (again).
 pub(crate) const PAUSE: Duration = Duration::from_millis(50);
-/// Objects converted before the next look for signals and tokens: well below a millisecond.
-const OBJECTS: usize = 1024;
+/// The most objects converted before the next look for signals and tokens: less than a millisecond,
+/// unless Python code makes them.
+const OBJECTS: u32 = 1024;
 
 /// The context variable that holds the token of the innermost block. Made for the first block.
 static BLOCK: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -206,8 +207,8 @@ pub(crate) fn list<'py, T: IntoPyObject<'py>>(
     py: Python<'py>,
     items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let item = |(i, item)| Checked(item, i % OBJECTS == OBJECTS - 1);
-    PyList::new(py, items.into_iter().enumerate().map(item))
+    let objects = Objects::default();
+    PyList::new(py, items.into_iter().map(|item| Checked(item, &objects)))
 }
 
 /// A dict of `items`, with a [`check`] now and then.
@@ -223,18 +224,16 @@ pub(crate) fn dict<'py, K: IntoPyObject<'py>, V: IntoPyObject<'py>>(
     Ok(dict)
 }
 
-/// An item, and whether to look for signals and tokens before it is converted.
-struct Checked<T>(T, bool);
+/// An item that counts when it is converted.
+struct Checked<'a, T>(T, &'a Objects);
 
-impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Checked<T> {
+impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Checked<'_, T> {
     type Target = T::Target;
     type Output = T::Output;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<T::Output> {
-        if self.1 {
-            check(py)?;
-        }
+        self.1.next(py)?;
         self.0.into_pyobject(py).map_err(Into::into)
     }
 }
@@ -250,18 +249,51 @@ pub(crate) fn items<'py>(
     }))
 }
 
-/// Counts the objects of a loop that converts them, for a [`check`] now and then.
-#[derive(Default)]
-pub(crate) struct Objects(Cell<usize>);
+/// Counts the objects of a loop that converts them, for a [`check`] now and then. The program can
+/// make them one by one, which takes any time, so the number between two checks follows from that.
+pub(crate) struct Objects {
+    /// Until the next check.
+    left: Cell<u32>,
+    /// Between two checks.
+    stride: Cell<u32>,
+    checked: Cell<Option<Instant>>,
+}
+
+impl Default for Objects {
+    /// Most collections are small and need no check.
+    fn default() -> Objects {
+        Objects {
+            left: Cell::new(16),
+            stride: Cell::new(16),
+            checked: Cell::new(None),
+        }
+    }
+}
 
 impl Objects {
     #[inline]
     pub(crate) fn next(&self, py: Python<'_>) -> PyResult<()> {
-        self.0.set(self.0.get() + 1);
-        if self.0.get().is_multiple_of(OBJECTS) {
-            check(py)?;
+        match self.left.get() {
+            0 => self.check(py),
+            n => {
+                self.left.set(n - 1);
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check(&self, py: Python<'_>) -> PyResult<()> {
+        let now = Instant::now();
+        let stride = match self.checked.replace(Some(now)).map(|last| now - last) {
+            Some(t) if t > PAUSE / 10 => (self.stride.get() / 8).max(1),
+            Some(t) if t < PAUSE / 100 => (self.stride.get() * 4).min(OBJECTS),
+            _ => self.stride.get(),
+        };
+        self.stride.set(stride);
+        self.left.set(stride);
+        check(py)
     }
 }
 

@@ -659,8 +659,8 @@ MUTATIONS = [
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
         REMOTE,
-        "        self.stream.set_read_timeout(Some(self.left()?))?;",
-        "        self.stream.set_read_timeout(Some(self.wait))?;",
+        "        let left = self.left()?;\n        let mut stream = self.stream;\n",
+        "        let left = self.wait;\n        let mut stream = self.stream;\n",
         "servers_that_stall_are_given_up",
         target="remote",
     ),
@@ -1763,8 +1763,8 @@ MUTATIONS = [
     Mutation(
         "a batch of edits can be stopped half way",
         GRAPH,
-        "            cancel::shield(|| f(self))\n",
-        "            f(self)\n",
+        "        let _finish = (!self.stoppable).then(Aside::new);\n",
+        "",
         "cancel::tests::an_edit_or_a_statement_happens_as_a_whole_or_not_at_all",
         target="lib",
     ),

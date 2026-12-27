@@ -321,6 +321,7 @@ pub fn astar_path(
             return Ok(x);
         }
         let x = heuristic(&g.ids[v])?;
+        cancel::check(); // That can have taken any time.
         h[v] = Some(x);
         Ok(x)
     };

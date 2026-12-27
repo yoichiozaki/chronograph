@@ -162,7 +162,7 @@ class Timeouts(unittest.TestCase):
             lambda s: alg.max_weight_matching(alg.ego_graph(s, "0", 1)),
             lambda s: alg.weisfeiler_lehman_graph_hash(s),
             lambda s: alg.leiden_communities(s, seed=4),
-            lambda s: cg.triangles(s).triangles(),
+            lambda s: [cg.triangles(s).triangles(node) for node in ("0", "1", "2")],
             lambda s: cg.sssp(s, "0").distances(),
             lambda s: cg.pagerank(s).scores,
             lambda s: cg.query(s, "MATCH (a)-[e]-(b) WHERE e.weight > 90 RETURN a, b ORDER BY a, b").rows,
@@ -327,11 +327,10 @@ class Blocks(unittest.TestCase):
         self.assertIs(type(caught.exception), error)
 
     def test_blocks_nest(self) -> None:
-        with cg.cancellation(timeout=0.1) as outer:
-            with cg.cancellation(timeout=60) as inner:
-                self.stops()
-                # A block stops with those around it, but not the other way round.
-                self.assertTrue(inner.timed_out and outer.timed_out)
+        with cg.cancellation(timeout=0.1) as outer, cg.cancellation(timeout=60) as inner:
+            self.stops()
+            self.assertTrue(inner.timed_out and outer.timed_out)
+        # A block stops with those around it, but not the other way round.
         with cg.cancellation(timeout=60) as outer:
             with cg.cancellation(timeout=0.05):
                 self.stops()
@@ -498,30 +497,36 @@ class Blocks(unittest.TestCase):
 
 
 INTERRUPTED = """
-import signal, sys, tempfile, threading, time
+import ctypes, itertools, signal, sys, tempfile, threading, time
 
 import chronograph as cg
 from chronograph import algorithms as alg, generators
 
 
-def lateness(call, after=0.2):
+def press_later(delay):
+    '''Ctrl+C from outside of the interpreter: a thread of Python would wait for the GIL.'''
+    if sys.platform != "win32":
+        signal.signal(signal.SIGALRM, signal.default_int_handler)
+        signal.setitimer(signal.ITIMER_REAL, delay)
+        return
+    create = ctypes.WinDLL("kernel32").CreateTimerQueueTimer
+    pointer, number = ctypes.c_void_p, ctypes.c_ulong
+    create.argtypes = [pointer, pointer, pointer, pointer, number, number, number]
+    press = ctypes.cast(ctypes.CDLL("ucrtbase")["raise"], pointer)
+    once = 8
+    assert create(ctypes.byref(pointer()), None, press, signal.SIGINT, int(1000 * delay), 0, once)
+
+
+def lateness(call, delay=0.2):
     '''How long after Ctrl+C `call` raises KeyboardInterrupt.'''
-    pressed = []
-
-    def press():
-        pressed.append(time.perf_counter())
-        signal.raise_signal(signal.SIGINT)
-
-    timer = threading.Timer(after, press)
-    timer.start()
+    begin = time.perf_counter()
+    press_later(delay)
     try:
         call()
         while True:  # it was too fast
             pass
     except KeyboardInterrupt:
-        late = time.perf_counter() - pressed[0]
-    timer.join()
-    return late
+        return time.perf_counter() - begin - delay
 
 
 path = generators.path_graph(30_000)
@@ -566,9 +571,9 @@ class Signals(unittest.TestCase):
                 "a statement": lambda: cg.execute(
                     g, "UNWIND range(1, 10000) AS i UNWIND range(1, 10000) AS j CREATE ()"),
                 "in blocks": rows,
-                "reading arguments": lambda: [g.add_nodes(["a"] * 1_000_000) for _ in range(1000) if g is None]
-                or [alg.is_partition(clique, [["0"] * 100_000] * 1000) for _ in range(1000)],
-                "building the result": lambda: [alg.non_edges(generators.empty_graph(1500)) for _ in range(1000)],
+                "reading arguments": lambda: alg.is_partition(clique, [itertools.repeat("0")]),
+                "reading a batch": lambda: g.add_nodes(itertools.repeat("a")),
+                "building the result": lambda: alg.non_edges(generators.empty_graph(4_000)),
                 "a generator of the program": lambda: g.add_nodes(str(i) for i in iter(int, 1)),
             }
             for name, call in calls.items():
@@ -578,7 +583,7 @@ class Signals(unittest.TestCase):
             assert alg.betweenness_centrality(generators.path_graph(3))["1"] == 1.0
             """
         )
-        self.assertEqual(len(lines), 7)
+        self.assertEqual(len(lines), 8)
         self.check_lateness(lines)
 
     def test_ctrl_c_ends_waiting(self) -> None:
@@ -606,7 +611,7 @@ class Signals(unittest.TestCase):
             assert ends == []
             token.cancel()
             worker.join()
-            assert len(ends) == 1 and cg.diff(path, g.commit("same")).is_empty()
+            assert len(ends) == 1 and cg.diff(path, g.commit("same")).is_empty
             g.add_node("new")
             with tempfile.TemporaryDirectory() as directory:
                 repo = cg.Repository.init(directory, lock_timeout=600)

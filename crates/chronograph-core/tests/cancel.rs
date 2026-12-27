@@ -273,31 +273,62 @@ fn an_index_is_as_good_after_a_cancelled_update() {
 }
 
 #[test]
-fn an_edit_finishes_once_it_has_begun() {
-    let ids: Vec<String> = (0..100_000).map(|i| i.to_string()).collect();
-    let edges = |g: &Graph| -> Vec<(&str, &str, u64)> {
-        (1..g.node_count())
-            .map(|i| (ids[i - 1].as_str(), ids[i].as_str(), 1))
-            .collect()
-    };
+fn a_loop_of_edits_stops_between_two_of_them() {
     let (mut g, token) = (Graph::undirected(), CancelToken::new());
-    let version = cancel::run(&token, || {
-        token.cancel();
-        g.add_nodes(&ids).unwrap();
-        let list = edges(&g);
-        g.add_edges(list).unwrap();
-        g.commit("whole")
+    g.add_node("0").unwrap();
+    let mut versions = vec![g.commit("first")];
+    let out = cancel::run(&token, || {
+        for i in 1..1_000_000 {
+            let (last, next) = ((i - 1).to_string(), i.to_string());
+            g.add_node(&next).unwrap();
+            g.add_edge(&last, &next, 1).unwrap();
+            versions.push(g.commit("longer"));
+            if i == 500 {
+                token.cancel();
+            }
+        }
     });
-    let version = version.expect("nothing in it can be stopped");
+    assert_eq!(out, Err(CANCELLED));
+    assert!((501..5_000).contains(&versions.len()), "{}", versions.len());
+    // Those before happened.
+    let last = versions.pop().unwrap();
     assert_eq!(
-        (version.node_count(), version.edge_count()),
-        (100_000, 99_999)
+        (last.node_count(), last.edge_count()),
+        (versions.len() + 1, versions.len())
     );
-    // What only reads can.
+    let rest = chronograph_core::diff(&last, &g.commit("rest")).unwrap();
+    assert!(rest.added_edges.len() <= rest.added_nodes.len() && rest.added_nodes.len() <= 1);
+}
+
+#[test]
+fn what_is_shielded_finishes_and_the_next_poll_stops() {
+    let s = long_path();
     let token = CancelToken::new();
-    let groups = cancel::run(&token, || {
-        token.cancel();
-        alg::connected_components(&version).unwrap().len()
+    let mut calls = 0;
+    let out = cancel::run(&token, || {
+        for _ in 0..100 {
+            calls += 1;
+            cancel::shield(|| {
+                if calls == 3 {
+                    token.cancel();
+                }
+                assert_eq!(alg::number_connected_components(&s), Ok(1));
+            });
+            cancel::poll();
+        }
     });
-    assert_eq!(groups, Err(CANCELLED));
+    assert_eq!((out, calls), (Err(CANCELLED), 3));
+    // So does an algorithm after each call of a function that it was given.
+    let token = CancelToken::new();
+    let mut calls = 0;
+    let out = cancel::run(&token, || {
+        alg::astar_path(&s, "0", "39999", false, &mut |_| {
+            calls += 1;
+            if calls == 5 {
+                token.cancel();
+            }
+            Ok(0)
+        })
+    });
+    assert_eq!((out, calls), (Err(CANCELLED), 5));
 }

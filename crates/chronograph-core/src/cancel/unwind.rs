@@ -31,6 +31,7 @@ fn in_use() -> bool {
 }
 
 /// When a thread looks at its tokens again.
+#[derive(Clone)]
 struct Pace {
     /// How many polls from now.
     left: Cell<u32>,
@@ -163,6 +164,13 @@ pub(crate) fn check() {
     poll_by(usize::MAX);
 }
 
+/// The next poll looks at the tokens, unless a [`Ticker`] counts it.
+pub(super) fn look_next() {
+    if in_use() {
+        PACE.with(|pace| pace.left.set(0));
+    }
+}
+
 /// Whether a token may stop this thread, so that it must not wait for long.
 pub(crate) fn watched() -> bool {
     in_use() && SCOPES.with_borrow(|scopes| !scopes.open.is_empty())
@@ -224,8 +232,8 @@ impl Drop for Ticker {
 }
 
 /// The scopes of this thread, if there are any, put aside until this is dropped: no token stops it
-/// meanwhile.
-pub(crate) struct Aside(Option<Scopes>);
+/// meanwhile, and nothing counts its polls.
+pub(crate) struct Aside(Option<(Scopes, Pace)>);
 
 impl Aside {
     #[inline]
@@ -233,22 +241,29 @@ impl Aside {
         Aside(if in_use() { Aside::put() } else { None })
     }
 
-    fn put() -> Option<Scopes> {
+    fn put() -> Option<(Scopes, Pace)> {
         let scopes = SCOPES.take();
         if scopes.open.is_empty() {
             return None;
         }
-        PACE.with(|pace| pace.restart(IDLE));
-        Some(scopes)
+        let before = PACE.with(|pace| {
+            let before = pace.clone();
+            pace.restart(IDLE);
+            before
+        });
+        Some((scopes, before))
     }
 }
 
 impl Drop for Aside {
     #[inline]
     fn drop(&mut self) {
-        if let Some(scopes) = self.0.take() {
+        if let Some((scopes, before)) = self.0.take() {
             SCOPES.set(scopes);
-            PACE.with(|pace| pace.restart(FIRST));
+            PACE.with(|pace| {
+                pace.left.set(before.left.get());
+                pace.stride.set(before.stride.get());
+            });
         }
     }
 }
@@ -347,7 +362,7 @@ fn stop_or_ask(now: Instant) -> bool {
 /// may use the library.
 fn ask(now: Instant) {
     let mut aside = Aside::new();
-    for scope in aside.0.iter_mut().flat_map(|scopes| &mut scopes.open) {
+    for scope in aside.0.iter_mut().flat_map(|(scopes, _)| &mut scopes.open) {
         let Some((pause, go_on)) = &scope.question else {
             continue;
         };

@@ -1307,10 +1307,12 @@ an [extension](extension.md), call `cancel::poll`.
   error. Versions, indexes and change sets never change, and what a version computes once and keeps
   (the [compressed adjacency](#algorithm-library-cache), the content digest, the index of SPARQL) is
   computed by the next call that needs it if the first one was stopped.
-- **A workspace changes as a whole.** Edits (single ones, batches, parallel edges) and commits are
-  not stopped: once they have begun, they finish. Statements compute what they change, so they can be
-  stopped, and are undone then as after an error: `execute`, SPARQL updates, `load_into` and
-  `append_into` of RDF, `ontology.integrate` and `apply_diff`.
+- **A workspace changes as a whole.** Edits (single ones, batches, parallel edges) and commits finish
+  once they have begun. In Rust, none begins after the token was cancelled, so a closure that makes
+  one after the other stops between two of them; a block in Python does not refuse them. Statements
+  compute what they change, so they can be stopped, and are undone then as after an error:
+  `execute`, SPARQL updates, `load_into` and `append_into` of RDF, `ontology.integrate` and
+  `apply_diff`.
 - **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
   or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. A
   transfer that was stopped leaves commits that no ref reaches, like one whose connection broke, and

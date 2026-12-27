@@ -18,7 +18,7 @@ use crate::adjacency::BucketOp;
 pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
 use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
-use crate::cancel::{self, Ticker};
+use crate::cancel::{self, Aside, Ticker};
 use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
@@ -847,11 +847,9 @@ impl Graph {
     /// Runs the edit `f`. Once it has begun it finishes, whatever is cancelled meanwhile, except in a
     /// transaction, which undoes it, and in a [`Graph::draft`].
     pub(crate) fn edit<T>(&mut self, f: impl FnOnce(&mut Graph) -> T) -> T {
-        if self.stoppable {
-            f(self)
-        } else {
-            cancel::shield(|| f(self))
-        }
+        cancel::poll();
+        let _finish = (!self.stoppable).then(Aside::new);
+        f(self)
     }
 
     /// This workspace, for a computation that builds a new version in it. Only that version may leave
@@ -1393,6 +1391,7 @@ impl Graph {
 
     /// Adds an edge. Errors: missing endpoint (`NodeNotFound`), existing edge (`EdgeExists`).
     pub fn add_edge(&mut self, u: &str, v: &str, weight: u64) -> Result<()> {
+        cancel::poll();
         self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -1611,6 +1610,7 @@ impl Graph {
 
     /// Removes an existing edge and its attributes.
     pub fn remove_edge(&mut self, u: &str, v: &str) -> Result<()> {
+        cancel::poll();
         self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -1628,6 +1628,7 @@ impl Graph {
 
     /// Changes the weight of an existing edge (one logical change, even if repeated).
     pub fn set_weight(&mut self, u: &str, v: &str, weight: u64) -> Result<()> {
+        cancel::poll();
         self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -2048,6 +2049,7 @@ impl Graph {
     }
 
     fn seal(&mut self, message: &str, timestamp: Option<i64>) -> Snapshot {
+        cancel::poll();
         let delta = self
             .pending
             .take()
