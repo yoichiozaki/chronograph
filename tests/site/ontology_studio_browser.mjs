@@ -299,7 +299,7 @@ await browserChecks(page, async (t) => {
   }
   check("every view shows the version", drawn.every(Boolean), drawn.join());
   const [annotated, ...more] = await search(`${clinic}New`);
-  check("a row shows the terms as they are", JSON.stringify([annotated, more]) === JSON.stringify([["clinic:New", "rd:New", "class", '"high"', '"manual"@en', "no", "erin, <urn:person:dora>", "Reject"], []]), JSON.stringify([annotated, more]));
+  check("a row shows the terms as they are", JSON.stringify([annotated, more]) === JSON.stringify([["clinic:New (Clinic)", "rd:New (Registry)", "class", '"high"', '"manual"@en', "no", "erin, <urn:person:dora>", "Reject"], []]), JSON.stringify([annotated, more]));
   await show("repair");
   await click("compute-repair");
   check("the repair says which correspondences it takes for certain", (await evaluate(`document.getElementById("repair").textContent.includes("1 correspondence of this version has no confidence from 0 to 1")`)) && (await alert()) === "", await alert());
@@ -332,10 +332,40 @@ await browserChecks(page, async (t) => {
   await click("undo");
   check("undoing brings the axiom back with its provenance", (await size()) === `${correspondences} correspondences` && (await alert()) === "", `${await size()} ${await alert()}`);
 
+  // A resource has the name that the version on display gives it.
+  const earlier = await evaluate(`studio.head("main").version`);
+  await show("query");
+  await update(`PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> DELETE { <${clinic}Tuberculosis> rdfs:label ?name } INSERT { <${clinic}Tuberculosis> rdfs:label "TB - updated"@en } WHERE { <${clinic}Tuberculosis> rdfs:label ?name }`);
+  const later = await evaluate(`studio.head("main").version`);
+  await language("cypher");
+  await language("sparql");
+  const named = [];
+  for (const version of [later, earlier, later]) {
+    await choose("version", version);
+    await fill("query-text", `SELECT ?entity ?label { VALUES ?entity { <${clinic}Tuberculosis> } ?entity <http://www.w3.org/2000/01/rdf-schema#label> ?label }`);
+    await click("run-query");
+    named.push(...(await cells("#query")).map((r) => r.join(" ")));
+  }
+  check("an answer names a resource as its version does", named.join() === 'TB - updated (Clinic) "TB - updated"@en,Tuberculosis (Clinic) "Tuberculosis"@en,TB - updated (Clinic) "TB - updated"@en', named.join());
+  await choose("version", earlier);
+  check("an answer keeps the names of its version when another one is on display", (await cells("#query"))[0][0] === "TB - updated (Clinic)" && (await search("tuberculosis")).some((r) => r[0] === "Tuberculosis (Clinic)") && (await search("tb - updated")).length === 0, JSON.stringify(await cells("#query")));
+  await choose("version", later);
+  check("a search finds the names of the version", (await search("tb - updated")).map((r) => r[0]).join() === "TB - updated (Clinic)" && (await evaluate(`document.querySelector("#alignment [data-list=pairs]").getAttribute("aria-label")`)).includes("TB - updated = "), JSON.stringify(await search("tb - updated")));
+  await fill("align-text", "");
+  await show("history");
+  await choose("diff-old", earlier);
+  await choose("diff-new", later);
+  await click("diff");
+  const renaming = (await evaluate(`[...document.querySelectorAll("#history .box:last-child tbody tr")].map((row) => [...row.children].slice(0, 2).map((cell) => cell.textContent).join(" "))`)).sort();
+  check("a difference has the names of both", renaming.join() === "added TB - updated (Clinic),removed Tuberculosis (Clinic)", renaming.join());
+  await show("curators");
+  await choose("undo-version", later);
+  await click("undo");
+
   // A figure that cannot be computed is no reason to show nothing.
   await evaluate(`{ window.evaluated = studio.evaluate; window.complained = console.error; console.error = () => {}; studio.evaluate = () => { throw new Error("no score"); }; }`);
   await show("history");
-  const without = await evaluate(`[document.getElementById("kpis").textContent, document.querySelectorAll("#history tbody tr").length === studio.order.length]`);
+  const without = await evaluate(`[document.getElementById("kpis").textContent, document.querySelector("#history table").tBodies[0].rows.length === studio.order.length]`);
   await show("alignment");
   without.push(await evaluate(`document.getElementById("alignment").textContent`));
   await evaluate(`{ studio.evaluate = window.evaluated; console.error = window.complained; }`);
@@ -417,7 +447,7 @@ await browserChecks(page, async (t) => {
   const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads"].map((file) => `${file};charset=utf-8`);
   check("a file has the ending and the media type of its format", JSON.stringify(files) === JSON.stringify([...types, ...types.map((file) => `-closure${file}`)]), files.join(", "));
   await show("history");
-  const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
+  const rows = await evaluate(`document.querySelector("#history table").tBodies[0].rows.length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
 
   check("no control loses the focus", lost.length === 0, lost.join(", "));

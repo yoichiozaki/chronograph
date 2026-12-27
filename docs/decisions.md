@@ -2479,6 +2479,13 @@ order.
       Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
       nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
       confidence); refusing such annotations (they are RDF like any other).
+    - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
+      with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
+      name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;
+      the next ones take the map of their parent, corrected where the difference between the two touches a
+      label, which takes 0.01 ms to find out. Rejected: a fourth index that follows every version
+      (each commit would pay for names that no view may ask for); a query for each name (some views show
+      a thousand).
     - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
       it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
       the engine cannot follow, and for no other reason. Names that come from a query are looked up

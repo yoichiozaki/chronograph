@@ -26,6 +26,8 @@ export const PREF_LABEL = `${SKOS}prefLabel`;
 export const EQUIVALENT_CLASS = `${OWL}equivalentClass`;
 export const EQUIVALENT_PROPERTY = `${OWL}equivalentProperty`;
 export const CASE = "http://cases.example/ns#";
+/** The properties that give a resource its name on the page, the best one first. */
+const NAMED_BY = [PREF_LABEL, LABEL, `${CASE}caseId`];
 const XSD = "http://www.w3.org/2001/XMLSchema#";
 const XSD_STRING = `${XSD}string`;
 const REIFIES = `${RDF}reifies`;
@@ -191,9 +193,24 @@ export function curie(iri, prefixes) {
   return best ? `${best[0]}:${iri.slice(best[1].length)}` : `<${iri}>`;
 }
 
+/** The names of resources, by their IDs, from triples `[resource, property, literal]`. Of several names, the
+ * best property counts, then the language of the page or none before others, then the order of the texts. */
+function bestNames(triples) {
+  const best = new Map();
+  for (const [id, property, term] of triples) {
+    const { value, language } = parseLiteral(term) ?? {};
+    if (!value?.trim()) continue;
+    const rank = [NAMED_BY.indexOf(property), !language ? 1 : /^en(-|$)/i.test(language) ? 0 : 2, term];
+    const known = best.get(id)?.rank;
+    const at = known ? rank.findIndex((x, i) => x !== known[i]) : 0;
+    if (!known || (at >= 0 && rank[at] < known[at])) best.set(id, { value, rank });
+  }
+  return new Map([...best].map(([id, { value }]) => [id, value]));
+}
+
 /** Labels, synonyms and asserted superclasses of the named classes in a snapshot's content. */
 export function vocabulary(content) {
-  const labels = new Map();
+  const named = [];
   const synonyms = new Map();
   const parents = new Map();
   const classes = new Set();
@@ -201,29 +218,15 @@ export function vocabulary(content) {
   for (const e of content.parallel ?? []) {
     if (e.key === TYPE && e.v === `${OWL}Class`) classes.add(e.u);
     else if (e.key === TYPE && e.v === `${OWL}ObjectProperty`) properties.add(e.u);
-    else if (e.key === LABEL || e.key === PREF_LABEL) {
-      const lit = parseLiteral(e.v);
-      if (lit && (!labels.has(e.u) || e.key === PREF_LABEL)) labels.set(e.u, lit.value);
-    } else if (SYNONYMS.has(e.key)) {
+    else if (e.key === LABEL || e.key === PREF_LABEL) named.push([e.u, e.key, e.v]);
+    else if (SYNONYMS.has(e.key)) {
       const lit = parseLiteral(e.v);
       if (lit) synonyms.set(e.u, [...(synonyms.get(e.u) ?? []), lit.value]);
     } else if (e.key === SUBCLASS && !e.v.startsWith("_:")) {
       parents.set(e.u, [...(parents.get(e.u) ?? []), e.v]);
     }
   }
-  return { labels, synonyms, parents, classes, properties };
-}
-
-/** The case IDs of the case reports, as labels of the case IRIs. */
-function caseLabels(content) {
-  const labels = new Map();
-  for (const e of content.parallel ?? []) {
-    if (e.key === `${CASE}caseId`) {
-      const lit = parseLiteral(e.v);
-      if (lit) labels.set(e.u, lit.value);
-    }
-  }
-  return labels;
+  return { labels: bestNames(named), synonyms, parents, classes, properties };
 }
 
 // ---------------------------------------------------------------- query backends
@@ -512,8 +515,7 @@ export class Studio {
     this.versions = new Map();
     this.order = [];
     this.branches = new Map();
-    this.labels = new Map();
-    this.ontologyOf = new Map();
+
     this.sources = {};
     this.candidates = [];
     this.reference = this.m.reference;
@@ -572,12 +574,8 @@ export class Studio {
       this.sources = { clinic, registry, shapes, cases };
     });
     for (const name of ["clinic", "registry"]) {
-      const vocab = vocabulary(cg.content(this.sources[name].snapshot));
-      for (const [iri, label] of vocab.labels) this.labels.set(iri, label);
-      for (const iri of [...vocab.classes, ...vocab.properties]) this.ontologyOf.set(iri, name);
-      this.sources[`${name}Vocabulary`] = vocab;
+      this.sources[`${name}Vocabulary`] = vocabulary(cg.content(this.sources[name].snapshot));
     }
-    for (const [iri, label] of caseLabels(cg.content(this.sources.cases.snapshot))) this.labels.set(iri, label);
     // The curated lineage starts at the clinic's ontology: the indexes are built there once and
     // then follow every version with index_at.
     const root = this.draft(this.sources.clinic, { branch: MAIN, kind: "load" });
@@ -809,9 +807,9 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return [removed(c.source, axiom(c), c.target), ...this.annotations(c, branch).map((triple) => removed(...triple))];
   }
 
-  /** What the history calls a correspondence. */
-  title(c) {
-    return `${this.name(c.source)} = ${this.name(c.target)}${c.kind === "property" ? " (as properties)" : ""}`;
+  /** What a version calls a correspondence. */
+  title(c, version) {
+    return `${this.name(c.source, version)} = ${this.name(c.target, version)}${c.kind === "property" ? " (as properties)" : ""}`;
   }
 
   /** Whoever decides on a row of `candidateTable` has seen what a version says about the correspondence, and
@@ -822,19 +820,19 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     const rec = this.head(branch);
     const now = this.alignmentOf(rec.version).find((r) => keyOf(r) === keyOf(c)) ?? null;
     if (formatValue(now) === formatValue(c.held)) return;
-    throw new Error(`${branch} has changed ${this.title(c)} since the version on display: look at its head ${rec.version} and decide there`);
+    throw new Error(`${branch} has changed ${this.title(c, rec.version)} since the version on display: look at its head ${rec.version} and decide there`);
   }
 
   /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */
   accept(c, branch = MAIN, curator = "curator", confidence = 1) {
     this.decidable(c, branch);
-    return this.commit(branch, this.written({ ...c, confidence }, curator, branch), `Accept ${this.title(c)}`, { curator });
+    return this.commit(branch, this.written({ ...c, confidence }, curator, branch), `Accept ${this.title(c, this.branches.get(branch))}`, { curator });
   }
 
   /** Rejects a correspondence on `branch`: removes its axiom. */
   reject(c, branch = MAIN, curator = "curator") {
     this.decidable(c, branch);
-    return this.commit(branch, this.taken(c, branch), `Reject ${this.title(c)}`, { curator });
+    return this.commit(branch, this.taken(c, branch), `Reject ${this.title(c, this.branches.get(branch))}`, { curator });
   }
 
   // ------------------------------------------------------------ reasoning
@@ -1039,17 +1037,16 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
       const op = this.edge(branch, u, v, key) === null ? "add_parallel_edge" : "set_parallel_edge";
       return { op, u, v, key, weight: value.weight, attrs: value.attrs };
     });
-    const describe = (side) => kept(side).map((c) => this.describeConflict(c)).join("; ");
+    const describe = (side) => kept(side).map((c) => this.describeConflict(merge, c)).join("; ");
     if (kept("ours").length) this.commit(from, edits("ours", from), `Resolve: keep ${into}'s ${describe("ours")}`, { kind: "resolve" });
     if (kept("theirs").length) this.commit(into, edits("theirs", into), `Resolve: take ${from}'s ${describe("theirs")}`, { kind: "resolve" });
     return this.merge(into, from);
   }
 
-  describeConflict(c) {
-    if (Array.isArray(c.edge) && typeof c.key === "string") {
-      return `${this.name(c.edge[0])} ${curie(c.key, this.prefixes)} ${this.name(c.edge[1])}`;
-    }
-    return c.message;
+  /** The triple of a conflict that `merge` found, by the names of the two versions. */
+  describeConflict({ ours, theirs }, { edge: [u, v], key }) {
+    const [subject, object] = [u, v].map((id) => this.name(id, ours.version, theirs.version));
+    return `${subject} ${curie(key, this.prefixes)} ${object}`;
   }
 
   /** The commits `revert` undoes on the head of `branch`: those of its history and those that
@@ -1173,7 +1170,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
       // A row that is gone may name a node that is gone too.
       literals = [...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)];
     } catch {}
-    w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals: new Set(literals) });
+    w.feed.push({ version: rec.version, from: w.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals: new Set(literals) });
     this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
@@ -1295,17 +1292,47 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return [...shapes.values()].sort((a, b) => (a.shape < b.shape ? -1 : 1));
   }
 
-  /** A display name: the label of a class or a case, else the literal's text or the compact IRI. */
-  name(id) {
-    if (this.labels.has(id)) return this.labels.get(id);
+  /** What the page calls a term: the text of a literal, the name that a version gives a resource (of several
+   * versions, the first one that has any), or else its compact IRI. */
+  name(id, ...versions) {
     const lit = parseLiteral(id);
     if (lit) return lit.value;
+    for (const version of versions) {
+      const name = this.names(version).get(id);
+      if (name !== undefined) return name;
+    }
     return curie(id, this.prefixes);
   }
 
-  /** "Clinic" or "Registry" for an entity of a source ontology, else null. */
+  /** The names that a version gives its resources, by their IDs. Few commits touch a name. So a version takes
+   * the names of its parent, if they have been asked for, and only those anew that the commit concerns. */
+  names(version) {
+    const rec = this.record(version);
+    const parent = this.record(rec.parentVersion);
+    rec.names ??= parent?.names ? this.renamed(parent, rec) : this.readNames(rec.snapshot);
+    return rec.names;
+  }
+
+  renamed(parent, rec) {
+    const { edge_attr_changes: changes } = this.cg.diff(parent.snapshot, rec.snapshot);
+    const touched = [...new Set(changes.filter(([, , key]) => NAMED_BY.includes(key)).map(([id]) => id))];
+    if (!touched.length) return parent.names;
+    const names = new Map(parent.names);
+    for (const id of touched) names.delete(id);
+    for (const [id, name] of this.readNames(rec.snapshot, touched)) names.set(id, name);
+    return names;
+  }
+
+  /** Reads the names of all resources, or of some, from a snapshot. */
+  readNames(snapshot, ids = null) {
+    const properties = NAMED_BY.map((_, i) => `r[$p${i}] IS NOT NULL`);
+    const query = `MATCH (n)-[r]->(l) WHERE ${ids ? "id(n) IN $ids AND " : ""}(${properties.join(" OR ")}) RETURN id(n), ${properties.join(", ")}, id(l)`;
+    const { rows } = this.cg.query(snapshot, query, { ...Object.fromEntries(NAMED_BY.map((p, i) => [`p${i}`, p])), ...(ids && { ids }) });
+    return bestNames(rows.map(([id, ...rest]) => [id, NAMED_BY[rest.indexOf(true)], rest.at(-1)]));
+  }
+
+  /** "Clinic" or "Registry" for an entity of one of the two ontologies, by its namespace, else null. */
   ontologyName(iri) {
-    const which = this.ontologyOf.get(iri);
-    return which ? this.m.ontologies[which].short : null;
+    return Object.values(this.m.ontologies).find(({ namespace }) => iri.startsWith(namespace))?.short ?? null;
   }
 }

@@ -815,7 +815,7 @@ function broken(nth, action, after = ["commit", "sparql_update"]) {
     if (after.includes(op)) left = nth;
     return result;
   };
-  studio.cg = { call, query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }), content: (s) => cg.content(s), release: (...handles) => cg.release(...handles) };
+  studio.cg = { call, query: (snapshot, query, params = {}) => call("query", { snapshot, query, params }), content: (s) => cg.content(s), diff: (a, b) => cg.diff(a, b), release: (...handles) => cg.release(...handles) };
   try {
     return action();
   } finally {
@@ -1043,14 +1043,77 @@ check("the figures of the sources agree with independent counts", () => {
 });
 
 check("names: labels of both ontologies, case IDs and compact IRIs", () => {
-  const [a, b] = errata("tuberculosis").classes;
-  assert.equal(studio.name(a), "Tuberculosis");
-  assert.equal(studio.name(b), "TB");
-  assert.deepEqual([studio.ontologyName(a), studio.ontologyName(b)], ["Clinic", "Registry"]);
-  assert.equal(studio.name(`${m.prefixes.c}0001`), "C-0001");
-  assert.equal(studio.name(SUBCLASS), "rdfs:subClassOf");
-  assert.equal(studio.name(`${ATTR}x`), "attr:x");
+  const { version } = main();
+  assert.deepEqual([TB, REGISTRY_TB].map((id) => [studio.name(id, version), studio.ontologyName(id)]), [["Tuberculosis", "Clinic"], ["TB", "Registry"]]);
+  assert.equal(studio.name(`${m.prefixes.c}0001`, version), "C-0001");
+  for (const [id, name] of [[SUBCLASS, "rdfs:subClassOf"], [`${ATTR}x`, "attr:x"], ['"text"@en', "text"], ["_:b1", "_:b1"]]) {
+    assert.deepEqual([studio.name(id, version), studio.ontologyName(id)], [name, null]);
+  }
   assert.equal(cg.query(main().snapshot, TRIPLE_COUNT).rows[0][0], main().triples);
+});
+
+check("a version has names of its own", () => {
+  const own = new Studio(cg, bundle).run();
+  const start = own.head().version;
+  // The names that a version should have, from its content: the best property, English before no language
+  // before others, then the first text.
+  const properties = ["http://www.w3.org/2004/02/skos/core#prefLabel", "http://www.w3.org/2000/01/rdf-schema#label", "http://cases.example/ns#caseId"];
+  const expected = (version) => {
+    const offers = new Map();
+    for (const { u, v, key } of cg.content(own.record(version).snapshot).parallel) {
+      const lit = properties.includes(key) ? parseLiteral(v) : null;
+      if (lit?.value.trim()) offers.set(u, [...(offers.get(u) ?? []), [`${properties.indexOf(key)}${lit.language === null ? 1 : lit.language.startsWith("en") ? 0 : 2}${v}`, lit.value]]);
+    }
+    return [...offers].map(([id, names]) => [id, names.sort(([a], [b]) => (a < b ? -1 : 1))[0][1]]).sort(([a], [b]) => (a < b ? -1 : 1));
+  };
+  const change = (body) => own.update("sparql", "main", `PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX skos: <http://www.w3.org/2004/02/skos/core#>\n${body}`).version;
+  const called = (id) => own.name(id, own.head().version);
+  const rename = (id, name) => change(`DELETE { <${id}> rdfs:label ?name } INSERT { <${id}> rdfs:label ${name} } WHERE { <${id}> rdfs:label ?name }`);
+  assert.equal(own.names(start).size > 790, true);
+  const renamed = rename(TB, '"TB - updated"@en');
+  assert.deepEqual([start, renamed].map((v) => own.name(TB, v)), ["Tuberculosis", "TB - updated"]);
+  assert.equal(own.title({ source: TB, target: REGISTRY_TB }, renamed), "TB - updated = TB");
+  assert.equal(own.reject(own.alignmentOf(renamed).find((r) => r.source === TB)).message, "Reject TB - updated = TB");
+  // One name among several, and none.
+  change(`INSERT DATA { <${TB}> rdfs:label "Tuberkulose"@de, "Consumption" }`);
+  assert.equal(called(TB), "TB - updated");
+  change(`DELETE DATA { <${TB}> rdfs:label "TB - updated"@en }`);
+  assert.equal(called(TB), "Consumption");
+  change(`DELETE DATA { <${TB}> rdfs:label "Consumption" }`);
+  assert.equal(called(TB), "Tuberkulose");
+  change(`INSERT DATA { <${TB}> skos:prefLabel "Schwindsucht"@de, " " }`);
+  assert.equal(called(TB), "Schwindsucht");
+  change(`DELETE WHERE { <${TB}> skos:prefLabel ?name } ; DELETE WHERE { <${TB}> rdfs:label ?name }`);
+  assert.equal(called(TB), "clinic:Tuberculosis");
+  // A class without a label gets one, a case another ID, and a new resource is one of its ontology.
+  const [bare] = own.sourceStats("registry").unlabeled;
+  assert.match(called(bare), /^rd:/);
+  change(`INSERT DATA { <${bare}> rdfs:label "At last"@en . <${m.ontologies.clinic.namespace}New> rdfs:label "New"@en }`);
+  assert.deepEqual([called(bare), called(`${m.ontologies.clinic.namespace}New`), own.ontologyName(`${m.ontologies.clinic.namespace}New`)], ["At last", "New", "Clinic"]);
+  const bad = m.data_errors.find((e) => e.kind === "bad_case_id").focus;
+  const before = called(bad);
+  own.update("sparql", "main", own.backends().find((b) => b.id === "sparql").examples.find((e) => e.update && e.text.includes("caseId")).text);
+  assert.notEqual(called(bad), before);
+  assert.match(called(bad), /^C-\d{4}$/);
+  // Names that two branches have changed meet in a merge, and an undone change is undone in the names.
+  own.branch("alice");
+  own.update("sparql", "alice", `INSERT DATA { <${TB}> <http://www.w3.org/2000/01/rdf-schema#label> "White plague"@en }`);
+  change(`INSERT DATA { <urn:other> rdfs:label "Other"@en }`);
+  own.merge("main", "alice");
+  assert.deepEqual([called(TB), called("urn:other")], ["White plague", "Other"]);
+  own.undo(own.head("alice").version);
+  assert.deepEqual([called(TB), called("urn:other")], ["clinic:Tuberculosis", "Other"]);
+  // Most versions share the names of their parents, in every one they are what its content says, and the way
+  // to a version does not matter.
+  const fresh = new Map(own.order.map((v) => [v, own.readNames(own.record(v).snapshot)]));
+  for (const version of own.order) {
+    assert.deepEqual([...own.names(version)].sort(([a], [b]) => (a < b ? -1 : 1)), expected(version), version);
+    assert.deepEqual(new Map(own.names(version)), fresh.get(version));
+  }
+  const quiet = own.accept(own.candidates[0], "main", "carol");
+  assert.equal(own.names(quiet.version), own.names(quiet.parentVersion));
+  // What the sources view shows is the ontology as it was read.
+  assert.equal(own.sourceStats("clinic").vocab.labels.get(TB), "Tuberculosis");
 });
 
 console.log(`${checks} ontology studio checks passed`);
