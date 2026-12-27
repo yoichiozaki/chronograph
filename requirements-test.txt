@@ -25,7 +25,7 @@ tzdata==2026.6; python_version == "3.13"
 # one pin serves every interpreter; pyparsing is pinned below its newest release (3.3.4), which
 # is within the 7-day cooldown.
 rdflib==7.6.0
-pyparsing==3.3.3
+pyparsing==3.3.4
 # owlrl is the independent OWL 2 RL and RDFS oracle of tests/python/test_ontology.py (published
 # 2026-07-08, outside the cooldown; it needs rdflib >= 7.6.0, pinned above). It is pure Python, so
 # one pin serves every interpreter, free-threaded ones included; pyshacl depends on it too.
