@@ -2419,7 +2419,8 @@ MUTATIONS = [
     Mutation(
         "a writer that was called off while it waited for a lock goes on when it has it",
         REPO,
-        "                    // Called off while it was waiting: then nothing begins.\n                    cancel::check();\n",
+        "                    // Called off while it was waiting: then nothing begins.\n"
+        "                    cancel::check();\n",
         "",
         "repo::gc::tests::a_wait_for_a_lock_ends_with_the_token",
         target="lib",
