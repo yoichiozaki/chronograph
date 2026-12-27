@@ -46,6 +46,7 @@ from chronograph._native import (
     _ontology_repair,
     _ontology_rules,
     _Reasoner,
+    _watched,
 )
 from chronograph._types import DatalogStats
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
@@ -132,7 +133,7 @@ def _entailments(
 ) -> Entailments:
     triples, classes, inconsistencies = raw
     return Entailments(
-        tuple(Triple(*t) for t in triples),
+        tuple(Triple(*t) for t in _watched(triples)),
         tuple(classes),
         tuple(Inconsistency(rule, tuple(terms)) for rule, terms in inconsistencies),
     )
@@ -234,11 +235,11 @@ class Reasoner:
     def triples(self) -> list[Triple]:
         """Every entailed RDF triple, asserted ones included, sorted. Generalized triples the
         rules use internally (literal subjects, non-IRI predicates) are not reported."""
-        return [Triple(*t) for t in self._native.triples()]
+        return [Triple(*t) for t in _watched(self._native.triples())]
 
     def inferred(self) -> list[Triple]:
         """The entailed RDF triples that no graph it reads asserts, sorted."""
-        return [Triple(*t) for t in self._native.inferred()]
+        return [Triple(*t) for t in _watched(self._native.inferred())]
 
     def contains(self, triple: tuple[str, str, str] | Triple) -> bool:
         """Whether the RDF triple ``(subject, predicate, object)`` (node IDs) is entailed. Also

@@ -72,4 +72,4 @@ def query(snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] 
         cg.query(s, "MATCH (a)-[e]->(b) WHERE weight(e) < $w RETURN a, b", {"w": 5})
     """
     columns, rows = _query(snapshot, text, params)
-    return QueryResult(tuple(columns), tuple(tuple(row) for row in rows))
+    return QueryResult(tuple(columns), tuple(rows))

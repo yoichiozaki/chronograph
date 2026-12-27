@@ -404,6 +404,14 @@ class Import(ArrowCase):
         attrs = {(u, v): a for u, v, _, a in s.edges(data=True)}
         return [attrs[ends].get("x", "not set") for ends in zip(ENDS["source"], ENDS["target"], strict=True)]
 
+    def test_an_import_that_cannot_run_reads_nothing(self) -> None:
+        """A stream can be read once."""
+        edges = pa.table({"source": ["a", "b"], "target": ["b", "c"]}).to_reader(max_chunksize=1)
+        nodes = pa.table({"id": ["a", "b", "c"]}).to_reader(max_chunksize=1)
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+            cg.from_arrow(edges, nodes)
+        self.assertEqual((edges.read_all().num_rows, nodes.read_all().num_rows), (2, 3))
+
     def test_types_and_the_values_they_give(self) -> None:
         none = "not set"
         cases: list[tuple[Any, list[Any], list[Any]]] = [

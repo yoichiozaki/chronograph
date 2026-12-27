@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from chronograph._native import Graph, _execute
 from chronograph._query import QueryResult
-from chronograph._types import AttrInput, AttrValue  # noqa: F401  AttrValue: a field that ExecuteResult inherits
+from chronograph._types import AttrInput, AttrValue
 
 __all__ = ["ExecuteResult", "UpdateCounters", "execute"]
 
@@ -55,5 +55,9 @@ def execute(graph: Graph, text: str, params: Mapping[str, AttrInput | None] | No
 
         cg.execute(g, "MATCH (a {name: $n}) CREATE (a)-[:KNOWS {weight: 2}]->(:Person {name: 'Bo'})", {"n": "Al"})
     """
-    columns, rows, counters = _execute(graph, text, params)
-    return ExecuteResult(tuple(columns), tuple(tuple(row) for row in rows), UpdateCounters(**counters))
+    return _execute(graph, text, params, _result)
+
+
+def _result(columns: list[str], rows: list[tuple[AttrValue | None, ...]], counters: dict[str, int]) -> ExecuteResult:
+    """The result of a statement. It is made before the graph changes: Ctrl+C in here leaves that as it was."""
+    return ExecuteResult(tuple(columns), tuple(rows), UpdateCounters(**counters))

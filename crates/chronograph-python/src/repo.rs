@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::Remote;
-use core::cancel::shield;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
-use crate::cancel::{self, Compute, list};
-use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, rule, to_py_err, type_name};
+use crate::cancel::{self, Compute, list, program};
+use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, rule, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse::<core::CommitId>().py()
@@ -235,18 +234,6 @@ impl PyRepository {
     }
 }
 
-/// Failure of an update function: chronograph's own or the Python function's exception.
-enum UpdateFailure {
-    Core(core::Error),
-    Python(PyErr),
-}
-
-impl From<core::Error> for UpdateFailure {
-    fn from(e: core::Error) -> Self {
-        UpdateFailure::Core(e)
-    }
-}
-
 #[pymethods]
 impl PyRepository {
     #[new]
@@ -436,24 +423,20 @@ impl PyRepository {
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let edit = |tip: Option<&core::Snapshot>| {
-            Python::attach(|py| {
+            program(|py| {
                 let arg = tip.map(|t| PySnapshot { inner: t.clone() });
-                let out = edit.bind(py).call1((arg,)).map_err(UpdateFailure::Python)?;
+                let out = edit.bind(py).call1((arg,))?;
                 match out.cast::<PySnapshot>() {
                     Ok(snap) => Ok(snap.get().inner.clone()),
-                    Err(_) => Err(UpdateFailure::Python(PyTypeError::new_err(format!(
+                    Err(_) => Err(PyTypeError::new_err(format!(
                         "the update function must return a Snapshot, not {}",
                         type_name(&out)
-                    )))),
+                    ))),
                 }
             })
         };
-        let result = py.compute(|| repo.update(name, |tip| shield(|| edit(tip))))?;
-        match result {
-            Ok(inner) => Ok(PySnapshot { inner }),
-            Err(UpdateFailure::Core(e)) => Err(to_py_err(e)),
-            Err(UpdateFailure::Python(e)) => Err(e),
-        }
+        let inner = py.compute(|| repo.update(name, edit))??;
+        Ok(PySnapshot { inner })
     }
 
     /// A context manager for one change of ref ``name``: entering returns a Graph branched
@@ -628,7 +611,7 @@ impl PyRepository {
                     type_name(ids)
                 )));
             }
-            for id in ids.try_iter()? {
+            for id in cancel::items(ids)? {
                 keep.push(parse_id(&id?.extract::<String>()?)?);
             }
         }
@@ -1057,20 +1040,19 @@ impl PyTransaction {
                 {
                     return Ok(None);
                 }
-                let next = match workspace.head() {
-                    Some(head) => head,
-                    None => match timestamp {
-                        Some(t) => workspace.commit_at(message, t)?,
-                        None => workspace.commit(message),
-                    },
-                };
-                match &base {
-                    Some(b) if b.version_id() == next.version_id() => Ok(Some(next)),
+                let publish = |next: &core::Snapshot| match &base {
+                    Some(b) if b.version_id() == next.version_id() => Ok(next.clone()),
                     base => {
                         let base = base.as_ref().map(core::Snapshot::commit_id);
-                        repo.publish_with(name, &next, base, nodes).map(Some)
+                        repo.publish_with(name, next, base, nodes)
                     }
-                }
+                };
+                // If it is not published, the graph of the block has not been committed either.
+                let published = match workspace.head() {
+                    Some(head) => publish(&head)?,
+                    None => workspace.commit_if(message, timestamp, publish)?,
+                };
+                Ok(Some(published))
             })
             .py()
         };

@@ -24,6 +24,7 @@ from chronograph._native import (
     _arrow_tables,
     _ArrowColumn,
     _draft,
+    _watched,
 )
 from chronograph._types import ArrowStream
 
@@ -440,7 +441,7 @@ class _Table:
         size = _interop._CHUNK
         first = rows = 0
         parts: list[tuple[int, list[_ArrowColumn | None]]] = []
-        for batch in self.reader:
+        for batch in _watched(self.reader):
             start = 0
             while start < batch.num_rows:
                 part = batch.slice(start, size - rows)

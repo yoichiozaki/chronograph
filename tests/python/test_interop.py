@@ -269,6 +269,37 @@ class NetworkX(unittest.TestCase):
             g.add_edge(u, v, weight=rng.randint(0, 20))
         return g
 
+    def test_conversions_can_be_stopped_in_the_middle(self) -> None:
+        """Their loops are written in Python, but whoever calls them calls the library."""
+        graph = nx.path_graph(20_000)
+        token = cg.CancellationToken()
+        read = 0
+
+        def name(node: int) -> str:
+            nonlocal read
+            read += 1
+            if read == 100:
+                token.cancel()
+            return str(node)
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            cg.from_networkx(graph, node_id=name)
+        self.assertLess(read, 5_000)
+        snapshot = cg.from_networkx(graph, node_id=str)
+        token = cg.CancellationToken()
+
+        class Late(nx.Graph):  # type: ignore[misc, type-arg, unused-ignore]
+            def add_nodes_from(self, nodes: Any, **attributes: Any) -> None:
+                token.cancel()
+                super().add_nodes_from(nodes, **attributes)
+
+        with (
+            mock.patch.object(nx, "Graph", Late),
+            self.assertRaises(cg.ComputationCancelledError),
+            cg.cancellation(token),
+        ):
+            cg.to_networkx(snapshot)
+
     def test_round_trip(self) -> None:
         def canonical(graph: Any) -> set[tuple[str, str, int]]:
             edges = set()

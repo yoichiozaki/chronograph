@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
-from chronograph._native import Graph, Snapshot, _draft
+from chronograph._native import Graph, Snapshot, _draft, _watched
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
@@ -262,13 +262,13 @@ def from_edges(
                 attributes.clear()
         staged.clear()
 
-    for node in nodes:
+    for node in _watched(nodes):
         if not isinstance(node, str):
             raise TypeError(f"node id must be a str, not {type(node).__name__}")
         note(_exact_id(node))
         if len(new_nodes) >= size:
             flush()
-    for edge in edges:
+    for edge in _watched(edges):
         attrs: Any = None
         if len(edge) == 2:
             u, v = edge
@@ -331,7 +331,7 @@ def from_networkx(
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
-    for node in graph.nodes:
+    for node in _watched(graph.nodes):
         cid = convert(node)
         if not isinstance(cid, str):
             raise TypeError(f"node id must be a str, not {type(cid).__name__} (pass node_id=str to convert)")
@@ -345,7 +345,11 @@ def from_networkx(
     if graph.is_multigraph():
         if attributes:
             snapshot_graph.set_node_attributes(
-                {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
+                {
+                    ids[node]: values
+                    for node, data in _watched(graph.nodes(data=True))
+                    if (values := _imported_attrs(data, None))
+                }
             )
 
         def parallel() -> Iterator[tuple[Any, Any, str, Any, dict[str, Any] | None]]:
@@ -361,7 +365,7 @@ def from_networkx(
         return snapshot_graph.commit(message)
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
-        for u, v, data in graph.edges(data=True):
+        for u, v, data in _watched(graph.edges(data=True)):
             w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             yield (ids[u], ids[v], w)
 
@@ -369,12 +373,12 @@ def from_networkx(
         snapshot_graph.add_edges(chunk)
     if attributes:
         node_attrs = {}
-        for node, data in graph.nodes(data=True):
+        for node, data in _watched(graph.nodes(data=True)):
             if values := _imported_attrs(data, None):
                 node_attrs[ids[node]] = values
         snapshot_graph.set_node_attributes(node_attrs)
         edge_attrs = {}
-        for u, v, data in graph.edges(data=True):
+        for u, v, data in _watched(graph.edges(data=True)):
             if values := _imported_attrs(data, weight):
                 edge_attrs[(ids[u], ids[v])] = values
         snapshot_graph.set_edge_attributes(edge_attrs)
@@ -396,11 +400,11 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
         raise ImportError("to_networkx requires networkx (pip install networkx)") from exc
     if snapshot.multigraph:
         multi: nx.MultiGraph[str] = nx.MultiDiGraph() if snapshot.directed else nx.MultiGraph()
-        multi.add_nodes_from(snapshot.nodes(data=True))
+        multi.add_nodes_from(_watched(snapshot.nodes(data=True)))
         # (u, v, key, data) records: attribute names such as "key" or "self" must not become
         # keyword arguments of add_edge.
         records: list[tuple[str, str, str, dict[str, Any]]] = []
-        for u, v, key, w, attrs in snapshot.parallel_edges(data=True):
+        for u, v, key, w, attrs in _watched(snapshot.parallel_edges(data=True)):
             values: dict[str, Any] = dict(attrs)
             if weight is not None:
                 if weight in values:
@@ -410,19 +414,19 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
                     )
                 values[weight] = w
             records.append((u, v, key, values))
-        multi.add_edges_from(records)
+        multi.add_edges_from(_watched(records))
         return multi
     out: nx.Graph[str] = nx.DiGraph() if snapshot.directed else nx.Graph()
     if not snapshot.has_attributes:
-        out.add_nodes_from(snapshot.nodes())
+        out.add_nodes_from(_watched(snapshot.nodes()))
         if weight is None:
-            out.add_edges_from((u, v) for u, v, _ in snapshot.edges())
+            out.add_edges_from((u, v) for u, v, _ in _watched(snapshot.edges()))
         else:
-            out.add_weighted_edges_from(snapshot.edges(), weight=weight)
+            out.add_weighted_edges_from(_watched(snapshot.edges()), weight=weight)
         return out
-    out.add_nodes_from(snapshot.nodes(data=True))
+    out.add_nodes_from(_watched(snapshot.nodes(data=True)))
     edges: list[tuple[str, str, dict[str, Any]]] = []
-    for u, v, w, attrs in snapshot.edges(data=True):
+    for u, v, w, attrs in _watched(snapshot.edges(data=True)):
         data: dict[str, Any] = dict(attrs)
         if weight is not None:
             if weight in data:
@@ -432,7 +436,7 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
                 )
             data[weight] = w
         edges.append((u, v, data))
-    out.add_edges_from(edges)
+    out.add_edges_from(_watched(edges))
     return out
 
 

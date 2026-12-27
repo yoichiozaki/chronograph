@@ -127,6 +127,7 @@ __all__ = [
     "_sparql_update",
     "_standing_query",
     "_static_triangles",
+    "_watched",
     "adamic_adar_index",
     "adjacency_spectrum",
     "algebraic_connectivity",
@@ -534,6 +535,7 @@ SNAPSHOT_FORMAT_VERSION: int
 Attrs = dict[str, AttrValue]
 AttrEvent = tuple[str, AttrValue | None, AttrValue | None]
 _D = TypeVar("_D")
+_T = TypeVar("_T")
 
 @final
 class Graph:
@@ -1310,8 +1312,12 @@ def _query(
     snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
 def _execute(
-    graph: Graph, text: str, params: Mapping[str, AttrInput | None] | None = None
-) -> tuple[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]]: ...
+    graph: Graph,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None,
+    result: Callable[[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]], _T],
+) -> _T: ...
+def _watched(items: Iterable[_T]) -> Iterator[_T]: ...
 
 # Arrow tables (wrapped by chronograph.from_arrow and chronograph.to_arrow).
 
@@ -1706,7 +1712,7 @@ def astar_path(
     snapshot: Snapshot,
     source: str,
     target: str,
-    heuristic: Callable[[str, str], int] | None = None,
+    heuristic: Callable[[str, str], SupportsIndex] | None = None,
     *,
     weighted: bool = True,
 ) -> Path | None: ...
@@ -1714,7 +1720,7 @@ def astar_path_length(
     snapshot: Snapshot,
     source: str,
     target: str,
-    heuristic: Callable[[str, str], int] | None = None,
+    heuristic: Callable[[str, str], SupportsIndex] | None = None,
     *,
     weighted: bool = True,
 ) -> int | None: ...

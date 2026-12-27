@@ -62,6 +62,7 @@ from chronograph._native import (
     _rdf_to_terms,
     _rdf_triple,
     _rdf_xsd,
+    _watched,
 )
 
 __all__ = [
@@ -249,7 +250,7 @@ def parse_dataset(source: Source, format: Format | str | None = None, *, base: s
     leaving out the numbers of labels that occur anywhere in the document), and annotations stay
     reifying triples. Errors as for :func:`parse`."""
     data, fmt = _read(source, format)
-    return [Quad(*q) for q in _rdf_parse_quads(data, fmt, base)]
+    return [Quad(*q) for q in _watched(_rdf_parse_quads(data, fmt, base))]
 
 
 def load_into(
@@ -376,7 +377,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
         raise ImportError("to_rdflib requires rdflib (pip install rdflib)") from exc
     plain, quads = _rdf_to_terms(snapshot)
     terms: list[rdflib.URIRef | rdflib.BNode | rdflib.Literal] = []
-    for kind, text, language, datatype in plain:
+    for kind, text, language, datatype in _watched(plain):
         if kind == "literal":
             literal = rdflib.Literal(text, lang=language, datatype=datatype, normalize=False)
             if str(literal) != text:
@@ -386,7 +387,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
             terms.append(literal)
         else:
             terms.append(rdflib.URIRef(text) if kind == "iri" else rdflib.BNode(text))
-    names = sorted({name for _, _, _, name in quads if name is not None})
+    names = sorted({name for _, _, _, name in _watched(quads) if name is not None})
     if names and not dataset:
         raise InvalidValueError(f"the snapshot has named graphs, such as {terms[names[0]]!r}: pass dataset=True")
     graph = rdflib.Dataset() if dataset else rdflib.Graph()
@@ -398,7 +399,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
                 f"rdflib cannot hold the named graph {default.identifier!r}: that is what it calls the default graph"
             )
         graphs = {None: default, **{name: graph.graph(terms[name]) for name in names}}
-    graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in quads)
+    graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in _watched(quads))
     return graph
 
 
@@ -426,7 +427,7 @@ def quads(snapshot: Snapshot) -> list[Quad]:
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph, and
     :class:`~chronograph.InvalidValueError` if one of its parallel edges is no triple. Weights,
     attributes and nodes without triples, which only :func:`serialize` refuses, do not matter."""
-    return [Quad(*q) for q in _rdf_quads(snapshot)]
+    return [Quad(*q) for q in _watched(_rdf_quads(snapshot))]
 
 
 def triples(snapshot: Snapshot, graph: str | None = None) -> list[Triple]:
@@ -434,7 +435,7 @@ def triples(snapshot: Snapshot, graph: str | None = None) -> list[Triple]:
     like :func:`quads`. :class:`~chronograph.InvalidValueError` for a ``graph`` that cannot name
     one (it must be an IRI or a blank node), and if a parallel edge of that graph is no triple."""
     _check_graph(graph)
-    return [Triple(s, p, o) for s, p, o, _ in _rdf_quads(snapshot, [graph])]
+    return [Triple(s, p, o) for s, p, o, _ in _watched(_rdf_quads(snapshot, [graph]))]
 
 
 def graphs(snapshot: Snapshot) -> list[str]:

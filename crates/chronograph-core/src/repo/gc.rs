@@ -21,8 +21,8 @@
 //! move is therefore atomic, and possible whatever volume the directory is on. At every moment,
 //! and so after a crash too, every commit outside the trash has its whole history inside or outside
 //! of it: commits are stored after those they link to, and every move is durable before the first
-//! object is deleted. What an interrupted collection leaves in the trash is sorted out by the next
-//! one.
+//! object is deleted. The trash is deleted from the newest commit to the oldest, so what is left when
+//! that is stopped has its whole history, too, and the next collection sorts it out.
 //!
 //! The temporary file of a writer that crashed would keep the collection waiting, so one that has
 //! not changed for the lock timeout is deleted. If its writer is alive after all, it cannot rename
@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{
     CommitId, LockFile, Repository, cyclic, entries_in, io_error, links_in, oldest_first,
-    parent_dir, retrying, sync_dir,
+    parent_dir, read_header, retrying, sync_dir,
 };
 use crate::error::Result;
 
@@ -335,10 +335,8 @@ impl Repository {
             }
         }
         // What is needed is stored outside the trash by now.
-        let mut trash: Vec<CommitId> = kept.trash.into_iter().collect();
-        trash.sort_unstable();
         let mut dirs = BTreeSet::new();
-        for id in trash {
+        for id in self.newest_first(&kept.trash) {
             step("gc: delete");
             let path = self.trash_path(id);
             match retrying(&path, || fs::remove_file(&path)) {
@@ -346,6 +344,8 @@ impl Repository {
                     observe(false, &path);
                     dirs.insert(parent_dir(&path).to_path_buf());
                     if !self.object_path(id).is_file() {
+                        // At once, because this can be stopped before it gets to the next one.
+                        self.loaded().remove(&id);
                         report.freed_bytes += found[&id].1;
                         report.removed.push(id);
                     }
@@ -356,11 +356,23 @@ impl Repository {
         }
         // Directories that are empty now stay: a writer may be about to use one.
         dirs.iter().try_for_each(|dir| sync_dir(dir))?;
-        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        for id in &report.removed {
-            loaded.remove(id);
-        }
+        report.removed.sort_unstable();
         Ok(report)
+    }
+
+    /// The commits of `trash`, each before those it links to. So whatever stops a collection that
+    /// deletes them in this order, the ones that are left have their whole histories.
+    fn newest_first(&self, trash: &HashSet<CommitId>) -> Vec<CommitId> {
+        let links = |id| {
+            // (What a damaged object links to does not matter: it is deleted all the same.)
+            let links = || links_in(id, &read_header(&self.trash_path(id)).ok()?).ok();
+            Ok(trash.contains(&id).then(|| links().unwrap_or_default()))
+        };
+        let mut ids: Vec<CommitId> = trash.iter().copied().collect();
+        ids.sort_unstable();
+        let mut order = oldest_first(&ids, links, cyclic).unwrap_or(ids);
+        order.reverse();
+        order
     }
 
     /// The times and sizes of the objects whose files are where `place` says: in the trash
@@ -478,7 +490,7 @@ mod tests {
     use super::super::encode_object;
     use super::super::tests::{Event, TempDir, interleaved, traced};
     use super::*;
-    use crate::cancel::run_until;
+    use crate::cancel::{self, CancelToken, run_until};
     use crate::error::Error;
     use crate::graph::{Graph, Snapshot};
 
@@ -1255,6 +1267,73 @@ mod tests {
             }
             assert!(stopped > 9, "{name}: {stopped}");
         }
+    }
+
+    /// Somebody else holds the lock of a ref. Whoever waits for it can be called off, also when the
+    /// lock is free by the time that they notice.
+    #[test]
+    fn a_wait_for_a_lock_ends_with_the_token() {
+        let mut scene = Scene::new("gc-waits");
+        let repo = open(&scene.repository()).with_lock_timeout(Duration::from_secs(120));
+        repo.update_ref("main", None, repo.get_ref("main").unwrap())
+            .unwrap();
+        let lock = repo.path().join("refs").join("joined.lock");
+        fs::write(&lock, "somebody else").unwrap();
+        let begun = Instant::now();
+        let operations: [&dyn Fn() -> Result<()>; 2] =
+            [&|| repo.pull(&scene.other, "joined").map(drop), &|| {
+                repo.copy_refs_from(&scene.other)
+            }];
+        for run in operations {
+            let token = CancelToken::with_timeout(Duration::from_millis(100));
+            let stopped = cancel::run(&token, run);
+            assert_eq!(stopped, Err(Error::Cancelled { timed_out: true }));
+            assert_eq!(repo.get_ref("joined").unwrap(), None);
+        }
+        assert!(begun.elapsed() < Duration::from_secs(100));
+        let id = scene.old.commit_id();
+        for _ in 0..20 {
+            let token = CancelToken::new();
+            let stopped = std::thread::scope(|s| {
+                let wait =
+                    s.spawn(|| cancel::run(&token, || repo.update_ref("joined", Some(id), None)));
+                std::thread::sleep(Duration::from_millis(10));
+                token.cancel();
+                fs::remove_file(&lock).unwrap();
+                wait.join().unwrap()
+            });
+            assert_eq!(stopped, Err(Error::Cancelled { timed_out: false }));
+            assert_eq!(repo.get_ref("joined").unwrap(), None);
+            assert!(!lock.exists());
+            fs::write(&lock, "somebody else").unwrap();
+        }
+    }
+
+    /// A handle does not load any more what its collection has deleted, however far that came.
+    #[test]
+    fn a_cancelled_collection_forgets_what_it_has_deleted() {
+        let mut scene = Scene::new("gc-forgets");
+        let (mut at, mut partly) = (0, 0);
+        loop {
+            let repo = scene.repository();
+            let stored = repo.stored(Repository::object_path).unwrap();
+            for &id in stored.keys() {
+                repo.load(id).unwrap();
+            }
+            let done = run_until(at, || collect(&repo, Duration::ZERO)).is_some();
+            let gone = stored.keys().filter(|id| !repo.contains(**id)).count();
+            for &id in stored.keys() {
+                let loads = repo.load(id).is_ok();
+                assert_eq!(loads, repo.contains(id), "stopped at poll {at}: {id}");
+            }
+            if done {
+                assert!(gone > 1, "{gone}");
+                break;
+            }
+            partly += usize::from(gone > 0);
+            at += 1;
+        }
+        assert!(partly > 0);
     }
 
     /// The same for a repository that the operation itself creates: it can be opened, and another

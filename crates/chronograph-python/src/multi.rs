@@ -32,7 +32,7 @@ pub(crate) type Item = (
 );
 
 /// Reads an item of `add_parallel_edges`.
-pub(crate) fn item(obj: &Bound<'_, PyAny>) -> PyResult<Item> {
+pub(crate) fn item(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Item> {
     let n = check_arities(
         obj,
         4..=5,
@@ -48,7 +48,7 @@ pub(crate) fn item(obj: &Bound<'_, PyAny>) -> PyResult<Item> {
     let attrs = if n == 5 {
         let attrs = obj.get_item(4)?;
         (!attrs.is_none())
-            .then(|| extract_attrs(&attrs))
+            .then(|| extract_attrs(&attrs, objects))
             .transpose()?
     } else {
         None

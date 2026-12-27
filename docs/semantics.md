@@ -1127,10 +1127,10 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   diverged (`NotFastForwardError` naming it), or a name that cannot be created beside the refs
   that are there, leaves **every** ref where it was; only commits were added. The moves are
   atomic one by one but not together: if another writer moves a ref between the check and the
-  moves, or the process stops, some refs may have moved and others not. Each of them holds a
-  whole history all the same: look at `refs()`, resolve what diverged and clone again, which
-  continues where it stopped. To switch between complete copies, clone into a fresh directory and
-  switch directories.
+  moves, or the copy is cancelled or its process ends, some refs may have moved and others not. Each
+  of them holds a whole history all the same: look at `refs()`, resolve what diverged and clone
+  again, which continues where it stopped. To switch between complete copies, clone into a fresh
+  directory and switch directories.
 - Durability: objects and refs are written to a temporary file, synced and renamed into place.
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
@@ -1495,12 +1495,18 @@ an [extension](extension.md), call `cancel::poll`.
   one after the other stops between two of them; a block in Python does not refuse them. Statements
   compute what they change, so they can be stopped, and are undone then as after an error:
   `execute`, SPARQL updates, `load_into` and `append_into` of RDF, `ontology.integrate` and
-  `apply_diff`. Functions that build a new version, such as `from_edges`, can be stopped at any time.
+  `apply_diff`. In Python, the rows of `execute` become objects before the workspace changes, so that
+  a Ctrl+C while they are made leaves it as it was, too. Functions that build a new version, such as
+  `from_edges`, can be stopped at any time. An iterator that they were reading has lost what they had
+  read by then, and nothing more.
 - **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
-  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. A
-  transfer that was stopped leaves commits that no ref reaches, like one whose connection broke, and
-  the next one goes on from there. A `push` that was waiting for the answer to its last request
-  cannot know whether the server moved the ref: ask the remote.
+  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. One that
+  was waiting for a lock when it was cancelled changes nothing, also if the lock is free by the time
+  that it notices. A transfer that was stopped leaves commits that no ref reaches, like one whose
+  connection broke, and the next one goes on from there; a clone may have moved some refs and others
+  not. A garbage collection has deleted some of the commits, the newest first, and the next one
+  deletes the rest. A `push` that was waiting for the answer to its last request cannot know whether the
+  server moved the ref: ask the remote.
 - **How soon.** The loops of the library look at the token several times per millisecond, and a call
   in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
   on top: allocating much memory, releasing the Python objects of an unfinished result, and one call

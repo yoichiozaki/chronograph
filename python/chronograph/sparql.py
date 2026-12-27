@@ -35,6 +35,7 @@ from chronograph._native import (
     _sparql_query,
     _sparql_solutions,
     _sparql_update,
+    _watched,
 )
 from chronograph._query import _index
 
@@ -139,7 +140,8 @@ class Triples:
         if not isinstance(format, str):
             raise TypeError(f"format must be a str, not {type(format).__name__}")
         if format.lower() in ("ntriples", "nt", "n-triples", "application/n-triples"):
-            return "".join(f"{_nt(t.subject)} <{t.predicate}> {_nt(t.object)} .\n" for t in self.triples)
+            triples = _watched(self.triples)
+            return "".join(f"{_nt(t.subject)} <{t.predicate}> {_nt(t.object)} .\n" for t in triples)
         return rdf.serialize(self.to_snapshot(), format, prefixes=prefixes)
 
 
@@ -215,7 +217,7 @@ def query(
         return Solutions(tuple(a), tuple(b))
     if kind == "ask":
         return bool(a)
-    return Triples(tuple(rdf.Triple(*t) for t in a))
+    return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
 
 
 def to_json(result: Solutions | bool) -> str:

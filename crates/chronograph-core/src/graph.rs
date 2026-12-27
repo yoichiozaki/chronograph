@@ -360,7 +360,7 @@ type EdgeAttrKey = ((Handle, Handle), Arc<str>);
 type AttrSpan = (Option<Value>, Option<Value>);
 
 /// Normalized pending changes: first `before`, last `after` per key.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pending {
     nodes: HashMap<Handle, (bool, bool)>,
     edges: HashMap<(Handle, Handle), (Option<u64>, Option<u64>)>,
@@ -672,6 +672,7 @@ impl Drop for Transaction<'_> {
 }
 
 /// What the next commit records as the version it merged.
+#[derive(Clone)]
 pub(crate) struct Merging {
     pub(crate) version: Arc<VersionMeta>,
     /// See [`VersionMeta::explained`].
@@ -2104,6 +2105,34 @@ impl Graph {
             )));
         }
         Ok(self.seal(message, timestamp, after))
+    }
+
+    /// [`Graph::commit`], or [`Graph::commit_at`], if `then` succeeds with the version. If it fails or
+    /// does not return, the workspace is as it was before. (Hidden: for the transactions of the Python
+    /// binding, which publish the version.)
+    #[doc(hidden)]
+    pub fn commit_if<T, E: From<Error>>(
+        &mut self,
+        message: &str,
+        timestamp: Option<i64>,
+        then: impl FnOnce(&Snapshot) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mut committed = Graph {
+            lineage: self.lineage.clone(),
+            parent: self.parent.clone(),
+            state: self.state.clone(),
+            pending: self.pending.clone(),
+            dirty: self.dirty,
+            storage: self.storage,
+            unlocked: self.unlocked,
+            merging: self.merging.clone(),
+            claims: None,
+            stoppable: self.stoppable,
+        };
+        let version = committed.commit_again(message, timestamp, None)?;
+        let out = then(&version)?;
+        *self = committed;
+        Ok(out)
     }
 
     fn seal(&mut self, message: &str, timestamp: Option<i64>, after: Option<u64>) -> Snapshot {

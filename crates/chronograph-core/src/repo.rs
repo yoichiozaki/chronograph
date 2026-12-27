@@ -1093,7 +1093,10 @@ impl LockFile {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Some(LockFile(path)));
+                    let lock = LockFile(path);
+                    // Called off while it was waiting: then nothing begins.
+                    cancel::check();
+                    return Ok(Some(lock));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
                     if start.elapsed() >= timeout {
@@ -2545,8 +2548,9 @@ impl Repository {
     /// All commits are copied first and every move is checked before the first one is made, so
     /// a ref that diverged here (`NotFastForward`), or one that cannot be created beside the
     /// refs that exist, leaves every ref where it was. The moves themselves are atomic one by
-    /// one, not together: if another writer gets in between, or the process stops, some refs may
-    /// have moved. Every ref then still holds a whole history, and calling this again continues.
+    /// one, not together: if another writer gets in between, or the copy is cancelled or its
+    /// process ends, some refs may have moved. Every ref then still holds a whole history, and
+    /// calling this again continues.
     pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
         let refs = remote.remote_refs()?;
         for &(_, id) in &refs {
@@ -2565,8 +2569,6 @@ impl Repository {
             }
         }
         check_new_refs(&new)?;
-        // Once the refs begin to move, they all do.
-        let _finish = Aside::new();
         for (name, id) in &refs {
             copying(remote, self, *id, true, || {
                 Repository::fast_forward(self, name, *id)

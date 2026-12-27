@@ -301,11 +301,24 @@ pub fn execute(
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<ExecuteResult> {
+    execute_after(graph, text, params, Ok)
+}
+
+/// [`execute`], which changes the workspace only after `prepare` has made of the result what the caller
+/// wants. If that fails or does not return, the workspace is unchanged. (Hidden: for the Python
+/// binding, where making the objects of the rows can take long and can be interrupted.)
+#[doc(hidden)]
+pub fn execute_after<T, E: From<Error>>(
+    graph: &mut Graph,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    prepare: impl FnOnce(ExecuteResult) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     check_params(params)?;
     let parsed = syntax::parse(text, false)?;
     let mut program = exec::plan(&parsed, params)?;
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
-        return Err(Error::RequiresSimpleGraph);
+        return Err(Error::RequiresSimpleGraph.into());
     }
     let kinds = program.kinds();
     let mut store = store::Store::new(graph, &kinds, program.traverses_all());
@@ -326,10 +339,11 @@ pub fn execute(
             .map(|values| values.iter().map(|v| cx.to_value(v)).collect())
             .collect()
     };
-    store.apply(graph)?;
-    Ok(ExecuteResult {
+    let result = prepare(ExecuteResult {
         columns: std::mem::take(&mut program.columns),
         rows,
         counters: store.counters,
-    })
+    })?;
+    store.apply(graph)?;
+    Ok(result)
 }

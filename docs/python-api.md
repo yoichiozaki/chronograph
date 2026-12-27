@@ -1168,17 +1168,21 @@ assert answers == ["nobody waits for it"]
 
 - **All or nothing.** There is no partial result, and graphs, snapshots and indexes are as they were
   before the call. That goes for statements too: a `Graph` that `execute`, a SPARQL update or a
-  document was changing has none of their changes. Whatever was computed is computed again by the
-  next call that needs it.
+  document was changing has none of their changes. A `Repository.transaction` that was stopped while
+  it published leaves the edits of its `Graph` uncommitted. Whatever was computed is computed again
+  by the next call that needs it.
 - **What is not stopped.** Edits and commits of a `Graph` finish once they have begun, and a block that
-  is over its time does not refuse them. (`from_edges` and the other importers are stopped.) Python
-  code runs on: a `cancellation` only looks at calls into Chronograph.
+  is over its time does not refuse them, however many arguments there are to read. (`from_edges` and
+  the other importers are stopped, and read nothing more from an iterator or a stream then.) Python
+  code runs on: a `cancellation` only looks at calls into Chronograph. A call that takes no time,
+  such as the one for a weight or a small attribute, may give its answer all the same.
 - **Where a block holds.** For the code in it and the functions that this calls, in the asyncio task
   that it is part of, and with `asyncio.to_thread`. A thread that you start needs a block of its own
   with the same token. (On free-threaded CPython, new threads inherit the blocks around them, like
   every other context variable.)
 - **Blocks nest,** and a call stops for each of those around it. `with ... as token` gives a token
-  for the block alone.
+  for the block alone. While the block runs, the token stands for the blocks around it, too, so a
+  helper that opens a block with it stops with all of them, in this thread or another one.
 - **asyncio.** `asyncio.run` turns the first Ctrl+C into a cancellation of the main task, which that
   notices at its next `await`. A native call in the event loop goes on until then, or until a second
   Ctrl+C. Long calls belong into `asyncio.to_thread` with a `cancellation` around them.

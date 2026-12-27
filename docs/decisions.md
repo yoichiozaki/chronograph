@@ -1803,6 +1803,20 @@ order.
     - **The workspace of a Python `Graph` moves to the call that uses it.** The lock is held for moments
       only, so a second thread can be interrupted while it waits, and a signal handler that needs the same
       graph gets an error instead of waiting for itself.
+    - **The effect of a call comes last (fourth review of 0.5, #613–#622).** The first version was right
+      about the core and wrong at its edges, where Python objects are read and made. A statement had
+      changed its graph before its rows became objects, a transaction had committed its graph before the
+      version was published, and an importer had emptied an iterator before it looked at the token. So
+      whatever can be stopped comes first now, and the change is one last step. For the same reason a
+      writer looks at its token once more when it has the lock that it was waiting for, and a garbage
+      collection forgets a commit when it deletes it, not at the end.
+    - **The arguments of an edit belong to the edit.** Reading them looks for Ctrl+C, which ends an
+      iterator without an end, but not for tokens. Otherwise the 17th item decided whether an edit was
+      refused.
+    - **A block refers to the block whose token it was given.** A copy of the list was twice as long at
+      every level, and it kept the time limits of blocks that had been left since.
+    - **Code of the program is called in one place,** which also converts and releases what it returns:
+      both can run more of that code, and none of it may be unwound.
     - Rejected: a `cancel` parameter for every function; a result with what was computed so far (an
       approximation has functions of its own, with stated errors); a helper process for each call (it would
       copy the graph); a deadline in the options of single functions (Datalog, SPARQL and others have limits
