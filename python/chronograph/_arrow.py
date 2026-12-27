@@ -11,6 +11,7 @@ import sys
 import types
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from chronograph import _interop
@@ -121,6 +122,23 @@ def _conversion(pyarrow: Any, title: str) -> Iterator[None]:
         raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
 
 
+def _misread(types: Any, type_: Any, objects: Iterable[Any]) -> str | None:
+    """What PyArrow took for something else when it gave Python objects the type ``type_``: it makes 1.0 of
+    a ``True`` after a float, and a list of a set, in an order that differs from run to run."""
+    if types.is_floating(type_):
+        return "bools next to floats, which have no common type" if bool in set(map(type, objects)) else None
+    if types.is_list(type_):
+        lists = [x for x in objects if isinstance(x, (list, tuple, set))]  # an array has items of one type
+        if any(isinstance(x, set) for x in lists):
+            return "sets, which have no order; make sorted lists of them"
+        return _misread(types, type_.value_type, chain.from_iterable(lists))
+    if types.is_struct(type_):
+        dicts = [x for x in objects if isinstance(x, dict)]
+        found = (_misread(types, field.type, (x.get(field.name) for x in dicts)) for field in type_)
+        return next(filter(None, found), None)
+    return None
+
+
 def _columns_from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
     """The PyArrow table of the columns of a pandas data frame. The arrays that convert themselves, whose
     types can be those of any library, do so before PyArrow converts the rest."""
@@ -132,6 +150,11 @@ def _columns_from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
             frame.isetitem(i, False)  # a column to be replaced, whose name PyArrow makes a string
     with _conversion(pyarrow, title):
         table = pyarrow.Table.from_pandas(frame, preserve_index=False)
+    for (_, cells), name, type_ in zip(frame.items(), table.column_names, table.schema.types, strict=True):
+        if pyarrow.types.is_dictionary(type_):
+            cells, type_ = cells.cat.categories, type_.value_type
+        if cells.dtype == object and (found := _misread(pyarrow.types, type_, cells)):
+            raise TypeError(f"column {name!r} of the {title} holds {found}")
     for i, column in own.items():
         table = table.set_column(i, table.column_names[i], column)
     return table
@@ -536,7 +559,8 @@ def to_arrow(
 ) -> ArrowTables:
     """Returns the edges and the nodes of a snapshot as two PyArrow tables, which data frames and
     databases read without a copy or nearly so (``polars.from_arrow(tables.edges)``,
-    ``tables.nodes.to_pandas()``). Requires ``pyarrow``.
+    ``tables.nodes.to_pandas(types_mapper=pandas.ArrowDtype)``; without the argument, pandas makes
+    floats of integers next to a null). Requires ``pyarrow``.
 
     ``edges`` has a row per edge, or per parallel edge of a multigraph: the columns ``source`` and
     ``target`` with the node IDs, ``key`` in a multigraph, ``weight`` with unsigned 64-bit integers

@@ -1030,6 +1030,29 @@ def random_value(rng: random.Random, shape: Shape) -> Any:
     return {name: random_value(rng, part) for name, part in shape.parts.items() if rng.random() < 0.7}
 
 
+def random_snapshot(rng: random.Random) -> cg.Snapshot:
+    """A random snapshot whose attributes have one type each."""
+    directed, multigraph = rng.random() < 0.5, rng.random() < 0.5
+    graph = cg.Graph(directed=directed, multigraph=multigraph)
+    ids = rng.sample(["a", "b", "c", "日本", "\0", "n" * 40], rng.randrange(7))
+    names = ["x", "y", "", "ü", "x\0"]
+    shapes = [{name: random_shape(rng) for name in rng.sample(names, 3)} for _ in range(2)]
+
+    def attrs(shapes: dict[str, Shape]) -> dict[str, Any]:
+        return {name: random_value(rng, shape) for name, shape in shapes.items() if rng.random() < 0.6}
+
+    for n in ids:
+        graph.add_node(n, attrs(shapes[0]))
+    for _ in range(rng.randrange(3 * len(ids) + 1)):
+        u, v = rng.choice(ids), rng.choice(ids)
+        weight = rng.choice([0, 1, 2**64 - 1])
+        if multigraph:
+            graph.add_parallel_edge(u, v, weight, attrs(shapes[1]))
+        elif not graph.has_edge(u, v):
+            graph.add_edge(u, v, weight, attrs(shapes[1]))
+    return graph.commit()
+
+
 def present(value: Any) -> Any:
     """What PyArrow read from a table, without the nulls in rows and structs."""
     if isinstance(value, dict):
@@ -1042,7 +1065,7 @@ class Export(ArrowCase):
     def test_random_snapshots_come_back(self) -> None:
         for seed in range(150):
             rng = random.Random(seed)
-            s = self.snapshot(rng)
+            s = random_snapshot(rng)
             limit = rng.choice([200, 2**31 - 1])
             with self.subTest(seed=seed), mock.patch.object(_arrow, "_LIMIT", limit):
                 tables = cg.to_arrow(s)
@@ -1059,28 +1082,6 @@ class Export(ArrowCase):
                 self.assertEqual(typed(present(tables.nodes.to_pylist())), typed(nodes))
                 back = cg.from_arrow(*tables, directed=s.directed, multigraph=s.multigraph)
                 self.assertEqual(back.content_digest(), s.content_digest())
-
-    def snapshot(self, rng: random.Random) -> cg.Snapshot:
-        """A random snapshot whose attributes have one type each."""
-        directed, multigraph = rng.random() < 0.5, rng.random() < 0.5
-        graph = cg.Graph(directed=directed, multigraph=multigraph)
-        ids = rng.sample(["a", "b", "c", "日本", "\0", "n" * 40], rng.randrange(7))
-        names = ["x", "y", "", "ü", "x\0"]
-        shapes = [{name: random_shape(rng) for name in rng.sample(names, 3)} for _ in range(2)]
-
-        def attrs(shapes: dict[str, Shape]) -> dict[str, Any]:
-            return {name: random_value(rng, shape) for name, shape in shapes.items() if rng.random() < 0.6}
-
-        for n in ids:
-            graph.add_node(n, attrs(shapes[0]))
-        for _ in range(rng.randrange(3 * len(ids) + 1)):
-            u, v = rng.choice(ids), rng.choice(ids)
-            weight = rng.choice([0, 1, 2**64 - 1])
-            if multigraph:
-                graph.add_parallel_edge(u, v, weight, attrs(shapes[1]))
-            elif not graph.has_edge(u, v):
-                graph.add_edge(u, v, weight, attrs(shapes[1]))
-        return graph.commit()
 
     def test_columns_and_types(self) -> None:
         g = cg.Graph()
@@ -1240,6 +1241,13 @@ class Pandas(unittest.TestCase):
         self.assertEqual(cg.from_arrow(edges, nodes).content_digest(), s.content_digest())
         with self.assertRaisesRegex(TypeError, "^column 'weight' of the edges .*those of its type Int64"):
             cg.from_arrow(frame.assign(weight=[1, None, 3]))
+        # The types of Arrow in pandas hold everything that a table does, also an integer next to a null.
+        for seed in range(80):
+            s = random_snapshot(random.Random(seed))
+            frames = [table.to_pandas(types_mapper=pd.ArrowDtype) for table in cg.to_arrow(s)]
+            with self.subTest(seed=seed):
+                back = cg.from_arrow(*frames, directed=s.directed, multigraph=s.multigraph)
+                self.assertEqual(back.content_digest(), s.content_digest())
         with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: "):
             cg.from_arrow(frame.assign(mixed=["x", 1, 2]))
 
@@ -1459,6 +1467,30 @@ class Pandas(unittest.TestCase):
                 self.assertRaisesRegex(TypeError, f"^the edges cannot be read .*{message}"),
             ):
                 cg.from_arrow(frame.assign(x=column))
+        # PyArrow would make a list of a set, in the order of the hashes, and 1.0 of a True.
+        sets, bools = "sets, which have no order", "bools next to floats"
+        objects: list[tuple[Any, Any, str]] = [
+            ({"x", "y"}, None, sets),
+            (["x"], {"x", "y"}, sets),
+            ({"k": [None, {1}]}, {"k": []}, sets),
+            ([[], [1.5, None]], [[False]], bools),
+            ({"k": 1.5}, {"k": True}, bools),
+            (0.5, True, bools),
+        ]
+        nodes = pd.DataFrame({"id": ["a", "b"]})
+        for first, second, what in objects:
+            cells = pd.Series([first, second], dtype=object)
+            frames = [nodes.assign(x=cells)]
+            if isinstance(first, float):
+                index = pd.Index(cells, name="x")
+                frames += [nodes.assign(x=cells.astype("category")), nodes.set_index(index)]
+                frames.append(nodes.set_index([index, pd.Index([1, 2])]))
+            for refused in frames:
+                with (
+                    self.subTest(cells=cells.tolist()),
+                    self.assertRaisesRegex(TypeError, f"^column 'x' of the nodes holds {what}"),
+                ):
+                    cg.from_arrow(frame, refused)
         twice = pd.DataFrame([["a", "b", 1, 2]], columns=["source", "target", "x", "x"])
         with self.assertRaisesRegex(cg.InvalidValueError, "^the edges have two columns 'x'$"):
             cg.from_arrow(twice)

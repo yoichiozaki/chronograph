@@ -2331,6 +2331,11 @@ order.
       are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
       that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
       every type of a level).
+    - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
+      set for a list in the order of the hashes, so that the same frame had another digest in the next run,
+      and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
+      a `TypeError` with the name of the column. An integer next to floats becomes the equal float, as in
+      every table. Rejected: attributes of the objects' own types (no table could give them back).
     - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
       share their dictionaries, and copying a large one for each small batch would cost more than the
       rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so

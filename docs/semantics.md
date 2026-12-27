@@ -1259,11 +1259,12 @@ that order. What a cell means depends on its column:
   `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
   frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
   makes a column of a range only with `preserve_index=True`).
-- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value. The labels of a
-  `MultiIndex` keep their type if some rows have none, whereas a column or an index of NumPy's integers
-  consists of floats in pandas already once an entry is missing. For a column of Python objects PyArrow
-  finds one type: integers next to a float become the equal floats, and most other mixtures are a
-  `TypeError`. A name that is no string is read as text (`1` as `"1"`).
+- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value, also within the lists and
+  dicts of a column of Python objects. Such a column gets one type: integers next to a float become the
+  equal floats, and other mixtures are a `TypeError`, as are sets, which have no order.
+- The labels of a `MultiIndex` keep their type if some rows have none, whereas a column or an index of
+  NumPy's integers consists of floats in pandas already once an entry is missing. A name that is no
+  string is read as text (`1` as `"1"`).
 - The names of columns and fields are taken as they are, also with a NUL in them: tables, batches and
   readers of PyArrow and data frames of pandas are read directly. In an Arrow stream between two
   libraries, a name ends at its first NUL. So in a data frame of Polars or a relation of DuckDB, such a
@@ -1281,7 +1282,9 @@ attribute: `bool`, `int64`, `double`, `string`, `list` of one such type, or `str
 every key that occurs. It converts nothing: values of different types in one attribute (`1` and `2.5`),
 and `None` in a `dict`, which a struct cannot tell from a missing field, are an `InvalidValueError`
 that names the attribute, the place in it and the edge or node. Therefore `from_arrow(*to_arrow(s),
-directed=s.directed, multigraph=s.multigraph)` has the content of `s`, to the last bit. A column whose
+directed=s.directed, multigraph=s.multigraph)` has the content of `s`, to the last bit. So have the
+data frames that `to_pandas(types_mapper=pandas.ArrowDtype)` makes of the tables; without the argument
+pandas turns the integers of a column with a null into floats. A column whose
 texts or lists exceed the 2 GiB that one Arrow array can address consists of several arrays, and a
 table of a billion cells or more of which fewer than one in a thousand would have a value is a
 `LimitExceededError`.
