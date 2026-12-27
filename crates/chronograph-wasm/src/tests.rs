@@ -1324,11 +1324,10 @@ fn nodes_follow_from_triples_in_every_operation_that_applies_changes() {
     let (base, version) = commit(&mut s, None, start);
     let (a, _) = commit(&mut s, Some(base), ours);
     let (b, _) = commit(&mut s, Some(base), theirs);
-    let correction = format!(r#"{{"op":"diff","old":{base},"new":{a}}}"#);
-    let correction = ok(&mut s, &correction).to_text();
-    let changes =
-        format!(r#"{{"op":"merge_changes","ours":{a},"theirs":{b},"implied_nodes":true}}"#);
-    let changes = ok(&mut s, &changes).to_text();
+    let diff = |s: &mut Session, old: i128, new: i128| {
+        ok(s, &format!(r#"{{"op":"diff","old":{old},"new":{new}}}"#))
+    };
+    let [correction, change] = [a, b].map(|v| diff(&mut s, base, v).to_text());
     // The change from `theirs` to the common version, undone in `ours`.
     let (undone, _) = commit(&mut s, None, theirs);
     let (undone, undo) = commit(&mut s, Some(undone), start);
@@ -1337,7 +1336,7 @@ fn nodes_follow_from_triples_in_every_operation_that_applies_changes() {
     for op in [
         format!(r#""op":"merge","ours":{a},"theirs":{b}"#),
         format!(r#""op":"merge","ours":{b},"theirs":{a}"#),
-        format!(r#""op":"apply_diff","snapshot":{a},"diff":{changes}"#),
+        format!(r#""op":"apply_diff","snapshot":{a},"diff":{change}"#),
         format!(r#""op":"rebase","snapshot":{b},"onto":{a}"#),
         format!(r#""op":"amend","snapshot":{b},"version":{version},"diff":{correction}"#),
         format!(r#""op":"revert","snapshot":{undone},"version":{undo}"#),
@@ -1356,6 +1355,10 @@ fn nodes_follow_from_triples_in_every_operation_that_applies_changes() {
         let left = ok(&mut s, &text).at("data").clone();
         assert_eq!(left, Json::Str("<urn:y> <urn:q> \"d\" .\n".into()), "{op}");
     }
+    let on = format!(r#""ours":{a},"theirs":{b},"implied_nodes":true"#);
+    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let changes = ok(&mut s, &format!(r#"{{"op":"merge_changes",{on}}}"#));
+    assert_eq!(changes, diff(&mut s, a, merged));
 }
 
 #[test]

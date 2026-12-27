@@ -648,7 +648,7 @@ impl Graph {
 
     /// The nodes that come and those that go with a change set, sorted, if they follow from its edges
     /// and attributes. What is in conflict does not count.
-    fn implied_nodes(&self, changes: &GraphDiff) -> Result<(Vec<Arc<str>>, Vec<Arc<str>>)> {
+    fn implied_nodes(&self, changes: &GraphDiff) -> Result<[Vec<Arc<str>>; 2]> {
         let records;
         let changes = if self.lineage.multi {
             records = self.plan_multi(changes, Nodes::Implied)?;
@@ -661,11 +661,10 @@ impl Graph {
             remove_nodes,
             ..
         } = self.plan(changes, Nodes::Implied)?;
-        let [added, removed] = [add_nodes, remove_nodes].map(|mut nodes| {
+        Ok([add_nodes, remove_nodes].map(|mut nodes| {
             cancel::sort(&mut nodes);
             nodes.into_iter().map(Arc::from).collect()
-        });
-        Ok((added, removed))
+        }))
     }
 
     /// Completes a plan with the nodes that come and go, where they follow from its edges and
@@ -925,7 +924,7 @@ pub fn merge_changes_with(ours: &Snapshot, theirs: &Snapshot, nodes: Nodes) -> R
     let incoming = incoming(ours, None, theirs, nodes)?.beyond(ours);
     let mut changes = incoming.changes(theirs);
     if nodes == Nodes::Implied {
-        (changes.added_nodes, changes.removed_nodes) = ours.branch().implied_nodes(&changes)?;
+        [changes.added_nodes, changes.removed_nodes] = ours.branch().implied_nodes(&changes)?;
     }
     Ok(changes)
 }
