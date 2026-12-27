@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::portable::exp;
 use super::rng::Rng;
 use super::{check_positive, require_undirected, to_groups};
-use crate::cancel::{Ticker, poll_by};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -127,6 +127,7 @@ fn refine(level: &Level, comm: &[usize], gamma: f64, theta: f64, rng: &mut Rng) 
     let mut to = vec![0.0f64; k];
     let mut mark = vec![false; k];
     let mut touched: Vec<usize> = Vec::new();
+    let ticker = Ticker::new();
     for c in 0..k {
         let s = &members[c];
         if s.len() < 2 {
@@ -143,7 +144,7 @@ fn refine(level: &Level, comm: &[usize], gamma: f64, theta: f64, rng: &mut Rng) 
             if rcount[r[v]] != 1 {
                 continue;
             }
-            poll_by(1 + level.adj[v].len() / 16);
+            ticker.tick_by(1 + level.adj[v].len() / 16);
             for &(u, w) in &level.adj[v] {
                 if comm[u] == c {
                     let t = r[u];
@@ -206,6 +207,7 @@ fn connected_parts(level: &Level, comm: &[usize]) -> (Vec<usize>, usize) {
     let mut part = vec![usize::MAX; k];
     let mut count = 0;
     let mut stack = Vec::new();
+    let ticker = Ticker::new();
     for s in 0..k {
         if part[s] != usize::MAX {
             continue;
@@ -214,7 +216,7 @@ fn connected_parts(level: &Level, comm: &[usize]) -> (Vec<usize>, usize) {
         part[s] = s;
         stack.push(s);
         while let Some(v) = stack.pop() {
-            poll_by(1 + level.adj[v].len() / 32);
+            ticker.tick_by(1 + level.adj[v].len() / 32);
             for &(u, _) in &level.adj[v] {
                 if comm[u] == comm[s] && part[u] == usize::MAX {
                     part[u] = s;
@@ -238,9 +240,10 @@ fn aggregate(level: &Level, group: &[usize]) -> (Level, Vec<usize>) {
     let m = index.len();
     let mut size = vec![0.0; m];
     let mut weights: Vec<HashMap<usize, f64>> = vec![HashMap::new(); m];
+    let ticker = Ticker::new();
     for v in 0..level.n() {
         size[new_of[v]] += level.size[v];
-        poll_by(1 + level.adj[v].len());
+        ticker.tick_by(1 + level.adj[v].len());
         for &(u, w) in &level.adj[v] {
             let (a, b) = (new_of[v], new_of[u]);
             if a != b {

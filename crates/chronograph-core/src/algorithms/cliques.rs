@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{Large, Ticker, poll_by};
+use crate::cancel::{Large, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -64,9 +64,9 @@ fn search_smaller(short: usize, long: usize) -> bool {
 }
 
 /// Sorted intersection of two sorted slices.
-fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
+fn intersect(a: &[usize], b: &[usize], ticker: &Ticker) -> Vec<usize> {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    poll_by(1 + short.len() / 16);
+    ticker.tick_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
         return short
             .iter()
@@ -91,9 +91,9 @@ fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
 }
 
 /// Size of the intersection of two sorted slices.
-fn intersection_size(a: &[usize], b: &[usize]) -> usize {
+fn intersection_size(a: &[usize], b: &[usize], ticker: &Ticker) -> usize {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    poll_by(1 + short.len() / 16);
+    ticker.tick_by(1 + short.len() / 16);
     if search_smaller(short.len(), long.len()) {
         return short
             .iter()
@@ -142,6 +142,7 @@ fn bron_kerbosch(
     p: Vec<usize>,
     mut x: Vec<usize>,
     out: &mut Vec<Vec<usize>>,
+    ticker: &Ticker,
 ) {
     if p.is_empty() {
         if x.is_empty() {
@@ -151,7 +152,7 @@ fn bron_kerbosch(
     }
     let (mut pivot, mut most) = (p[0], None);
     for (k, &u) in p.iter().chain(&x).enumerate() {
-        let covered = intersection_size(&p, &adj[u]);
+        let covered = intersection_size(&p, &adj[u], ticker);
         if most.is_none_or(|m| covered > m) {
             (pivot, most) = (u, Some(covered));
         }
@@ -166,7 +167,7 @@ fn bron_kerbosch(
         .collect();
     let mut p = p;
     for v in candidates {
-        let p2 = intersect(&p, &adj[v]);
+        let p2 = intersect(&p, &adj[v], ticker);
         r.push(v);
         if p2.is_empty() {
             // R + v is maximal unless an excluded node is adjacent to v.
@@ -174,7 +175,7 @@ fn bron_kerbosch(
                 out.push(r.clone());
             }
         } else {
-            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v]), out);
+            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v], ticker), out, ticker);
         }
         r.pop();
         if let Ok(i) = p.binary_search(&v) {
@@ -256,7 +257,7 @@ pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
             .copied()
             .filter(|&u| pos[u] < pos[v])
             .collect();
-        bron_kerbosch(adj, &mut vec![v], p, x, &mut out);
+        bron_kerbosch(adj, &mut vec![v], p, x, &mut out, &ticker);
     }
     out.into_inner()
 }

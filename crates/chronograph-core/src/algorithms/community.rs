@@ -13,7 +13,7 @@ use super::cliques::{maximal_cliques_of, simple_adj};
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::{Halves, require_undirected, to_groups};
-use crate::cancel::{Ticker, poll, poll_by};
+use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -560,7 +560,7 @@ pub fn greedy_modularity_communities(
     while count > cutoff {
         let mut best = None;
         while let Some(Entry(gain, i, j)) = heap.pop() {
-            poll();
+            g.tick();
             if alive[i] && alive[j] && dq[i].get(&j) == Some(&gain) {
                 best = Some((gain, i, j));
                 break;
@@ -587,7 +587,7 @@ pub fn greedy_modularity_communities(
         let di = std::mem::take(&mut dq[i]);
         let dj = std::mem::take(&mut dq[j]);
         let mut merged: BTreeMap<usize, f64> = BTreeMap::new();
-        poll_by((di.len() + dj.len()) * 2);
+        g.tick_by((di.len() + dj.len()) * 2);
         for (&k, &x) in &di {
             if k == j {
                 continue;
@@ -605,7 +605,7 @@ pub fn greedy_modularity_communities(
             merged.insert(k, y - resolution * (a[i] * a[k] + a[k] * a[i]));
         }
         for (&k, &x) in &merged {
-            poll();
+            g.tick();
             dq[k].remove(&i);
             dq[k].insert(j, x);
             heap.push(Entry(x, j.min(k), j.max(k)));
@@ -620,7 +620,7 @@ pub fn greedy_modularity_communities(
         a[i] = 0.0;
         alive[i] = false;
         let moved = std::mem::take(&mut members[i]);
-        poll_by(moved.len() / 64);
+        g.tick_by(moved.len() / 64);
         members[j].extend(moved);
         count -= 1;
     }
@@ -951,6 +951,7 @@ struct LazyHeap {
     value: Vec<Option<i128>>,
     len: usize,
     count: u64,
+    ticker: Ticker,
 }
 
 impl LazyHeap {
@@ -960,6 +961,7 @@ impl LazyHeap {
             value: vec![None; n],
             len: 0,
             count: 0,
+            ticker: Ticker::new(),
         }
     }
 
@@ -976,7 +978,7 @@ impl LazyHeap {
 
     fn pop(&mut self) -> Option<(usize, i128)> {
         while let Some(std::cmp::Reverse((value, _, key))) = self.heap.pop() {
-            poll();
+            self.ticker.tick();
             if self.value[key] == Some(value) {
                 self.value[key] = None;
                 self.len -= 1;

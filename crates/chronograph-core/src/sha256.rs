@@ -26,6 +26,8 @@ pub(crate) struct Sha256 {
     block: [u8; 64],
     filled: usize,
     length: u64,
+    /// Counts the blocks, for a look at the token after every sixteenth.
+    blocks: u8,
 }
 
 impl Sha256 {
@@ -35,6 +37,7 @@ impl Sha256 {
             block: [0; 64],
             filled: 0,
             length: 0,
+            blocks: 0,
         }
     }
 
@@ -46,7 +49,10 @@ impl Sha256 {
             self.filled += take;
             data = &data[take..];
             if self.filled == 64 {
-                cancel::poll();
+                self.blocks = self.blocks.wrapping_add(1);
+                if self.blocks.is_multiple_of(16) {
+                    cancel::poll_by(16);
+                }
                 compress(&mut self.state, &self.block);
                 self.filled = 0;
             }
