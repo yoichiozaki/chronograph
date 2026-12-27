@@ -348,6 +348,13 @@ mod tests {
             ),
         );
         assert_eq!(text(e.at("name")), "RequestError");
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT * {{}}","params":{{"x\ty":"urn:v"}},"format":"tsv"}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "InvalidValueError");
         let simple = ok(
             &mut s,
             r#"{"op":"create","edits":[{"op":"add_node","id":"http://a"}]}"#,

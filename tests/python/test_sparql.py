@@ -211,6 +211,13 @@ class Queries(unittest.TestCase):
             sparql.query(s, q, {1: "x"})  # type: ignore[dict-item]
         with self.assertRaises(cg.InvalidValueError):
             sparql.query(s, q, {"n": "not a node id\n"})
+        # Only names that a query can write: anything else could not be read back from a header of TSV.
+        for name in ("変数", "0", "a\u0301"):
+            for given in (name, "?" + name, "$" + name):
+                self.assertEqual(_solutions(sparql.query(s, "SELECT * {}", {given: 1})).to_tsv(), f"?{name}\n1\n")
+        for name in ("", "?", "x\ty", "x\ny", "x y", "x-y", "x,y", "??x", "_:x", "\u0301"):
+            with self.subTest(name), self.assertRaises(cg.InvalidValueError):
+                sparql.query(s, "SELECT * {}", {name: 1})
 
     def test_a_parameter_may_have_any_number_of_digits(self) -> None:
         n = 10**5000  # more digits than Python converts by default

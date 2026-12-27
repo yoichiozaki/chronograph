@@ -92,6 +92,12 @@ fn is_varname_char(c: char) -> bool {
         || ('\u{203F}'..='\u{2040}').contains(&c)
 }
 
+/// Whether a text can write `?` and `name` for a variable (the production `VARNAME`).
+pub(super) fn is_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(is_varname_start) && chars.all(is_varname_char)
+}
+
 /// How blank nodes are read in the current context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlankMode {

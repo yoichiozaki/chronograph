@@ -1546,6 +1546,80 @@ fn options_bindings_seed_and_now() {
     ));
 }
 
+#[test]
+fn parameters_have_the_names_that_variables_can_have() {
+    // The production VARNAME: ranges of characters, those from `later` on only after the first character.
+    let ranges = [
+        ('0', '9'),
+        ('A', 'Z'),
+        ('_', '_'),
+        ('a', 'z'),
+        ('\u{C0}', '\u{D6}'),
+        ('\u{D8}', '\u{F6}'),
+        ('\u{F8}', '\u{2FF}'),
+        ('\u{370}', '\u{37D}'),
+        ('\u{37F}', '\u{1FFF}'),
+        ('\u{200C}', '\u{200D}'),
+        ('\u{2070}', '\u{218F}'),
+        ('\u{2C00}', '\u{2FEF}'),
+        ('\u{3001}', '\u{D7FF}'),
+        ('\u{F900}', '\u{FDCF}'),
+        ('\u{FDF0}', '\u{FFFD}'),
+        ('\u{10000}', '\u{EFFFF}'),
+        ('\u{B7}', '\u{B7}'),
+        ('\u{300}', '\u{36F}'),
+        ('\u{203F}', '\u{2040}'),
+    ];
+    let later = 16;
+    let is_name = |name: &str| {
+        let is_in =
+            |c: char, ranges: &[(char, char)]| ranges.iter().any(|&(a, b)| (a..=b).contains(&c));
+        name.starts_with(|c| is_in(c, &ranges[..later])) && name.chars().all(|c| is_in(c, &ranges))
+    };
+    let beside = |c: char, step: i32| char::from_u32((c as i32 + step) as u32);
+    let ends = ranges
+        .iter()
+        .flat_map(|&(a, b)| [Some(a), Some(b), beside(a, -1), beside(b, 1)]);
+    let others = "\0\t\n\r ?$-.:,;\"'<>(){}[]#%&/\\|".chars();
+    let s = parse("", Format::NTriples);
+    let (mut valid, mut invalid) = (0, 0);
+    for given in ends.flatten().chain(others).flat_map(|c| {
+        [
+            format!("{c}"),
+            format!("{c}y"),
+            format!("x{c}"),
+            format!("x{c}y"),
+        ]
+    }) {
+        // `?x` and `$x` are ways to write `x`.
+        let name = given.strip_prefix(['?', '$']).unwrap_or(&given);
+        let options = QueryOptions {
+            bindings: vec![(given.clone(), Term::iri("urn:value").unwrap())],
+            ..Default::default()
+        };
+        match sparql::query(&s, "SELECT * {}", &options) {
+            Ok(r) => {
+                assert!(is_name(name), "{given:?}");
+                let r = r.solutions().unwrap();
+                assert_eq!(r.variables(), [name]);
+                assert_eq!(r.to_tsv(), format!("?{name}\n<urn:value>\n"));
+                valid += 1;
+            }
+            Err(Error::InvalidArgument(_)) => {
+                assert!(!is_name(name), "{given:?}");
+                invalid += 1;
+            }
+            Err(e) => panic!("{given:?}: {e}"),
+        }
+        // The text of a query agrees.
+        let text = format!("SELECT ?{name} {{}}");
+        let read = sparql::query(&s, &text, &QueryOptions::default());
+        let one = |r: QueryResult| r.solutions().unwrap().variables() == [name];
+        assert_eq!(read.is_ok_and(one), is_name(name), "{text:?}");
+    }
+    assert!(valid > 100 && invalid > 100, "{valid} {invalid}");
+}
+
 /// A parallel edge as the tests make it: its ends, the two parts of its key, and its attributes.
 struct Raw {
     s: &'static str,

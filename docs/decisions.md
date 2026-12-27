@@ -1974,8 +1974,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
-103. **What SPARQL does with data that is not RDF (0.5, #468, #476, #478).** A second review found places
-    where the engine did not keep its own rules.
+103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479).** A second review
+    found places where the engine did not keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2000,3 +2000,6 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       numbers, and an update must know which are taken. It asked for the first blank node of each copy. That
       one can be a reifier, which is folded into attributes and no node, so the update left a gap, and the
       labels were not those of loading the result. Any blank node of a copy tells now.
+    - **A parameter has the name of a variable (#479).** The results show the names of parameters, and a
+      line break in one made a header of two lines. The parser's rule for names decides now what a name is.
+      Rejected: an escape in the header, because the format has none.

@@ -304,8 +304,8 @@ def query(
     """Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
     :mod:`chronograph.rdf`).
 
-    ``params`` binds variables (names without ``?``) before evaluation: their values form the
-    initial solution of the outermost group pattern, as if it started with ``VALUES``. A
+    ``params`` binds variables (``x``, or ``?x`` as in a query) before evaluation: their values form
+    the initial solution of the outermost group pattern, as if it started with ``VALUES``. A
     ``str`` value is a node ID; other values become literals (:func:`chronograph.rdf.literal`).
     ``base`` resolves relative IRIs. ``now`` is the value of ``NOW()`` (Chronograph never reads
     a clock, so ``NOW()`` without it is an error); a naive :class:`~datetime.datetime` has no
@@ -318,8 +318,9 @@ def query(
     (``CONSTRUCT``, ``DESCRIBE``). :class:`~chronograph.QuerySyntaxError` (with ``.position``,
     a character index) for malformed or invalid queries, :class:`~chronograph.GraphKindError`
     for a snapshot that is not a directed multigraph, :class:`~chronograph.InvalidValueError`
-    for unsupported features (``SERVICE``) and where a pattern reads a parallel edge that is no
-    triple or attributes that are no annotation, whatever the query returns.
+    for unsupported features (``SERVICE``), names in ``params`` that no query can write, and where a
+    pattern reads a parallel edge that is no triple or attributes that are no annotation, whatever
+    the query returns.
     """
     bindings = [_param(k, v) for k, v in rdf._entries("params", params).items()]
     if isinstance(now, datetime.datetime):

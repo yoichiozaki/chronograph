@@ -115,8 +115,9 @@ fn unbox(e: Box<Error>) -> Error {
 pub struct QueryOptions {
     /// The base IRI of relative IRIs (before any `BASE` of the query) and of `IRI()`.
     pub base: Option<String>,
-    /// Variables (without `?`) bound before evaluation: the initial solution of the outermost
-    /// group pattern, as if it started with `VALUES`.
+    /// Variables (with or without `?`) bound before evaluation: the initial solution of the outermost
+    /// group pattern, as if it started with `VALUES`. `InvalidArgument` for a name that no query can
+    /// write.
     pub bindings: Vec<(String, Term)>,
     /// The value of `NOW()`: the lexical form of an `xsd:dateTime`. Chronograph never reads a
     /// clock, so `NOW()` without it is an error.
@@ -191,9 +192,9 @@ fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Re
     let mut names = HashSet::with_capacity(options.bindings.len());
     for (name, term) in &options.bindings {
         let name = name.strip_prefix(['?', '$']).unwrap_or(name);
-        if name.is_empty() || name.starts_with("_:") {
+        if !parser::is_variable_name(name) {
             return Err(Error::InvalidArgument(format!(
-                "{name:?} is not a variable name"
+                "{name:?} is not the name of a variable: letters, digits and _"
             )));
         }
         if !names.insert(name) {
